@@ -44,16 +44,20 @@ deterministic pipeline:
    `resolved_dynamic_edges: BTreeMap<usize, BTreeSet<usize>>`,
    `callvalue_guarded_blocks: BTreeSet<usize>`, `resolved_log_topics: Vec<ResolvedLogTopic>`,
    `states_explored`, and `hit_state_cap`.
-8. `ir::analyze_symbolic` performs a bounded per-block symbolic stack-and-scratch-memory lift and
+8. `ir::analyze_symbolic` performs a per-block symbolic stack-and-scratch-memory lift and
    returns `SymbolicSummary { storage_slots: Vec<StorageSlotSummary>, calldata_offsets,
    external_call_count, staticcall_count, delegatecall_count, create_count, selfdestruct_count }`.
    `StorageSlotSummary` carries `slot`, `is_mapping`, and `access: StorageAccessKind::{Read, Write,
    ReadWrite}`. `SymExpr` currently has `Const`, `ConstU64`, `CalldataLoad`, `CalldataSize`,
    `Caller`, `CallValue`, `Origin`, `Address`, `Timestamp`, `BlockNumber`, `ChainId`, `SLoad`,
    `TLoad`, `MLoad`, `Keccak256 { offset, size }`, `MappingSlot { base_slot, key }`, `BinOp`,
-   `UnaryOp`, `StackInput`, and `Unknown`.
+   `UnaryOp`, `StackInput`, and `Unknown`. Note that current `ir.rs` has **no** node-arena,
+   expression-depth, stack-height, or scratch-memory cap (`DUP` clones recursive `Box<SymExpr>`
+   trees and `mem` is an unbounded `BTreeMap`), so the adversarial hazards in Section 7 must be
+   closed as part of Stage 3 rather than assumed to be handled already.
 9. `emit::emit_solidity_skeleton` renders a human-readable Solidity-style interface/storage skeleton
-   from a `ContractAnalysis` and optional signature maps. It is a presentation layer, not a
+   from a `ContractAnalysis` plus `fn_names` / `ev_names` signature maps (both required references,
+   normally empty maps when no signature database is supplied). It is a presentation layer, not a
    decompiler.
 
 These outputs are the immutable Stage 1+2 substrate. Stage 3 adds analysis on top and must never
@@ -63,7 +67,12 @@ silently reinterpret or regress `metadata`, `proxy`, `dispatch`, or `symbolic` v
 
 ### 2.1 `ContractAnalysis` v2 envelope
 
-Per `ARCHITECTURE.md`, serialized analyses use the versioned envelope:
+Per `ARCHITECTURE.md`, serialized analyses use the versioned envelope. Status note: the `analysis/`
+versioned-envelope module, `pipeline::Pass`, `Section`/`SectionData`, `Diagnostic`, and
+`ContractAnalysis::from_json`/`SchemaError::TooNew` are the target `re-core` contracts from
+`ARCHITECTURE.md` and `PASSES.md`; current `crates/evm-re/src/lib.rs` still exposes the flat
+Stage 1+2 `ContractAnalysis`, and `crates/evm-re/src/analysis/` and `passes/` do not exist yet.
+Stage-3 tasks must treat that plumbing as an explicit prerequisite (not an existing API).
 
 - `analysis_version: u32` — v2 for the current envelope; legacy v0.1/v1 documents migrate forward
   in memory via `ContractAnalysis::from_json`, and newer documents fail loudly with
@@ -124,8 +133,9 @@ extension-point rules.
 EVM is a stack machine with:
 
 - 256-bit words, no native types.
-- A maximum operand stack depth of 1024 in consensus; `evm-re` analyses cap tracked depth
-  defensively (the current CFA caps at 128 entries and drops the oldest entries on overflow).
+- A maximum operand stack depth of 1024 in consensus; the current `cfa.rs` caps tracked depth
+  defensively at 128 entries and drops the oldest entries on overflow, while current `ir.rs` has no
+  stack cap. Stage-3 SSA must cap its abstract frame height and record truncation diagnostics.
 - `DUP1..DUP16` (`0x80..0x8f`) copying the `k`-th item from the top (`depth = byte - 0x80`).
 - `SWAP1..SWAP16` (`0x90..0x9f`) exchanging the top with the `k`-th item (`depth = byte - 0x90 + 1`).
 - Data-dependent, stack-carried return addresses in Solidity legacy/via-ir and static-memory
@@ -142,13 +152,24 @@ frame:
 ```text
 Frame {
     stack: Vec<SsaValue>,          // bottom -> top; missing inputs become StackInput(i)
-    mem: BTreeMap<u64, SsaValue>,  // constant-offset scratch memory
+    mem: BTreeMap<u64, SsaValue>,  // constant-offset scratch memory (bounded/COW; see Section 7)
     effects: Vec<Effect>,          // SLoad/SStore/TLoad/TStore/Log/Call/Create/Return/Revert
     next_input: usize,             // synthetic block parameter index for underflowed pops
 }
 ```
 
-Rules mirror the existing `ir::analyze_symbolic` and `cfa::step_insn`, but produce SSA values:
+The frame is bounded: the SSA arena enforces maximum total node/value count and maximum expression
+depth (widening to `Unknown` with a diagnostic), and `mem` uses copy-on-write/bounded cell
+tracking (Section 7). Lifting must never clone an exponential expression DAG. Rules mirror the
+existing `ir::analyze_symbolic` and `cfa::step_insn`, but produce SSA values:
+
+- EVM operand order (top of stack is argument 0): binary ops pop `lhs` (top) then `rhs` (second),
+  so `SUB` computes `top - second`, `DIV` computes `top / second`, and `LT` computes `top < second`;
+  `SHL`/`SHR`/`SAR` pop the shift amount (top) then the value (second); `BYTE` pops the byte index
+  (top) then the word (second). `MSTORE` pops offset then value; `SLOAD`/`TLOAD` pop the slot;
+  `SSTORE`/`TSTORE` pop slot then value; `KECCAK256` pops offset then size; `JUMPI` pops destination
+  then condition; `LOGn` pops offset, size, then topics (`topic0` is third from top). Keep this
+  order exact in every lift rule and fixture.
 
 - `PUSH0` (`0x5f`) pushes `ConstU64(0)`; `PUSH1..PUSH32` (`0x60..0x7f`) pushes `ConstU64` when
   `imm_as_u64()` succeeds, otherwise a full-word `Const(hex)` using the right-zero-padded immediate
@@ -160,27 +181,31 @@ Rules mirror the existing `ir::analyze_symbolic` and `cfa::step_insn`, but produ
 - Binary ops (`ADD 0x01`, `MUL 0x02`, `SUB 0x03`, `DIV 0x04`, `SDIV 0x05`, `MOD 0x06`,
   `SMOD 0x07`, `EXP 0x0a`, `SIGNEXTEND 0x0b`, comparisons `LT 0x10`, `GT 0x11`, `SLT 0x12`,
   `SGT 0x13`, `EQ 0x14`, `AND 0x16`, `OR 0x17`, `XOR 0x18`, shifts `SHL 0x1b`, `SHR 0x1c`,
-  `SAR 0x1d`, `BYTE 0x1a`) fold constants using the same `wrapping_*` semantics as
-  `ir::fold_binop` (with `b == 0` treated as non-foldable/undefined where EVM defines zero).
-  Note the difference between `ConstU64` folding and full 256-bit arithmetic: 256-bit fold must use
-  big-endian 32-byte words, not `u64`.
-- `ISZERO 0x15` and `NOT 0x19` produce `UnaryOp`; `ISZERO(Const)` folds; `NOT` must not be silently
+  `SAR 0x1d`, `BYTE 0x1a`) fold constants using full 256-bit EVM semantics. Current
+  `ir::fold_binop` only folds a subset (`ADD/MUL/SUB/DIV/MOD/AND/OR/XOR/SHL/SHR`) on `u64` and
+  returns `None` for shifts `>= 64`; do not copy its `None` fallback for division/modulo by zero:
+  EVM defines `DIV`/`MOD`/`SDIV`/`SMOD` by zero as `0`, `SHL`/`SHR` by `>= 256` as `0`, `SAR` by
+  `>= 256` as `0` or sign-fill, and `EXP(0, 0) = 1`. Stage-3 folding must use big-endian 32-byte
+  words, not `u64`.
+- `ISZERO 0x15` and `NOT 0x19` produce `UnaryOp`; Stage 3 must fold `ISZERO(Const)` (current
+  `ir.rs` emits `UnaryOp` unconditionally); `NOT` must be a 256-bit complement, never silently
   truncated to 64 bits.
 - Environment opcodes map to existing `SymExpr` leaves: `ADDRESS 0x30`, `ORIGIN 0x32`, `CALLER
   0x33`, `CALLVALUE 0x34`, `CALLDATALOAD 0x35`, `CALLDATASIZE 0x36`, `TIMESTAMP 0x42`, `NUMBER
   0x43`, `CHAINID 0x46`, plus additional leaves as needed (`CODESIZE 0x38`, `GAS 0x5a`, `BASEFEE
   0x48`, `BLOBBASEFEE 0x4a`, `BLOBHASH 0x49`, `RETURNDATASIZE 0x3d`, `MSIZE 0x59`).
-- `MSTORE 0x52`/`MLOAD 0x51` maintain `mem` at constant offsets. Unknown or symbolic offsets widen
-  to `MLoad(offset)` and invalidate writes that cannot be strongly updated; the compressor must be
-  sound about aliasing. `MSTORE8 0x53` and `MCOPY 0x5e` are handled explicitly, not via generic
-  stack effects.
+- `MSTORE 0x52`/`MLOAD 0x51` maintain `mem` at constant offsets using the bounded/copy-on-write
+  memory state in Section 7. Stage 3 must widen unknown or symbolic offsets to `MLoad(offset)` and
+  invalidate writes that cannot be strongly updated (current `ir.rs` keeps a plain `BTreeMap` and
+  does not invalidate on unknown-offset `MSTORE`); the compressor must be sound about aliasing.
+  `MSTORE8 0x53` and `MCOPY 0x5e` are handled explicitly, not via generic stack effects.
 - `KECCAK256 0x20` recognizes mapping-slot construction from memory layouts (Section 5), else emits
   `Keccak256 { offset, size }`.
 - `SLOAD 0x54`/`SSTORE 0x55`, `TLOAD 0x5c`/`TSTORE 0x5d`, `LOG0..LOG4 0xa0..0xa4`, and system
   opcodes `CREATE 0xf0`, `CALL 0xf1`, `CALLCODE 0xf2`, `RETURN 0xf3`, `DELEGATECALL 0xf4`,
   `CREATE2 0xf5`, `STATICCALL 0xfa`, `REVERT 0xfd`, `INVALID 0xfe`, `SELFDESTRUCT 0xff` emit explicit
   effects. For `LOGn`, the topic0 is `stack[top - 2]` (after popping offset and size), matching
-  `cfa.rs` and `selector.rs`; all topics and data pointers become SSA operands.
+  `cfa.rs`; all topics and data pointers become SSA operands.
 - Terminators `JUMP 0x56`/`JUMPI 0x57` consume their target and condition operands into block
   successors. Static targets come from `cfg::ControlFlowGraph`; dynamic targets come from
   `CfaResult::resolved_dynamic_edges` or remain `Unknown` and block structuring for that region.
@@ -198,9 +223,11 @@ edges plus `resolved_dynamic_edges`) per external entrypoint:
    - initialize `idom[entry] = entry`; all other reachable blocks unset;
    - intersect predecessors in RPO order until the map stabilizes;
    - `dominates(a, b)` walks the idom chain.
-3. Compute dominance frontiers: for every block `B` with predecessors `P1..Pk` where
-   `idom(Pi) != Pj`, add `B` to `DF[Pj]`. This is a pure function of the resolved CFG and must be
-   cached per function entry.
+3. Compute dominance frontiers: `DF[x]` is the set of blocks `B` with at least two predecessors
+   such that `x` dominates a predecessor of `B` without strictly dominating `B`. Operationally,
+   for each block `B` with predecessors `P1..Pk` (`k >= 2`), walk `runner = Pi` up the idom chain
+   (`runner = idom[runner]`) while `runner != entry` and `runner != idom[B]`, adding `B` to
+   `DF[runner]`. This is a pure function of the resolved CFG and must be cached per function entry.
 4. For each SSA value defined in a set of blocks (stack slots, memory words that survive merges,
    and effect outputs), iterate an `InsertPhi` worklist over the iterated dominance frontier of the
    defining blocks (Cytron's algorithm) until stable. Insert `Phi(block, slot, incoming: Vec<(pred_pc,
@@ -237,7 +264,7 @@ bytecode and adversarial bytecode are not guaranteed to be:
   **bottom** for block parameters, and track an explicit entry height `h`. If predecessors disagree
   on `h`, either:
   1. split the block context by `(block_pc, height)` (context-sensitive, matching the existing
-     `CfaContextKey { block_pc, call_string, mem_rets }` style), or
+     internal `CfaContextKey { block_pc, call_string, mem_rets }` style), or
   2. emit explicit `StackPad`/`StackDrop` width adapters at the join if all consumers only access a
      common top suffix.
   Choose option 1 when the mismatch is caused by distinct call continuations; choose option 2 only
@@ -346,21 +373,24 @@ source is dominated by the header):
     with `Phi(0, 1)` when values merge. Only apply when the block's side effects are pure or
     already hoisted in program order; a branch with state writes is structured as an explicit
     `if`, not folded.
-  - Constant-folded branches: `run_rc_cfa` already constant-folds `JUMPI` conditions when the
-    condition is known (`const_cond != Some(0)`); drop unreachable edges before structuring and
-    keep the surviving path.
+  - Constant-folded branches: `run_rc_cfa` constant-folds `JUMPI` conditions only when the popped
+    condition is a known `u64`-sized constant (`jump_cond_val.as_ref().and_then(AbsVal::as_u64)`):
+    `Some(0)` takes only the false/fallthrough branch, `Some(n != 0)` takes only the true branch,
+    and `None` (including non-u64 constants) takes both. Drop unreachable edges before structuring
+    and keep the surviving path.
 - `require`/`assert` lifting: a guard block whose taken or fallthrough edge terminates in a block
-  ending with `REVERT` (or `INVALID` for `assert`) and whose condition is a comparison or
-  `ISZERO(CALLVALUE)` is normalized to `require(cond)` with the revert data attached:
+  ending with `REVERT` (or `INVALID` / `Panic(0x01)` for `assert`) and whose condition is a
+  comparison or `ISZERO(CALLVALUE)` is normalized to `require(cond)` with the revert data attached:
   - `Error(string)` selector `0x08c379a0`,
   - `Panic(uint256)` selector `0x4e487b71`,
   - custom error 4-byte selectors extracted from memory words,
   - empty revert data for bare `require`/`revert()`.
-  The existing `selector::detect_nonpayable_guard` and `cfa::callvalue_guarded_blocks` provide the
-  nonpayable marker; structuring turns it into a `nonpayable` function property instead of
-  emitting a user-visible `if` for the compiler guard. See the field guide for exact guard
-  polarity: `CALLVALUE; DUP1; ISZERO; PUSH <pass>; JUMPI; <revert>; <pass>` is the Solidity pass-on-zero
-  pattern while `CALLVALUE; PUSH <revert>; JUMPI` is the Vyper/false-branch pass-on-zero pattern.
+  The existing `selector.rs` `detect_nonpayable_guard` (module-private today) and
+  `cfa::callvalue_guarded_blocks` provide the nonpayable marker; structuring turns it into a
+  `nonpayable` function property instead of emitting a user-visible `if` for the compiler guard.
+  See the field guide for exact guard polarity: `CALLVALUE; DUP1; ISZERO; PUSH <pass>; JUMPI;
+  <revert>; <pass>` is the Solidity pass-on-zero pattern while `CALLVALUE; PUSH <revert>; JUMPI`
+  is the Vyper/false-branch pass-on-zero pattern.
 
 ### 4.4 Call graph and internal helpers
 
@@ -371,9 +401,9 @@ source is dominated by the header):
 - Do not merge a shared helper's state effects into every caller's body directly: keep the helper
   as a function with parameters and returned stack values so per-function mutability and storage
   summaries remain accurate.
-- Unreachable blocks from all entrypoints are kept in a separate `dead_blocks` list (the static
-  `reachable_from`/`unreachable_blocks` helpers are the basis) rather than silently discarded, so
-  crafted/hidden code is visible for review.
+- Unreachable blocks from all entrypoints are kept in a separate `dead_blocks` list rather than
+  silently discarded, so crafted/hidden code is visible for review. `ControlFlowGraph::reachable_from`
+  exists today; an additive `unreachable_blocks` helper is a prerequisite from Section 6.4 task 1.
 
 ## 5. ABI, memory, and storage type propagation
 
@@ -421,23 +451,37 @@ type propagation must preserve both compiler layouts:
   `KECCAK256(0x00, 0x40)` with `mem[0x20] = base_slot`; stage 3 generalizes this to any constant
   scratch offset `off` and any base-slot expression, including inherited/namespaced bases.
 - **Vyper:** `keccak256(slot || key)` — the base slot is at the lower offset and the key at
-  `offset + 0x20`. Both orders are recognized by comparing which memory word is a constant base
-  slot and which is the dynamic key.
-- Nested mappings are `keccak256(inner_key || keccak256(outer_key || slot))`; model each
-  `MappingSlot { base_slot, key }` as a node in a slot-expression DAG so nested structures do not
+  `offset + 0x20`. Stage-3 recognition must accept both word orders at any constant scratch offset
+  by comparing which memory word is a constant base slot and which is the dynamic key (current
+  `ir.rs` only recognizes the Solidity order at `0x00`/`0x20`).
+- Nested mappings hash the key together with the previous slot at each level. Solidity is
+  `keccak256(key_i || slot_{i-1})`; Vyper is `keccak256(slot_{i-1} || key_i)`. Model each hash as
+  a `MappingSlot { base_slot, key }` node in a slot-expression DAG so nested structures do not
   collapse to `Unknown`.
+- **Vyper arrays (`DynArray` / static arrays):** Vyper uses linear storage slots, not Solidity's
+  keccak-addressed dynamic arrays: `DynArray[T, N]` stores its length at the base slot and its
+  elements contiguously at `base + 1 + i * stride` (bounded by declared max length `N`), while
+  static `T[N]` uses `base + i * stride`. Do not apply Solidity's `keccak256(slot)` element-base
+  rule to Vyper arrays; a mapping nested inside an array element hashes against the element's
+  linear slot.
 - Struct fields inside mappings/arrays are `ADD(keccak256(...), field_offset)` or
   `ADD(namespace_base, field_offset)`; `ir::record_slot` already inspects `BinOp { op: "ADD" }`
   for `MappingSlot` children. Extend this to 32-byte constant bases.
 - **ERC-7201 namespaced storage:** the base slot is a 32-byte constant computed as
   `keccak256(abi.encode(uint256(keccak256("namespace.id")) - 1)) & ~bytes32(uint256(0xff))`.
   Compiled code pushes it with `PUSH32` (a full 32-byte `SymExpr::Const`, not `ConstU64`), then
-  adds field offsets. Record these in a dedicated `erc7201_slots` list (or a typed namespace model)
-  distinct from ordinary small flat slots, and do not mistake a 32-byte hash constant for a
-  `bytes32` literal argument.
+  adds field offsets. Current `ir::record_slot` records a direct full-word `Const` as an ordinary
+  flat slot (`is_mapping = false`) and ignores `ADD(full_word_const, offset)`; Stage 3 must add a
+  dedicated `erc7201_slots` list (or typed namespace model) and follow the `ADD` chain distinct
+  from ordinary small flat slots, without mistaking a 32-byte hash constant for a `bytes32`
+  literal argument.
 - **Transient storage:** `TLOAD 0x5c` / `TSTORE 0x5d` use the same slot expressions as storage;
   keep a separate transient slot namespace in the type model so they are never merged with
-  persistent `SLOAD`/`SSTORE` slots.
+  persistent `SLOAD`/`SSTORE` slots. Current `ir.rs` represents `TLOAD` as `SymExpr::TLoad` and
+  drops `TSTORE` values without calling `record_slot`, so transient accesses currently do not
+  appear in either persistent or transient summaries; Stage 3 adds the transient namespace and a
+  distinct summary/counter. Vyper `@nonreentrant` used persistent storage slots in 0.2/0.3 and can
+  use `TLOAD`/`TSTORE` in 0.4.x on Cancun targets — distinguish both lock layouts.
 - **Storage types:** lift every `SLOAD` consumer through the type lattice (Section 5.3); packed
   struct slots require bitfield extraction (`SHR`/`AND`/`SIGNEXTEND` with known masks) to recover
   field widths and offsets. Keep an `unknown` type rather than guessing when the mask is dynamic.
@@ -447,20 +491,28 @@ type propagation must preserve both compiler layouts:
 Use a finite, deterministic lattice with explicit widening:
 
 ```text
-Unknown < Bytes32/Word < (UInt(256), Int(256), Bool, Address, BytesN, Array/Struct/Mapping)
+bottom = Unknown
+concrete types = {UInt(n), Int(n), Bool, Address, BytesN, Array/Struct/Mapping}
+top / fallback = Word (any 256-bit value; Bytes32 is Word)
 ```
+
+`join(a, b)` is the least upper bound (commutative and associative): `join(Unknown, t) = t` when
+`t` is a known type; identical types stay unchanged; `UInt(n)`/`UInt(m) -> UInt(max(n,m))`;
+`Int(n)`/`Int(m) -> Int(max(n,m))`; otherwise widen to `Word` (or `Unknown` only when both sides
+are `Unknown`).
 
 Inference rules (sound, monotone):
 
-- `CALLER`, `ORIGIN`, `ADDRESS`, `COINBASE`, `EXTCODESIZE`/`EXTCODEHASH` return addresses/hashes
-  as appropriate; `TIMESTAMP`, `NUMBER`, `CHAINID`, `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE` are
-  `uint256`; `CALLVALUE` is `uint256`; `CALLDATASIZE`, `CODESIZE`, `RETURNDATASIZE`, `MSIZE`, `GAS`
-  are `uint256`; `BALANCE`/`SELFBALANCE` are `uint256`.
+- `CALLER`, `ORIGIN`, `ADDRESS`, `COINBASE` are `address`; `EXTCODEHASH` is `bytes32`;
+  `EXTCODESIZE`, `TIMESTAMP`, `NUMBER`, `CHAINID`, `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE`,
+  `CALLVALUE`, `CALLDATASIZE`, `CODESIZE`, `RETURNDATASIZE`, `MSIZE`, `GAS`, `BALANCE`, and
+  `SELFBALANCE` are `uint256`.
 - `ISZERO`, comparisons (`EQ`, `LT`, `GT`, `SLT`, `SGT`), and their `UnaryOp`/`BinOp` forms yield
   `bool`; `AND`/`OR`/`XOR` on a `bool` keep `bool`; `NOT` of `bool` is `bool` when masked.
-- Masking with `AND (2^160 - 1)` or `SHR 96` on a 256-bit word fed by calldata/storage yields
-  `address`; `AND 0xff` / `AND 1` after `ISZERO` yields `bool`/`uint8` as appropriate; `SHR 224`
-  yields selector/`bytes4`; `BYTE` yields `uint8`.
+- Masking with `AND (2^160 - 1)` yields `address` from a low-aligned word; `SHR 96` yields
+  `address` only when the address occupies the upper 160 bits (verify against the consumer mask).
+  `AND 0xff` / `AND 1` after `ISZERO` yields `bool`/`uint8` as appropriate; `SHR 224` yields
+  selector/`bytes4` for a calldata word; `BYTE` yields `uint8`.
 - `SLOAD`/`TLOAD` results start as `Word`; refine from consumers: `AND 0xff...` -> `address`,
   `SHR`/`SIGNEXTEND` -> packed fields, `SLT`/`SGT` -> signed int, `ISZERO` in require context ->
   bool, comparison with address mask -> address. `MLOAD` in ABI return/tuple context inherits the
@@ -468,8 +520,8 @@ Inference rules (sound, monotone):
 - `MappingSlot` base values are `uint256` keys; key type comes from the argument/callee/expression
   type (commonly `address`, `uint256`, `bytes32`). Struct fields are typed per offset; do not merge
   two fields with different observed types into one unified type unless a phi forces widening.
-- Phis join types with `join(t1, t2)`: identical -> `t1`; `UInt(n)` with `UInt(m)` -> `UInt(max)`;
-  `Bool` with `Bool` -> `Bool`; otherwise widen to `Word` (or `Unknown` if one side is `Unknown`).
+- Phis join types with the lattice `join(t1, t2)` above; `join(Unknown, concrete) = concrete` so
+  a single typed path is not discarded, while conflicting concrete types widen to `Word`.
 - The `types` section stores the lattice result plus evidence (source operand, mask/offset) so
   reviewers can audit every recovered type and so `emit` remains deterministic.
 
@@ -478,7 +530,7 @@ Inference rules (sound, monotone):
 Extract revert selectors during SSA lifting from memory words written before `REVERT`:
 
 - legacy left-aligned `SHL(224, PUSH1..4 selector)` (for example `PUSH4 0x08c379a0; PUSH1 0xe0;
-  SHL; MSTORE`),
+  SHL; PUSH1 0x00; MSTORE`),
 - via-ir right-padded `PUSH32 <selector || 28 zero bytes>` stored via `MSTORE`,
 - fallback to the ABI scratch word at memory offset 0 when the revert offset/size is symbolic
   (this mirrors the planned `ir::errors` strategy); ignore the zero selector.
@@ -521,8 +573,8 @@ original runtime bytecode for all deterministic fuzz inputs in the tested enviro
      `vm.deal` for caller/value, and `vm.expectRevert`/try-call asserts for status and return data.
      Foundry fuzz runs are seeded deterministically (`--fuzz-seed`, fixed seed list) and run only
      offline in local/CI jobs.
-3. **Input generation:** deterministic xorshift-style PRNG (like the adversarial stress suite, fixed
-   seeds) over reconstructed ABI signatures:
+3. **Input generation:** deterministic xorshift-style PRNG with fixed seeds over reconstructed ABI
+   signatures:
    - per selector: zero/max/boundary words (`0`, `1`, `2^255`, `2^256-1`, `2^160-1`, `0xdead...`),
      valid/invalid `address` masks, `bool` values, `uintN`/`intN` bounds, `bytesN` lengths,
    - dynamic types: offsets pointing inside/outside calldata, lengths `0, 1, 31, 32, 33, 0xff`,
@@ -561,7 +613,7 @@ without shared-file collisions. Ordering is dependency order; split each into it
 owner stream as indicated.
 
 1. **Stage-3 CFG dominators, frontiers, and loop summaries** (`re-core`; owned paths:
-   `crates/evm-re/src/cfg.rs`, `crates/evm-re/tests/fixtures/cfa/**` or `crates/evm-re/tests/fixtures/harness/**`).
+   `crates/evm-re/src/cfg.rs`, `crates/evm-re/tests/fixtures/harness/**`).
    Add `predecessors`, `reverse_postorder`, Cooper–Harvey–Kennedy `immediate_dominators`,
    `dominates`, dominance frontiers, `natural_loops`, and `unreachable_blocks`; add fixtures for
    diamonds, loops, unreachable blocks, and malformed bytecode. Done when existing CFG behavior is
@@ -570,7 +622,8 @@ owner stream as indicated.
    `crates/evm-re/src/passes/ssa/**`, additive `crates/evm-re/src/ir/**` if needed,
    `crates/evm-re/tests/fixtures/passes/ssa-*.toml`). Implement the block transfer, context
    keying for stack heights and return PCs, phi insertion via dominance frontiers, `DUP`/`SWAP`
-   elimination, and `sections["ssa"]` with diagnostics and exploration caps. Done when fixture
+   elimination, and `sections["ssa"]` with diagnostics, node/arena/depth/memory caps, and
+   per-`entry_pc` memoization. Done when fixture
    assertions cover straight-line arithmetic, branches, loops, Solidity/Vyper returns, and
    malformed/truncated inputs with zero panics.
 3. **Resolved-CFG structuring and revert-guard lifting (`structure`)** (`re-flow`; owned paths:
@@ -607,17 +660,49 @@ owner stream as indicated.
 
 ## 7. Failure modes, bounds, and diagnostics
 
-- **No panics:** every pass returns structured errors/diagnostics; file/observation of malformed
-  bytecode must be total (`crates/evm-re/tests/adversarial_bytecode.rs` style invariants).
-- **Explicit caps:** state exploration (`MAX_STATES_TOTAL = 24_000`, `MAX_VISITS_PER_KEY = 3` in
-  `cfa.rs`), stack truncation at 128 tracked values, scratch memory guard `o <= 0x4000`, CFG
-  traversal cap, and metadata CBOR limits (`MAX_CBOR_LEN = 1024`, CBOR nesting depth 16, bounded
-  Vyper trailing immutable scan) are all surfaced through diagnostics when hit; partial output is
-  retained with a cap diagnostic rather than silently claimed complete.
-- **Memoization:** per-entry reachability and SSA results must be memoized by `entry_pc` (and
-  context key) so dispatchers with many selectors sharing a `body_pc` do not trigger quadratic
-  RC-CFA work; the adversarial shared-`body_pc` reproducer in the stress suite is the guard for
-  this.
+- **No panics:** every pass returns structured errors/diagnostics; handling of malformed bytecode
+  must be total. The adversarial invariant suite (`crates/evm-re/tests/adversarial_bytecode.rs`
+  once added; the tree currently has only the fixture-harness placeholder under
+  `crates/evm-re/tests/`) must cover every single-byte opcode, truncated `PUSH2..PUSH32` prefixes,
+  repeated opcode floods, deep CBOR, `u64::MAX` lengths, `0x5b` in `PUSH`, and deep symbolic chains.
+- **Explicit Stage 1+2 caps (current):** `cfa.rs` bounds state exploration
+  (`MAX_STATES_TOTAL = 24_000`, `MAX_VISITS_PER_KEY = 3`, `MAX_CALL_STRING = 8`,
+  `MAX_MEM_RETS = 4`), truncates tracked stacks at 128 entries, and guards `MSTORE` keys at
+  `o <= 0x4000` (clearing `const_mem` on unknown-offset writes); `selector.rs` stops the dispatcher
+  walk when `visited_dispatch.len() > 2048`; `cfg.rs` takes a `max_blocks` traversal cap; and
+  `metadata.rs` bounds trailing `cbor_len` to `4..=1024`, top-level map length to `1..=16`, and the
+  32-byte-step Vyper post-CBOR scan to `min(2048, len.saturating_sub(8))`. All caps must be
+  surfaced through diagnostics when hit; partial output is retained with a cap diagnostic rather
+  than silently claimed complete. (CBOR nesting depth 16, non-canonical CBOR rejection, and
+  non-aligned Vyper trailer scans are not yet implemented in `metadata.rs`; they are required
+  hardening, not existing behavior.)
+- **Expression-tree depth + total node-arena limits (mandatory):** current `ir.rs` `DUP` clones
+  recursive `Box<SymExpr>` trees and every binary op wraps a new node, so repeated `DUP1; ADD` can
+  double the tree size per step (exponential time/memory OOM), while a long linear chain can
+  overflow the call stack in recursive `format_short()`, `Drop`, or serialization. Stage-3 SSA
+  must hash-cons or arena-allocate values with sharing, and enforce a deterministic total node
+  arena limit (for example `MAX_ARENA_NODES` per function) and maximum expression depth (for
+  example `MAX_EXPR_DEPTH = 256`). Exceeding either widens the affected value to `Unknown` and
+  records a cap diagnostic; never clone an unshared expression DAG per stack entry, and traverse
+  iteratively.
+- **Copy-on-write / bounded symbolic memory (mandatory):** current `cfa.rs` clones
+  `AbsState { stack, const_mem, ... }` along every CFG edge and `ir.rs` keeps an unbounded
+  `BTreeMap<u64, SymExpr>`, so a 24 KiB block with many distinct `MSTORE`/`MLOAD` offsets or
+  symbolic writes that copy `const_mem` causes quadratic memory/time. Stage-3 CFA/SSA lifting must
+  use a persistent/copy-on-write memory state (for example `Arc`/`Rc` map with structural sharing,
+  or a delta/version chain) and cap tracked memory cells/offsets (bounded window plus explicit
+  invalidation on unknown-offset writes, widening to `Unknown` with a diagnostic). Do not clone a
+  full memory map per successor or per instruction.
+- **Per-`entry_pc` memoization of return-continuation CFA (mandatory):**
+  `selector::analyze_dispatch_and_events` calls `infer_function_mutability` (and therefore
+  `CfaResult::reachable_from_context_sensitive`) once per recovered selector, even when many
+  selectors share the same `entry_pc`/`body_pc`. A large dispatcher with thousands of selectors
+  targeting one shared `body_pc` repeats identical work `N_selectors` times (quadratic
+  shared-`body_pc` dispatcher DoS). Memoize `reachable_from_context_sensitive` by `entry_pc` in
+  `selector.rs` (`BTreeMap<usize, (BTreeSet<usize>, bool)>`) and cache SSA, dominance-frontier, and
+  natural-loop results per unique `entry_pc` in Stage-3 passes; never recompute per selector or
+  per context-equivalent `body_pc`. Keep `run_rc_cfa`'s exploration caps and propagate
+  `hit_state_cap` into `DispatchAnalysis`/diagnostics so capped runs are visible.
 - **Determinism:** all pass outputs are ordered maps/sets, serialized deterministically, and
   fingerprint-stable. No local paths, usernames, hostnames, secret data, or network access in
   analysis or fixtures.
@@ -639,5 +724,6 @@ The Stage-3 milestone is complete when, on the integrated branch:
   contracts, with every known divergence recorded as an explicit diagnostic/fixture rather than a
   suppressed pass;
 - adversarial tests (deep CBOR, `u64::MAX` lengths, `0x5b` in PUSH immediates, truncated EOF
-  `PUSH`, shared `body_pc` fanout, deep symbolic chains) complete under bounded resources with no
-  panics and no quadratic blowups.
+  `PUSH`, shared `body_pc` fanout, `DUP1; ADD` exponential chains, 24 KiB memory-map floods, and
+  deep symbolic chains) complete under bounded resources (node-arena, expression-depth, and
+  memory-cell caps with diagnostics) with no panics and no quadratic/exponential blowups.
