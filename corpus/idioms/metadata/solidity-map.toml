@@ -1,0 +1,5 @@
+id = "metadata/solidity-map"
+kind = "idiom"
+status = "handled"
+description = "A ten-byte CBOR map after STOP encodes solc 0.8.20 as three bytes."
+bytecode = "0x00a164736f6c6343000814000a"

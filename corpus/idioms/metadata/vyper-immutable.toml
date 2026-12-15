@@ -1,0 +1,5 @@
+id = "metadata/vyper-immutable"
+kind = "idiom"
+status = "handled"
+description = "One immutable word follows Vyper 0.3.10 CBOR. Stripping both leaves two executable bytes."
+bytecode = "0x00008300030a00041111111111111111111111111111111111111111111111111111111111111111"

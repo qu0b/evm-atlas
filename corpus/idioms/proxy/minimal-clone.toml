@@ -1,0 +1,5 @@
+id = "proxy/minimal-clone"
+kind = "idiom"
+status = "handled"
+description = "The EIP-1167 minimal proxy embeds a fixed target in PUSH20 before GAS and DELEGATECALL."
+bytecode = "0x363d3d373d3d3d363d73bebebebebebebebebebebebebebebebebebebebe5af43d82803e903d91602b57fd5bf3"

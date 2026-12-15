@@ -1,0 +1,5 @@
+id = "mutability/constant-getter"
+kind = "failure"
+status = "observed"
+description = "A constant or immutable getter declared view can return an embedded value without SLOAD. The analyzer infers pure."
+bytecode = "0x5f3560e01c80631122334414601057005b34156019575f5ffd5b602a5f5260205ff3"

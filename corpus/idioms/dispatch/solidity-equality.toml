@@ -1,0 +1,5 @@
+id = "dispatch/solidity-equality"
+kind = "idiom"
+status = "handled"
+description = "SHR extracts the selector. EQ branches to PC 16 for 0x11223344."
+bytecode = "0x5f3560e01c80631122334414601057005b00"

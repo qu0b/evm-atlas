@@ -1,0 +1,5 @@
+id = "metadata/vyper-array"
+kind = "idiom"
+status = "handled"
+description = "The three integers in a top-level CBOR array identify Vyper 0.2.4."
+bytecode = "0x00830002040004"
