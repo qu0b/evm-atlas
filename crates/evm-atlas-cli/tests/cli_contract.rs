@@ -134,6 +134,29 @@ fn invalid_hex_is_an_item_error() {
 }
 
 #[test]
+fn at_path_errors_distinguish_io_from_bad_hex() {
+    let dir = std::env::temp_dir().join(format!("evm-atlas-at-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_hex = dir.join("bad.hex");
+    std::fs::write(&bad_hex, "0xzz").unwrap();
+    let cases = [
+        // Exists but cannot be read as a file.
+        (format!("@{}", dir.display()), ErrorCode::Io),
+        (
+            format!("@{}", dir.join("missing.hex").display()),
+            ErrorCode::Io,
+        ),
+        (format!("@{}", bad_hex.display()), ErrorCode::InvalidHex),
+    ];
+    let codes: Vec<_> = cases
+        .iter()
+        .map(|(arg, _)| errors(&ndjson(&["analyze", "--format", "ndjson", arg], "", 3))[0].code)
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(codes, cases.map(|(_, code)| code));
+}
+
+#[test]
 fn input_stream_keeps_going_after_item_errors() {
     let stdin = format!("{TOTAL_SUPPLY}\n\n  not-hex  \n0x00\n");
     let records = ndjson(

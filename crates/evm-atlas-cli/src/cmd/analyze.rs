@@ -49,9 +49,9 @@ pub fn run(args: Args) -> Result<ExitCode> {
     let mut stream = Stream::start(std::io::stdout().lock(), "analyze")?;
     match (&args.bytecode, args.input.as_deref()) {
         (Some(arg), _) => {
-            let record = match load_bytecode_arg(arg) {
+            let record = match load_item(arg) {
                 Ok(bytes) => analyze_item(0, &bytes, &args.include),
-                Err(err) => item_error(0, input_error_code(arg), format!("{err:#}")),
+                Err((code, message)) => item_error(0, code, message),
             };
             stream.emit(record)?;
         }
@@ -103,12 +103,20 @@ fn fail(
     Ok(stream.finish()?)
 }
 
-/// A positional `@path` argument that cannot be read is an I/O error; anything else is bad hex.
-fn input_error_code(arg: &str) -> ErrorCode {
-    match arg.strip_prefix('@') {
-        Some(path) if std::fs::metadata(path).is_err() => ErrorCode::Io,
-        _ => ErrorCode::InvalidHex,
-    }
+/// Loads a positional hex or `@path` argument. Failing to read the file (missing, a directory,
+/// no permission) is an I/O error; anything that reads but does not decode is bad hex.
+fn load_item(arg: &str) -> Result<Vec<u8>, (ErrorCode, String)> {
+    let hex = match arg.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|err| (ErrorCode::Io, format!("failed to read {path}: {err}")))?,
+        None => arg.to_owned(),
+    };
+    decode_hex_bytecode(&hex).map_err(|err| {
+        (
+            ErrorCode::InvalidHex,
+            format!("invalid hex bytecode: {err}"),
+        )
+    })
 }
 
 fn item_error(index: u64, code: ErrorCode, message: String) -> Record {
