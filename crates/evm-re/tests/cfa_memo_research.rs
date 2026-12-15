@@ -17,30 +17,46 @@ use evm_re::disasm::{Instruction, disassemble};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-/// Cached result of `CfaResult::reachable_from_context_sensitive` for one `entry_pc`.
-#[derive(Debug, Clone)]
-struct ReachableCacheEntry {
+/// Maximum number of memoized reachability entries retained per cache instance.
+///
+/// Each cached value may contain up to `max_states` block PCs, so bounding the entry count
+/// bounds peak memory even when an adversarial contract supplies thousands of distinct
+/// `entry_pc` values with a 0% hit rate.
+const MAX_REACHABLE_CACHE_ENTRIES: usize = 256;
+
+/// Complete key for a memoized `CfaResult::reachable_from_context_sensitive` query.
+///
+/// `insns` and `cfg` are fixed for the lifetime of a `MemoizedCfaCache`, so the only remaining
+/// inputs are `entry_pc` and the state budget `max_states`. Keying by both prevents a changed
+/// exploration budget from observing a stale cached result (or repeatedly clobbering one slot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReachableCacheKey {
+    entry_pc: usize,
     max_states: usize,
-    value: (BTreeSet<usize>, bool),
 }
 
-/// Deterministic per-`entry_pc` memoization wrapper around `evm_re::cfa` queries.
+type ReachabilityResult = (BTreeSet<usize>, bool);
+
+/// Deterministic per-query memoization wrapper around `evm_re::cfa` APIs.
 ///
 /// `run_rc_cfa` is executed once at construction so per-selector dominating-`CALLVALUE` guard
 /// checks remain an O(log n) `BTreeSet` lookup, while the expensive context-sensitive
-/// reachability query is memoized in a `BTreeMap<usize, _>` keyed by `entry_pc`.
+/// reachability query is memoized in a `BTreeMap` keyed by `(entry_pc, max_states)`. The cache
+/// is deterministically bounded to `MAX_REACHABLE_CACHE_ENTRIES` entries by evicting the lowest
+/// key on overflow so untrusted bytecode cannot grow memory without bound.
 #[derive(Debug)]
 struct MemoizedCfaCache<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     cfa: CfaResult,
-    reachable: BTreeMap<usize, ReachableCacheEntry>,
+    reachable: BTreeMap<ReachableCacheKey, ReachabilityResult>,
     hits: usize,
     misses: usize,
+    evictions: usize,
 }
 
 impl<'a> MemoizedCfaCache<'a> {
-    /// Run the single global `run_rc_cfa` pass and initialize an empty per-entry cache.
+    /// Run the single global `run_rc_cfa` pass and initialize an empty per-query cache.
     fn new(insns: &'a [Instruction], cfg: &'a ControlFlowGraph, extra_roots: &[usize]) -> Self {
         Self {
             insns,
@@ -49,34 +65,40 @@ impl<'a> MemoizedCfaCache<'a> {
             reachable: BTreeMap::new(),
             hits: 0,
             misses: 0,
+            evictions: 0,
         }
     }
 
     /// Memoized `CfaResult::reachable_from_context_sensitive`.
     ///
-    /// Results are keyed by `entry_pc`. If a caller requests a different `max_states` bound for
-    /// the same `entry_pc`, the entry is recomputed and counted as a miss so correctness never
-    /// depends on a fixed exploration cap.
+    /// The cache key includes both `entry_pc` and `max_states`, matching every variable input of
+    /// the underlying query for this fixed bytecode/CFG pair. Cache hits return the exact stored
+    /// `(BTreeSet<usize>, bool)` value produced by the uncached API.
     fn reachable_from_context_sensitive(
         &mut self,
         entry_pc: usize,
         max_states: usize,
-    ) -> &(BTreeSet<usize>, bool) {
-        let is_hit = self
-            .reachable
-            .get(&entry_pc)
-            .is_some_and(|entry| entry.max_states == max_states);
-        if is_hit {
+    ) -> &ReachabilityResult {
+        let key = ReachableCacheKey {
+            entry_pc,
+            max_states,
+        };
+        if self.reachable.contains_key(&key) {
             self.hits += 1;
-            return &self.reachable[&entry_pc].value;
+            return &self.reachable[&key];
         }
 
         self.misses += 1;
         let value =
             CfaResult::reachable_from_context_sensitive(self.insns, self.cfg, entry_pc, max_states);
-        self.reachable
-            .insert(entry_pc, ReachableCacheEntry { max_states, value });
-        &self.reachable[&entry_pc].value
+        if self.reachable.len() >= MAX_REACHABLE_CACHE_ENTRIES
+            && let Some(evicted_key) = self.reachable.keys().next().copied()
+        {
+            self.reachable.remove(&evicted_key);
+            self.evictions += 1;
+        }
+        self.reachable.insert(key, value);
+        &self.reachable[&key]
     }
 
     /// Cached dominating `CALLVALUE == 0` guard check from the single global `CfaResult`.
@@ -94,6 +116,21 @@ impl<'a> MemoizedCfaCache<'a> {
 
     fn misses(&self) -> usize {
         self.misses
+    }
+
+    fn cached_entry_count(&self) -> usize {
+        self.reachable.len()
+    }
+
+    fn cached_block_count(&self) -> usize {
+        self.reachable
+            .values()
+            .map(|(blocks, _)| blocks.len())
+            .sum()
+    }
+
+    fn eviction_count(&self) -> usize {
+        self.evictions
     }
 }
 
@@ -152,8 +189,8 @@ impl Asm {
         self
     }
 
-    fn finish(mut self) -> Vec<u8> {
-        for (pos, label) in self.fixups {
+    fn finish_with_labels(mut self) -> (Vec<u8>, BTreeMap<String, usize>) {
+        for (pos, label) in std::mem::take(&mut self.fixups) {
             let target = *self
                 .labels
                 .get(&label)
@@ -162,7 +199,11 @@ impl Asm {
             self.code[pos] = (address >> 8) as u8;
             self.code[pos + 1] = address as u8;
         }
-        self.code
+        (self.code, self.labels)
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.finish_with_labels().0
     }
 }
 
@@ -569,6 +610,197 @@ fn build_corpus() -> Vec<(String, Vec<u8>)> {
     corpus
 }
 
+/// Build `target_count` isolated `JUMPDEST; STOP` pairs: every even byte offset is an
+/// independent `entry_pc` whose context-sensitive reachability is `{entry_pc}`.
+fn isolated_target_dispatcher(target_count: usize) -> (Vec<u8>, Vec<usize>) {
+    let mut code = Vec::with_capacity(target_count * 2);
+    let mut targets = Vec::with_capacity(target_count);
+    for _ in 0..target_count {
+        targets.push(code.len());
+        code.extend_from_slice(&[0x5b, 0x00]);
+    }
+    (code, targets)
+}
+
+/// Exact 24 KiB flood contract with 8,192 distinct isolated JUMPDEST entry targets, padded by
+/// immediate-data-only PUSH instructions so padding adds no extra queryable blocks.
+fn flood_24kb_dispatcher() -> (Vec<u8>, Vec<usize>) {
+    const TARGET_LEN: usize = 24_576;
+    const TARGET_COUNT: usize = 8_192;
+    let (mut code, targets) = isolated_target_dispatcher(TARGET_COUNT);
+    while code.len() < TARGET_LEN {
+        let remaining = TARGET_LEN - code.len();
+        if remaining >= 33 {
+            code.push(0x7f);
+            code.extend_from_slice(&[0xaa; 32]);
+        } else {
+            assert!(remaining >= 2, "padding remainder must fit PUSH1..PUSH31");
+            code.push(0x60 + (remaining as u8 - 2));
+            code.extend(std::iter::repeat_n(0xbb, remaining - 1));
+        }
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    (code, targets)
+}
+
+/// Multiple selectors calling one internal helper through distinct stack return PCs.
+fn build_multicaller_stack_helper(selector_count: usize) -> (Vec<u8>, BTreeMap<String, usize>) {
+    let mut asm = Asm::new();
+    emit_solidity_prologue(&mut asm, "fallback");
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        asm.raw(&[0x80])
+            .push4(selector_for(i, 111))
+            .op(0x14)
+            .push_label(&body)
+            .op(0x57);
+    }
+    asm.push_label("fallback").op(0x56);
+
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        let ret = format!("ret_{i}");
+        asm.label(&body);
+        asm.push_label(&ret).push_label("shared_helper").op(0x56);
+        asm.label(&ret);
+        if i.is_multiple_of(2) {
+            asm.push32(topic_for(i + 400)).raw(&[0x5f, 0x5f, 0xa1]);
+        }
+        if i.is_multiple_of(3) {
+            asm.raw(&[0x5f, 0x35, 0x5f, 0x55]);
+        } else {
+            asm.raw(&[0x5f, 0x54, 0x50]);
+        }
+        asm.op(0x00);
+    }
+
+    asm.label("shared_helper");
+    asm.raw(&[0x5f, 0x54, 0x50, 0x56]);
+    asm.label("fallback");
+    asm.raw(&[0x5f, 0x5f, 0xfd]);
+    asm.finish_with_labels()
+}
+
+/// Diamond CFG using two nested static-memory (`MSTORE`/`MLOAD`) return slots so a shared
+/// helper pair returns to many distinct caller continuations without cross-function bleeding.
+fn build_diamond_const_mem_router(selector_count: usize) -> (Vec<u8>, BTreeMap<String, usize>) {
+    let mut asm = Asm::new();
+    emit_solidity_prologue(&mut asm, "fallback");
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        asm.raw(&[0x80])
+            .push4(selector_for(i, 121))
+            .op(0x14)
+            .push_label(&body)
+            .op(0x57);
+    }
+    asm.push_label("fallback").op(0x56);
+
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        let ret = format!("ret_{i}");
+        asm.label(&body);
+        asm.push_label(&ret)
+            .push1(0x00)
+            .op(0x52)
+            .push_label("helper_outer")
+            .op(0x56);
+        asm.label(&ret);
+        asm.push32(topic_for(i + 500)).raw(&[0x5f, 0x5f, 0xa1]);
+        if i.is_multiple_of(2) {
+            asm.raw(&[0x5f, 0x54, 0x50]);
+        } else {
+            asm.raw(&[0x5f, 0x35, 0x5f, 0x55]);
+        }
+        asm.op(0x00);
+    }
+
+    asm.label("helper_outer");
+    asm.push_label("helper_inner_ret")
+        .push1(0x20)
+        .op(0x52)
+        .push_label("helper_inner")
+        .op(0x56);
+    asm.label("helper_inner_ret");
+    asm.raw(&[0x60, 0x00, 0x51, 0x56]);
+    asm.label("helper_inner");
+    asm.raw(&[0x60, 0x20, 0x51, 0x56]);
+    asm.label("fallback");
+    asm.raw(&[0x5f, 0x5f, 0xfd]);
+    asm.finish_with_labels()
+}
+
+/// Mutually recursive helpers (`mut_a <-> mut_b`) with symbolic CALLVALUE base cases.
+fn build_mutually_recursive_helpers(selector_count: usize) -> (Vec<u8>, BTreeMap<String, usize>) {
+    let mut asm = Asm::new();
+    emit_solidity_prologue(&mut asm, "fallback");
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        asm.raw(&[0x80])
+            .push4(selector_for(i, 131))
+            .op(0x14)
+            .push_label(&body)
+            .op(0x57);
+    }
+    asm.push_label("fallback").op(0x56);
+
+    for i in 0..selector_count {
+        let body = format!("body_{i}");
+        let ret = format!("ret_{i}");
+        asm.label(&body);
+        asm.push_label(&ret).push_label("mut_a").op(0x56);
+        asm.label(&ret);
+        asm.push32(topic_for(i + 600))
+            .raw(&[0x5f, 0x5f, 0xa1, 0x00]);
+    }
+
+    asm.label("mut_a");
+    asm.raw(&[0x34, 0x15]).push_label("mut_a_base").op(0x57);
+    asm.label("mut_a_recurse");
+    asm.push_label("mut_a_ret").push_label("mut_b").op(0x56);
+    asm.label("mut_a_ret");
+    asm.op(0x56);
+    asm.label("mut_a_base");
+    asm.op(0x56);
+
+    asm.label("mut_b");
+    asm.raw(&[0x34, 0x15]).push_label("mut_b_base").op(0x57);
+    asm.label("mut_b_recurse");
+    asm.push_label("mut_b_ret").push_label("mut_a").op(0x56);
+    asm.label("mut_b_ret");
+    asm.op(0x56);
+    asm.label("mut_b_base");
+    asm.op(0x56);
+
+    asm.label("fallback");
+    asm.raw(&[0x5f, 0x5f, 0xfd]);
+    asm.finish_with_labels()
+}
+
+fn next_rand(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
+}
+
+fn rand_index(state: &mut u64, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (next_rand(state) as usize) % len
+    }
+}
+
+fn shuffle_in_place<T>(values: &mut [T], state: &mut u64) {
+    for i in (1..values.len()).rev() {
+        let j = rand_index(state, i + 1);
+        values.swap(i, j);
+    }
+}
+
 fn assert_cfa_equivalent(label: &str, actual: &CfaResult, expected: &CfaResult) {
     assert_eq!(
         actual.resolved_dynamic_edges, expected.resolved_dynamic_edges,
@@ -900,5 +1132,534 @@ fn adversarial_24kb_ten_target_fanout_benchmark() {
         hit_rate,
         elapsed.as_secs_f64() * 1_000.0,
         total_blocks
+    );
+}
+
+#[test]
+fn shuffled_query_order_matches_uncached_and_repeated_runs() {
+    let cases = vec![
+        ("solidity-shuffled", build_solidity_dispatcher(8, 6)),
+        ("shared-shuffled", build_shared_handler_router(7, 8)),
+        ("diamond-shuffled", build_diamond_router(8, 7)),
+        ("internal-shuffled", build_internal_callvalue_contract(6, 7)),
+        ("vyper-shuffled", build_vyper_dispatcher(7, 6)),
+        ("cyclic-shuffled", build_cyclic_cfg_contract(7, 6)),
+    ];
+
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    for (name, code) in cases {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let mut extra_roots: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+
+        let uncached_cfa = run_rc_cfa(&insns, &cfg, &extra_roots);
+        let repeated_cfa = run_rc_cfa(&insns, &cfg, &extra_roots);
+        assert_cfa_equivalent(
+            &format!("{name} repeated run"),
+            &repeated_cfa,
+            &uncached_cfa,
+        );
+
+        let mut entry_pcs: Vec<usize> = cfg.blocks.keys().copied().collect();
+        entry_pcs.push(usize::MAX);
+        entry_pcs.push(code.len());
+        entry_pcs.push(code.len() + 3);
+
+        let bounds = [0usize, 1, 7, 64, 2_048];
+        let mut queries = Vec::new();
+        for (idx, &pc) in entry_pcs.iter().enumerate() {
+            queries.push((pc, bounds[idx % bounds.len()]));
+            queries.push((pc, 2_048));
+        }
+
+        let mut baseline: Option<BTreeMap<(usize, usize), ReachabilityResult>> = None;
+        for round in 0..4 {
+            let mut shuffled = queries.clone();
+            if round > 0 {
+                shuffle_in_place(&mut shuffled, &mut seed);
+            }
+            let mut cache = MemoizedCfaCache::new(&insns, &cfg, &extra_roots);
+            assert_cfa_equivalent(name, cache.cfa(), &uncached_cfa);
+
+            let mut observed = BTreeMap::new();
+            for &(entry_pc, max_states) in &shuffled {
+                let expected =
+                    CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry_pc, max_states);
+                let actual = cache
+                    .reachable_from_context_sensitive(entry_pc, max_states)
+                    .clone();
+                assert_eq!(
+                    actual, expected,
+                    "{name}: round {round} entry_pc {entry_pc} max_states {max_states} differs"
+                );
+                if let Some(previous) = observed.insert((entry_pc, max_states), actual.clone()) {
+                    assert_eq!(
+                        previous, actual,
+                        "{name}: repeated duplicate query returned a different result"
+                    );
+                }
+                assert_eq!(
+                    cache.is_callvalue_guarded(entry_pc),
+                    uncached_cfa.callvalue_guarded_blocks.contains(&entry_pc),
+                    "{name}: guard lookup differs for entry_pc {entry_pc}"
+                );
+            }
+
+            if let Some(previous) = &baseline {
+                assert_eq!(
+                    &observed, previous,
+                    "{name}: shuffled query order changed cached results"
+                );
+            } else {
+                baseline = Some(observed);
+            }
+        }
+
+        // Shuffling extra roots must remain equivalent between cached and uncached run_rc_cfa.
+        shuffle_in_place(&mut extra_roots, &mut seed);
+        let uncached_shuffled = run_rc_cfa(&insns, &cfg, &extra_roots);
+        let cache_shuffled = MemoizedCfaCache::new(&insns, &cfg, &extra_roots);
+        assert_cfa_equivalent(
+            &format!("{name} shuffled extra roots"),
+            cache_shuffled.cfa(),
+            &uncached_shuffled,
+        );
+    }
+}
+
+#[test]
+fn shared_helper_distinct_return_pcs_isolated_per_caller() {
+    let selector_count = 9;
+    let (code, labels) = build_multicaller_stack_helper(selector_count);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let entry_pcs: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+    let uncached_cfa = run_rc_cfa(&insns, &cfg, &entry_pcs);
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &entry_pcs);
+    assert_cfa_equivalent("multicaller", cache.cfa(), &uncached_cfa);
+
+    let helper_pc = labels["shared_helper"];
+    let ret_pcs: Vec<usize> = (0..selector_count)
+        .map(|i| labels[&format!("ret_{i}")])
+        .collect();
+    assert_eq!(
+        ret_pcs.iter().copied().collect::<BTreeSet<_>>().len(),
+        selector_count,
+        "every caller must have a distinct return PC"
+    );
+
+    for i in 0..selector_count {
+        let body_pc = labels[&format!("body_{i}")];
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, body_pc, 2_048);
+        let (blocks, unresolved) = cache.reachable_from_context_sensitive(body_pc, 2_048);
+        assert_eq!(blocks, &expected.0, "caller {i} reachability differs");
+        assert_eq!(*unresolved, expected.1);
+        assert!(!*unresolved, "caller {i} has unresolved dynamic jumps");
+        assert!(blocks.contains(&body_pc));
+        assert!(blocks.contains(&helper_pc));
+        assert!(blocks.contains(&ret_pcs[i]));
+        for (j, &other_ret) in ret_pcs.iter().enumerate() {
+            if j != i {
+                assert!(
+                    !blocks.contains(&other_ret),
+                    "caller {i} bled into caller {j}'s return continuation"
+                );
+            }
+        }
+        assert_eq!(
+            cache.is_callvalue_guarded(body_pc),
+            uncached_cfa.callvalue_guarded_blocks.contains(&body_pc)
+        );
+    }
+
+    let expected_helper =
+        CfaResult::reachable_from_context_sensitive(&insns, &cfg, helper_pc, 2_048);
+    let (blocks, unresolved) = cache.reachable_from_context_sensitive(helper_pc, 2_048);
+    assert_eq!(blocks, &expected_helper.0);
+    assert_eq!(*unresolved, expected_helper.1);
+
+    for &pc in cfg.blocks.keys() {
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, pc, 2_048);
+        let actual = cache.reachable_from_context_sensitive(pc, 2_048);
+        assert_eq!(actual, &expected, "entry_pc {pc} differs");
+    }
+}
+
+#[test]
+fn diamond_const_mem_return_addresses_match_uncached() {
+    let selector_count = 7;
+    let (code, labels) = build_diamond_const_mem_router(selector_count);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let entry_pcs: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+    let uncached_cfa = run_rc_cfa(&insns, &cfg, &entry_pcs);
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &entry_pcs);
+    assert_cfa_equivalent("diamond-const-mem", cache.cfa(), &uncached_cfa);
+
+    let helper_outer = labels["helper_outer"];
+    let helper_inner = labels["helper_inner"];
+    let helper_inner_ret = labels["helper_inner_ret"];
+    let ret_pcs: Vec<usize> = (0..selector_count)
+        .map(|i| labels[&format!("ret_{i}")])
+        .collect();
+    assert_eq!(
+        ret_pcs.iter().copied().collect::<BTreeSet<_>>().len(),
+        selector_count
+    );
+
+    for i in 0..selector_count {
+        let body_pc = labels[&format!("body_{i}")];
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, body_pc, 2_048);
+        let (blocks, unresolved) = cache.reachable_from_context_sensitive(body_pc, 2_048);
+        assert_eq!(blocks, &expected.0, "diamond caller {i} differs");
+        assert_eq!(*unresolved, expected.1);
+        assert!(!*unresolved, "const_mem returns should resolve dynamically");
+        assert!(blocks.contains(&body_pc));
+        assert!(blocks.contains(&helper_outer));
+        assert!(blocks.contains(&helper_inner));
+        assert!(blocks.contains(&helper_inner_ret));
+        assert!(blocks.contains(&ret_pcs[i]));
+        for (j, &other_ret) in ret_pcs.iter().enumerate() {
+            if j != i {
+                assert!(
+                    !blocks.contains(&other_ret),
+                    "const_mem caller {i} bled into caller {j}"
+                );
+            }
+        }
+    }
+
+    // Helper entries queried directly with empty memory frames must also match uncached.
+    for &pc in cfg.blocks.keys() {
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, pc, 2_048);
+        let actual = cache.reachable_from_context_sensitive(pc, 2_048);
+        assert_eq!(actual, &expected, "diamond entry_pc {pc} differs");
+    }
+}
+
+#[test]
+fn mutually_recursive_helper_cycles_match_uncached_and_terminate() {
+    let selector_count = 5;
+    let (code, labels) = build_mutually_recursive_helpers(selector_count);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let mut query_pcs: Vec<usize> = cfg.blocks.keys().copied().collect();
+    query_pcs.extend(cfg.valid_jumpdests.iter().copied());
+    query_pcs.push(usize::MAX);
+    query_pcs.sort_unstable();
+    query_pcs.dedup();
+
+    let entry_pcs: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+    let uncached_cfa = run_rc_cfa(&insns, &cfg, &entry_pcs);
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &entry_pcs);
+    assert_cfa_equivalent("mutual-recursion", cache.cfa(), &uncached_cfa);
+
+    for &pc in &query_pcs {
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, pc, 2_048);
+        let actual = cache.reachable_from_context_sensitive(pc, 2_048);
+        assert_eq!(actual, &expected, "recursive entry_pc {pc} differs");
+        assert!(cache.cached_entry_count() <= MAX_REACHABLE_CACHE_ENTRIES);
+    }
+
+    let mut_a = labels["mut_a"];
+    let mut_b = labels["mut_b"];
+    let ret_pcs: Vec<usize> = (0..selector_count)
+        .map(|i| labels[&format!("ret_{i}")])
+        .collect();
+    for i in 0..selector_count {
+        let body_pc = labels[&format!("body_{i}")];
+        let (blocks, unresolved) = cache.reachable_from_context_sensitive(body_pc, 2_048);
+        assert!(!*unresolved, "recursive caller {i} left unresolved jumps");
+        assert!(blocks.contains(&body_pc));
+        assert!(blocks.contains(&mut_a));
+        assert!(blocks.contains(&mut_b));
+        assert!(blocks.contains(&ret_pcs[i]));
+        for (j, &other_ret) in ret_pcs.iter().enumerate() {
+            if j != i {
+                assert!(
+                    !blocks.contains(&other_ret),
+                    "recursive caller {i} bled into caller {j}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn non_jumpdest_out_of_bounds_and_malformed_entry_pcs_match_uncached() {
+    let malformed_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("zero-byte", Vec::new()),
+        ("invalid-opcode-only", vec![0xfe]),
+        ("unknown-opcode-and-truncated-push", vec![0x0c, 0x5b, 0x60]),
+        ("trailing-jumpdest", vec![0x5b]),
+    ];
+
+    for (name, code) in malformed_cases {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let uncached_cfa = run_rc_cfa(&insns, &cfg, &[]);
+        let mut cache = MemoizedCfaCache::new(&insns, &cfg, &[]);
+        assert_cfa_equivalent(name, cache.cfa(), &uncached_cfa);
+
+        let mut query_pcs: Vec<usize> = cfg.blocks.keys().copied().collect();
+        if let Some(non_block) = (0..code.len()).find(|pc| !cfg.blocks.contains_key(pc)) {
+            query_pcs.push(non_block);
+        }
+        query_pcs.push(code.len());
+        query_pcs.push(code.len() + 5);
+        query_pcs.push(usize::MAX - 1);
+        query_pcs.push(usize::MAX);
+
+        for entry_pc in query_pcs {
+            let expected =
+                CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry_pc, 2_048);
+            let actual = cache
+                .reachable_from_context_sensitive(entry_pc, 2_048)
+                .clone();
+            assert_eq!(actual, expected, "{name}: entry_pc {entry_pc} differs");
+            let again = cache.reachable_from_context_sensitive(entry_pc, 2_048);
+            assert_eq!(
+                again, &expected,
+                "{name}: repeated entry_pc {entry_pc} differs"
+            );
+            if !cfg.blocks.contains_key(&entry_pc) {
+                assert_eq!(actual, (BTreeSet::new(), false));
+            }
+            assert_eq!(
+                cache.is_callvalue_guarded(entry_pc),
+                uncached_cfa.callvalue_guarded_blocks.contains(&entry_pc)
+            );
+        }
+    }
+
+    let code = build_shared_handler_router(1, 8);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let entry_pcs: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+    let uncached_cfa = run_rc_cfa(&insns, &cfg, &entry_pcs);
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &entry_pcs);
+
+    let non_jumpdest_block = cfg
+        .blocks
+        .keys()
+        .copied()
+        .find(|pc| !cfg.valid_jumpdests.contains(pc))
+        .expect("dispatcher must have at least one non-JUMPDEST block start");
+    let non_block_pc = (0..code.len())
+        .find(|pc| !cfg.blocks.contains_key(pc))
+        .expect("dispatcher must contain at least one non-block pc");
+    for entry_pc in [
+        non_jumpdest_block,
+        non_block_pc,
+        code.len(),
+        code.len() + 1,
+        usize::MAX,
+    ] {
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry_pc, 2_048);
+        let actual = cache.reachable_from_context_sensitive(entry_pc, 2_048);
+        assert_eq!(actual, &expected, "entry_pc {entry_pc} differs");
+        if !cfg.blocks.contains_key(&entry_pc) {
+            assert_eq!(actual, &(BTreeSet::new(), false));
+        }
+    }
+    let expected_guard = uncached_cfa
+        .callvalue_guarded_blocks
+        .contains(&non_jumpdest_block);
+    assert_eq!(
+        cache.is_callvalue_guarded(non_jumpdest_block),
+        expected_guard
+    );
+}
+
+#[test]
+fn strict_cache_entry_cap_enforced_with_eviction_recompute() {
+    let cap = MAX_REACHABLE_CACHE_ENTRIES;
+    let target_count = cap + 64;
+    let (code, targets) = isolated_target_dispatcher(target_count);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &[]);
+
+    for (index, &entry_pc) in targets.iter().enumerate() {
+        let (blocks, unresolved) = cache.reachable_from_context_sensitive(entry_pc, 2_048);
+        assert_eq!(blocks, &BTreeSet::from([entry_pc]));
+        assert!(!unresolved);
+        let expected_entries = (index + 1).min(cap);
+        assert_eq!(cache.cached_entry_count(), expected_entries);
+        assert!(cache.cached_entry_count() <= cap);
+        assert_eq!(cache.cached_block_count(), expected_entries);
+        assert_eq!(cache.eviction_count(), (index + 1).saturating_sub(cap));
+    }
+    assert_eq!(cache.misses(), target_count);
+    assert_eq!(cache.hits(), 0);
+    assert_eq!(cache.cached_entry_count(), cap);
+    assert_eq!(cache.eviction_count(), target_count - cap);
+
+    // Re-querying the evicted oldest target must miss, compute correctly, and evict again.
+    let oldest = targets[0];
+    let misses_before = cache.misses();
+    let evictions_before = cache.eviction_count();
+    let (blocks, unresolved) = cache.reachable_from_context_sensitive(oldest, 2_048);
+    assert_eq!(blocks, &BTreeSet::from([oldest]));
+    assert!(!unresolved);
+    assert_eq!(cache.misses(), misses_before + 1);
+    assert_eq!(cache.eviction_count(), evictions_before + 1);
+    assert_eq!(cache.cached_entry_count(), cap);
+
+    // The newest entry remains a hit after the cap churn.
+    let newest = *targets.last().expect("target list is non-empty");
+    let hits_before = cache.hits();
+    let (blocks, unresolved) = cache.reachable_from_context_sensitive(newest, 2_048);
+    assert_eq!(blocks, &BTreeSet::from([newest]));
+    assert!(!unresolved);
+    assert_eq!(cache.hits(), hits_before + 1);
+    assert_eq!(cache.cached_entry_count(), cap);
+
+    // Different max_states values are distinct keys and still obey the same global entry cap.
+    for max_states in [0usize, 1, 8, 2_048, 4_096] {
+        let expected =
+            CfaResult::reachable_from_context_sensitive(&insns, &cfg, oldest, max_states);
+        let actual = cache.reachable_from_context_sensitive(oldest, max_states);
+        assert_eq!(actual, &expected);
+        assert!(cache.cached_entry_count() <= cap);
+        assert!(cache.cached_block_count() <= cap * 4_096);
+    }
+}
+
+#[test]
+fn cache_flooding_24kb_distinct_targets_bounded_latency_and_memory() {
+    let (code, targets) = flood_24kb_dispatcher();
+    assert_eq!(code.len(), 24_576);
+    assert_eq!(targets.len(), 8_192);
+    assert!(targets.len() >= 8_000);
+    let unique_targets: BTreeSet<usize> = targets.iter().copied().collect();
+    assert_eq!(unique_targets.len(), targets.len());
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    assert!(targets.iter().all(|pc| cfg.blocks.contains_key(pc)));
+
+    let start = Instant::now();
+    let mut cache = MemoizedCfaCache::new(&insns, &cfg, &[]);
+    let mut max_cached_entries = 0usize;
+    for &entry_pc in &targets {
+        let (blocks, has_unresolved_dynamic) =
+            cache.reachable_from_context_sensitive(entry_pc, 2_048);
+        assert!(!has_unresolved_dynamic);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks.contains(&entry_pc));
+        max_cached_entries = max_cached_entries.max(cache.cached_entry_count());
+    }
+    let elapsed = start.elapsed();
+    let flood_hits = cache.hits();
+    let flood_misses = cache.misses();
+    let flood_evictions = cache.eviction_count();
+    let flood_final_entries = cache.cached_entry_count();
+
+    assert_eq!(max_cached_entries, MAX_REACHABLE_CACHE_ENTRIES);
+    assert_eq!(flood_final_entries, MAX_REACHABLE_CACHE_ENTRIES);
+    assert_eq!(cache.cached_block_count(), MAX_REACHABLE_CACHE_ENTRIES);
+    assert_eq!(flood_misses, targets.len());
+    assert_eq!(flood_hits, 0, "unique query flood must have 0% hit rate");
+    assert_eq!(flood_evictions, targets.len() - MAX_REACHABLE_CACHE_ENTRIES);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "24 KiB 0%-hit-rate cache flood took {elapsed:?} (budget 500 ms)"
+    );
+
+    // Spot-check evicted and retained entries against the uncached API after the timed pass.
+    let mut differential_checked = 0usize;
+    for &entry_pc in targets.iter().step_by(127) {
+        let expected = CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry_pc, 2_048);
+        let (blocks, unresolved) = cache.reachable_from_context_sensitive(entry_pc, 2_048);
+        assert_eq!(blocks, &expected.0);
+        assert_eq!(*unresolved, expected.1);
+        differential_checked += 1;
+    }
+    assert!(differential_checked >= 60);
+
+    println!(
+        "cache flood 24KiB distinct targets: code_bytes={} targets={} hits={} misses={} evictions={} final_entries={} elapsed_ms={:.2}",
+        code.len(),
+        targets.len(),
+        flood_hits,
+        flood_misses,
+        flood_evictions,
+        flood_final_entries,
+        elapsed.as_secs_f64() * 1_000.0
+    );
+}
+
+#[test]
+fn fuzz_differential_random_queries_and_max_states() {
+    let mut cases = build_corpus();
+    cases.push((
+        "diamond-const-mem-fuzz".to_string(),
+        build_diamond_const_mem_router(5).0,
+    ));
+    cases.push((
+        "multicaller-stack-fuzz".to_string(),
+        build_multicaller_stack_helper(6).0,
+    ));
+    cases.push((
+        "mutual-recursion-fuzz".to_string(),
+        build_mutually_recursive_helpers(4).0,
+    ));
+    cases.push(("invalid-only-fuzz".to_string(), vec![0xfe]));
+    cases.push(("unknown-truncated-fuzz".to_string(), vec![0x0c, 0x5b, 0x60]));
+
+    let mut seed = 0x1319_8a2e_0370_7344u64;
+    let bounds = [0usize, 1, 8, 64, 256, 1_024, 2_048];
+    let mut total_queries = 0usize;
+
+    for (name, code) in &cases {
+        let insns = disassemble(code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let roots: Vec<usize> = cfg.valid_jumpdests.iter().copied().collect();
+        let uncached_cfa = run_rc_cfa(&insns, &cfg, &roots);
+        let mut cache = MemoizedCfaCache::new(&insns, &cfg, &roots);
+        assert_cfa_equivalent(name, cache.cfa(), &uncached_cfa);
+
+        let block_pcs: Vec<usize> = cfg.blocks.keys().copied().collect();
+        for query_index in 0..64 {
+            let mode = rand_index(&mut seed, 5);
+            let entry_pc = match mode {
+                0 => block_pcs
+                    .get(rand_index(&mut seed, block_pcs.len()))
+                    .copied()
+                    .unwrap_or(0),
+                1 => roots
+                    .get(rand_index(&mut seed, roots.len()))
+                    .copied()
+                    .unwrap_or(0),
+                2 => rand_index(&mut seed, code.len() + 16),
+                3 => code.len() + rand_index(&mut seed, 8),
+                _ => usize::MAX - rand_index(&mut seed, 4),
+            };
+            let max_states = bounds[rand_index(&mut seed, bounds.len())];
+
+            let expected =
+                CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry_pc, max_states);
+            let actual = cache.reachable_from_context_sensitive(entry_pc, max_states);
+            assert_eq!(
+                actual, &expected,
+                "{name}: fuzz query {query_index} entry_pc {entry_pc} max_states {max_states} differs"
+            );
+            assert_eq!(
+                cache.is_callvalue_guarded(entry_pc),
+                uncached_cfa.callvalue_guarded_blocks.contains(&entry_pc),
+                "{name}: guard mismatch for entry_pc {entry_pc}"
+            );
+            assert!(cache.cached_entry_count() <= MAX_REACHABLE_CACHE_ENTRIES);
+            total_queries += 1;
+        }
+    }
+
+    assert!(total_queries >= 3_000);
+    println!(
+        "fuzz differential: cases={} queries={} max_cache_entries={}",
+        cases.len(),
+        total_queries,
+        MAX_REACHABLE_CACHE_ENTRIES
     );
 }
