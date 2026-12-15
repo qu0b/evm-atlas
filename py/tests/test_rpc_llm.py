@@ -1,0 +1,688 @@
+"""Offline unit tests for RPC and LLM hardening using httpx.MockTransport only."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx
+import pytest
+
+from evm_atlas import llm
+from evm_atlas.rpc import (
+    EIP1822_PROXIABLE_SLOT,
+    EIP1967_ADMIN_SLOT,
+    EIP1967_BEACON_SLOT,
+    EIP1967_IMPL_SLOT,
+    ZEPPELINOS_IMPL_SLOT,
+    ArchiveRpcClient,
+    RpcError,
+)
+
+ZERO_WORD = "0x" + "0" * 64
+
+
+def _address_word(address: str) -> str:
+    return "0x" + "0" * 24 + address[2:].lower()
+
+
+def _rpc_client(handler: Any, **kwargs: Any) -> ArchiveRpcClient:
+    transport = httpx.MockTransport(handler)
+    return ArchiveRpcClient(
+        url="http://rpc.example",
+        transport=transport,
+        **kwargs,
+    )
+
+
+def test_rpc_single_call():
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = request.read()
+        import json
+
+        body = json.loads(payload)
+        seen.append(body)
+        assert request.url == httpx.URL("http://rpc.example")
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": "0x2a"})
+
+    with _rpc_client(handler) as client:
+        assert client.chain_id() == 42
+
+    assert len(seen) == 1
+    assert seen[0]["method"] == "eth_chainId"
+    assert seen[0]["params"] == []
+
+
+def test_rpc_retry_recovery_on_transient_status():
+    attempts: list[int] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        body = request.read()
+        import json
+
+        payload = json.loads(body)
+        if len(attempts) == 1:
+            return httpx.Response(429, json={"error": "rate limited"})
+        if len(attempts) == 2:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": "0x1"})
+
+    with _rpc_client(handler, max_retries=3, backoff_base=0.25, sleep_fn=sleeps.append) as client:
+        assert client.chain_id() == 1
+
+    assert len(attempts) == 3
+    assert sleeps == [0.25, 0.5]
+
+
+def test_rpc_retries_exhausted_raises_http_status_error():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={"error": "down"})
+
+    sleeps: list[float] = []
+    with _rpc_client(handler, max_retries=2, backoff_base=0.1, sleep_fn=sleeps.append) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            client.chain_id()
+
+    assert calls == 3
+    assert sleeps == [0.1, 0.2]
+
+
+def test_rpc_error_attributes():
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "error": {
+                    "code": -32000,
+                    "message": "execution reverted",
+                    "data": {"reason": "denied"},
+                },
+            },
+        )
+
+    with _rpc_client(handler) as client:
+        with pytest.raises(RpcError) as excinfo:
+            client.call("eth_call", [])
+
+    err = excinfo.value
+    assert isinstance(err, RuntimeError)
+    assert err.method == "eth_call"
+    assert err.code == -32000
+    assert err.message == "execution reverted"
+    assert err.data == {"reason": "denied"}
+    assert "eth_call" in str(err)
+
+
+def test_call_batch_out_of_order_response_ordering():
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        assert isinstance(payload, list)
+        responses = [
+            {
+                "jsonrpc": "2.0",
+                "id": item["id"],
+                "result": f"result-{item['method']}",
+            }
+            for item in reversed(payload)
+        ]
+        return httpx.Response(200, json=responses)
+
+    with _rpc_client(handler) as client:
+        results = client.call_batch(
+            [
+                ("eth_chainId", []),
+                ("eth_blockNumber", []),
+                ("eth_gasPrice", []),
+            ]
+        )
+
+    assert results == ["result-eth_chainId", "result-eth_blockNumber", "result-eth_gasPrice"]
+
+
+def test_call_batch_per_item_error_raises_rpc_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        responses = [
+            {"jsonrpc": "2.0", "id": payload[0]["id"], "result": "0x1"},
+            {
+                "jsonrpc": "2.0",
+                "id": payload[1]["id"],
+                "error": {"code": -32601, "message": "method not found"},
+            },
+        ]
+        return httpx.Response(200, json=responses)
+
+    with _rpc_client(handler) as client:
+        with pytest.raises(RpcError) as excinfo:
+            client.call_batch([("eth_chainId", []), ("eth_gasPrice", [])])
+
+    assert excinfo.value.method == "eth_gasPrice"
+    assert excinfo.value.code == -32601
+    assert excinfo.value.message == "method not found"
+
+
+def test_get_codes_batch():
+    addresses = ["0x" + "11" * 20, "0x" + "22" * 20]
+    requested_tags: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        assert isinstance(payload, list)
+        assert all(item["method"] == "eth_getCode" for item in payload)
+        responses = []
+        for item in payload:
+            addr, tag = item["params"]
+            requested_tags.append(tag)
+            responses.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": item["id"],
+                    "result": "0x6000" if addr == addresses[0] else "0x6001",
+                }
+            )
+        return httpx.Response(200, json=list(reversed(responses)))
+
+    with _rpc_client(handler) as client:
+        assert client.get_codes_batch([], block=123) == {}
+        codes = client.get_codes_batch(addresses, block=123)
+
+    assert codes == {addresses[0]: "0x6000", addresses[1]: "0x6001"}
+    assert requested_tags == ["0x7b", "0x7b"]
+
+
+def test_probe_proxy_details_eip1967_impl_and_admin():
+    impl = "0x" + "aa" * 20
+    admin = "0x" + "dd" * 20
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        assert payload["method"] == "eth_getStorageAt"
+        slot = payload["params"][1]
+        if slot == EIP1967_IMPL_SLOT:
+            result = _address_word(impl)
+        elif slot == EIP1967_ADMIN_SLOT:
+            result = _address_word(admin)
+        else:
+            result = ZERO_WORD
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    with _rpc_client(handler) as client:
+        details = client.probe_proxy_details("0x" + "01" * 20)
+        assert client.probe_proxy_impl("0x" + "01" * 20) == impl
+
+    assert details["implementation"] == impl
+    assert details["eip1967_impl"] == impl
+    assert details["eip1967_admin"] == admin
+    assert details["eip1967_beacon"] is None
+    assert details["eip1967_beacon_impl"] is None
+    assert details["eip1822_proxiable"] is None
+    assert details["zeppelinos_impl"] is None
+
+
+def test_probe_proxy_details_eip1967_beacon_resolution():
+    beacon = "0x" + "bb" * 20
+    resolved = "0x" + "cc" * 20
+    call_seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        if payload["method"] == "eth_getStorageAt":
+            slot = payload["params"][1]
+            result = _address_word(beacon) if slot == EIP1967_BEACON_SLOT else ZERO_WORD
+        elif payload["method"] == "eth_call":
+            call_seen.append(payload["params"][0])
+            assert payload["params"][1] == "latest"
+            result = _address_word(resolved)
+        else:
+            raise AssertionError(f"unexpected method {payload['method']}")
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    with _rpc_client(handler) as client:
+        details = client.probe_proxy_details("0x" + "02" * 20)
+        assert client.probe_proxy_impl("0x" + "02" * 20) == resolved
+
+    assert call_seen == [{"to": beacon, "data": "0x5c60da1b"}] * 2
+    assert details["implementation"] == resolved
+    assert details["eip1967_impl"] is None
+    assert details["eip1967_beacon"] == beacon
+    assert details["eip1967_beacon_impl"] == resolved
+
+
+@pytest.mark.parametrize(
+    ("slot", "key", "address"),
+    [
+        (EIP1822_PROXIABLE_SLOT, "eip1822_proxiable", "0x" + "33" * 20),
+        (ZEPPELINOS_IMPL_SLOT, "zeppelinos_impl", "0x" + "44" * 20),
+    ],
+)
+def test_probe_proxy_details_fallback_slots(slot: str, key: str, address: str):
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        result = _address_word(address) if payload["params"][1] == slot else ZERO_WORD
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    with _rpc_client(handler) as client:
+        details = client.probe_proxy_details("0x" + "03" * 20)
+        assert client.probe_proxy_impl("0x" + "03" * 20) == address
+
+    assert details[key] == address
+    assert details["implementation"] == address
+
+
+def test_probe_proxy_details_non_proxy():
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        payload = json.loads(request.read())
+        methods.append(payload["method"])
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": payload["id"], "result": ZERO_WORD},
+        )
+
+    with _rpc_client(handler) as client:
+        details = client.probe_proxy_details("0x" + "04" * 20)
+        assert client.probe_proxy_impl("0x" + "04" * 20) is None
+
+    assert all(value is None for value in details.values())
+    assert "eth_call" not in methods
+
+
+def _chat_cfg(provider: str, model: str = "test-model") -> dict[str, str | None]:
+    default_urls = {
+        "openai": "https://llm.example",
+        "anthropic": "https://anthropic.example",
+        "gemini": "https://gemini.example",
+    }
+    return {
+        "provider": provider,
+        "base_url": default_urls[provider],
+        "model": model,
+        "api_key": "test-dummy-token",
+    }
+
+
+def _run_chat(
+    handler: Any,
+    cfg: dict[str, str | None],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    async def run() -> dict[str, Any]:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await llm._chat_complete(
+                client=client,
+                cfg=cfg,
+                system_prompt="system",
+                user_prompt="user",
+                **kwargs,
+            )
+
+    return asyncio.run(run())
+
+
+def test_resolve_llm_config_env_precedence(monkeypatch: pytest.MonkeyPatch):
+    for key in (
+        "EVM_ATLAS_LLM_PROVIDER",
+        "EVM_ATLAS_LLM_URL",
+        "EVM_ATLAS_LLM_MODEL",
+        "EVM_ATLAS_LLM_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("EVM_ATLAS_LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("EVM_ATLAS_LLM_URL", "https://env.example/custom/")
+    monkeypatch.setenv("EVM_ATLAS_LLM_MODEL", "env-model")
+    monkeypatch.setenv("EVM_ATLAS_LLM_API_KEY", "env-token")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "provider-fallback-token")
+
+    cfg = llm.resolve_llm_config()
+    assert cfg == {
+        "provider": "anthropic",
+        "base_url": "https://env.example/custom",
+        "model": "env-model",
+        "api_key": "env-token",
+    }
+
+    override = llm.resolve_llm_config(
+        provider="gemini",
+        base_url="https://override.example/v1/",
+        model="explicit-model",
+        api_key="explicit-token",
+    )
+    assert override == {
+        "provider": "gemini",
+        "base_url": "https://override.example/v1",
+        "model": "explicit-model",
+        "api_key": "explicit-token",
+    }
+
+    monkeypatch.delenv("EVM_ATLAS_LLM_API_KEY")
+    fallback = llm.resolve_llm_config(provider="anthropic")
+    assert fallback["api_key"] == "provider-fallback-token"
+
+
+def test_resolve_llm_config_invalid_provider():
+    with pytest.raises(ValueError, match="Unsupported LLM provider"):
+        llm.resolve_llm_config(provider="bogus", api_key="test-dummy-token")
+
+
+def test_check_llm_status_never_exposes_api_key(monkeypatch: pytest.MonkeyPatch):
+    secret = "test-dummy-token"
+    for key in ("EVM_ATLAS_LLM_URL", "EVM_ATLAS_LLM_MODEL", "OPENAI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("EVM_ATLAS_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("EVM_ATLAS_LLM_API_KEY", secret)
+    real_client = httpx.Client
+    seen_headers: dict[str, str] = {}
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers["authorization"] = request.headers.get("authorization", "")
+        return httpx.Response(200, json={"data": []})
+
+    def fake_ok_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(ok_handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(llm.httpx, "Client", fake_ok_client)
+    info = llm.check_llm_status()
+    assert info["api_key_configured"] is True
+    assert info["llm_reachable"] is True
+    assert secret not in repr(info)
+    assert secret not in str(info)
+    assert seen_headers["authorization"] == f"Bearer {secret}"
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"connection failed using {secret}")
+
+    def fake_fail_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(fail_handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(llm.httpx, "Client", fake_fail_client)
+    failed_info = llm.check_llm_status()
+    assert failed_info["llm_reachable"] is False
+    assert secret not in repr(failed_info)
+    assert "[REDACTED]" in failed_info["llm_error"]
+
+
+def test_chat_complete_openai():
+    requests_seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        body = json.loads(request.read())
+        requests_seen.append(body)
+        assert request.url == httpx.URL("https://llm.example/v1/chat/completions")
+        assert request.headers["authorization"] == "Bearer test-dummy-token"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": "pong",
+                            "reasoning_content": "thought",
+                        }
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                },
+            },
+        )
+
+    result = _run_chat(handler, _chat_cfg("openai"))
+    assert result["content"] == "pong"
+    assert result["reasoning"] == "thought"
+    assert result["prompt_tokens"] == 11
+    assert result["completion_tokens"] == 7
+    assert result["cached_tokens"] == 3
+    assert isinstance(result["elapsed_ms"], int)
+    assert requests_seen[0]["model"] == "test-model"
+    assert requests_seen[0]["reasoning_effort"] == "low"
+
+
+def test_chat_complete_anthropic_mixed_thinking_and_text_blocks():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == httpx.URL("https://anthropic.example/v1/messages")
+        assert request.headers["x-api-key"] == "test-dummy-token"
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {"type": "thinking", "thinking": "step by step"},
+                    {"type": "text", "text": "hello"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "world"},
+                ],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 2,
+                },
+            },
+        )
+
+    result = _run_chat(handler, _chat_cfg("anthropic"))
+    assert result["content"] == "hello\nworld"
+    assert result["reasoning"] == "step by step"
+    assert result["prompt_tokens"] == 10
+    assert result["completion_tokens"] == 5
+    assert result["cached_tokens"] == 2
+
+
+def test_chat_complete_gemini():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1beta/models/gemini-test:generateContent"
+        assert request.url.params.get("key") == "test-dummy-token"
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "hi"},
+                                {"text": "there"},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 4,
+                    "candidatesTokenCount": 2,
+                    "cachedContentTokenCount": 1,
+                },
+            },
+        )
+
+    result = _run_chat(handler, _chat_cfg("gemini", model="gemini-test"))
+    assert result["content"] == "hi\nthere"
+    assert result["reasoning"] == ""
+    assert result["prompt_tokens"] == 4
+    assert result["completion_tokens"] == 2
+    assert result["cached_tokens"] == 1
+
+
+def test_chat_complete_retries_429_with_retry_after():
+    calls = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "1.5"},
+                json={"error": "slow down"},
+            )
+        import json
+
+        body = json.loads(request.read())
+        return httpx.Response(
+            200,
+            json={
+                "id": body.get("model"),
+                "choices": [{"message": {"content": "ok"}}],
+            },
+        )
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    result = _run_chat(
+        handler,
+        _chat_cfg("openai"),
+        max_retries=3,
+        backoff_base=0.25,
+        sleep_fn=fake_sleep,
+    )
+    assert result["content"] == "ok"
+    assert calls == 2
+    assert delays == [1.5]
+
+
+def test_chat_complete_retries_transport_error():
+    calls = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("temporary network failure")
+        import json
+
+        body = json.loads(request.read())
+        return httpx.Response(
+            200,
+            json={"id": body.get("model"), "choices": [{"message": {"content": "recovered"}}]},
+        )
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    result = _run_chat(
+        handler,
+        _chat_cfg("openai"),
+        max_retries=2,
+        backoff_base=0.25,
+        sleep_fn=fake_sleep,
+    )
+    assert result["content"] == "recovered"
+    assert calls == 2
+    assert delays == [0.25]
+
+
+def test_chat_complete_exhausted_transient_retries():
+    calls = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, text=f"service unavailable {calls}")
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(
+            handler,
+            _chat_cfg("openai"),
+            max_retries=2,
+            backoff_base=0.25,
+            sleep_fn=fake_sleep,
+        )
+
+    err = excinfo.value
+    assert err.provider == "openai"
+    assert err.status_code == 503
+    assert err.retriable is True
+    assert calls == 3
+    assert delays == [0.25, 0.5]
+
+
+def test_chat_complete_malformed_responses_raise_provider_error():
+    def openai_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": []})
+
+    with pytest.raises(llm.LlmProviderError) as openai_err:
+        _run_chat(openai_handler, _chat_cfg("openai"))
+    assert openai_err.value.provider == "openai"
+    assert openai_err.value.status_code == 200
+    assert openai_err.value.retriable is False
+    assert "choices" in openai_err.value.message
+
+    def anthropic_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": {"message": "bad request"}})
+
+    with pytest.raises(llm.LlmProviderError) as anthropic_err:
+        _run_chat(anthropic_handler, _chat_cfg("anthropic"))
+    assert anthropic_err.value.provider == "anthropic"
+    assert "provider error: bad request" in anthropic_err.value.message
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"candidates": [], "promptFeedback": {"blockReason": "SAFETY"}},
+        )
+
+    with pytest.raises(llm.LlmProviderError) as gemini_err:
+        _run_chat(gemini_handler, _chat_cfg("gemini"))
+    assert gemini_err.value.provider == "gemini"
+    assert "SAFETY" in gemini_err.value.message
+
+
+def test_chat_complete_non_transient_error_and_secret_redaction():
+    secret = "test-dummy-token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text=f"invalid key {secret}")
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(handler, _chat_cfg("openai"))
+
+    err = excinfo.value
+    assert err.provider == "openai"
+    assert err.status_code == 401
+    assert err.retriable is False
+    assert secret not in err.message
+    assert secret not in str(err)
+    assert "[REDACTED]" in err.message
