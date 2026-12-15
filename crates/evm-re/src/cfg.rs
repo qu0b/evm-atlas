@@ -342,7 +342,9 @@ impl ControlFlowGraph {
                 }
                 if let Some(node_preds) = preds.get(&node_pc) {
                     for &pred_pc in node_preds {
-                        if !body_pcs.contains(&pred_pc) {
+                        // Only traverse blocks reachable from `entry_pc`; a dead predecessor
+                        // feeding into a loop body is not part of the reachable loop.
+                        if idom.contains_key(&pred_pc) && !body_pcs.contains(&pred_pc) {
                             stack.push(pred_pc);
                         }
                     }
