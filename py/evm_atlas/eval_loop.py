@@ -26,6 +26,12 @@ _LEGACY_TYPE_ALIASES = {
     "ufixed": "ufixed128x18",
     "fixed": "fixed128x18",
 }
+_COMPILER_FAMILY_TOKENS = (
+    ("vyper", "vyper"),
+    ("solc", "solidity"),
+    ("solidity", "solidity"),
+    ("yul", "yul"),
+)
 
 
 def keccak256_hex(text: str) -> str:
@@ -64,11 +70,17 @@ def abi_signature(item: dict[str, Any]) -> str:
     if not isinstance(item, dict):
         return "()"
     name = item.get("name", "")
+    if not isinstance(name, str):
+        name = ""
     inputs = item.get("inputs", [])
     if not isinstance(inputs, list):
         inputs = []
     args = ",".join(canonical_abi_type(p) for p in inputs)
     return f"{name}({args})"
+
+
+def _safe_text(value: Any, default: str) -> str:
+    return value if isinstance(value, str) and value.strip() else default
 
 
 def normalize_abi_mutability(item: dict[str, Any]) -> str:
@@ -116,32 +128,56 @@ def _merge_confusion(target: dict[str, dict[str, int]], source: dict[str, dict[s
 
 
 def _prf(tp: int, pred: int, gt: int) -> dict[str, float]:
-    p = tp / pred if pred else 1.0
-    r = tp / gt if gt else 1.0
-    f1 = (2 * p * r / (p + r)) if (tp and (p + r)) else 0.0
+    # Treat undefined precision/recall (zero denominator) as 0.0 so empty and
+    # one-sided reports are consistent, finite, and have f1 == 0.0.
+    p = tp / pred if pred else 0.0
+    r = tp / gt if gt else 0.0
+    f1 = (2 * p * r / (p + r)) if (p + r) else 0.0
     return {"precision": round(p, 4), "recall": round(r, 4), "f1": round(f1, 4)}
 
 
-def _compiler_group(compiler_version: str) -> str:
-    """Group a compiler version string into `<family> <major>.<minor>`."""
-    raw = (compiler_version or "").strip()
-    if not raw:
-        return "unknown"
-    lower = raw.lower()
-    if "vyper" in lower:
-        family = "vyper"
-    elif "solc" in lower or "solidity" in lower:
+def _sorted_confusion(confusion: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    return {
+        expected: {
+            predicted: confusion[expected][predicted] for predicted in sorted(confusion[expected])
+        }
+        for expected in sorted(confusion)
+    }
+
+
+def _compiler_group(compiler_version: Any, compiler: Any = None) -> str:
+    """Group compiler metadata into `<family> <major>.<minor>`.
+
+    The explicit `compiler` family column takes precedence over tokens parsed
+    from the version string (important for bare-semver Vyper versions).
+    """
+    version_raw = compiler_version.strip() if isinstance(compiler_version, str) else ""
+    compiler_raw = compiler.strip() if isinstance(compiler, str) else ""
+    version_lower = version_raw.lower()
+    compiler_lower = compiler_raw.lower()
+
+    family = "unknown"
+    for source in (compiler_lower, version_lower):
+        for token, candidate in _COMPILER_FAMILY_TOKENS:
+            if token in source:
+                family = candidate
+                break
+        if family != "unknown":
+            break
+    if family == "unknown" and (version_lower[:1].isdigit() or compiler_lower[:1].isdigit()):
         family = "solidity"
-    elif "yul" in lower:
-        family = "yul"
-    elif raw[0].isdigit():
-        family = "solidity"
-    else:
-        family = "unknown"
-    match = _SEMVER_RE.search(lower)
+
+    match = _SEMVER_RE.search(version_lower) or _SEMVER_RE.search(compiler_lower)
     if match:
         return f"{family} {match.group(1)}.{match.group(2)}"
     return family
+
+
+def _load_json(raw: Any, default: Any) -> Any:
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 def evaluate_contract(
@@ -234,9 +270,9 @@ def evaluate_contract(
     extra = sorted(pred_s_set - gt_s_set)
 
     result = ContractEvalResult(
-        codehash=codehash,
-        contract_name=contract_name or "Unknown",
-        compiler_version=compiler_version or "unknown",
+        codehash=codehash if isinstance(codehash, str) else "",
+        contract_name=_safe_text(contract_name, "Unknown"),
+        compiler_version=_safe_text(compiler_version, "unknown"),
         gt_selectors=len(gt_s_set),
         pred_selectors=len(pred_s_set),
         tp_selectors=len(tp_s),
@@ -255,11 +291,18 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        gt_columns = {
+            str(row["name"]).lower()
+            for row in conn.execute("PRAGMA table_info(verified_ground_truth)")
+        }
+        compiler_expr = "gt.compiler" if "compiler" in gt_columns else "NULL AS compiler"
         rows = conn.execute(
-            """
-            SELECT gt.codehash, gt.contract_name, gt.compiler_version, gt.abi_json, b.analysis_json
+            f"""
+            SELECT gt.codehash, gt.contract_name, {compiler_expr},
+                   gt.compiler_version, gt.abi_json, b.analysis_json
             FROM verified_ground_truth gt
             JOIN bytecodes b ON b.codehash = gt.codehash
+            ORDER BY gt.codehash
             """
         ).fetchall()
     finally:
@@ -273,21 +316,18 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
     compiler_totals: dict[str, dict[str, Any]] = {}
 
     for row in rows:
-        try:
-            abi = json.loads(row["abi_json"])
-        except (TypeError, json.JSONDecodeError):
-            abi = []
-        try:
-            analysis = json.loads(row["analysis_json"])
-        except (TypeError, json.JSONDecodeError):
-            analysis = {}
+        abi = _load_json(row["abi_json"], [])
+        analysis = _load_json(row["analysis_json"], {})
 
-        compiler_version = row["compiler_version"] or "unknown"
+        codehash = row["codehash"] if isinstance(row["codehash"], str) else ""
+        contract_name = _safe_text(row["contract_name"], "Unknown")
+        compiler_version = _safe_text(row["compiler_version"], "unknown")
+        compiler = _safe_text(row["compiler"], "")
         result, contract_confusion = evaluate_contract(
             abi,
             analysis,
-            codehash=row["codehash"],
-            contract_name=row["contract_name"] or "Unknown",
+            codehash=codehash,
+            contract_name=contract_name,
             compiler_version=compiler_version,
         )
         results.append(result)
@@ -302,7 +342,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         tot_mut_exact += result.mut_exact
         _merge_confusion(mutability_confusion, contract_confusion)
 
-        group = _compiler_group(compiler_version)
+        group = _compiler_group(compiler_version, compiler)
         bucket = compiler_totals.setdefault(
             group,
             {
@@ -330,7 +370,8 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         _merge_confusion(bucket["confusion"], contract_confusion)
 
     by_compiler: dict[str, dict[str, Any]] = {}
-    for group, bucket in compiler_totals.items():
+    for group in sorted(compiler_totals):
+        bucket = compiler_totals[group]
         checked = bucket["mut_checked"]
         exact = bucket["mut_exact"]
         by_compiler[group] = {
@@ -352,7 +393,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
                 "checked": checked,
                 "accuracy": round(exact / checked, 4) if checked else 0.0,
             },
-            "mutability_confusion": bucket["confusion"],
+            "mutability_confusion": _sorted_confusion(bucket["confusion"]),
         }
 
     return {
@@ -374,7 +415,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             "checked": tot_mut_checked,
             "accuracy": round(tot_mut_exact / tot_mut_checked, 4) if tot_mut_checked else 0.0,
         },
-        "mutability_confusion": mutability_confusion,
+        "mutability_confusion": _sorted_confusion(mutability_confusion),
         "by_compiler": by_compiler,
         "per_contract": [r.__dict__ for r in results],
     }

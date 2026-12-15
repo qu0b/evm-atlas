@@ -1,6 +1,7 @@
 """Unit tests for canonical ABI hashing, offline scoring, and the eval loop."""
 
 import json
+import math
 import sqlite3
 
 from evm_atlas.eval_loop import (
@@ -51,6 +52,9 @@ def test_legacy_abi_mutability():
     assert normalize_abi_mutability({"constant": True, "payable": False}) == "view"
     assert normalize_abi_mutability({"constant": False, "payable": True}) == "payable"
     assert normalize_abi_mutability({"constant": False, "payable": False}) == "nonpayable"
+    assert normalize_abi_mutability({"stateMutability": "  VIEW  "}) == "view"
+    assert normalize_abi_mutability({"stateMutability": 3, "constant": True}) == "view"
+    assert normalize_abi_mutability("bad") == "nonpayable"
 
 
 def test_canonical_abi_type_legacy_aliases_and_arrays():
@@ -121,6 +125,107 @@ def test_canonical_abi_type_malformed_inputs():
         canonical_abi_type({"type": "tuple", "components": ["bad", {"type": "uint"}]})
         == "(,uint256)"
     )
+
+
+def test_canonical_abi_type_edge_cases_and_spec_signatures():
+    assert canonical_abi_type({"type": "tuple"}) == "()"
+    assert canonical_abi_type({"type": "tuple[]", "components": []}) == "()[]"
+    assert canonical_abi_type({"type": "tuple[2][]", "components": None}) == "()[2][]"
+    assert canonical_abi_type({"type": "uint[3][]"}) == "uint256[3][]"
+    assert canonical_abi_type({"type": "ufixed[]"}) == "ufixed128x18[]"
+    assert canonical_abi_type({"type": "int"}) == "int256"
+    nested = {
+        "type": "tuple[2][]",
+        "components": [
+            {"type": "uint[3][]"},
+            {"type": "tuple[]", "components": [{"type": "int"}, {"type": "ufixed[]"}]},
+        ],
+    }
+    assert canonical_abi_type(nested) == "(uint256[3][],(int256,ufixed128x18[])[])[2][]"
+
+    assert abi_signature({"name": "empty", "inputs": []}) == "empty()"
+    assert abi_signature({"name": None, "inputs": [{"type": "uint"}]}) == "(uint256)"
+    assert abi_signature({"name": 7, "inputs": "bad"}) == "()"
+    assert abi_signature({"inputs": [{"type": "uint"}]}) == "(uint256)"
+    assert abi_signature("not-a-dict") == "()"
+
+    # Cross-check legacy aliases and nested tuples against canonical Solidity ABI signatures.
+    spec_cases = [
+        (
+            "safeTransferFrom",
+            [{"type": "address"}, {"type": "address"}, {"type": "uint"}, {"type": "bytes"}],
+            "safeTransferFrom(address,address,uint256,bytes)",
+            "0xb88d4fde",
+        ),
+        (
+            "balanceOfBatch",
+            [{"type": "address[]"}, {"type": "uint[]"}],
+            "balanceOfBatch(address[],uint256[])",
+            "0x4e1273f4",
+        ),
+        (
+            "safeBatchTransferFrom",
+            [
+                {"type": "address"},
+                {"type": "address"},
+                {"type": "uint[]"},
+                {"type": "uint[]"},
+                {"type": "bytes"},
+            ],
+            "safeBatchTransferFrom(address,address,uint256[],uint256[],bytes)",
+            "0x2eb2c2d6",
+        ),
+        (
+            "deposit",
+            [{"type": "uint"}, {"type": "address"}],
+            "deposit(uint256,address)",
+            "0x6e553f65",
+        ),
+        (
+            "permit",
+            [
+                {"type": "address"},
+                {"type": "address"},
+                {"type": "uint"},
+                {"type": "uint"},
+                {"type": "uint8"},
+                {"type": "bytes32"},
+                {"type": "bytes32"},
+            ],
+            "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
+            "0xd505accf",
+        ),
+        (
+            "multicall",
+            [{"type": "bytes[]"}],
+            "multicall(bytes[])",
+            "0xac9650d8",
+        ),
+        (
+            "exactInputSingle",
+            [
+                {
+                    "type": "tuple",
+                    "components": [
+                        {"type": "address"},
+                        {"type": "address"},
+                        {"type": "uint24"},
+                        {"type": "address"},
+                        {"type": "uint"},
+                        {"type": "uint"},
+                        {"type": "uint"},
+                        {"type": "uint160"},
+                    ],
+                }
+            ],
+            "exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))",
+            "0x414bf389",
+        ),
+    ]
+    for name, inputs, expected_sig, expected_selector in spec_cases:
+        sig = abi_signature({"type": "function", "name": name, "inputs": inputs})
+        assert sig == expected_sig
+        assert keccak256_hex(sig)[:10] == expected_selector
 
 
 def test_evaluate_contract_tp_fp_fn_and_mutability_confusion():
@@ -259,6 +364,90 @@ def test_evaluate_contract_malformed_analysis_and_abi_resilience():
     assert result.gt_events == 0
 
 
+def test_evaluate_contract_duplicate_uppercase_and_missing_keys():
+    transfer_sel = keccak256_hex("transfer(address,uint256)")[:10]
+    balance_sel = keccak256_hex("balanceOf(address)")[:10]
+    transfer_topic = keccak256_hex("Transfer(address,address,uint256)")
+    abi = [
+        {
+            "type": "function",
+            "name": "transfer",
+            "inputs": [{"type": "address"}, {"type": "uint"}],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "transfer",
+            "inputs": [{"type": "address"}, {"type": "uint256"}],
+            "stateMutability": "nonpayable",
+        },
+        {
+            "type": "function",
+            "name": "balanceOf",
+            "inputs": [{"type": "address"}],
+            "stateMutability": "view",
+        },
+        {
+            "type": "event",
+            "name": "Transfer",
+            "inputs": [
+                {"type": "address", "indexed": True},
+                {"type": "address", "indexed": True},
+                {"type": "uint", "indexed": False},
+            ],
+        },
+        {
+            "type": "event",
+            "name": "Transfer",
+            "inputs": [
+                {"type": "address", "indexed": True},
+                {"type": "address", "indexed": True},
+                {"type": "uint256", "indexed": False},
+            ],
+        },
+    ]
+    analysis = {
+        "dispatch": {
+            "functions": [
+                {
+                    "selector": " 0X" + transfer_sel[2:].upper() + " ",
+                    "mutability": " NonPayable ",
+                },
+                {"selector": balance_sel.upper(), "mutability": "VIEW"},
+                {"selector": "0XDEADBEEF", "mutability": "view"},
+                {"selector": "0xdeadbeef", "mutability": "view"},
+                {"selector": "0x1234"},
+                {"mutability": "view"},
+                {"selector": "   ", "mutability": "view"},
+                {"selector": 123, "mutability": "view"},
+            ],
+            "events": [
+                {"topic0": "0X" + transfer_topic[2:].upper()},
+                {"topic0": transfer_topic.lower()},
+                {"topic0": "0XDEAD"},
+                {"topic0": ""},
+                {"topic0": 5},
+            ],
+        }
+    }
+
+    result, confusion = evaluate_contract(abi, analysis)
+
+    assert result.gt_selectors == 2
+    assert result.pred_selectors == 4
+    assert result.tp_selectors == 2
+    assert result.extra_selectors == ["0x1234", "0xdeadbeef"]
+    assert result.gt_events == 1
+    assert result.pred_events == 2
+    assert result.tp_events == 1
+    assert result.mut_checked == 2
+    assert result.mut_exact == 2
+    assert confusion == {
+        "nonpayable": {"nonpayable": 1},
+        "view": {"view": 1},
+    }
+
+
 def _create_eval_db(path, rows):
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE bytecodes (codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL)")
@@ -289,6 +478,41 @@ def _create_eval_db(path, rows):
     conn.close()
 
 
+def _create_eval_db_with_compiler(path, rows, *, raw_json=False):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE bytecodes (codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL)")
+    conn.execute(
+        """
+        CREATE TABLE verified_ground_truth (
+            codehash TEXT PRIMARY KEY,
+            contract_name TEXT,
+            compiler TEXT,
+            compiler_version TEXT,
+            abi_json TEXT NOT NULL
+        )
+        """
+    )
+    for codehash, name, compiler, compiler_version, abi, analysis in rows:
+        abi_payload = abi if raw_json and isinstance(abi, (str, bytes)) else json.dumps(abi)
+        analysis_payload = (
+            analysis if raw_json and isinstance(analysis, (str, bytes)) else json.dumps(analysis)
+        )
+        conn.execute(
+            "INSERT INTO bytecodes (codehash, analysis_json) VALUES (?, ?)",
+            (codehash, analysis_payload),
+        )
+        conn.execute(
+            """
+            INSERT INTO verified_ground_truth (
+                codehash, contract_name, compiler, compiler_version, abi_json
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (codehash, name, compiler, compiler_version, abi_payload),
+        )
+    conn.commit()
+    conn.close()
+
+
 def test_evaluate_store_empty_database(tmp_path):
     db_path = tmp_path / "empty.sqlite"
     _create_eval_db(db_path, [])
@@ -296,7 +520,11 @@ def test_evaluate_store_empty_database(tmp_path):
     report = evaluate_store(db_path)
 
     assert report["contracts_evaluated"] == 0
+    assert report["selectors"]["precision"] == 0.0
+    assert report["selectors"]["recall"] == 0.0
     assert report["selectors"]["f1"] == 0.0
+    assert report["events"]["precision"] == 0.0
+    assert report["events"]["recall"] == 0.0
     assert report["events"]["f1"] == 0.0
     assert report["mutability"] == {"exact": 0, "checked": 0, "accuracy": 0.0}
     assert report["mutability_confusion"] == {}
@@ -472,6 +700,162 @@ def test_evaluate_store_mixed_compilers_and_partial_misses(tmp_path):
     assert vyper["events"]["f1"] == 0.0
     assert vyper["mutability"] == {"exact": 1, "checked": 1, "accuracy": 1.0}
     assert vyper["mutability_confusion"] == {"nonpayable": {"nonpayable": 1}}
+
+
+def test_evaluate_store_malformed_rows_and_zero_division_prf(tmp_path):
+    db_path = tmp_path / "malformed.sqlite"
+    abi1 = [
+        {"type": "function", "name": "foo", "inputs": [], "stateMutability": "view"},
+        {"type": "event", "name": "Ev", "inputs": []},
+    ]
+    analysis2 = {
+        "dispatch": {
+            "functions": [{"selector": "0xdeadbeef", "mutability": "view"}],
+            "events": [{"topic0": "0xdead"}],
+        }
+    }
+    _create_eval_db_with_compiler(
+        db_path,
+        [
+            ("0x01", "HasGT", "solc", "0.8.20", abi1, {"dispatch": {}}),
+            ("0x02", "HasPred", "vyper", "0.3.10", [], analysis2),
+            ("0x03", None, None, None, "{bad json", "not json"),
+            (
+                "0x04",
+                "WrongTypes",
+                None,
+                "0.8.20",
+                json.dumps({"type": "function"}),
+                json.dumps(["not", "dict"]),
+            ),
+            ("0x05", b"name-bytes", None, b"\xff", "[]", "{}"),
+        ],
+        raw_json=True,
+    )
+
+    report = evaluate_store(db_path)
+
+    assert report["contracts_evaluated"] == 5
+    assert report["selectors"] == {
+        "tp": 0,
+        "pred": 1,
+        "gt": 1,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+    }
+    assert report["events"] == {
+        "tp": 0,
+        "pred": 1,
+        "gt": 1,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+    }
+    assert report["mutability"] == {"exact": 0, "checked": 0, "accuracy": 0.0}
+    for metric in ("selectors", "events"):
+        for key in ("precision", "recall", "f1"):
+            assert math.isfinite(report[metric][key])
+    assert list(report["by_compiler"]) == ["solidity 0.8", "unknown", "vyper 0.3"]
+    assert [c["codehash"] for c in report["per_contract"]] == [
+        "0x01",
+        "0x02",
+        "0x03",
+        "0x04",
+        "0x05",
+    ]
+    by_contract = {c["codehash"]: c for c in report["per_contract"]}
+    assert by_contract["0x03"]["contract_name"] == "Unknown"
+    assert by_contract["0x03"]["compiler_version"] == "unknown"
+    assert by_contract["0x05"]["contract_name"] == "Unknown"
+    assert by_contract["0x05"]["compiler_version"] == "unknown"
+
+
+def test_evaluate_store_compiler_column_and_deterministic_diagnostics(tmp_path):
+    db_path = tmp_path / "compilers.sqlite"
+
+    def abi_for(name, mutability):
+        return [
+            {
+                "type": "function",
+                "name": name,
+                "inputs": [],
+                "stateMutability": mutability,
+            }
+        ]
+
+    def analysis_for(name, mutability):
+        return {
+            "dispatch": {
+                "functions": [
+                    {
+                        "selector": keccak256_hex(f"{name}()")[:10],
+                        "mutability": mutability,
+                    }
+                ],
+                "events": [],
+            }
+        }
+
+    _create_eval_db_with_compiler(
+        db_path,
+        [
+            (
+                "0x01",
+                "VyperView",
+                "vyper",
+                "0.3.10",
+                abi_for("foo", "view"),
+                analysis_for("foo", "payable"),
+            ),
+            (
+                "0x02",
+                "VyperNonpay",
+                "vyper",
+                "0.3.9",
+                abi_for("bar", "nonpayable"),
+                analysis_for("bar", "view"),
+            ),
+            (
+                "0x03",
+                "SolcNonpay",
+                "solc",
+                "0.8.20",
+                abi_for("baz", "nonpayable"),
+                analysis_for("baz", "payable"),
+            ),
+        ],
+    )
+
+    report = evaluate_store(db_path)
+
+    # Group keys and confusion buckets are deterministic/sorted, with sums matching the top level.
+    assert list(report["by_compiler"]) == ["solidity 0.8", "vyper 0.3"]
+    assert list(report["mutability_confusion"]) == ["nonpayable", "view"]
+    assert list(report["mutability_confusion"]["nonpayable"]) == ["payable", "view"]
+    assert report["mutability_confusion"] == {
+        "nonpayable": {"payable": 1, "view": 1},
+        "view": {"payable": 1},
+    }
+    assert [c["codehash"] for c in report["per_contract"]] == ["0x01", "0x02", "0x03"]
+    assert report["by_compiler"]["vyper 0.3"]["contracts"] == 2
+    assert report["by_compiler"]["solidity 0.8"]["contracts"] == 1
+
+    by_compiler = report["by_compiler"]
+    for metric in ("selectors", "events"):
+        for field in ("tp", "pred", "gt"):
+            total = sum(g[metric][field] for g in by_compiler.values())
+            assert total == report[metric][field]
+    for field in ("exact", "checked"):
+        total = sum(g["mutability"][field] for g in by_compiler.values())
+        assert total == report["mutability"][field]
+    merged = {}
+    for group in by_compiler.values():
+        for expected, bucket in group["mutability_confusion"].items():
+            dest = merged.setdefault(expected, {})
+            for predicted, count in bucket.items():
+                dest[predicted] = dest.get(predicted, 0) + count
+    assert merged == report["mutability_confusion"]
 
 
 def test_llm_config_defaults(monkeypatch):
