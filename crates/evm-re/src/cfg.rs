@@ -31,6 +31,14 @@ pub struct BasicBlock {
     pub ends_with_stop: bool,
 }
 
+/// A natural loop identified by a single header and one or more back-edge tails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NaturalLoop {
+    pub header_pc: usize,
+    pub back_edges: Vec<usize>,
+    pub body_pcs: BTreeSet<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlFlowGraph {
     pub blocks: BTreeMap<usize, BasicBlock>,
@@ -165,6 +173,200 @@ impl ControlFlowGraph {
         }
     }
 
+    /// Return the basic block whose `[start_pc, end_pc)` range contains `pc`.
+    pub fn block_containing_pc(&self, pc: usize) -> Option<&BasicBlock> {
+        let (_, block) = self.blocks.range(..=pc).next_back()?;
+        if pc < block.end_pc { Some(block) } else { None }
+    }
+
+    /// Sorted, deduplicated predecessor block PCs for every block in the CFG.
+    pub fn predecessors(&self) -> BTreeMap<usize, Vec<usize>> {
+        let mut preds: BTreeMap<usize, BTreeSet<usize>> = self
+            .blocks
+            .keys()
+            .map(|&pc| (pc, BTreeSet::new()))
+            .collect();
+        for (&src_pc, block) in &self.blocks {
+            for edge in &block.edges {
+                if self.blocks.contains_key(&edge.target_pc) {
+                    preds.entry(edge.target_pc).or_default().insert(src_pc);
+                }
+            }
+        }
+        preds
+            .into_iter()
+            .map(|(pc, set)| (pc, set.into_iter().collect()))
+            .collect()
+    }
+
+    /// Deterministic reverse postorder of all blocks reachable from `entry_pc`.
+    pub fn reverse_postorder(&self, entry_pc: usize) -> Vec<usize> {
+        if !self.blocks.contains_key(&entry_pc) {
+            return Vec::new();
+        }
+        let mut visited = BTreeSet::new();
+        let mut postorder = Vec::new();
+        let mut stack: Vec<(usize, usize)> = vec![(entry_pc, 0)];
+        visited.insert(entry_pc);
+
+        while let Some((pc, edge_idx)) = stack.last_mut() {
+            let Some(block) = self.blocks.get(pc) else {
+                stack.pop();
+                continue;
+            };
+            if *edge_idx < block.edges.len() {
+                let target_pc = block.edges[*edge_idx].target_pc;
+                *edge_idx += 1;
+                if self.blocks.contains_key(&target_pc) && visited.insert(target_pc) {
+                    stack.push((target_pc, 0));
+                }
+            } else {
+                let done_pc = *pc;
+                stack.pop();
+                postorder.push(done_pc);
+            }
+        }
+
+        postorder.reverse();
+        postorder
+    }
+
+    /// Immediate dominators of all blocks reachable from `entry_pc`, computed with the
+    /// Cooper-Harvey-Kennedy iterative algorithm. `entry_pc` dominates itself.
+    pub fn immediate_dominators(&self, entry_pc: usize) -> BTreeMap<usize, usize> {
+        let rpo = self.reverse_postorder(entry_pc);
+        if rpo.is_empty() {
+            return BTreeMap::new();
+        }
+        let index: BTreeMap<usize, usize> =
+            rpo.iter().enumerate().map(|(i, &pc)| (pc, i)).collect();
+        let preds = self.predecessors();
+        let entry_idx = index[&entry_pc];
+        let mut dom: Vec<Option<usize>> = vec![None; rpo.len()];
+        dom[entry_idx] = Some(entry_pc);
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (i, &block_pc) in rpo.iter().enumerate() {
+                if i == entry_idx {
+                    continue;
+                }
+                let Some(block_preds) = preds.get(&block_pc) else {
+                    continue;
+                };
+                let mut new_idom: Option<usize> = None;
+                for &pred_pc in block_preds {
+                    let Some(&pred_idx) = index.get(&pred_pc) else {
+                        continue;
+                    };
+                    if dom[pred_idx].is_none() {
+                        continue;
+                    }
+                    new_idom = Some(match new_idom {
+                        None => pred_pc,
+                        Some(current) => intersect_dominators(pred_pc, current, &dom, &index),
+                    });
+                }
+                if let Some(candidate) = new_idom
+                    && dom[i] != Some(candidate)
+                {
+                    dom[i] = Some(candidate);
+                    changed = true;
+                }
+            }
+        }
+
+        rpo.iter()
+            .enumerate()
+            .filter_map(|(i, &pc)| dom[i].map(|idom| (pc, idom)))
+            .collect()
+    }
+
+    /// True if block `dom` dominates block `node` in the dominator map `idom`.
+    pub fn dominates(&self, idom: &BTreeMap<usize, usize>, dom: usize, node: usize) -> bool {
+        if !idom.contains_key(&node) {
+            return false;
+        }
+        if dom == node {
+            return true;
+        }
+        let mut seen = BTreeSet::new();
+        let mut current = node;
+        while let Some(&parent) = idom.get(&current) {
+            if parent == current || !seen.insert(current) {
+                break;
+            }
+            if parent == dom {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Natural loops reachable from `entry_pc`, one per header with sorted back-edge tails and
+    /// a deterministic reverse-DFS loop body.
+    pub fn natural_loops(&self, entry_pc: usize) -> Vec<NaturalLoop> {
+        let idom = self.immediate_dominators(entry_pc);
+        if idom.is_empty() {
+            return Vec::new();
+        }
+        let preds = self.predecessors();
+        let mut back_edges_by_header: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+
+        // A back edge is src -> dst where the target (loop header) dominates the source (tail).
+        for (&src_pc, block) in &self.blocks {
+            if !idom.contains_key(&src_pc) {
+                continue;
+            }
+            for edge in &block.edges {
+                let header_pc = edge.target_pc;
+                if idom.contains_key(&header_pc) && self.dominates(&idom, header_pc, src_pc) {
+                    back_edges_by_header
+                        .entry(header_pc)
+                        .or_default()
+                        .insert(src_pc);
+                }
+            }
+        }
+
+        let mut loops = Vec::with_capacity(back_edges_by_header.len());
+        for (header_pc, tails) in back_edges_by_header {
+            let mut body_pcs = BTreeSet::new();
+            body_pcs.insert(header_pc);
+            let mut stack: Vec<usize> = tails.iter().copied().collect();
+            while let Some(node_pc) = stack.pop() {
+                if !body_pcs.insert(node_pc) {
+                    continue;
+                }
+                if let Some(node_preds) = preds.get(&node_pc) {
+                    for &pred_pc in node_preds {
+                        if !body_pcs.contains(&pred_pc) {
+                            stack.push(pred_pc);
+                        }
+                    }
+                }
+            }
+            loops.push(NaturalLoop {
+                header_pc,
+                back_edges: tails.into_iter().collect(),
+                body_pcs,
+            });
+        }
+        loops
+    }
+
+    /// Block start PCs that are not statically reachable from `entry_pc`.
+    pub fn unreachable_blocks(&self, entry_pc: usize) -> BTreeSet<usize> {
+        let reachable = self.reachable_from(entry_pc, self.blocks.len().max(1));
+        self.blocks
+            .keys()
+            .copied()
+            .filter(|pc| !reachable.contains(pc))
+            .collect()
+    }
+
     /// Breadth-first traversal of all statically reachable block start PCs from `entry_pc`.
     pub fn reachable_from(&self, entry_pc: usize, max_blocks: usize) -> BTreeSet<usize> {
         let mut visited = BTreeSet::new();
@@ -187,6 +389,34 @@ impl ControlFlowGraph {
         }
         visited
     }
+}
+
+/// Cooper-Harvey-Kennedy dominator intersection using reverse-postorder indices.
+fn intersect_dominators(
+    mut b1: usize,
+    mut b2: usize,
+    dom: &[Option<usize>],
+    index: &BTreeMap<usize, usize>,
+) -> usize {
+    while b1 != b2 {
+        while index.get(&b1).copied().unwrap_or(usize::MAX)
+            > index.get(&b2).copied().unwrap_or(usize::MAX)
+        {
+            match index.get(&b1).and_then(|&i| dom[i]) {
+                Some(next) => b1 = next,
+                None => return b1,
+            }
+        }
+        while index.get(&b2).copied().unwrap_or(usize::MAX)
+            > index.get(&b1).copied().unwrap_or(usize::MAX)
+        {
+            match index.get(&b2).and_then(|&i| dom[i]) {
+                Some(next) => b2 = next,
+                None => return b2,
+            }
+        }
+    }
+    b1
 }
 
 /// Look back at the instruction immediately before JUMP/JUMPI for a constant PUSH target.
