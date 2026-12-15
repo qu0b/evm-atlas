@@ -3,19 +3,29 @@
 Scores `evm-re` predictions stored in SQLite against verified Sourcify ABIs:
 - 4-byte function selector precision, recall, and F1
 - 32-byte event topic0 precision, recall, and F1
-- Function state-mutability accuracy
-- Per-contract failure taxonomy to guide the next `evm-re` improvement pass
+- Function state-mutability accuracy and confusion matrix
+- Per-contract and per-compiler failure diagnostics to guide the next `evm-re` pass
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from Crypto.Hash import keccak
+
+_ABI_TYPE_RE = re.compile(r"^(?P<base>[A-Za-z0-9_]+)(?P<suffix>(?:\[\d*\])*)$")
+_SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_LEGACY_TYPE_ALIASES = {
+    "uint": "uint256",
+    "int": "int256",
+    "ufixed": "ufixed128x18",
+    "fixed": "fixed128x18",
+}
 
 
 def keccak256_hex(text: str) -> str:
@@ -25,22 +35,48 @@ def keccak256_hex(text: str) -> str:
 
 
 def canonical_abi_type(param: dict[str, Any]) -> str:
-    t = param["type"]
-    if t.startswith("tuple"):
-        suffix = t[len("tuple") :]
-        inner = ",".join(canonical_abi_type(c) for c in param.get("components", []))
+    """Return the canonical Solidity ABI type for a parameter dict.
+
+    Normalizes legacy shorthand aliases (`uint`, `int`, `fixed`, `ufixed`) while
+    preserving explicit widths and recursively expanding nested tuple arrays.
+    """
+    if not isinstance(param, dict):
+        return ""
+    raw = param.get("type")
+    if not isinstance(raw, str):
+        return ""
+    t = raw.strip()
+    match = _ABI_TYPE_RE.fullmatch(t)
+    if match is None:
+        return t
+    base = match.group("base")
+    suffix = match.group("suffix")
+    if base == "tuple":
+        components = param.get("components", [])
+        if not isinstance(components, list):
+            components = []
+        inner = ",".join(canonical_abi_type(c) for c in components)
         return f"({inner}){suffix}"
-    return t
+    return f"{_LEGACY_TYPE_ALIASES.get(base, base)}{suffix}"
 
 
 def abi_signature(item: dict[str, Any]) -> str:
-    args = ",".join(canonical_abi_type(p) for p in item.get("inputs", []))
-    return f"{item['name']}({args})"
+    if not isinstance(item, dict):
+        return "()"
+    name = item.get("name", "")
+    inputs = item.get("inputs", [])
+    if not isinstance(inputs, list):
+        inputs = []
+    args = ",".join(canonical_abi_type(p) for p in inputs)
+    return f"{name}({args})"
 
 
 def normalize_abi_mutability(item: dict[str, Any]) -> str:
-    if "stateMutability" in item:
-        return item["stateMutability"].lower()
+    if not isinstance(item, dict):
+        return "nonpayable"
+    state_mutability = item.get("stateMutability")
+    if isinstance(state_mutability, str) and state_mutability.strip():
+        return state_mutability.strip().lower()
     if item.get("payable"):
         return "payable"
     if item.get("constant"):
@@ -65,6 +101,156 @@ class ContractEvalResult:
     mut_exact: int = 0
 
 
+def _increment_confusion(
+    confusion: dict[str, dict[str, int]], expected: str, predicted: str
+) -> None:
+    bucket = confusion.setdefault(expected, {})
+    bucket[predicted] = bucket.get(predicted, 0) + 1
+
+
+def _merge_confusion(target: dict[str, dict[str, int]], source: dict[str, dict[str, int]]) -> None:
+    for expected, bucket in source.items():
+        dest = target.setdefault(expected, {})
+        for predicted, count in bucket.items():
+            dest[predicted] = dest.get(predicted, 0) + count
+
+
+def _prf(tp: int, pred: int, gt: int) -> dict[str, float]:
+    p = tp / pred if pred else 1.0
+    r = tp / gt if gt else 1.0
+    f1 = (2 * p * r / (p + r)) if (tp and (p + r)) else 0.0
+    return {"precision": round(p, 4), "recall": round(r, 4), "f1": round(f1, 4)}
+
+
+def _compiler_group(compiler_version: str) -> str:
+    """Group a compiler version string into `<family> <major>.<minor>`."""
+    raw = (compiler_version or "").strip()
+    if not raw:
+        return "unknown"
+    lower = raw.lower()
+    if "vyper" in lower:
+        family = "vyper"
+    elif "solc" in lower or "solidity" in lower:
+        family = "solidity"
+    elif "yul" in lower:
+        family = "yul"
+    elif raw[0].isdigit():
+        family = "solidity"
+    else:
+        family = "unknown"
+    match = _SEMVER_RE.search(lower)
+    if match:
+        return f"{family} {match.group(1)}.{match.group(2)}"
+    return family
+
+
+def evaluate_contract(
+    abi: list[dict[str, Any]],
+    analysis: dict[str, Any],
+    *,
+    codehash: str = "",
+    contract_name: str = "Unknown",
+    compiler_version: str = "unknown",
+) -> tuple[ContractEvalResult, dict[str, dict[str, int]]]:
+    """Score one contract offline without touching SQLite.
+
+    Returns the per-contract result and a mutability confusion matrix mapping
+    `expected_mutability -> {predicted_mutability: count}` over matched selectors.
+    """
+    gt_fn_map: dict[str, tuple[str, str]] = {}
+    gt_ev_map: dict[str, str] = {}
+
+    if isinstance(abi, list):
+        for item in abi:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind == "function":
+                name = item.get("name")
+                inputs = item.get("inputs", [])
+                if not isinstance(name, str) or not name or not isinstance(inputs, list):
+                    continue
+                sig = abi_signature(item)
+                sel = keccak256_hex(sig)[:10]
+                gt_fn_map[sel] = (sig, normalize_abi_mutability(item))
+            elif kind == "event" and not item.get("anonymous", False):
+                name = item.get("name")
+                inputs = item.get("inputs", [])
+                if not isinstance(name, str) or not name or not isinstance(inputs, list):
+                    continue
+                sig = abi_signature(item)
+                topic0 = keccak256_hex(sig)
+                gt_ev_map[topic0] = sig
+
+    dispatch: Any = analysis.get("dispatch") if isinstance(analysis, dict) else None
+    if not isinstance(dispatch, dict):
+        dispatch = {}
+
+    raw_functions = dispatch.get("functions", [])
+    if not isinstance(raw_functions, list):
+        raw_functions = []
+    pred_fn_map: dict[str, str] = {}
+    for entry in raw_functions:
+        if not isinstance(entry, dict):
+            continue
+        selector = entry.get("selector")
+        if not isinstance(selector, str) or not selector.strip():
+            continue
+        mutability = entry.get("mutability")
+        if isinstance(mutability, str) and mutability.strip():
+            predicted_mutability = mutability.strip().lower()
+        else:
+            predicted_mutability = "unknown"
+        pred_fn_map[selector.strip().lower()] = predicted_mutability
+
+    raw_events = dispatch.get("events", [])
+    if not isinstance(raw_events, list):
+        raw_events = []
+    pred_ev_set: set[str] = set()
+    for entry in raw_events:
+        if not isinstance(entry, dict):
+            continue
+        topic0 = entry.get("topic0")
+        if isinstance(topic0, str) and topic0.strip():
+            pred_ev_set.add(topic0.strip().lower())
+
+    gt_s_set = set(gt_fn_map)
+    pred_s_set = set(pred_fn_map)
+    tp_s = gt_s_set & pred_s_set
+
+    gt_e_set = set(gt_ev_map)
+    tp_e = gt_e_set & pred_ev_set
+
+    mut_confusion: dict[str, dict[str, int]] = {}
+    mut_exact = 0
+    for sel in tp_s:
+        expected = gt_fn_map[sel][1]
+        predicted = pred_fn_map[sel]
+        if predicted == expected:
+            mut_exact += 1
+        _increment_confusion(mut_confusion, expected, predicted)
+
+    missed = [f"{sel} ({gt_fn_map[sel][0]})" for sel in sorted(gt_s_set - pred_s_set)]
+    extra = sorted(pred_s_set - gt_s_set)
+
+    result = ContractEvalResult(
+        codehash=codehash,
+        contract_name=contract_name or "Unknown",
+        compiler_version=compiler_version or "unknown",
+        gt_selectors=len(gt_s_set),
+        pred_selectors=len(pred_s_set),
+        tp_selectors=len(tp_s),
+        missed_selectors=missed,
+        extra_selectors=extra,
+        gt_events=len(gt_e_set),
+        pred_events=len(pred_ev_set),
+        tp_events=len(tp_e),
+        mut_checked=len(tp_s),
+        mut_exact=mut_exact,
+    )
+    return result, mut_confusion
+
+
 def evaluate_store(db_path: Path) -> dict[str, Any]:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -83,76 +269,91 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
     tot_tp_s = tot_gt_s = tot_pred_s = 0
     tot_tp_e = tot_gt_e = tot_pred_e = 0
     tot_mut_checked = tot_mut_exact = 0
+    mutability_confusion: dict[str, dict[str, int]] = {}
+    compiler_totals: dict[str, dict[str, Any]] = {}
 
     for row in rows:
-        abi = json.loads(row["abi_json"])
-        analysis = json.loads(row["analysis_json"])
+        try:
+            abi = json.loads(row["abi_json"])
+        except (TypeError, json.JSONDecodeError):
+            abi = []
+        try:
+            analysis = json.loads(row["analysis_json"])
+        except (TypeError, json.JSONDecodeError):
+            analysis = {}
 
-        gt_fn_map: dict[str, tuple[str, str]] = {}
-        gt_ev_map: dict[str, str] = {}
-
-        for item in abi:
-            kind = item.get("type")
-            if kind == "function":
-                sig = abi_signature(item)
-                sel = keccak256_hex(sig)[:10]
-                gt_fn_map[sel] = (sig, normalize_abi_mutability(item))
-            elif kind == "event" and not item.get("anonymous", False):
-                sig = abi_signature(item)
-                topic0 = keccak256_hex(sig)
-                gt_ev_map[topic0] = sig
-
-        pred_fn_map: dict[str, str] = {
-            f["selector"].lower(): f["mutability"].lower()
-            for f in analysis["dispatch"]["functions"]
-        }
-        pred_ev_set = {e["topic0"].lower() for e in analysis["dispatch"]["events"]}
-
-        gt_s_set = set(gt_fn_map.keys())
-        pred_s_set = set(pred_fn_map.keys())
-        tp_s = gt_s_set & pred_s_set
-
-        gt_e_set = set(gt_ev_map.keys())
-        tp_e = gt_e_set & pred_ev_set
-
-        mut_checked = len(tp_s)
-        mut_exact = sum(1 for sel in tp_s if pred_fn_map[sel] == gt_fn_map[sel][1])
-
-        tot_tp_s += len(tp_s)
-        tot_gt_s += len(gt_s_set)
-        tot_pred_s += len(pred_s_set)
-        tot_tp_e += len(tp_e)
-        tot_gt_e += len(gt_e_set)
-        tot_pred_e += len(pred_ev_set)
-        tot_mut_checked += mut_checked
-        tot_mut_exact += mut_exact
-
-        missed = [f"{sel} ({gt_fn_map[sel][0]})" for sel in sorted(gt_s_set - pred_s_set)]
-        extra = sorted(pred_s_set - gt_s_set)
-
-        results.append(
-            ContractEvalResult(
-                codehash=row["codehash"],
-                contract_name=row["contract_name"] or "Unknown",
-                compiler_version=row["compiler_version"] or "unknown",
-                gt_selectors=len(gt_s_set),
-                pred_selectors=len(pred_s_set),
-                tp_selectors=len(tp_s),
-                missed_selectors=missed,
-                extra_selectors=extra,
-                gt_events=len(gt_e_set),
-                pred_events=len(pred_ev_set),
-                tp_events=len(tp_e),
-                mut_checked=mut_checked,
-                mut_exact=mut_exact,
-            )
+        compiler_version = row["compiler_version"] or "unknown"
+        result, contract_confusion = evaluate_contract(
+            abi,
+            analysis,
+            codehash=row["codehash"],
+            contract_name=row["contract_name"] or "Unknown",
+            compiler_version=compiler_version,
         )
+        results.append(result)
 
-    def prf(tp: int, pred: int, gt: int) -> dict[str, float]:
-        p = tp / pred if pred else 1.0
-        r = tp / gt if gt else 1.0
-        f1 = (2 * p * r / (p + r)) if (p + r) else 0.0
-        return {"precision": round(p, 4), "recall": round(r, 4), "f1": round(f1, 4)}
+        tot_tp_s += result.tp_selectors
+        tot_gt_s += result.gt_selectors
+        tot_pred_s += result.pred_selectors
+        tot_tp_e += result.tp_events
+        tot_gt_e += result.gt_events
+        tot_pred_e += result.pred_events
+        tot_mut_checked += result.mut_checked
+        tot_mut_exact += result.mut_exact
+        _merge_confusion(mutability_confusion, contract_confusion)
+
+        group = _compiler_group(compiler_version)
+        bucket = compiler_totals.setdefault(
+            group,
+            {
+                "contracts": 0,
+                "tp_s": 0,
+                "pred_s": 0,
+                "gt_s": 0,
+                "tp_e": 0,
+                "pred_e": 0,
+                "gt_e": 0,
+                "mut_checked": 0,
+                "mut_exact": 0,
+                "confusion": {},
+            },
+        )
+        bucket["contracts"] += 1
+        bucket["tp_s"] += result.tp_selectors
+        bucket["pred_s"] += result.pred_selectors
+        bucket["gt_s"] += result.gt_selectors
+        bucket["tp_e"] += result.tp_events
+        bucket["pred_e"] += result.pred_events
+        bucket["gt_e"] += result.gt_events
+        bucket["mut_checked"] += result.mut_checked
+        bucket["mut_exact"] += result.mut_exact
+        _merge_confusion(bucket["confusion"], contract_confusion)
+
+    by_compiler: dict[str, dict[str, Any]] = {}
+    for group, bucket in compiler_totals.items():
+        checked = bucket["mut_checked"]
+        exact = bucket["mut_exact"]
+        by_compiler[group] = {
+            "contracts": bucket["contracts"],
+            "selectors": {
+                "tp": bucket["tp_s"],
+                "pred": bucket["pred_s"],
+                "gt": bucket["gt_s"],
+                **_prf(bucket["tp_s"], bucket["pred_s"], bucket["gt_s"]),
+            },
+            "events": {
+                "tp": bucket["tp_e"],
+                "pred": bucket["pred_e"],
+                "gt": bucket["gt_e"],
+                **_prf(bucket["tp_e"], bucket["pred_e"], bucket["gt_e"]),
+            },
+            "mutability": {
+                "exact": exact,
+                "checked": checked,
+                "accuracy": round(exact / checked, 4) if checked else 0.0,
+            },
+            "mutability_confusion": bucket["confusion"],
+        }
 
     return {
         "contracts_evaluated": len(results),
@@ -160,18 +361,20 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             "tp": tot_tp_s,
             "pred": tot_pred_s,
             "gt": tot_gt_s,
-            **prf(tot_tp_s, tot_pred_s, tot_gt_s),
+            **_prf(tot_tp_s, tot_pred_s, tot_gt_s),
         },
         "events": {
             "tp": tot_tp_e,
             "pred": tot_pred_e,
             "gt": tot_gt_e,
-            **prf(tot_tp_e, tot_pred_e, tot_gt_e),
+            **_prf(tot_tp_e, tot_pred_e, tot_gt_e),
         },
         "mutability": {
             "exact": tot_mut_exact,
             "checked": tot_mut_checked,
             "accuracy": round(tot_mut_exact / tot_mut_checked, 4) if tot_mut_checked else 0.0,
         },
+        "mutability_confusion": mutability_confusion,
+        "by_compiler": by_compiler,
         "per_contract": [r.__dict__ for r in results],
     }
