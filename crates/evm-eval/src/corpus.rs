@@ -1,6 +1,6 @@
 //! Loading and validating the checked-in offline golden corpus.
 
-use crate::abi::AbiItem;
+use crate::abi::{AbiItem, AbiParam};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -68,6 +68,65 @@ pub struct GoldenContract {
 pub struct GoldenCorpus {
     pub manifest: Manifest,
     pub contracts: Vec<GoldenContract>,
+}
+
+const KNOWN_ABI_ITEM_TYPES: &[&str] = &[
+    "function",
+    "constructor",
+    "fallback",
+    "receive",
+    "event",
+    "error",
+];
+
+fn validate_abi_param(param: &AbiParam, context: &str) -> Result<()> {
+    if param.abi_type.trim().is_empty() {
+        bail!("{context} has a parameter with an empty type");
+    }
+    if let Some(suffix) = param.abi_type.strip_prefix("tuple") {
+        if !(suffix.is_empty() || suffix.starts_with('[')) {
+            bail!("{context} has invalid tuple type `{}`", param.abi_type);
+        }
+        if param.components.is_empty() {
+            bail!(
+                "{context} tuple type `{}` has no components",
+                param.abi_type
+            );
+        }
+        for component in &param.components {
+            validate_abi_param(component, context)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reject structurally malformed ABI items that would otherwise be silently ignored or produce
+/// bogus canonical signatures during scoring.
+fn validate_abi(abi: &[AbiItem]) -> Result<()> {
+    for (index, item) in abi.iter().enumerate() {
+        let context = format!("ABI item #{index}");
+        if !KNOWN_ABI_ITEM_TYPES.contains(&item.item_type.as_str()) {
+            bail!("{context} has missing or unknown type `{}`", item.item_type);
+        }
+        if matches!(item.item_type.as_str(), "function" | "event" | "error")
+            && item.name.trim().is_empty()
+        {
+            bail!("{context} ({}) has an empty name", item.item_type);
+        }
+        if let Some(state_mutability) = &item.state_mutability {
+            let normalized = state_mutability.to_ascii_lowercase();
+            if !matches!(
+                normalized.as_str(),
+                "pure" | "view" | "nonpayable" | "payable"
+            ) {
+                bail!("{context} has invalid stateMutability `{state_mutability}`");
+            }
+        }
+        for input in &item.inputs {
+            validate_abi_param(input, &format!("{context} input"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Load and validate `manifest.toml` and every referenced contract file under `corpus_dir`.
@@ -143,6 +202,8 @@ pub fn load_corpus(corpus_dir: &Path) -> Result<GoldenCorpus> {
                 file.name
             );
         }
+        validate_abi(&file.abi)
+            .with_context(|| format!("invalid ABI for golden contract `{}`", entry.id))?;
 
         let bytecode = evm_re::decode_hex_bytecode(&file.bytecode)
             .with_context(|| format!("decode bytecode for golden contract `{}`", entry.id))?;
@@ -276,6 +337,83 @@ mod tests {
         )
         .unwrap();
         assert!(load_corpus(&dir).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_raw_contract(dir: &Path, contract_text: &str) {
+        fs::write(dir.join("contracts/simple.json"), contract_text).unwrap();
+    }
+
+    #[test]
+    fn rejects_malformed_contract_json() {
+        let dir = temp_corpus_dir("malformed-json");
+        write_contract(&dir, "", "Simple");
+        write_raw_contract(&dir, "{ \"name\": \"Simple\", \"bytecode\": \"0x6000\", ");
+        let err = load_corpus(&dir).unwrap_err().to_string();
+        assert!(err.contains("parse golden contract"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_malformed_abi_items_and_parameters() {
+        let cases = [
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"name":"f","inputs":[]}]}"#,
+                "missing or unknown type",
+            ),
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"type":"function","name":"","inputs":[]}]}"#,
+                "empty name",
+            ),
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"type":"function","name":"f","inputs":[{"name":"x"}],"stateMutability":"view"}]}"#,
+                "empty type",
+            ),
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"type":"function","name":"f","inputs":[{"name":"x","type":"tuple"}],"stateMutability":"view"}]}"#,
+                "no components",
+            ),
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"type":"function","name":"f","inputs":[],"stateMutability":"bogus"}]}"#,
+                "invalid stateMutability",
+            ),
+            (
+                r#"{"name":"Simple","bytecode":"0x6000","abi":[{"type":"function","name":"f","inputs":[{"type":"tuplefoo"}]}]}"#,
+                "invalid tuple type",
+            ),
+        ];
+        for (index, (json, expected)) in cases.iter().enumerate() {
+            let dir = temp_corpus_dir(&format!("malformed-abi-{index}"));
+            write_contract(&dir, "", "Simple");
+            write_raw_contract(&dir, json);
+            let err = load_corpus(&dir).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(expected), "case {index}: {err}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_version_and_empty_manifest() {
+        let dir = temp_corpus_dir("schema");
+        write_contract(&dir, "", "Simple");
+        let manifest = fs::read_to_string(dir.join("manifest.toml")).unwrap();
+        fs::write(
+            dir.join("manifest.toml"),
+            manifest.replace("schema_version = 1", "schema_version = 2"),
+        )
+        .unwrap();
+        let err = load_corpus(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported golden corpus manifest schema_version 2"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(dir);
+
+        let dir = temp_corpus_dir("empty-manifest");
+        fs::write(dir.join("manifest.toml"), "schema_version = 1\n").unwrap();
+        let err = load_corpus(&dir).unwrap_err().to_string();
+        assert!(err.contains("contains no contracts"), "{err}");
         let _ = fs::remove_dir_all(dir);
     }
 }

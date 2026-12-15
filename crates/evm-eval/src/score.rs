@@ -14,10 +14,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCORE_DECIMALS: f64 = 10_000.0;
 
-/// Round a metric to 4 decimal places, matching the display/baseline precision of the Python
-/// evaluation loop.
+/// Round a metric to 4 decimal places, matching Python's round-half-to-even behavior and the
+/// display/baseline precision of the Python evaluation loop.
 pub fn round4(value: f64) -> f64 {
-    (value * SCORE_DECIMALS).round() / SCORE_DECIMALS
+    if !value.is_finite() {
+        return value;
+    }
+    let scaled = value * SCORE_DECIMALS;
+    let floor = scaled.floor();
+    let fraction = scaled - floor;
+    let rounded = if fraction > 0.5 || (fraction == 0.5 && floor % 2.0 != 0.0) {
+        floor + 1.0
+    } else {
+        floor
+    };
+    rounded / SCORE_DECIMALS
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -422,6 +433,15 @@ mod tests {
     }
 
     #[test]
+    fn round4_matches_python_half_even_ties() {
+        assert_eq!(round4(1.0 / 32.0), 0.0312);
+        assert_eq!(round4(3.0 / 32.0), 0.0938);
+        assert_eq!(round4(52.0 / 69.0), 0.7536);
+        assert!(round4(f64::NAN).is_nan());
+        assert!(round4(f64::INFINITY).is_infinite());
+    }
+
+    #[test]
     fn prf_matches_reference_formula() {
         let metrics = prf(3, 4, 6);
         assert_eq!(metrics.precision, 0.75);
@@ -493,5 +513,153 @@ mod tests {
             keccak256_hex("Approval(address,address,uint256)"),
             approval_topic
         );
+    }
+
+    #[test]
+    fn anonymous_events_are_excluded_from_ground_truth() {
+        let mut anonymous = ev_item("Shh", vec![param("uint256")]);
+        anonymous.anonymous = Some(true);
+        let visible = ev_item("Visible", vec![param("uint256")]);
+        let mut explicit_non_anonymous = ev_item("NotAnon", vec![param("address")]);
+        explicit_non_anonymous.anonymous = Some(false);
+
+        let anonymous_topic = keccak256_hex("Shh(uint256)");
+        let visible_topic = keccak256_hex("Visible(uint256)");
+        let non_anon_topic = keccak256_hex("NotAnon(address)");
+        let analysis = analysis_with(
+            vec![],
+            vec![
+                anonymous_topic.as_str(),
+                visible_topic.as_str(),
+                non_anon_topic.as_str(),
+                "0x1111111111111111111111111111111111111111111111111111111111111111",
+            ],
+        );
+        let result = evaluate_contract(
+            &[anonymous, visible, explicit_non_anonymous],
+            &analysis,
+            "Events",
+            "0.8.24",
+        );
+        assert_eq!(result.gt_events, 2);
+        assert_eq!(result.pred_events, 4);
+        assert_eq!(result.tp_events, 2);
+        assert_eq!(result.missed_events.len(), 0);
+        assert_eq!(result.extra_events.len(), 2);
+        assert!(result.extra_events.contains(&anonymous_topic.to_string()));
+
+        let scores = aggregate_scores(&[result]);
+        assert_eq!(scores.events.precision, 0.5);
+        assert_eq!(scores.events.recall, 1.0);
+    }
+
+    #[test]
+    fn empty_ground_truth_and_empty_predictions_are_finite() {
+        let empty_abi: Vec<AbiItem> = vec![];
+        let empty_analysis = analysis_with(vec![], vec![]);
+        let result = evaluate_contract(&empty_abi, &empty_analysis, "Empty", "0.8.24");
+        assert_eq!(result.gt_selectors, 0);
+        assert_eq!(result.pred_selectors, 0);
+        assert_eq!(result.gt_events, 0);
+        assert_eq!(result.mut_checked, 0);
+        let scores = aggregate_scores(&[result]);
+        assert_eq!(scores.selectors.f1, 1.0);
+        assert_eq!(scores.events.f1, 1.0);
+        assert_eq!(scores.mutability.accuracy, 0.0);
+
+        let nonzero_analysis = analysis_with(
+            vec![("0xdeadbeef", Mutability::Payable)],
+            vec!["0x2222222222222222222222222222222222222222222222222222222222222222"],
+        );
+        let scores = aggregate_scores(&[evaluate_contract(
+            &empty_abi,
+            &nonzero_analysis,
+            "Empty",
+            "0.8.24",
+        )]);
+        assert_eq!(scores.selectors.precision, 0.0);
+        assert_eq!(scores.selectors.recall, 1.0);
+        assert_eq!(scores.selectors.f1, 0.0);
+        assert_eq!(scores.events.precision, 0.0);
+        assert_eq!(scores.events.recall, 1.0);
+        assert_eq!(scores.mutability.accuracy, 0.0);
+        for metric in [
+            scores.selectors.precision,
+            scores.selectors.recall,
+            scores.selectors.f1,
+            scores.events.precision,
+            scores.events.recall,
+            scores.events.f1,
+            scores.mutability.accuracy,
+        ] {
+            assert!(metric.is_finite());
+        }
+
+        let abi = vec![fn_item("alpha", vec![], "view")];
+        let scores =
+            aggregate_scores(&[evaluate_contract(&abi, &empty_analysis, "Missed", "0.8.24")]);
+        assert_eq!(scores.selectors.precision, 1.0);
+        assert_eq!(scores.selectors.recall, 0.0);
+        assert_eq!(scores.selectors.f1, 0.0);
+        assert_eq!(scores.mutability.accuracy, 0.0);
+    }
+
+    #[test]
+    fn prf_is_finite_at_all_zero_boundaries() {
+        for (tp, pred, gt) in [
+            (0, 0, 0),
+            (0, 0, 5),
+            (0, 5, 0),
+            (0, 5, 5),
+            (5, 5, 5),
+            (1, 3, 3),
+        ] {
+            let metrics = prf(tp, pred, gt);
+            assert!(metrics.precision.is_finite(), "{tp},{pred},{gt}");
+            assert!(metrics.recall.is_finite(), "{tp},{pred},{gt}");
+            assert!(metrics.f1.is_finite(), "{tp},{pred},{gt}");
+        }
+        assert_eq!(prf(0, 0, 5).precision, 1.0);
+        assert_eq!(prf(0, 0, 5).recall, 0.0);
+        assert_eq!(prf(0, 0, 5).f1, 0.0);
+        assert_eq!(prf(0, 5, 0).precision, 0.0);
+        assert_eq!(prf(0, 5, 0).recall, 1.0);
+        assert_eq!(prf(0, 5, 0).f1, 0.0);
+    }
+
+    #[test]
+    fn per_contract_findings_are_sorted_deterministically() {
+        let abi = vec![
+            fn_item("zeta", vec![], "view"),
+            fn_item("alpha", vec![], "view"),
+            fn_item("mid", vec![param("uint256")], "nonpayable"),
+            ev_item("ZEvent", vec![param("uint256")]),
+            ev_item("AEvent", vec![param("uint256")]),
+        ];
+        let analysis = analysis_with(
+            vec![
+                ("0xffffffff", Mutability::Pure),
+                ("0x00000001", Mutability::Payable),
+                ("0x00000002", Mutability::View),
+            ],
+            vec![
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+        );
+        let first = evaluate_contract(&abi, &analysis, "Sorted", "0.8.24");
+        let second = evaluate_contract(&abi, &analysis, "Sorted", "0.8.24");
+        assert_eq!(first, second);
+
+        let sorted = |values: &[String]| {
+            let mut copy = values.to_vec();
+            copy.sort();
+            copy == values
+        };
+        assert!(sorted(&first.missed_selectors));
+        assert!(sorted(&first.extra_selectors));
+        assert!(sorted(&first.missed_events));
+        assert!(sorted(&first.extra_events));
+        assert!(sorted(&first.mutability_mismatches));
     }
 }

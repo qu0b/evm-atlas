@@ -47,6 +47,11 @@ impl BaselineMetrics {
     }
 }
 
+/// Treat non-finite values as failures too, so a NaN cannot silently bypass a `>= threshold` check.
+fn metric_regressed(actual: f64, threshold: f64) -> bool {
+    !actual.is_finite() || !threshold.is_finite() || actual < threshold
+}
+
 /// `corpus/golden/baseline.json`: recorded current baseline metrics plus enforced minimum
 /// thresholds. Raising any threshold above the current score fails the gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,18 +78,29 @@ impl Baseline {
             .with_context(|| format!("read baseline {}", path.display()))?;
         let baseline: Self = serde_json::from_str(&text)
             .with_context(|| format!("parse baseline {}", path.display()))?;
-        if baseline.schema_version != 1 {
+        baseline.validate()?;
+        Ok(baseline)
+    }
+
+    /// Validate schema version and finiteness of every recorded score and threshold.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != 1 {
             bail!(
                 "unsupported baseline schema_version {} (expected 1)",
-                baseline.schema_version
+                self.schema_version
             );
         }
-        for (name, value) in baseline.thresholds.entries() {
+        for (name, value) in self.baseline.entries() {
+            if !value.is_finite() {
+                bail!("baseline recorded metric `{name}` is not finite");
+            }
+        }
+        for (name, value) in self.thresholds.entries() {
             if !value.is_finite() {
                 bail!("baseline threshold `{name}` is not finite");
             }
         }
-        Ok(baseline)
+        Ok(())
     }
 }
 
@@ -104,7 +120,7 @@ pub fn check_regressions(scores: &Scores, baseline: &Baseline) -> Vec<Regression
     for ((name, actual_value), (_, threshold_value)) in
         actual_entries.into_iter().zip(threshold_entries)
     {
-        if actual_value < threshold_value {
+        if metric_regressed(actual_value, threshold_value) {
             regressions.push(Regression {
                 metric: name.to_string(),
                 actual: actual_value,
@@ -128,6 +144,13 @@ pub fn run_gate(corpus_dir: &Path, baseline_path: &Path) -> Result<GateOutcome> 
     let corpus = load_corpus(corpus_dir)?;
     let baseline = Baseline::load(baseline_path)?;
     let report = evaluate_corpus(&corpus);
+    if baseline.contracts != report.scores.contracts_evaluated {
+        bail!(
+            "baseline expects {} contracts but corpus evaluated {}",
+            baseline.contracts,
+            report.scores.contracts_evaluated
+        );
+    }
     let regressions = check_regressions(&report.scores, &baseline);
     let passed = regressions.is_empty();
     Ok(GateOutcome {
@@ -163,7 +186,7 @@ pub fn render_markdown_summary(outcome: &GateOutcome) -> String {
     for (((name, actual_value), (_, baseline_value)), (_, threshold_value)) in
         actual.into_iter().zip(recorded).zip(thresholds)
     {
-        let status = if actual_value < threshold_value {
+        let status = if metric_regressed(actual_value, threshold_value) {
             "FAIL"
         } else {
             "ok"
@@ -252,6 +275,60 @@ mod tests {
         assert_eq!(regressions.len(), 2);
         assert_eq!(regressions[0].metric, "selector_f1");
         assert_eq!(regressions[1].metric, "mutability_accuracy");
+    }
+
+    #[test]
+    fn threshold_boundary_is_exact_and_strict() {
+        let scores = sample_scores();
+        let baseline = Baseline::from_scores(&scores);
+        assert!(check_regressions(&scores, &baseline).is_empty());
+
+        let mut just_below = baseline.clone();
+        just_below.thresholds.selector_f1 = baseline.thresholds.selector_f1 - 0.0001;
+        assert!(check_regressions(&scores, &just_below).is_empty());
+
+        let mut just_above = baseline;
+        just_above.thresholds.selector_f1 += 0.0001;
+        let regressions = check_regressions(&scores, &just_above);
+        assert_eq!(regressions.len(), 1);
+        assert_eq!(regressions[0].metric, "selector_f1");
+        assert_eq!(regressions[0].actual, 0.9);
+        assert_eq!(regressions[0].threshold, 0.9001);
+    }
+
+    #[test]
+    fn non_finite_baselines_and_actuals_are_rejected() {
+        let baseline = Baseline::from_scores(&sample_scores());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut invalid = baseline.clone();
+            invalid.thresholds.event_f1 = bad;
+            assert!(invalid.validate().is_err());
+
+            let mut invalid = baseline.clone();
+            invalid.baseline.selector_recall = bad;
+            assert!(invalid.validate().is_err());
+        }
+        baseline.validate().unwrap();
+
+        let mut scores = sample_scores();
+        scores.selectors.f1 = f64::NAN;
+        let regressions = check_regressions(&scores, &baseline);
+        assert!(
+            regressions
+                .iter()
+                .any(|regression| regression.metric == "selector_f1")
+        );
+        let outcome = GateOutcome {
+            report: CorpusReport {
+                scores,
+                per_contract: Vec::new(),
+            },
+            baseline,
+            regressions: Vec::new(),
+            passed: false,
+        };
+        let markdown = render_markdown_summary(&outcome);
+        assert!(markdown.contains("| selector_f1 | NaN | 0.9000 | 0.9000 | FAIL |"));
     }
 
     #[test]

@@ -81,8 +81,11 @@ fn print_report(outcome: &GateOutcome, verbose: bool) {
 }
 
 fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result<(), String> {
-    let target =
-        summary_file.or_else(|| std::env::var_os("GITHUB_STEP_SUMMARY").map(PathBuf::from));
+    let target = summary_file.or_else(|| {
+        std::env::var_os("GITHUB_STEP_SUMMARY")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
     let Some(path) = target else {
         return Ok(());
     };

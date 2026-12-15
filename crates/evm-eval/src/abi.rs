@@ -54,20 +54,39 @@ pub struct AbiItem {
     pub anonymous: Option<bool>,
 }
 
-/// Canonicalize an ABI parameter type, recursively expanding `tuple` and `tuple[]`/`tuple[N]`
-/// components into `(inner)` with the original array suffix preserved.
+/// Canonicalize an elementary ABI type, expanding legacy aliases (`uint` -> `uint256`,
+/// `int` -> `int256`, `fixed` -> `fixed128x18`, `ufixed` -> `ufixed128x18`,
+/// `byte` -> `bytes1`) while preserving any array suffix.
+fn canonical_elementary_type(abi_type: &str) -> String {
+    let suffix_start = abi_type.find('[').unwrap_or(abi_type.len());
+    let (base, suffix) = abi_type.split_at(suffix_start);
+    let canonical_base = match base {
+        "uint" => "uint256",
+        "int" => "int256",
+        "fixed" => "fixed128x18",
+        "ufixed" => "ufixed128x18",
+        "byte" => "bytes1",
+        other => other,
+    };
+    format!("{canonical_base}{suffix}")
+}
+
+/// Canonicalize an ABI parameter type, recursively expanding `tuple` and
+/// `tuple[]`/`tuple[N]`/multidimensional component arrays into `(inner)` with the original array
+/// suffix preserved, and expanding legacy elementary type aliases.
 pub fn canonical_abi_type(param: &AbiParam) -> String {
-    if let Some(suffix) = param.abi_type.strip_prefix("tuple") {
+    if let Some(suffix) = param.abi_type.strip_prefix("tuple")
+        && (suffix.is_empty() || suffix.starts_with('['))
+    {
         let inner = param
             .components
             .iter()
             .map(canonical_abi_type)
             .collect::<Vec<_>>()
             .join(",");
-        format!("({inner}){suffix}")
-    } else {
-        param.abi_type.clone()
+        return format!("({inner}){suffix}");
     }
+    canonical_elementary_type(&param.abi_type)
 }
 
 /// Canonical ABI signature `name(type1,type2,...)` for a function or event item.
@@ -231,6 +250,81 @@ mod tests {
             ..AbiItem::default()
         };
         assert_eq!(normalize_abi_mutability(&explicit), "view");
+    }
+
+    #[test]
+    fn legacy_elementary_type_aliases_are_canonicalized() {
+        let item = item(
+            "mix",
+            vec![
+                param("uint"),
+                param("int"),
+                param("fixed"),
+                param("ufixed"),
+                param("byte"),
+                param("uint[2][]"),
+                param("ufixed[]"),
+                param("uint256"),
+                param("int128"),
+                param("fixed128x18"),
+            ],
+        );
+        assert_eq!(
+            abi_signature(&item),
+            "mix(uint256,int256,fixed128x18,ufixed128x18,bytes1,uint256[2][],ufixed128x18[],uint256,int128,fixed128x18)"
+        );
+    }
+
+    #[test]
+    fn tuple_components_canonicalize_aliases_and_nested_arrays() {
+        let item = item(
+            "orders",
+            vec![AbiParam {
+                abi_type: "tuple[][]".to_string(),
+                components: vec![
+                    param("uint"),
+                    AbiParam {
+                        abi_type: "tuple[3]".to_string(),
+                        components: vec![param("ufixed"), param("byte[]")],
+                    },
+                ],
+            }],
+        );
+        assert_eq!(
+            abi_signature(&item),
+            "orders((uint256,(ufixed128x18,bytes1[])[3])[][])"
+        );
+    }
+
+    #[test]
+    fn empty_inputs_signature_and_selector() {
+        let total_supply = item("totalSupply", vec![]);
+        assert_eq!(abi_signature(&total_supply), "totalSupply()");
+        assert_eq!(function_selector(&total_supply), "0x18160ddd");
+
+        let empty_event = AbiItem {
+            item_type: "event".to_string(),
+            name: "Ping".to_string(),
+            ..AbiItem::default()
+        };
+        assert_eq!(abi_signature(&empty_event), "Ping()");
+        assert_eq!(event_topic0(&empty_event).len(), 66);
+    }
+
+    #[test]
+    fn legacy_mutability_payable_precedes_constant_and_null_state_mutability() {
+        let both = AbiItem {
+            constant: Some(true),
+            payable: Some(true),
+            ..AbiItem::default()
+        };
+        assert_eq!(normalize_abi_mutability(&both), "payable");
+
+        let null_state: AbiItem = serde_json::from_str(
+            r#"{"type":"function","name":"f","inputs":[],"stateMutability":null,"constant":true}"#,
+        )
+        .unwrap();
+        assert_eq!(normalize_abi_mutability(&null_state), "view");
     }
 
     #[test]
