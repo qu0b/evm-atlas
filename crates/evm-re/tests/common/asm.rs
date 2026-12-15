@@ -87,8 +87,13 @@ pub fn assemble(src: &str) -> Result<Vec<u8>, String> {
             } else {
                 let value = parse_hex(arg).map_err(err)?;
                 let width = width.unwrap_or(value.len());
+                if width > 32 {
+                    return Err(err(format!(
+                        "{arg} is {width} bytes; PUSH takes at most 32"
+                    )));
+                }
                 let significant = &value[value.iter().take_while(|&&b| b == 0).count()..];
-                if significant.len() > width || width == 0 {
+                if significant.len() > width {
                     return Err(err(format!("{arg} does not fit in PUSH{width}")));
                 }
                 let mut bytes = vec![0x5f + width as u8];

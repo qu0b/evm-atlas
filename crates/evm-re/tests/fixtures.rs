@@ -131,6 +131,19 @@ fn self_tests() -> Vec<Trial> {
                 ("FOO", "unknown mnemonic `FOO`"),
                 ("PUSH1 0x0100", "does not fit in PUSH1"),
                 ("PUSH33 0x01", "unknown mnemonic"),
+                // Implicit width comes from the literal, so it needs the same 32-byte cap.
+                (
+                    format!("PUSH 0x{}", "ab".repeat(33)).as_str(),
+                    "PUSH takes at most 32",
+                ),
+                (
+                    format!("PUSH 0x00{}", "ab".repeat(32)).as_str(),
+                    "PUSH takes at most 32",
+                ),
+                (
+                    format!("PUSH 0x{}", "ab".repeat(300)).as_str(),
+                    "PUSH takes at most 32",
+                ),
                 ("a:\na:", "duplicate label `a`"),
                 ("ADD 0x01", "takes no arguments"),
                 ("PUSH1 12", "expected 0x-prefixed hex"),
@@ -141,7 +154,10 @@ fn self_tests() -> Vec<Trial> {
                     Err(e) => check(e.contains(needle), || format!("`{src}`: {e}"))?,
                 }
             }
-            Ok(())
+            let max = assemble(&format!("PUSH 0x{}", "ab".repeat(32)))?;
+            check(max == [&[0x7f][..], &[0xab; 32]].concat(), || {
+                format!("{max:02x?}")
+            })
         }),
         Trial::test("self_test::unknown_expect_key_fails", || {
             let text =
