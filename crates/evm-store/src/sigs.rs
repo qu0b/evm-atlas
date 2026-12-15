@@ -1,14 +1,25 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const FN_TABLE: TableDefinition<&str, &str> = TableDefinition::new("fn_sigs_v1");
 const EV_TABLE: TableDefinition<&str, &str> = TableDefinition::new("ev_sigs_v1");
+const FN_KEY_HEX_LEN: usize = 8;
+const EV_KEY_HEX_LEN: usize = 64;
 
 /// Read-only wrapper around an optional local 4-byte / event topic0 signature database (`sigs.redb`).
+///
+/// Multiple `SigLookup` instances opened for the same path within one process share a single
+/// underlying `redb` database handle, because `redb` takes an exclusive file lock per handle.
 pub struct SigLookup {
-    db: Option<Database>,
+    db: Option<Arc<Database>>,
+}
+
+fn database_cache() -> &'static Mutex<HashMap<PathBuf, Weak<Database>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl SigLookup {
@@ -26,10 +37,22 @@ impl SigLookup {
         if !metadata.is_file() || metadata.len() == 0 {
             return Self { db: None };
         }
+        let cache_key = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        let mut cache = database_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(db) = cache.get(&cache_key).and_then(|weak| weak.upgrade()) {
+            return Self { db: Some(db) };
+        }
         let db =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Database::open(&candidate)))
                 .ok()
-                .and_then(|result| result.ok());
+                .and_then(|result| result.ok())
+                .map(Arc::new);
+        if let Some(db) = &db {
+            cache.insert(cache_key, Arc::downgrade(db));
+        }
         Self { db }
     }
 
@@ -59,13 +82,19 @@ impl SigLookup {
     }
 
     /// Look up 4-byte selectors (`0x12345678`) -> candidate signatures.
+    ///
+    /// Returned map keys are the trimmed, ASCII-lowercased inputs (prefix preserved). Empty,
+    /// wrong-length, or non-hex selectors are ignored.
     pub fn lookup_functions(&self, selectors: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, FN_TABLE, selectors, None)
+        lookup_signatures(&self.db, FN_TABLE, FN_KEY_HEX_LEN, selectors, None)
     }
 
     /// Look up 32-byte event topics (`0x<64 hex>`) -> candidate event signatures.
+    ///
+    /// Returned map keys are the trimmed, ASCII-lowercased inputs (prefix preserved). Empty,
+    /// wrong-length, or non-hex topics are ignored.
     pub fn lookup_events(&self, topics: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, EV_TABLE, topics, None)
+        lookup_signatures(&self.db, EV_TABLE, EV_KEY_HEX_LEN, topics, None)
     }
 
     /// Like [`Self::lookup_functions`], with canonical builtin signatures as fallback.
@@ -73,12 +102,24 @@ impl SigLookup {
         &self,
         selectors: &[String],
     ) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, FN_TABLE, selectors, Some(builtin_function_sig))
+        lookup_signatures(
+            &self.db,
+            FN_TABLE,
+            FN_KEY_HEX_LEN,
+            selectors,
+            Some(builtin_function_sig),
+        )
     }
 
     /// Like [`Self::lookup_events`], with canonical builtin event signatures as fallback.
     pub fn lookup_events_with_builtins(&self, topics: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, EV_TABLE, topics, Some(builtin_event_sig))
+        lookup_signatures(
+            &self.db,
+            EV_TABLE,
+            EV_KEY_HEX_LEN,
+            topics,
+            Some(builtin_event_sig),
+        )
     }
 }
 
@@ -86,12 +127,15 @@ impl SigLookup {
 ///
 /// Keys are normalized to lowercase, unprefixed hex. Values are stored as JSON arrays,
 /// merging and deduplicating with any existing entries under either key convention.
+/// Malformed keys (empty, non-hex, or wrong length) are rejected before the database is opened.
 /// Returns the resulting `(function_entries, event_entries)` counts.
 pub fn write_signatures(
     path: &Path,
     functions: &[(&str, &[&str])],
     events: &[(&str, &[&str])],
 ) -> Result<(usize, usize)> {
+    validate_entries(functions, FN_KEY_HEX_LEN, "function selector")?;
+    validate_entries(events, EV_KEY_HEX_LEN, "event topic0")?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -120,7 +164,9 @@ pub fn write_signatures(
     write_txn
         .commit()
         .context("failed to commit signature db write transaction")?;
-    let lookup = SigLookup { db: Some(db) };
+    let lookup = SigLookup {
+        db: Some(Arc::new(db)),
+    };
     Ok(lookup.counts())
 }
 
@@ -215,9 +261,43 @@ fn normalize_key(raw: &str) -> String {
     body.to_ascii_lowercase()
 }
 
+fn is_valid_hex_key(norm: &str, expected_hex_len: usize) -> bool {
+    norm.len() == expected_hex_len && norm.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_entries(
+    entries: &[(&str, &[&str])],
+    expected_hex_len: usize,
+    kind: &str,
+) -> Result<()> {
+    for (raw_key, _) in entries {
+        let norm = normalize_key(raw_key);
+        if !is_valid_hex_key(&norm, expected_hex_len) {
+            bail!(
+                "invalid {kind} key {raw_key:?}: expected {expected_hex_len} hex digits, optionally 0x-prefixed"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn table_key_candidates(norm: &str) -> Vec<String> {
+    let upper = norm.to_ascii_uppercase();
+    let mut candidates = Vec::with_capacity(6);
+    for body in [norm, upper.as_str()] {
+        for candidate in [body.to_string(), format!("0x{body}"), format!("0X{body}")] {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
 fn lookup_signatures(
-    db: &Option<Database>,
+    db: &Option<Arc<Database>>,
     table_def: TableDefinition<'static, &'static str, &'static str>,
+    expected_hex_len: usize,
     keys: &[String],
     builtin: Option<fn(&str) -> Option<&'static str>>,
 ) -> BTreeMap<String, Vec<String>> {
@@ -228,9 +308,12 @@ fn lookup_signatures(
         .and_then(|rtxn| rtxn.open_table(table_def).ok());
     for key in keys {
         let norm = normalize_key(key);
+        if !is_valid_hex_key(&norm, expected_hex_len) {
+            continue;
+        }
         let mut sigs = table
             .as_ref()
-            .and_then(|table| find_table_value(table, &norm))
+            .map(|table| read_table_values(table, &norm))
             .unwrap_or_default();
         if let Some(builtin) = builtin
             && let Some(sig) = builtin(&norm)
@@ -245,21 +328,22 @@ fn lookup_signatures(
     out
 }
 
-fn find_table_value(
-    table: &redb::ReadOnlyTable<&'static str, &'static str>,
+fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
+    table: &T,
     norm: &str,
-) -> Option<Vec<String>> {
-    let prefixed = format!("0x{norm}");
-    let prefixed_upper = format!("0X{norm}");
-    for candidate in [norm, prefixed.as_str(), prefixed_upper.as_str()] {
-        if let Ok(Some(guard)) = table.get(candidate) {
-            let sigs = parse_sig_value(guard.value());
-            if !sigs.is_empty() {
-                return Some(sigs);
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in table_key_candidates(norm) {
+        if let Ok(Some(guard)) = table.get(candidate.as_str()) {
+            for sig in parse_sig_value(guard.value()) {
+                if seen.insert(sig.clone()) {
+                    out.push(sig);
+                }
             }
         }
     }
-    None
+    out
 }
 
 fn upsert_entries(
@@ -268,30 +352,17 @@ fn upsert_entries(
 ) -> Result<()> {
     for (raw_key, new_sigs) in entries {
         let norm = normalize_key(raw_key);
-        if norm.is_empty() {
-            continue;
-        }
-        let prefixed = format!("0x{norm}");
-        let prefixed_upper = format!("0X{norm}");
-        let mut merged = Vec::new();
-        let mut seen = HashSet::new();
-        for candidate in [norm.as_str(), prefixed.as_str(), prefixed_upper.as_str()] {
-            if let Ok(Some(guard)) = table.get(candidate) {
-                for sig in parse_sig_value(guard.value()) {
-                    if seen.insert(sig.clone()) {
-                        merged.push(sig);
-                    }
-                }
-            }
-        }
+        let mut merged = read_table_values(table, &norm);
+        let mut seen: HashSet<String> = merged.iter().cloned().collect();
         for sig in *new_sigs {
             let trimmed = sig.trim();
             if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
                 merged.push(trimmed.to_string());
             }
         }
-        let _ = table.remove(prefixed.as_str())?;
-        let _ = table.remove(prefixed_upper.as_str())?;
+        for candidate in table_key_candidates(&norm) {
+            let _ = table.remove(candidate.as_str())?;
+        }
         if !merged.is_empty() {
             let json = serde_json::to_string(&merged)
                 .context("failed to serialize signature candidates")?;

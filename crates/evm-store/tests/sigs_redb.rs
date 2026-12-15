@@ -1,5 +1,6 @@
 use evm_store::sigs::{SigLookup, builtin_event_sig, builtin_function_sig, write_signatures};
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableTableMetadata, TableDefinition};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -428,4 +429,373 @@ fn with_builtins_merges_redb_hits_and_falls_back_without_duplicates() {
         events.get(&approval_topic),
         Some(&vec_of(&["Approval(address,address,uint256)"]))
     );
+}
+
+#[test]
+fn builtins_are_unique_and_reject_malformed_keys() {
+    let selectors: HashSet<String> = FUNCTION_SIGNATURES
+        .iter()
+        .map(|sig| selector_for(sig))
+        .collect();
+    assert_eq!(selectors.len(), FUNCTION_SIGNATURES.len());
+    let topics: HashSet<String> = EVENT_SIGNATURES.iter().map(|sig| topic_for(sig)).collect();
+    assert_eq!(topics.len(), EVENT_SIGNATURES.len());
+
+    for invalid in [
+        "",
+        " ",
+        "0x",
+        "0X",
+        "0xa9059c",
+        "0xa9059cbb00",
+        "zzzzzzzz",
+        "0xzzzzzzzz",
+        "0xa905 9cbb",
+    ] {
+        assert_eq!(builtin_function_sig(invalid), None, "selector={invalid:?}");
+    }
+    for invalid in [
+        "",
+        " ",
+        "0x",
+        "0X",
+        "0xa9059cbb",
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+    ] {
+        assert_eq!(builtin_event_sig(invalid), None, "topic0={invalid:?}");
+    }
+}
+
+#[test]
+fn lookup_normalizes_keys_and_ignores_invalid_or_empty_inputs() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let ev = "ab".repeat(32);
+    write_signatures(
+        &path,
+        &[("0x11111111", &["alpha()"]), ("22222222", &["beta()"])],
+        &[(&ev, &["EventAb()"])],
+    )
+    .unwrap();
+
+    let lookup = SigLookup::open_optional(Some(&path));
+    let fns = lookup.lookup_functions(&[
+        "0x11111111".to_string(),
+        "0X11111111".to_string(),
+        "  11111111  ".to_string(),
+        "22222222".to_string(),
+    ]);
+    assert_eq!(
+        fns.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["0x11111111", "11111111", "22222222"]
+    );
+    assert_eq!(fns.get("0x11111111"), Some(&vec_of(&["alpha()"])));
+    assert_eq!(fns.get("11111111"), Some(&vec_of(&["alpha()"])));
+    assert_eq!(fns.get("22222222"), Some(&vec_of(&["beta()"])));
+
+    let invalid_fns = lookup.lookup_functions(&[
+        String::new(),
+        "   ".to_string(),
+        "0x".to_string(),
+        "0X".to_string(),
+        "xyz".to_string(),
+        "0x1234".to_string(),
+        "zzzzzzzz".to_string(),
+        "123456789".to_string(),
+        "0x1234 5678".to_string(),
+        "0x0x11111111".to_string(),
+    ]);
+    assert!(invalid_fns.is_empty());
+    assert!(lookup.lookup_functions(&[]).is_empty());
+
+    let builtin_fns = lookup.lookup_functions_with_builtins(&[
+        "0xA9059CBB".to_string(),
+        "a9059cbb".to_string(),
+        " 0Xa9059CBB ".to_string(),
+        "0xdeadbeef".to_string(),
+        "0x1234".to_string(),
+        "zzzzzzzz".to_string(),
+        "   ".to_string(),
+    ]);
+    assert_eq!(
+        builtin_fns.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["0xa9059cbb", "a9059cbb"]
+    );
+    assert_eq!(
+        builtin_fns.get("0xa9059cbb"),
+        Some(&vec_of(&["transfer(address,uint256)"]))
+    );
+    assert_eq!(
+        builtin_fns.get("a9059cbb"),
+        Some(&vec_of(&["transfer(address,uint256)"]))
+    );
+
+    let events = lookup.lookup_events(&[
+        ev.clone(),
+        format!("0X{}", ev.to_ascii_uppercase()),
+        format!("  {ev}  "),
+    ]);
+    let prefixed_ev = format!("0x{ev}");
+    assert_eq!(
+        events.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![prefixed_ev.as_str(), ev.as_str()]
+    );
+    for sigs in events.values() {
+        assert_eq!(sigs, &vec_of(&["EventAb()"]));
+    }
+
+    let invalid_events = lookup.lookup_events(&[
+        String::new(),
+        "   ".to_string(),
+        "0x1234".to_string(),
+        "11111111".to_string(),
+        "0x".to_string(),
+        "0X".to_string(),
+        std::iter::repeat_n('g', 64).collect(),
+    ]);
+    assert!(invalid_events.is_empty());
+    assert!(lookup.lookup_events(&[]).is_empty());
+}
+
+#[test]
+fn lookup_merges_multiple_key_conventions_and_write_migrates_them() {
+    let dir = TempDir::new();
+    let path = dir.path().join("mixed.redb");
+    let ev = "ab".repeat(32);
+
+    {
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut fns = txn.open_table(FN_TABLE).unwrap();
+            fns.insert("11111111", "plain()").unwrap();
+            fns.insert("0x11111111", "prefixed(); plain()").unwrap();
+            fns.insert("0X11111111", r#"["upper()", "plain()"]"#)
+                .unwrap();
+            fns.insert("BBBBBBBB", "legacyUpper()").unwrap();
+            let mut evs = txn.open_table(EV_TABLE).unwrap();
+            evs.insert(ev.as_str(), "PlainEv()").unwrap();
+            evs.insert(format!("0x{ev}").as_str(), "PrefixedEv()")
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let lookup = SigLookup::open_optional(Some(&path));
+    assert_eq!(lookup.counts(), (4, 2));
+    let fns = lookup.lookup_functions(&[
+        "0x11111111".to_string(),
+        "11111111".to_string(),
+        "bbbbbbbb".to_string(),
+    ]);
+    let expected = vec_of(&["plain()", "prefixed()", "upper()"]);
+    assert_eq!(fns.get("0x11111111"), Some(&expected));
+    assert_eq!(fns.get("11111111"), Some(&expected));
+    assert_eq!(fns.get("bbbbbbbb"), Some(&vec_of(&["legacyUpper()"])));
+
+    let events = lookup.lookup_events(&[ev.clone(), format!("0x{ev}")]);
+    let expected_events = vec_of(&["PlainEv()", "PrefixedEv()"]);
+    assert_eq!(events.get(&ev), Some(&expected_events));
+    assert_eq!(events.get(&format!("0x{ev}")), Some(&expected_events));
+    drop(lookup);
+
+    assert_eq!(
+        write_signatures(&path, &[("0X11111111", &["new()"])], &[]).unwrap(),
+        (2, 2)
+    );
+    let lookup = SigLookup::open_optional(Some(&path));
+    let fns = lookup.lookup_functions(&["11111111".to_string()]);
+    assert_eq!(
+        fns.get("11111111"),
+        Some(&vec_of(&["plain()", "prefixed()", "upper()", "new()"]))
+    );
+    drop(lookup);
+
+    let db = Database::open(&path).unwrap();
+    let rtxn = db.begin_read().unwrap();
+    let table = rtxn.open_table(FN_TABLE).unwrap();
+    assert_eq!(
+        table.get("11111111").unwrap().unwrap().value(),
+        r#"["plain()","prefixed()","upper()","new()"]"#
+    );
+    assert!(table.get("0x11111111").unwrap().is_none());
+    assert!(table.get("0X11111111").unwrap().is_none());
+    assert!(table.get("BBBBBBBB").unwrap().is_some());
+    assert_eq!(table.len().unwrap(), 2);
+}
+
+#[test]
+fn malformed_and_empty_signature_values_parse_safely() {
+    let dir = TempDir::new();
+    let path = dir.path().join("values.redb");
+    {
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut fns = txn.open_table(FN_TABLE).unwrap();
+            fns.insert("11111111", "[broken").unwrap();
+            fns.insert("22222222", r#"["", "   ", "foo()", " foo() ", "bar()"]"#)
+                .unwrap();
+            fns.insert("33333333", "alpha() ;\r\nbeta();alpha()\n\n gamma()")
+                .unwrap();
+            fns.insert("44444444", r#"["x()", 1, null]"#).unwrap();
+            fns.insert("55555555", "   \n\t  ").unwrap();
+            fns.insert("66666666", r#"[""]"#).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let lookup = SigLookup::open_optional(Some(&path));
+    let fns = lookup.lookup_functions(&[
+        "11111111".to_string(),
+        "22222222".to_string(),
+        "33333333".to_string(),
+        "44444444".to_string(),
+        "55555555".to_string(),
+        "66666666".to_string(),
+    ]);
+    assert_eq!(fns.get("11111111"), Some(&vec_of(&["[broken"])));
+    assert_eq!(fns.get("22222222"), Some(&vec_of(&["foo()", "bar()"])));
+    assert_eq!(
+        fns.get("33333333"),
+        Some(&vec_of(&["alpha()", "beta()", "gamma()"]))
+    );
+    assert_eq!(fns.get("44444444"), Some(&vec_of(&[r#"["x()", 1, null]"#])));
+    assert!(!fns.contains_key("55555555"));
+    assert!(!fns.contains_key("66666666"));
+}
+
+#[test]
+fn write_signatures_rejects_malformed_keys_without_creating_db() {
+    let dir = TempDir::new();
+    let path = dir.path().join("invalid.redb");
+    assert!(write_signatures(&path, &[("", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[("   ", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[("0x", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[("0xzzzzzzzz", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[("0x1234567", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[("0x1234567890", &["foo()"])], &[]).is_err());
+    assert!(write_signatures(&path, &[], &[("0x12345678", &["Ev()"])]).is_err());
+    let non_hex_topic = format!("0x{}", "gg".repeat(32));
+    assert!(write_signatures(&path, &[], &[(&non_hex_topic, &["Ev()"])]).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn write_signatures_empty_slices_never_insert_or_overwrite_entries() {
+    let dir = TempDir::new();
+    let path = dir.path().join("empty-updates.redb");
+    let ev = "ab".repeat(32);
+    let new_ev = "cc".repeat(32);
+
+    assert_eq!(
+        write_signatures(
+            &path,
+            &[
+                ("0x11111111", &["foo()", " bar() ", "foo()"]),
+                ("0x22222222", &["baz()"]),
+            ],
+            &[(&ev, &["Ev()"])],
+        )
+        .unwrap(),
+        (2, 1)
+    );
+
+    let updated = write_signatures(
+        &path,
+        &[
+            ("0x11111111", &[]),
+            ("0x22222222", &["   ", "", "\t\n"]),
+            ("0x33333333", &["", "  "]),
+        ],
+        &[(&ev, &[]), (&new_ev, &[])],
+    )
+    .unwrap();
+    assert_eq!(updated, (2, 1));
+
+    let lookup = SigLookup::open_optional(Some(&path));
+    let fns = lookup.lookup_functions(&[
+        "11111111".to_string(),
+        "22222222".to_string(),
+        "33333333".to_string(),
+    ]);
+    assert_eq!(fns.get("11111111"), Some(&vec_of(&["foo()", "bar()"])));
+    assert_eq!(fns.get("22222222"), Some(&vec_of(&["baz()"])));
+    assert!(!fns.contains_key("33333333"));
+    let events = lookup.lookup_events(&[ev.clone(), new_ev.clone()]);
+    assert_eq!(events.get(&ev), Some(&vec_of(&["Ev()"])));
+    assert!(!events.contains_key(&new_ev));
+    drop(lookup);
+
+    let db = Database::open(&path).unwrap();
+    let rtxn = db.begin_read().unwrap();
+    let fns = rtxn.open_table(FN_TABLE).unwrap();
+    assert_eq!(fns.len().unwrap(), 2);
+    assert!(fns.get("").unwrap().is_none());
+    assert!(fns.get("0x").unwrap().is_none());
+    assert!(fns.get("0X").unwrap().is_none());
+
+    let cleanup = dir.path().join("cleanup.redb");
+    {
+        let db = Database::create(&cleanup).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut fns = txn.open_table(FN_TABLE).unwrap();
+            fns.insert("77777777", "").unwrap();
+            fns.insert("0x88888888", "   ").unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let cleaned =
+        write_signatures(&cleanup, &[("77777777", &[]), ("0x88888888", &[])], &[]).unwrap();
+    assert_eq!(cleaned, (0, 0));
+    let lookup = SigLookup::open_optional(Some(&cleanup));
+    assert_eq!(lookup.counts(), (0, 0));
+}
+
+#[test]
+fn concurrent_read_only_opens_are_supported() {
+    let dir = TempDir::new();
+    let path = dir.path().join("shared.redb");
+    let ev = format!("0x{}", "aa".repeat(32));
+    write_signatures(&path, &[("0x11111111", &["alpha()"])], &[(&ev, &["Ev()"])]).unwrap();
+
+    let first = SigLookup::open_optional(Some(&path));
+    let second = SigLookup::open_optional(Some(&path));
+    assert!(first.is_available());
+    assert!(second.is_available());
+    assert_eq!(first.counts(), (1, 1));
+    assert_eq!(second.counts(), (1, 1));
+    assert_eq!(
+        second
+            .lookup_functions(&["0x11111111".to_string()])
+            .get("0x11111111"),
+        Some(&vec_of(&["alpha()"]))
+    );
+
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let worker_path = path.clone();
+        workers.push(std::thread::spawn(move || {
+            let lookup = SigLookup::open_optional(Some(&worker_path));
+            (
+                lookup.is_available(),
+                lookup.counts(),
+                lookup
+                    .lookup_functions(&["0x11111111".to_string()])
+                    .get("0x11111111")
+                    .cloned(),
+            )
+        }));
+    }
+    for worker in workers {
+        let (available, counts, sigs) = worker.join().unwrap();
+        assert!(available);
+        assert_eq!(counts, (1, 1));
+        assert_eq!(sigs, Some(vec_of(&["alpha()"])));
+    }
+    drop(first);
+    let third = SigLookup::open_optional(Some(&path));
+    assert!(third.is_available());
+    assert_eq!(third.counts(), (1, 1));
 }
