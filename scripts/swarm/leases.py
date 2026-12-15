@@ -81,6 +81,15 @@ def pages(path):
     return [item for page in api(path, "--paginate", "--slurp") for item in page]
 
 
+def clear_stale(path):
+    try:
+        api(f"{path}/labels/{STALE}", "-X", "DELETE")
+    except subprocess.CalledProcessError:
+        # A concurrent release can remove the label first. Verify the desired state.
+        if any(label["name"] == STALE for label in api(path)["labels"]):
+            raise
+
+
 def check(path, issue, now, apply):
     comments = pages(f"{path}/comments?per_page=100")
     lease = classify(issue, comments, now)
@@ -95,11 +104,17 @@ def check(path, issue, now, apply):
     if fresh != lease:
         return fresh
     if fresh.status == "renewed-after-stale":
-        api(f"{path}/labels/{STALE}", "-X", "DELETE")
+        clear_stale(path)
         return fresh
 
     if not any(label["name"] == STALE for label in current["labels"]):
         api(f"{path}/labels", "-f", f"labels[]={STALE}")
+        current = api(path)
+        comments = pages(f"{path}/comments?per_page=100")
+        after = classify(current, comments, now)
+        if current["state"] != "open" or after != lease:
+            clear_stale(path)
+            return after if current["state"] == "open" else Lease("inconsistent")
     marker = f"<!-- swarm:stale login={lease.login} agent={lease.agent} since={lease.since} -->"
     if not any(c["user"]["login"] == BOT and c["body"].startswith(marker) for c in comments):
         body = (

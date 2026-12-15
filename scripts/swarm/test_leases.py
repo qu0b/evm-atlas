@@ -1,6 +1,7 @@
 """Offline GitHub lease transitions and mutation checks."""
 
 import json
+import subprocess
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,6 +39,28 @@ class LeaseTests(unittest.TestCase):
         else:
             self.assertEqual((path, *args), (PATH + "/labels/swarm:stale", "-X", "DELETE"))
             self.issue["labels"].remove({"name": "swarm:stale"})
+
+    def test_concurrent_release_during_add(self):
+        def release(path, *args):
+            result = self.api(path, *args)
+            if path == PATH + "/labels":
+                self.issue["labels"].remove({"name": "swarm:claimed"})
+                self.comments.extend(self.reclaim[:2])
+            return result
+
+        with patch.object(leases, "api", release):
+            self.assertEqual(leases.check(PATH, self.issue, NOW, True).status, "inconsistent")
+        self.assertEqual(self.issue["labels"], [])
+        self.assertEqual(len(self.writes), 2)
+
+    def test_delete_failure_only_tolerated_when_label_gone(self):
+        error = subprocess.CalledProcessError(1, "gh")
+        with patch.object(leases, "api", side_effect=[error, self.issue]):
+            leases.clear_stale(PATH)
+        self.issue["labels"].append({"name": "swarm:stale"})
+        with patch.object(leases, "api", side_effect=[error, self.issue]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                leases.clear_stale(PATH)
 
     def test_unassigned_boundary_and_spoof(self):
         for seconds, status in [(86401, "ok"), (86400, "warn"), (1, "warn"), (0, "lapsed")]:
