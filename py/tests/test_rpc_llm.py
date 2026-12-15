@@ -95,6 +95,148 @@ def test_rpc_retries_exhausted_raises_http_status_error():
     assert sleeps == [0.1, 0.2]
 
 
+def test_call_batch_empty_makes_no_request():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("empty batch must not issue an HTTP request")
+
+    with _rpc_client(handler) as client:
+        assert client.call_batch([]) == []
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_delay"),
+    [
+        ("2", 2.0),
+        ("1.5", 1.5),
+        ("-3", 0.25),
+        ("999999", 60.0),
+        ("soon", 0.25),
+        ("nan", 0.25),
+        ("inf", 0.25),
+    ],
+)
+def test_rpc_retry_after_parsing_and_cap(retry_after: str, expected_delay: float):
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_after}, text="slow down")
+        import json
+
+        payload = json.loads(request.read())
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": "0x1"})
+
+    with _rpc_client(handler, max_retries=1, backoff_base=0.25, sleep_fn=sleeps.append) as client:
+        assert client.chain_id() == 1
+
+    assert calls == 2
+    assert sleeps == [expected_delay]
+
+
+def test_rpc_non_json_error_body_retries():
+    calls = 0
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429,
+                text="<html>rate limited</html>",
+                headers={"content-type": "text/html"},
+            )
+        if calls == 2:
+            return httpx.Response(
+                503,
+                text="upstream unavailable",
+                headers={"content-type": "text/plain"},
+            )
+        import json
+
+        payload = json.loads(request.read())
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": "0x2a"})
+
+    with _rpc_client(handler, max_retries=2, backoff_base=0.1, sleep_fn=sleeps.append) as client:
+        assert client.chain_id() == 42
+
+    assert calls == 3
+    assert sleeps == [0.1, 0.2]
+
+
+def test_rpc_non_json_exhausted_raises_http_status_error():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            503,
+            text="<html>down</html>",
+            headers={"content-type": "text/html"},
+        )
+
+    with _rpc_client(handler, max_retries=0, backoff_base=0.25) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            client.chain_id()
+
+    assert calls == 1
+
+
+def test_call_batch_invalid_responses_raise_rpc_error():
+    import json
+
+    def non_list_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+
+    with _rpc_client(non_list_handler) as client:
+        with pytest.raises(RpcError) as excinfo:
+            client.call_batch([("eth_chainId", [])])
+    assert excinfo.value.method == "batch"
+    assert "batch response list" in excinfo.value.message
+
+    def duplicate_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.read())
+        item = {"jsonrpc": "2.0", "id": payload[0]["id"], "result": "0x1"}
+        return httpx.Response(200, json=[item, dict(item)])
+
+    with _rpc_client(duplicate_handler) as client:
+        with pytest.raises(RpcError) as dup_err:
+            client.call_batch([("eth_chainId", [])])
+    assert "duplicate batch response" in dup_err.value.message
+
+    def missing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[])
+
+    with _rpc_client(missing_handler) as client:
+        with pytest.raises(RpcError) as missing_err:
+            client.call_batch([("eth_chainId", [])])
+    assert missing_err.value.method == "eth_chainId"
+    assert "missing batch response" in missing_err.value.message
+
+    def bad_id_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[{"jsonrpc": "2.0", "result": "0x1"}])
+
+    with _rpc_client(bad_id_handler) as client:
+        with pytest.raises(RpcError) as id_err:
+            client.call_batch([("eth_chainId", [])])
+    assert "missing id" in id_err.value.message
+
+    def non_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="not-json")
+
+    with _rpc_client(non_json_handler) as client:
+        with pytest.raises(RpcError) as call_err:
+            client.call("eth_chainId", [])
+        with pytest.raises(RpcError) as batch_err:
+            client.call_batch([("eth_chainId", [])])
+    assert "invalid JSON response" in call_err.value.message
+    assert "invalid JSON response" in batch_err.value.message
+
+
 def test_rpc_error_attributes():
     def handler(request: httpx.Request) -> httpx.Response:
         import json
@@ -176,6 +318,27 @@ def test_call_batch_per_item_error_raises_rpc_error():
     assert excinfo.value.method == "eth_gasPrice"
     assert excinfo.value.code == -32601
     assert excinfo.value.message == "method not found"
+
+
+def test_get_codes_batch_duplicate_and_mixed_case_addresses():
+    import json
+
+    lower = "0x" + "ab" * 20
+    mixed = "0x" + "AB" * 20
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.read())
+        assert isinstance(payload, list)
+        seen.extend(item["params"][0] for item in payload)
+        responses = [{"jsonrpc": "2.0", "id": item["id"], "result": "0x6000"} for item in payload]
+        return httpx.Response(200, json=list(reversed(responses)))
+
+    with _rpc_client(handler) as client:
+        codes = client.get_codes_batch([lower, mixed, lower])
+
+    assert codes == {lower: "0x6000", mixed: "0x6000"}
+    assert seen == [lower, mixed, lower]
 
 
 def test_get_codes_batch():
@@ -269,6 +432,72 @@ def test_probe_proxy_details_eip1967_beacon_resolution():
     assert details["eip1967_impl"] is None
     assert details["eip1967_beacon"] == beacon
     assert details["eip1967_beacon_impl"] == resolved
+
+
+@pytest.mark.parametrize(
+    ("raw_word", "expected"),
+    [
+        ("0x1234", "0x" + "0" * 36 + "1234"),
+        ("0x" + "ab" * 20, "0x" + "ab" * 20),
+        ("0x" + "00" * 12 + "AB" * 20, "0x" + "ab" * 20),
+        ("0x0", None),
+        (ZERO_WORD, None),
+        ("0x", None),
+        ("0xzz", None),
+        ("0x" + "1" + "0" * 63, None),
+    ],
+)
+def test_probe_proxy_impl_decodes_short_and_padded_words(raw_word: str, expected: str | None):
+    import json
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.read())
+        slot = payload["params"][1]
+        result = raw_word if slot == EIP1967_IMPL_SLOT else ZERO_WORD
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    with _rpc_client(handler) as client:
+        assert client.probe_proxy_impl("0x" + "05" * 20) == expected
+
+
+def test_probe_proxy_beacon_revert_or_empty_falls_back_to_legacy_slot():
+    import json
+
+    beacon = "0x" + "bb" * 20
+    legacy = "0x" + "44" * 20
+
+    for mode in ("revert", "empty"):
+
+        def handler(request: httpx.Request, mode: str = mode) -> httpx.Response:
+            payload = json.loads(request.read())
+            if payload["method"] == "eth_getStorageAt":
+                slot = payload["params"][1]
+                if slot == EIP1967_BEACON_SLOT:
+                    result = _address_word(beacon)
+                elif slot == ZEPPELINOS_IMPL_SLOT:
+                    result = _address_word(legacy)
+                else:
+                    result = ZERO_WORD
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result}
+                )
+            if mode == "revert":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "error": {"code": 3, "message": "execution reverted"},
+                    },
+                )
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": "0x"})
+
+        with _rpc_client(handler) as client:
+            details = client.probe_proxy_details("0x" + "06" * 20)
+
+        assert details["eip1967_beacon"] == beacon
+        assert details["eip1967_beacon_impl"] is None
+        assert details["implementation"] == legacy
 
 
 @pytest.mark.parametrize(
@@ -637,6 +866,194 @@ def test_chat_complete_exhausted_transient_retries():
     assert err.retriable is True
     assert calls == 3
     assert delays == [0.25, 0.5]
+
+
+def test_chat_complete_retry_after_parsing_and_cap():
+    import json
+
+    for retry_after, expected_delay in [
+        ("2", 2.0),
+        ("1.5", 1.5),
+        ("-1", 0.25),
+        ("999999", 60.0),
+        ("later", 0.25),
+        ("nan", 0.25),
+        ("inf", 0.25),
+    ]:
+        calls = 0
+        delays: list[float] = []
+
+        def handler(request: httpx.Request, retry_after: str = retry_after) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers={"Retry-After": retry_after}, text="slow down")
+            body = json.loads(request.read())
+            return httpx.Response(
+                200,
+                json={"id": body.get("model"), "choices": [{"message": {"content": "ok"}}]},
+            )
+
+        async def fake_sleep(delay: float, delays: list[float] = delays) -> None:
+            delays.append(delay)
+
+        result = _run_chat(
+            handler,
+            _chat_cfg("openai"),
+            max_retries=1,
+            backoff_base=0.25,
+            sleep_fn=fake_sleep,
+        )
+        assert result["content"] == "ok"
+        assert calls == 2
+        assert delays == [expected_delay]
+
+
+def test_chat_complete_max_retries_zero():
+    calls = 0
+    delays: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, text="unavailable")
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(
+            handler,
+            _chat_cfg("openai"),
+            max_retries=0,
+            backoff_base=0.25,
+            sleep_fn=fake_sleep,
+        )
+
+    err = excinfo.value
+    assert err.provider == "openai"
+    assert err.status_code == 503
+    assert err.retriable is True
+    assert calls == 1
+    assert delays == []
+
+
+def test_gemini_transport_error_never_leaks_query_key():
+    secret = "test-dummy-token"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"failed contacting {request.url}")
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(
+            handler,
+            _chat_cfg("gemini", model="gemini-test"),
+            max_retries=0,
+            sleep_fn=lambda _: None,
+        )
+
+    err = excinfo.value
+    assert err.provider == "gemini"
+    assert err.status_code is None
+    assert err.retriable is True
+    assert secret not in err.message
+    assert secret not in str(err)
+    assert "[REDACTED]" in err.message
+    assert err.__cause__ is None
+
+
+def test_response_body_redaction_before_truncation():
+    secret = "test-dummy-token-0123456789"
+    body = "a" * 190 + secret + "b" * 50
+    cfg = _chat_cfg("openai")
+    cfg["api_key"] = secret
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text=body)
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(handler, cfg)
+
+    err = excinfo.value
+    assert err.status_code == 400
+    assert secret not in err.message
+    assert secret[:10] not in err.message
+    assert "[REDACTED]" in err.message
+
+
+def test_response_detail_redacts_authorization_header():
+    token = "dummy-" + "secret-value"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text=f"Authorization: Bearer {token}")
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(handler, _chat_cfg("openai"))
+
+    assert token not in excinfo.value.message
+    assert "[REDACTED]" in excinfo.value.message
+
+
+def test_chat_complete_anthropic_thinking_only():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "thinking", "thinking": "only thought"}],
+                "usage": {"input_tokens": 1, "output_tokens": 2},
+            },
+        )
+
+    result = _run_chat(handler, _chat_cfg("anthropic"))
+    assert result["content"] == ""
+    assert result["reasoning"] == "only thought"
+    assert result["prompt_tokens"] == 1
+    assert result["completion_tokens"] == 2
+
+
+def test_chat_complete_openai_none_content():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": None, "reasoning_content": None}}]},
+        )
+
+    result = _run_chat(handler, _chat_cfg("openai"))
+    assert result["content"] == ""
+    assert result["reasoning"] == ""
+
+
+def test_chat_complete_invalid_json_raises_provider_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="not-json")
+
+    with pytest.raises(llm.LlmProviderError) as excinfo:
+        _run_chat(handler, _chat_cfg("openai"))
+
+    assert excinfo.value.status_code == 200
+    assert excinfo.value.retriable is False
+    assert "invalid JSON response" in excinfo.value.message
+
+
+def test_check_llm_status_gemini_never_exposes_api_key(monkeypatch: pytest.MonkeyPatch):
+    secret = "test-dummy-token"
+    for key in (
+        "EVM_ATLAS_LLM_PROVIDER",
+        "EVM_ATLAS_LLM_URL",
+        "EVM_ATLAS_LLM_MODEL",
+        "EVM_ATLAS_LLM_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("EVM_ATLAS_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("EVM_ATLAS_LLM_API_KEY", secret)
+
+    info = llm.check_llm_status()
+    assert info["api_key_configured"] is True
+    assert info["llm_reachable"] is True
+    assert secret not in repr(info)
+    assert secret not in str(info)
 
 
 def test_chat_complete_malformed_responses_raise_provider_error():

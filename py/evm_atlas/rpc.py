@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable
@@ -18,6 +19,20 @@ EIP1822_PROXIABLE_SLOT = "0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5
 ZEPPELINOS_IMPL_SLOT = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3"
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float | None:
+    raw = resp.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return min(value, _MAX_RETRY_AFTER_SECONDS)
 
 
 class RpcError(RuntimeError):
@@ -41,17 +56,22 @@ class RpcError(RuntimeError):
 
 
 def _decode_address_word(raw: Any) -> str | None:
-    """Decode a 32-byte ABI/storage word into a lowercase 0x-prefixed address."""
-    if not isinstance(raw, str) or len(raw) != 66 or not raw.startswith("0x"):
+    """Decode a 32-byte ABI/storage word into a lowercase 0x-prefixed address.
+
+    Accepts full 32-byte padded words as well as short/unpadded hex values, while
+    rejecting non-hex input, values with nonzero upper 96 bits, and zero words.
+    """
+    if not isinstance(raw, str) or raw[:2].lower() != "0x":
         return None
-    try:
-        int(raw[2:], 16)
-    except ValueError:
+    body = raw[2:]
+    if not body or len(body) > 64:
         return None
-    addr = raw[-40:].lower()
-    if int(addr, 16) == 0:
+    if any(ch not in "0123456789abcdefABCDEF" for ch in body):
         return None
-    return "0x" + addr
+    value = int(body, 16)
+    if value == 0 or value >= 1 << 160:
+        return None
+    return f"0x{value:040x}"
 
 
 def _parse_rpc_error(method: str, error: Any) -> RpcError:
@@ -91,10 +111,12 @@ class ArchiveRpcClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _sleep(self, attempt: int) -> None:
-        delay = self.backoff_base * (2**attempt)
+    def _sleep_delay(self, delay: float) -> None:
         if delay > 0:
             self._sleep_fn(delay)
+
+    def _sleep_backoff(self, attempt: int) -> None:
+        self._sleep_delay(self.backoff_base * (2**attempt))
 
     def _post(self, payload: Any) -> httpx.Response:
         for attempt in range(self.max_retries + 1):
@@ -102,11 +124,14 @@ class ArchiveRpcClient:
                 resp = self._client.post(self.url, json=payload)
             except httpx.TransportError:
                 if attempt < self.max_retries:
-                    self._sleep(attempt)
+                    self._sleep_backoff(attempt)
                     continue
                 raise
             if resp.status_code in _TRANSIENT_STATUS_CODES and attempt < self.max_retries:
-                self._sleep(attempt)
+                delay = _retry_after_seconds(resp)
+                if delay is None:
+                    delay = self.backoff_base * (2**attempt)
+                self._sleep_delay(delay)
                 continue
             resp.raise_for_status()
             return resp
@@ -116,7 +141,10 @@ class ArchiveRpcClient:
         self._req_id += 1
         payload = {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
         resp = self._post(payload)
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RpcError(method=method, message="invalid JSON response") from exc
         if not isinstance(data, dict):
             raise RpcError(method=method, message="invalid JSON-RPC response")
         if "error" in data and data["error"] is not None:
@@ -137,7 +165,10 @@ class ArchiveRpcClient:
             expected.append((method, request_id))
             payload.append({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         resp = self._post(payload)
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RpcError(method="batch", message="invalid JSON response") from exc
         if isinstance(data, dict):
             if data.get("error") is not None:
                 method = expected[0][0] if len(expected) == 1 else "batch"
@@ -147,8 +178,18 @@ class ArchiveRpcClient:
             raise RpcError(method="batch", message="invalid JSON-RPC batch response")
         by_id: dict[Any, dict[str, Any]] = {}
         for item in data:
-            if isinstance(item, dict) and "id" in item:
-                by_id[item["id"]] = item
+            if not isinstance(item, dict):
+                raise RpcError(method="batch", message="invalid batch response item")
+            if "id" not in item:
+                raise RpcError(method="batch", message="batch response item missing id")
+            item_id = item["id"]
+            if isinstance(item_id, bool) or not isinstance(item_id, (int, str)):
+                raise RpcError(method="batch", message="invalid batch response id")
+            if item_id in by_id:
+                raise RpcError(
+                    method="batch", message=f"duplicate batch response for id {item_id!r}"
+                )
+            by_id[item_id] = item
         results: list[Any] = []
         for method, request_id in expected:
             item = by_id.get(request_id)

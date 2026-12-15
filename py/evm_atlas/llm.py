@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import os
 import re
 import sqlite3
@@ -57,6 +58,7 @@ or CALLVALUE guard variant) and propose a concise, general Rust detection rule f
 
 SUPPORTED_PROVIDERS = ("openai", "anthropic", "gemini")
 _TRANSIENT_LLM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 60.0
 
 
 class LlmProviderError(RuntimeError):
@@ -81,27 +83,29 @@ def _redact_secret(text: str, secret: str | None = None) -> str:
     if secret:
         redacted = redacted.replace(secret, "[REDACTED]")
     redacted = re.sub(
-        r"(?i)([?&](?:key|api_key|access_token)=)[^&\s'\"<>]+",
+        r"(?i)(\b(?:key|api_key|access_token)=)[^&\s'\"<>)]+",
         r"\1[REDACTED]",
         redacted,
     )
     redacted = re.sub(
-        r"(?i)((?:authorization|x-api-key)\s*[:=]\s*)\S+",
+        r"(?i)((?:authorization|x-api-key|x-goog-api-key)\s*[:=]\s*(?:bearer\s+)?)"
+        r"[^\s,;\"'<>]+",
         r"\1[REDACTED]",
         redacted,
     )
     return redacted
 
 
-def _response_detail(resp: httpx.Response) -> str:
+def _response_detail(resp: httpx.Response, secret: str | None = None) -> str:
     try:
         text = resp.text
     except Exception:
         text = ""
-    text = " ".join(text.split())
+    # Redact before truncating so a secret straddling the truncation boundary cannot leak.
+    text = _redact_secret(" ".join(text.split()), secret)
     if len(text) > 200:
         text = text[:200] + "..."
-    return text or (resp.reason_phrase or "")
+    return text or _redact_secret(resp.reason_phrase or "", secret)
 
 
 def _retry_after_seconds(resp: httpx.Response) -> float | None:
@@ -112,9 +116,9 @@ def _retry_after_seconds(resp: httpx.Response) -> float | None:
         value = float(raw.strip())
     except ValueError:
         return None
-    if value < 0:
+    if not math.isfinite(value) or value < 0:
         return None
-    return value
+    return min(value, _MAX_RETRY_AFTER_SECONDS)
 
 
 async def _maybe_sleep(delay: float, sleep_fn: Callable[[float], Any] | None) -> None:
@@ -154,7 +158,7 @@ async def _post_with_retry(
                 message=f"transport error: {detail}",
                 status_code=None,
                 retriable=True,
-            ) from exc
+            ) from None
         if resp.status_code in _TRANSIENT_LLM_STATUS_CODES:
             if attempt < retries:
                 delay = _retry_after_seconds(resp)
@@ -162,7 +166,7 @@ async def _post_with_retry(
                     delay = base * (2**attempt)
                 await _maybe_sleep(delay, sleep_fn)
                 continue
-            detail = _redact_secret(_response_detail(resp), api_key)
+            detail = _response_detail(resp, api_key)
             raise LlmProviderError(
                 provider=provider,
                 message=f"HTTP {resp.status_code}: {detail}",
@@ -170,7 +174,7 @@ async def _post_with_retry(
                 retriable=True,
             )
         if resp.status_code >= 400:
-            detail = _redact_secret(_response_detail(resp), api_key)
+            detail = _response_detail(resp, api_key)
             raise LlmProviderError(
                 provider=provider,
                 message=f"HTTP {resp.status_code}: {detail}",
@@ -247,7 +251,7 @@ def check_llm_status(
     cfg = resolve_llm_config(provider=provider, base_url=base_url, model=model)
     info: dict[str, Any] = {
         "provider": cfg["provider"],
-        "llm_base_url": cfg["base_url"],
+        "llm_base_url": _redact_secret(cfg["base_url"] or "", cfg["api_key"]),
         "default_model": cfg["model"],
         "api_key_configured": bool(cfg["api_key"]),
         "llm_reachable": False,
@@ -288,10 +292,6 @@ async def _chat_complete(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     provider = cfg["provider"] or "openai"
-    base_url = cfg["base_url"] or DEFAULT_OPENAI_BASE_URL
-    model = cfg["model"]
-    if not model:
-        raise ValueError("No LLM model configured. Pass --model or set EVM_ATLAS_LLM_MODEL.")
     if provider not in SUPPORTED_PROVIDERS:
         raise LlmProviderError(
             provider=provider,
@@ -299,6 +299,10 @@ async def _chat_complete(
             status_code=None,
             retriable=False,
         )
+    base_url = cfg["base_url"] or DEFAULT_OPENAI_BASE_URL
+    model = cfg["model"]
+    if not model:
+        raise ValueError("No LLM model configured. Pass --model or set EVM_ATLAS_LLM_MODEL.")
     api_key = cfg["api_key"]
 
     if provider == "anthropic":
