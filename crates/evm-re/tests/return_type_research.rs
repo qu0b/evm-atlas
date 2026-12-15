@@ -10,8 +10,13 @@ use evm_re::disasm::{Instruction, disassemble};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_STEPS: usize = 20_000;
+const MAX_INSN_STEPS: usize = 500_000;
+const MAX_VISITED_STATES: usize = 1024;
 const MAX_STACK: usize = 1024;
 const MAX_MEM_OFFSET: u64 = 1 << 20;
+const MAX_MEM_BYTES: usize = 3072;
+const MAX_MEM_WORDS: usize = 128;
+const MAX_DYNAMIC_WORDS: u64 = 64;
 
 /// Abstract ABI type inferred for a stack/memory value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,15 +26,17 @@ enum Ty {
     Address,
     Uint(u16),
     Int(u16),
-    Bytes4,
-    Bytes,
+    /// Right-padded fixed `bytesN` (high `bits` kept, low bits zero).
+    BytesN(u16),
 }
 
-/// Lightweight provenance for recognizing `SHR(96, SHL(96, x))` address casts.
+/// Lightweight provenance for recognizing `SHR(96, SHL(96, x))` address casts and
+/// `RETURNDATASIZE`-sized pass-through copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Prov {
     None,
     Shl(u64),
+    ReturndataSize,
 }
 
 /// Abstract value: inferred type, optional exact 256-bit constant, and provenance.
@@ -66,10 +73,188 @@ impl Value {
     }
 }
 
+/// Bounded byte-oriented memory plus exact word/type entries for aligned `MSTORE`s.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Memory {
+    words: BTreeMap<u64, Value>,
+    bytes: BTreeMap<u64, Option<u8>>,
+    clobbered: bool,
+    forwarded: BTreeSet<u64>,
+    forwarded_unknown: bool,
+}
+
+impl Memory {
+    fn clear_all(&mut self) {
+        self.words.clear();
+        self.bytes.clear();
+        self.forwarded.clear();
+        self.forwarded_unknown = false;
+        self.clobbered = true;
+    }
+
+    fn remove_word_overlaps(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let lower = start.saturating_sub(32);
+        let keys: Vec<u64> = self
+            .words
+            .range(lower..end)
+            .filter(|entry| entry.0.saturating_add(32) > start)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            self.words.remove(&key);
+        }
+    }
+
+    fn remove_byte_overlaps(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let keys: Vec<u64> = self.bytes.range(start..end).map(|(&k, _)| k).collect();
+        for key in keys {
+            self.bytes.remove(&key);
+        }
+    }
+
+    fn remove_forwarded_overlaps(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.forwarded
+            .retain(|&offset| !(offset >= start && offset < end));
+    }
+
+    fn enforce_caps(&mut self) {
+        if self.words.len() > MAX_MEM_WORDS || self.bytes.len() > MAX_MEM_BYTES {
+            self.clear_all();
+        }
+    }
+
+    fn write_word(&mut self, offset: Option<u64>, value: Value) {
+        let Some(offset) = offset else {
+            self.clear_all();
+            return;
+        };
+        if offset > MAX_MEM_OFFSET {
+            self.clear_all();
+            return;
+        }
+        let end = offset.saturating_add(32);
+        self.remove_word_overlaps(offset, end);
+        self.remove_byte_overlaps(offset, end);
+        self.remove_forwarded_overlaps(offset, end);
+        if self.words.len() >= MAX_MEM_WORDS || self.bytes.len().saturating_add(32) > MAX_MEM_BYTES
+        {
+            self.clear_all();
+        }
+        self.words.insert(offset, value.clone());
+        match value.word {
+            Some(word) => {
+                for (index, byte) in word.iter().enumerate() {
+                    self.bytes.insert(offset + index as u64, Some(*byte));
+                }
+            }
+            None => {
+                for index in 0..32u64 {
+                    self.bytes.insert(offset + index, None);
+                }
+            }
+        }
+        self.enforce_caps();
+    }
+
+    fn write_byte(&mut self, offset: Option<u64>, value: Value) {
+        let Some(offset) = offset else {
+            self.clear_all();
+            return;
+        };
+        if offset > MAX_MEM_OFFSET {
+            self.clear_all();
+            return;
+        }
+        let lower = offset.saturating_sub(31);
+        let keys: Vec<u64> = self
+            .words
+            .range(lower..=offset)
+            .filter(|entry| entry.0.saturating_add(32) > offset)
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            self.words.remove(&key);
+        }
+        self.forwarded
+            .retain(|&forward_start| !(offset >= forward_start && offset < forward_start + 32));
+        if self.bytes.len() >= MAX_MEM_BYTES {
+            self.clear_all();
+        }
+        let byte = value.word.map(|word| word[31]);
+        self.bytes.insert(offset, byte);
+        self.enforce_caps();
+    }
+
+    /// Mark `[offset, offset + size)` as unknown (writes/copies/call output).
+    fn clobber_range(&mut self, offset: Option<u64>, size: Option<u64>) {
+        match (offset, size) {
+            (_, Some(0)) => {}
+            (Some(offset), Some(size))
+                if offset <= MAX_MEM_OFFSET
+                    && size <= MAX_MEM_BYTES as u64
+                    && offset.saturating_add(size) <= MAX_MEM_OFFSET =>
+            {
+                let end = offset.saturating_add(size);
+                self.remove_word_overlaps(offset, end);
+                self.remove_byte_overlaps(offset, end);
+                self.remove_forwarded_overlaps(offset, end);
+                if self.bytes.len().saturating_add(size as usize) > MAX_MEM_BYTES {
+                    self.clear_all();
+                    return;
+                }
+                for index in 0..size {
+                    self.bytes.insert(offset + index, None);
+                }
+                self.enforce_caps();
+            }
+            _ => self.clear_all(),
+        }
+    }
+
+    fn read_word(&self, offset: u64) -> Value {
+        if offset > MAX_MEM_OFFSET {
+            return Value::unknown();
+        }
+        if let Some(value) = self.words.get(&offset) {
+            return value.clone();
+        }
+        if self.forwarded_unknown
+            || self
+                .forwarded
+                .iter()
+                .any(|&f| offset < f.saturating_add(32) && offset.saturating_add(32) > f)
+        {
+            return Value::unknown();
+        }
+        let mut word = [0u8; 32];
+        for index in 0..32u64 {
+            match self.bytes.get(&(offset + index)) {
+                Some(Some(byte)) => word[index as usize] = *byte,
+                Some(None) => return Value::unknown(),
+                None => {
+                    if self.clobbered {
+                        return Value::unknown();
+                    }
+                }
+            }
+        }
+        Value::constant(word)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
     stack: Vec<Value>,
-    memory: BTreeMap<u64, Value>,
+    memory: Memory,
 }
 
 impl State {
@@ -84,9 +269,40 @@ impl State {
     }
 }
 
+/// Inferred return component; `weak_bool` marks a bare constant 0/1 that is ambiguous
+/// between `bool` and any zero value when merged across branches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RetType {
+    name: String,
+    weak_bool: bool,
+}
+
+impl RetType {
+    fn strong(ty: Ty) -> Self {
+        Self {
+            name: type_name(ty),
+            weak_bool: false,
+        }
+    }
+
+    fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            weak_bool: false,
+        }
+    }
+
+    fn weak_bool() -> Self {
+        Self {
+            name: "bool".to_string(),
+            weak_bool: true,
+        }
+    }
+}
+
 enum Step {
     Next,
-    HaltReturn(Vec<String>),
+    HaltReturn(Vec<RetType>),
     HaltVoid,
     HaltIgnore,
 }
@@ -270,52 +486,111 @@ fn mask_word(bits: u16) -> [u8; 32] {
     word
 }
 
-fn bytes4_mask() -> [u8; 32] {
+/// `(1 << bits) - 1` with the ones in the most-significant `bits` positions.
+fn high_mask_word(bits: u16) -> [u8; 32] {
+    let bits = bits.min(256) as usize;
+    let full_bytes = bits / 8;
+    let remainder = bits % 8;
     let mut word = [0u8; 32];
-    word[..4].fill(0xff);
+    for byte in word.iter_mut().take(full_bytes) {
+        *byte = 0xff;
+    }
+    if remainder > 0 && full_bytes < 32 {
+        word[full_bytes] = 0xffu8 << (8 - remainder);
+    }
     word
 }
 
-/// Recognize low-bit masks `(1 << k) - 1`, the 160-bit address mask, and the
-/// right-padded 4-byte mask as ABI types.
-fn classify_mask(word: &[u8; 32]) -> Option<(Ty, u16)> {
-    if *word == bytes4_mask() {
-        return Some((Ty::Bytes4, 32));
-    }
-    if word_is_zero(word) {
-        return None;
-    }
-    let mut bit_len = 256u32;
-    for &byte in word {
+fn low_mask_bits(word: &[u8; 32]) -> Option<u16> {
+    let mut bits = 0u16;
+    for &byte in word.iter().rev() {
+        if byte == 0xff {
+            bits += 8;
+            continue;
+        }
         if byte == 0 {
-            bit_len -= 8;
-        } else {
-            bit_len -= byte.leading_zeros();
             break;
         }
+        let ones = byte.trailing_ones() as u16;
+        if byte != (((1u16 << ones) - 1) as u8) {
+            return None;
+        }
+        bits += ones;
+        break;
     }
-    let bit_len = bit_len as u16;
-    if *word != mask_word(bit_len) {
-        return None;
-    }
-    if bit_len == 1 {
-        Some((Ty::Bool, 1))
-    } else if bit_len == 160 {
-        Some((Ty::Address, 160))
-    } else if bit_len.is_multiple_of(8) {
-        Some((Ty::Uint(bit_len), bit_len))
+    if *word == mask_word(bits) {
+        Some(bits)
     } else {
         None
     }
+}
+
+fn high_mask_bits(word: &[u8; 32]) -> Option<u16> {
+    let mut bits = 0u16;
+    for &byte in word.iter() {
+        if byte == 0xff {
+            bits += 8;
+            continue;
+        }
+        if byte == 0 {
+            break;
+        }
+        let ones = byte.leading_ones() as u16;
+        let mask = if ones >= 8 {
+            0xff
+        } else {
+            0xffu8 << (8 - ones)
+        };
+        if byte != mask {
+            return None;
+        }
+        bits += ones;
+        break;
+    }
+    if bits > 0 && *word == high_mask_word(bits) {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+fn low_mask_type(bits: u16) -> Option<(Ty, u16)> {
+    match bits {
+        0 => None,
+        1 => Some((Ty::Bool, 1)),
+        160 => Some((Ty::Address, 160)),
+        _ if bits <= 256 && bits.is_multiple_of(8) => Some((Ty::Uint(bits), bits)),
+        _ => None,
+    }
+}
+
+/// Recognize low-bit masks (`uintN`, `bool`, `address`) and right-padded high-bit
+/// masks (`bytesN`) as ABI types. Full-width `bytes32` is indistinguishable from
+/// `uint256` and therefore stays `uint256`.
+fn classify_mask(word: &[u8; 32]) -> Option<(Ty, u16)> {
+    if word_is_zero(word) {
+        return None;
+    }
+    if let Some(bits) = low_mask_bits(word) {
+        return low_mask_type(bits);
+    }
+    if let Some(bits) = high_mask_bits(word) {
+        if bits == 256 {
+            return Some((Ty::Uint(256), 256));
+        }
+        if bits.is_multiple_of(8) && (8..=248).contains(&bits) {
+            return Some((Ty::BytesN(bits), bits));
+        }
+    }
+    None
 }
 
 fn ty_width(ty: Ty) -> u16 {
     match ty {
         Ty::Bool => 1,
         Ty::Address => 160,
-        Ty::Uint(bits) | Ty::Int(bits) => bits,
-        Ty::Bytes4 => 32,
-        Ty::Unknown | Ty::Bytes => 0,
+        Ty::Uint(bits) | Ty::Int(bits) | Ty::BytesN(bits) => bits,
+        Ty::Unknown => 0,
     }
 }
 
@@ -330,20 +605,6 @@ fn combine_with_mask(other: Ty, mask_ty: Ty, mask_bits: u16) -> Ty {
     }
 }
 
-fn shr_type(shift: u64) -> Ty {
-    if shift >= 256 {
-        return Ty::Unknown;
-    }
-    let width = 256 - shift;
-    if width == 160 {
-        Ty::Address
-    } else if (8..=256).contains(&width) && width.is_multiple_of(8) {
-        Ty::Uint(width as u16)
-    } else {
-        Ty::Uint(256)
-    }
-}
-
 fn signed_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let a_negative = a[0] & 0x80 != 0;
     let b_negative = b[0] & 0x80 != 0;
@@ -355,36 +616,46 @@ fn signed_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 fn both_words(a: &Value, b: &Value) -> Option<([u8; 32], [u8; 32])> {
-    Some((a.word?, b.word?))
+    Some((*a.word.as_ref()?, *b.word.as_ref()?))
 }
 
 fn constant_u64(value: &Value) -> Option<u64> {
     value.word.as_ref().and_then(word_to_u64)
 }
 
-fn push_numeric(state: &mut State, word: Option<[u8; 32]>) {
+fn push_typed(state: &mut State, ty: Ty, word: Option<[u8; 32]>) {
     state.push(Value {
-        ty: Ty::Uint(256),
+        ty,
         word,
         prov: Prov::None,
     });
+}
+
+fn push_numeric(state: &mut State, word: Option<[u8; 32]>) {
+    push_typed(state, Ty::Uint(256), word);
 }
 
 fn push_bool(state: &mut State, word: Option<[u8; 32]>) {
-    state.push(Value {
-        ty: Ty::Bool,
-        word,
-        prov: Prov::None,
-    });
+    push_typed(state, Ty::Bool, word);
 }
 
-fn effective_type(value: &Value) -> Ty {
+fn arithmetic_type(a: &Value, b: &Value) -> Ty {
+    if matches!(a.ty, Ty::Int(_)) || matches!(b.ty, Ty::Int(_)) {
+        Ty::Int(256)
+    } else {
+        Ty::Uint(256)
+    }
+}
+
+fn static_ret_type(value: &Value, allow_weak_bool: bool) -> RetType {
     match value.ty {
         Ty::Unknown => match value.word {
-            Some(word) if word_is_zero(&word) || word_is_one(&word) => Ty::Bool,
-            _ => Ty::Uint(256),
+            Some(word) if allow_weak_bool && (word_is_zero(&word) || word_is_one(&word)) => {
+                RetType::weak_bool()
+            }
+            _ => RetType::strong(Ty::Uint(256)),
         },
-        ty => ty,
+        ty => RetType::strong(ty),
     }
 }
 
@@ -394,66 +665,250 @@ fn type_name(ty: Ty) -> String {
         Ty::Address => "address".to_string(),
         Ty::Uint(bits) => format!("uint{bits}"),
         Ty::Int(bits) => format!("int{bits}"),
-        Ty::Bytes4 => "bytes4".to_string(),
-        Ty::Bytes => "bytes".to_string(),
+        Ty::BytesN(bits) => format!("bytes{}", bits / 8),
         Ty::Unknown => "uint256".to_string(),
     }
 }
 
-fn classify_return(
-    offset: Option<u64>,
-    len: Option<u64>,
-    memory: &BTreeMap<u64, Value>,
-) -> Vec<String> {
-    if len == Some(0) {
-        return Vec::new();
+fn merge_ret_types(a: &RetType, b: &RetType) -> RetType {
+    if a == b {
+        return a.clone();
     }
-    let (Some(offset), Some(len)) = (offset, len) else {
-        return vec!["uint256".to_string()];
+    match (a.weak_bool, b.weak_bool) {
+        (true, true) => RetType::weak_bool(),
+        (true, false) => b.clone(),
+        (false, true) => a.clone(),
+        (false, false) => RetType::named(merge_types(&a.name, &b.name)),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TailCandidate {
+    ret: RetType,
+    priority: u8,
+}
+
+fn array_element_name(memory: &Memory, tail_start: u64, length: u64) -> (String, bool) {
+    let mut element: Option<RetType> = None;
+    let mut typed_evidence = false;
+    for index in 0..length {
+        let slot = tail_start + 32 + index * 32;
+        let value = memory.read_word(slot);
+        if value.ty != Ty::Unknown {
+            typed_evidence = true;
+        }
+        let current = static_ret_type(&value, false);
+        element = Some(match element {
+            Some(previous) => merge_ret_types(&previous, &current),
+            None => current,
+        });
+    }
+    let name = element
+        .map(|ret| ret.name)
+        .unwrap_or_else(|| "uint256".to_string());
+    (format!("{name}[]"), typed_evidence)
+}
+
+fn tail_candidates(memory: &Memory, tail_start: u64, desired_consumed: u64) -> Vec<TailCandidate> {
+    let mut out = Vec::new();
+    if desired_consumed < 32 {
+        return out;
+    }
+    let Some(word) = memory.read_word(tail_start).word else {
+        return out;
+    };
+    let Some(length) = word_to_u64(&word) else {
+        return out;
     };
 
-    // Dynamic ABI encoding: head word at `offset` points 0x20 bytes to the tail, which
-    // starts with a length word followed by padded payload bytes/words.
-    if let Some(head) = memory.get(&offset)
-        && let Some(word) = head.word
-        && word_to_u64(&word) == Some(32)
-        && len >= 96
-        && memory.contains_key(&offset.saturating_add(32))
+    // `bytes`/`string`: 32-byte length word + ceil(length / 32) padded words.
+    if length <= desired_consumed
+        && let Some(consumed) = length.div_ceil(32).checked_mul(32)
+        && let Some(consumed) = consumed.checked_add(32)
+        && consumed == desired_consumed
     {
-        return vec![type_name(Ty::Bytes)];
+        out.push(TailCandidate {
+            ret: RetType::named("bytes"),
+            priority: 1,
+        });
     }
 
-    if len % 32 != 0 {
-        return vec![type_name(Ty::Bytes)];
+    // Dynamic array: 32-byte length word + `length` ABI words.
+    if length <= MAX_DYNAMIC_WORDS
+        && let Some(consumed) = length.checked_mul(32)
+        && let Some(consumed) = consumed.checked_add(32)
+        && consumed == desired_consumed
+    {
+        let (name, typed_evidence) = array_element_name(memory, tail_start, length);
+        out.push(TailCandidate {
+            ret: RetType::named(name),
+            priority: if typed_evidence { 2 } else { 0 },
+        });
+    }
+
+    out.sort_by(|left, right| {
+        right
+            .priority
+            .cmp(&left.priority)
+            .then_with(|| left.ret.name.cmp(&right.ret.name))
+    });
+    out
+}
+
+/// Try to interpret the return buffer as an ABI tuple head with dynamic tail(s).
+/// Every tail must lie outside the head, tails must be contiguous, and the final tail
+/// must exactly consume the reported return length.
+fn infer_dynamic_tuple(
+    offset: u64,
+    len: u64,
+    words: usize,
+    memory: &Memory,
+) -> Option<Vec<RetType>> {
+    for head_words in 1..=words {
+        let head_end = (head_words as u64).checked_mul(32)?;
+        if head_end > len {
+            break;
+        }
+        let mut head_values = Vec::with_capacity(head_words);
+        for index in 0..head_words {
+            head_values.push(memory.read_word(offset + index as u64 * 32));
+        }
+
+        let mut dynamic_slots: Vec<(usize, u64)> = Vec::new();
+        for (index, value) in head_values.iter().enumerate() {
+            if !matches!(value.ty, Ty::Unknown | Ty::Uint(_)) {
+                continue;
+            }
+            let Some(target) = value.word.as_ref().and_then(word_to_u64) else {
+                continue;
+            };
+            if target < head_end || !target.is_multiple_of(32) || target >= len {
+                continue;
+            }
+            if target.checked_add(32)? > len {
+                continue;
+            }
+            dynamic_slots.push((index, target));
+        }
+        if dynamic_slots.is_empty() {
+            continue;
+        }
+        dynamic_slots.sort_by_key(|&(_, target)| target);
+        if dynamic_slots[0].1 != head_end {
+            continue;
+        }
+        if dynamic_slots.windows(2).any(|pair| pair[0].1 >= pair[1].1) {
+            continue;
+        }
+
+        let mut resolved: Vec<(usize, RetType)> = Vec::new();
+        let mut valid = true;
+        for index in 0..dynamic_slots.len() {
+            let (slot, target) = dynamic_slots[index];
+            let end = if index + 1 < dynamic_slots.len() {
+                dynamic_slots[index + 1].1
+            } else {
+                len
+            };
+            let desired = end - target;
+            let tail_start = offset.checked_add(target)?;
+            let candidates = tail_candidates(memory, tail_start, desired);
+            if let Some(candidate) = candidates.into_iter().next() {
+                resolved.push((slot, candidate.ret));
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+
+        let mut types = Vec::with_capacity(head_words);
+        for (index, value) in head_values.iter().enumerate() {
+            if let Some((_, ret)) = resolved.iter().find(|(slot, _)| *slot == index) {
+                types.push(ret.clone());
+            } else {
+                // Bare constant 0/1 is only unique enough to call `bool` in a
+                // single-component return context.
+                types.push(static_ret_type(value, head_words == 1));
+            }
+        }
+        return Some(types);
+    }
+    None
+}
+
+fn classify_return(offset: &Value, len: &Value, memory: &Memory) -> Vec<RetType> {
+    if len.word.as_ref().is_some_and(word_is_zero) {
+        return Vec::new();
+    }
+
+    // Proxy / wrapper pass-through: RETURNDATACOPY(0, 0, RETURNDATASIZE) followed by
+    // RETURN(0, RETURNDATASIZE). The payload is opaque dynamic return data.
+    if len.prov == Prov::ReturndataSize {
+        let forwarded = match constant_u64(offset) {
+            Some(position) => memory.forwarded.contains(&position) || memory.forwarded_unknown,
+            None => memory.forwarded_unknown || !memory.forwarded.is_empty(),
+        };
+        if forwarded {
+            return vec![RetType::named("bytes")];
+        }
+    }
+
+    let Some(len) = constant_u64(len) else {
+        if let Some(word) = &len.word
+            && !word_is_zero(word)
+        {
+            // Known constant length that does not fit in u64: oversized byte payload.
+            return vec![RetType::named("bytes")];
+        }
+        return vec![RetType::strong(Ty::Uint(256))];
+    };
+    if len == 0 {
+        return Vec::new();
+    }
+    if !len.is_multiple_of(32) {
+        return vec![RetType::named("bytes")];
     }
     let words = len / 32;
-    if words > 64 {
-        return vec![type_name(Ty::Bytes)];
+    if words == 0 {
+        return Vec::new();
     }
+    if words > MAX_DYNAMIC_WORDS {
+        return vec![RetType::named("bytes")];
+    }
+    let Some(offset) = constant_u64(offset) else {
+        return vec![RetType::strong(Ty::Uint(256))];
+    };
+    if offset > MAX_MEM_OFFSET {
+        return vec![RetType::strong(Ty::Uint(256)); words as usize];
+    }
+
+    if let Some(types) = infer_dynamic_tuple(offset, len, words as usize, memory) {
+        return types;
+    }
+
     let mut out = Vec::with_capacity(words as usize);
     for index in 0..words {
-        let slot = offset.saturating_add(index.saturating_mul(32));
-        let ty = memory
-            .get(&slot)
-            .map(effective_type)
-            .unwrap_or(Ty::Uint(256));
-        out.push(type_name(ty));
+        let slot = offset + index * 32;
+        let value = memory.read_word(slot);
+        out.push(static_ret_type(&value, words == 1));
     }
     out
 }
 
 fn step_insn(state: &mut State, insn: &Instruction) -> Step {
     let byte = insn.opcode.byte;
+    if insn.opcode.name == "UNKNOWN" {
+        return Step::HaltIgnore;
+    }
     match byte {
         0x00 => return Step::HaltVoid,
         0xf3 => {
             let offset = state.pop();
             let len = state.pop();
-            return Step::HaltReturn(classify_return(
-                constant_u64(&offset),
-                constant_u64(&len),
-                &state.memory,
-            ));
+            return Step::HaltReturn(classify_return(&offset, &len, &state.memory));
         }
         0xfd..=0xff => return Step::HaltIgnore,
         _ => {}
@@ -490,29 +945,19 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
         0x51 => {
             let offset = state.pop();
             let value = constant_u64(&offset)
-                .and_then(|o| state.memory.get(&o).cloned())
+                .map(|position| state.memory.read_word(position))
                 .unwrap_or_else(Value::unknown);
             state.push(value);
         }
         0x52 => {
             let offset = state.pop();
             let value = state.pop();
-            match constant_u64(&offset) {
-                Some(o) if o <= MAX_MEM_OFFSET => {
-                    state.memory.insert(o, value);
-                }
-                _ => state.memory.clear(),
-            }
+            state.memory.write_word(constant_u64(&offset), value);
         }
         0x53 => {
             let offset = state.pop();
-            state.pop();
-            match constant_u64(&offset) {
-                Some(o) => {
-                    state.memory.remove(&o);
-                }
-                None => state.memory.clear(),
-            }
+            let value = state.pop();
+            state.memory.write_byte(constant_u64(&offset), value);
         }
         0x54 => {
             state.pop();
@@ -538,22 +983,54 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             state.pop();
         }
         0x5e => {
+            let dest = state.pop();
             state.pop();
-            state.pop();
-            state.pop();
-            state.memory.clear();
+            let size = state.pop();
+            if constant_u64(&size) != Some(0) {
+                state
+                    .memory
+                    .clobber_range(constant_u64(&dest), constant_u64(&size));
+            }
         }
-        0x37 | 0x39 | 0x3e => {
+        0x37 | 0x39 => {
+            let dest = state.pop();
             state.pop();
-            state.pop();
-            state.pop();
-            state.memory.clear();
+            let size = state.pop();
+            if constant_u64(&size) != Some(0) {
+                state
+                    .memory
+                    .clobber_range(constant_u64(&dest), constant_u64(&size));
+            }
         }
         0x3c => {
-            for _ in 0..4 {
-                state.pop();
+            state.pop();
+            let dest = state.pop();
+            state.pop();
+            let size = state.pop();
+            if constant_u64(&size) != Some(0) {
+                state
+                    .memory
+                    .clobber_range(constant_u64(&dest), constant_u64(&size));
             }
-            state.memory.clear();
+        }
+        0x3e => {
+            let dest = state.pop();
+            state.pop();
+            let size = state.pop();
+            let is_returndata_size = size.prov == Prov::ReturndataSize;
+            let dest_const = constant_u64(&dest);
+            let size_const = constant_u64(&size);
+            if size_const != Some(0) {
+                state.memory.clobber_range(dest_const, size_const);
+            }
+            if is_returndata_size {
+                match dest_const {
+                    Some(position) if position <= MAX_MEM_OFFSET => {
+                        state.memory.forwarded.insert(position);
+                    }
+                    _ => state.memory.forwarded_unknown = true,
+                }
+            }
         }
         0x20 => {
             state.pop();
@@ -567,26 +1044,33 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             state.pop();
             state.push(Value::typed(Ty::Uint(256)));
         }
-        0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x42..=0x48 | 0x4a | 0x58 | 0x59 | 0x5a => {
+        0x3d => {
+            state.push(Value {
+                ty: Ty::Uint(256),
+                word: None,
+                prov: Prov::ReturndataSize,
+            });
+        }
+        0x34 | 0x36 | 0x38 | 0x3a | 0x42..=0x48 | 0x4a | 0x58 | 0x59 | 0x5a => {
             state.push(Value::typed(Ty::Uint(256)));
         }
         0x01 => {
             let a = state.pop();
             let b = state.pop();
             let word = both_words(&a, &b).map(|(aw, bw)| word_add(&aw, &bw));
-            push_numeric(state, word);
+            push_typed(state, arithmetic_type(&a, &b), word);
         }
         0x02 => {
             let a = state.pop();
             let b = state.pop();
             let word = both_words(&a, &b).and_then(|(aw, bw)| word_mul(&aw, &bw));
-            push_numeric(state, word);
+            push_typed(state, arithmetic_type(&a, &b), word);
         }
         0x03 => {
             let a = state.pop();
             let b = state.pop();
             let word = both_words(&a, &b).map(|(aw, bw)| word_sub(&aw, &bw));
-            push_numeric(state, word);
+            push_typed(state, arithmetic_type(&a, &b), word);
         }
         0x04 => {
             let a = state.pop();
@@ -594,19 +1078,24 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             let word = both_words(&a, &b).and_then(|(aw, bw)| word_div(&aw, &bw));
             push_numeric(state, word);
         }
+        0x05 | 0x07 => {
+            state.pop();
+            state.pop();
+            push_typed(state, Ty::Int(256), None);
+        }
         0x06 => {
             let a = state.pop();
             let b = state.pop();
             let word = both_words(&a, &b).and_then(|(aw, bw)| word_mod(&aw, &bw));
             push_numeric(state, word);
         }
-        0x05 | 0x07 | 0x0a => {
+        0x08 | 0x09 => {
+            state.pop();
             state.pop();
             state.pop();
             push_numeric(state, None);
         }
-        0x08 | 0x09 => {
-            state.pop();
+        0x0a => {
             state.pop();
             state.pop();
             push_numeric(state, None);
@@ -615,8 +1104,8 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             let byte_index = state.pop();
             let value = state.pop();
             let index_const = constant_u64(&byte_index);
-            let word = match (index_const, value.word) {
-                (Some(index), Some(word)) => Some(signextend_word(&word, index)),
+            let word = match (index_const, value.word.as_ref()) {
+                (Some(index), Some(word)) => Some(signextend_word(word, index)),
                 _ => None,
             };
             let ty = match index_const {
@@ -659,7 +1148,7 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
                 combine_with_mask(b.ty, mask_ty, bits)
             } else if let Some((mask_ty, bits)) = b.word.as_ref().and_then(classify_mask) {
                 combine_with_mask(a.ty, mask_ty, bits)
-            } else if a.ty == b.ty && !matches!(a.ty, Ty::Unknown | Ty::Bytes) {
+            } else if a.ty == b.ty && a.ty != Ty::Unknown {
                 a.ty
             } else {
                 Ty::Uint(256)
@@ -680,7 +1169,7 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
                     word_xor(&aw, &bw)
                 }
             });
-            let ty = if a.ty == b.ty && !matches!(a.ty, Ty::Unknown | Ty::Bytes) {
+            let ty = if a.ty == b.ty && a.ty != Ty::Unknown {
                 a.ty
             } else {
                 Ty::Uint(256)
@@ -714,15 +1203,22 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             let shift = state.pop();
             let value = state.pop();
             let shift_const = constant_u64(&shift);
-            let word = match (shift_const, value.word) {
-                (Some(amount), Some(word)) => Some(word_shl(&word, amount)),
+            let word = match (shift_const, value.word.as_ref()) {
+                (Some(amount), Some(word)) => Some(word_shl(word, amount)),
                 _ => None,
             };
             let (ty, prov) = match shift_const {
                 Some(0) => (value.ty, value.prov),
-                Some(224) => (Ty::Bytes4, Prov::Shl(224)),
-                Some(amount) if amount < 256 => (Ty::Unknown, Prov::Shl(amount)),
-                _ => (Ty::Unknown, Prov::None),
+                Some(amount) if amount < 256 => {
+                    let width = 256 - amount;
+                    if amount.is_multiple_of(8) && (8..=248).contains(&width) {
+                        (Ty::BytesN(width as u16), Prov::Shl(amount))
+                    } else {
+                        (Ty::Unknown, Prov::Shl(amount))
+                    }
+                }
+                Some(_) => (Ty::Uint(256), Prov::None),
+                None => (Ty::Unknown, Prov::None),
             };
             state.push(Value { ty, word, prov });
         }
@@ -730,8 +1226,8 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             let shift = state.pop();
             let value = state.pop();
             let shift_const = constant_u64(&shift);
-            let word = match (shift_const, value.word) {
-                (Some(amount), Some(word)) => Some(word_shr(&word, amount)),
+            let word = match (shift_const, value.word.as_ref()) {
+                (Some(amount), Some(word)) => Some(word_shr(word, amount)),
                 _ => None,
             };
             let ty = match shift_const {
@@ -739,11 +1235,17 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
                 Some(amount) => {
                     if let Prov::Shl(inner) = value.prov
                         && inner == amount
-                        && 256u64.saturating_sub(amount) == 160
                     {
-                        Ty::Address
+                        let width = 256u64.saturating_sub(amount);
+                        if width == 160 {
+                            Ty::Address
+                        } else if (8..=256).contains(&width) && width.is_multiple_of(8) {
+                            Ty::Uint(width as u16)
+                        } else {
+                            Ty::Uint(256)
+                        }
                     } else {
-                        shr_type(amount)
+                        Ty::Uint(256)
                     }
                 }
                 None => Ty::Unknown,
@@ -759,21 +1261,41 @@ fn step_insn(state: &mut State, insn: &Instruction) -> Step {
             let value = state.pop();
             let ty = match constant_u64(&shift) {
                 Some(0) => value.ty,
-                Some(amount) => {
-                    let width = 256u64.saturating_sub(amount);
-                    if (8..=256).contains(&width) && width.is_multiple_of(8) {
-                        Ty::Int(width as u16)
-                    } else {
-                        Ty::Int(256)
-                    }
-                }
-                None => Ty::Int(256),
+                _ => Ty::Int(256),
             };
             state.push(Value {
                 ty,
                 word: None,
                 prov: Prov::None,
             });
+        }
+        0xf0 => {
+            for _ in 0..3 {
+                state.pop();
+            }
+            state.push(Value::typed(Ty::Address));
+        }
+        0xf5 => {
+            for _ in 0..4 {
+                state.pop();
+            }
+            state.push(Value::typed(Ty::Address));
+        }
+        0xf1 | 0xf2 | 0xf4 | 0xfa => {
+            let arity = if byte == 0xf1 || byte == 0xf2 { 7 } else { 6 };
+            let mut args = Vec::with_capacity(arity);
+            for _ in 0..arity {
+                args.push(state.pop());
+            }
+            let (offset_index, size_index) = if arity == 7 { (5, 6) } else { (4, 5) };
+            let out_offset = &args[offset_index];
+            let out_size = &args[size_index];
+            if constant_u64(out_size) != Some(0) {
+                state
+                    .memory
+                    .clobber_range(constant_u64(out_offset), constant_u64(out_size));
+            }
+            state.push(Value::typed(Ty::Uint(256)));
         }
         _ => {
             for _ in 0..insn.opcode.inputs {
@@ -809,6 +1331,9 @@ fn merge_types(a: &str, b: &str) -> String {
     if let (Some(a_bits), Some(b_bits)) = (int_bits(a), int_bits(b)) {
         return format!("int{}", a_bits.max(b_bits));
     }
+    if let (Some(a_elem), Some(b_elem)) = (a.strip_suffix("[]"), b.strip_suffix("[]")) {
+        return format!("{}[]", merge_types(a_elem, b_elem));
+    }
     "uint256".to_string()
 }
 
@@ -820,8 +1345,8 @@ fn int_bits(name: &str) -> Option<u16> {
     name.strip_prefix("int")?.parse::<u16>().ok()
 }
 
-fn merge_outcomes(outcomes: &BTreeSet<Vec<String>>) -> Vec<String> {
-    let non_void: Vec<&Vec<String>> = outcomes.iter().filter(|types| !types.is_empty()).collect();
+fn merge_outcomes(outcomes: &BTreeSet<Vec<RetType>>) -> Vec<String> {
+    let non_void: Vec<&Vec<RetType>> = outcomes.iter().filter(|types| !types.is_empty()).collect();
     if non_void.is_empty() {
         return Vec::new();
     }
@@ -829,13 +1354,13 @@ fn merge_outcomes(outcomes: &BTreeSet<Vec<String>>) -> Vec<String> {
     if non_void.iter().any(|types| types.len() != max_len) {
         return vec!["uint256".to_string(); max_len];
     }
-    let mut merged = non_void[0].clone();
+    let mut merged: Vec<RetType> = non_void[0].clone();
     for types in non_void.iter().skip(1) {
         for (slot, ty) in merged.iter_mut().zip(types.iter()) {
-            *slot = merge_types(slot, ty);
+            *slot = merge_ret_types(slot, ty);
         }
     }
-    merged
+    merged.into_iter().map(|ret| ret.name).collect()
 }
 
 /// Infer the ABI return types of the function reachable from `entry_pc`.
@@ -857,11 +1382,12 @@ fn infer_return_types(
     visited.insert((entry_block, initial.clone()));
     queue.push_back((entry_block, initial));
 
-    let mut outcomes: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut outcomes: BTreeSet<Vec<RetType>> = BTreeSet::new();
     let mut steps = 0usize;
+    let mut insn_steps = 0usize;
 
     while let Some((block_pc, mut state)) = queue.pop_front() {
-        if steps >= MAX_STEPS {
+        if steps >= MAX_STEPS || insn_steps >= MAX_INSN_STEPS {
             break;
         }
         steps += 1;
@@ -882,6 +1408,11 @@ fn infer_return_types(
 
         let mut halted = false;
         for insn in &insns[start_idx..block.insn_end] {
+            if insn_steps >= MAX_INSN_STEPS {
+                halted = true;
+                break;
+            }
+            insn_steps += 1;
             match step_insn(&mut state, insn) {
                 Step::Next => {}
                 Step::HaltReturn(types) => {
@@ -904,7 +1435,13 @@ fn infer_return_types(
             continue;
         }
 
+        if visited.len() >= MAX_VISITED_STATES {
+            continue;
+        }
         for edge in &block.edges {
+            if visited.len() >= MAX_VISITED_STATES {
+                break;
+            }
             let key = (edge.target_pc, state.clone());
             if visited.insert(key) {
                 queue.push_back((edge.target_pc, state.clone()));
@@ -953,6 +1490,11 @@ impl Asm {
         assert!((1..=32).contains(&n));
         self.0.push(0x5f + n as u8);
         self.0.extend(std::iter::repeat_n(0xffu8, n));
+        self
+    }
+
+    fn raw(mut self, bytes: &[u8]) -> Self {
+        self.0.extend_from_slice(bytes);
         self
     }
 
@@ -1204,4 +1746,303 @@ fn empty_malformed_and_cyclic_bytecode_never_panic() {
         infer_return_types(0, &unknown_insns, &unknown_cfg),
         Vec::<String>::new()
     );
+}
+#[test]
+fn multi_branch_address_and_address_zero_merge_to_address() {
+    // Branch A returns address(0) (bare constant zero), branch B returns a masked CALLER.
+    // The ambiguous constant-zero branch must not turn the merged result into uint256.
+    let zero_branch = Asm::new()
+        .push_u64(0x00)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    let jumpi_len = 5usize;
+    let target = jumpi_len + zero_branch.len();
+    let address_branch = Asm::new()
+        .op(0x5b)
+        .op(0x33)
+        .push_ff(20)
+        .op(0x16)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    let mut code = Asm::new()
+        .push_u64(0x01)
+        .push_u64(target as u64)
+        .op(0x57)
+        .raw(&zero_branch)
+        .finish();
+    code.extend_from_slice(&address_branch);
+    assert_eq!(infer_code(&code), vec!["address"]);
+}
+
+#[test]
+fn high_mask_bytes_n_versus_low_mask_uint_n() {
+    let mut mask4 = [0u8; 32];
+    mask4[..4].fill(0xff);
+    let bytes4 = return_slot_body(|asm| asm.push_u64(0x1234).push(&mask4).op(0x16));
+    assert_eq!(infer_code(&bytes4), vec!["bytes4"]);
+
+    let mut mask8 = [0u8; 32];
+    mask8[..8].fill(0xff);
+    let bytes8 = return_slot_body(|asm| asm.push_u64(0x12345678).push(&mask8).op(0x16));
+    assert_eq!(infer_code(&bytes8), vec!["bytes8"]);
+
+    let uint32 = return_slot_body(|asm| asm.push_u64(0x12345678).push_ff(4).op(0x16));
+    assert_eq!(infer_code(&uint32), vec!["uint32"]);
+
+    let uint64 = return_slot_body(|asm| asm.push_u64(0x12345678).push_ff(8).op(0x16));
+    assert_eq!(infer_code(&uint64), vec!["uint64"]);
+}
+
+#[test]
+fn signextend_signed_widths_and_signed_division() {
+    let int128 = return_slot_body(|asm| asm.push_u64(0x00).op(0x54).push_u64(0x0f).op(0x0b));
+    assert_eq!(infer_code(&int128), vec!["int128"]);
+
+    let int256 = return_slot_body(|asm| asm.push_u64(0x00).op(0x54).push_u64(0x1f).op(0x0b));
+    assert_eq!(infer_code(&int256), vec!["int256"]);
+
+    let sdiv = return_slot_body(|asm| asm.push_u64(0x0a).push_u64(0x03).op(0x05));
+    assert_eq!(infer_code(&sdiv), vec!["int256"]);
+}
+
+#[test]
+fn arithmetic_shifts_do_not_falsely_narrow_uint_or_int() {
+    let shr = return_slot_body(|asm| asm.push_u64(0x00).op(0x54).push_u64(0xf8).op(0x1c));
+    assert_eq!(infer_code(&shr), vec!["uint256"]);
+
+    let sar = return_slot_body(|asm| asm.push_u64(0x00).op(0x54).push_u64(0x08).op(0x1d));
+    assert_eq!(infer_code(&sar), vec!["int256"]);
+}
+
+#[test]
+fn returndatacopy_passthrough_proxy_returns_bytes() {
+    let code = Asm::new()
+        .op(0x3d) // RETURNDATASIZE (size)
+        .push_u64(0x00) // returndata source offset
+        .push_u64(0x00) // destination memory offset
+        .op(0x3e) // RETURNDATACOPY
+        .op(0x3d) // RETURNDATASIZE (return length)
+        .push_u64(0x00) // return offset
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&code), vec!["bytes"]);
+    assert_eq!(infer_code(&code), vec!["bytes"]);
+}
+
+#[test]
+fn dynamic_abi_empty_string_uint_array_and_address_array() {
+    let empty_string = Asm::new()
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x00)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x40)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&empty_string), vec!["bytes"]);
+
+    let uint_array = Asm::new()
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x02)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x01)
+        .op(0x54)
+        .push_u64(0x40)
+        .op(0x52)
+        .push_u64(0x02)
+        .op(0x54)
+        .push_u64(0x60)
+        .op(0x52)
+        .push_u64(0x80)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&uint_array), vec!["uint256[]"]);
+
+    let address_array = Asm::new()
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x02)
+        .push_u64(0x20)
+        .op(0x52)
+        .op(0x33)
+        .push_ff(20)
+        .op(0x16)
+        .push_u64(0x40)
+        .op(0x52)
+        .op(0x30)
+        .push_ff(20)
+        .op(0x16)
+        .push_u64(0x60)
+        .op(0x52)
+        .push_u64(0x80)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&address_array), vec!["address[]"]);
+}
+
+#[test]
+fn dynamic_tuple_address_string_merges_components() {
+    let mut payload = [0u8; 32];
+    payload[..2].copy_from_slice(b"hi");
+    let code = Asm::new()
+        .op(0x33)
+        .push_ff(20)
+        .op(0x16)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x40)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x02)
+        .push_u64(0x40)
+        .op(0x52)
+        .push(&payload)
+        .push_u64(0x60)
+        .op(0x52)
+        .push_u64(0x80)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&code), vec!["address", "bytes"]);
+}
+
+#[test]
+fn fixed_multi_word_tuples_not_misread_as_dynamic_bytes() {
+    let two_word = Asm::new()
+        .push_u64(0x07)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x09)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x40)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&two_word), vec!["uint256", "uint256"]);
+
+    let zero_word_pair = Asm::new()
+        .push_u64(0x00)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x00)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x40)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&zero_word_pair), vec!["uint256", "uint256"]);
+
+    let three_word = Asm::new()
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x2a)
+        .push_u64(0x20)
+        .op(0x52)
+        .push_u64(0x07)
+        .push_u64(0x40)
+        .op(0x52)
+        .push_u64(0x60)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(
+        infer_code(&three_word),
+        vec!["uint256", "uint256", "uint256"]
+    );
+}
+
+#[test]
+fn free_memory_pointer_return_buffer_is_resolved() {
+    // MSTORE(0x40, 0x80); store masked CALLER at MLOAD(0x40); RETURN(MLOAD(0x40), 0x20).
+    let code = Asm::new()
+        .push_u64(0x80)
+        .push_u64(0x40)
+        .op(0x52)
+        .op(0x33)
+        .push_ff(20)
+        .op(0x16)
+        .push_u64(0x40)
+        .op(0x51)
+        .op(0x52)
+        .push_u64(0x20)
+        .push_u64(0x40)
+        .op(0x51)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&code), vec!["address"]);
+}
+
+#[test]
+fn adversarial_return_sizes_bytewise_buffers_and_24k_code_are_bounded() {
+    let max_len = [0xffu8; 32];
+    let huge_len = Asm::new().push(&max_len).push_u64(0x00).op(0xf3).finish();
+    assert_eq!(infer_code(&huge_len), vec!["bytes"]);
+
+    let far_offset = Asm::new()
+        .push_u64(0x20)
+        .push_u64(u64::MAX)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&far_offset), vec!["uint256"]);
+
+    // Byte-wise MSTORE8 construction of a padded dynamic payload.
+    let bytewise = Asm::new()
+        .push_u64(0x20)
+        .push_u64(0x00)
+        .op(0x52)
+        .push_u64(0x02)
+        .push_u64(0x20)
+        .op(0x52)
+        .push(b"o")
+        .push_u64(0x40)
+        .op(0x53)
+        .push(b"k")
+        .push_u64(0x41)
+        .op(0x53)
+        .push_u64(0x60)
+        .push_u64(0x00)
+        .op(0xf3)
+        .finish();
+    assert_eq!(infer_code(&bytewise), vec!["bytes"]);
+
+    // 24 KiB single-block preamble then a static return.
+    let mut big = Vec::with_capacity(24 * 1024 + 16);
+    for _ in 0..(24 * 1024 / 2) {
+        big.push(0x58); // PC
+        big.push(0x50); // POP
+    }
+    big.extend_from_slice(
+        &Asm::new()
+            .push_u64(0x2a)
+            .push_u64(0x00)
+            .op(0x52)
+            .push_u64(0x20)
+            .push_u64(0x00)
+            .op(0xf3)
+            .finish(),
+    );
+    let first = infer_code(&big);
+    let second = infer_code(&big);
+    assert_eq!(first, second);
+    assert_eq!(first, vec!["uint256"]);
 }
