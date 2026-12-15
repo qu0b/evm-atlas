@@ -2,7 +2,9 @@ use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
 use evm_re::{analyze_bytecode, emit::emit_solidity_skeleton};
 use evm_store::{AtlasStore, sigs::SigLookup};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -17,6 +19,12 @@ pub struct Args {
     /// Optional path to a redb 4-byte/event signature database (`sigs.redb`)
     #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
     pub sigs_db: Option<PathBuf>,
+    /// Write the generated Solidity skeleton to this file instead of stdout
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Skip signature lookups and ignore `EVM_ATLAS_SIGS_DB` / `--sigs-db`
+    #[arg(long, default_value_t = false)]
+    pub no_sigs: bool,
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -35,25 +43,56 @@ pub fn run(args: Args) -> Result<()> {
         stored.context("contract not found in store")?.analysis
     };
 
-    let sigs = SigLookup::open_optional(args.sigs_db.as_deref());
-    let sel_list: Vec<String> = analysis
-        .dispatch
-        .functions
-        .iter()
-        .map(|f| f.selector.clone())
-        .collect();
-    let ev_list: Vec<String> = analysis
-        .dispatch
-        .events
-        .iter()
-        .map(|e| e.topic0.clone())
-        .collect();
-    let fn_names = sigs.lookup_functions(&sel_list);
-    let ev_names = sigs.lookup_events(&ev_list);
+    let (fn_names, ev_names) = if args.no_sigs {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
+        let sigs = SigLookup::open_optional(args.sigs_db.as_deref());
+        let sel_list: Vec<String> = analysis
+            .dispatch
+            .functions
+            .iter()
+            .map(|f| f.selector.clone())
+            .collect();
+        let ev_list: Vec<String> = analysis
+            .dispatch
+            .events
+            .iter()
+            .map(|e| e.topic0.clone())
+            .collect();
+        (
+            sigs.lookup_functions(&sel_list),
+            sigs.lookup_events(&ev_list),
+        )
+    };
 
-    print!(
-        "{}",
-        emit_solidity_skeleton(&analysis, &fn_names, &ev_names)
-    );
+    let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+    if let Some(path) = args.out {
+        write_output_file(&path, &skeleton)?;
+    } else {
+        write_stdout(&skeleton)?;
+    }
+    Ok(())
+}
+
+fn write_output_file(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn write_stdout(content: &str) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if let Err(err) = out.write_all(content.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
     Ok(())
 }
