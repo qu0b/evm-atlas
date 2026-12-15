@@ -75,7 +75,10 @@ pub fn detect_proxy(raw_bytecode: &[u8], insns: &[Instruction]) -> ProxyInfo {
 
     // Exact static patterns (EIP-7702 / EIP-1167) carry no storage slots; avoid
     // picking up noise from disassembling embedded target-address bytes.
-    let exact_static = winner.is_some_and(|(entry, _)| entry.priority <= 1);
+    let exact_static = matches!(
+        kind,
+        ProxyKind::Eip7702Delegation | ProxyKind::Eip1167MinimalProxy
+    );
     let mut slots_to_probe = Vec::new();
     if !exact_static {
         // Union of all requested probe slots, in canonical order.

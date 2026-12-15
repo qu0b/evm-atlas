@@ -1,10 +1,16 @@
 //! Lightweight per-block symbolic stack analysis for proxy-specific patterns.
 //!
 //! This intentionally tracks only the pieces needed for proxy classification:
-//! - `DELEGATECALL` target expressions of the form `Mask160(SLOAD(slot))`
+//! - `DELEGATECALL` target expressions of the form `Mask160(SLOAD(slot))` and
+//!   packed-slot address extractions (`SHR`/`SHL`, `AND` masks, `DIV` powers of two)
 //! - selector-extraction (`CALLDATALOAD(0) >> 224`) and selector-table lookups
 //!   feeding a `DELEGATECALL` (EIP-2535 diamond fallback)
 //! - static slot constants referenced by `PUSH` or `SLOAD`
+//!
+//! Expressions live in a per-block arena and are referenced by copyable ids. Stack
+//! values are never deep-cloned, and all dependency metadata is precomputed when a
+//! node is created, so adversarial `DUP`/binary-op sequences stay linear in input
+//! size with no recursive traversal or drop.
 
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
@@ -19,18 +25,186 @@ const DIAMOND_LOUPE_SELECTORS: [[u8; 4]; 4] = [
     [0xad, 0xfc, 0xa1, 0x5e],
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Expr {
+/// Hard cap on expression nodes allocated per basic block.
+const MAX_NODES_PER_BLOCK: usize = 131_072;
+/// Hard cap on tracked memory words per block.
+const MAX_MEM_ENTRIES: usize = 4096;
+/// Hard cap on memory words folded into a single `KECCAK256` preimage expression.
+const MAX_MEM_SLICE_ENTRIES: usize = 64;
+
+type NodeId = usize;
+/// Node id 0 is always `Unknown`.
+const UNKNOWN: NodeId = 0;
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
     Const([u8; 32]),
-    CallDataLoad(Box<Expr>),
-    SLoad(Box<Expr>),
-    MLoad(Box<Expr>),
-    Mask160(Box<Expr>),
+    CallDataLoad(NodeId),
+    SLoad(NodeId),
+    MLoad(NodeId),
+    Mask160(NodeId),
     Selector,
     /// `keccak256(offset, size)` plus a snapshot of known memory words in that range.
-    Keccak(Box<Expr>, Box<Expr>, Box<Expr>),
-    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Keccak(NodeId, NodeId, NodeId),
+    Bin(&'static str, NodeId, NodeId),
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    kind: Kind,
+    /// Expression is derived from the 4-byte calldata selector.
+    selector_source: bool,
+    /// Expression depends on the 4-byte calldata selector (including `CALLDATALOAD(0)`).
+    depends_selector: bool,
+    contains_sload: bool,
+    contains_mload: bool,
+    /// If this expression is derived from `SLOAD(slot)` through address-extraction
+    /// operations, identifies the slot expression node.
+    storage_slot: Option<NodeId>,
+    /// If derived from `MLOAD(offset)` through masking/shifting, identifies the offset.
+    memory_offset: Option<NodeId>,
+}
+
+struct Arena {
+    nodes: Vec<Node>,
+    max_nodes: usize,
+}
+
+impl Arena {
+    fn new(max_nodes: usize) -> Self {
+        let unknown = Node {
+            kind: Kind::Unknown,
+            selector_source: false,
+            depends_selector: false,
+            contains_sload: false,
+            contains_mload: false,
+            storage_slot: None,
+            memory_offset: None,
+        };
+        Self {
+            nodes: vec![unknown],
+            max_nodes: max_nodes.max(2),
+        }
+    }
+
+    fn node(&self, id: NodeId) -> Node {
+        self.nodes.get(id).copied().unwrap_or(self.nodes[0])
+    }
+
+    fn add(&mut self, kind: Kind) -> NodeId {
+        if self.nodes.len() >= self.max_nodes {
+            return UNKNOWN;
+        }
+
+        let mut node = Node {
+            kind,
+            selector_source: false,
+            depends_selector: false,
+            contains_sload: false,
+            contains_mload: false,
+            storage_slot: None,
+            memory_offset: None,
+        };
+
+        match kind {
+            Kind::Const(_) | Kind::Unknown => {}
+            Kind::Selector => {
+                node.selector_source = true;
+                node.depends_selector = true;
+            }
+            Kind::CallDataLoad(off) => {
+                let off_node = self.node(off);
+                node.selector_source = self.const_u64(off) == Some(0);
+                node.depends_selector = node.selector_source || off_node.depends_selector;
+            }
+            Kind::SLoad(slot) => {
+                let slot_node = self.node(slot);
+                node.depends_selector = slot_node.depends_selector;
+                node.contains_sload = true;
+                node.storage_slot = Some(slot);
+            }
+            Kind::MLoad(off) => {
+                let off_node = self.node(off);
+                node.depends_selector = off_node.depends_selector;
+                node.contains_mload = true;
+                node.memory_offset = Some(off);
+            }
+            Kind::Mask160(inner) => {
+                let inner_node = self.node(inner);
+                node.selector_source = inner_node.selector_source;
+                node.depends_selector = inner_node.depends_selector;
+                node.contains_sload = inner_node.contains_sload;
+                node.contains_mload = inner_node.contains_mload;
+                node.storage_slot = inner_node.storage_slot;
+                node.memory_offset = inner_node.memory_offset;
+            }
+            Kind::Keccak(off, size, data) => {
+                let off_node = self.node(off);
+                let size_node = self.node(size);
+                let data_node = self.node(data);
+                node.selector_source = off_node.selector_source
+                    || size_node.selector_source
+                    || data_node.selector_source;
+                node.depends_selector = off_node.depends_selector
+                    || size_node.depends_selector
+                    || data_node.depends_selector;
+                node.contains_sload =
+                    off_node.contains_sload || size_node.contains_sload || data_node.contains_sload;
+                node.contains_mload =
+                    off_node.contains_mload || size_node.contains_mload || data_node.contains_mload;
+            }
+            Kind::Bin(op, lhs, rhs) => {
+                let lhs_node = self.node(lhs);
+                let rhs_node = self.node(rhs);
+                node.selector_source = lhs_node.selector_source || rhs_node.selector_source;
+                node.depends_selector = lhs_node.depends_selector || rhs_node.depends_selector;
+                node.contains_sload = lhs_node.contains_sload || rhs_node.contains_sload;
+                node.contains_mload = lhs_node.contains_mload || rhs_node.contains_mload;
+
+                let lhs_const = matches!(lhs_node.kind, Kind::Const(_));
+                let rhs_const = matches!(rhs_node.kind, Kind::Const(_));
+                match op {
+                    // Address extraction / cleaning from a storage slot or memory word.
+                    "AND" => {
+                        if lhs_const {
+                            node.storage_slot = rhs_node.storage_slot;
+                            node.memory_offset = rhs_node.memory_offset;
+                        } else if rhs_const {
+                            node.storage_slot = lhs_node.storage_slot;
+                            node.memory_offset = lhs_node.memory_offset;
+                        }
+                    }
+                    "SHR" | "SHL" | "SAR" | "DIV" if rhs_const => {
+                        node.storage_slot = lhs_node.storage_slot;
+                        node.memory_offset = lhs_node.memory_offset;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        id
+    }
+
+    fn const_word(&self, id: NodeId) -> Option<[u8; 32]> {
+        match self.node(id).kind {
+            Kind::Const(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn const_u64(&self, id: NodeId) -> Option<u64> {
+        let w = self.const_word(id)?;
+        if w[..24].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&w[24..32]);
+        Some(u64::from_be_bytes(buf))
+    }
 }
 
 /// Proxy-relevant evidence collected in a single pass over decoded instructions.
@@ -93,26 +267,36 @@ impl Evidence {
     }
 
     fn analyze_block(&mut self, insns: &[Instruction]) {
-        let mut stack: Vec<Expr> = Vec::with_capacity(32);
-        let mut mem: BTreeMap<u64, Expr> = BTreeMap::new();
+        if insns.is_empty() {
+            return;
+        }
+        let max_nodes = insns
+            .len()
+            .saturating_mul(8)
+            .saturating_add(64)
+            .min(MAX_NODES_PER_BLOCK);
+        let mut arena = Arena::new(max_nodes);
+        let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+        let mut mem: BTreeMap<u64, NodeId> = BTreeMap::new();
 
         for insn in insns {
             let b = insn.opcode.byte;
             match b {
                 // PUSH0..PUSH32
-                0x5f => stack.push(Expr::Const([0u8; 32])),
+                0x5f => stack.push(arena.add(Kind::Const([0u8; 32]))),
                 0x60..=0x7f => {
-                    stack.push(Expr::Const(insn.imm_as_word32().unwrap_or([0u8; 32])));
+                    let word = insn.imm_as_word32().unwrap_or([0u8; 32]);
+                    stack.push(arena.add(Kind::Const(word)));
                 }
                 // DUP1..DUP16
                 0x80..=0x8f => {
                     let depth = (b - 0x80) as usize;
-                    if stack.len() > depth {
-                        let v = stack[stack.len() - 1 - depth].clone();
-                        stack.push(v);
+                    let v = if stack.len() > depth {
+                        stack[stack.len() - 1 - depth]
                     } else {
-                        stack.push(Expr::Unknown);
-                    }
+                        UNKNOWN
+                    };
+                    stack.push(v);
                 }
                 // SWAP1..SWAP16
                 0x90..=0x9f => {
@@ -127,99 +311,120 @@ impl Evidence {
                 }
                 0x35 => {
                     let off = pop(&mut stack);
-                    stack.push(Expr::CallDataLoad(Box::new(off)));
+                    stack.push(arena.add(Kind::CallDataLoad(off)));
                 }
                 0x51 => {
                     let off = pop(&mut stack);
-                    let loaded = const_u64(&off).and_then(|o| mem.get(&o).cloned());
-                    stack.push(loaded.unwrap_or_else(|| Expr::MLoad(Box::new(off))));
+                    let loaded = arena.const_u64(off).and_then(|o| mem.get(&o).copied());
+                    let value = match loaded {
+                        Some(v) => v,
+                        None => arena.add(Kind::MLoad(off)),
+                    };
+                    stack.push(value);
                 }
                 0x52 => {
+                    // MSTORE(offset, value)
                     let off = pop(&mut stack);
                     let val = pop(&mut stack);
-                    if let Some(o) = const_u64(&off) {
+                    if let Some(o) = arena.const_u64(off)
+                        && (mem.contains_key(&o) || mem.len() < MAX_MEM_ENTRIES)
+                    {
                         mem.insert(o, val);
                     }
                 }
                 0x54 => {
                     let slot = pop(&mut stack);
-                    if let Some(word) = const_word(&slot) {
+                    if let Some(word) = arena.const_word(slot) {
                         self.sload_slots.insert(hex::encode(word));
                     }
-                    stack.push(Expr::SLoad(Box::new(slot)));
+                    stack.push(arena.add(Kind::SLoad(slot)));
                 }
                 0x55 => {
+                    // SSTORE(slot, value)
                     let _slot = pop(&mut stack);
                     let _val = pop(&mut stack);
                 }
                 0x20 => {
+                    // KECCAK256(offset, size)
                     let off = pop(&mut stack);
                     let size = pop(&mut stack);
-                    let data = memory_slice_expr(&mem, &off, &size);
-                    stack.push(Expr::Keccak(Box::new(off), Box::new(size), Box::new(data)));
+                    let data = memory_slice_expr(&mut arena, &mem, off, size);
+                    stack.push(arena.add(Kind::Keccak(off, size, data)));
                 }
                 // AND
                 0x16 => {
                     let a = pop(&mut stack);
                     let c = pop(&mut stack);
-                    let pushed = match (const_word(&a), const_word(&c)) {
-                        (Some(wa), _) if is_mask160(wa) => Expr::Mask160(Box::new(c)),
-                        (_, Some(wc)) if is_mask160(wc) => Expr::Mask160(Box::new(a)),
-                        (Some(wa), Some(wc)) => Expr::Const(and_words(wa, wc)),
-                        _ => Expr::Bin("and", Box::new(a), Box::new(c)),
+                    let ca = arena.const_word(a);
+                    let cc = arena.const_word(c);
+                    let pushed = if let (Some(wa), Some(wc)) = (ca, cc) {
+                        arena.add(Kind::Const(and_words(&wa, &wc)))
+                    } else if let Some(wa) = ca
+                        && is_mask160(&wa)
+                    {
+                        arena.add(Kind::Mask160(c))
+                    } else if let Some(wc) = cc
+                        && is_mask160(&wc)
+                    {
+                        arena.add(Kind::Mask160(a))
+                    } else {
+                        arena.add(Kind::Bin("AND", a, c))
                     };
                     stack.push(pushed);
                 }
-                // SHR
+                // SHR(shift, value) -> value >> shift
                 0x1c => {
                     let shift = pop(&mut stack);
                     let value = pop(&mut stack);
-                    if const_u64(&shift) == Some(224) && is_selector_source(&value) {
-                        stack.push(Expr::Selector);
+                    if arena.const_u64(shift) == Some(224) && arena.node(value).selector_source {
+                        stack.push(arena.add(Kind::Selector));
                     } else {
-                        stack.push(Expr::Bin("shr", Box::new(value), Box::new(shift)));
+                        stack.push(arena.add(Kind::Bin("SHR", value, shift)));
                     }
                 }
-                // DIV
+                // DIV(dividend, divisor) -> dividend / divisor
                 0x04 => {
-                    let dividend = pop(&mut stack);
                     let divisor = pop(&mut stack);
-                    let is_selector = (const_word(&divisor).is_some_and(is_pow2_224)
-                        && is_selector_source(&dividend))
-                        || (const_word(&dividend).is_some_and(is_pow2_224)
-                            && is_selector_source(&divisor));
+                    let dividend = pop(&mut stack);
+                    let is_selector = (arena.const_word(divisor).is_some_and(|w| is_pow2_224(&w))
+                        && arena.node(dividend).selector_source)
+                        || (arena.const_word(dividend).is_some_and(|w| is_pow2_224(&w))
+                            && arena.node(divisor).selector_source);
                     if is_selector {
-                        stack.push(Expr::Selector);
+                        stack.push(arena.add(Kind::Selector));
                     } else {
-                        stack.push(Expr::Bin("div", Box::new(dividend), Box::new(divisor)));
+                        stack.push(arena.add(Kind::Bin("DIV", dividend, divisor)));
                     }
                 }
-                // DELEGATECALL
+                // DELEGATECALL(gas, addr, argsOffset, argsSize, retOffset, retSize)
                 0xf4 => {
                     if stack.len() >= 2 {
-                        let target = stack[stack.len() - 2].clone();
-                        self.record_delegatecall_target(&target);
+                        let target = stack[stack.len() - 2];
+                        self.record_delegatecall_target(&arena, target);
                     }
                     for _ in 0..6 {
                         let _ = pop(&mut stack);
                     }
-                    stack.push(Expr::Unknown);
+                    stack.push(UNKNOWN);
                 }
-                // Unary ops (ISZERO, NOT)
-                0x15 | 0x19 => {
+                // Unary ops (ISZERO, NOT, CLZ)
+                0x15 | 0x19 | 0x1e => {
                     let a = pop(&mut stack);
-                    stack.push(Expr::Bin(
-                        insn.opcode.name,
-                        Box::new(a),
-                        Box::new(Expr::Unknown),
-                    ));
+                    stack.push(arena.add(Kind::Bin(insn.opcode.name, a, UNKNOWN)));
                 }
-                // Binary ops
-                0x01 | 0x02 | 0x03 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x10 | 0x11
-                | 0x12 | 0x13 | 0x14 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1d | 0x1e => {
-                    let a = pop(&mut stack);
-                    let c = pop(&mut stack);
-                    stack.push(Expr::Bin(insn.opcode.name, Box::new(a), Box::new(c)));
+                // Ternary modular ops (ADDMOD, MULMOD)
+                0x08 | 0x09 => {
+                    for _ in 0..3 {
+                        let _ = pop(&mut stack);
+                    }
+                    stack.push(UNKNOWN);
+                }
+                // Binary ops. EVM order: top of stack is the right-hand operand.
+                0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x0a | 0x0b | 0x10 | 0x11 | 0x12
+                | 0x13 | 0x14 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1d => {
+                    let top = pop(&mut stack);
+                    let below = pop(&mut stack);
+                    stack.push(arena.add(Kind::Bin(insn.opcode.name, below, top)));
                 }
                 _ => {
                     let inputs = insn.opcode.inputs as usize;
@@ -227,54 +432,39 @@ impl Evidence {
                     for _ in 0..inputs {
                         let _ = pop(&mut stack);
                     }
-                    for _ in 0..outputs {
-                        stack.push(Expr::Unknown);
-                    }
+                    let len = stack.len();
+                    stack.resize(len + outputs, UNKNOWN);
                 }
             }
         }
     }
 
-    fn record_delegatecall_target(&mut self, target: &Expr) {
-        if let Some(slot_expr) = as_storage_load(target) {
+    fn record_delegatecall_target(&mut self, arena: &Arena, target: NodeId) {
+        let target_node = arena.node(target);
+        if let Some(slot) = target_node.storage_slot {
             self.storage_backed_delegatecall = true;
-            if let Some(word) = const_word(slot_expr) {
+            if let Some(word) = arena.const_word(slot) {
                 self.sload_slots.insert(hex::encode(word));
             }
-            if depends_on_selector(slot_expr) {
+            if arena.node(slot).depends_selector {
                 self.has_diamond_selector_table = true;
             }
         }
-        if let Some(offset_expr) = as_memory_load(target)
-            && depends_on_selector(offset_expr)
+        if let Some(offset) = target_node.memory_offset
+            && arena.node(offset).depends_selector
         {
             self.has_diamond_selector_table = true;
         }
-        if depends_on_selector(target) && (contains_sload(target) || contains_mload(target)) {
+        if target_node.depends_selector
+            && (target_node.contains_sload || target_node.contains_mload)
+        {
             self.has_diamond_selector_table = true;
         }
     }
 }
 
-fn pop(stack: &mut Vec<Expr>) -> Expr {
-    stack.pop().unwrap_or(Expr::Unknown)
-}
-
-fn const_word(expr: &Expr) -> Option<&[u8; 32]> {
-    match expr {
-        Expr::Const(w) => Some(w),
-        _ => None,
-    }
-}
-
-fn const_u64(expr: &Expr) -> Option<u64> {
-    let w = const_word(expr)?;
-    if w[..24].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&w[24..32]);
-    Some(u64::from_be_bytes(buf))
+fn pop(stack: &mut Vec<NodeId>) -> NodeId {
+    stack.pop().unwrap_or(UNKNOWN)
 }
 
 fn is_mask160(word: &[u8; 32]) -> bool {
@@ -301,91 +491,33 @@ fn insn_selector4(insn: &Instruction) -> Option<[u8; 4]> {
     }
 }
 
-fn is_selector_source(expr: &Expr) -> bool {
-    match expr {
-        Expr::CallDataLoad(off) => const_u64(off) == Some(0),
-        Expr::Selector => true,
-        Expr::Mask160(inner) | Expr::SLoad(inner) | Expr::MLoad(inner) => is_selector_source(inner),
-        Expr::Keccak(a, b, data) => {
-            is_selector_source(a) || is_selector_source(b) || is_selector_source(data)
-        }
-        Expr::Bin(_, a, b) => is_selector_source(a) || is_selector_source(b),
-        Expr::Const(_) | Expr::Unknown => false,
-    }
-}
-
-fn depends_on_selector(expr: &Expr) -> bool {
-    match expr {
-        Expr::Selector => true,
-        Expr::CallDataLoad(off) => const_u64(off) == Some(0) || depends_on_selector(off),
-        Expr::SLoad(inner) | Expr::MLoad(inner) | Expr::Mask160(inner) => {
-            depends_on_selector(inner)
-        }
-        Expr::Keccak(a, b, data) => {
-            depends_on_selector(a) || depends_on_selector(b) || depends_on_selector(data)
-        }
-        Expr::Bin(_, a, b) => depends_on_selector(a) || depends_on_selector(b),
-        Expr::Const(_) | Expr::Unknown => false,
-    }
-}
-
-fn contains_sload(expr: &Expr) -> bool {
-    match expr {
-        Expr::SLoad(_) => true,
-        Expr::MLoad(inner) | Expr::Mask160(inner) | Expr::CallDataLoad(inner) => {
-            contains_sload(inner)
-        }
-        Expr::Keccak(a, b, data) => contains_sload(a) || contains_sload(b) || contains_sload(data),
-        Expr::Bin(_, a, b) => contains_sload(a) || contains_sload(b),
-        Expr::Const(_) | Expr::Selector | Expr::Unknown => false,
-    }
-}
-
-fn contains_mload(expr: &Expr) -> bool {
-    match expr {
-        Expr::MLoad(_) => true,
-        Expr::SLoad(inner) | Expr::Mask160(inner) | Expr::CallDataLoad(inner) => {
-            contains_mload(inner)
-        }
-        Expr::Keccak(a, b, data) => contains_mload(a) || contains_mload(b) || contains_mload(data),
-        Expr::Bin(_, a, b) => contains_mload(a) || contains_mload(b),
-        Expr::Const(_) | Expr::Selector | Expr::Unknown => false,
-    }
-}
-
 /// Combine known memory words overlapping `[offset, offset + size)` into one expression.
-fn memory_slice_expr(mem: &BTreeMap<u64, Expr>, off: &Expr, size: &Expr) -> Expr {
-    let (Some(start), Some(len)) = (const_u64(off), const_u64(size)) else {
-        return Expr::Unknown;
+fn memory_slice_expr(
+    arena: &mut Arena,
+    mem: &BTreeMap<u64, NodeId>,
+    off: NodeId,
+    size: NodeId,
+) -> NodeId {
+    let (Some(start), Some(len)) = (arena.const_u64(off), arena.const_u64(size)) else {
+        return UNKNOWN;
     };
     if len == 0 || len > 4096 {
-        return Expr::Unknown;
+        return UNKNOWN;
     }
     let Some(end) = start.checked_add(len) else {
-        return Expr::Unknown;
+        return UNKNOWN;
     };
-    let mut out = Expr::Unknown;
-    for (_, value) in mem.range(start..end) {
-        out = match out {
-            Expr::Unknown => value.clone(),
-            prev => Expr::Bin("mem", Box::new(prev), Box::new(value.clone())),
-        };
+    let mut out = UNKNOWN;
+    for value in mem
+        .range(start..end)
+        .take(MAX_MEM_SLICE_ENTRIES)
+        .map(|(_, v)| *v)
+    {
+        if out == UNKNOWN {
+            out = value;
+        } else {
+            out = arena.add(Kind::Bin("mem", out, value));
+        }
     }
     out
-}
-
-fn as_storage_load(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::SLoad(slot) => Some(slot),
-        Expr::Mask160(inner) => as_storage_load(inner),
-        _ => None,
-    }
-}
-
-fn as_memory_load(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::MLoad(offset) => Some(offset),
-        Expr::Mask160(inner) => as_memory_load(inner),
-        _ => None,
-    }
 }

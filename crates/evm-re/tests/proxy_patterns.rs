@@ -52,17 +52,30 @@ fn pad_past(raw: &mut Vec<u8>, min_len: usize) {
     }
 }
 
-/// DELEGATECALL target sequence: `Mask160(SLOAD(slot))` used as the implementation.
-fn storage_backed_delegatecall(slot_hex: &str) -> Vec<u8> {
+/// DELEGATECALL operand pushes: retSize, retOffset, argsSize, argsOffset.
+fn delegatecall_args() -> Vec<u8> {
     let mut raw = Vec::new();
     raw.extend(push1(0x00)); // retSize
     raw.extend(push1(0x00)); // retOffset
     raw.push(0x36); // CALLDATASIZE -> argsSize
     raw.extend(push1(0x00)); // argsOffset
+    raw
+}
+
+/// `Mask160(SLOAD(slot))` target expression.
+fn masked_sload_target(slot_hex: &str) -> Vec<u8> {
+    let mut raw = Vec::new();
     raw.extend(push32(&slot_word(slot_hex)));
     raw.push(0x54); // SLOAD
     raw.extend(push20(&MASK160));
     raw.push(0x16); // AND
+    raw
+}
+
+/// DELEGATECALL target sequence: `Mask160(SLOAD(slot))` used as the implementation.
+fn storage_backed_delegatecall(slot_hex: &str) -> Vec<u8> {
+    let mut raw = delegatecall_args();
+    raw.extend(masked_sload_target(slot_hex));
     raw.push(0x5a); // GAS
     raw.push(0xf4); // DELEGATECALL
     raw.push(0x00); // STOP
@@ -87,8 +100,9 @@ fn eip1167_standard_minimal_proxy() {
 
 #[test]
 fn eip1167_relaxed_leading_zero_minimal_proxy() {
+    // Z=4: 41-byte runtime has jump destination 0x27 (len - 2).
     let raw = hex::decode(
-        "363d3d373d3d3d363d6f11223344556677889900aabbccddeeff5af43d82803e903d91602b57fd5bf3",
+        "363d3d373d3d3d363d6f11223344556677889900aabbccddeeff5af43d82803e903d91602757fd5bf3",
     )
     .unwrap();
     let info = analyze(&raw);
@@ -98,6 +112,71 @@ fn eip1167_relaxed_leading_zero_minimal_proxy() {
         Some("0x0000000011223344556677889900aabbccddeeff")
     );
     assert!(info.has_delegatecall);
+}
+
+#[test]
+fn eip1167_push0_shanghai_erc7511_44_byte_clone() {
+    let raw = hex::decode(
+        "365f5f375f5f365f73bebebebebebebebebebebebebebebebebebebebe5af43d5f5f3e5f3d91602a57fd5bf3",
+    )
+    .unwrap();
+    assert_eq!(raw.len(), 44);
+    let info = analyze(&raw);
+    assert_eq!(info.kind, ProxyKind::Eip1167MinimalProxy);
+    assert_eq!(
+        info.static_target.as_deref(),
+        Some("0xbebebebebebebebebebebebebebebebebebebebe")
+    );
+    assert!(info.slots_to_probe.is_empty());
+}
+
+#[test]
+fn eip1167_solady_and_vyper_variants() {
+    let target = "1122334455667788990011223344556677889900";
+    let bodies = [
+        // Solady 44-byte (0age) clone.
+        format!("3d3d3d3d363d3d37363d73{target}5af43d3d93803e602a57fd5bf3"),
+        // Solady PUSH0 45-byte clone.
+        format!("5f5f365f5f37365f73{target}5af43d5f5f3e6029573d5ffd5b3d5ff3"),
+        // Vyper legacy create_forwarder_to 51-byte clone.
+        format!("366000600037611000600036600073{target}5af4602c57600080fd5b6110006000f3"),
+    ];
+    for hexcode in bodies {
+        let raw = hex::decode(&hexcode).unwrap();
+        let info = analyze(&raw);
+        assert_eq!(info.kind, ProxyKind::Eip1167MinimalProxy, "{hexcode}");
+        assert_eq!(
+            info.static_target.as_deref(),
+            Some("0x1122334455667788990011223344556677889900")
+        );
+    }
+}
+
+#[test]
+fn eip1167_loose_suffix_or_stale_jumpdest_is_rejected() {
+    // Arbitrary bytes between prefix and suffix tail must not classify as a clone.
+    let garbage = hex::decode(
+        "363d3d373d3d3d363d6f11223344556677889900aabbccddeeff5a00deadbeef00c0302b57fd5bf3",
+    )
+    .unwrap();
+    assert_ne!(analyze(&garbage).kind, ProxyKind::Eip1167MinimalProxy);
+    // Matching shape but jump destination does not point at JUMPDEST.
+    let stale = hex::decode(
+        "363d3d373d3d3d363d6f11223344556677889900aabbccddeeff5af43d82803e903d91602b57fd5bf3",
+    )
+    .unwrap();
+    assert_ne!(analyze(&stale).kind, ProxyKind::Eip1167MinimalProxy);
+}
+
+#[test]
+fn eip7702_rejects_24_byte_prefix_match() {
+    let mut raw = vec![0xef, 0x01, 0x00];
+    raw.extend_from_slice(&[0x11u8; 20]);
+    raw.push(0x00);
+    assert_eq!(raw.len(), 24);
+    let info = analyze(&raw);
+    assert_ne!(info.kind, ProxyKind::Eip7702Delegation);
+    assert!(info.static_target.is_none());
 }
 
 #[test]
@@ -217,6 +296,138 @@ fn large_custom_storage_backed_proxy_detected_symbolically() {
     assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
     assert!(info.has_delegatecall);
     assert!(info.slots_to_probe.is_empty());
+}
+
+#[test]
+fn large_custom_packed_slot_extractions_are_detected() {
+    let custom_slot = "42".repeat(32);
+    let slot = slot_word(&custom_slot);
+
+    // SHR(0x60, SHL(0x60, SLOAD(slot))) address cleaning.
+    let mut shift_target = push32(&slot);
+    shift_target.push(0x54); // SLOAD
+    shift_target.extend(push1(0x60));
+    shift_target.push(0x1b); // SHL
+    shift_target.extend(push1(0x60));
+    shift_target.push(0x1c); // SHR
+
+    // DIV(SLOAD(slot), 2^96) packed-slot extraction.
+    let mut divisor = [0u8; 32];
+    divisor[19] = 1; // 1 << 96
+    let mut div_target = push32(&slot);
+    div_target.push(0x54); // SLOAD
+    div_target.extend(push32(&divisor));
+    div_target.push(0x04); // DIV
+
+    // AND(SLOAD(slot), non-Mask160 packed mask).
+    let mut packed_mask = [0xffu8; 32];
+    packed_mask[0] = 0x00;
+    let mut and_target = push32(&slot);
+    and_target.push(0x54); // SLOAD
+    and_target.extend(push32(&packed_mask));
+    and_target.push(0x16); // AND
+
+    for target in [shift_target, div_target, and_target] {
+        let mut raw = Vec::new();
+        pad_past(&mut raw, 2500);
+        raw.extend(delegatecall_args());
+        raw.extend(target);
+        raw.push(0x5a); // GAS
+        raw.push(0xf4); // DELEGATECALL
+        raw.push(0x00);
+        assert!(raw.len() > 2048);
+        let info = analyze(&raw);
+        assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+        assert!(info.slots_to_probe.is_empty());
+    }
+}
+
+#[test]
+fn symbolic_swap_reorders_storage_target_before_delegatecall() {
+    let custom_slot = "44".repeat(32);
+    let mut raw = Vec::new();
+    pad_past(&mut raw, 2500);
+    raw.extend(masked_sload_target(&custom_slot)); // [target]
+    raw.extend(push1(0x00)); // retSize
+    raw.extend(push1(0x00)); // retOffset
+    raw.push(0x36); // argsSize
+    raw.extend(push1(0x00)); // argsOffset
+    raw.push(0x93); // SWAP4 -> target on top
+    raw.push(0x5a); // GAS
+    raw.push(0xf4); // DELEGATECALL
+    raw.push(0x00);
+    let info = analyze(&raw);
+    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+}
+
+#[test]
+fn delegatecall_target_is_second_from_top() {
+    // Putting the SLOAD-derived expression on top (the gas slot) must not be
+    // mistaken for the address operand, which is second from top.
+    let custom_slot = "45".repeat(32);
+    let mut raw = Vec::new();
+    pad_past(&mut raw, 2500);
+    raw.extend(delegatecall_args());
+    raw.push(0x5a); // GAS (will become the second-from-top operand)
+    raw.extend(masked_sload_target(&custom_slot)); // top, but that is the gas slot
+    raw.push(0xf4); // DELEGATECALL
+    raw.push(0x00);
+    let info = analyze(&raw);
+    assert_eq!(info.kind, ProxyKind::None);
+    assert!(info.has_delegatecall);
+}
+
+#[test]
+fn symbolic_clz_and_modular_op_arities_preserve_delegatecall_target() {
+    let custom_slot = "46".repeat(32);
+
+    // CLZ is unary; mis-popping it as binary drops the target below it.
+    let mut clz = Vec::new();
+    pad_past(&mut clz, 2500);
+    clz.extend(delegatecall_args());
+    clz.extend(masked_sload_target(&custom_slot));
+    clz.push(0x5f); // PUSH0
+    clz.push(0x1e); // CLZ
+    clz.push(0x50); // POP
+    clz.push(0x5a); // GAS
+    clz.push(0xf4); // DELEGATECALL
+    clz.push(0x00);
+    let info = analyze(&clz);
+    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+
+    // ADDMOD/MULMOD are ternary; mis-popping them as binary leaves a stray item
+    // between the target and GAS.
+    for op in [0x08u8, 0x09u8] {
+        let mut raw = Vec::new();
+        pad_past(&mut raw, 2500);
+        raw.extend(delegatecall_args());
+        raw.extend(masked_sload_target(&custom_slot));
+        raw.push(0x5f);
+        raw.push(0x5f);
+        raw.push(0x5f);
+        raw.push(op);
+        raw.push(0x50); // POP result
+        raw.push(0x5a); // GAS
+        raw.push(0xf4); // DELEGATECALL
+        raw.push(0x00);
+        let info = analyze(&raw);
+        assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy, "op {op:#x}");
+    }
+}
+
+#[test]
+fn diamond_loupe_selectors_without_delegatecall_are_not_diamond() {
+    let raw = hex::decode(concat!(
+        "637a0ed62750", // facets()
+        "6352ef6b2c50", // facetAddresses()
+        "63cdffacc650", // facetAddress(bytes4)
+        "63adfca15e50", // facetFunctionSelectors(address)
+        "60003560e01c00"
+    ))
+    .unwrap();
+    let info = analyze(&raw);
+    assert_eq!(info.kind, ProxyKind::None);
+    assert!(!info.has_delegatecall);
 }
 
 #[test]
@@ -412,6 +623,61 @@ fn large_contract_with_plain_delegatecall_is_not_a_proxy() {
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::None);
     assert!(info.has_delegatecall);
+}
+
+#[test]
+fn symbolic_expression_growth_is_bounded() {
+    // DUP1; ADD repeated doubles a naive expression tree every pair of bytes.
+    let mut raw = vec![0x5f];
+    for _ in 0..256 {
+        raw.push(0x80); // DUP1
+        raw.push(0x01); // ADD
+    }
+    raw.extend(push20(&[0x55; 20]));
+    raw.push(0x5a); // GAS
+    raw.push(0xf4); // DELEGATECALL
+    raw.push(0x00);
+    let info = analyze(&raw);
+    assert!(info.has_delegatecall);
+}
+
+#[test]
+fn deeply_nested_symbolic_ops_do_not_overflow() {
+    let mut raw = vec![0x5f];
+    raw.extend(std::iter::repeat_n(0x19, 8_000)); // NOT x 8000
+    raw.push(0x5a); // GAS
+    raw.push(0xf4); // DELEGATECALL
+    raw.push(0x00);
+    let info = analyze(&raw);
+    assert!(info.has_delegatecall);
+}
+
+#[test]
+fn max_size_adversarial_bytecodes_are_safe() {
+    let max_len = 24 * 1024;
+    let mut all_delegatecall = vec![0xf4; max_len];
+    all_delegatecall.push(0x00);
+
+    let mut dup_add = vec![0x5f];
+    while dup_add.len() + 2 <= max_len {
+        dup_add.push(0x80); // DUP1
+        dup_add.push(0x01); // ADD
+    }
+
+    let mut slot_heavy = Vec::new();
+    while slot_heavy.len() + 37 <= max_len {
+        slot_heavy.extend(push32(&slot_word(EIP1967_IMPL_SLOT)));
+        slot_heavy.push(0x54); // SLOAD
+        slot_heavy.push(0x50); // POP
+    }
+    slot_heavy.push(0xf4);
+
+    let all_jumpdest = vec![0x5b; max_len];
+
+    for raw in [all_delegatecall, dup_add, slot_heavy, all_jumpdest] {
+        assert!(raw.len() <= max_len + 1);
+        let _ = analyze(&raw);
+    }
 }
 
 #[test]
