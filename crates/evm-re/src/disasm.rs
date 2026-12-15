@@ -24,7 +24,11 @@ impl Instruction {
         if self.immediate.is_empty() {
             return None;
         }
-        let first_nz = self.immediate.iter().position(|&b| b != 0).unwrap_or(self.immediate.len());
+        let first_nz = self
+            .immediate
+            .iter()
+            .position(|&b| b != 0)
+            .unwrap_or(self.immediate.len());
         let sig = &self.immediate[first_nz..];
         if sig.len() > 8 {
             return None;

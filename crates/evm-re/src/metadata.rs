@@ -53,7 +53,7 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
     }
     let cbor_len = u16::from_be_bytes([bytecode[end - 2], bytecode[end - 1]]) as usize;
     // Sanity bounds: Solidity/Vyper auxdata maps/arrays are typically 4..1024 bytes.
-    if cbor_len < 4 || cbor_len > 1024 || cbor_len + 2 > end {
+    if !(4..=1024).contains(&cbor_len) || cbor_len + 2 > end {
         return None;
     }
     let offset = end - 2 - cbor_len;
@@ -339,7 +339,9 @@ impl<'a> CborCursor<'a> {
         }
         let len = usize::try_from(len).ok()?;
         let end = self.pos.checked_add(len)?;
-        let out = std::str::from_utf8(self.data.get(self.pos..end)?).ok()?.to_string();
+        let out = std::str::from_utf8(self.data.get(self.pos..end)?)
+            .ok()?
+            .to_string();
         self.pos = end;
         Some(out)
     }

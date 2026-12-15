@@ -192,7 +192,10 @@ impl AtlasStore {
                 analysis.raw_len as i64,
                 analysis.exec_len as i64,
                 compressed,
-                analysis.metadata.as_ref().and_then(|m| m.compiler.as_deref()),
+                analysis
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.compiler.as_deref()),
                 analysis
                     .metadata
                     .as_ref()
@@ -208,7 +211,10 @@ impl AtlasStore {
         )?;
 
         // Refresh selector & event index rows for this codehash
-        tx.execute("DELETE FROM selectors WHERE codehash = ?1", [&analysis.codehash])?;
+        tx.execute(
+            "DELETE FROM selectors WHERE codehash = ?1",
+            [&analysis.codehash],
+        )?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO selectors (codehash, selector, entry_pc, mutability, has_nonpayable) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -227,11 +233,13 @@ impl AtlasStore {
             }
         }
 
-        tx.execute("DELETE FROM events WHERE codehash = ?1", [&analysis.codehash])?;
+        tx.execute(
+            "DELETE FROM events WHERE codehash = ?1",
+            [&analysis.codehash],
+        )?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3)",
-            )?;
+            let mut stmt =
+                tx.prepare("INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3)")?;
             for ev in &analysis.dispatch.events {
                 stmt.execute(params![analysis.codehash, ev.topic0, ev.log_arity as i64])?;
             }
@@ -338,28 +346,32 @@ impl AtlasStore {
 
     pub fn stats(&self) -> Result<StoreStats> {
         let unique_bytecodes: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM bytecodes", [], |r| r.get(0))?;
+            self.conn
+                .query_row("SELECT COUNT(*) FROM bytecodes", [], |r| r.get(0))?;
         let total_addresses: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM addresses", [], |r| r.get(0))?;
+            self.conn
+                .query_row("SELECT COUNT(*) FROM addresses", [], |r| r.get(0))?;
         let total_selector_rows: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM selectors", [], |r| r.get(0))?;
-        let unique_selectors: i64 = self.conn.query_row(
-            "SELECT COUNT(DISTINCT selector) FROM selectors",
-            [],
-            |r| r.get(0),
-        )?;
+            self.conn
+                .query_row("SELECT COUNT(*) FROM selectors", [], |r| r.get(0))?;
+        let unique_selectors: i64 =
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT selector) FROM selectors", [], |r| {
+                    r.get(0)
+                })?;
         let total_event_rows: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-        let verified_ground_truth_count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM verified_ground_truth",
-            [],
-            |r| r.get(0),
-        )?;
-        let raw_bytecode_bytes: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(raw_len), 0) FROM bytecodes",
-            [],
-            |r| r.get(0),
-        )?;
+            self.conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let verified_ground_truth_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM verified_ground_truth", [], |r| {
+                    r.get(0)
+                })?;
+        let raw_bytecode_bytes: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(SUM(raw_len), 0) FROM bytecodes", [], |r| {
+                    r.get(0)
+                })?;
         let compressed_bytecode_bytes: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(LENGTH(bytecode_zstd)), 0) FROM bytecodes",
             [],
@@ -401,10 +413,22 @@ mod tests {
         let mut store = AtlasStore::open_in_memory().unwrap();
         let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
         store
-            .upsert_bytecode(&code, Some("0x1111111111111111111111111111111111111111"), Some(100), "test", None)
+            .upsert_bytecode(
+                &code,
+                Some("0x1111111111111111111111111111111111111111"),
+                Some(100),
+                "test",
+                None,
+            )
             .unwrap();
         store
-            .upsert_bytecode(&code, Some("0x2222222222222222222222222222222222222222"), Some(101), "test", None)
+            .upsert_bytecode(
+                &code,
+                Some("0x2222222222222222222222222222222222222222"),
+                Some(101),
+                "test",
+                None,
+            )
             .unwrap();
         let st = store.stats().unwrap();
         assert_eq!(st.unique_bytecodes, 1);

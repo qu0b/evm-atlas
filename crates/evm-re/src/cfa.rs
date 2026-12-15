@@ -147,7 +147,13 @@ impl CfaResult {
             let mut jump_cond_val: Option<AbsVal> = None;
 
             for insn in b_insns {
-                step_insn(&mut state, insn, &mut jump_target_val, &mut jump_cond_val, None);
+                step_insn(
+                    &mut state,
+                    insn,
+                    &mut jump_target_val,
+                    &mut jump_cond_val,
+                    None,
+                );
             }
 
             let Some(last_insn) = b_insns.last() else {
@@ -186,7 +192,9 @@ impl CfaResult {
                         .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
                         .map(|e| e.target_pc);
                     let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_u64);
-                    if const_cond != Some(0) && let Some(tpc) = true_pc {
+                    if const_cond != Some(0)
+                        && let Some(tpc) = true_pc
+                    {
                         queue.push_back((tpc, state.clone()));
                     }
                     if (const_cond.is_none() || const_cond == Some(0))
@@ -207,12 +215,17 @@ impl CfaResult {
     }
 }
 
+type LogSink<'a> = Option<(
+    &'a mut BTreeSet<(String, u8)>,
+    &'a mut Vec<ResolvedLogTopic>,
+)>;
+
 fn step_insn(
     state: &mut AbsState,
     insn: &Instruction,
     jump_target_val: &mut Option<AbsVal>,
     jump_cond_val: &mut Option<AbsVal>,
-    log_sink: Option<(&mut BTreeSet<(String, u8)>, &mut Vec<ResolvedLogTopic>)>,
+    log_sink: LogSink<'_>,
 ) {
     let b = insn.opcode.byte;
     match b {
@@ -266,7 +279,9 @@ fn step_insn(
                     state.stack.push(AbsVal::CallValueIsZero);
                 }
                 (AbsVal::Const(x), AbsVal::Const(y)) => {
-                    state.stack.push(AbsVal::from_u64(if x == y { 1 } else { 0 }));
+                    state
+                        .stack
+                        .push(AbsVal::from_u64(if x == y { 1 } else { 0 }));
                 }
                 _ => state.stack.push(AbsVal::Top),
             }
@@ -466,7 +481,9 @@ pub fn run_rc_cfa(
                                 state.stack.push(AbsVal::CallValueIsZero);
                             }
                             (AbsVal::Const(x), AbsVal::Const(y)) => {
-                                state.stack.push(AbsVal::from_u64(if x == y { 1 } else { 0 }));
+                                state
+                                    .stack
+                                    .push(AbsVal::from_u64(if x == y { 1 } else { 0 }));
                             }
                             _ => state.stack.push(AbsVal::Top),
                         }

@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 
 // Standard proxy storage slots (hex without 0x)
 const EIP1967_IMPL_SLOT: &str = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-const EIP1967_BEACON_SLOT: &str = "a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+const EIP1967_BEACON_SLOT: &str =
+    "a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
 const EIP1967_ADMIN_SLOT: &str = "b53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
-const EIP1822_PROXIABLE_SLOT: &str = "c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
+const EIP1822_PROXIABLE_SLOT: &str =
+    "c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
 // Pre-EIP-1967 ZeppelinOS / OpenZeppelin legacy proxy slots (e.g. USDC FiatTokenProxy)
-const ZEPPELINOS_IMPL_SLOT: &str = "7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
-const ZEPPELINOS_ADMIN_SLOT: &str = "10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
+const ZEPPELINOS_IMPL_SLOT: &str =
+    "7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+const ZEPPELINOS_ADMIN_SLOT: &str =
+    "10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,7 +163,9 @@ pub fn detect_proxy(raw_bytecode: &[u8], insns: &[Instruction]) -> ProxyInfo {
         ProxyKind::ZeppelinOsLegacyProxy
     } else if has_delegatecall && has_diamond_facets_sel {
         ProxyKind::Eip2535Diamond
-    } else if has_delegatecall && (has_delegatecall_forwarding_pattern || raw_bytecode.len() <= 2048) {
+    } else if has_delegatecall
+        && (has_delegatecall_forwarding_pattern || raw_bytecode.len() <= 2048)
+    {
         ProxyKind::CustomDelegatecallProxy
     } else {
         ProxyKind::None

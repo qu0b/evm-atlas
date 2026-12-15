@@ -9,3 +9,11 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tiny-keccak.workspace = true
+
+[dev-dependencies]
+libtest-mimic.workspace = true
+toml.workspace = true
+
+[[test]]
+name = "fixtures"
+harness = false

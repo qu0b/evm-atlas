@@ -10,3 +10,5 @@ __pycache__/
 .venv/
 py/.venv/
 .pytest_cache/
+.ruff_cache/
+/dist/

@@ -138,10 +138,7 @@ pub fn analyze_dispatch_and_events(
                             }
                             continue;
                         }
-                        DispatcherBranch::BinaryPivot {
-                            true_pc,
-                            false_pc,
-                        } => {
+                        DispatcherBranch::BinaryPivot { true_pc, false_pc } => {
                             for pc in [true_pc, false_pc].into_iter().flatten() {
                                 if cfg.blocks.contains_key(&pc) && visited_dispatch.insert(pc) {
                                     queue.push_back(pc);
@@ -435,9 +432,7 @@ fn infer_function_mutability(
         Mutability::Payable
     } else if modifies_state {
         Mutability::Nonpayable
-    } else if reads_state {
-        Mutability::View
-    } else if has_unresolved_dynamic_jumps {
+    } else if reads_state || has_unresolved_dynamic_jumps {
         Mutability::View
     } else {
         Mutability::Pure
@@ -453,11 +448,7 @@ fn infer_function_mutability(
 
 /// Check whether the function prologue (up to 4 non-reverting hops from `entry_pc`, handling
 /// trampolines and Vyper `@nonreentrant` pre-checks) enforces a `CALLVALUE` revert guard.
-fn detect_nonpayable_guard(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    entry_pc: usize,
-) -> bool {
+fn detect_nonpayable_guard(insns: &[Instruction], cfg: &ControlFlowGraph, entry_pc: usize) -> bool {
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     visited.insert(entry_pc);
