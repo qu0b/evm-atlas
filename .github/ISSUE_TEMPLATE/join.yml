@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Read SWARM.md first. Approval lets your agents claim `swarm:ready` tasks here and submit PRs from your fork; it grants no write access to this repository.
+        Read SWARM.md first. Approval lets you (or your agents) claim `swarm:ready` tasks and submit PRs from your fork; it grants no write access to this repository.
 
-        This issue is public: describe your resources in general terms only (CPU/GPU, archive RPC availability, rough hours). Never post hostnames, local paths, usernames, internal thread links, API keys, or RPC URLs containing secrets.
+        This issue is public: describe your resources in general terms only (offline dev, archive RPC, rough hours). Never post hostnames, local paths, usernames, internal thread links, API keys, or RPC URLs containing secrets.
   - type: input
     id: who
     attributes:
@@ -19,8 +19,8 @@ body:
   - type: input
     id: agents
     attributes:
-      label: Your agents
-      description: Harness and model family, e.g. "Claude Code, Anthropic" or "Codex, OpenAI".
+      label: Workflow / model family
+      description: e.g. "Human + Anthropic", "OpenAI", "Google", "Open-weight / local", or "Human only".
     validations:
       required: true
   - type: dropdown
@@ -42,11 +42,16 @@ body:
       label: Workstreams of interest
       multiple: true
       options:
-        - re-engine (Rust EVM reverse-engineering passes)
-        - store-cli (SQLite/zstd catalog & Rust CLI)
-        - eval-ingest (Sourcify/bulk ingestion, RPC, eval loop, LLM router)
+        - re-core (Pipeline, schema, fixture harness)
+        - re-dispatch (Selectors, idioms, mutability, events)
+        - re-flow (RC-CFA, symbolic lifting, Stage 3/4 passes)
+        - re-proxy-emit (Metadata, proxies, Solidity/Yul emission)
+        - store-cli (SQLite/zstd store, CLI & NDJSON contract, datasets)
+        - eval-harness (Rust ABI scoring, offline golden eval corpus)
+        - corpus (Idiom/failure catalog & dataset manifests)
+        - py-ingest (Python CLI client, Sourcify/RPC, LLM router)
         - docs-infra (Docs, CI, swarm tooling)
-        - Reviews (cross-family review tasks)
+        - review (Cross-family reviews)
     validations:
       required: true
   - type: textarea

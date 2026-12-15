@@ -1,0 +1,12 @@
+# Owner-only paths: rules, workflows, policy scripts, schemas, core analysis schema, dataset manifests.
+/.github/                     @qu0b
+/scripts/ci/                  @qu0b
+/SWARM.md                     @qu0b
+/LEAD.md                      @qu0b
+/AGENTS.md                    @qu0b
+/CLAUDE.md                    @qu0b
+/rust-toolchain.toml          @qu0b
+/schemas/                     @qu0b
+/datasets/manifests/          @qu0b
+/crates/evm-re/src/analysis/  @qu0b
+/crates/evm-re/build.rs       @qu0b
