@@ -9,7 +9,7 @@ use evm_re::disasm::disassemble;
 use evm_re::emit;
 use evm_re::ir::analyze_symbolic;
 use evm_re::metadata::strip_metadata;
-use evm_re::proxy::detect_proxy;
+use evm_re::proxy::{ProxyKind, detect_proxy};
 use evm_re::selector::analyze_dispatch_and_events;
 use evm_re::{ContractAnalysis, analyze_bytecode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -511,6 +511,250 @@ fn pathological_deep_symbolic_chain_stress() {
 }
 
 #[test]
+fn cancun_and_osaka_opcode_floods_never_panic() {
+    for opcode in [0x5f, 0x5c, 0x5d, 0x5e, 0x49, 0x4a, 0x1e] {
+        for len in [1usize, 64, 1024] {
+            assert_invariants(&vec![opcode; len]);
+        }
+    }
+
+    // Mixed Cancun/Osaka sequence across full EIP-170-sized bytecode.
+    let ops = [0x5f, 0x5c, 0x5d, 0x5e, 0x49, 0x4a, 0x1e];
+    let mut code = Vec::with_capacity(24_576);
+    let mut index = 0usize;
+    while code.len() + 4 <= 24_576 {
+        code.extend_from_slice(&[0x5f, 0x5f, 0x5f, ops[index % ops.len()]]);
+        index += 1;
+    }
+    while code.len() < 24_576 {
+        code.push(0x5f);
+    }
+    assert_eq!(code.len(), 24_576);
+    let analysis = assert_invariants(&code);
+    assert_eq!(analysis.raw_len, 24_576);
+}
+
+fn code_with_cbor_length(tail: &[u8]) -> Vec<u8> {
+    assert!((4..=1024).contains(&tail.len()));
+    let mut code = vec![0x60, 0x00, 0x00]; // PUSH1 0; STOP
+    code.extend_from_slice(tail);
+    code.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+    code
+}
+
+#[test]
+fn adversarial_cbor_metadata_tails_never_panic() {
+    let mut tails: Vec<Vec<u8>> = Vec::new();
+
+    // Top-level u64::MAX CBOR map/array lengths.
+    let mut huge_map = vec![0xbb];
+    huge_map.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(huge_map);
+    let mut huge_array = vec![0x9b];
+    huge_array.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(huge_array);
+
+    // u64::MAX lengths nested behind Vyper top-level array/map shapes.
+    let mut vyper_huge_map = vec![0x81, 0xbb];
+    vyper_huge_map.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(vyper_huge_map);
+    let mut vyper_nested_map = vec![0xa1, 0x65, b'v', b'y', b'p', b'e', b'r', 0xbb];
+    vyper_nested_map.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(vyper_nested_map);
+    let mut vyper_nested_array = vec![0xa1, 0x65, b'v', b'y', b'p', b'e', b'r', 0x9b];
+    vyper_nested_array.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(vyper_nested_array);
+
+    // 80-level nested CBOR tags and single-element arrays.
+    let mut deep_tags = vec![0xa1, 0x61, b'x'];
+    deep_tags.resize(deep_tags.len() + 80, 0xc0);
+    deep_tags.push(0x00);
+    tails.push(deep_tags);
+    let mut deep_arrays = vec![0xa1, 0x61, b'y'];
+    deep_arrays.resize(deep_arrays.len() + 80, 0x81);
+    deep_arrays.push(0x00);
+    tails.push(deep_arrays);
+
+    // Truncated byte strings for known keys.
+    tails.push(vec![0xa1, 0x64, b'i', b'p', b'f', b's', 0x58]);
+    tails.push(vec![
+        0xa1, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x12, 0x20,
+    ]);
+    let mut huge_byte_string = vec![0xa1, 0x64, b'i', b'p', b'f', b's', 0x5b];
+    huge_byte_string.extend_from_slice(&u64::MAX.to_be_bytes());
+    tails.push(huge_byte_string);
+    tails.push(vec![0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0x00, 0x08]);
+
+    // Invalid/truncated UTF-8 keys and values.
+    tails.push(vec![0xa1, 0x63, 0xff, 0xfe, 0xfd, 0x00]);
+    tails.push(vec![0xa1, 0x64, 0x80, 0x81, 0x82, 0x83, 0x00]);
+    tails.push(vec![
+        0xa1, 0x64, b's', b'o', b'l', b'c', 0x63, 0xff, 0xfe, 0xfd,
+    ]);
+    tails.push(vec![0xa1, 0x78, 0xff, 0xff, 0xff]);
+
+    for tail in &tails {
+        assert_invariants(&code_with_cbor_length(tail));
+    }
+
+    // Deterministic pseudo-random CBOR tail corpus with lengths up to 259 bytes.
+    let mut rng = XorShift64::new(0xc0b7_5eed_1234_5678);
+    for _ in 0..96 {
+        let len = 4 + rng.range(256);
+        let mut tail = Vec::with_capacity(len);
+        for _ in 0..len {
+            tail.push(rng.next_u8());
+        }
+        // Bias half the cases toward well-formed CBOR map/array headers so the parser
+        // descends into keys, byte strings, and skip_value rather than bailing early.
+        if rng.range(2) == 0 {
+            tail[0] = 0xa0 | (rng.range(16) as u8);
+        } else {
+            tail[0] = 0x80 | (rng.range(8) as u8);
+        }
+        assert_invariants(&code_with_cbor_length(&tail));
+    }
+
+    // Vyper >=0.3.10 post-CBOR 32-byte immutable trailers (zeros and arbitrary bytes).
+    let vyper_array_tail = [0x83, 0x00, 0x02, 0x04];
+    let vyper_map_tail = [
+        0xa1, 0x65, b'v', b'y', b'p', b'e', b'r', 0x83, 0x00, 0x03, 0x0a,
+    ];
+    for tail in [&vyper_array_tail[..], &vyper_map_tail[..]] {
+        for trailer_len in [32usize, 64] {
+            for fill in [0x00u8, 0xaa] {
+                let mut code = vec![0x60, 0x00, 0x00];
+                code.extend_from_slice(tail);
+                code.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+                code.resize(code.len() + trailer_len, fill);
+
+                let analysis = assert_invariants(&code);
+                let metadata = analysis
+                    .metadata
+                    .expect("Vyper CBOR tail before 32-byte trailer should parse");
+                assert_eq!(metadata.compiler.as_deref(), Some("vyper"));
+                assert_eq!(metadata.offset, 3);
+                assert_eq!(metadata.tail_len, tail.len() + 2 + trailer_len);
+                assert_eq!(analysis.exec_len, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn pathological_proxy_and_delegatecall_bytecodes_never_panic() {
+    let mut standard = vec![0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+    standard.extend_from_slice(&[0xab; 20]);
+    standard.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    assert_eq!(standard.len(), 45);
+    for len in 0..=standard.len() {
+        let analysis = assert_invariants(&standard[..len]);
+        if len == standard.len() {
+            assert_eq!(analysis.proxy.kind, ProxyKind::Eip1167MinimalProxy);
+        }
+    }
+
+    // Relaxed EIP-1167 variants across every boundary length and PUSH width.
+    let relaxed_prefix = [0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d];
+    for push_op in [0x5f, 0x60, 0x61, 0x70, 0x72, 0x73, 0x74, 0x7f] {
+        for len in [35usize, 36, 40, 45, 46] {
+            let mut code = relaxed_prefix.to_vec();
+            code.push(push_op);
+            let fill_len = len - code.len() - 3;
+            code.resize(code.len() + fill_len, 0xbb);
+            code.extend_from_slice(&[0xfd, 0x5b, 0xf3]);
+            assert_eq!(code.len(), len);
+            assert_invariants(&code);
+        }
+    }
+
+    // EIP-7702 delegation designator: exact 23 bytes, 24-byte prefix, truncations.
+    let mut eip7702 = vec![0xef, 0x01, 0x00];
+    eip7702.extend_from_slice(&[0x22; 20]);
+    assert_eq!(eip7702.len(), 23);
+    let analysis = assert_invariants(&eip7702);
+    assert_eq!(analysis.proxy.kind, ProxyKind::Eip7702Delegation);
+
+    for extra in [vec![], vec![0x00], vec![0x5b], vec![0xff; 4]] {
+        let mut code = eip7702.clone();
+        code.extend_from_slice(&extra);
+        assert_invariants(&code);
+    }
+    assert_invariants(&eip7702[..22]);
+    assert_invariants(&eip7702[..3]);
+    let mut wrong_prefix = eip7702.clone();
+    wrong_prefix[2] = 0x01;
+    assert_invariants(&wrong_prefix);
+
+    // Repeated DELEGATECALL floods and a 24 KB forwarding-loop pattern.
+    for len in [1usize, 64, 1024] {
+        let analysis = assert_invariants(&vec![0xf4; len]);
+        assert!(analysis.proxy.has_delegatecall);
+    }
+    let pattern = [
+        0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f, 0x5f, 0x33, 0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90,
+        0x3d, 0x91, 0x60, 0x00, 0x57, 0xfd,
+    ];
+    let mut forwarding = Vec::with_capacity(24_576);
+    while forwarding.len() + pattern.len() <= 24_576 {
+        forwarding.extend_from_slice(&pattern);
+    }
+    while forwarding.len() < 24_576 {
+        forwarding.push(0xf4);
+    }
+    let analysis = assert_invariants(&forwarding);
+    assert!(analysis.proxy.has_delegatecall);
+    assert_eq!(analysis.raw_len, 24_576);
+}
+
+#[test]
+fn pathological_symbolic_memory_storage_chain_stress() {
+    const TARGET_LEN: usize = 24_576;
+    let mut code = vec![0x34]; // CALLVALUE seeds a non-constant expression.
+    // Exercises MSTORE/MLOAD/KECCAK256/SLOAD/SSTORE/ADD/SHL/AND/OR/XOR while keeping a
+    // single growing linear chain on the stack (never duplicating the whole expression).
+    let chunk = [
+        0x60, 0x05, 0x5f, 0x52, // PUSH1 5; PUSH0; MSTORE (leaves chain on stack)
+        0x5f, 0x51, 0x01, // PUSH0; MLOAD; ADD
+        0x60, 0x07, 0x54, 0x18, // PUSH1 7; SLOAD; XOR
+        0x60, 0x03, 0x1b, // PUSH1 3; SHL
+        0x60, 0x0f, 0x16, // PUSH1 0x0f; AND
+        0x60, 0x01, 0x17, // PUSH1 1; OR
+        0x60, 0x40, 0x5f, 0x20, 0x60, 0x09, 0x55, // KECCAK256; PUSH1 9; SSTORE
+        0x60, 0x02, 0x01, // PUSH1 2; ADD
+        0x60, 0x08, 0x54, 0x01, // PUSH1 8; SLOAD; ADD
+    ];
+    while code.len() + chunk.len() <= TARGET_LEN {
+        code.extend_from_slice(&chunk);
+    }
+    while code.len() < TARGET_LEN {
+        code.push(0x5f);
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    let analysis = assert_invariants(&code);
+    assert_eq!(analysis.raw_len, TARGET_LEN);
+}
+
+// BUG: `analyze_symbolic` clones the entire symbolic expression tree on every DUP
+// (`crates/evm-re/src/ir.rs`) with no expression size/node cap. The 52-byte bytecode
+// `CALLVALUE (DUP1 ADD) x 25 STOP` doubles the tree on each iteration to ~2^26 - 1
+// `SymExpr` nodes (multi-GB allocations), causing an OOM/hang on current main.
+// Guarded as an ignored reproducer until expressions are shared/capped.
+#[test]
+#[ignore = "BUG: exponential SymExpr tree growth via repeated DUP1+ADD causes OOM"]
+fn pathological_symbolic_dup_add_exponential_reproducer() {
+    let mut code = vec![0x34]; // CALLVALUE -> non-constant leaf
+    for _ in 0..25 {
+        code.extend_from_slice(&[0x80, 0x01]); // DUP1; ADD
+    }
+    code.push(0x00); // STOP
+    assert_eq!(code.len(), 52);
+    let _ = assert_invariants(&code);
+}
+
+#[test]
 fn pathological_diamond_cfg_stress() {
     const TARGET_LEN: usize = 24_576;
     const LAYER_LEN: usize = 11; // 6-byte branch block + 5-byte trampoline block
@@ -536,4 +780,66 @@ fn pathological_diamond_cfg_stress() {
 
     let analysis = assert_invariants(&code);
     assert_eq!(analysis.raw_len, TARGET_LEN);
+}
+
+// BUG: `analyze_symbolic` keeps `mem: BTreeMap<u64, SymExpr>` by value and clones the
+// full symbolic expression tree on every MLOAD (`crates/evm-re/src/ir.rs`). The bytecode
+// `CALLVALUE; PUSH0; MSTORE; (PUSH0; MLOAD; PUSH1 1; ADD; PUSH0; MSTORE) x N; STOP`
+// grows a linear chain but copies all prior nodes each iteration, giving O(N^2) work.
+// Measured single `analyze_bytecode` debug times: 2 KB=7 ms, 4 KB=25 ms, 8 KB=95 ms,
+// 16 KB=392 ms, 24 KB=1.0 s (~4x per doubling). Guarded as an ignored reproducer until
+// symbolic expressions are shared (Rc/Arc) or size-capped.
+#[test]
+#[ignore = "BUG: quadratic SymExpr cloning on repeated MLOAD/MSTORE chains"]
+fn pathological_symbolic_mload_quadratic_reproducer() {
+    const TARGET_LEN: usize = 24_576;
+    let mut code = vec![0x34, 0x5f, 0x52]; // CALLVALUE; PUSH0; MSTORE
+    let chunk = [
+        0x5f, 0x51, // PUSH0; MLOAD (clones growing expression)
+        0x60, 0x01, 0x01, // PUSH1 1; ADD
+        0x5f, 0x52, // PUSH0; MSTORE
+    ];
+    while code.len() + chunk.len() <= TARGET_LEN {
+        code.extend_from_slice(&chunk);
+    }
+    while code.len() < TARGET_LEN {
+        code.push(0x5f);
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    let _ = assert_invariants(&code);
+}
+
+// BUG: `run_rc_cfa` clones the entire `AbsState` (including its `const_mem` BTreeMap)
+// on every CFG edge (`crates/evm-re/src/cfa.rs`). A 24,576-byte input that executes
+// ~1,000 distinct `PUSH0; PUSH2 <slot>; MSTORE` writes and then a long conditional
+// diamond chain takes ~5.0 s in debug for a single `analyze_bytecode` (vs ~0.09 s with
+// no MSTORE setup and ~2.8 s with 500 stores); cost is O(const_mem entries x edges).
+// Guarded as an ignored reproducer until const_mem is shared or bounded.
+#[test]
+#[ignore = "BUG: quadratic AbsState/const_mem BTreeMap cloning in RC-CFA over diamonds"]
+fn pathological_cfa_const_mem_clone_quadratic_reproducer() {
+    const TARGET_LEN: usize = 24_576;
+    let mut code = Vec::new();
+    for i in 0..1000u16 {
+        code.extend_from_slice(&[0x5f, 0x61, (i >> 8) as u8, i as u8, 0x52]);
+    }
+    let layers = (TARGET_LEN - code.len() - 2) / 11;
+    let diamond_start = code.len();
+    for layer in 0..layers {
+        let next_pc = (diamond_start + (layer + 1) * 11) as u16;
+        code.push(0x5b);
+        code.push(0x36);
+        push_u16(&mut code, next_pc);
+        code.push(0x57);
+        code.push(0x5b);
+        push_u16(&mut code, next_pc);
+        code.push(0x56);
+    }
+    code.push(0x5b);
+    code.push(0x00);
+    while code.len() < TARGET_LEN {
+        code.push(0x00);
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    let _ = assert_invariants(&code);
 }
