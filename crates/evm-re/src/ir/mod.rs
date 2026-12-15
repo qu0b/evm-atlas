@@ -14,10 +14,74 @@ pub use storage::{StorageAccessKind, StorageSlotSummary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use errors::RevertSelectorTracker;
-use expr::fold_binop;
+use expr::{bound_or_unknown, fold_binop};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use storage::{StorageTracker, mapping_slot_from_memory};
+
+/// Maximum number of symbolic-offset memory slots tracked per basic block.
+const MAX_SYMBOLIC_MEM_ENTRIES: usize = 256;
+
+/// Per-block scratch memory model.
+///
+/// Concrete offsets are keyed by `u64` so Solidity/Vyper mapping layouts can be
+/// reconstructed; symbolic offsets (e.g. free-memory-pointer `mload(0x40)` values)
+/// are matched structurally so revert payloads stored through them are still found.
+pub(crate) struct ScratchMemory {
+    concrete: BTreeMap<u64, SymExpr>,
+    symbolic: Vec<(SymExpr, SymExpr)>,
+}
+
+impl ScratchMemory {
+    fn new() -> Self {
+        Self {
+            concrete: BTreeMap::new(),
+            symbolic: Vec::new(),
+        }
+    }
+
+    fn store(&mut self, offset: SymExpr, value: SymExpr) {
+        if let Some(o) = offset.as_u64() {
+            self.concrete.insert(o, value);
+            return;
+        }
+        if let Some((_, existing)) = self.symbolic.iter_mut().find(|(k, _)| k == &offset) {
+            *existing = value;
+            return;
+        }
+        if self.symbolic.len() >= MAX_SYMBOLIC_MEM_ENTRIES {
+            self.symbolic.remove(0);
+        }
+        self.symbolic.push((offset, value));
+    }
+
+    pub(crate) fn load(&self, offset: &SymExpr) -> Option<&SymExpr> {
+        if let Some(o) = offset.as_u64() {
+            return self.concrete.get(&o);
+        }
+        if let Some((_, word)) = self.symbolic.iter().rev().find(|(k, _)| k == offset) {
+            return Some(word);
+        }
+        if let SymExpr::BinOp {
+            op: "ADD",
+            lhs,
+            rhs,
+        } = offset
+        {
+            if lhs.as_u64() == Some(0) {
+                return self.load(rhs);
+            }
+            if rhs.as_u64() == Some(0) {
+                return self.load(lhs);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn get_concrete(&self, offset: u64) -> Option<&SymExpr> {
+        self.concrete.get(&offset)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolicSummary {
@@ -54,7 +118,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
 
     for blk in cfg.blocks.values() {
         let mut stack: Vec<SymExpr> = Vec::with_capacity(32);
-        let mut mem: BTreeMap<u64, SymExpr> = BTreeMap::new();
+        let mut mem = ScratchMemory::new();
         let mut next_input = 0usize;
 
         let pop = |stack: &mut Vec<SymExpr>, next_input: &mut usize| -> SymExpr {
@@ -114,19 +178,23 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     if let Some(v) = folded {
                         stack.push(v);
                     } else {
-                        stack.push(SymExpr::BinOp {
-                            op: insn.opcode.name,
+                        let op = insn.opcode.name;
+                        let expr = SymExpr::BinOp {
+                            op,
                             lhs: Box::new(a),
                             rhs: Box::new(c),
-                        });
+                        };
+                        stack.push(bound_or_unknown(expr, || SymExpr::Unknown(op.to_string())));
                     }
                 }
                 0x15 | 0x19 => {
                     let a = pop(&mut stack, &mut next_input);
-                    stack.push(SymExpr::UnaryOp {
-                        op: insn.opcode.name,
+                    let op = insn.opcode.name;
+                    let expr = SymExpr::UnaryOp {
+                        op,
                         arg: Box::new(a),
-                    });
+                    };
+                    stack.push(bound_or_unknown(expr, || SymExpr::Unknown(op.to_string())));
                 }
                 // Environment
                 0x30 => stack.push(SymExpr::Address),
@@ -140,7 +208,10 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     {
                         calldata_offsets.insert(v);
                     }
-                    stack.push(SymExpr::CalldataLoad(Box::new(off)));
+                    let expr = SymExpr::CalldataLoad(Box::new(off));
+                    stack.push(bound_or_unknown(expr, || {
+                        SymExpr::Unknown("CALLDATALOAD".into())
+                    }));
                 }
                 0x36 => stack.push(SymExpr::CalldataSize),
                 0x42 => stack.push(SymExpr::Timestamp),
@@ -152,19 +223,16 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     // MSTORE(offset, value)
                     let off = pop(&mut stack, &mut next_input);
                     let val = pop(&mut stack, &mut next_input);
-                    if let Some(o) = off.as_u64() {
-                        mem.insert(o, val);
-                    }
+                    mem.store(off, val);
                 }
                 0x51 => {
                     // MLOAD(offset)
                     let off = pop(&mut stack, &mut next_input);
-                    if let Some(o) = off.as_u64()
-                        && let Some(v) = mem.get(&o)
-                    {
-                        stack.push(v.clone());
+                    if let Some(v) = mem.load(&off).cloned() {
+                        stack.push(v);
                     } else {
-                        stack.push(SymExpr::MLoad(Box::new(off)));
+                        let expr = SymExpr::MLoad(Box::new(off));
+                        stack.push(bound_or_unknown(expr, || SymExpr::Unknown("MLOAD".into())));
                     }
                 }
                 // KECCAK256(offset, size)
@@ -174,17 +242,21 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     if let Some(mapped) = mapping_slot_from_memory(&mem, &off, &size) {
                         stack.push(mapped);
                     } else {
-                        stack.push(SymExpr::Keccak256 {
+                        let expr = SymExpr::Keccak256 {
                             offset: Box::new(off),
                             size: Box::new(size),
-                        });
+                        };
+                        stack.push(bound_or_unknown(expr, || {
+                            SymExpr::Unknown("KECCAK256".into())
+                        }));
                     }
                 }
                 // SLOAD(slot)
                 0x54 => {
                     let slot = pop(&mut stack, &mut next_input);
                     storage.record_read(&slot);
-                    stack.push(SymExpr::SLoad(Box::new(slot)));
+                    let expr = SymExpr::SLoad(Box::new(slot));
+                    stack.push(bound_or_unknown(expr, || SymExpr::Unknown("SLOAD".into())));
                 }
                 // SSTORE(slot, value)
                 0x55 => {
@@ -195,7 +267,8 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 // TLOAD / TSTORE
                 0x5c => {
                     let slot = pop(&mut stack, &mut next_input);
-                    stack.push(SymExpr::TLoad(Box::new(slot)));
+                    let expr = SymExpr::TLoad(Box::new(slot));
+                    stack.push(bound_or_unknown(expr, || SymExpr::Unknown("TLOAD".into())));
                 }
                 0x5d => {
                     let _slot = pop(&mut stack, &mut next_input);

@@ -2,6 +2,19 @@
 
 use serde::Serialize;
 
+/// Maximum supported symbolic expression tree depth.
+///
+/// Keeping lifted expressions shallow guarantees that recursive operations
+/// (`Clone`, `Drop`, `Debug`, `format_short`) cannot overflow the stack even on
+/// adversarial bytecode with long `ADD`/`MUL`/`KECCAK256` chains.
+pub(crate) const MAX_EXPR_DEPTH: usize = 24;
+
+/// Maximum number of nodes in a lifted symbolic expression tree.
+///
+/// Prevents exponential blowup from repeated `DUP`+binary-op sequences such as
+/// `DUP1; ADD`, which otherwise double the tree size on every operation.
+pub(crate) const MAX_EXPR_NODES: usize = 512;
+
 /// Lightweight symbolic expression recovered during per-block stack lifting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum SymExpr {
@@ -56,6 +69,49 @@ impl SymExpr {
         }
     }
 
+    /// Iteratively measure whether this expression stays within the configured
+    /// depth and node budgets. Iterative on purpose so it is safe even if called
+    /// on an externally constructed deeply nested value.
+    fn within_budget(&self) -> bool {
+        let mut work: Vec<(&SymExpr, usize)> = vec![(self, 1)];
+        let mut nodes = 0usize;
+        while let Some((expr, depth)) = work.pop() {
+            nodes += 1;
+            if nodes > MAX_EXPR_NODES || depth > MAX_EXPR_DEPTH {
+                return false;
+            }
+            match expr {
+                SymExpr::CalldataLoad(arg)
+                | SymExpr::SLoad(arg)
+                | SymExpr::TLoad(arg)
+                | SymExpr::MLoad(arg)
+                | SymExpr::UnaryOp { arg, .. } => work.push((arg, depth + 1)),
+                SymExpr::Keccak256 { offset, size } => {
+                    work.push((offset, depth + 1));
+                    work.push((size, depth + 1));
+                }
+                SymExpr::MappingSlot { key, .. } => work.push((key, depth + 1)),
+                SymExpr::BinOp { lhs, rhs, .. } => {
+                    work.push((lhs, depth + 1));
+                    work.push((rhs, depth + 1));
+                }
+                SymExpr::Const(_)
+                | SymExpr::ConstU64(_)
+                | SymExpr::CalldataSize
+                | SymExpr::Caller
+                | SymExpr::CallValue
+                | SymExpr::Origin
+                | SymExpr::Address
+                | SymExpr::Timestamp
+                | SymExpr::BlockNumber
+                | SymExpr::ChainId
+                | SymExpr::StackInput(_)
+                | SymExpr::Unknown(_) => {}
+            }
+        }
+        true
+    }
+
     pub fn format_short(&self) -> String {
         match self {
             SymExpr::ConstU64(v) => format!("0x{v:x}"),
@@ -90,6 +146,22 @@ impl SymExpr {
             SymExpr::Unknown(s) => s.clone(),
         }
     }
+}
+
+/// Return `expr` if it stays within the depth/node budgets, otherwise drop it and
+/// construct the supplied shallow fallback expression.
+pub(crate) fn bound_or_unknown(expr: SymExpr, fallback: impl FnOnce() -> SymExpr) -> SymExpr {
+    if expr.within_budget() {
+        expr
+    } else {
+        drop(expr);
+        fallback()
+    }
+}
+
+/// Return true when an expression is within the depth/node budgets.
+pub(crate) fn is_bounded(expr: &SymExpr) -> bool {
+    expr.within_budget()
 }
 
 /// Fold constant `u64` binary operations.

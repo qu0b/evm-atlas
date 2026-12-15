@@ -1,7 +1,8 @@
 //! Revert and Solidity custom-error selector recovery.
 
+use super::ScratchMemory;
 use super::expr::SymExpr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Accumulates 4-byte revert/custom-error selectors observed feeding `REVERT`.
 pub(crate) struct RevertSelectorTracker {
@@ -15,23 +16,17 @@ impl RevertSelectorTracker {
         }
     }
 
-    pub(crate) fn record_revert(
-        &mut self,
-        mem: &BTreeMap<u64, SymExpr>,
-        offset: &SymExpr,
-        size: &SymExpr,
-    ) {
-        if let Some(size) = size.as_u64()
-            && size < 4
-        {
+    pub(crate) fn record_revert(&mut self, mem: &ScratchMemory, offset: &SymExpr, size: &SymExpr) {
+        // Only extract when the revert payload is provably at least 4 bytes long.
+        // Unknown/symbolic sizes are ignored so a zero-length revert can never emit a
+        // stale selector from scratch memory.
+        let Some(min_size) = min_revert_size(size) else {
+            return;
+        };
+        if min_size < 4 {
             return;
         }
-        if let Some(offset) = offset.as_u64() {
-            if let Some(word) = mem.get(&offset) {
-                self.record_word(word);
-            }
-        } else if let Some(word) = mem.get(&0) {
-            // Fall back to the ABI scratch window when the revert offset is symbolic.
+        if let Some(word) = mem.load(offset) {
             self.record_word(word);
         }
     }
@@ -49,6 +44,26 @@ impl RevertSelectorTracker {
             .into_iter()
             .map(|selector| format!("0x{}", hex::encode(selector)))
             .collect()
+    }
+}
+
+/// Conservative lower bound on the runtime value of a revert length expression.
+///
+/// EVM words are unsigned, so `ADD(x, c)` is at least `c` even when `x` is unknown.
+/// Returning `None` means the length could be zero.
+fn min_revert_size(expr: &SymExpr) -> Option<u64> {
+    match expr {
+        SymExpr::ConstU64(v) => Some(*v),
+        SymExpr::BinOp {
+            op: "ADD",
+            lhs,
+            rhs,
+        } => match (min_revert_size(lhs), min_revert_size(rhs)) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        },
+        _ => None,
     }
 }
 

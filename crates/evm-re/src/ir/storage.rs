@@ -1,6 +1,7 @@
 //! Storage slot, mapping layout, and ERC-7201 namespace recovery.
 
-use super::expr::SymExpr;
+use super::ScratchMemory;
+use super::expr::{SymExpr, is_bounded};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,12 +21,35 @@ pub struct StorageSlotSummary {
     pub access: StorageAccessKind,
 }
 
-/// Returns true when a `SymExpr::Const` payload is a full 32-byte word (ERC-7201 namespaces).
+/// Returns true when a `SymExpr::Const` payload looks like an ERC-7201 namespace slot.
+///
+/// ERC-7201 storage slots are computed as
+/// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`,
+/// so genuine namespace bases are full 256-bit, high-entropy words whose low byte is
+/// cleared. Requiring those properties keeps ordinary 32-byte constants (padded
+/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list.
 pub(crate) fn is_namespaced_base_const(hex_word: &str) -> bool {
     let Some(digits) = hex_word.strip_prefix("0x") else {
         return false;
     };
-    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+    if digits.len() != 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(bytes) = hex::decode(digits) else {
+        return false;
+    };
+    if bytes.len() != 32 || bytes[0] == 0 || bytes[31] != 0 {
+        return false;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    for &b in &bytes {
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+        }
+    }
+    distinct >= 8
 }
 
 /// Classify a `KECCAK256(offset, 0x40)` memory read as a mapping slot.
@@ -36,7 +60,7 @@ pub(crate) fn is_namespaced_base_const(hex_word: &str) -> bool {
 ///
 /// Any scratch offset `off` is supported, not just `0x00`.
 pub(crate) fn mapping_slot_from_memory(
-    mem: &BTreeMap<u64, SymExpr>,
+    mem: &ScratchMemory,
     offset: &SymExpr,
     size: &SymExpr,
 ) -> Option<SymExpr> {
@@ -45,29 +69,59 @@ pub(crate) fn mapping_slot_from_memory(
     }
     let first_off = offset.as_u64()?;
     let second_off = first_off.checked_add(0x20)?;
-    let first = mem.get(&first_off);
-    let second = mem.get(&second_off);
+    let first = mem.get_concrete(first_off);
+    let second = mem.get_concrete(second_off);
+
+    // Solidity nested mapping: outer key in the first word, inner mapping slot in the
+    // second (`keccak256(key2 || keccak256(key1 || base))`).
+    if let Some(SymExpr::MappingSlot { base_slot, .. }) = second {
+        let base_slot = *base_slot;
+        let key = first
+            .cloned()
+            .unwrap_or_else(|| SymExpr::Unknown("key".into()));
+        return Some(mapping_expr(base_slot, key));
+    }
+
+    // Vyper nested mapping: inner mapping slot in the first word, outer key in the
+    // second (`keccak256(keccak256(base || key1) || key2)`). Checked before the flat
+    // Solidity layout so a constant outer key is not mistaken for a base slot.
+    if let Some(SymExpr::MappingSlot { base_slot, .. }) = first {
+        let base_slot = *base_slot;
+        let key = second
+            .cloned()
+            .unwrap_or_else(|| SymExpr::Unknown("key".into()));
+        return Some(mapping_expr(base_slot, key));
+    }
 
     // Solidity layout: key in the first word, constant base slot in the second.
     if let Some(base_slot) = second.and_then(SymExpr::as_u64) {
         let key = first
             .cloned()
             .unwrap_or_else(|| SymExpr::Unknown("key".into()));
-        return Some(SymExpr::MappingSlot {
-            base_slot,
-            key: Box::new(key),
-        });
+        return Some(mapping_expr(base_slot, key));
     }
 
     // Vyper layout: constant base slot in the first word, key in the second.
     if let (Some(base_slot), Some(key)) = (first.and_then(SymExpr::as_u64), second) {
-        return Some(SymExpr::MappingSlot {
-            base_slot,
-            key: Box::new(key.clone()),
-        });
+        return Some(mapping_expr(base_slot, key.clone()));
     }
 
     None
+}
+
+fn mapping_expr(base_slot: u64, key: SymExpr) -> SymExpr {
+    let candidate = SymExpr::MappingSlot {
+        base_slot,
+        key: Box::new(key),
+    };
+    if is_bounded(&candidate) {
+        candidate
+    } else {
+        SymExpr::MappingSlot {
+            base_slot,
+            key: Box::new(SymExpr::Unknown("key".into())),
+        }
+    }
 }
 
 /// Accumulates storage reads/writes plus ERC-7201 namespaced storage base slots.
