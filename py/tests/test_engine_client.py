@@ -98,16 +98,16 @@ def test_handshake_succeeds_once_per_engine(fake):
     assert v.extra == {"analysis_version": 7}
     eng.analyze(BYTECODE)
     eng.analyze(BYTECODE)
-    commands = [argv[0] for argv in fake.calls()]
+    commands = [argv[2] for argv in fake.calls()]
     assert commands == ["version", "analyze", "analyze"]
-    assert fake.calls()[0] == ["version", "--format", "ndjson"]
+    assert fake.calls()[0] == ["--contract-version", "1", "version", "--format", "ndjson"]
 
 
 def test_handshake_mismatch_blocks_analyze(fake):
     eng = fake("mismatch")
     with pytest.raises(EngineContractMismatch, match="v2"):
         eng.analyze(BYTECODE)
-    assert [argv[0] for argv in fake.calls()] == ["version"]
+    assert [argv[2] for argv in fake.calls()] == ["version"]
 
 
 # --- analyze parsing ---------------------------------------------------------------------------
@@ -116,6 +116,8 @@ def test_handshake_mismatch_blocks_analyze(fake):
 def test_analyze_parses_records_and_keeps_unknown_fields(fake):
     res = fake().analyze([BYTECODE, "0x6000"], include=["skeleton", "disasm"])
     assert fake.calls()[-1] == [
+        "--contract-version",
+        "1",
         "analyze",
         "--format",
         "ndjson",
@@ -126,19 +128,27 @@ def test_analyze_parses_records_and_keeps_unknown_fields(fake):
     ]
     assert res.ok and res.exit_code == 0 and res.errors == ()
     assert res.header["command"] == "analyze"
-    assert res.summary == {"type": "summary", "ok": 2, "errors": 0}
+    assert res.summary == {"type": "summary", "items": 2, "ok": 2, "errors": 0, "exit_code": 0}
     assert [c.extra["index"] for c in res.contracts] == [0, 1]
     c = res.contracts[1]
     assert c.codehash.startswith("0x") and len(c.codehash) == 66
-    assert c.extra == {"index": 1, "raw_len": 2, "proxy": {"kind": "none"}}
+    assert c.extra == {
+        "index": 1,
+        "raw_len": 2,
+        "exec_len": 2,
+        "instruction_count": 2,
+        "block_count": 1,
+        "has_fallback_or_receive": False,
+        "proxy": {"kind": "none", "static_target": None},
+        "metadata": None,
+    }
     assert [(f.selector, f.mutability) for f in c.functions] == [
         ("0x18160ddd", "view"),
         ("0xa9059cbb", "nonpayable"),
     ]
-    assert c.functions[0].extra == {"entry_pc": 25}
-    assert c.functions[1].extra == {"future": [1, 2]}
+    assert c.functions[1].extra == {"entry_pc": 40}
     assert c.events[0].topic0 == "0x" + "dd" * 32
-    assert c.events[0].extra == {"log_arity": 3}
+    assert c.events[0].extra == {"log_arity": 3, "pc": 77}
     with pytest.raises(dataclasses.FrozenInstanceError):
         c.codehash = "0x00"
 
@@ -153,6 +163,14 @@ def test_item_errors_non_strict_returns_partial_result(fake):
     assert len(res.errors) == 1
     err = res.errors[0]
     assert (err.index, err.code, err.message) == (1, "invalid_hex", "bad hex at 1")
+
+
+def test_blank_bytecode_is_rejected_before_it_shifts_indexes(fake):
+    eng = fake()
+    for bad in ([BYTECODE, "  ", "0x00"], ["0x00\n0x01"]):
+        with pytest.raises(ValueError, match="non-empty single-line"):
+            eng.analyze(bad)
+    assert not any("analyze" in argv for argv in fake.calls())
 
 
 def test_item_errors_strict_raises_with_result(fake):
@@ -175,9 +193,9 @@ def test_exit_2_is_usage_error_from_stderr(fake):
 
 
 def test_exit_4_parses_fatal_error_record(fake):
-    with pytest.raises(EngineContractMismatch, match="newer than engine") as exc:
+    with pytest.raises(EngineContractMismatch, match="engine speaks 2") as exc:
         fake("refuse").analyze(BYTECODE)
-    assert (exc.value.exit_code, exc.value.code) == (4, "schema_refused")
+    assert (exc.value.exit_code, exc.value.code) == (4, "unsupported_contract_version")
 
 
 def test_exit_1_with_garbage_stdout_is_fatal(fake):

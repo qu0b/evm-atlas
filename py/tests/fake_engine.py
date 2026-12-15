@@ -2,8 +2,9 @@
 """Fake `evm-atlas` binary speaking NDJSON contract v1, for offline engine client tests.
 
 `FAKE_ENGINE_SCENARIO` picks the behavior (default `ok`); `FAKE_ENGINE_LOG`, if set, gets one
-JSON line per invocation with its argv. `analyze` reads one hex bytecode per stdin line, emits a
-`contract` record for valid hex and an `error` record (exit 3) for invalid hex.
+JSON line per invocation with its argv. `analyze --input -` reads one hex bytecode per non-empty
+stdin line, indexed from 0, and emits a `contract` record for valid hex and an `error` record
+(exit 3) for invalid hex. Record shapes follow the contract v1 proposal in issue #13.
 """
 
 import hashlib
@@ -18,7 +19,38 @@ def emit(**record):
 
 
 def header(command, version=1):
-    emit(type="header", contract="evm-atlas.cli", contract_version=version, command=command)
+    emit(
+        type="header",
+        contract="evm-atlas.cli",
+        contract_version=version,
+        command=command,
+        engine_version="0.0.0-fake",
+    )
+
+
+def summary(items, ok, errors, exit_code):
+    emit(type="summary", items=items, ok=ok, errors=errors, exit_code=exit_code)
+    return exit_code
+
+
+def contract(index, raw):
+    emit(
+        type="contract",
+        index=index,
+        codehash="0x" + hashlib.sha256(raw).hexdigest(),
+        raw_len=len(raw),
+        exec_len=len(raw),
+        instruction_count=len(raw),
+        block_count=1,
+        functions=[
+            {"selector": "0x18160ddd", "mutability": "view", "entry_pc": 25},
+            {"selector": "0xa9059cbb", "mutability": "nonpayable", "entry_pc": 40},
+        ],
+        events=[{"topic0": "0x" + "dd" * 32, "log_arity": 3, "pc": 77}],
+        has_fallback_or_receive=False,
+        proxy={"kind": "none", "static_target": None},
+        metadata=None,
+    )
 
 
 def main(argv):
@@ -27,28 +59,37 @@ def main(argv):
     if log:
         with open(log, "a", encoding="utf-8") as f:
             f.write(json.dumps(argv) + "\n")
+
+    requested = 1
+    if argv[:1] == ["--contract-version"]:
+        requested, argv = int(argv[1]), argv[2:]
+    supported = 2 if scenario in ("mismatch", "refuse") else 1
     command = argv[0] if argv else ""
 
-    if command == "version":
-        version = 2 if scenario == "mismatch" else 1
-        header("version", version)
+    if command == "version" and scenario != "refuse":
+        # A mismatching engine still answers `version`, so the handshake can report it.
+        header("version", supported)
         emit(
             type="version",
             contract="evm-atlas.cli",
-            contract_version=version,
+            contract_version=supported,
             engine_version="0.0.0-fake",
             analysis_version=7,
         )
-        emit(type="summary", ok=1, errors=0)
-        return 0
+        return summary(0, 0, 0, 0)
 
+    if requested != supported:
+        header(command, supported)
+        emit(
+            type="error",
+            index=None,
+            code="unsupported_contract_version",
+            message=f"contract version {requested} is unsupported; engine speaks {supported}",
+        )
+        return summary(0, 0, 1, 4)
     if command != "analyze" or scenario == "usage":
         sys.stderr.write("error: unexpected argument '--bogus'\n")
         return 2
-    if scenario == "refuse":
-        header("analyze")
-        emit(type="error", code="schema_refused", message="store schema v9 is newer than engine")
-        return 4
     if scenario == "fatal":
         sys.stdout.write("not json at all\n")
         sys.stderr.write("panic: disk full\n")
@@ -58,31 +99,20 @@ def main(argv):
 
     header("analyze")
     emit(type="progress", done=0)  # a record type this client does not know
-    ok = errors = 0
-    for index, line in enumerate(sys.stdin.read().splitlines()):
-        code = line.strip().removeprefix("0x")
+    lines = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+    errors = 0
+    for index, line in enumerate(lines):
         try:
-            raw = bytes.fromhex(code)
+            raw = bytes.fromhex(line.removeprefix("0x"))
         except ValueError:
             emit(type="error", index=index, code="invalid_hex", message=f"bad hex at {index}")
             errors += 1
             continue
-        emit(
-            type="contract",
-            index=index,
-            codehash="0x" + hashlib.sha256(raw).hexdigest(),
-            raw_len=len(raw),
-            functions=[
-                {"selector": "0x18160ddd", "mutability": "view", "entry_pc": 25},
-                {"selector": "0xa9059cbb", "mutability": "nonpayable", "future": [1, 2]},
-            ],
-            events=[{"topic0": "0x" + "dd" * 32, "log_arity": 3}],
-            proxy={"kind": "none"},
-        )
-        ok += 1
-    if scenario != "truncated":
-        emit(type="summary", ok=ok, errors=errors)
-    return 3 if errors else 0
+        contract(index, raw)
+    exit_code = 3 if errors else 0
+    if scenario == "truncated":
+        return exit_code
+    return summary(len(lines), len(lines) - errors, errors, exit_code)
 
 
 if __name__ == "__main__":

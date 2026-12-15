@@ -7,13 +7,17 @@ trailing `summary` is truncated and fails even on exit 0.
 
 Records this client understands (all others are ignored, unknown fields are kept in `.extra`):
 
-    {"type": "header", "contract": "evm-atlas.cli", "contract_version": 1, ...}
+    {"type": "header", "contract": "evm-atlas.cli", "contract_version": 1, "command": "...",
+     "engine_version": "..."}
     {"type": "version", "contract": "evm-atlas.cli", "contract_version": 1,
      "engine_version": "...", ...}
-    {"type": "contract", "codehash": "0x...", "functions": [{"selector": "0x...",
+    {"type": "contract", "index": 0, "codehash": "0x...", "functions": [{"selector": "0x...",
      "mutability": "view", ...}], "events": [{"topic0": "0x...", ...}], ...}
-    {"type": "error", "code": "invalid_hex", "message": "...", "index": 0, ...}
-    {"type": "summary", ...}
+    {"type": "error", "index": 0, "code": "invalid_hex", "message": "..."}  # index null: fatal
+    {"type": "summary", "items": 1, "ok": 1, "errors": 0, "exit_code": 0}
+
+Every invocation passes the global `--contract-version 1`, so an engine that cannot speak v1
+refuses with exit 4. `analyze --input -` reads one hex bytecode per non-empty line, indexed from 0.
 
 Stdlib only. No other module in `evm_atlas` should start the engine process itself.
 """
@@ -291,7 +295,12 @@ class Engine:
         include = list(include)
         if include:
             args += ["--include", ",".join(include)]
-        stdin = "".join(f"{code.strip()}\n" for code in bytecodes)
+        lines = [code.strip() for code in bytecodes]
+        # The engine skips blank lines when numbering items, so a blank or multi-line input
+        # would shift every later `index` away from the caller's list position.
+        if any(not code or "\n" in code for code in lines):
+            raise ValueError("each bytecode must be a non-empty single-line hex string")
+        stdin = "".join(f"{code}\n" for code in lines)
         exit_code, records, stderr = self._run(args, stdin=stdin, timeout=timeout)
         result = EngineResult(
             header=records[0],
@@ -313,7 +322,7 @@ class Engine:
         timeout = self.timeout if timeout is None else timeout
         try:
             proc = subprocess.run(
-                [str(self.binary), *args],
+                [str(self.binary), "--contract-version", str(CONTRACT_VERSION), *args],
                 input=stdin,
                 capture_output=True,
                 text=True,
