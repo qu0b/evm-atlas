@@ -1,6 +1,9 @@
-use super::domain::{AbsState, AbsVal, MAX_CONST_MEM_ENTRIES, ResolvedLogTopic, is_likely_bitmask};
+use super::domain::{
+    AbsState, AbsVal, MAX_CONST_MEM_ENTRIES, ResolvedLogTopic, is_likely_bitmask, mem_return_pc,
+};
 use crate::disasm::Instruction;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 pub(super) type LogSink<'a> = Option<(
     &'a mut BTreeSet<(String, u8)>,
@@ -10,6 +13,7 @@ pub(super) type LogSink<'a> = Option<(
 pub(super) fn step_insn(
     state: &mut AbsState,
     insn: &Instruction,
+    valid_jumpdests: &BTreeSet<usize>,
     jump_target_val: &mut Option<AbsVal>,
     jump_cond_val: &mut Option<AbsVal>,
     log_sink: LogSink<'_>,
@@ -91,10 +95,22 @@ pub(super) fn step_insn(
                     && (state.const_mem.contains_key(&o)
                         || state.const_mem.len() < MAX_CONST_MEM_ENTRIES)
                 {
-                    state.const_mem.insert(o, val);
+                    let ret_pc = mem_return_pc(&val, valid_jumpdests);
+                    Rc::make_mut(&mut state.const_mem).insert(o, val);
+                    match ret_pc {
+                        Some(pc) => {
+                            Rc::make_mut(&mut state.mem_returns).insert(o, pc);
+                        }
+                        None => {
+                            if state.mem_returns.contains_key(&o) {
+                                Rc::make_mut(&mut state.mem_returns).remove(&o);
+                            }
+                        }
+                    }
                 }
             } else {
-                state.const_mem.clear();
+                state.const_mem = Rc::new(HashMap::new());
+                state.mem_returns = Rc::new(BTreeMap::new());
             }
         }
         0x51 => {

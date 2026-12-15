@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 pub(super) const MAX_CALL_STRING: usize = 8;
 pub(super) const MAX_MEM_RETS: usize = 4;
@@ -66,7 +67,12 @@ pub(super) struct CfaContextKey {
 #[derive(Debug, Clone)]
 pub(super) struct AbsState {
     pub(super) stack: Vec<AbsVal>,
-    pub(super) const_mem: BTreeMap<u64, AbsVal>,
+    /// Shared constant-memory map; copy-on-write via `Rc::make_mut` so cloning a state
+    /// on a CFG edge is O(1) instead of copying every tracked memory slot.
+    pub(super) const_mem: Rc<HashMap<u64, AbsVal>>,
+    /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on
+    /// `MSTORE` so context-key construction never has to rescan all `const_mem` entries.
+    pub(super) mem_returns: Rc<BTreeMap<u64, usize>>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
 }
@@ -75,9 +81,20 @@ impl AbsState {
     pub(super) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(32),
-            const_mem: BTreeMap::new(),
+            const_mem: Rc::new(HashMap::new()),
+            mem_returns: Rc::new(BTreeMap::new()),
             callvalue_guarded: false,
         }
+    }
+}
+
+/// Returns `Some(pc)` when `val` is a `JUMPDEST` constant that can act as a return PC.
+pub(super) fn mem_return_pc(val: &AbsVal, valid_jumpdests: &BTreeSet<usize>) -> Option<usize> {
+    let pc = val.as_usize()?;
+    if pc > 0x04 && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80) && valid_jumpdests.contains(&pc) {
+        Some(pc)
+    } else {
+        None
     }
 }
 
@@ -111,11 +128,7 @@ pub(super) fn build_context_key(
     // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
     // constants that are overwhelmingly memory offsets rather than return continuations).
     for val in state.stack.iter().rev() {
-        if let Some(pc) = val.as_usize()
-            && pc > 0x04
-            && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80)
-            && valid_jumpdests.contains(&pc)
-        {
+        if let Some(pc) = mem_return_pc(val, valid_jumpdests) {
             // Collapse recursive cycles cleanly
             if !call_string.contains(&pc) {
                 call_string.push(pc);
@@ -127,17 +140,8 @@ pub(super) fn build_context_key(
     }
 
     let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);
-    for (&slot, val) in &state.const_mem {
-        if let Some(pc) = val.as_usize()
-            && pc > 0x04
-            && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80)
-            && valid_jumpdests.contains(&pc)
-        {
-            mem_rets.push((slot, pc));
-            if mem_rets.len() >= MAX_MEM_RETS {
-                break;
-            }
-        }
+    for (&slot, &pc) in state.mem_returns.iter().take(MAX_MEM_RETS) {
+        mem_rets.push((slot, pc));
     }
 
     CfaContextKey {

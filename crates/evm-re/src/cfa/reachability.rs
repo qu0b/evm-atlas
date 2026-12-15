@@ -53,6 +53,7 @@ impl CfaResult {
                 step_insn(
                     &mut state,
                     insn,
+                    &cfg.valid_jumpdests,
                     &mut jump_target_val,
                     &mut jump_cond_val,
                     None,
@@ -181,6 +182,7 @@ pub fn run_rc_cfa(
                 step_insn(
                     &mut state,
                     insn,
+                    &cfg.valid_jumpdests,
                     &mut jump_target_val,
                     &mut jump_cond_val,
                     Some((&mut seen_log_topics, &mut result.resolved_log_topics)),

@@ -1193,3 +1193,88 @@ fn repeated_runs_are_deterministic() {
         assert_eq!(reach, baseline_reach);
     }
 }
+
+fn push_u16(code: &mut Vec<u8>, value: u16) {
+    code.push(0x61);
+    code.extend_from_slice(&value.to_be_bytes());
+}
+
+/// PR #54 pathological reproducer: ~1,000 distinct `PUSH0; PUSH2 <slot>; MSTORE`
+/// writes followed by a long conditional diamond chain, padded to 24,576 bytes.
+fn const_mem_clone_bomb_bytecode() -> Vec<u8> {
+    const TARGET_LEN: usize = 24_576;
+    let mut code = Vec::new();
+    for i in 0..1000u16 {
+        code.extend_from_slice(&[0x5f, 0x61, (i >> 8) as u8, i as u8, 0x52]);
+    }
+    let layers = (TARGET_LEN - code.len() - 2) / 11;
+    let diamond_start = code.len();
+    for layer in 0..layers {
+        let next_pc = (diamond_start + (layer + 1) * 11) as u16;
+        code.push(0x5b);
+        code.push(0x36);
+        push_u16(&mut code, next_pc);
+        code.push(0x57);
+        code.push(0x5b);
+        push_u16(&mut code, next_pc);
+        code.push(0x56);
+    }
+    code.push(0x5b);
+    code.push(0x00);
+    while code.len() < TARGET_LEN {
+        code.push(0x00);
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    code
+}
+
+/// ~1,000 distinct constant-memory writes interleaved with conditional diamonds so
+/// every diamond branch inherits a growing `const_mem` map.
+fn interleaved_const_mem_diamond_bomb_bytecode() -> Vec<u8> {
+    const TARGET_LEN: usize = 24_576;
+    const LAYERS: usize = 1_000;
+    let mut code = Vec::with_capacity(TARGET_LEN);
+    for i in 0..LAYERS as u16 {
+        let layer_start = code.len();
+        let next_pc = (layer_start + 16) as u16;
+        // Block A: JUMPDEST; PUSH0; PUSH2 i; MSTORE; CALLDATASIZE; PUSH2 next; JUMPI
+        code.extend_from_slice(&[0x5b, 0x5f, 0x61, (i >> 8) as u8, i as u8, 0x52, 0x36]);
+        push_u16(&mut code, next_pc);
+        code.push(0x57);
+        // Block B: JUMPDEST; PUSH2 next; JUMP
+        code.push(0x5b);
+        push_u16(&mut code, next_pc);
+        code.push(0x56);
+        assert_eq!(code.len() - layer_start, 16);
+    }
+    code.extend_from_slice(&[0x5b, 0x00]);
+    while code.len() < TARGET_LEN {
+        code.push(0x00);
+    }
+    assert_eq!(code.len(), TARGET_LEN);
+    code
+}
+
+#[test]
+fn const_mem_clone_bomb_and_interleaved_diamonds_complete_fast() {
+    for (name, code) in [
+        ("sequential", const_mem_clone_bomb_bytecode()),
+        ("interleaved", interleaved_const_mem_diamond_bomb_bytecode()),
+    ] {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let start = std::time::Instant::now();
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+        let elapsed = start.elapsed();
+        eprintln!(
+            "{name}: {} ms, states={}",
+            elapsed.as_millis(),
+            cfa.states_explored
+        );
+        assert!(
+            elapsed.as_millis() < 500,
+            "{name} const_mem diamond bomb took {elapsed:?} ({} states)",
+            cfa.states_explored
+        );
+    }
+}
