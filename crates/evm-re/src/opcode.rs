@@ -15,7 +15,7 @@ pub enum EvmFork {
     Osaka,
 }
 
-/// Complete EVM opcode table (Frontier through Cancun/Pectra/Osaka).
+/// Complete EVM opcode table (Frontier through Osaka).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct OpcodeInfo {
     pub byte: u8,
@@ -458,11 +458,12 @@ pub const fn decode_opcode(byte: u8) -> OpcodeInfo {
     OPCODE_TABLE[byte as usize]
 }
 
-/// Look up an opcode by mnemonic, case-insensitively.
+/// Look up an opcode by mnemonic, case-insensitively, ignoring surrounding whitespace.
 ///
 /// Supports the standard aliases `SHA3`/`KECCAK` -> `KECCAK256`, `DIFFICULTY` -> `PREVRANDAO`,
 /// and `SUICIDE` -> `SELFDESTRUCT`.
 pub fn opcode_by_name(name: &str) -> Option<OpcodeInfo> {
+    let name = name.trim();
     if name.is_empty() {
         return None;
     }
