@@ -119,6 +119,32 @@ fn assert_line(stdout: &str, expected: &str) {
     );
 }
 
+/// Run the binary with stdout connected to the write end of a real pipe whose read end is
+/// already closed, so any write to stdout must hit `BrokenPipe`.
+fn run_with_closed_stdout_reader(cwd: &Path, args: &[&str]) -> Output {
+    #[cfg(unix)]
+    let mut cmd = {
+        // Delay exec briefly so the parent can deterministically drop the pipe read end first.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("sleep 0.1; exec \"$@\"")
+            .arg("sh")
+            .arg(bin());
+        cmd
+    };
+    #[cfg(not(unix))]
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("EVM_ATLAS_SIGS_DB")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn closed-pipe child");
+    drop(child.stdout.take().expect("piped stdout"));
+    child.wait_with_output().expect("wait closed-pipe child")
+}
+
 #[test]
 fn emit_bytecode_stdout_and_out_file() {
     let dir = TempDir::new("emit-out");
@@ -160,8 +186,106 @@ fn emit_bytecode_stdout_and_out_file() {
         "unexpected stderr: {}",
         stderr_str(&out_run)
     );
-    let file_text = std::fs::read_to_string(&out_path).expect("read emitted file");
-    assert_eq!(file_text, stdout_text);
+    let file_bytes = std::fs::read(&out_path).expect("read emitted file");
+    assert_eq!(file_bytes, stdout_run.stdout);
+    assert_eq!(
+        String::from_utf8(file_bytes).expect("utf-8 file"),
+        stdout_text
+    );
+}
+
+#[test]
+fn emit_out_relative_filename_and_existing_directory_error() {
+    let dir = TempDir::new("emit-out-edge");
+    let baseline = run_in(
+        dir.path(),
+        &["emit", "--bytecode", SAMPLE_BYTECODE_HEX],
+        &[],
+    );
+    assert_success(&baseline, "emit baseline");
+
+    // A bare relative filename has an empty parent path; it must write into the cwd.
+    let out_run = run_in(
+        dir.path(),
+        &[
+            "emit",
+            "--bytecode",
+            SAMPLE_BYTECODE_HEX,
+            "--out",
+            "Contract.sol",
+        ],
+        &[],
+    );
+    assert_success(&out_run, "emit --out relative filename");
+    assert!(out_run.stdout.is_empty());
+    assert!(
+        out_run.stderr.is_empty(),
+        "unexpected stderr: {}",
+        stderr_str(&out_run)
+    );
+    let written = std::fs::read(dir.path().join("Contract.sol")).expect("read relative out file");
+    assert_eq!(written, baseline.stdout);
+
+    // Pointing --out at an existing directory must fail with a clear error.
+    let existing_dir = dir.path().join("already_a_directory");
+    std::fs::create_dir(&existing_dir).expect("create existing dir");
+    let existing_dir_arg = existing_dir.to_str().expect("utf-8 existing dir path");
+    let dir_run = run_in(
+        dir.path(),
+        &[
+            "emit",
+            "--bytecode",
+            SAMPLE_BYTECODE_HEX,
+            "--out",
+            existing_dir_arg,
+        ],
+        &[],
+    );
+    let stderr = assert_failure(&dir_run, "emit --out existing directory");
+    assert!(
+        stderr.contains("is an existing directory"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn emit_empty_bytecode_and_out_parity() {
+    let dir = TempDir::new("emit-empty");
+    let stdout_run = run_in(dir.path(), &["emit", "--bytecode", "0x"], &[]);
+    assert_success(&stdout_run, "emit empty bytecode");
+    assert!(
+        stdout_run.stderr.is_empty(),
+        "unexpected stderr: {}",
+        stderr_str(&stdout_run)
+    );
+    let stdout_text = stdout_str(&stdout_run);
+    assert!(stdout_text.contains("pragma solidity ^0.8.0;"));
+    assert!(
+        stdout_text
+            .contains("Runtime size: 0 bytes (0 executable, 0 instructions, 0 basic blocks)")
+    );
+
+    let out_run = run_in(
+        dir.path(),
+        &["emit", "--bytecode", "0x", "--out", "Empty.sol"],
+        &[],
+    );
+    assert_success(&out_run, "emit empty bytecode --out");
+    let written = std::fs::read(dir.path().join("Empty.sol")).expect("read empty out file");
+    assert_eq!(written, stdout_run.stdout);
+}
+
+#[test]
+fn emit_handles_broken_pipe() {
+    let dir = TempDir::new("emit-pipe");
+    let output =
+        run_with_closed_stdout_reader(dir.path(), &["emit", "--bytecode", SAMPLE_BYTECODE_HEX]);
+    assert_success(&output, "emit broken pipe");
+    assert!(
+        output.stderr.is_empty(),
+        "unexpected stderr: {}",
+        stderr_str(&output)
+    );
 }
 
 #[test]
@@ -325,6 +449,7 @@ fn stats_default_json_and_summary() {
     let empty_run = run_in(dir.path(), &["stats", "--db", empty_db_arg], &[]);
     assert_success(&empty_run, "stats empty default JSON");
     assert!(empty_db.exists());
+    assert!(empty_db.parent().expect("db parent").is_dir());
     let empty_json: Value =
         serde_json::from_slice(&empty_run.stdout).expect("empty stats output is JSON");
     for field in [
@@ -418,4 +543,43 @@ fn stats_default_json_and_summary() {
     ] {
         assert_line(&empty_summary, &format!("{field}: 0"));
     }
+}
+
+#[test]
+fn stats_handles_broken_pipe() {
+    let dir = TempDir::new("stats-pipe");
+    let db_path = dir.path().join("atlas.db");
+    let db_arg = db_path.to_str().expect("utf-8 db path");
+
+    let default_json = run_with_closed_stdout_reader(dir.path(), &["stats", "--db", db_arg]);
+    assert_success(&default_json, "stats broken pipe default JSON");
+    assert!(
+        default_json.stderr.is_empty(),
+        "unexpected stderr: {}",
+        stderr_str(&default_json)
+    );
+
+    let summary =
+        run_with_closed_stdout_reader(dir.path(), &["stats", "--db", db_arg, "--summary"]);
+    assert_success(&summary, "stats broken pipe summary");
+    assert!(
+        summary.stderr.is_empty(),
+        "unexpected stderr: {}",
+        stderr_str(&summary)
+    );
+}
+
+#[test]
+fn stats_parent_path_is_file_errors_clearly() {
+    let dir = TempDir::new("stats-parent-file");
+    let parent_file = dir.path().join("not_a_directory");
+    std::fs::write(&parent_file, b"x").expect("create parent file");
+    let db_path = parent_file.join("atlas.db");
+    let db_arg = db_path.to_str().expect("utf-8 db path");
+    let output = run_in(dir.path(), &["stats", "--db", db_arg], &[]);
+    let stderr = assert_failure(&output, "stats parent path is file");
+    assert!(
+        stderr.contains("failed to create dir"),
+        "unexpected stderr: {stderr}"
+    );
 }

@@ -75,6 +75,9 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 fn write_output_file(path: &Path, content: &str) -> Result<()> {
+    if path.is_dir() {
+        bail!("--out path {} is an existing directory", path.display());
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
