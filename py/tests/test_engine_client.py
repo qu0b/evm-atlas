@@ -204,6 +204,18 @@ def test_exit_1_with_garbage_stdout_is_fatal(fake):
     assert exc.value.exit_code == 1
 
 
+def test_unicode_line_separators_stay_inside_one_record(fake):
+    res = fake("unicode").analyze([BYTECODE, "0x00"])
+    assert len(res.contracts) == 2
+    assert res.contracts[1].extra["skeleton"] == "line\u2028sep\u2029para\u0085next \u00e9"
+
+
+def test_record_missing_required_field_is_protocol_error(fake):
+    with pytest.raises(EngineProtocolError, match="selector") as exc:
+        fake("missing_field").analyze(BYTECODE)
+    assert (exc.value.code, exc.value.exit_code) == ("invalid_record", 0)
+
+
 def test_missing_summary_is_truncated_even_on_exit_0(fake):
     with pytest.raises(EngineProtocolError) as exc:
         fake("truncated").analyze(BYTECODE)

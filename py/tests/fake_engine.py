@@ -15,7 +15,10 @@ import time
 
 
 def emit(**record):
-    sys.stdout.write(json.dumps(record) + "\n")
+    # Raw UTF-8 like serde_json: U+2028, U+2029, and U+0085 stay unescaped inside strings.
+    sys.stdout.flush()
+    sys.stdout.buffer.write((json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def header(command, version=1):
@@ -33,8 +36,11 @@ def summary(items, ok, errors, exit_code):
     return exit_code
 
 
-def contract(index, raw):
-    emit(
+def contract(index, raw, scenario):
+    extra = {}
+    if scenario == "unicode":
+        extra["skeleton"] = "line\u2028sep\u2029para\u0085next \u00e9"
+    record = dict(
         type="contract",
         index=index,
         codehash="0x" + hashlib.sha256(raw).hexdigest(),
@@ -50,7 +56,11 @@ def contract(index, raw):
         has_fallback_or_receive=False,
         proxy={"kind": "none", "static_target": None},
         metadata=None,
+        **extra,
     )
+    if scenario == "missing_field":
+        del record["functions"][0]["selector"]
+    emit(**record)
 
 
 def main(argv):
@@ -108,7 +118,7 @@ def main(argv):
             emit(type="error", index=index, code="invalid_hex", message=f"bad hex at {index}")
             errors += 1
             continue
-        contract(index, raw)
+        contract(index, raw, scenario)
     exit_code = 3 if errors else 0
     if scenario == "truncated":
         return exit_code

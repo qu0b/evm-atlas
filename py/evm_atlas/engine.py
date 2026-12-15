@@ -212,7 +212,9 @@ def resolve_binary(*, env: Mapping[str, str] | None = None, repo_root: Path | No
 
 def _parse_stream(stdout: str, stderr: str, exit_code: int) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for lineno, line in enumerate(stdout.splitlines(), 1):
+    # Split on "\n" only: `str.splitlines()` also splits on U+2028, U+2029, and U+0085, which
+    # serde_json writes unescaped inside strings.
+    for lineno, line in enumerate(stdout.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -302,14 +304,24 @@ class Engine:
             raise ValueError("each bytecode must be a non-empty single-line hex string")
         stdin = "".join(f"{code}\n" for code in lines)
         exit_code, records, stderr = self._run(args, stdin=stdin, timeout=timeout)
+        try:
+            contracts = tuple(
+                ContractSummary.from_json(r) for r in records if r["type"] == "contract"
+            )
+            errors = tuple(ItemError.from_json(r) for r in records if r["type"] == "error")
+        except (KeyError, TypeError, AttributeError) as e:
+            raise EngineProtocolError(
+                f"malformed record: {type(e).__name__}: {e}",
+                code="invalid_record",
+                exit_code=exit_code,
+                stderr=stderr,
+            ) from e
         result = EngineResult(
             header=records[0],
             summary=records[-1],
             exit_code=exit_code,
-            contracts=tuple(
-                ContractSummary.from_json(r) for r in records if r["type"] == "contract"
-            ),
-            errors=tuple(ItemError.from_json(r) for r in records if r["type"] == "error"),
+            contracts=contracts,
+            errors=errors,
             stderr=stderr,
         )
         if strict and exit_code == EXIT_ITEM_ERRORS:
