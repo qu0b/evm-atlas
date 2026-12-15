@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_CALL_STRING: usize = 8;
 pub(super) const MAX_MEM_RETS: usize = 4;
+/// Bound the per-state constant-memory map so malformed bytecode cannot grow it to all 16 KiB offsets.
+pub(super) const MAX_CONST_MEM_ENTRIES: usize = 512;
 
 /// Abstract value tracked on the operand stack and constant-offset static memory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,6 +53,10 @@ impl AbsVal {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CfaContextKey {
     pub(super) block_pc: usize,
+    /// Whether every path represented by this state already enforced `CALLVALUE == 0`.
+    /// Kept in the key so guarded and unguarded paths to the same block are never merged
+    /// (which would otherwise let a guarded path mask an unguarded one and misclassify a block).
+    pub(super) callvalue_guarded: bool,
     /// Active return-PC `JUMPDEST` constants currently on the operand stack (top-most first).
     pub(super) call_string: Vec<usize>,
     /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
@@ -136,6 +142,7 @@ pub(super) fn build_context_key(
 
     CfaContextKey {
         block_pc,
+        callvalue_guarded: state.callvalue_guarded,
         call_string,
         mem_rets,
     }

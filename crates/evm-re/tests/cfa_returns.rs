@@ -498,3 +498,698 @@ fn malformed_and_truncated_bytecode_never_panics() {
         }
     }
 }
+
+#[test]
+fn nested_internal_helper_calls_unwind_return_stack() {
+    let mut a = Asm::new();
+    a.push1_label("ret_a");
+    a.push1_label("helper_a");
+    a.op(0x56); // JUMP
+
+    // helper_a calls helper_b, then its continuation returns to ret_a.
+    let helper_a_pc = a.here();
+    a.label("helper_a");
+    a.op(0x5b);
+    a.push1_label("ret_b");
+    a.push1_label("helper_b");
+    a.op(0x56);
+
+    let ret_b_pc = a.here();
+    a.label("ret_b");
+    a.op(0x5b);
+    a.op(0x56); // dynamic JUMP back to ret_a
+
+    // helper_b calls helper_c, then its continuation returns to ret_b.
+    let helper_b_pc = a.here();
+    a.label("helper_b");
+    a.op(0x5b);
+    a.push1_label("ret_c");
+    a.push1_label("helper_c");
+    a.op(0x56);
+
+    let ret_c_pc = a.here();
+    a.label("ret_c");
+    a.op(0x5b);
+    a.op(0x56); // dynamic JUMP back to ret_b
+
+    // helper_c returns to ret_c.
+    let helper_c_pc = a.here();
+    a.label("helper_c");
+    a.op(0x5b);
+    a.op(0x56); // dynamic JUMP back to ret_c
+
+    // ret_a emits a log so we can assert the final unwound state is correct.
+    let ret_a_pc = a.here();
+    a.label("ret_a");
+    a.op(0x5b);
+    a.push32(&word(0x5a));
+    a.push0();
+    a.push0();
+    let log_pc = a.here();
+    a.op(0xa1);
+    a.op(0x00);
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+    let edges = &cfa.resolved_dynamic_edges;
+    assert!(
+        edges
+            .get(&helper_c_pc)
+            .is_some_and(|targets| targets.contains(&ret_c_pc)),
+        "helper_c should return to ret_c"
+    );
+    assert!(
+        edges
+            .get(&ret_c_pc)
+            .is_some_and(|targets| targets.contains(&ret_b_pc)),
+        "ret_c should return to ret_b"
+    );
+    assert!(
+        edges
+            .get(&ret_b_pc)
+            .is_some_and(|targets| targets.contains(&ret_a_pc)),
+        "ret_b should return to ret_a"
+    );
+    assert_eq!(
+        cfa.resolved_log_topics,
+        vec![ResolvedLogTopic {
+            topic0: word_hex(0x5a),
+            log_arity: 1,
+            pc: log_pc,
+        }]
+    );
+
+    let (blocks, unresolved) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 1_024);
+    assert!(!unresolved);
+    for pc in [
+        helper_a_pc,
+        helper_b_pc,
+        helper_c_pc,
+        ret_a_pc,
+        ret_b_pc,
+        ret_c_pc,
+    ] {
+        assert!(
+            blocks.contains(&pc),
+            "missing block {pc:#x} in reachability"
+        );
+    }
+}
+
+#[test]
+fn shared_callvalue_helper_returns_guarded_states_to_all_callers() {
+    let mut a = Asm::new();
+    a.push1_label("ret1");
+    a.push1_label("helper");
+    a.op(0x56);
+
+    let ret1_pc = a.here();
+    a.label("ret1");
+    a.op(0x5b);
+    a.push1_label("ret2");
+    a.push1_label("helper");
+    a.op(0x56);
+
+    let ret2_pc = a.here();
+    a.label("ret2");
+    a.op(0x5b);
+    a.op(0x00);
+
+    let helper_pc = a.here();
+    a.label("helper");
+    a.op(0x5b);
+    a.op(0x34); // CALLVALUE
+    a.op(0x15); // ISZERO
+    a.push1_label("ok");
+    a.op(0x57); // JUMPI
+    let revert_pc = a.here();
+    a.label("revert");
+    a.op(0x5b);
+    a.push0();
+    a.push0();
+    a.op(0xfd); // REVERT
+    let ok_pc = a.here();
+    a.label("ok");
+    a.op(0x5b);
+    a.op(0x56); // dynamic return to ret1 or ret2
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+    assert!(cfa.callvalue_guarded_blocks.contains(&ok_pc));
+    assert!(cfa.callvalue_guarded_blocks.contains(&ret1_pc));
+    assert!(cfa.callvalue_guarded_blocks.contains(&ret2_pc));
+    assert!(!cfa.callvalue_guarded_blocks.contains(&0));
+    assert!(!cfa.callvalue_guarded_blocks.contains(&helper_pc));
+    assert!(!cfa.callvalue_guarded_blocks.contains(&revert_pc));
+
+    let targets = cfa
+        .resolved_dynamic_edges
+        .get(&ok_pc)
+        .expect("shared helper return should have resolved edges");
+    assert!(targets.contains(&ret1_pc));
+    assert!(targets.contains(&ret2_pc));
+    assert_eq!(targets.len(), 2);
+}
+
+#[test]
+fn guarded_loop_does_not_mask_later_unguarded_reach() {
+    let mut a = Asm::new();
+    a.op(0x34); // CALLVALUE
+    a.op(0x15); // ISZERO
+    a.push1_label("guarded");
+    a.op(0x57); // JUMPI
+
+    // Unguarded path takes a longer static-jump chain to `shared`.
+    a.push1_label("u1");
+    a.op(0x56);
+    for i in 1..=5 {
+        let label = format!("u{i}");
+        a.label(&label);
+        a.op(0x5b);
+        let next = format!("u{}", i + 1);
+        a.push1_label(&next);
+        a.op(0x56);
+    }
+    a.label("u6");
+    a.op(0x5b);
+    a.push1_label("shared");
+    a.op(0x56);
+
+    let guarded_pc = a.here();
+    a.label("guarded");
+    a.op(0x5b);
+    a.push1_label("shared");
+    a.op(0x56);
+
+    // `shared` is first reached guarded, loops on itself three times (filling the
+    // per-context visit cap), then the longer unguarded path arrives with the same
+    // stack shape. The unguarded path must still win the guard intersection.
+    let shared_pc = a.here();
+    a.label("shared");
+    a.op(0x5b);
+    a.op(0x42); // TIMESTAMP (unknown condition)
+    a.push1_label("shared");
+    a.op(0x57); // JUMPI true -> shared, false -> STOP
+    a.op(0x00);
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+    assert!(cfa.callvalue_guarded_blocks.contains(&guarded_pc));
+    assert!(
+        !cfa.callvalue_guarded_blocks.contains(&shared_pc),
+        "unguarded path must clear the earlier guarded reach even after visit-cap saturation"
+    );
+}
+
+#[test]
+fn eq_callvalue_zero_guard_propagates_in_both_operand_orders() {
+    for callvalue_first in [true, false] {
+        let mut a = Asm::new();
+        if callvalue_first {
+            a.op(0x34); // CALLVALUE
+            a.push0();
+        } else {
+            a.push0();
+            a.op(0x34); // CALLVALUE
+        }
+        a.op(0x14); // EQ(CALLVALUE, 0)
+        a.push1_label("ok");
+        a.op(0x57); // JUMPI
+        let revert_pc = a.here();
+        a.label("revert");
+        a.op(0x5b);
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        let ok_pc = a.here();
+        a.label("ok");
+        a.op(0x5b);
+        a.op(0x00);
+        let code = a.finish();
+
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+        assert!(cfa.callvalue_guarded_blocks.contains(&ok_pc));
+        assert!(!cfa.callvalue_guarded_blocks.contains(&revert_pc));
+        assert!(!cfa.callvalue_guarded_blocks.contains(&0));
+    }
+}
+
+#[test]
+fn push_widths_and_dup_swap_depths_preserve_operands() {
+    // PUSH1..PUSH32 + DUP1/POP before a dynamic JUMP must preserve the target exactly.
+    for width in 1usize..=32 {
+        let target = width + 4;
+        let be = (target as u64).to_be_bytes();
+        let copy = be.len().min(width);
+        let mut imm = vec![0u8; width];
+        imm[width - copy..].copy_from_slice(&be[be.len() - copy..]);
+
+        let mut code = vec![0x5f + width as u8]; // PUSH1=0x60 .. PUSH32=0x7f
+        code.extend_from_slice(&imm);
+        code.extend_from_slice(&[0x80, 0x50, 0x56, 0x5b, 0x00]); // DUP1; POP; JUMP; JUMPDEST; STOP
+        assert_eq!(code.len(), target + 2);
+        assert_eq!(code[target], 0x5b);
+
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+        assert!(
+            cfa.resolved_dynamic_edges
+                .get(&0)
+                .is_some_and(|targets| targets.contains(&target)),
+            "PUSH{width} dynamic JUMP should resolve to {target:#x}"
+        );
+    }
+
+    // PUSH0 followed by DUP1/POP/JUMP resolves to JUMPDEST at PC 0.
+    let code = [0x5b, 0x5f, 0x80, 0x50, 0x56];
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(
+        cfa.resolved_dynamic_edges
+            .get(&0)
+            .is_some_and(|targets| targets.contains(&0)),
+        "PUSH0 should resolve to JUMPDEST at PC 0"
+    );
+
+    // POP removes exactly the top operand before a dynamic JUMP.
+    let mut a = Asm::new();
+    a.push1_label("target");
+    a.push1(0x11);
+    a.op(0x50); // POP
+    a.op(0x56); // JUMP
+    let target_pc = a.here();
+    a.label("target");
+    a.op(0x5b);
+    a.op(0x00);
+    let code = a.finish();
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(
+        cfa.resolved_dynamic_edges
+            .get(&0)
+            .is_some_and(|targets| targets.contains(&target_pc))
+    );
+
+    // DUP1..DUP16 copy the operand at the exact requested depth.
+    for depth in 1usize..=16 {
+        let mut a = Asm::new();
+        a.push1_label("target");
+        for _ in 0..depth - 1 {
+            a.push1(0x00);
+        }
+        a.op(0x7f + depth as u8); // DUP1=0x80
+        a.op(0x56);
+        let target_pc = a.here();
+        a.label("target");
+        a.op(0x5b);
+        a.op(0x00);
+        let code = a.finish();
+
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+        assert!(
+            cfa.resolved_dynamic_edges
+                .get(&0)
+                .is_some_and(|targets| targets.contains(&target_pc)),
+            "DUP{depth} should copy the target at depth {depth} to the top"
+        );
+    }
+
+    // SWAP1..SWAP16 swap the top operand with the exact requested depth.
+    for depth in 1usize..=16 {
+        let mut a = Asm::new();
+        a.push1_label("target");
+        for _ in 0..depth {
+            a.push1(0x00);
+        }
+        a.op(0x8f + depth as u8); // SWAP1=0x90
+        a.op(0x56);
+        let target_pc = a.here();
+        a.label("target");
+        a.op(0x5b);
+        a.op(0x00);
+        let code = a.finish();
+
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+        assert!(
+            cfa.resolved_dynamic_edges
+                .get(&0)
+                .is_some_and(|targets| targets.contains(&target_pc)),
+            "SWAP{depth} should move the target at depth {depth} to the top"
+        );
+    }
+}
+
+#[test]
+fn constant_condition_jumpi_folds_taken_and_untaken_branches() {
+    // PUSH0; ISZERO -> constant 1, so the JUMPI target is always taken and the
+    // fallthrough block is unreachable.
+    let mut a = Asm::new();
+    a.push0();
+    a.op(0x15); // ISZERO -> 1
+    a.push1_label("taken");
+    a.op(0x57); // JUMPI
+    let fallthrough_pc = a.here();
+    a.label("fallthrough");
+    a.op(0x5b);
+    a.push32(&word(0xba));
+    a.push0();
+    a.push0();
+    a.op(0xa1);
+    a.op(0x00);
+    let taken_pc = a.here();
+    a.label("taken");
+    a.op(0x5b);
+    a.push32(&word(0xab));
+    a.push0();
+    a.push0();
+    let log_pc = a.here();
+    a.op(0xa1);
+    a.op(0x00);
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+    assert_eq!(cfa.resolved_log_topics.len(), 1);
+    assert_eq!(cfa.resolved_log_topics[0].topic0, word_hex(0xab));
+    assert_eq!(cfa.resolved_log_topics[0].pc, log_pc);
+    let (blocks, _) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 1_024);
+    assert!(blocks.contains(&taken_pc));
+    assert!(!blocks.contains(&fallthrough_pc));
+}
+
+#[test]
+fn halting_opcodes_have_no_successors() {
+    for halt in [0x00u8, 0xf3, 0xfd, 0xfe, 0xff] {
+        let code = [halt, 0x5b, 0x00];
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+
+        assert_eq!(cfa.states_explored, 1, "halt opcode {halt:#x}");
+        assert!(cfa.resolved_dynamic_edges.is_empty());
+        let (blocks, unresolved) =
+            CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 128);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks.contains(&0));
+        assert!(!unresolved);
+    }
+}
+
+#[test]
+fn empty_cfg_unreachable_entry_and_invalid_target_are_safe() {
+    let insns = disassemble(&[]);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[0, 1]);
+    assert_eq!(cfa.states_explored, 0);
+    assert!(!cfa.hit_state_cap);
+    assert!(cfa.resolved_dynamic_edges.is_empty());
+    assert!(cfa.callvalue_guarded_blocks.is_empty());
+    assert!(cfa.resolved_log_topics.is_empty());
+    let (blocks, unresolved) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 128);
+    assert!(blocks.is_empty());
+    assert!(!unresolved);
+
+    // Valid blocks exist only at PC 0 and PC 2; mid-block/nonexistent entries are unreachable.
+    let code = [0x5b, 0x00, 0x5b, 0x00];
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    for entry in [1usize, 3, 0xff] {
+        let (blocks, unresolved) =
+            CfaResult::reachable_from_context_sensitive(&insns, &cfg, entry, 128);
+        assert!(blocks.is_empty(), "entry {entry:#x} should not be a block");
+        assert!(!unresolved);
+    }
+
+    // Constant target that is not a JUMPDEST must not resolve or create an edge.
+    let code = [0x60, 0xff, 0x56, 0x5b, 0x00];
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(cfa.resolved_dynamic_edges.is_empty());
+    assert_eq!(cfa.states_explored, 1);
+    let (blocks, unresolved) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 128);
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks.contains(&0));
+    assert!(unresolved);
+}
+
+#[test]
+fn stack_underflow_before_jump_is_bounded_and_unresolved() {
+    let cases: [&[u8]; 5] = [
+        &[0x56],                   // JUMP with empty stack
+        &[0x90, 0x56],             // SWAP1 underflow, then JUMP
+        &[0x8f, 0x90, 0x56],       // SWAP16 underflow, then JUMP
+        &[0x80, 0x50, 0x56],       // DUP1/POP underflow, then JUMP
+        &[0x60, 0x05, 0x50, 0x56], // PUSH1/POP, then JUMP with empty stack
+    ];
+    for code in cases {
+        let insns = disassemble(code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let cfa = run_rc_cfa(&insns, &cfg, &[]);
+        assert!(cfa.states_explored <= 4);
+        assert!(cfa.resolved_dynamic_edges.is_empty());
+        let (blocks, unresolved) =
+            CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 128);
+        assert!(unresolved, "underflowed JUMP must be reported unresolved");
+        assert!(blocks.contains(&0));
+        assert_eq!(blocks.len(), 1);
+    }
+}
+
+#[test]
+fn stack_overflow_flood_is_capped_and_jump_still_resolves() {
+    let mut code = vec![0x5f; 1_100]; // 1,100 PUSH0 values
+    let target = 1_100 + 3 + 1 + 1 + 1;
+    let be = (target as u16).to_be_bytes();
+    code.extend_from_slice(&[0x61, be[0], be[1], 0x80, 0x50, 0x56, 0x5b, 0x00]);
+    assert_eq!(code[target], 0x5b);
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(!cfa.hit_state_cap);
+    assert!(
+        cfa.resolved_dynamic_edges
+            .get(&0)
+            .is_some_and(|targets| targets.contains(&target))
+    );
+    assert_eq!(cfa.states_explored, 2);
+
+    let (blocks, unresolved) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 128);
+    assert!(!unresolved);
+    assert!(blocks.contains(&0));
+    assert!(blocks.contains(&target));
+    assert_eq!(blocks.len(), 2);
+}
+
+#[test]
+fn self_looping_jumpdest_and_recursive_helper_cycle_terminate() {
+    // Static self-loop at a JUMPDEST must stop at the per-context visit cap.
+    let code = [0x5b, 0x60, 0x00, 0x56];
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(!cfa.hit_state_cap);
+    assert!(cfa.states_explored > 0 && cfa.states_explored <= 64);
+
+    // Recursive helper: one branch tail-recurses with the same return PC on the
+    // stack, the other falls through to a dynamic return. Unique call_string dedup
+    // keeps the recursive context key stable so exploration terminates.
+    let mut a = Asm::new();
+    a.push1_label("ret");
+    a.push1_label("helper");
+    a.op(0x56);
+    let ret_pc = a.here();
+    a.label("ret");
+    a.op(0x5b);
+    a.op(0x00);
+    let helper_pc = a.here();
+    a.label("helper");
+    a.op(0x5b);
+    a.op(0x42); // TIMESTAMP (unknown condition)
+    a.push1_label("helper");
+    a.op(0x57); // JUMPI true -> recursive call, false -> dynamic return bridge
+    let bridge_pc = a.here();
+    a.op(0x56); // dynamic JUMP to ret_pc
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(!cfa.hit_state_cap);
+    assert!(cfa.states_explored <= 64);
+    assert!(
+        cfa.resolved_dynamic_edges
+            .get(&bridge_pc)
+            .is_some_and(|targets| targets.contains(&ret_pc))
+    );
+    let (blocks, unresolved) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 1_024);
+    assert!(!unresolved);
+    assert!(blocks.contains(&ret_pc));
+    assert!(blocks.contains(&helper_pc));
+    assert!(blocks.contains(&bridge_pc));
+}
+
+#[test]
+fn twenty_four_kilobyte_jump_flood_is_bounded() {
+    let blocks = 4_914usize;
+    let mut code = Vec::with_capacity(blocks * 5 + 2);
+    for i in 0..blocks {
+        let target = (i + 1) * 5;
+        code.extend_from_slice(&[
+            0x5b,
+            0x61,
+            (target >> 8) as u8,
+            target as u8,
+            0x56, // JUMPDEST; PUSH2 target; JUMP
+        ]);
+    }
+    code.extend_from_slice(&[0x5b, 0x00]);
+    assert!(code.len() <= 24 * 1024);
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(!cfa.hit_state_cap);
+    assert!(cfa.states_explored > 4_000);
+    assert!(cfa.states_explored <= 24_000);
+
+    let (reachable, unresolved) =
+        CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 2_048);
+    assert!(!unresolved);
+    assert!(reachable.len() <= 2_048);
+    assert!(reachable.contains(&0));
+}
+
+#[test]
+fn context_fanout_hits_state_cap_cleanly() {
+    // Nine 3-way diamonds: each path pushes a distinct valid JUMPDEST constant so
+    // call-string contexts multiply (3^9 combinations) and exhaust the 24k state cap.
+    let levels = 9usize;
+    let mut a = Asm::new();
+    for i in 0..levels {
+        let cur = format!("cur{i}");
+        a.label(&cur);
+        a.op(0x5b); // JUMPDEST
+        a.op(0x42); // TIMESTAMP (unknown condition)
+        a.push1_label(&format!("t0_{i}"));
+        a.op(0x57); // JUMPI
+
+        // Second condition block (fallthrough after first JUMPI).
+        a.op(0x42);
+        a.push1_label(&format!("t1_{i}"));
+        a.op(0x57);
+
+        let join = if i + 1 < levels {
+            format!("cur{}", i + 1)
+        } else {
+            "done".to_string()
+        };
+
+        // Third outcome (fallthrough after second JUMPI).
+        let t2 = format!("t2_{i}");
+        a.label(&t2);
+        a.op(0x5b);
+        a.push1_label(&t2);
+        a.push1_label(&join);
+        a.op(0x56);
+
+        for prefix in ["t0", "t1"] {
+            let label = format!("{prefix}_{i}");
+            a.label(&label);
+            a.op(0x5b);
+            a.push1_label(&label);
+            a.push1_label(&join);
+            a.op(0x56);
+        }
+    }
+    a.label("done");
+    a.op(0x5b);
+    a.op(0x00);
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let cfa = run_rc_cfa(&insns, &cfg, &[]);
+    assert!(cfa.hit_state_cap, "fanout should reach the 24k state cap");
+    assert_eq!(cfa.states_explored, 24_000);
+}
+
+#[test]
+fn repeated_runs_are_deterministic() {
+    let mut a = Asm::new();
+    a.op(0x34); // CALLVALUE
+    a.op(0x15); // ISZERO
+    a.push1_label("guard_ok");
+    a.op(0x57);
+    let revert_pc = a.here();
+    a.label("revert");
+    a.op(0x5b);
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+
+    let guard_ok_pc = a.here();
+    a.label("guard_ok");
+    a.op(0x5b);
+    for arity in 1u8..=4 {
+        for extra in 0..(arity - 1) {
+            a.push1(0x40 + extra);
+        }
+        a.push32(&word(0x30 + arity));
+        a.push1_label(&format!("log{arity}"));
+        a.op(0x56);
+        let log_label = format!("log{arity}");
+        a.label(&log_label);
+        a.op(0x5b);
+        a.push0();
+        a.push0();
+        a.op(0xa0 + arity);
+    }
+    a.op(0x00);
+    let code = a.finish();
+
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let baseline = run_rc_cfa(&insns, &cfg, &[guard_ok_pc, revert_pc]);
+    let baseline_reach =
+        CfaResult::reachable_from_context_sensitive(&insns, &cfg, guard_ok_pc, 1_024);
+
+    for _ in 0..8 {
+        let again = run_rc_cfa(&insns, &cfg, &[guard_ok_pc, revert_pc]);
+        assert_eq!(
+            again.resolved_dynamic_edges,
+            baseline.resolved_dynamic_edges
+        );
+        assert_eq!(
+            again.callvalue_guarded_blocks,
+            baseline.callvalue_guarded_blocks
+        );
+        assert_eq!(again.resolved_log_topics, baseline.resolved_log_topics);
+        assert_eq!(again.states_explored, baseline.states_explored);
+        assert_eq!(again.hit_state_cap, baseline.hit_state_cap);
+        let reach = CfaResult::reachable_from_context_sensitive(&insns, &cfg, guard_ok_pc, 1_024);
+        assert_eq!(reach, baseline_reach);
+    }
+}

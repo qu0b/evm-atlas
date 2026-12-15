@@ -1,4 +1,4 @@
-use super::domain::{AbsState, AbsVal, ResolvedLogTopic, is_likely_bitmask};
+use super::domain::{AbsState, AbsVal, MAX_CONST_MEM_ENTRIES, ResolvedLogTopic, is_likely_bitmask};
 use crate::disasm::Instruction;
 use std::collections::BTreeSet;
 
@@ -87,7 +87,10 @@ pub(super) fn step_insn(
             let off = state.stack.pop().unwrap_or(AbsVal::Top);
             let val = state.stack.pop().unwrap_or(AbsVal::Top);
             if let Some(o) = off.as_u64() {
-                if o <= 0x4000 {
+                if o <= 0x4000
+                    && (state.const_mem.contains_key(&o)
+                        || state.const_mem.len() < MAX_CONST_MEM_ENTRIES)
+                {
                     state.const_mem.insert(o, val);
                 }
             } else {

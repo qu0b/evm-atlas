@@ -79,22 +79,25 @@ impl CfaResult {
                     }
                 }
                 0x57 => {
-                    let true_pc = jump_target_val
+                    let resolved_true = jump_target_val
                         .as_ref()
                         .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
-                        .or_else(|| {
-                            blk.edges
-                                .iter()
-                                .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-                                .map(|e| e.target_pc)
-                        });
+                        .filter(|pc| cfg.valid_jumpdests.contains(pc));
+                    let true_pc = resolved_true.or_else(|| {
+                        blk.edges
+                            .iter()
+                            .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+                            .map(|e| e.target_pc)
+                    });
                     let false_pc = blk
                         .edges
                         .iter()
                         .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
                         .map(|e| e.target_pc);
                     let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_u64);
+                    if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(0) {
+                        has_unresolved_dyn = true;
+                    }
                     if const_cond != Some(0)
                         && let Some(tpc) = true_pc
                     {
