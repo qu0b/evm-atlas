@@ -314,6 +314,9 @@ pub fn fingerprint_from_versions<'a>(versions: impl IntoIterator<Item = (&'a str
 
     let mut canonical = String::new();
     for (name, version) in parts {
+        // Length-prefix names so arbitrary pass ids cannot collide by embedding separators.
+        canonical.push_str(&name.len().to_string());
+        canonical.push(':');
         canonical.push_str(&name);
         canonical.push('@');
         canonical.push_str(&version.to_string());
@@ -584,5 +587,304 @@ mod tests {
         assert_eq!(analysis.engine.crate_version, env!("CARGO_PKG_VERSION"));
         let order = Pipeline::standard().order();
         assert_eq!(order, vec!["dispatch", "proxy", "symbolic"]);
+    }
+
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                let mut perm = Vec::with_capacity(items.len());
+                perm.push(head.clone());
+                perm.append(&mut tail);
+                out.push(perm);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn topological_order_is_invariant_across_all_input_permutations() {
+        let specs: &[(&'static str, &'static [&'static str])] = &[
+            ("a", &[]),
+            ("b", &["a"]),
+            ("c", &["a"]),
+            ("d", &["b", "c"]),
+            ("e", &["a", "c"]),
+        ];
+        let expected = vec!["a", "b", "c", "d", "e"];
+        for perm in permutations(specs) {
+            let passes = perm
+                .iter()
+                .map(|(id, deps)| pass(id, deps))
+                .collect::<Vec<_>>();
+            let pipeline = Pipeline::new(passes).unwrap();
+            assert_eq!(pipeline.order(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_self_and_multi_node_cycles() {
+        assert!(matches!(
+            Pipeline::new(vec![pass("a", &["a"])]),
+            Err(PipelineError::Cycle)
+        ));
+        assert!(matches!(
+            Pipeline::new(vec![
+                pass("a", &["c"]),
+                pass("b", &["a"]),
+                pass("c", &["b"]),
+            ]),
+            Err(PipelineError::Cycle)
+        ));
+    }
+
+    #[test]
+    fn duplicate_dependencies_are_deduped_and_do_not_fake_a_cycle() {
+        let pipeline = Pipeline::new(vec![pass("a", &[]), pass("b", &["a", "a", "a"])]).unwrap();
+        assert_eq!(pipeline.order(), vec!["a", "b"]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum FailureMode {
+        Error,
+        Panic,
+    }
+
+    struct CorruptingFailurePass {
+        id: &'static str,
+        deps: &'static [&'static str],
+        mode: FailureMode,
+    }
+
+    impl Pass for CorruptingFailurePass {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn requires(&self) -> &'static [&'static str] {
+            self.deps
+        }
+
+        fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
+            cx.analysis.codehash = "0xdeadbeef".to_string();
+            cx.analysis.raw_len = 9999;
+            cx.analysis.exec_len = 8888;
+            cx.analysis.instruction_count = 777;
+            cx.analysis.block_count = 666;
+            cx.analysis.valid_jumpdest_count = 555;
+            cx.analysis.dynamic_jump_block_count = 444;
+            cx.analysis.engine.crate_version = "corrupted-version".to_string();
+            cx.analysis.engine.fingerprint = "0000000000000000".to_string();
+            cx.analysis.metadata = Some(crate::metadata::ContractMetadata {
+                offset: 1,
+                tail_len: 2,
+                compiler: Some("bogus".to_string()),
+                compiler_version: None,
+                ipfs_hex: None,
+                swarm_hex: None,
+                experimental: true,
+                keys: vec!["bogus".to_string()],
+            });
+            cx.analysis.proxy.kind = crate::proxy::ProxyKind::CustomDelegatecallProxy;
+            cx.analysis.proxy.static_target =
+                Some("0x0000000000000000000000000000000000000001".to_string());
+            cx.analysis.proxy.has_delegatecall = true;
+            cx.analysis.dispatch.has_fallback_or_receive = true;
+            cx.analysis.dispatch.dispatcher_blocks.push(123);
+            cx.analysis.symbolic.external_call_count = 42;
+            cx.analysis.symbolic.selfdestruct_count = 7;
+            cx.analysis
+                .sections
+                .insert("corrupt".to_string(), Section::new(1, &"bad").unwrap());
+            cx.analysis.diagnostics.push(Diagnostic::new(
+                self.id,
+                DiagnosticKind::ExplorationCap,
+                "should be rolled back",
+            ));
+            match self.mode {
+                FailureMode::Error => Err(PassError::new("deliberate corruption error")),
+                FailureMode::Panic => panic!("deliberate corruption panic"),
+            }
+        }
+    }
+
+    struct RecordingPass {
+        id: &'static str,
+        deps: &'static [&'static str],
+        ran: &'static std::sync::atomic::AtomicBool,
+        section: &'static str,
+    }
+
+    impl Pass for RecordingPass {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn requires(&self) -> &'static [&'static str] {
+            self.deps
+        }
+
+        fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
+            self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            cx.set_section(self.section, 1, &"ok")?;
+            Ok(())
+        }
+    }
+
+    fn assert_failure_rollback(mode: FailureMode) {
+        let (raw, insns, cfg, analysis) = test_cx();
+        let original = analysis.clone();
+        let mut cx = Cx::new(&raw, &raw, &insns, &cfg, analysis);
+
+        let direct_ran = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let transitive_ran = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+        let independent_ran = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+
+        let (expected_msg, diag_kind) = match mode {
+            FailureMode::Error => ("deliberate corruption error", DiagnosticKind::Error),
+            FailureMode::Panic => ("deliberate corruption panic", DiagnosticKind::Panic),
+        };
+        let pipeline = Pipeline::new(vec![
+            Box::new(CorruptingFailurePass {
+                id: "root_fail",
+                deps: &[],
+                mode,
+            }),
+            Box::new(RecordingPass {
+                id: "direct",
+                deps: &["root_fail"],
+                ran: direct_ran,
+                section: "direct",
+            }),
+            Box::new(RecordingPass {
+                id: "transitive",
+                deps: &["direct"],
+                ran: transitive_ran,
+                section: "transitive",
+            }),
+            Box::new(RecordingPass {
+                id: "independent",
+                deps: &[],
+                ran: independent_ran,
+                section: "independent",
+            }),
+        ])
+        .unwrap();
+        assert_eq!(
+            pipeline.order(),
+            vec!["independent", "root_fail", "direct", "transitive"]
+        );
+
+        pipeline.run(&mut cx);
+
+        // Only the independent pass may have mutated output.
+        assert!(independent_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!direct_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!transitive_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            cx.analysis
+                .sections
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["independent"]
+        );
+
+        let mut expected = original;
+        expected.diagnostics.push(Diagnostic::new(
+            "root_fail",
+            diag_kind,
+            format!("pass panicked: {expected_msg}"),
+        ));
+        // Error diagnostics carry the raw message; panic diagnostics are prefixed.
+        if matches!(diag_kind, DiagnosticKind::Error) {
+            expected.diagnostics[0].message = expected_msg.to_string();
+        }
+        expected.diagnostics.push(Diagnostic::new(
+            "direct",
+            DiagnosticKind::SkippedDependency,
+            "skipped: dependency `root_fail` did not complete",
+        ));
+        expected.diagnostics.push(Diagnostic::new(
+            "transitive",
+            DiagnosticKind::SkippedDependency,
+            "skipped: dependency `direct` did not complete",
+        ));
+        expected
+            .sections
+            .insert("independent".to_string(), Section::new(1, &"ok").unwrap());
+
+        assert_eq!(
+            serde_json::to_value(&cx.analysis).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn error_rolls_back_all_core_and_section_mutations_and_skips_transitive_dependents() {
+        assert_failure_rollback(FailureMode::Error);
+    }
+
+    #[test]
+    fn panic_rolls_back_all_core_and_section_mutations_and_skips_transitive_dependents() {
+        assert_failure_rollback(FailureMode::Panic);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_pass_list_and_has_no_separator_collisions() {
+        let base = fingerprint_from_versions([("alpha", 1), ("beta", 2)]);
+        let added = fingerprint_from_versions([("alpha", 1), ("beta", 2), ("gamma", 1)]);
+        let removed = fingerprint_from_versions([("alpha", 1)]);
+        assert_ne!(base, added);
+        assert_ne!(base, removed);
+        assert_eq!(
+            added,
+            fingerprint_from_versions([("gamma", 1), ("beta", 2), ("alpha", 1)])
+        );
+        assert_eq!(
+            added,
+            fingerprint_from_versions([("alpha", 1), ("beta", 2), ("alpha", 1), ("gamma", 1)])
+        );
+        // Names containing separators must not collide with multiple shorter names.
+        assert_ne!(
+            fingerprint_from_versions([("a@1;b", 1)]),
+            fingerprint_from_versions([("a", 1), ("b", 1)])
+        );
+    }
+
+    #[test]
+    fn engine_fingerprint_covers_registry_entries_and_idioms() {
+        let mut parts: Vec<(String, u32)> = crate::passes::all()
+            .iter()
+            .map(|entry| (format!("pass:{}", entry.id), entry.version))
+            .collect();
+        parts.push(("idioms".to_string(), IDIOM_CATALOG_VERSION));
+        let expected = fingerprint_from_versions(
+            parts
+                .iter()
+                .map(|(name, version)| (name.as_str(), *version)),
+        );
+        assert_eq!(engine_fingerprint(), expected);
+
+        let ids = crate::passes::all()
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "registry ids sorted");
+        let mut bumped = parts.clone();
+        bumped[0].1 += 1;
+        assert_ne!(
+            engine_fingerprint(),
+            fingerprint_from_versions(
+                bumped
+                    .iter()
+                    .map(|(name, version)| (name.as_str(), *version))
+            )
+        );
     }
 }

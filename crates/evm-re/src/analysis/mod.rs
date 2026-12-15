@@ -29,7 +29,7 @@ pub enum SchemaError {
     /// The document is not valid JSON or does not match the expected shape.
     Json(String),
     /// The document was produced by a newer engine schema than this crate supports.
-    TooNew { found: u32, supported: u32 },
+    TooNew { found: u64, supported: u32 },
     /// The document carries an unsupported (for example, zero) schema version.
     UnsupportedVersion { found: u32 },
     /// The `analysis_version` field has an invalid JSON type or value.
@@ -224,42 +224,49 @@ struct ContractAnalysisWire {
     diagnostics: Vec<Diagnostic>,
 }
 
-fn version_from_value(value: &Value) -> Result<u32, SchemaError> {
+fn version_from_value(value: &Value) -> Result<u64, SchemaError> {
     let Some(raw) = value.get("analysis_version") else {
-        return Ok(LEGACY_ANALYSIS_VERSION);
+        return Ok(u64::from(LEGACY_ANALYSIS_VERSION));
     };
     let Some(n) = raw.as_u64() else {
         return Err(SchemaError::InvalidVersion(
             "expected a non-negative integer".to_string(),
         ));
     };
-    u32::try_from(n).map_err(|_| SchemaError::TooNew {
-        found: u32::MAX,
-        supported: ANALYSIS_VERSION,
-    })
+    Ok(n)
 }
 
 impl TryFrom<Value> for ContractAnalysis {
     type Error = SchemaError;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        let found = version_from_value(&value)?;
-        if found > ANALYSIS_VERSION {
+        let raw_version = version_from_value(&value)?;
+        if raw_version > u64::from(ANALYSIS_VERSION) {
             return Err(SchemaError::TooNew {
-                found,
+                found: raw_version,
                 supported: ANALYSIS_VERSION,
             });
         }
-        if found == 0 {
-            return Err(SchemaError::UnsupportedVersion { found });
+        if raw_version == 0 {
+            return Err(SchemaError::UnsupportedVersion { found: 0 });
         }
+        let found = raw_version as u32;
+        let engine_present = value.get("engine").is_some();
 
         let wire: ContractAnalysisWire = serde_json::from_value(value)?;
-        let engine = if found == ANALYSIS_VERSION {
-            wire.engine.unwrap_or_else(EngineStamp::current)
-        } else {
+        let engine = match (found, wire.engine) {
+            (ANALYSIS_VERSION, Some(engine)) => engine,
+            // An explicit `engine: null` is tolerated for v2 and re-stamped as current.
+            (ANALYSIS_VERSION, None) if engine_present => EngineStamp::current(),
+            // A v2 document with no `engine` field is truncated/malformed; refuse to
+            // silently re-attribute it to the running engine.
+            (ANALYSIS_VERSION, None) => {
+                return Err(SchemaError::Json(
+                    "missing `engine` field for analysis_version 2".to_string(),
+                ));
+            }
             // Forward migration v1 -> v2: stamp the current engine; preserve all v1 fields.
-            EngineStamp::current()
+            _ => EngineStamp::current(),
         };
 
         Ok(ContractAnalysis {
@@ -435,6 +442,89 @@ mod tests {
             ContractAnalysis::from_json("{not json"),
             Err(SchemaError::Json(_))
         ));
+    }
+
+    #[test]
+    fn rejects_every_non_integer_version_json_type() {
+        let original: Value = serde_json::from_str(FROZEN_V1).unwrap();
+        for bad in [
+            json!(-1),
+            json!(-1.0),
+            json!(1.5),
+            json!("2"),
+            json!(true),
+            json!(false),
+            json!(null),
+            json!([2]),
+            json!({"version": 2}),
+        ] {
+            let mut value = original.clone();
+            value["analysis_version"] = bad.clone();
+            let json = serde_json::to_string(&value).unwrap();
+            let err = match ContractAnalysis::from_json(&json) {
+                Ok(_) => panic!("expected invalid version for {bad}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, SchemaError::InvalidVersion(_)),
+                "expected InvalidVersion for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_newer_versions_even_beyond_u32() {
+        let original: Value = serde_json::from_str(FROZEN_V1).unwrap();
+        for newer in [3u64, 99, u64::from(u32::MAX) + 1, u64::MAX] {
+            let mut value = original.clone();
+            value["analysis_version"] = json!(newer);
+            let err =
+                ContractAnalysis::from_json(&serde_json::to_string(&value).unwrap()).unwrap_err();
+            assert_eq!(
+                err,
+                SchemaError::TooNew {
+                    found: newer,
+                    supported: ANALYSIS_VERSION
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn v2_engine_null_deserializes_cleanly_but_missing_engine_is_rejected() {
+        let mut value: Value = serde_json::from_str(FROZEN_V1).unwrap();
+        value["analysis_version"] = json!(2);
+        value["engine"] = Value::Null;
+        let json = serde_json::to_string(&value).unwrap();
+
+        let from_json = ContractAnalysis::from_json(&json).expect("v2 engine null must parse");
+        assert_eq!(from_json.analysis_version, ANALYSIS_VERSION);
+        assert_eq!(from_json.engine, EngineStamp::current());
+
+        let via_serde: ContractAnalysis =
+            serde_json::from_str(&json).expect("generic serde also tolerates engine null");
+        assert_eq!(via_serde.engine, EngineStamp::current());
+
+        let mut truncated = value;
+        truncated.as_object_mut().unwrap().remove("engine");
+        let err = ContractAnalysis::from_json(&truncated.to_string()).unwrap_err();
+        assert!(matches!(err, SchemaError::Json(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn explicit_v1_version_migrates_and_empty_extensions_are_omitted() {
+        let mut value: Value = serde_json::from_str(FROZEN_V1).unwrap();
+        value["analysis_version"] = json!(1);
+        let migrated = ContractAnalysis::from_json(&value.to_string()).unwrap();
+        assert_eq!(migrated.analysis_version, ANALYSIS_VERSION);
+        assert_eq!(migrated.engine, EngineStamp::current());
+        assert!(migrated.sections.is_empty());
+        assert!(migrated.diagnostics.is_empty());
+
+        let encoded: Value = serde_json::from_str(&migrated.to_json().unwrap()).unwrap();
+        assert_eq!(encoded["analysis_version"], json!(2));
+        assert!(encoded.get("sections").is_none());
+        assert!(encoded.get("diagnostics").is_none());
     }
 
     #[test]
