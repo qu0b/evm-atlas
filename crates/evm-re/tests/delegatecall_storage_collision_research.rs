@@ -349,6 +349,11 @@ fn merge_access(a: &StorageAccessKind, b: &StorageAccessKind) -> StorageAccessKi
     }
 }
 
+const MAX_EXPR_DEPTH: usize = 64;
+const MAX_EXPR_NODES: usize = 256;
+const MAX_SIM_STACK: usize = 1_024;
+const MAX_SIM_MEMORY_WORDS: usize = 1_024;
+
 #[derive(Debug, Clone)]
 enum Expr {
     Word(Word),
@@ -365,6 +370,8 @@ enum Expr {
         op: &'static str,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
+        depth: u8,
+        nodes: u16,
     },
     Unknown,
 }
@@ -450,6 +457,10 @@ impl<'a> Simulator<'a> {
         let mut mem: BTreeMap<u64, Expr> = BTreeMap::new();
 
         for insn in &insns[block.insn_start..block.insn_end] {
+            if stack.len() > MAX_SIM_STACK {
+                let excess = stack.len() - MAX_SIM_STACK;
+                stack.drain(..excess);
+            }
             let byte = insn.opcode.byte;
             match byte {
                 0x5f => stack.push(Expr::Word(word_zero())),
@@ -485,6 +496,9 @@ impl<'a> Simulator<'a> {
                     if let Expr::Word(off_word) = off
                         && let Some(offset) = word_to_u64(&off_word)
                     {
+                        if mem.len() >= MAX_SIM_MEMORY_WORDS && !mem.contains_key(&offset) {
+                            mem.clear();
+                        }
                         mem.insert(offset, value);
                     }
                 }
@@ -510,15 +524,7 @@ impl<'a> Simulator<'a> {
                         _ => None,
                     };
                     if off_u64 == Some(0) && size_u64 == Some(0x40) {
-                        let base_at_20 = match mem.get(&0x20) {
-                            Some(Expr::Word(w)) => Some(*w),
-                            _ => None,
-                        };
-                        let base_at_00 = match mem.get(&0x0) {
-                            Some(Expr::Word(w)) => Some(*w),
-                            _ => None,
-                        };
-                        if let Some(base) = base_at_20.or(base_at_00) {
+                        if let Some(base) = resolve_mapping_base(mem.get(&0x0), mem.get(&0x20)) {
                             stack.push(Expr::Mapping { base });
                         } else {
                             stack.push(Expr::Unknown);
@@ -703,11 +709,81 @@ impl<'a> Simulator<'a> {
     }
 }
 
+fn expr_metrics(expr: &Expr) -> (usize, usize) {
+    match expr {
+        Expr::Bin { depth, nodes, .. } => (usize::from(*nodes), usize::from(*depth)),
+        _ => (1, 1),
+    }
+}
+
 fn make_bin(op: &'static str, lhs: Expr, rhs: Expr) -> Expr {
+    let (left_nodes, left_depth) = expr_metrics(&lhs);
+    let (right_nodes, right_depth) = expr_metrics(&rhs);
+    let nodes = left_nodes.saturating_add(right_nodes).saturating_add(1);
+    let depth = left_depth.max(right_depth).saturating_add(1);
+    if nodes > MAX_EXPR_NODES || depth > MAX_EXPR_DEPTH {
+        return Expr::Unknown;
+    }
     Expr::Bin {
         op,
         lhs: Box::new(lhs),
         rhs: Box::new(rhs),
+        depth: depth as u8,
+        nodes: nodes as u16,
+    }
+}
+
+fn word_slot_score(word: &Word) -> u8 {
+    if reserved_name_for_word(word).is_some() {
+        return 4;
+    }
+    let (kind, _) = classify_constant_slot(word);
+    if kind == SlotKind::Namespaced {
+        return 4;
+    }
+    // Full-width keccak-derived diamond storage slots have non-zero leading bytes.
+    if word[..12].iter().any(|b| *b != 0) {
+        return 3;
+    }
+    // Small sequential variable slots fit in a u64.
+    if word[..24].iter().all(|b| *b == 0) {
+        return 2;
+    }
+    // 20-byte address-like constants look more like mapping keys than slots.
+    1
+}
+
+fn as_word(expr: Option<&Expr>) -> Option<Word> {
+    match expr {
+        Some(Expr::Word(word)) => Some(*word),
+        _ => None,
+    }
+}
+
+fn resolve_mapping_base(at_00: Option<&Expr>, at_20: Option<&Expr>) -> Option<Word> {
+    // Nested mappings: the inner keccak result carries the original root slot.
+    for expr in [at_00, at_20].into_iter().flatten() {
+        match expr {
+            Expr::Mapping { base } | Expr::DynamicArray { base } => return Some(*base),
+            _ => {}
+        }
+    }
+    match (as_word(at_00), as_word(at_20)) {
+        (Some(word_00), Some(word_20)) => {
+            // Both halves are compile-time constants. Solidity lays out
+            // keccak256(key || slot) and Vyper lays out keccak256(slot || key),
+            // so rank slot-like words and default to Solidity on a tie.
+            if word_slot_score(&word_00) > word_slot_score(&word_20) {
+                Some(word_00)
+            } else {
+                Some(word_20)
+            }
+        }
+        // Vyper order: slot at 0x00, dynamic key at 0x20.
+        (Some(word_00), None) => Some(word_00),
+        // Solidity order: dynamic key at 0x00, slot at 0x20.
+        (None, Some(word_20)) => Some(word_20),
+        (None, None) => None,
     }
 }
 
@@ -742,7 +818,7 @@ fn collect_pack_hints(
         } => {
             loaded_ids.insert(*id);
         }
-        Expr::Bin { op, lhs, rhs } => {
+        Expr::Bin { op, lhs, rhs, .. } => {
             if *op == "AND" {
                 match (lhs.as_ref(), rhs.as_ref()) {
                     (Expr::Word(wa), Expr::Word(_)) => {
@@ -931,6 +1007,40 @@ fn parse_slot_u64(slot: &str) -> Option<u64> {
     u64::from_str_radix(&hex_part[48..], 16).ok()
 }
 
+fn is_impl_upgrade_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "eip1967_implementation" | "eip1822_proxiable" | "zeppelinos_implementation"
+    )
+}
+
+fn classify_reserved_write(actor: &str, slot: &SlotSummary) -> (Severity, &'static str, String) {
+    let reserved = slot.reserved_name.as_deref().unwrap_or("reserved_proxy");
+    // An implementation may legitimately write the implementation/proxiable slot
+    // from a dispatcher entry (UUPS upgradeTo/upgradeToAndCall), but only when the
+    // selector is guarded by onlyOwner/_authorizeUpgrade. Admin/beacon writes and
+    // unconditional writes remain critical privilege collisions.
+    if is_impl_upgrade_reserved_name(reserved) && !slot.selectors.is_empty() {
+        (
+            Severity::Warning,
+            "uups_upgrade_slot_write",
+            format!(
+                "{actor} writes reserved proxy slot {reserved} via selector(s) {:?};                  UUPS self-upgrade is legitimate only when guarded by onlyOwner/_authorizeUpgrade",
+                slot.selectors
+            ),
+        )
+    } else {
+        (
+            Severity::Critical,
+            "reserved_slot_write",
+            format!(
+                "{actor} {} writes reserved proxy slot {reserved}",
+                format_access(&slot.access)
+            ),
+        )
+    }
+}
+
 fn analyze_proxy_collision(
     proxy_bytecode: &[u8],
     implementation_bytecode: &[u8],
@@ -943,17 +1053,13 @@ fn analyze_proxy_collision(
 
     for slot in &implementation.slots {
         if slot.kind == SlotKind::Reserved && is_write(&slot.access) {
-            let reserved = slot.reserved_name.as_deref().unwrap_or("reserved_proxy");
             let proxy_slot = proxy_map.get(slot.slot.as_str()).copied();
+            let (severity, code, message) = classify_reserved_write("implementation", slot);
             findings.push(make_finding(
-                Severity::Critical,
-                "reserved_slot_write",
+                severity,
+                code,
                 &slot.slot,
-                format!(
-                    "implementation {} writes reserved proxy slot {}",
-                    format_access(&slot.access),
-                    reserved
-                ),
+                message,
                 ("proxy", proxy_slot),
                 Some(("implementation", Some(slot))),
             ));
@@ -1017,15 +1123,16 @@ fn analyze_upgrade(v1_bytecode: &[u8], v2_bytecode: &[u8]) -> DiagnosticReport {
     let v2_map = layout_map(&v2);
     let mut findings = Vec::new();
 
-    // Reserved-slot writes added by v2 are always a critical finding.
+    // Reserved-slot writes added by v2: UUPS upgrade selectors are warnings that
+    // require authorization review; admin/beacon/unconditional writes are critical.
     for slot in &v2.slots {
         if slot.kind == SlotKind::Reserved && is_write(&slot.access) {
-            let reserved = slot.reserved_name.as_deref().unwrap_or("reserved_proxy");
+            let (severity, code, message) = classify_reserved_write("v2", slot);
             findings.push(make_finding(
-                Severity::Critical,
-                "reserved_slot_write",
+                severity,
+                code,
                 &slot.slot,
-                format!("v2 writes reserved proxy slot {}", reserved),
+                message,
                 ("v1", v1_map.get(slot.slot.as_str()).copied()),
                 Some(("v2", Some(slot))),
             ));
@@ -1326,6 +1433,23 @@ fn analyze_upgrade(v1_bytecode: &[u8], v2_bytecode: &[u8]) -> DiagnosticReport {
     )
 }
 
+fn is_shared_storage_namespace(left: &SlotSummary, right: &SlotSummary) -> bool {
+    if left.kind == SlotKind::Reserved || right.kind == SlotKind::Reserved {
+        return false;
+    }
+    if left.bit_masks != right.bit_masks || left.shifts != right.shifts {
+        return false;
+    }
+    if left.kind == SlotKind::Namespaced && right.kind == SlotKind::Namespaced {
+        return true;
+    }
+    // Diamond storage structs use a high keccak-derived slot that is not a small
+    // sequential variable index. Identical field masks indicate intentional sharing.
+    left.kind == right.kind
+        && parse_slot_u64(&left.slot).is_none()
+        && parse_slot_u64(&right.slot).is_none()
+}
+
 fn analyze_diamond_collision(facet_bytecodes: &[Vec<u8>]) -> DiagnosticReport {
     let layouts: Vec<RecoveredLayout> = facet_bytecodes
         .iter()
@@ -1345,25 +1469,55 @@ fn analyze_diamond_collision(facet_bytecodes: &[Vec<u8>]) -> DiagnosticReport {
                     continue;
                 };
                 let writes = is_write(&left_slot.access) || is_write(&right_slot.access);
-                let (severity, code) = if writes {
-                    (Severity::Critical, "facet_slot_collision")
+                let (severity, code, message) = if is_shared_storage_namespace(
+                    left_slot, right_slot,
+                ) {
+                    (
+                        Severity::Info,
+                        "facet_shared_namespace",
+                        format!(
+                            "facet {}-{} intentionally share {} namespace/high-slot storage with identical field layout ({} vs {})",
+                            i,
+                            j,
+                            left_slot.kind.as_str(),
+                            format_access(&left_slot.access),
+                            format_access(&right_slot.access)
+                        ),
+                    )
+                } else if writes {
+                    (
+                        Severity::Critical,
+                        "facet_slot_collision",
+                        format!(
+                            "write facet {}-{} collision: {} ({}) vs {} ({})",
+                            i,
+                            j,
+                            left_slot.kind.as_str(),
+                            format_access(&left_slot.access),
+                            right_slot.kind.as_str(),
+                            format_access(&right_slot.access)
+                        ),
+                    )
                 } else {
-                    (Severity::Warning, "facet_slot_collision_readonly")
+                    (
+                        Severity::Warning,
+                        "facet_slot_collision_readonly",
+                        format!(
+                            "read-only facet {}-{} collision: {} ({}) vs {} ({})",
+                            i,
+                            j,
+                            left_slot.kind.as_str(),
+                            format_access(&left_slot.access),
+                            right_slot.kind.as_str(),
+                            format_access(&right_slot.access)
+                        ),
+                    )
                 };
                 findings.push(make_finding(
                     severity,
                     code,
                     &left_slot.slot,
-                    format!(
-                        "{} facet {}-{} collision: {} ({}) vs {} ({})",
-                        if writes { "write" } else { "read-only" },
-                        i,
-                        j,
-                        left_slot.kind.as_str(),
-                        format_access(&left_slot.access),
-                        right_slot.kind.as_str(),
-                        format_access(&right_slot.access)
-                    ),
+                    message,
                     (&left_label, Some(left_slot)),
                     Some((&right_label, Some(right_slot))),
                 ));
@@ -1434,6 +1588,96 @@ fn emit_mapping_access(base: u64, write: bool) -> Vec<u8> {
     code
 }
 
+fn emit_dynamic_mapping_access(base: u64, write: bool, vyper_order: bool) -> Vec<u8> {
+    let key = join_bytes([push_u64(0), vec![0x35]]);
+    let mut code = if vyper_order {
+        // Vyper: keccak256(slot || key); slot lives at memory[0x00], key at [0x20].
+        join_bytes([
+            push_u64(base),
+            push_u64(0),
+            vec![0x52],
+            key,
+            push_u64(0x20),
+            vec![0x52],
+            push_u64(0x40),
+            push_u64(0),
+            vec![0x20],
+        ])
+    } else {
+        // Solidity: keccak256(key || slot); key lives at memory[0x00], slot at [0x20].
+        join_bytes([
+            key,
+            push_u64(0),
+            vec![0x52],
+            push_u64(base),
+            push_u64(0x20),
+            vec![0x52],
+            push_u64(0x40),
+            push_u64(0),
+            vec![0x20],
+        ])
+    };
+    if write {
+        code.extend_from_slice(&join_bytes([push_u64(1), vec![0x90], vec![0x55]]));
+    } else {
+        code.extend_from_slice(&[0x54, 0x50]);
+    }
+    code
+}
+
+fn emit_vyper_mapping_constant_key(base: u64, key: &Word, write: bool) -> Vec<u8> {
+    let mut code = join_bytes([
+        // Vyper order with a compile-time constant key: slot at 0x00, key at 0x20.
+        push_u64(base),
+        push_u64(0),
+        vec![0x52],
+        push_word(key),
+        push_u64(0x20),
+        vec![0x52],
+        push_u64(0x40),
+        push_u64(0),
+        vec![0x20],
+    ]);
+    if write {
+        code.extend_from_slice(&join_bytes([push_u64(1), vec![0x90], vec![0x55]]));
+    } else {
+        code.extend_from_slice(&[0x54, 0x50]);
+    }
+    code
+}
+
+fn emit_nested_mapping_access(base: u64, write: bool) -> Vec<u8> {
+    let mut code = join_bytes([
+        // Inner mapping: keccak256(key1 || base).
+        push_u64(0),
+        vec![0x35],
+        push_u64(0),
+        vec![0x52],
+        push_u64(base),
+        push_u64(0x20),
+        vec![0x52],
+        push_u64(0x40),
+        push_u64(0),
+        vec![0x20],
+        // Outer mapping: keccak256(key2 || inner), where inner is at memory[0x20].
+        push_u64(1),
+        vec![0x35],
+        push_u64(0),
+        vec![0x52],
+        push_u64(0x20),
+        vec![0x52],
+        push_u64(0x40),
+        push_u64(0),
+        vec![0x20],
+    ]);
+    if write {
+        code.extend_from_slice(&join_bytes([push_u64(1), vec![0x90], vec![0x55]]));
+    } else {
+        code.extend_from_slice(&[0x54, 0x50]);
+    }
+    code
+}
+
 fn emit_dynamic_array_access(base: u64) -> Vec<u8> {
     join_bytes([
         emit_sload(base),
@@ -1455,6 +1699,30 @@ fn emit_packed_sstore(mask: u64, shift: u8, slot: u64) -> Vec<u8> {
         push_u64(u64::from(shift)),
         vec![0x1b],
         push_u64(slot),
+        vec![0x55],
+    ])
+}
+
+fn emit_packed_sstore_word_mask(mask: &Word, shift: u8, slot: u64) -> Vec<u8> {
+    join_bytes([
+        push_u64(0x05),
+        push_word(mask),
+        vec![0x16],
+        push_u64(u64::from(shift)),
+        vec![0x1b],
+        push_u64(slot),
+        vec![0x55],
+    ])
+}
+
+fn emit_word_packed_sstore(slot: &Word, mask: &Word, shift: u8) -> Vec<u8> {
+    join_bytes([
+        push_u64(0x05),
+        push_word(mask),
+        vec![0x16],
+        push_u64(u64::from(shift)),
+        vec![0x1b],
+        push_word(slot),
         vec![0x55],
     ])
 }
@@ -1987,4 +2255,347 @@ fn reserved_slot_proxy_write_overlap_with_implementation_is_readonly_warning() {
         .expect("readonly overlap finding");
     assert_eq!(finding.severity, Severity::Warning);
     assert_eq!(finding.code, "proxy_slot_collision_readonly");
+}
+#[test]
+fn reserved_constants_match_eip_definitions() {
+    let one = word_from_u64(1);
+    let impl_slot = word_from_hex(EIP1967_IMPL_SLOT_HEX);
+    let admin_slot = word_from_hex(EIP1967_ADMIN_SLOT_HEX);
+    let beacon_slot = word_from_hex(EIP1967_BEACON_SLOT_HEX);
+    let eip1822_slot = word_from_hex(EIP1822_PROXIABLE_SLOT_HEX);
+    let zos_impl_slot = word_from_hex(ZEPPELINOS_IMPL_SLOT_HEX);
+    let zos_admin_slot = word_from_hex(ZEPPELINOS_ADMIN_SLOT_HEX);
+
+    assert_eq!(
+        word_to_hex(&impl_slot),
+        "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+    );
+    assert_eq!(
+        word_to_hex(&admin_slot),
+        "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103"
+    );
+    assert_eq!(
+        word_to_hex(&beacon_slot),
+        "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
+    );
+    assert_eq!(
+        word_to_hex(&eip1822_slot),
+        "0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7"
+    );
+
+    assert_eq!(
+        impl_slot,
+        word_sub(&keccak256(b"eip1967.proxy.implementation"), &one)
+    );
+    assert_eq!(
+        admin_slot,
+        word_sub(&keccak256(b"eip1967.proxy.admin"), &one)
+    );
+    assert_eq!(
+        beacon_slot,
+        word_sub(&keccak256(b"eip1967.proxy.beacon"), &one)
+    );
+    assert_eq!(eip1822_slot, keccak256(b"PROXIABLE"));
+    assert_eq!(
+        zos_impl_slot,
+        keccak256(b"org.zeppelinos.proxy.implementation")
+    );
+    assert_eq!(zos_admin_slot, keccak256(b"org.zeppelinos.proxy.admin"));
+
+    let expected_names = [
+        (&impl_slot, "eip1967_implementation"),
+        (&admin_slot, "eip1967_admin"),
+        (&beacon_slot, "eip1967_beacon"),
+        (&eip1822_slot, "eip1822_proxiable"),
+        (&zos_impl_slot, "zeppelinos_implementation"),
+        (&zos_admin_slot, "zeppelinos_admin"),
+    ];
+    for (word, name) in expected_names {
+        assert_eq!(reserved_name_for_word(word), Some(name));
+        let (kind, reserved) = classify_constant_slot(word);
+        assert_eq!(kind, SlotKind::Reserved);
+        assert_eq!(reserved.as_deref(), Some(name));
+    }
+}
+
+#[test]
+fn nested_mapping_collision_is_recovered_and_flagged() {
+    let nested = join_bytes([emit_nested_mapping_access(2, true), vec![0x00]]);
+    let layout = recover_storage_layout(&nested);
+    let slot = find_slot(&layout, &slot_key(2));
+    assert_eq!(slot.kind, SlotKind::Mapping);
+    assert_eq!(slot.access, StorageAccessKind::Write);
+    assert!(!slot.pcs.is_empty());
+
+    let scalar = join_bytes([emit_sstore(2), vec![0x00]]);
+    let report = analyze_proxy_collision(&nested, &scalar);
+    assert_eq!(report.verdict, Verdict::Critical);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "proxy_slot_collision" && f.slot == slot_key(2))
+        .expect("nested mapping collision");
+    assert_eq!(finding.severity, Severity::Critical);
+    assert!(finding.message.contains("mapping"));
+}
+
+#[test]
+fn upgrade_packed_address_to_full_word_is_critical() {
+    let address_mask = word_from_hex("ffffffffffffffffffffffffffffffffffffffff");
+    let v1 = join_bytes([
+        emit_packed_sstore_word_mask(&address_mask, 0, 0),
+        vec![0x00],
+    ]);
+    let v2 = join_bytes([emit_sstore(0), vec![0x00]]);
+    assert_eq!(
+        find_slot(&recover_storage_layout(&v1), &slot_key(0)).kind,
+        SlotKind::Packed
+    );
+    assert_eq!(
+        find_slot(&recover_storage_layout(&v2), &slot_key(0)).kind,
+        SlotKind::Scalar
+    );
+
+    let report = analyze_upgrade(&v1, &v2);
+    assert_eq!(report.verdict, Verdict::Critical);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "kind_mismatch" && f.slot == slot_key(0))
+        .expect("packed-to-full-word kind mismatch");
+    assert_eq!(finding.severity, Severity::Critical);
+    assert!(finding.message.contains("packed"));
+    assert!(finding.message.contains("scalar"));
+}
+
+#[test]
+fn upgrade_readonly_to_readwrite_promotion_is_info_and_safe() {
+    let v1 = join_bytes([emit_sload(0), vec![0x50, 0x00]]);
+    let v2 = join_bytes([emit_sload(0), emit_sstore(0), vec![0x50, 0x00]]);
+    let report = analyze_upgrade(&v1, &v2);
+    assert_eq!(report.verdict, Verdict::Safe);
+    assert!(report.findings.iter().all(|f| f.severity == Severity::Info));
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "access_mode_changed" && f.slot == slot_key(0))
+        .expect("access mode promotion");
+    assert_eq!(finding.severity, Severity::Info);
+    assert!(finding.message.contains("read"));
+    assert!(finding.message.contains("read/write"));
+}
+
+#[test]
+fn upgrade_gap_consumption_at_next_slot_is_safe() {
+    let v1 = join_bytes([emit_sstore(0), emit_sstore(1), emit_sstore(2), vec![0x00]]);
+    let v2 = join_bytes([
+        emit_sstore(0),
+        emit_sstore(1),
+        emit_sstore(2),
+        emit_sstore(3),
+        vec![0x00],
+    ]);
+    let report = analyze_upgrade(&v1, &v2);
+    assert_eq!(report.verdict, Verdict::Safe);
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.code, "appended_slot");
+    assert_eq!(finding.slot, slot_key(3));
+    assert_eq!(finding.severity, Severity::Info);
+}
+
+#[test]
+fn diamond_intentional_shared_namespace_vs_slot_zero_collision() {
+    let diamond_slot = keccak256(b"diamond.storage");
+    assert!(parse_slot_u64(&word_to_hex(&diamond_slot)).is_none());
+    let mask_a = word_from_hex("ffffffffffffffffffffffffffffffffffffffff");
+    let mask_b = word_from_hex("00ffffffffffffffffffffffffffffffffffffff");
+
+    let high_a = join_bytes([
+        emit_word_packed_sstore(&diamond_slot, &mask_a, 0),
+        vec![0x00],
+    ]);
+    let high_b = join_bytes([
+        emit_word_packed_sstore(&diamond_slot, &mask_a, 0),
+        vec![0x00],
+    ]);
+    let shared_high = analyze_diamond_collision(&[high_a, high_b]);
+    assert_eq!(shared_high.verdict, Verdict::Safe);
+    let shared_finding = shared_high
+        .findings
+        .iter()
+        .find(|f| f.code == "facet_shared_namespace" && f.slot == word_to_hex(&diamond_slot))
+        .expect("shared diamond storage struct is intentional");
+    assert_eq!(shared_finding.severity, Severity::Info);
+
+    let ns = erc7201_slot("example.storage.AppStorage");
+    let ns_a = join_bytes([emit_word_sstore(&ns), vec![0x00]]);
+    let ns_b = join_bytes([emit_word_sload(&ns), vec![0x50, 0x00]]);
+    let shared_ns = analyze_diamond_collision(&[ns_a, ns_b]);
+    assert_eq!(shared_ns.verdict, Verdict::Safe);
+    assert!(
+        shared_ns
+            .findings
+            .iter()
+            .any(|f| f.code == "facet_shared_namespace" && f.severity == Severity::Info)
+    );
+
+    let high_conflict_a = join_bytes([
+        emit_word_packed_sstore(&diamond_slot, &mask_a, 0),
+        vec![0x00],
+    ]);
+    let high_conflict_b = join_bytes([
+        emit_word_packed_sstore(&diamond_slot, &mask_b, 0),
+        vec![0x00],
+    ]);
+    let high_conflict = analyze_diamond_collision(&[high_conflict_a, high_conflict_b]);
+    assert_eq!(high_conflict.verdict, Verdict::Critical);
+    assert!(
+        high_conflict
+            .findings
+            .iter()
+            .any(|f| f.code == "facet_slot_collision")
+    );
+
+    let slot_zero_a = join_bytes([emit_sstore(0), vec![0x00]]);
+    let slot_zero_b = join_bytes([emit_sstore(0), vec![0x00]]);
+    let low_collision = analyze_diamond_collision(&[slot_zero_a, slot_zero_b]);
+    assert_eq!(low_collision.verdict, Verdict::Critical);
+    let low_finding = low_collision
+        .findings
+        .iter()
+        .find(|f| f.code == "facet_slot_collision" && f.slot == slot_key(0))
+        .expect("slot-0 collision between independent facets");
+    assert_eq!(low_finding.severity, Severity::Critical);
+}
+
+#[test]
+fn vyper_mapping_slot_order_collision_is_recovered_and_flagged() {
+    let key = word_from_hex("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+    let vyper = join_bytes([emit_vyper_mapping_constant_key(3, &key, true), vec![0x00]]);
+    let layout = recover_storage_layout(&vyper);
+    let slot = find_slot(&layout, &slot_key(3));
+    assert_eq!(slot.kind, SlotKind::Mapping);
+    assert_eq!(slot.access, StorageAccessKind::Write);
+    assert!(
+        layout.slots.iter().all(|s| s.slot != word_to_hex(&key)),
+        "constant mapping key must not be mistaken for the base slot"
+    );
+
+    let solidity_dynamic = emit_dynamic_mapping_access(4, false, false);
+    assert_eq!(
+        find_slot(&recover_storage_layout(&solidity_dynamic), &slot_key(4)).kind,
+        SlotKind::Mapping
+    );
+    let vyper_dynamic = emit_dynamic_mapping_access(5, false, true);
+    assert_eq!(
+        find_slot(&recover_storage_layout(&vyper_dynamic), &slot_key(5)).kind,
+        SlotKind::Mapping
+    );
+
+    let scalar_impl = join_bytes([emit_sstore(3), vec![0x00]]);
+    let report = analyze_proxy_collision(&vyper, &scalar_impl);
+    assert_eq!(report.verdict, Verdict::Critical);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "proxy_slot_collision" && f.slot == slot_key(3))
+    );
+}
+
+#[test]
+fn uups_upgrade_selector_is_warning_and_admin_or_nonreserved_collision_is_critical() {
+    let impl_slot = word_from_hex(EIP1967_IMPL_SLOT_HEX);
+    let admin_slot = word_from_hex(EIP1967_ADMIN_SLOT_HEX);
+
+    let uups_impl = selector_code([0x36, 0x5c, 0xf6, 0xd8], &emit_word_sstore(&impl_slot));
+    let uups_report = analyze_proxy_collision(&eip1967_proxy_code(), &uups_impl);
+    assert_eq!(uups_report.verdict, Verdict::Warning);
+    let uups_finding = uups_report
+        .findings
+        .iter()
+        .find(|f| f.code == "uups_upgrade_slot_write" && f.slot == word_to_hex(&impl_slot))
+        .expect("UUPS selector self-upgrade warning");
+    assert_eq!(uups_finding.severity, Severity::Warning);
+    assert!(uups_finding.message.contains("onlyOwner"));
+    assert!(uups_finding.message.contains("_authorizeUpgrade"));
+    assert!(
+        uups_finding
+            .right_selectors
+            .contains(&"0x365cf6d8".to_string())
+    );
+
+    let admin_impl = selector_code([0xaa, 0xbb, 0xcc, 0xdd], &emit_word_sstore(&admin_slot));
+    let admin_report = analyze_proxy_collision(&eip1967_proxy_code(), &admin_impl);
+    assert_eq!(admin_report.verdict, Verdict::Critical);
+    let admin_finding = admin_report
+        .findings
+        .iter()
+        .find(|f| f.code == "reserved_slot_write" && f.slot == word_to_hex(&admin_slot))
+        .expect("admin slot write is critical");
+    assert_eq!(admin_finding.severity, Severity::Critical);
+    assert!(admin_finding.message.contains("eip1967_admin"));
+    assert!(!admin_finding.right_selectors.is_empty());
+
+    let proxy_writes_low_slots = join_bytes([
+        emit_sstore(0),
+        emit_sstore(1),
+        emit_sstore(2),
+        vec![0x50, 0x00],
+    ]);
+    let impl_slot_two = join_bytes([emit_sstore(2), vec![0x00]]);
+    let collision_report = analyze_proxy_collision(&proxy_writes_low_slots, &impl_slot_two);
+    assert_eq!(collision_report.verdict, Verdict::Critical);
+    let collision = collision_report
+        .findings
+        .iter()
+        .find(|f| f.code == "proxy_slot_collision" && f.slot == slot_key(2))
+        .expect("proxy write to non-reserved slot collides with implementation");
+    assert_eq!(collision.severity, Severity::Critical);
+    assert!(!collision.left_pcs.is_empty());
+    assert!(!collision.right_pcs.is_empty());
+}
+
+#[test]
+fn large_diamond_and_max_size_adversarial_bytecode_are_bounded() {
+    let facets: Vec<Vec<u8>> = (0..50u64)
+        .map(|i| join_bytes([emit_sstore(i), vec![0x00]]))
+        .collect();
+    let report = analyze_diamond_collision(&facets);
+    assert_eq!(report.contracts.len(), 50);
+    assert_eq!(report.verdict, Verdict::Safe);
+    assert!(report.findings.is_empty());
+
+    let mut max_size = Vec::with_capacity(24 * 1024);
+    while max_size.len() < 24 * 1024 {
+        max_size.extend_from_slice(&[0x5f, 0x50]);
+    }
+    max_size.truncate(24 * 1024);
+    let layout = recover_storage_layout(&max_size);
+    assert!(layout.slots.is_empty());
+    let _ = analyze_proxy_collision(&max_size, &max_size);
+    let _ = analyze_upgrade(&max_size, &max_size);
+
+    let mut deep_value = vec![0x60, 0x01];
+    for _ in 0..6_000 {
+        deep_value.extend_from_slice(&[0x60, 0x01, 0x16]);
+    }
+    deep_value.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+    assert!(deep_value.len() <= 24 * 1024);
+    let deep_layout = recover_storage_layout(&deep_value);
+    assert_eq!(find_slot(&deep_layout, &slot_key(0)).kind, SlotKind::Packed);
+
+    // A symbolic slot expression is depth/node-capped and never misclassified.
+    let mut huge_slot = vec![0x60, 0x00, 0x35]; // CALLDATALOAD(0)
+    for _ in 0..6_000 {
+        huge_slot.extend_from_slice(&[0x60, 0x01, 0x01]);
+    }
+    huge_slot.extend_from_slice(&[0x54, 0x50, 0x00]);
+    assert!(huge_slot.len() <= 24 * 1024);
+    assert!(recover_storage_layout(&huge_slot).slots.is_empty());
+
+    let truncated_push32 = vec![0x7fu8; 24 * 1024];
+    let _ = recover_storage_layout(&truncated_push32);
+    let _ = analyze_diamond_collision(&[truncated_push32.clone(), truncated_push32]);
 }
