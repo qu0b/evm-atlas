@@ -20,10 +20,23 @@ pub enum SymExpr {
     SLoad(Box<SymExpr>),
     TLoad(Box<SymExpr>),
     MLoad(Box<SymExpr>),
-    Keccak256 { offset: Box<SymExpr>, size: Box<SymExpr> },
-    MappingSlot { base_slot: u64, key: Box<SymExpr> },
-    BinOp { op: &'static str, lhs: Box<SymExpr>, rhs: Box<SymExpr> },
-    UnaryOp { op: &'static str, arg: Box<SymExpr> },
+    Keccak256 {
+        offset: Box<SymExpr>,
+        size: Box<SymExpr>,
+    },
+    MappingSlot {
+        base_slot: u64,
+        key: Box<SymExpr>,
+    },
+    BinOp {
+        op: &'static str,
+        lhs: Box<SymExpr>,
+        rhs: Box<SymExpr>,
+    },
+    UnaryOp {
+        op: &'static str,
+        arg: Box<SymExpr>,
+    },
     StackInput(usize),
     Unknown(String),
 }
@@ -53,7 +66,11 @@ impl SymExpr {
             SymExpr::TLoad(slot) => format!("tload({})", slot.format_short()),
             SymExpr::MLoad(off) => format!("mload({})", off.format_short()),
             SymExpr::Keccak256 { offset, size } => {
-                format!("keccak256({}, {})", offset.format_short(), size.format_short())
+                format!(
+                    "keccak256({}, {})",
+                    offset.format_short(),
+                    size.format_short()
+                )
             }
             SymExpr::MappingSlot { base_slot, key } => {
                 format!("mapping[slot=0x{base_slot:x}][{}]", key.format_short())
@@ -135,7 +152,10 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     if let Some(v) = insn.imm_as_u64() {
                         stack.push(SymExpr::ConstU64(v));
                     } else {
-                        stack.push(SymExpr::Const(format!("0x{}", hex::encode(&insn.immediate))));
+                        stack.push(SymExpr::Const(format!(
+                            "0x{}",
+                            hex::encode(&insn.immediate)
+                        )));
                     }
                 }
                 // DUP1..DUP16
@@ -192,8 +212,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x35 => {
                     let off = pop(&mut stack, &mut next_input);
                     if let Some(v) = off.as_u64()
-                        && v >= 4
-                        && v <= 4096
+                        && (4..=4096).contains(&v)
                     {
                         calldata_offsets.insert(v);
                     }

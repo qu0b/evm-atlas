@@ -53,7 +53,9 @@ pub fn decode_hex_bytecode(input: &str) -> Result<Vec<u8>, hex::FromHexError> {
 }
 
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
-pub fn analyze_bytecode(raw_bytecode: &[u8]) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
+pub fn analyze_bytecode(
+    raw_bytecode: &[u8],
+) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
     let codehash = keccak256_hex(raw_bytecode);
     let (exec_slice, metadata) = strip_metadata(raw_bytecode);
     let insns = disassemble(exec_slice);

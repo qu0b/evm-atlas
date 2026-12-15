@@ -73,10 +73,9 @@ def bootstrap_from_sourcify(
 
                 if data is not None:
                     stats["sourcify_found"] += 1
-                    runtime_hex = (
-                        (data.get("runtimeBytecode") or {}).get("onchainBytecode")
-                        or (data.get("runtimeBytecode") or {}).get("recompiledBytecode")
-                    )
+                    runtime_hex = (data.get("runtimeBytecode") or {}).get("onchainBytecode") or (
+                        data.get("runtimeBytecode") or {}
+                    ).get("recompiledBytecode")
 
                 if (not runtime_hex or runtime_hex == "0x") and rpc is not None:
                     runtime_hex = rpc.get_code(addr)
@@ -149,7 +148,9 @@ def bootstrap_from_sourcify(
     try:
         cur = conn.cursor()
         for addr, gt in ground_truth_by_addr.items():
-            row = cur.execute("SELECT codehash FROM addresses WHERE address = ?", (addr,)).fetchone()
+            row = cur.execute(
+                "SELECT codehash FROM addresses WHERE address = ?", (addr,)
+            ).fetchone()
             if not row:
                 continue
             codehash = row[0]

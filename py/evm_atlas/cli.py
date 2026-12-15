@@ -22,8 +22,12 @@ def main() -> None:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_rpc = sub.add_parser("rpc-check", help="Check connectivity to the configured Ethereum RPC endpoint")
-    p_rpc.add_argument("--rpc", default=None, help="RPC URL (defaults to ETH_RPC_URL or http://127.0.0.1:8545)")
+    p_rpc = sub.add_parser(
+        "rpc-check", help="Check connectivity to the configured Ethereum RPC endpoint"
+    )
+    p_rpc.add_argument(
+        "--rpc", default=None, help="RPC URL (defaults to ETH_RPC_URL or http://127.0.0.1:8545)"
+    )
 
     p_boot = sub.add_parser(
         "bootstrap-sourcify",
@@ -93,7 +97,9 @@ def main() -> None:
 
     if args.cmd == "rpc-check":
         with ArchiveRpcClient(url=args.rpc) as rpc:
-            print(f"Connected to {rpc.url} | chain_id={rpc.chain_id()} | head_block={rpc.block_number()}")
+            print(
+                f"Connected to {rpc.url} | chain_id={rpc.chain_id()} | head_block={rpc.block_number()}"
+            )
         return
 
     if args.cmd == "bootstrap-sourcify":
@@ -118,13 +124,23 @@ def main() -> None:
         if not rows:
             print("No top-level deployments found in range.")
             return
-        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tmp:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".jsonl", delete=False, encoding="utf-8"
+        ) as tmp:
             for row in rows:
                 tmp.write(json.dumps(row) + "\n")
             tmp_path = Path(tmp.name)
         try:
             subprocess.run(
-                [str(cli_bin), "ingest-jsonl", str(tmp_path), "--db", str(args.db), "--source", "rpc_sync"],
+                [
+                    str(cli_bin),
+                    "ingest-jsonl",
+                    str(tmp_path),
+                    "--db",
+                    str(args.db),
+                    "--source",
+                    "rpc_sync",
+                ],
                 check=True,
             )
         finally:
@@ -148,9 +164,7 @@ def main() -> None:
             f"  Events    : P={e['precision']:.4f}  R={e['recall']:.4f}  F1={e['f1']:.4f} "
             f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
         )
-        print(
-            f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})"
-        )
+        print(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
         for c in report["per_contract"]:
             if c["missed_selectors"] or c["extra_selectors"]:
                 print(
@@ -158,9 +172,13 @@ def main() -> None:
                     f" tp={c['tp_selectors']}/{c['gt_selectors']}"
                 )
                 if c["missed_selectors"]:
-                    print(f"    missed ({len(c['missed_selectors'])}): {', '.join(c['missed_selectors'][:6])}")
+                    print(
+                        f"    missed ({len(c['missed_selectors'])}): {', '.join(c['missed_selectors'][:6])}"
+                    )
                 if c["extra_selectors"]:
-                    print(f"    extra  ({len(c['extra_selectors'])}): {', '.join(c['extra_selectors'][:6])}")
+                    print(
+                        f"    extra  ({len(c['extra_selectors'])}): {', '.join(c['extra_selectors'][:6])}"
+                    )
         return
 
     if args.cmd == "llm-status":
@@ -215,7 +233,9 @@ def main() -> None:
             print("No failing contracts to diagnose!")
             return
         for r in rows:
-            print(f"\n=== Diagnosis: {r['contract_name']} ({r['codehash'][:14]}) [{r['elapsed_ms']}ms] ===")
+            print(
+                f"\n=== Diagnosis: {r['contract_name']} ({r['codehash'][:14]}) [{r['elapsed_ms']}ms] ==="
+            )
             print(r["content"])
 
 

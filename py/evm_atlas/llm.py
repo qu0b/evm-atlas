@@ -129,9 +129,7 @@ async def _chat_complete(
     base_url = cfg["base_url"] or DEFAULT_OPENAI_BASE_URL
     model = cfg["model"]
     if not model:
-        raise ValueError(
-            "No LLM model configured. Pass --model or set EVM_ATLAS_LLM_MODEL."
-        )
+        raise ValueError("No LLM model configured. Pass --model or set EVM_ATLAS_LLM_MODEL.")
     api_key = cfg["api_key"]
 
     if provider == "anthropic":
@@ -224,7 +222,9 @@ async def _chat_complete(
     }
 
 
-def _build_contract_prompt(cli_bin: Path, db_path: Path, codehash: str, disasm_limit: int = 250) -> str:
+def _build_contract_prompt(
+    cli_bin: Path, db_path: Path, codehash: str, disasm_limit: int = 250
+) -> str:
     skeleton = subprocess.run(
         [str(cli_bin), "emit", "--codehash", codehash, "--db", str(db_path)],
         capture_output=True,
@@ -299,6 +299,7 @@ async def batch_lift_contracts(
 
     sem = asyncio.Semaphore(max(1, min(concurrency, 32)))
     async with httpx.AsyncClient(timeout=300.0) as client:
+
         async def run_one(ch: str) -> dict[str, Any]:
             prompt = await asyncio.to_thread(_build_contract_prompt, cli_bin, db_path, ch)
             async with sem:
@@ -381,15 +382,27 @@ async def diagnose_eval_failures(
         return []
 
     async with httpx.AsyncClient(timeout=300.0) as client:
+
         async def run_case(case: dict[str, Any]) -> dict[str, Any]:
             ch = case["codehash"]
             disasm = await asyncio.to_thread(
-                lambda: subprocess.run(
-                    [str(cli_bin), "disasm", "--codehash", ch, "--db", str(db_path), "--limit", "200"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout
+                lambda: (
+                    subprocess.run(
+                        [
+                            str(cli_bin),
+                            "disasm",
+                            "--codehash",
+                            ch,
+                            "--db",
+                            str(db_path),
+                            "--limit",
+                            "200",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout
+                )
             )
             prompt = (
                 f"Contract: {case['contract_name']} (compiler={case['compiler_version']}, codehash={ch})\n"

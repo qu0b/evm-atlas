@@ -44,6 +44,7 @@ impl fmt::Display for OpcodeInfo {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // const opcode-table row constructor
 const fn op(
     byte: u8,
     name: &'static str,

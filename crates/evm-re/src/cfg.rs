@@ -150,7 +150,8 @@ impl ControlFlowGraph {
                     insn_end: end_idx,
                     edges,
                     has_dynamic_jump,
-                    ends_with_revert: last_insn.opcode.byte == 0xfd || last_insn.opcode.byte == 0xfe,
+                    ends_with_revert: last_insn.opcode.byte == 0xfd
+                        || last_insn.opcode.byte == 0xfe,
                     ends_with_return: last_insn.opcode.byte == 0xf3,
                     ends_with_stop: last_insn.opcode.byte == 0x00,
                 },
