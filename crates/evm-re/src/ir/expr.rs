@@ -6,14 +6,17 @@ use serde::Serialize;
 ///
 /// Keeping lifted expressions shallow guarantees that recursive operations
 /// (`Clone`, `Drop`, `Debug`, `format_short`) cannot overflow the stack even on
-/// adversarial bytecode with long `ADD`/`MUL`/`KECCAK256` chains.
-pub(crate) const MAX_EXPR_DEPTH: usize = 24;
+/// adversarial bytecode with long `ADD`/`MUL`/`KECCAK256` chains. The bound is
+/// deliberately tight (12) so even repeated `DUP` cloning stays O(1) work.
+pub(crate) const MAX_EXPR_DEPTH: usize = 12;
 
 /// Maximum number of nodes in a lifted symbolic expression tree.
 ///
 /// Prevents exponential blowup from repeated `DUP`+binary-op sequences such as
-/// `DUP1; ADD`, which otherwise double the tree size on every operation.
-pub(crate) const MAX_EXPR_NODES: usize = 512;
+/// `DUP1; ADD`, which otherwise double the tree size on every operation, and
+/// keeps the O(n) cloned growth of repeated `MLOAD; ADD; MSTORE` chains tiny.
+/// Oversized expressions collapse to `SymExpr::Unknown`.
+pub(crate) const MAX_EXPR_NODES: usize = 64;
 
 /// Lightweight symbolic expression recovered during per-block stack lifting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

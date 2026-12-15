@@ -6,6 +6,7 @@ use evm_re::disasm::disassemble;
 use evm_re::ir::{
     StorageAccessKind, StorageSlotSummary, SymExpr, SymbolicSummary, analyze_symbolic,
 };
+use std::time::{Duration, Instant};
 
 fn analyze(code: &[u8]) -> SymbolicSummary {
     let insns = disassemble(code);
@@ -537,5 +538,57 @@ fn adversarial_expression_chains_remain_bounded() {
     assert_eq!(
         slot(&sym, "0x2b").expect("slot after hash chain").access,
         StorageAccessKind::Read
+    );
+}
+
+#[test]
+fn exponential_dup_add_bomb_is_bounded_and_fast() {
+    // PR #54 reproducer: CALLVALUE (DUP1; ADD) x N STOP. Naive by-value cloning
+    // of SymExpr trees makes this grow as 2^N nodes and OOM on main.
+    for rounds in [25usize, 40, 64] {
+        let mut code = vec![0x34]; // CALLVALUE
+        for _ in 0..rounds {
+            code.extend([0x80, 0x01]); // DUP1; ADD
+        }
+        code.push(0x00); // STOP
+
+        let started = Instant::now();
+        let sym = analyze(&code);
+        let elapsed = started.elapsed();
+
+        assert!(sym.storage_slots.is_empty());
+        assert!(sym.revert_selectors.is_empty());
+        // Must finish in milliseconds, not exhaust memory or panic.
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "exponential DUP1;ADD bomb with {rounds} rounds took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
+    // PR #54 reproducer: repeating the 7-byte sequence
+    // PUSH0; MLOAD; PUSH1 1; ADD; PUSH0; MSTORE up to 24,576 bytes.
+    // Unsafe by-value cloning scales O(n^2); the bounded expression budget keeps
+    // each cloned tree O(1) so total work is linear in bytecode length.
+    const TARGET_LEN: usize = 24_576;
+    let baseline = [0x5f, 0x51, 0x60, 0x01, 0x01, 0x5f, 0x52];
+    let mut code = Vec::with_capacity(TARGET_LEN);
+    while code.len() + baseline.len() <= TARGET_LEN {
+        code.extend_from_slice(&baseline);
+    }
+    code.resize(TARGET_LEN, 0x00); // STOP padding to exactly 24 KiB
+
+    let started = Instant::now();
+    let sym = analyze(&code);
+    let elapsed = started.elapsed();
+
+    assert!(sym.storage_slots.is_empty());
+    assert!(sym.revert_selectors.is_empty());
+    // Must complete well under 100ms in unoptimized debug builds.
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "24 KiB MLOAD/ADD/MSTORE clone chain took {elapsed:?}"
     );
 }
