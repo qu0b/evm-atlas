@@ -159,13 +159,35 @@ pub fn analyze_external_calls(
     tloads.sort_by_key(|(pc, _)| *pc);
     reverts.sort_unstable();
 
-    let has_post_call_sstore = site_vec.iter().any(|site| {
-        site.kind.is_state_capable()
-            && has_sstore_reachable_after(site.pc, site.block_pc, insns, cfg, &reachable)
-    });
-
-    let has_reentrancy_guard = has_transient_reentrancy_lock(&site_vec, &tloads, &tstores)
-        || has_sstore_reentrancy_lock(&site_vec, &sloads, &sstores, &reverts);
+    let mut has_post_call_sstore = false;
+    let mut has_reentrancy_guard = false;
+    for site in &site_vec {
+        if !site.kind.is_state_capable() {
+            continue;
+        }
+        let classic_slots = sstore_reentrancy_lock_slots(site, &sloads, &sstores, &reverts);
+        let transient_slots = transient_reentrancy_lock_slots(site, &tloads, &tstores, &reverts);
+        if !classic_slots.is_empty() || !transient_slots.is_empty() {
+            has_reentrancy_guard = true;
+        }
+        let ignored_sstore_pcs: BTreeSet<usize> = sstores
+            .iter()
+            .filter(|write| write.slot.is_some_and(|slot| classic_slots.contains(&slot)))
+            .map(|write| write.pc)
+            .collect();
+        if !has_post_call_sstore
+            && has_sstore_reachable_after(
+                site.pc,
+                site.block_pc,
+                insns,
+                cfg,
+                &reachable,
+                &ignored_sstore_pcs,
+            )
+        {
+            has_post_call_sstore = true;
+        }
+    }
 
     SecurityReport {
         sites: site_vec,
@@ -228,7 +250,9 @@ impl Val {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct BlockState {
     stack: Vec<Val>,
-    mem: BTreeMap<u64, Val>,
+    /// Sparse map of known constant memory bytes. Absent offsets are unknown
+    /// (not necessarily zero), so byte-level reads stay conservative.
+    mem: BTreeMap<u64, u8>,
 }
 
 fn merge_state(dst: &mut BlockState, src: &BlockState) {
@@ -356,20 +380,26 @@ fn simulate_block(
                 let offset = pop_val(&mut state.stack);
                 let value = pop_val(&mut state.stack);
                 if let Some(off) = offset.as_u64() {
-                    let end = off.saturating_add(32);
-                    state
-                        .mem
-                        .retain(|&stored, _| !(stored >= off && stored < end));
-                    state.mem.insert(off, value);
+                    clear_memory_range(&mut state.mem, off, 32);
+                    if let Some(word) = value.as_const_word() {
+                        for (idx, &byte) in word.iter().enumerate() {
+                            if let Some(addr) = off.checked_add(idx as u64) {
+                                state.mem.insert(addr, byte);
+                            }
+                        }
+                    }
+                } else {
+                    state.mem.clear();
                 }
             }
             0x53 => {
                 let offset = pop_val(&mut state.stack);
-                let _value = pop_val(&mut state.stack);
+                let value = pop_val(&mut state.stack);
                 if let Some(off) = offset.as_u64() {
-                    state
-                        .mem
-                        .retain(|&stored, _| !(stored <= off && off < stored.saturating_add(32)));
+                    clear_memory_range(&mut state.mem, off, 1);
+                    if let Some(word) = value.as_const_word() {
+                        state.mem.insert(off, word[31]);
+                    }
                 } else {
                     state.mem.clear();
                 }
@@ -378,7 +408,8 @@ fn simulate_block(
                 let offset = pop_val(&mut state.stack);
                 let loaded = offset
                     .as_u64()
-                    .and_then(|off| state.mem.get(&off).cloned())
+                    .and_then(|off| read_memory_word(&state.mem, off))
+                    .map(Val::Const)
                     .unwrap_or(Val::Unknown);
                 state.stack.push(loaded);
             }
@@ -556,8 +587,24 @@ fn address_from_word(word: &[u8; 32]) -> Option<[u8; 20]> {
     Some(addr)
 }
 
+fn clear_memory_range(mem: &mut BTreeMap<u64, u8>, offset: u64, len: u64) {
+    mem.retain(|&addr, _| match addr.checked_sub(offset) {
+        Some(delta) => delta >= len,
+        None => true,
+    });
+}
+
+fn read_memory_word(mem: &BTreeMap<u64, u8>, offset: u64) -> Option<[u8; 32]> {
+    let mut word = [0u8; 32];
+    for (idx, slot) in word.iter_mut().enumerate() {
+        let addr = offset.checked_add(idx as u64)?;
+        *slot = *mem.get(&addr)?;
+    }
+    Some(word)
+}
+
 fn selector_from_memory(
-    mem: &BTreeMap<u64, Val>,
+    mem: &BTreeMap<u64, u8>,
     args_offset: &Val,
     args_size: &Val,
 ) -> Option<[u8; 4]> {
@@ -566,14 +613,15 @@ fn selector_from_memory(
     if size < 4 {
         return None;
     }
-    let word = mem.get(&offset)?.as_const_word()?;
-    if word[..4].iter().all(|&byte| byte == 0) {
+    let mut selector = [0u8; 4];
+    for (idx, slot) in selector.iter_mut().enumerate() {
+        let addr = offset.checked_add(idx as u64)?;
+        *slot = *mem.get(&addr)?;
+    }
+    if selector.iter().all(|&byte| byte == 0) {
         return None;
     }
-    if word[4..].iter().any(|&byte| byte != 0) {
-        return None;
-    }
-    Some([word[0], word[1], word[2], word[3]])
+    Some(selector)
 }
 
 fn and_values(a: Val, b: Val) -> Val {
@@ -629,12 +677,24 @@ fn mark_success_checked(cond: &Val, sites: &mut BTreeMap<usize, ExternalCallSite
     }
 }
 
+fn insn_range_has_sstore(
+    insns: &[Instruction],
+    start: usize,
+    end: usize,
+    ignored_sstore_pcs: &BTreeSet<usize>,
+) -> bool {
+    insns[start..end]
+        .iter()
+        .any(|insn| insn.opcode.byte == 0x55 && !ignored_sstore_pcs.contains(&insn.pc))
+}
+
 fn has_sstore_reachable_after(
     call_pc: usize,
     block_pc: usize,
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     reachable: &BTreeSet<usize>,
+    ignored_sstore_pcs: &BTreeSet<usize>,
 ) -> bool {
     let Some(block) = cfg.blocks.get(&block_pc) else {
         return false;
@@ -646,18 +706,26 @@ fn has_sstore_reachable_after(
     else {
         return false;
     };
-    if insns[block.insn_start + call_idx + 1..block.insn_end]
-        .iter()
-        .any(|insn| insn.opcode.byte == 0x55)
-    {
+    if insn_range_has_sstore(
+        insns,
+        block.insn_start + call_idx + 1,
+        block.insn_end,
+        ignored_sstore_pcs,
+    ) {
         return true;
     }
 
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     seen.insert(block_pc);
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut loop_back_to_start = false;
     for edge in &block.edges {
-        if reachable.contains(&edge.target_pc) && seen.insert(edge.target_pc) {
+        if !reachable.contains(&edge.target_pc) {
+            continue;
+        }
+        if edge.target_pc == block_pc {
+            loop_back_to_start = true;
+        } else if seen.insert(edge.target_pc) {
             queue.push_back(edge.target_pc);
         }
     }
@@ -665,75 +733,88 @@ fn has_sstore_reachable_after(
         let Some(current_block) = cfg.blocks.get(&current) else {
             continue;
         };
-        if insns[current_block.insn_start..current_block.insn_end]
-            .iter()
-            .any(|insn| insn.opcode.byte == 0x55)
-        {
+        if insn_range_has_sstore(
+            insns,
+            current_block.insn_start,
+            current_block.insn_end,
+            ignored_sstore_pcs,
+        ) {
             return true;
         }
         for edge in &current_block.edges {
-            if reachable.contains(&edge.target_pc) && seen.insert(edge.target_pc) {
+            if !reachable.contains(&edge.target_pc) {
+                continue;
+            }
+            if edge.target_pc == block_pc {
+                loop_back_to_start = true;
+            } else if seen.insert(edge.target_pc) {
                 queue.push_back(edge.target_pc);
             }
         }
     }
-    false
+
+    loop_back_to_start
+        && insn_range_has_sstore(insns, block.insn_start, block.insn_end, ignored_sstore_pcs)
 }
 
-fn has_transient_reentrancy_lock(
-    sites: &[ExternalCallSite],
+fn transient_reentrancy_lock_slots(
+    call: &ExternalCallSite,
     tloads: &[(usize, Option<u64>)],
     tstores: &[TransientWrite],
-) -> bool {
-    for call in sites.iter().filter(|site| site.kind.is_state_capable()) {
-        for pre in tstores
+    reverts: &[usize],
+) -> BTreeSet<u64> {
+    let mut slots = BTreeSet::new();
+    if !reverts.iter().any(|&pc| pc < call.pc) {
+        return slots;
+    }
+    for pre in tstores
+        .iter()
+        .filter(|write| write.pc < call.pc && matches!(write.value, Some(value) if value != 0))
+    {
+        let Some(slot) = pre.slot else {
+            continue;
+        };
+        let has_load_before = tloads
             .iter()
-            .filter(|write| write.pc < call.pc && matches!(write.value, Some(value) if value != 0))
-        {
-            let Some(slot) = pre.slot else {
-                continue;
-            };
-            let has_load_before = tloads
-                .iter()
-                .any(|&(pc, load_slot)| pc < call.pc && load_slot == Some(slot));
-            let has_release_after = tstores.iter().any(|write| {
-                write.pc > call.pc && write.slot == Some(slot) && write.value == Some(0)
-            });
-            if has_load_before && has_release_after {
-                return true;
-            }
+            .any(|&(pc, load_slot)| pc < pre.pc && load_slot == Some(slot));
+        let has_release_after = tstores
+            .iter()
+            .any(|write| write.pc > call.pc && write.slot == Some(slot) && write.value == Some(0));
+        if has_load_before && has_release_after {
+            slots.insert(slot);
         }
     }
-    false
+    slots
 }
 
-fn has_sstore_reentrancy_lock(
-    sites: &[ExternalCallSite],
+fn sstore_reentrancy_lock_slots(
+    call: &ExternalCallSite,
     sloads: &[(usize, Option<u64>)],
     sstores: &[StorageWrite],
     reverts: &[usize],
-) -> bool {
-    for call in sites.iter().filter(|site| site.kind.is_state_capable()) {
-        for pre in sstores
+) -> BTreeSet<u64> {
+    let mut slots = BTreeSet::new();
+    if !reverts.iter().any(|&pc| pc < call.pc) {
+        return slots;
+    }
+    for pre in sstores
+        .iter()
+        .filter(|write| write.pc < call.pc && write.value == Some(2))
+    {
+        let Some(slot) = pre.slot else {
+            continue;
+        };
+        let has_sload_before = sloads
             .iter()
-            .filter(|write| write.pc < call.pc && write.value == Some(2))
-        {
-            let Some(slot) = pre.slot else {
-                continue;
-            };
-            let has_sload_before = sloads
-                .iter()
-                .any(|&(pc, load_slot)| pc < pre.pc && load_slot == Some(slot));
-            let has_revert_before_call = reverts.iter().any(|&pc| pc < call.pc);
-            let has_reset_after = sstores.iter().any(|write| {
-                write.pc > call.pc && write.slot == Some(slot) && write.value == Some(1)
-            });
-            if has_sload_before && has_revert_before_call && has_reset_after {
-                return true;
-            }
+            .any(|&(pc, load_slot)| pc < pre.pc && load_slot == Some(slot));
+        let has_reset_after = sstores
+            .iter()
+            .any(|write| write.pc > call.pc && write.slot == Some(slot) && write.value == Some(1));
+        if has_sload_before && has_reset_after {
+            slots.insert(slot);
         }
     }
-    false
+    slots
 }
 
 /// Minimal hand-assembly helper used by the test bytecodes.
@@ -1194,5 +1275,425 @@ fn cyclic_cfg_terminates_deterministically() {
     assert_eq!(first, second);
     assert!(first.sites.is_empty());
     assert!(!first.has_post_call_sstore);
+    assert!(!first.has_reentrancy_guard);
+}
+
+#[test]
+fn call_family_stack_argument_alignment_and_selectors() {
+    let cases = [
+        (0xf1u8, ExternalCallKind::Call, Some(ValueTransfer::NonZero)),
+        (
+            0xf2u8,
+            ExternalCallKind::CallCode,
+            Some(ValueTransfer::NonZero),
+        ),
+        (0xf4u8, ExternalCallKind::DelegateCall, None),
+        (0xfau8, ExternalCallKind::StaticCall, None),
+    ];
+    for (idx, (opcode, kind, expected_value)) in cases.into_iter().enumerate() {
+        let target = [0x40 + idx as u8; 20];
+        let mut asm = Asm::new();
+        // Put selector 0xdeadbeef at memory[0x80..0x84] with SHL(224, PUSH4).
+        asm.push(&[0xde, 0xad, 0xbe, 0xef]);
+        asm.push(&[0xe0]);
+        asm.op(0x1b); // SHL
+        asm.push_u64(0x80);
+        asm.op(0x52); // MSTORE
+
+        // Distinct retSize/retOffset/argsSize/argsOffset catch operand
+        // alignment mistakes (especially for the six-arg call opcodes).
+        asm.push_u64(0x20); // retSize = 32
+        asm.push_u64(0x40); // retOffset = 0x40
+        asm.push_u64(4); // argsSize = 4
+        asm.push_u64(0x80); // argsOffset = 0x80
+        if matches!(opcode, 0xf1 | 0xf2) {
+            asm.push_u64(1); // value = 1 (CALL/CALLCODE only)
+        }
+        asm.push(&target);
+        asm.op(0x5a); // GAS
+        asm.op(opcode);
+        asm.op(0x50); // POP bool
+        asm.op(0x00);
+
+        let report = run_analysis(&asm.into_bytes(), 0);
+        assert_eq!(report.sites.len(), 1, "opcode {opcode:#x}");
+        let site = &report.sites[0];
+        assert_eq!(site.kind, kind);
+        assert_eq!(site.target, CallTarget::ConstAddress(target));
+        assert_eq!(site.value, expected_value);
+        assert_eq!(site.selector, Some([0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(site.return_checked, Some(false));
+        assert!(!report.has_post_call_sstore);
+    }
+}
+
+#[test]
+fn outbound_selector_from_push32_shifted_word() {
+    let target = [0x45u8; 20];
+    let mut asm = Asm::new();
+    // 0xa9059cbb followed by 28 zero bytes (left-aligned PUSH32 selector).
+    let mut selector_word = [0u8; 32];
+    selector_word[..4].copy_from_slice(&[0xa9, 0x05, 0x9c, 0xbb]);
+    asm.push(&selector_word);
+    asm.push_u64(0x80);
+    asm.op(0x52); // MSTORE(0x80, selector_word)
+
+    asm.push(&[]); // retSize
+    asm.push(&[]); // retOffset
+    asm.push_u64(4); // argsSize
+    asm.push_u64(0x80); // argsOffset
+    asm.push(&[]); // value
+    asm.push(&target);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].selector, Some([0xa9, 0x05, 0x9c, 0xbb]));
+    assert_eq!(report.sites[0].target, CallTarget::ConstAddress(target));
+}
+
+#[test]
+fn outbound_selector_from_right_aligned_mstore_before_args_offset() {
+    let target = [0x46u8; 20];
+    let mut asm = Asm::new();
+    // Right-aligned selector stored at argsOffset - 28 so its low 4 bytes land
+    // exactly at memory[0x80..0x84].
+    asm.push(&[0xa9, 0x05, 0x9c, 0xbb]);
+    asm.push_u64(0x64); // 0x80 - 28
+    asm.op(0x52); // MSTORE(0x64, selector)
+
+    asm.push(&[]); // retSize
+    asm.push(&[]); // retOffset
+    asm.push_u64(4); // argsSize
+    asm.push_u64(0x80); // argsOffset
+    asm.push(&[]); // value
+    asm.push(&target);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].selector, Some([0xa9, 0x05, 0x9c, 0xbb]));
+}
+
+#[test]
+fn plain_eth_transfer_with_short_args_size_has_no_selector() {
+    for args_size in [0u8, 3u8] {
+        let mut asm = Asm::new();
+        // Memory contains a selector, but argsSize says it is not calldata.
+        asm.push(&[0xa9, 0x05, 0x9c, 0xbb]);
+        asm.push(&[0xe0]);
+        asm.op(0x1b);
+        asm.push_u64(0x80);
+        asm.op(0x52);
+
+        asm.push(&[]); // retSize
+        asm.push(&[]); // retOffset
+        asm.push(&[args_size]); // argsSize < 4
+        asm.push_u64(0x80); // argsOffset
+        asm.push_u64(1); // value = 1 wei (plain ETH transfer)
+        asm.op(0x33); // CALLER
+        asm.op(0x5a);
+        asm.op(0xf1);
+        asm.op(0x50);
+        asm.op(0x00);
+
+        let report = run_analysis(&asm.into_bytes(), 0);
+        assert_eq!(report.sites.len(), 1);
+        let site = &report.sites[0];
+        assert_eq!(site.target, CallTarget::Caller);
+        assert_eq!(site.value, Some(ValueTransfer::NonZero));
+        assert_eq!(site.selector, None);
+    }
+}
+
+#[test]
+fn adversarial_u256_max_args_size_is_bounded_and_deterministic() {
+    let target = [0x77u8; 20];
+    let mut asm = Asm::new();
+    asm.push(&[0x12, 0x34, 0x56, 0x78]);
+    asm.push(&[0xe0]);
+    asm.op(0x1b);
+    asm.push_u64(0x80);
+    asm.op(0x52);
+
+    asm.push(&[]); // retSize
+    asm.push(&[]); // retOffset
+    asm.push(&[0xff; 32]); // argsSize = u256::MAX
+    asm.push_u64(0x80); // argsOffset
+    asm.push(&[]); // value
+    asm.push(&target);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    let code = asm.into_bytes();
+    let first = run_analysis(&code, 0);
+    let second = run_analysis(&code, 0);
+    assert_eq!(first, second);
+    assert_eq!(first.sites.len(), 1);
+    assert_eq!(first.sites[0].target, CallTarget::ConstAddress(target));
+    assert_eq!(first.sites[0].selector, None);
+    assert!(!first.has_post_call_sstore);
+    assert!(!first.has_reentrancy_guard);
+}
+
+#[test]
+fn classic_guard_unlock_sstore_after_call_is_not_a_cei_violation() {
+    let lock_slot = 3u8;
+    let mut asm = Asm::new();
+
+    asm.push(&[lock_slot]);
+    asm.op(0x54); // SLOAD(lock)
+    asm.op(0x15); // ISZERO
+    asm.push(&[0x00, 0x00]);
+    let patch_pos = asm.pc() - 2;
+    asm.op(0x57); // JUMPI to body
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd); // REVERT when locked
+    let body_pc = asm.pc();
+    asm.op(0x5b);
+    asm.patch_u16(patch_pos, u16::try_from(body_pc).unwrap());
+
+    asm.push_u64(2);
+    asm.push(&[lock_slot]);
+    asm.op(0x55); // acquire SSTORE(lock, 2)
+
+    // Effect happens BEFORE the interaction (CEI-safe).
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x55); // SSTORE(slot 1, 0)
+
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x33);
+    asm.op(0x5a);
+    asm.op(0xf1); // CALL
+    asm.op(0x50);
+
+    // Only the guard release follows the call.
+    asm.push_u64(1);
+    asm.push(&[lock_slot]);
+    asm.op(0x55); // release SSTORE(lock, 1)
+    asm.op(0x00);
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].target, CallTarget::Caller);
+    assert!(!report.has_post_call_sstore);
+    assert!(report.has_reentrancy_guard);
+}
+
+#[test]
+fn transient_guard_unlock_tstore_after_call_is_not_a_cei_violation() {
+    let lock_slot = 2u8;
+    let mut asm = Asm::new();
+
+    asm.push(&[lock_slot]);
+    asm.op(0x5c); // TLOAD(lock)
+    asm.op(0x15); // ISZERO
+    asm.push(&[0x00, 0x00]);
+    let patch_pos = asm.pc() - 2;
+    asm.op(0x57); // JUMPI to body
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd); // REVERT when locked
+    let body_pc = asm.pc();
+    asm.op(0x5b);
+    asm.patch_u16(patch_pos, u16::try_from(body_pc).unwrap());
+
+    asm.push_u64(1);
+    asm.push(&[lock_slot]);
+    asm.op(0x5d); // acquire TSTORE(lock, 1)
+
+    // Effect happens BEFORE the interaction (CEI-safe).
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x55); // SSTORE(slot 1, 0)
+
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x33);
+    asm.op(0x5a);
+    asm.op(0xf1); // CALL
+    asm.op(0x50);
+
+    // Only the transient guard release follows the call.
+    asm.push(&[]);
+    asm.push(&[lock_slot]);
+    asm.op(0x5d); // release TSTORE(lock, 0)
+    asm.op(0x00);
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].target, CallTarget::Caller);
+    assert!(!report.has_post_call_sstore);
+    assert!(report.has_reentrancy_guard);
+}
+
+#[test]
+fn cross_block_post_call_sstore_is_detected() {
+    let mut asm = Asm::new();
+
+    asm.push(&[]); // retSize
+    asm.push(&[]); // retOffset
+    asm.push(&[]); // argsSize
+    asm.push(&[]); // argsOffset
+    asm.push(&[]); // value
+    asm.op(0x33); // CALLER
+    asm.op(0x5a);
+    asm.op(0xf1); // CALL
+    asm.op(0x50); // POP
+
+    asm.push(&[0x00, 0x00]);
+    let patch_pos = asm.pc() - 2;
+    asm.op(0x56); // JUMP to successor block
+    let dest_pc = asm.pc();
+    asm.op(0x5b); // JUMPDEST
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x55); // SSTORE(slot 1, 0) in successor block
+    asm.op(0x00);
+    asm.patch_u16(patch_pos, u16::try_from(dest_pc).unwrap());
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].target, CallTarget::Caller);
+    assert!(report.has_post_call_sstore);
+    assert!(!report.has_reentrancy_guard);
+}
+
+#[test]
+fn loop_carried_sstore_before_call_is_detected() {
+    let mut asm = Asm::new();
+    asm.op(0x5b); // pc 0: JUMPDEST loop header
+
+    // The effect precedes the call in the body, but loops back and is stale
+    // on the next iteration after the interaction.
+    asm.push(&[]);
+    asm.push_u64(1);
+    asm.op(0x55); // SSTORE(slot 1, 0)
+
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0x33);
+    asm.op(0x5a);
+    asm.op(0xf1); // CALL
+    asm.op(0x50);
+
+    asm.push(&[0x00]);
+    asm.op(0x56); // JUMP back to pc 0
+    asm.op(0x00);
+
+    let report = run_analysis(&asm.into_bytes(), 0);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].target, CallTarget::Caller);
+    assert!(report.has_post_call_sstore);
+    assert!(!report.has_reentrancy_guard);
+}
+
+#[test]
+fn return_value_checks_are_tracked_for_delegatecall_and_staticcall() {
+    for opcode in [0xf4u8, 0xfau8] {
+        let mut checked = Asm::new();
+        checked.push(&[]); // retSize
+        checked.push(&[]); // retOffset
+        checked.push(&[]); // argsSize
+        checked.push(&[]); // argsOffset
+        checked.op(0x33); // target CALLER
+        checked.op(0x5a); // GAS
+        checked.op(opcode);
+        checked.op(0x15); // ISZERO
+        checked.push(&[0x00, 0x00]);
+        let patch_pos = checked.pc() - 2;
+        checked.op(0x57); // JUMPI to revert
+        checked.op(0x00); // STOP success path
+        let revert_dest = checked.pc();
+        checked.op(0x5b);
+        checked.push(&[]);
+        checked.push(&[]);
+        checked.op(0xfd); // REVERT
+        checked.patch_u16(patch_pos, u16::try_from(revert_dest).unwrap());
+
+        let checked_report = run_analysis(&checked.into_bytes(), 0);
+        assert_eq!(checked_report.sites.len(), 1, "opcode {opcode:#x}");
+        assert_eq!(
+            checked_report.sites[0].kind,
+            match opcode {
+                0xf4 => ExternalCallKind::DelegateCall,
+                _ => ExternalCallKind::StaticCall,
+            }
+        );
+        assert_eq!(checked_report.sites[0].return_checked, Some(true));
+
+        let mut unchecked = Asm::new();
+        unchecked.push(&[]);
+        unchecked.push(&[]);
+        unchecked.push(&[]);
+        unchecked.push(&[]);
+        unchecked.op(0x33);
+        unchecked.op(0x5a);
+        unchecked.op(opcode);
+        unchecked.op(0x50); // POP without checking
+        unchecked.op(0x00);
+
+        let unchecked_report = run_analysis(&unchecked.into_bytes(), 0);
+        assert_eq!(unchecked_report.sites.len(), 1);
+        assert_eq!(unchecked_report.sites[0].return_checked, Some(false));
+    }
+}
+
+#[test]
+fn max_code_size_contract_is_bounded_and_deterministic() {
+    const MAX_CODE_SIZE: usize = 24 * 1024;
+    let mut suffix = Asm::new();
+    suffix.push(&[0xab, 0xcd, 0xef, 0x01]);
+    suffix.push(&[0xe0]);
+    suffix.op(0x1b);
+    suffix.push_u64(0x80);
+    suffix.op(0x52);
+
+    suffix.push(&[]); // retSize
+    suffix.push(&[]); // retOffset
+    suffix.push_u64(4); // argsSize
+    suffix.push_u64(0x80); // argsOffset
+    suffix.push(&[]); // value
+    suffix.push(&[0x99; 20]);
+    suffix.op(0x5a);
+    suffix.op(0xf1); // CALL
+    suffix.op(0x50);
+
+    suffix.push(&[]);
+    suffix.push_u64(1);
+    suffix.op(0x55); // SSTORE after call
+    suffix.op(0x00);
+
+    let suffix_bytes = suffix.into_bytes();
+    let mut code = vec![0x50u8; MAX_CODE_SIZE - suffix_bytes.len()]; // POP padding
+    code.extend_from_slice(&suffix_bytes);
+    assert_eq!(code.len(), MAX_CODE_SIZE);
+
+    let first = run_analysis(&code, 0);
+    let second = run_analysis(&code, 0);
+    assert_eq!(first, second);
+    assert_eq!(first.sites.len(), 1);
+    assert_eq!(first.sites[0].selector, Some([0xab, 0xcd, 0xef, 0x01]));
+    assert!(first.has_post_call_sstore);
     assert!(!first.has_reentrancy_guard);
 }
