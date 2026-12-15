@@ -1,8 +1,10 @@
 use evm_re::ContractAnalysis;
 use evm_re::proxy::ProxyKind;
-use evm_store::{AtlasStore, StoreStats};
+use evm_re::selector::{EventTopic, FunctionEntry, Mutability};
+use evm_store::{AtlasStore, StoreStats, normalize_address, normalize_hex_lower};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SELECTOR_TOTAL_SUPPLY: [u8; 4] = [0x18, 0x16, 0x0d, 0xdd];
@@ -351,7 +353,7 @@ fn persists_proxy_implementation_updates_idempotently() {
 
     let clone_code = minimal_proxy_bytecode([0x11; 20]);
     let proxy_address = "0xAbCdEf0000000000000000000000000000000042";
-    let proxy_impl_address = "0xAbCdEf0000000000000000000000000000000042";
+    let proxy_impl_address = "0xAbCdEf0000000000000000000000000000000099";
     let expected_static_target = "0x1111111111111111111111111111111111111111";
 
     let analysis = {
@@ -651,4 +653,512 @@ fn assert_empty_store(store: &AtlasStore) {
     );
     assert!(store.list_codehashes().unwrap().is_empty());
     assert!(store.find_by_selector("0x18160ddd", 10).unwrap().is_empty());
+}
+
+#[test]
+fn normalizes_address_and_codehash_inputs_for_queries() {
+    assert_eq!(normalize_hex_lower("  0XAbCd  "), "0xabcd");
+    assert_eq!(normalize_hex_lower("ABCD"), "0xabcd");
+    assert_eq!(normalize_hex_lower("0x"), "0x");
+    assert_eq!(normalize_hex_lower(""), "0x");
+    assert_eq!(normalize_address("  0xAbCd  "), "0xabcd");
+    assert_eq!(normalize_address("ABCD"), "0xabcd");
+
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY], None);
+    let address = "0xAbCdEf0000000000000000000000000000000011";
+    let analysis = store
+        .upsert_bytecode(&code, Some(address), Some(1), "test", None)
+        .unwrap();
+    let codehash = analysis.codehash.clone();
+    assert_eq!(store.list_codehashes().unwrap(), vec![codehash.clone()]);
+
+    let codehash_queries = [
+        codehash.clone(),
+        codehash.to_ascii_uppercase(),
+        format!("0X{}", codehash[2..].to_ascii_uppercase()),
+        format!("  {}  ", codehash),
+        codehash[2..].to_string(),
+    ];
+    for query in &codehash_queries {
+        let stored = store
+            .get_by_codehash(query)
+            .unwrap()
+            .expect("normalized codehash lookup");
+        assert_eq!(stored.codehash, codehash);
+        assert_eq!(stored.raw_bytecode, code);
+    }
+
+    let address_queries = [
+        address.to_string(),
+        address.to_ascii_lowercase(),
+        format!("0X{}", address[2..].to_ascii_uppercase()),
+        format!("  {}  ", address.to_ascii_lowercase()),
+        address[2..].to_ascii_uppercase(),
+    ];
+    for query in &address_queries {
+        let stored = store
+            .get_by_address(query)
+            .unwrap()
+            .expect("normalized address lookup");
+        assert_eq!(stored.codehash, codehash);
+        assert_eq!(stored.raw_bytecode, code);
+    }
+
+    let selector_queries = [
+        "0x18160ddd",
+        "0x18160DDD",
+        "0X18160DDD",
+        "  0x18160ddd  ",
+        "18160ddd",
+    ];
+    for selector in selector_queries {
+        let found = store.find_by_selector(selector, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, codehash);
+    }
+
+    let zero_hash = format!("0x{}", "0".repeat(64));
+    for missing in ["", "not-a-hex-codehash", zero_hash.as_str()] {
+        assert!(store.get_by_codehash(missing).unwrap().is_none());
+    }
+    for missing in [
+        "",
+        "not-an-address",
+        "0x0000000000000000000000000000000000009999",
+    ] {
+        assert!(store.get_by_address(missing).unwrap().is_none());
+    }
+}
+
+#[test]
+fn stores_empty_and_special_character_source_strings() {
+    let tmp = TempStoreDir::new("source");
+    let db_path = tmp.db_path();
+    let special_source =
+        "  rpc 'quoted' \"double\" \\ backslash; -- DROP TABLE addresses; --\n\tends  ";
+    let addr_empty = "0x00000000000000000000000000000000000000a1";
+    let addr_special = "0x00000000000000000000000000000000000000b2";
+    let code_empty = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY], None);
+    let code_special = build_dispatcher(&[SELECTOR_TRANSFER], None);
+
+    {
+        let mut store = AtlasStore::open(&db_path).unwrap();
+        store
+            .upsert_bytecode(&code_empty, Some(addr_empty), Some(5), "", None)
+            .unwrap();
+        store
+            .upsert_bytecode(
+                &code_special,
+                Some(addr_special),
+                Some(6),
+                special_source,
+                None,
+            )
+            .unwrap();
+    }
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let stored_empty: String = conn
+        .query_row(
+            "SELECT source FROM addresses WHERE address = ?1",
+            [addr_empty],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_empty, "");
+    let stored_special: String = conn
+        .query_row(
+            "SELECT source FROM addresses WHERE address = ?1",
+            [addr_special],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_special, special_source);
+
+    drop(conn);
+    let store = AtlasStore::open(&db_path).unwrap();
+    assert_eq!(store.stats().unwrap().total_addresses, 2);
+    assert_eq!(
+        store
+            .get_by_address(addr_empty)
+            .unwrap()
+            .unwrap()
+            .raw_bytecode,
+        code_empty
+    );
+    assert_eq!(
+        store
+            .get_by_address(addr_special)
+            .unwrap()
+            .unwrap()
+            .raw_bytecode,
+        code_special
+    );
+}
+
+#[test]
+fn updates_block_number_proxy_impl_and_codehash_on_reupsert() {
+    let tmp = TempStoreDir::new("reupsert");
+    let db_path = tmp.db_path();
+    let address = "0xAbCdEf0000000000000000000000000000000011";
+    let impl_one = "0x00000000000000000000000000000000000000Aa";
+    let impl_two = "0x00000000000000000000000000000000000000bB";
+    let code_a = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY], None);
+    let code_b = build_dispatcher(
+        &[SELECTOR_BALANCE_OF],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+
+    let mut store = AtlasStore::open(&db_path).unwrap();
+    let analysis_a = store
+        .upsert_bytecode(&code_a, Some(address), None, "rpc", Some(impl_one))
+        .unwrap();
+
+    let read_address_row = || -> (String, String, Option<i64>, String, Option<String>) {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row(
+            "SELECT address, codehash, block_number, source, proxy_impl_addr FROM addresses",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+
+    let row = read_address_row();
+    assert_eq!(row.0, address.to_ascii_lowercase());
+    assert_eq!(row.1, analysis_a.codehash);
+    assert_eq!(row.2, None);
+    assert_eq!(row.3, "rpc");
+    assert_eq!(row.4, Some(impl_one.to_ascii_lowercase()));
+
+    // Re-upsert with a different case for the address and a new block/implementation.
+    let analysis_a_again = store
+        .upsert_bytecode(
+            &code_a,
+            Some(&address.to_ascii_lowercase()),
+            Some(42),
+            "ignored-on-conflict",
+            Some(impl_two),
+        )
+        .unwrap();
+    assert_analysis_eq(&analysis_a, &analysis_a_again);
+    let row = read_address_row();
+    assert_eq!(row.2, Some(42));
+    assert_eq!(row.4, Some(impl_two.to_ascii_lowercase()));
+    // lib.rs does not update `source` on address conflict; record the current behavior.
+    assert_eq!(row.3, "rpc");
+
+    // Omitted block number and proxy implementation preserve existing non-null values.
+    store
+        .upsert_bytecode(&code_a, Some(address), None, "rpc", None)
+        .unwrap();
+    let row = read_address_row();
+    assert_eq!(row.2, Some(42));
+    assert_eq!(row.4, Some(impl_two.to_ascii_lowercase()));
+
+    // A new explicit block number updates while omitted proxy implementation is preserved.
+    store
+        .upsert_bytecode(&code_a, Some(address), Some(99), "rpc", None)
+        .unwrap();
+    let row = read_address_row();
+    assert_eq!(row.2, Some(99));
+    assert_eq!(row.4, Some(impl_two.to_ascii_lowercase()));
+
+    // Re-linking the same normalized address to a different codehash updates only the codehash.
+    let analysis_b = store
+        .upsert_bytecode(&code_b, Some(address), None, "rpc", None)
+        .unwrap();
+    assert_ne!(analysis_b.codehash, analysis_a.codehash);
+    let row = read_address_row();
+    assert_eq!(row.1, analysis_b.codehash);
+    assert_eq!(row.2, Some(99));
+    assert_eq!(row.4, Some(impl_two.to_ascii_lowercase()));
+
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_bytecodes, 2);
+    assert_eq!(stats.total_addresses, 1);
+    assert_eq!(stats.total_selector_rows, 2);
+    assert_eq!(stats.unique_selectors, 2);
+    assert_eq!(stats.total_event_rows, 1);
+    assert_eq!(
+        store.get_by_address(address).unwrap().unwrap().codehash,
+        analysis_b.codehash
+    );
+    let old = store
+        .get_by_codehash(&analysis_a.codehash)
+        .unwrap()
+        .expect("old codehash remains stored");
+    assert_eq!(old.raw_bytecode, code_a);
+}
+
+#[test]
+fn handles_addressless_bytecodes() {
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY], None);
+    let analysis = store
+        .upsert_bytecode(&code, None, Some(123), "", None)
+        .unwrap();
+
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_bytecodes, 1);
+    assert_eq!(stats.total_addresses, 0);
+    assert_eq!(stats.total_selector_rows, 1);
+    assert_eq!(stats.unique_selectors, 1);
+    assert_eq!(stats.total_event_rows, 0);
+
+    let stored = store.get_by_codehash(&analysis.codehash).unwrap().unwrap();
+    assert_eq!(stored.raw_bytecode, code);
+    assert_eq!(
+        store.find_by_selector("0x18160ddd", 10).unwrap(),
+        vec![(analysis.codehash.clone(), String::new())]
+    );
+    assert!(
+        store
+            .get_by_address("0x0000000000000000000000000000000000000000")
+            .unwrap()
+            .is_none()
+    );
+
+    let address = "0x00000000000000000000000000000000000000c3";
+    store
+        .upsert_bytecode(&code, Some(address), None, "later", None)
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_bytecodes, 1);
+    assert_eq!(stats.total_addresses, 1);
+    assert_eq!(
+        store.find_by_selector("0x18160ddd", 10).unwrap(),
+        vec![(analysis.codehash.clone(), address.to_string())]
+    );
+}
+
+#[test]
+fn preanalyzed_reupsert_refreshes_analysis_and_index_rows() {
+    let raw = build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+    let (analysis, _, _) = evm_re::analyze_bytecode(&raw);
+    let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+    let address = "0x00000000000000000000000000000000000000d4";
+    let replacement_topic = format!("0x{}", "ab".repeat(32));
+
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    store
+        .upsert_preanalyzed(&analysis, &compressed, None, None, "", None)
+        .unwrap();
+    let initial = store.stats().unwrap();
+    assert_eq!(initial.unique_bytecodes, 1);
+    assert_eq!(initial.total_addresses, 0);
+    assert_eq!(initial.total_selector_rows, 2);
+    assert_eq!(initial.unique_selectors, 2);
+    assert_eq!(initial.total_event_rows, 1);
+
+    let mut updated = analysis.clone();
+    updated
+        .dispatch
+        .functions
+        .retain(|f| f.selector != "0x18160ddd");
+    updated.dispatch.functions.push(FunctionEntry {
+        selector: "0x11111111".to_string(),
+        entry_pc: 999,
+        mutability: Mutability::Pure,
+        has_nonpayable_guard: false,
+        reachable_blocks: 1,
+        has_dynamic_jumps: false,
+    });
+    updated.dispatch.events = vec![EventTopic {
+        topic0: replacement_topic,
+        log_arity: 2,
+        pc: 123,
+    }];
+
+    store
+        .upsert_preanalyzed(
+            &updated,
+            &compressed,
+            Some(address),
+            Some(7),
+            "reanalyzed",
+            None,
+        )
+        .unwrap();
+
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_bytecodes, 1);
+    assert_eq!(stats.total_addresses, 1);
+    assert_eq!(stats.total_selector_rows, 2);
+    assert_eq!(stats.unique_selectors, 2);
+    assert_eq!(stats.total_event_rows, 1);
+
+    assert!(store.find_by_selector("0x18160ddd", 10).unwrap().is_empty());
+    assert_eq!(
+        store.find_by_selector("0xa9059cbb", 10).unwrap(),
+        vec![(analysis.codehash.clone(), address.to_string())]
+    );
+    assert_eq!(
+        store.find_by_selector("0x11111111", 10).unwrap(),
+        vec![(analysis.codehash.clone(), address.to_string())]
+    );
+
+    let stored = store.get_by_codehash(&analysis.codehash).unwrap().unwrap();
+    assert_eq!(stored.raw_bytecode, raw);
+    assert_analysis_eq(&stored.analysis, &updated);
+}
+
+#[test]
+fn concurrent_readers_observe_consistent_wal_database() {
+    let tmp = TempStoreDir::new("concurrent");
+    let db_path = tmp.db_path();
+    let code_a = build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+    let code_b = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY], None);
+    let address_a = "0x00000000000000000000000000000000000000e5";
+    let address_b = "0x00000000000000000000000000000000000000f6";
+
+    let mut writer = AtlasStore::open(&db_path).unwrap();
+    let analysis_a = writer
+        .upsert_bytecode(&code_a, Some(address_a), Some(10), "test", None)
+        .unwrap();
+    let analysis_b = writer
+        .upsert_bytecode(&code_b, Some(address_b), Some(11), "test", None)
+        .unwrap();
+    let expected_stats = writer.stats().unwrap();
+    assert_eq!(expected_stats.unique_bytecodes, 2);
+    assert_eq!(expected_stats.total_addresses, 2);
+
+    let journal_mode: String = rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    let readers: Vec<AtlasStore> = (0..4)
+        .map(|_| AtlasStore::open(&db_path).unwrap())
+        .collect();
+    let barrier = Arc::new(Barrier::new(readers.len()));
+    let mut threads = Vec::new();
+    for reader in readers {
+        let barrier = Arc::clone(&barrier);
+        let expected_stats = expected_stats.clone();
+        let codehash_a = analysis_a.codehash.clone();
+        let codehash_b = analysis_b.codehash.clone();
+        let raw_a = code_a.clone();
+        let raw_b = code_b.clone();
+        let address_a = address_a.to_string();
+        let address_b = address_b.to_string();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..25 {
+                assert_stats_eq(&reader.stats().unwrap(), &expected_stats);
+                let mut hashes = reader.list_codehashes().unwrap();
+                hashes.sort();
+                let mut expected_hashes = vec![codehash_a.clone(), codehash_b.clone()];
+                expected_hashes.sort();
+                assert_eq!(hashes, expected_hashes);
+
+                let by_upper_hash = reader
+                    .get_by_codehash(&codehash_a.to_ascii_uppercase())
+                    .unwrap()
+                    .expect("uppercase codehash lookup");
+                assert_eq!(by_upper_hash.codehash, codehash_a);
+                assert_eq!(by_upper_hash.raw_bytecode, raw_a);
+
+                let by_upper_addr = reader
+                    .get_by_address(&address_b.to_ascii_uppercase())
+                    .unwrap()
+                    .expect("uppercase address lookup");
+                assert_eq!(by_upper_addr.codehash, codehash_b);
+                assert_eq!(by_upper_addr.raw_bytecode, raw_b);
+
+                let shared = reader.find_by_selector("0x18160DDD", 10).unwrap();
+                assert_eq!(shared.len(), 2);
+                assert!(reader.find_by_selector("0x18160ddd", 0).unwrap().is_empty());
+                let unique = reader.find_by_selector("0xa9059cbb", 10).unwrap();
+                assert_eq!(unique, vec![(codehash_a.clone(), address_a.clone())]);
+            }
+        }));
+    }
+    for thread in threads {
+        thread
+            .join()
+            .expect("reader thread completed without panic");
+    }
+
+    assert_stats_eq(&writer.stats().unwrap(), &expected_stats);
+    let code_c = [0x00u8];
+    writer
+        .upsert_bytecode(&code_c, Some(address_a), Some(12), "test", None)
+        .unwrap();
+    assert_eq!(writer.stats().unwrap().unique_bytecodes, 3);
+}
+
+#[test]
+fn queries_are_deterministic_and_drop_removes_temp_directories() {
+    let tmp = TempStoreDir::new("deterministic");
+    let dir_path = tmp.path.clone();
+    let db_path = tmp.db_path();
+    let bytecodes = [
+        build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER], None),
+        build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, SELECTOR_APPROVE], None),
+        build_dispatcher(&[SELECTOR_BALANCE_OF], None),
+    ];
+    let addresses = [
+        "0x0000000000000000000000000000000000000101",
+        "0x0000000000000000000000000000000000000102",
+        "0x0000000000000000000000000000000000000103",
+    ];
+
+    let (first_hashes, first_common, first_stats) = {
+        let mut store = AtlasStore::open(&db_path).unwrap();
+        for (code, address) in bytecodes.iter().zip(addresses.iter()) {
+            store
+                .upsert_bytecode(code, Some(address), Some(1), "test", None)
+                .unwrap();
+        }
+        let first_hashes = store.list_codehashes().unwrap();
+        let first_common = store.find_by_selector("0x18160ddd", 100).unwrap();
+        let first_stats = store.stats().unwrap();
+        assert_eq!(first_hashes.len(), 3);
+        assert_eq!(first_common.len(), 2);
+        for _ in 0..10 {
+            assert_eq!(store.list_codehashes().unwrap(), first_hashes);
+            assert_eq!(
+                store.find_by_selector("0x18160ddd", 100).unwrap(),
+                first_common
+            );
+            assert_eq!(store.find_by_selector("0x18160ddd", 2).unwrap().len(), 2);
+            assert_stats_eq(&store.stats().unwrap(), &first_stats);
+        }
+        (first_hashes, first_common, first_stats)
+    };
+
+    assert!(db_path.exists());
+    {
+        let reopened = AtlasStore::open(&db_path).unwrap();
+        assert_eq!(reopened.list_codehashes().unwrap(), first_hashes);
+        assert_eq!(
+            reopened.find_by_selector("0x18160ddd", 100).unwrap(),
+            first_common
+        );
+        assert_stats_eq(&reopened.stats().unwrap(), &first_stats);
+    }
+
+    drop(tmp);
+    assert!(
+        !db_path.exists(),
+        "sqlite file should be removed with temp dir"
+    );
+    assert!(!dir_path.exists(), "temp store directory should be removed");
 }
