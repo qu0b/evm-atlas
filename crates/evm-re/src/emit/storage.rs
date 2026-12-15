@@ -1,5 +1,7 @@
+use super::sanitize_line_comment;
 use crate::ContractAnalysis;
 use crate::ir::StorageAccessKind;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 fn access_label(access: &StorageAccessKind) -> &'static str {
@@ -7,6 +9,14 @@ fn access_label(access: &StorageAccessKind) -> &'static str {
         StorageAccessKind::Read => "read",
         StorageAccessKind::Write => "write",
         StorageAccessKind::ReadWrite => "read+write",
+    }
+}
+
+fn access_rank(access: &StorageAccessKind) -> u8 {
+    match access {
+        StorageAccessKind::Read => 0,
+        StorageAccessKind::Write => 1,
+        StorageAccessKind::ReadWrite => 2,
     }
 }
 
@@ -18,9 +28,14 @@ fn normalized_slot(slot: &str) -> String {
     hex.trim_start_matches('0').to_ascii_lowercase()
 }
 
-fn slot_sort_key(slot: &str) -> (usize, String, String) {
+fn slot_sort_key(slot: &str) -> (usize, String, String, String) {
     let norm = normalized_slot(slot);
-    (norm.len(), norm, slot.to_ascii_lowercase())
+    (
+        norm.len(),
+        norm,
+        slot.to_ascii_lowercase(),
+        slot.to_string(),
+    )
 }
 
 fn sanitize_identifier(raw: &str) -> String {
@@ -53,23 +68,35 @@ pub(crate) fn write_storage(out: &mut String, analysis: &ContractAnalysis) {
         slot_sort_key(&a.slot)
             .cmp(&slot_sort_key(&b.slot))
             .then_with(|| a.is_mapping.cmp(&b.is_mapping))
+            .then_with(|| access_rank(&a.access).cmp(&access_rank(&b.access)))
     });
 
     let _ = writeln!(out, "    // --- Recovered Storage Slots ---");
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
     for slot in slots {
         let id = sanitize_identifier(&slot.slot);
+        let prefix = if slot.is_mapping {
+            "mapping_slot_"
+        } else {
+            "slot_"
+        };
+        let mut name = format!("{prefix}{id}");
+        let mut counter = 2usize;
+        while !used_names.insert(name.clone()) {
+            name = format!("{prefix}{id}_{counter}");
+            counter += 1;
+        }
         let access = access_label(&slot.access);
+        let safe_slot = sanitize_line_comment(&slot.slot);
         if slot.is_mapping {
             let _ = writeln!(
                 out,
-                "    mapping(uint256 => uint256) internal mapping_slot_{id}; // slot={} access={access}",
-                slot.slot
+                "    mapping(uint256 => uint256) internal {name}; // slot={safe_slot} access={access}"
             );
         } else {
             let _ = writeln!(
                 out,
-                "    uint256 internal slot_{id}; // slot={} access={access}",
-                slot.slot
+                "    uint256 internal {name}; // slot={safe_slot} access={access}"
             );
         }
     }

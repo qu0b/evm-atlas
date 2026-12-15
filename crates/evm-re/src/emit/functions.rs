@@ -1,6 +1,7 @@
+use super::{ParsedSig, SigKind, parse_signature, sanitize_block_comment};
 use crate::ContractAnalysis;
 use crate::selector::{FunctionEntry, Mutability};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 fn mutability_keyword(mutability: Mutability) -> &'static str {
@@ -18,6 +19,15 @@ fn mutability_label(mutability: Mutability) -> &'static str {
         Mutability::View => "view",
         Mutability::Payable => "payable",
         Mutability::Nonpayable => "nonpayable",
+    }
+}
+
+fn mutability_rank(mutability: Mutability) -> u8 {
+    match mutability {
+        Mutability::Pure => 0,
+        Mutability::View => 1,
+        Mutability::Nonpayable => 2,
+        Mutability::Payable => 3,
     }
 }
 
@@ -41,51 +51,108 @@ fn selector_identifier(selector: &str) -> String {
     }
 }
 
-fn sort_name<'a>(func: &'a FunctionEntry, fn_names: &'a BTreeMap<String, Vec<String>>) -> &'a str {
-    fn_names
-        .get(&func.selector)
-        .and_then(|cands| cands.first())
-        .map(String::as_str)
-        .unwrap_or(func.selector.as_str())
-}
-
 pub(crate) fn write_functions(
     out: &mut String,
     analysis: &ContractAnalysis,
     fn_names: &BTreeMap<String, Vec<String>>,
 ) {
     if !analysis.dispatch.functions.is_empty() {
-        let mut functions: Vec<_> = analysis.dispatch.functions.iter().collect();
-        functions.sort_by(|a, b| {
-            sort_name(a, fn_names)
-                .cmp(sort_name(b, fn_names))
+        let mut rows: Vec<(&FunctionEntry, Vec<(usize, ParsedSig)>)> = analysis
+            .dispatch
+            .functions
+            .iter()
+            .map(|func| {
+                let candidates = fn_names
+                    .get(&func.selector)
+                    .map(|cands| {
+                        cands
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, raw)| {
+                                parse_signature(raw, SigKind::Function).map(|sig| (idx, sig))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                (func, candidates)
+            })
+            .collect();
+        rows.sort_by(|(a, a_sigs), (b, b_sigs)| {
+            let a_key = a_sigs
+                .first()
+                .map(|(_, sig)| sig.canonical.as_str())
+                .unwrap_or(a.selector.as_str());
+            let b_key = b_sigs
+                .first()
+                .map(|(_, sig)| sig.canonical.as_str())
+                .unwrap_or(b.selector.as_str());
+            a_key
+                .cmp(b_key)
                 .then_with(|| a.selector.cmp(&b.selector))
                 .then_with(|| a.entry_pc.cmp(&b.entry_pc))
+                .then_with(|| mutability_rank(a.mutability).cmp(&mutability_rank(b.mutability)))
+                .then_with(|| a.reachable_blocks.cmp(&b.reachable_blocks))
+                .then_with(|| a.has_dynamic_jumps.cmp(&b.has_dynamic_jumps))
+                .then_with(|| a.has_nonpayable_guard.cmp(&b.has_nonpayable_guard))
         });
 
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
-        for func in functions {
+        let mut used_keys: BTreeSet<String> = BTreeSet::new();
+        for (func, candidates) in rows {
             let mut_kw = mutability_keyword(func.mutability);
             let mut_label = mutability_label(func.mutability);
-            if let Some(cands) = fn_names.get(&func.selector)
-                && let Some(first) = cands.first()
-            {
-                let alt = if cands.len() > 1 {
-                    format!(" | alts: {}", cands[1..cands.len().min(4)].join(", "))
-                } else {
+            let safe_selector = sanitize_block_comment(&func.selector);
+
+            let chosen = candidates
+                .iter()
+                .find(|(_, sig)| !used_keys.contains(&sig.canonical));
+
+            if let Some((chosen_idx, sig)) = chosen {
+                used_keys.insert(sig.canonical.clone());
+                let raw_candidates = fn_names
+                    .get(&func.selector)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let mut alts: Vec<String> = Vec::new();
+                for (idx, raw) in raw_candidates.iter().enumerate() {
+                    if idx == *chosen_idx {
+                        continue;
+                    }
+                    let Some(alt_sig) = parse_signature(raw, SigKind::Function) else {
+                        continue;
+                    };
+                    if alt_sig.canonical == sig.canonical
+                        || alts.iter().any(|a| a == &alt_sig.declaration)
+                    {
+                        continue;
+                    }
+                    alts.push(alt_sig.declaration);
+                    if alts.len() >= 3 {
+                        break;
+                    }
+                }
+                let alt = if alts.is_empty() {
                     String::new()
+                } else {
+                    format!(" | alts: {}", alts.join(", "))
                 };
                 let _ = writeln!(
                     out,
-                    "    function {first} external{mut_kw} {{ /* selector={} mutability={mut_label} entry=0x{:x} blocks={}{} */ }}",
-                    func.selector, func.entry_pc, func.reachable_blocks, alt
+                    "    function {} external{mut_kw} {{ /* selector={} mutability={mut_label} entry=0x{:x} blocks={}{} */ }}",
+                    sig.declaration, safe_selector, func.entry_pc, func.reachable_blocks, alt
                 );
             } else {
-                let ident = selector_identifier(&func.selector);
+                let base_ident = format!("unresolved_{}", selector_identifier(&func.selector));
+                let mut unique_name = base_ident.clone();
+                let mut counter = 2usize;
+                while !used_keys.insert(format!("{unique_name}()")) {
+                    unique_name = format!("{base_ident}_{counter}");
+                    counter += 1;
+                }
                 let _ = writeln!(
                     out,
-                    "    function unresolved_{ident}() external{mut_kw} {{ /* selector={} mutability={mut_label} entry=0x{:x} blocks={} */ }}",
-                    func.selector, func.entry_pc, func.reachable_blocks
+                    "    function {unique_name}() external{mut_kw} {{ /* selector={} mutability={mut_label} entry=0x{:x} blocks={} */ }}",
+                    safe_selector, func.entry_pc, func.reachable_blocks
                 );
             }
         }

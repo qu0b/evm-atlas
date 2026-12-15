@@ -367,3 +367,331 @@ fn fallback_is_emitted_only_when_detected() {
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
     assert!(out.contains("fallback() external payable { /* detected */ }"));
 }
+
+#[test]
+fn header_natspec_attaches_to_contract_after_pragma() {
+    let mut analysis = base_analysis();
+    analysis.proxy = ProxyInfo {
+        kind: ProxyKind::Eip1967TransparentOrUups,
+        static_target: None,
+        slots_to_probe: vec!["0xdeadbeef".to_string()],
+        has_delegatecall: true,
+    };
+    let (fn_names, ev_names) = empty_maps();
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+
+    assert!(out.starts_with("// SPDX-License-Identifier: UNLICENSED\n"));
+    let pragma_pos = out.find("pragma solidity ^0.8.0;").unwrap();
+    let title_pos = out.find("/// @title Contract_").unwrap();
+    let contract_pos = out.find("contract Contract_").unwrap();
+    assert!(pragma_pos < title_pos && title_pos < contract_pos);
+    assert!(!out[..pragma_pos].contains("/// @"));
+    let natspec = &out[title_pos..contract_pos];
+    assert!(natspec.lines().all(|line| line.starts_with("///")));
+    assert!(out[contract_pos..].starts_with("contract Contract_01234567 {"));
+}
+
+#[test]
+fn vyper_metadata_header_is_rendered() {
+    let mut analysis = base_analysis();
+    analysis.metadata = Some(ContractMetadata {
+        offset: 10,
+        tail_len: 8,
+        compiler: Some("vyper".to_string()),
+        compiler_version: Some("0.3.10".to_string()),
+        ipfs_hex: None,
+        swarm_hex: None,
+        experimental: false,
+        keys: vec!["vyper".to_string()],
+    });
+    let (fn_names, ev_names) = empty_maps();
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+    assert!(out.contains("/// @dev Metadata: compiler=vyper version=0.3.10 ipfs=none swarm=none"));
+}
+
+#[test]
+fn malicious_signatures_are_rejected_or_normalized_never_injected() {
+    let mut analysis = base_analysis();
+    analysis.dispatch.functions = vec![
+        func("0xaaaaaaaa", Mutability::View, 0x10),
+        func("0xbbbbbbbb", Mutability::Nonpayable, 0x20),
+        func("0xcccccccc", Mutability::Pure, 0x30),
+    ];
+    let topic_a = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let topic_b = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let topic_c = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    analysis.dispatch.events = vec![
+        event(topic_a, 2, 1),
+        event(topic_b, 1, 2),
+        event(topic_c, 3, 3),
+    ];
+
+    let mut fn_names = BTreeMap::new();
+    fn_names.insert(
+        "0xaaaaaaaa".to_string(),
+        vec![
+            "evil()\n    function injected() external {}\n//".to_string(),
+            "good(string,uint256[])".to_string(),
+            "pwn(uint256)/* */".to_string(),
+            "alsoGood(address)".to_string(),
+        ],
+    );
+    fn_names.insert(
+        "0xbbbbbbbb".to_string(),
+        vec![
+            "bad() } contract Evil { uint x; //".to_string(),
+            "bad( uint256".to_string(),
+        ],
+    );
+    fn_names.insert(
+        "0xcccccccc".to_string(),
+        vec!["close()*/; function hacked() external {}".to_string()],
+    );
+
+    let mut ev_names = BTreeMap::new();
+    ev_names.insert(
+        topic_a.to_string(),
+        vec![
+            "EvilEvent(string)\n}\ncontract Evil {".to_string(),
+            "Transfer(address,address,uint256)".to_string(),
+        ],
+    );
+    ev_names.insert(
+        topic_b.to_string(),
+        vec!["HackEvent()*/; function hacked() external {}".to_string()],
+    );
+    ev_names.insert(
+        topic_c.to_string(),
+        vec!["event SafeEvent(bytes,(address,uint256)[])".to_string()],
+    );
+
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+
+    assert!(out.contains("function good(string calldata,uint256[] calldata) external view {"));
+    assert!(out.contains("alts: alsoGood(address)"));
+    assert!(out.contains("function unresolved_bbbbbbbb() external {"));
+    assert!(out.contains("function unresolved_cccccccc() external pure {"));
+    assert!(out.contains(
+        "event Transfer(address,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
+    ));
+    assert!(out.contains(
+        "event SafeEvent(bytes,(address,uint256)[]); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
+    ));
+    assert!(out.contains("// event UnknownEvent_bbbbbbbb (LOG1,"));
+
+    for forbidden in [
+        "injected",
+        "pwn",
+        "hacked",
+        "EvilEvent",
+        "Evil {",
+        "HackEvent",
+    ] {
+        assert!(
+            !out.contains(forbidden),
+            "unexpected injected text: {forbidden}"
+        );
+    }
+    assert_eq!(out.matches("\ncontract ").count(), 1);
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("function "))
+            .count(),
+        3
+    );
+    assert_eq!(out.matches("/*").count(), out.matches("*/").count());
+}
+
+#[test]
+fn untrusted_metadata_and_storage_strings_cannot_escape_comments() {
+    let mut analysis = base_analysis();
+    analysis.codehash = "0x1234abcd\ncontract EvilToken {".to_string();
+    analysis.metadata = Some(ContractMetadata {
+        offset: 1,
+        tail_len: 2,
+        compiler: Some("solc\ncontract EvilMeta {".to_string()),
+        compiler_version: Some("0.8.26*/".to_string()),
+        ipfs_hex: Some("abc\r\n// evil".to_string()),
+        swarm_hex: Some("x*/y".to_string()),
+        experimental: false,
+        keys: vec!["solc".to_string()],
+    });
+    analysis.proxy = ProxyInfo {
+        kind: ProxyKind::CustomDelegatecallProxy,
+        static_target: Some("0xabc\n    function injected() external {}".to_string()),
+        slots_to_probe: vec!["0x1\n// injected".to_string()],
+        has_delegatecall: true,
+    };
+    analysis.symbolic.storage_slots = vec![slot(
+        "0x1\n    function injected() external {}",
+        false,
+        StorageAccessKind::Read,
+    )];
+    analysis.dispatch.events = vec![event(
+        "0xdeadbeef\n    function injected() external {}",
+        1,
+        0,
+    )];
+    analysis
+        .dispatch
+        .functions
+        .push(func("0x1234\n5678", Mutability::View, 0));
+
+    let (fn_names, ev_names) = empty_maps();
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+
+    assert!(out.contains("contract Contract_1234abcd {"));
+    assert_eq!(out.matches("\ncontract ").count(), 1);
+    assert!(!out.contains("\n    function injected"));
+    assert!(!out.contains("\n// injected"));
+    assert!(out.contains("/// @dev Metadata: compiler=solc contract EvilMeta {"));
+    assert!(out.contains("/// @dev Proxy: kind=custom_delegatecall_proxy"));
+    assert!(out.contains("function unresolved_1234_5678() external view {"));
+}
+
+#[test]
+fn signatures_normalize_data_locations_tuple_types_and_whitespace() {
+    let mut analysis = base_analysis();
+    analysis.dispatch.functions = vec![
+        func("0x11111111", Mutability::View, 0x10),
+        func("0x22222222", Mutability::Nonpayable, 0x20),
+    ];
+    let topic_refs = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    let topic_deposit = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    analysis.dispatch.events = vec![event(topic_refs, 3, 1), event(topic_deposit, 2, 2)];
+
+    let mut fn_names = BTreeMap::new();
+    fn_names.insert(
+        "0x11111111".to_string(),
+        vec!["withRefs(string memory s, bytes calldata b, uint256[] storage a, (address,uint256)[] calldata t, tuple(address,bytes) pair, bytes32 h, address payable who)".to_string()],
+    );
+    fn_names.insert(
+        "0x22222222".to_string(),
+        vec!["function transferFrom(address from, uint256 amount)".to_string()],
+    );
+    let mut ev_names = BTreeMap::new();
+    ev_names.insert(
+        topic_refs.to_string(),
+        vec![
+            "event TransferWithRefs(address,string,bytes,(address,uint256)[],uint256[2])"
+                .to_string(),
+        ],
+    );
+    ev_names.insert(
+        topic_deposit.to_string(),
+        vec!["Deposit(string indexed s, uint256[] memory a)".to_string()],
+    );
+
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+
+    assert!(out.contains(
+        "function withRefs(string calldata,bytes calldata,uint256[] calldata,(address,uint256)[] calldata,(address,bytes) calldata,bytes32,address) external view {"
+    ));
+    assert!(out.contains("function transferFrom(address,uint256) external {"));
+    assert!(
+        out.contains(
+            "event TransferWithRefs(address,string,bytes,(address,uint256)[],uint256[2]);"
+        )
+    );
+    assert!(out.contains("event Deposit(string,uint256[]);"));
+    assert!(!out.contains("indexed"));
+    assert!(!out.contains("memory"));
+    assert!(!out.contains("storage"));
+}
+
+#[test]
+fn duplicate_identifiers_and_overloads_are_disambiguated() {
+    let mut analysis = base_analysis();
+    analysis.symbolic.storage_slots = vec![
+        slot("0xAB", false, StorageAccessKind::Read),
+        slot("0xab", false, StorageAccessKind::Read),
+        slot("0x2", true, StorageAccessKind::Read),
+        slot("0x2", true, StorageAccessKind::Write),
+    ];
+    analysis.dispatch.functions = vec![
+        func("0xaaaaaaaa", Mutability::View, 0x10),
+        func("0xbbbbbbbb", Mutability::View, 0x20),
+        func("0xcccccccc", Mutability::Nonpayable, 0x30),
+        func("0xdddddddd", Mutability::Nonpayable, 0x40),
+        func("0x12345678", Mutability::Pure, 0x50),
+        func("0x12345678", Mutability::Pure, 0x60),
+    ];
+    let topic_dup_1 = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let topic_dup_2 = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    analysis.dispatch.events = vec![
+        event(topic_dup_1, 1, 1),
+        event(topic_dup_1, 1, 2),
+        event(topic_dup_2, 1, 3),
+    ];
+
+    let mut fn_names = BTreeMap::new();
+    fn_names.insert("0xaaaaaaaa".to_string(), vec!["foo()".to_string()]);
+    fn_names.insert("0xbbbbbbbb".to_string(), vec!["foo()".to_string()]);
+    fn_names.insert(
+        "0xcccccccc".to_string(),
+        vec!["overloaded(uint256)".to_string()],
+    );
+    fn_names.insert(
+        "0xdddddddd".to_string(),
+        vec!["overloaded(address)".to_string()],
+    );
+    let mut ev_names = BTreeMap::new();
+    ev_names.insert(topic_dup_1.to_string(), vec!["Dup(uint256)".to_string()]);
+    ev_names.insert(topic_dup_2.to_string(), vec!["Dup(uint256)".to_string()]);
+
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+
+    assert!(out.contains("uint256 internal slot_ab; // slot=0xAB access=read"));
+    assert!(out.contains("uint256 internal slot_ab_2; // slot=0xab access=read"));
+    assert!(
+        out.contains(
+            "mapping(uint256 => uint256) internal mapping_slot_2; // slot=0x2 access=read"
+        )
+    );
+    assert!(out.contains(
+        "mapping(uint256 => uint256) internal mapping_slot_2_2; // slot=0x2 access=write"
+    ));
+
+    assert_eq!(out.matches("function foo() external view {").count(), 1);
+    assert!(out.contains("function unresolved_bbbbbbbb() external view {"));
+    assert!(out.contains("function overloaded(uint256) external {"));
+    assert!(out.contains("function overloaded(address) external {"));
+    assert_eq!(
+        out.matches("function unresolved_12345678() external pure {")
+            .count(),
+        1
+    );
+    assert!(
+        out.contains("function unresolved_12345678_2() external pure {"),
+        "duplicate unresolved selectors must get unique identifiers"
+    );
+    assert_eq!(out.matches("event Dup(uint256);").count(), 1);
+
+    let mut reversed = analysis.clone();
+    reversed.symbolic.storage_slots.reverse();
+    reversed.dispatch.functions.reverse();
+    reversed.dispatch.events.reverse();
+    assert_eq!(out, emit_solidity_skeleton(&reversed, &fn_names, &ev_names));
+}
+
+#[test]
+fn edge_cases_zero_selector_and_log0_to_log4_events() {
+    let mut analysis = base_analysis();
+    analysis
+        .dispatch
+        .functions
+        .push(func("0x00000000", Mutability::View, 0));
+    let topic_alpha = "0x0000000000000000000000000000000000000000000000000000000000000001";
+    let topic_beta = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    analysis.dispatch.events.push(event(topic_alpha, 0, 0));
+    analysis.dispatch.events.push(event(topic_beta, 4, 1));
+    let (fn_names, ev_names) = empty_maps();
+    let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+    assert!(out.contains("function unresolved_00000000() external view {"));
+    assert!(out.contains(&format!(
+        "// event UnknownEvent_00000000 (LOG0, topic0={topic_alpha})"
+    )));
+    assert!(out.contains(&format!(
+        "// event UnknownEvent_bbbbbbbb (LOG4, topic0={topic_beta})"
+    )));
+}
