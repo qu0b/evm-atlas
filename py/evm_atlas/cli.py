@@ -16,6 +16,8 @@ from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .rpc import ArchiveRpcClient
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 
+MAX_BLOCK_RANGE = 100_000
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -125,15 +127,13 @@ def format_eval_summary(report: dict[str, Any]) -> str:
                 f" tp={c['tp_selectors']}/{c['gt_selectors']}"
             )
             if c["missed_selectors"]:
-                lines.append(
-                    f"    missed ({len(c['missed_selectors'])}): "
-                    f"{', '.join(c['missed_selectors'][:6])}"
-                )
+                missed = c["missed_selectors"]
+                missed_suffix = f", ... (+{len(missed) - 6} more)" if len(missed) > 6 else ""
+                lines.append(f"    missed ({len(missed)}): {', '.join(missed[:6])}{missed_suffix}")
             if c["extra_selectors"]:
-                lines.append(
-                    f"    extra  ({len(c['extra_selectors'])}): "
-                    f"{', '.join(c['extra_selectors'][:6])}"
-                )
+                extra = c["extra_selectors"]
+                extra_suffix = f", ... (+{len(extra) - 6} more)" if len(extra) > 6 else ""
+                lines.append(f"    extra  ({len(extra)}): {', '.join(extra[:6])}{extra_suffix}")
     return "\n".join(lines)
 
 
@@ -146,6 +146,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--from-block and --to-block must be non-negative")
         if args.from_block > args.to_block:
             parser.error("--from-block must be <= --to-block")
+        if args.to_block - args.from_block + 1 > MAX_BLOCK_RANGE:
+            parser.error(f"block range exceeds maximum of {MAX_BLOCK_RANGE} blocks")
     elif args.cmd == "llm-lift":
         if args.limit < 1:
             parser.error("--limit must be >= 1")

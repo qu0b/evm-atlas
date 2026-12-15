@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -289,10 +290,15 @@ def test_parser_all_subcommands_explicit_flags():
         (["sync-blocks", "--from-block", "10", "--to-block", "5"], "--from-block"),
         (["sync-blocks", "--from-block", "-1", "--to-block", "5"], "non-negative"),
         (["sync-blocks", "--from-block", "0", "--to-block", "-1"], "non-negative"),
+        (["sync-blocks", "--from-block", "0", "--to-block", str(cli.MAX_BLOCK_RANGE)], "maximum"),
         (["llm-lift", "--limit", "0"], "--limit"),
+        (["llm-lift", "--limit", "-1"], "--limit"),
         (["llm-lift", "--concurrency", "0"], "--concurrency"),
+        (["llm-lift", "--concurrency", "-1"], "--concurrency"),
+        (["llm-lift", "--concurrency", "33"], "--concurrency"),
         (["llm-lift", "--concurrency", "64"], "--concurrency"),
         (["llm-diagnose", "--max-cases", "0"], "--max-cases"),
+        (["llm-diagnose", "--max-cases", "-1"], "--max-cases"),
     ],
 )
 def test_argument_validation_errors(argv, fragment, capsys):
@@ -301,6 +307,21 @@ def test_argument_validation_errors(argv, fragment, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert fragment in err
+
+
+def test_llm_validation_boundaries_accepted(monkeypatch, capsys):
+    async def fake_lift(**kwargs):
+        return []
+
+    async def fake_diagnose(**kwargs):
+        return []
+
+    monkeypatch.setattr(cli, "batch_lift_contracts", fake_lift)
+    monkeypatch.setattr(cli, "diagnose_eval_failures", fake_diagnose)
+
+    assert cli.main(["llm-lift", "--limit", "1", "--concurrency", "32"]) == 0
+    assert cli.main(["llm-diagnose", "--max-cases", "1"]) == 0
+    capsys.readouterr()
 
 
 # --- rpc-check --------------------------------------------------------------
@@ -320,6 +341,42 @@ def test_rpc_check_json(capsys):
 
 
 # --- bootstrap-sourcify -----------------------------------------------------
+
+
+def test_bootstrap_sourcify_rpc_flag_inversion_and_multiple_addresses(monkeypatch, capsys):
+    result = {"requested": 2, "sourcify_found": 1, "ingested": 1, "skipped": 1}
+    captured: list[dict] = []
+
+    def fake_bootstrap(**kwargs):
+        captured.append(kwargs)
+        return result
+
+    monkeypatch.setattr(cli, "bootstrap_from_sourcify", fake_bootstrap)
+
+    base_argv = [
+        "bootstrap-sourcify",
+        "--db",
+        "custom.db",
+        "--rpc",
+        "http://rpc",
+        "--addresses",
+        "0xAbC",
+        "0xdef",
+    ]
+    assert cli.main(base_argv) == 0
+    first_out = capsys.readouterr().out
+    assert json.loads(first_out) == result
+    assert captured[-1] == {
+        "addresses": ["0xAbC", "0xdef"],
+        "db_path": Path("custom.db"),
+        "rpc_url": "http://rpc",
+        "use_rpc_fallback": True,
+    }
+
+    assert cli.main([*base_argv, "--no-rpc"]) == 0
+    second_out = capsys.readouterr().out
+    assert second_out == first_out
+    assert captured[-1]["use_rpc_fallback"] is False
 
 
 def test_bootstrap_sourcify(monkeypatch, capsys):
@@ -361,6 +418,12 @@ def test_sync_blocks_empty_range_skips_shell_out(monkeypatch, capsys):
     monkeypatch.setattr(cli.subprocess, "run", fail_run)
 
     assert cli.main(["sync-blocks", "--from-block", "10", "--to-block", "10"]) == 0
+    assert capsys.readouterr().out == "No top-level deployments found in range.\n"
+    assert FakeRpc.instances[0].closed is True
+
+
+def test_sync_blocks_zero_single_block_is_valid(monkeypatch, capsys):
+    assert cli.main(["sync-blocks", "--from-block", "0", "--to-block", "0"]) == 0
     assert capsys.readouterr().out == "No top-level deployments found in range.\n"
 
 
@@ -410,6 +473,7 @@ def test_sync_blocks_text_and_temp_cleanup(monkeypatch, capsys):
     ]
     assert [json.loads(line) for line in captured["content"].splitlines()] == [row]
     assert not captured["path"].exists()
+    assert FakeRpc.instances[0].closed is True
 
 
 def test_sync_blocks_json_and_temp_cleanup(monkeypatch, capsys):
@@ -471,6 +535,47 @@ def test_format_eval_summary():
     ]
 
 
+def test_format_eval_summary_empty_db():
+    report = {
+        "contracts_evaluated": 0,
+        "selectors": {
+            "tp": 0,
+            "pred": 0,
+            "gt": 0,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+        },
+        "events": {
+            "tp": 0,
+            "pred": 0,
+            "gt": 0,
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+        },
+        "mutability": {"exact": 0, "checked": 0, "accuracy": 0.0},
+        "per_contract": [],
+    }
+    assert cli.format_eval_summary(report).splitlines() == [
+        "Evaluated 0 verified unique bytecodes:",
+        "  Selectors : P=1.0000  R=1.0000  F1=1.0000 (tp=0 pred=0 gt=0)",
+        "  Events    : P=1.0000  R=1.0000  F1=1.0000 (tp=0 pred=0 gt=0)",
+        "  Mutability: acc=0.0000 (0/0)",
+    ]
+
+
+def test_format_eval_summary_truncates_long_selector_lists():
+    report = make_eval_report()
+    missed = [f"0x{i:08x} (f{i}())" for i in range(8)]
+    extra = [f"0x{i:08x}" for i in range(7)]
+    report["per_contract"][1]["missed_selectors"] = missed
+    report["per_contract"][1]["extra_selectors"] = extra
+    lines = cli.format_eval_summary(report).splitlines()
+    assert "    missed (8): " + ", ".join(missed[:6]) + ", ... (+2 more)" in lines
+    assert "    extra  (7): " + ", ".join(extra[:6]) + ", ... (+1 more)" in lines
+
+
 def test_eval_text(monkeypatch, capsys):
     report = make_eval_report()
     captured = {}
@@ -497,11 +602,29 @@ def test_eval_json(monkeypatch, capsys):
     monkeypatch.setattr(cli, "evaluate_store", fake_evaluate)
 
     assert cli.main(["eval", "--db", "eval.db", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == report
+    out = capsys.readouterr().out
+    assert out == json.dumps(report, indent=2) + "\n"
+    assert json.loads(out) == report
     assert captured["db_path"] == Path("eval.db")
 
 
 # --- llm-status -------------------------------------------------------------
+
+
+def test_main_without_argv_uses_sys_argv(monkeypatch, capsys):
+    status = {"provider": "openai", "api_key_configured": True}
+    captured = {}
+
+    def fake_status(**kwargs):
+        captured.update(kwargs)
+        return status
+
+    monkeypatch.setattr(cli, "check_llm_status", fake_status)
+    monkeypatch.setattr(sys, "argv", ["evm-atlas-py", "llm-status", "--provider", "openai"])
+
+    assert cli.main() == 0
+    assert json.loads(capsys.readouterr().out) == status
+    assert captured == {"provider": "openai", "base_url": None, "model": None}
 
 
 def test_llm_status(monkeypatch, capsys):
@@ -611,6 +734,44 @@ def test_llm_lift_json(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == rows
 
 
+@pytest.mark.parametrize(
+    ("extra_argv", "expected"),
+    [
+        ([], None),
+        (["--codehashes"], []),
+        (["--codehashes", "0xaa", "0xbb"], ["0xaa", "0xbb"]),
+    ],
+)
+def test_llm_lift_codehashes_passthrough(monkeypatch, capsys, extra_argv, expected):
+    captured = {}
+
+    async def fake_lift(**kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(cli, "batch_lift_contracts", fake_lift)
+
+    assert cli.main(["llm-lift", *extra_argv]) == 0
+    capsys.readouterr()
+    assert captured["codehashes"] == expected
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]])
+def test_llm_lift_never_prints_api_key(monkeypatch, capsys, mode):
+    secret = "super-secret-api-key"
+
+    async def fake_lift(**kwargs):
+        assert kwargs["api_key"] == secret
+        return make_lift_rows()
+
+    monkeypatch.setattr(cli, "batch_lift_contracts", fake_lift)
+
+    assert cli.main(["llm-lift", "--api-key", secret, *mode]) == 0
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
 # --- llm-diagnose -----------------------------------------------------------
 
 
@@ -705,3 +866,27 @@ def test_llm_diagnose_with_failures_json(monkeypatch, capsys):
 
     assert cli.main(["llm-diagnose", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == rows
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]])
+def test_llm_diagnose_never_prints_api_key(monkeypatch, capsys, mode):
+    secret = "super-secret-api-key"
+    rows = [
+        {
+            "contract_name": "Foo",
+            "codehash": "0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            "elapsed_ms": 123,
+            "content": "Diagnosis body",
+        }
+    ]
+
+    async def fake_diagnose(**kwargs):
+        assert kwargs["api_key"] == secret
+        return rows
+
+    monkeypatch.setattr(cli, "diagnose_eval_failures", fake_diagnose)
+
+    assert cli.main(["llm-diagnose", "--api-key", secret, *mode]) == 0
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
