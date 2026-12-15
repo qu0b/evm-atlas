@@ -6,11 +6,23 @@
 //! recognizes common Solidity authorization idioms:
 //!
 //! - `OwnerSlot`: `EQ(CALLER, Mask160(SLOAD(slot)))` (Solidity `Ownable` / `onlyOwner`)
-//! - `RoleMapping`: OpenZeppelin `AccessControl` nested mapping `KECCAK256` slot check
+//! - `AdminSlot`: `EQ(CALLER, Mask160(SLOAD(EIP-1967 admin slot)))`
+//! - `RoleMapping`: OpenZeppelin `AccessControl` nested mapping `KECCAK256` slot check,
+//!   or a single-level `mapping(address => bool)` allowlist (`role_id: None`)
 //! - `ImmutableAdmin`: `EQ(CALLER, PUSH20/PUSH32 const_addr)`
+//! - `OnlySelf`: `EQ(CALLER, ADDRESS)` internal callback / `onlySelf` guard
 //! - `EoaOnly`: `EQ(ORIGIN, CALLER)` (`require(tx.origin == msg.sender)`)
 //! - `TxOriginAuth`: `EQ(ORIGIN, SLOAD(slot) | const_addr)` (tx.origin auth anti-pattern)
 //! - `Public`: no dominating caller/origin authorization guard detected
+//!
+//! Guards are only accepted when the reverting branch is the *failure* arm
+//! (polarity is normalized from the branch that leads to `REVERT`/`INVALID`), the
+//! predicate is positive authorization (never an inverted blacklist), and the guard
+//! block dominates every reachable state-modifying sink and normal exit.
+//!
+//! `assess_access_control` additionally reports high-severity privilege risks when an
+//! unprotected (`Public`) function reaches `SELFDESTRUCT`, `DELEGATECALL`, an EIP-1967
+//! slot write, or an owner-slot write.
 
 use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
@@ -21,22 +33,66 @@ const MAX_TRACE_BLOCKS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessControl {
-    /// No early caller/origin authorization guard found.
+    /// No dominating caller/origin authorization guard found.
     Public,
     /// `EQ(CALLER, Mask160(SLOAD(slot)))` guarding a reverting failure arm.
     OwnerSlot { slot: [u8; 32] },
-    /// OpenZeppelin `AccessControl` role-mapping membership check.
+    /// `EQ(CALLER, Mask160(SLOAD(EIP-1967 admin slot)))` proxy admin guard.
+    AdminSlot { slot: [u8; 32] },
+    /// OpenZeppelin `AccessControl` role-mapping membership check. `role_id: None`
+    /// denotes a single-level `mapping(address => bool)` allowlist.
     RoleMapping {
         mapping_slot: [u8; 32],
         role_id: Option<[u8; 32]>,
     },
     /// `EQ(CALLER, const_addr)` guarding a reverting failure arm.
     ImmutableAdmin { address: [u8; 20] },
+    /// `EQ(CALLER, ADDRESS)` internal callback / `onlySelf` guard.
+    OnlySelf,
     /// `EQ(ORIGIN, CALLER)` EOA-only guard.
     EoaOnly,
     /// `EQ(ORIGIN, storage/const address)` authentication anti-pattern.
     TxOriginAuth,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RiskSeverity {
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrivilegeSink {
+    SelfDestruct,
+    DelegateCall,
+    Eip1967SlotWrite { slot: [u8; 32] },
+    OwnerSlotWrite { slot: [u8; 32] },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivilegeRisk {
+    pub pc: usize,
+    pub severity: RiskSeverity,
+    pub sink: PrivilegeSink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardAssessment {
+    pub access: AccessControl,
+    pub risks: Vec<PrivilegeRisk>,
+}
+
+const EIP1967_IMPL_SLOT: [u8; 32] = [
+    0x36, 0x08, 0x94, 0xa1, 0x3b, 0xa1, 0xa3, 0x21, 0x06, 0x67, 0xc8, 0x28, 0x49, 0x2d, 0xb9, 0x8d,
+    0xca, 0x3e, 0x20, 0x76, 0xcc, 0x37, 0x35, 0xa9, 0x20, 0xa3, 0xca, 0x50, 0x5d, 0x38, 0x2b, 0xbc,
+];
+const EIP1967_ADMIN_SLOT: [u8; 32] = [
+    0xb5, 0x31, 0x27, 0x68, 0x4a, 0x56, 0x8b, 0x31, 0x73, 0xae, 0x13, 0xb9, 0xf8, 0xa6, 0x01, 0x6e,
+    0x24, 0x3e, 0x63, 0xb6, 0xe8, 0xee, 0x11, 0x78, 0xd6, 0xa7, 0x17, 0x85, 0x0b, 0x5d, 0x61, 0x03,
+];
+const EIP1967_BEACON_SLOT: [u8; 32] = [
+    0xa3, 0xf0, 0xad, 0x74, 0xe5, 0x42, 0x3a, 0xeb, 0xfd, 0x80, 0xd3, 0xef, 0x43, 0x46, 0x57, 0x83,
+    0x35, 0xa9, 0xa7, 0x2a, 0xea, 0xee, 0x59, 0xff, 0x6c, 0xb3, 0x58, 0x2b, 0x35, 0x13, 0x3d, 0x50,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
@@ -44,6 +100,7 @@ enum Value {
     Const([u8; 32]),
     Caller,
     Origin,
+    Address,
     Sload(Box<Value>),
     Mask160(Box<Value>),
     Eq(Box<Value>, Box<Value>),
@@ -58,14 +115,18 @@ struct State {
 }
 
 /// Classify the authorization/privilege guard enforced on the early guard path
-/// of the function rooted at `entry_pc`.
-pub fn classify_access_control(
+/// of the function rooted at `entry_pc`, and report high-severity privilege risks
+/// for sensitive sinks reachable without a dominating guard.
+pub fn assess_access_control(
     entry_pc: usize,
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-) -> AccessControl {
+) -> GuardAssessment {
     if !cfg.blocks.contains_key(&entry_pc) {
-        return AccessControl::Public;
+        return GuardAssessment {
+            access: AccessControl::Public,
+            risks: Vec::new(),
+        };
     }
 
     let mut visited = BTreeSet::new();
@@ -74,7 +135,9 @@ pub fn classify_access_control(
     queue.push_back((entry_pc, State::default()));
 
     let mut explored = 0usize;
-    let mut findings: Vec<(usize, u8, AccessControl)> = Vec::new();
+    // (guard block start pc, JUMPI pc, rank, classification)
+    let mut candidates: Vec<(usize, usize, u8, AccessControl)> = Vec::new();
+    let mut sinks: Vec<PrivilegeRisk> = Vec::new();
 
     while let Some((block_pc, mut state)) = queue.pop_front() {
         if explored >= MAX_TRACE_BLOCKS {
@@ -87,15 +150,10 @@ pub fn classify_access_control(
 
         let end = block.insn_end.min(insns.len());
         let start = block.insn_start.min(end);
-        let mut stopped = false;
         let mut jumpi: Option<(usize, Value)> = None;
 
         for insn in &insns[start..end] {
             let byte = insn.opcode.byte;
-            if insn.opcode.is_state_modifying {
-                stopped = true;
-                break;
-            }
             match byte {
                 0x5f => push(&mut state, Value::Const([0u8; 32])),
                 0x60..=0x7f => {
@@ -119,6 +177,7 @@ pub fn classify_access_control(
                         state.stack.swap(len - 1, len - 1 - depth);
                     }
                 }
+                0x30 => push(&mut state, Value::Address),
                 0x32 => push(&mut state, Value::Origin),
                 0x33 => push(&mut state, Value::Caller),
                 0x14 => {
@@ -165,6 +224,11 @@ pub fn classify_access_control(
                     let slot = pop(&mut state);
                     push(&mut state, Value::Sload(Box::new(slot)));
                 }
+                0x55 => {
+                    let slot = pop(&mut state);
+                    let value = pop(&mut state);
+                    record_sstore(insn.pc, &slot, &value, &mut sinks);
+                }
                 0x56 => {
                     let _ = pop(&mut state);
                     break;
@@ -175,25 +239,61 @@ pub fn classify_access_control(
                     jumpi = Some((insn.pc, cond));
                     break;
                 }
+                0xf4 => {
+                    sinks.push(PrivilegeRisk {
+                        pc: insn.pc,
+                        severity: RiskSeverity::High,
+                        sink: PrivilegeSink::DelegateCall,
+                    });
+                    apply_generic(insn, &mut state);
+                }
+                0xff => {
+                    sinks.push(PrivilegeRisk {
+                        pc: insn.pc,
+                        severity: RiskSeverity::High,
+                        sink: PrivilegeSink::SelfDestruct,
+                    });
+                    break;
+                }
                 0x00 | 0xf3 | 0xfd | 0xfe => break,
+                _ if insn.opcode.is_state_modifying => apply_generic(insn, &mut state),
                 _ if insn.opcode.is_terminator => break,
                 _ => apply_generic(insn, &mut state),
             }
         }
 
-        if let Some((pc, cond)) = jumpi
-            && block
-                .edges
-                .iter()
-                .any(|edge| block_reverts(cfg, edge.target_pc, 0))
-            && let Some(ac) = classify_condition(&cond)
-        {
-            findings.push((pc, access_rank(&ac), ac));
+        if let Some((pc, cond)) = jumpi {
+            let mut true_target = None;
+            let mut false_target = None;
+            for edge in &block.edges {
+                match edge.kind {
+                    evm_re::cfg::EdgeKind::ConditionalJumpTrue => {
+                        true_target = Some(edge.target_pc);
+                    }
+                    evm_re::cfg::EdgeKind::ConditionalJumpFalse => {
+                        false_target = Some(edge.target_pc);
+                    }
+                    evm_re::cfg::EdgeKind::Jump | evm_re::cfg::EdgeKind::Fallthrough => {}
+                }
+            }
+            if let (Some(t), Some(f)) = (true_target, false_target) {
+                let true_reverts = block_reverts(cfg, t, 0);
+                let false_reverts = block_reverts(cfg, f, 0);
+                let polarity = match (true_reverts, false_reverts) {
+                    // JUMPI taken path is the failure arm: normal execution continues on false.
+                    (true, false) => Some(true),
+                    // Fallthrough path is the failure arm: normal execution continues on true.
+                    (false, true) => Some(false),
+                    _ => None,
+                };
+                if let Some(revert_when_true) = polarity
+                    && let Some(ac) = classify_condition(&cond, revert_when_true)
+                {
+                    candidates.push((block.start_pc, pc, access_rank(&ac), ac));
+                }
+            }
         }
 
-        if stopped {
-            continue;
-        }
         for edge in &block.edges {
             if block_reverts(cfg, edge.target_pc, 0) {
                 continue;
@@ -204,22 +304,126 @@ pub fn classify_access_control(
         }
     }
 
-    findings.sort_by_key(|(pc, rank, _)| (*pc, *rank));
-    findings
+    candidates.retain(|(block_pc, _, _, _)| guard_dominates(entry_pc, *block_pc, insns, cfg));
+    candidates.sort_by_key(|(_, pc, rank, _)| (*pc, *rank));
+    let access = candidates
         .into_iter()
         .next()
-        .map(|(_, _, ac)| ac)
-        .unwrap_or(AccessControl::Public)
+        .map(|(_, _, _, ac)| ac)
+        .unwrap_or(AccessControl::Public);
+
+    let mut risks = if access == AccessControl::Public {
+        sinks
+    } else {
+        Vec::new()
+    };
+    risks.sort_by(|a, b| (a.pc, &a.sink).cmp(&(b.pc, &b.sink)));
+    risks.dedup();
+    GuardAssessment { access, risks }
+}
+
+/// Classify the authorization/privilege guard enforced on the early guard path
+/// of the function rooted at `entry_pc`.
+pub fn classify_access_control(
+    entry_pc: usize,
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> AccessControl {
+    assess_access_control(entry_pc, insns, cfg).access
+}
+
+/// Return high-severity privilege risks only when the function has no dominating
+/// authorization guard.
+pub fn privilege_risks(
+    entry_pc: usize,
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> Vec<PrivilegeRisk> {
+    assess_access_control(entry_pc, insns, cfg).risks
+}
+
+fn record_sstore(pc: usize, slot: &Value, value: &Value, sinks: &mut Vec<PrivilegeRisk>) {
+    let Some(slot_word) = const_of(slot) else {
+        return;
+    };
+    if slot_word == EIP1967_IMPL_SLOT
+        || slot_word == EIP1967_ADMIN_SLOT
+        || slot_word == EIP1967_BEACON_SLOT
+    {
+        sinks.push(PrivilegeRisk {
+            pc,
+            severity: RiskSeverity::High,
+            sink: PrivilegeSink::Eip1967SlotWrite { slot: slot_word },
+        });
+        return;
+    }
+    if slot_word == word_u64(0) || is_caller(value) {
+        sinks.push(PrivilegeRisk {
+            pc,
+            severity: RiskSeverity::High,
+            sink: PrivilegeSink::OwnerSlotWrite { slot: slot_word },
+        });
+    }
+}
+
+/// A guard is only trusted if its block dominates every reachable state-modifying
+/// sink and every normal exit (STOP/RETURN/unknown dynamic jump). Reaching any such
+/// sink while avoiding the guard block proves the guard is bypassable (or post-effect).
+fn guard_dominates(
+    entry_pc: usize,
+    guard_block_pc: usize,
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> bool {
+    let Some(entry_block) = cfg.blocks.get(&entry_pc) else {
+        return false;
+    };
+    if entry_pc == guard_block_pc {
+        // All paths start in the guard block, but a state-modifying/exit operation
+        // earlier in the same block (before the guard JUMPI) still bypasses it.
+        return !block_has_sink(entry_block, insns);
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(entry_pc);
+    queue.push_back(entry_pc);
+    while let Some(pc) = queue.pop_front() {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        if block_has_sink(block, insns) || block.has_dynamic_jump {
+            return false;
+        }
+        for edge in &block.edges {
+            if edge.target_pc == guard_block_pc {
+                continue;
+            }
+            if visited.insert(edge.target_pc) {
+                queue.push_back(edge.target_pc);
+            }
+        }
+    }
+    true
+}
+
+fn block_has_sink(block: &evm_re::cfg::BasicBlock, insns: &[Instruction]) -> bool {
+    let end = block.insn_end.min(insns.len());
+    let start = block.insn_start.min(end);
+    insns[start..end].iter().any(|insn| {
+        matches!(insn.opcode.byte, 0x00 | 0xf3 | 0xff) || insn.opcode.is_state_modifying
+    })
 }
 
 fn access_rank(ac: &AccessControl) -> u8 {
     match ac {
         AccessControl::OwnerSlot { .. } => 0,
-        AccessControl::RoleMapping { .. } => 1,
-        AccessControl::ImmutableAdmin { .. } => 2,
-        AccessControl::EoaOnly => 3,
-        AccessControl::TxOriginAuth => 4,
-        AccessControl::Public => 5,
+        AccessControl::AdminSlot { .. } => 1,
+        AccessControl::RoleMapping { .. } => 2,
+        AccessControl::ImmutableAdmin { .. } => 3,
+        AccessControl::OnlySelf => 4,
+        AccessControl::EoaOnly => 5,
+        AccessControl::TxOriginAuth => 6,
+        AccessControl::Public => 7,
     }
 }
 
@@ -264,20 +468,48 @@ fn block_reverts(cfg: &ControlFlowGraph, pc: usize, depth: usize) -> bool {
     false
 }
 
-fn classify_condition(cond: &Value) -> Option<AccessControl> {
+/// Derive the positive "allowed to proceed" predicate from a JUMPI condition.
+///
+/// `revert_when_true` says whether the JUMPI taken branch leads to REVERT/INVALID.
+/// We normalize the condition so that the returned classification always means
+/// "execution continues when this authorization predicate is TRUE". This rejects
+/// inverted blacklist guards such as `EQ(CALLER, banned) -> JUMPI(revert)` and
+/// `EQ(CALLER, banned) -> ISZERO -> JUMPI(allow)`.
+fn classify_condition(cond: &Value, revert_when_true: bool) -> Option<AccessControl> {
     let mut cur = cond;
+    let mut negate = revert_when_true;
     for _ in 0..32 {
         if let Value::IsZero(inner) = cur {
+            negate = !negate;
             cur = inner.as_ref();
         } else {
             break;
         }
     }
-    match cur {
-        Value::Eq(a, b) => classify_eq(a, b),
-        Value::Sload(_) | Value::Mask160(_) => role_from_sload(cur),
-        _ => None,
+    if negate {
+        // Normal execution requires `NOT(cur)`. Only membership tests written as
+        // `Eq(0, SLOAD(mapping))` negate into a positive role/allowlist guard.
+        match cur {
+            Value::Eq(a, b) => classify_negated_eq(a, b),
+            _ => None,
+        }
+    } else {
+        match cur {
+            Value::Eq(a, b) => classify_eq(a, b),
+            Value::Sload(_) | Value::Mask160(_) => role_from_sload(cur),
+            _ => None,
+        }
     }
+}
+
+fn classify_negated_eq(a: &Value, b: &Value) -> Option<AccessControl> {
+    if is_const_zero(a) {
+        return role_from_sload(b);
+    }
+    if is_const_zero(b) {
+        return role_from_sload(a);
+    }
+    None
 }
 
 fn classify_eq(a: &Value, b: &Value) -> Option<AccessControl> {
@@ -289,15 +521,18 @@ fn classify_eq(a: &Value, b: &Value) -> Option<AccessControl> {
     {
         return Some(AccessControl::TxOriginAuth);
     }
+    if (is_caller(a) && is_address(b)) || (is_caller(b) && is_address(a)) {
+        return Some(AccessControl::OnlySelf);
+    }
     if is_caller(a)
         && let Some(slot) = owner_slot_from(b)
     {
-        return Some(AccessControl::OwnerSlot { slot });
+        return Some(storage_slot_guard(slot));
     }
     if is_caller(b)
         && let Some(slot) = owner_slot_from(a)
     {
-        return Some(AccessControl::OwnerSlot { slot });
+        return Some(storage_slot_guard(slot));
     }
     if is_caller(a)
         && let Some(address) = const_as_address(b)
@@ -309,17 +544,15 @@ fn classify_eq(a: &Value, b: &Value) -> Option<AccessControl> {
     {
         return Some(AccessControl::ImmutableAdmin { address });
     }
-    if is_const_zero(a)
-        && let Some(ac) = role_from_sload(b)
-    {
-        return Some(ac);
-    }
-    if is_const_zero(b)
-        && let Some(ac) = role_from_sload(a)
-    {
-        return Some(ac);
-    }
     None
+}
+
+fn storage_slot_guard(slot: [u8; 32]) -> AccessControl {
+    if slot == EIP1967_ADMIN_SLOT {
+        AccessControl::AdminSlot { slot }
+    } else {
+        AccessControl::OwnerSlot { slot }
+    }
 }
 
 fn role_from_sload(value: &Value) -> Option<AccessControl> {
@@ -354,15 +587,34 @@ fn role_mapping_from_slot(slot: &Value) -> Option<([u8; 32], Option<[u8; 32]>)> 
     } else {
         return None;
     };
-    let Value::Keccak(inner_words) = inner else {
-        return None;
-    };
-    if inner_words.len() != 2 {
-        return None;
+    match inner {
+        Value::Keccak(inner_words) => {
+            if inner_words.len() != 2 {
+                return None;
+            }
+            let (role_id, mapping_slot) = role_and_mapping_slot(inner_words)?;
+            Some((mapping_slot, Some(role_id)))
+        }
+        // Single-level mapping(address => bool): keccak(CALLER || slot).
+        Value::Const(word) => Some((*word, None)),
+        _ => None,
     }
-    let mapping_slot = const_of(&inner_words[1])?;
-    let role_id = const_of(&inner_words[0]);
-    Some((mapping_slot, role_id))
+}
+
+fn role_and_mapping_slot(words: &[Value]) -> Option<([u8; 32], [u8; 32])> {
+    let a = const_of(&words[0])?;
+    let b = const_of(&words[1])?;
+    // Solidity hashes key || slot inside the nested role mapping. Accept the
+    // reversed word order too when only one word looks like a small slot index.
+    if looks_like_small_slot(&a) && !looks_like_small_slot(&b) {
+        Some((b, a))
+    } else {
+        Some((a, b))
+    }
+}
+
+fn looks_like_small_slot(word: &[u8; 32]) -> bool {
+    word[..31].iter().all(|&b| b == 0)
 }
 
 fn owner_slot_from(value: &Value) -> Option<[u8; 32]> {
@@ -394,6 +646,18 @@ fn is_origin(value: &Value) -> bool {
     for _ in 0..8 {
         match cur {
             Value::Origin => return true,
+            Value::Mask160(inner) => cur = inner.as_ref(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_address(value: &Value) -> bool {
+    let mut cur = value;
+    for _ in 0..8 {
+        match cur {
+            Value::Address => return true,
             Value::Mask160(inner) => cur = inner.as_ref(),
             _ => return false,
         }
@@ -467,6 +731,7 @@ fn mask160(value: Value) -> Value {
         }
         Value::Caller => Value::Caller,
         Value::Origin => Value::Origin,
+        Value::Address => Value::Address,
         Value::Mask160(_) => value,
         other => Value::Mask160(Box::new(other)),
     }
@@ -610,6 +875,11 @@ const ADMIN_ADDRESS: [u8; 20] = [
     0x0d, 0x0e, 0x0f, 0x10,
 ];
 
+const BANNED_ADDRESS: [u8; 20] = [
+    0xba, 0xad, 0xf0, 0x0d, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+    0xdd, 0xee, 0xff, 0x01,
+];
+
 const SEL_VIEW: [u8; 4] = [0xaa, 0x00, 0x00, 0x01];
 const SEL_OWNER: [u8; 4] = [0xaa, 0x00, 0x00, 0x02];
 const SEL_MINT: [u8; 4] = [0xaa, 0x00, 0x00, 0x03];
@@ -734,6 +1004,12 @@ fn classify_code(code: &[u8]) -> AccessControl {
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
     classify_access_control(0, &insns, &cfg)
+}
+
+fn assess_code(code: &[u8]) -> GuardAssessment {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    assess_access_control(0, &insns, &cfg)
 }
 
 fn owner_slot_contract(slot: u8) -> Vec<u8> {
@@ -1032,6 +1308,406 @@ fn multi_function_contract_per_selector_classification() {
             role_id: Some(MINTER_ROLE),
         })
     );
+}
+
+#[test]
+fn blacklist_guards_are_not_misclassified_as_access_control() {
+    // Variant 1: EQ(CALLER, banned) -> JUMPI(revert) reverts when caller IS banned.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b); // JUMPDEST
+    asmb.push20(BANNED_ADDRESS);
+    asmb.op(0x33); // CALLER
+    asmb.op(0x14); // EQ
+    asmb.push_label("revert");
+    asmb.op(0x57); // JUMPI -> revert when caller == banned
+    asmb.op(0x00); // STOP
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::Public,
+        "blacklist revert branch must not be classified as an immutable admin guard"
+    );
+
+    // Variant 2: require(msg.sender != banned): EQ; ISZERO; JUMPI(ok); REVERT.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push20(BANNED_ADDRESS);
+    asmb.op(0x33);
+    asmb.op(0x14);
+    asmb.op(0x15); // ISZERO
+    asmb.push_label("ok");
+    asmb.op(0x57);
+    emit_revert(&mut asmb);
+    asmb.label("ok");
+    asmb.op(0x5b);
+    asmb.op(0x00);
+    assert_eq!(classify_code(&asmb.finish()), AccessControl::Public);
+
+    // Variant 3: inverted storage owner check (revert when caller IS owner).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    emit_sload_masked(&mut asmb, 0);
+    asmb.op(0x33);
+    asmb.op(0x14);
+    asmb.push_label("revert");
+    asmb.op(0x57);
+    asmb.op(0x00);
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::Public,
+        "reverting when caller == owner is a blocklist, not an onlyOwner guard"
+    );
+}
+
+#[test]
+fn tx_origin_auth_iszero_polarity_remains_distinct_warning() {
+    // require(tx.origin == owner) compiled with ISZERO -> JUMPI(revert).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    emit_sload_masked(&mut asmb, 0);
+    asmb.op(0x32); // ORIGIN
+    asmb.op(0x14); // EQ
+    asmb.op(0x15); // ISZERO
+    asmb.push_label("revert");
+    asmb.op(0x57);
+    asmb.op(0x00);
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(assessment.access, AccessControl::TxOriginAuth);
+    assert_ne!(
+        assessment.access,
+        AccessControl::OwnerSlot { slot: word_u64(0) }
+    );
+    assert!(assessment.risks.is_empty());
+}
+
+#[test]
+fn single_level_allowlist_and_oz_role_mapping_variants() {
+    // mapping(address => bool) allowlist at slot 5: SLOAD(keccak(CALLER || slot)).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push1(0x05);
+    asmb.push1(0x20);
+    asmb.op(0x52); // mem[0x20] = mapping slot
+    asmb.op(0x33); // CALLER
+    asmb.push1(0x00);
+    asmb.op(0x52); // mem[0x00] = caller
+    asmb.push1(0x40);
+    asmb.push1(0x00);
+    asmb.op(0x20); // KECCAK256
+    asmb.op(0x54); // SLOAD
+    asmb.op(0x15); // ISZERO
+    asmb.push_label("revert");
+    asmb.op(0x57);
+    asmb.op(0x00);
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::RoleMapping {
+            mapping_slot: word_u64(5),
+            role_id: None,
+        }
+    );
+
+    // Nested OZ role mapping checked via `SLOAD(...); PUSH0; EQ; ISZERO; JUMPI(ok)`.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push32(MINTER_ROLE);
+    asmb.push1(0x00);
+    asmb.op(0x52);
+    asmb.push1(0x02);
+    asmb.push1(0x20);
+    asmb.op(0x52);
+    asmb.push1(0x40);
+    asmb.push1(0x00);
+    asmb.op(0x20); // inner = keccak(role || slot)
+    asmb.push1(0x20);
+    asmb.op(0x52);
+    asmb.op(0x33); // CALLER
+    asmb.push1(0x00);
+    asmb.op(0x52);
+    asmb.push1(0x40);
+    asmb.push1(0x00);
+    asmb.op(0x20); // outer = keccak(caller || inner)
+    asmb.op(0x54); // SLOAD
+    asmb.push0();
+    asmb.op(0x14); // EQ(membership, 0)
+    asmb.op(0x15); // ISZERO -> membership != 0
+    asmb.push_label("ok");
+    asmb.op(0x57);
+    emit_revert(&mut asmb);
+    asmb.label("ok");
+    asmb.op(0x5b);
+    asmb.op(0x00);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::RoleMapping {
+            mapping_slot: word_u64(2),
+            role_id: Some(MINTER_ROLE),
+        }
+    );
+}
+
+#[test]
+fn only_self_eip1967_admin_and_push20_admin_variants() {
+    // CALLER == ADDRESS (onlySelf / internal callback guard).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.op(0x30); // ADDRESS
+    asmb.op(0x33); // CALLER
+    asmb.op(0x14); // EQ
+    asmb.push_label("ok");
+    asmb.op(0x57);
+    emit_revert(&mut asmb);
+    asmb.label("ok");
+    asmb.op(0x5b);
+    asmb.op(0x00);
+    assert_eq!(classify_code(&asmb.finish()), AccessControl::OnlySelf);
+
+    // CALLER == SLOAD(EIP-1967 admin slot) with ISZERO -> JUMPI(revert).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push32(EIP1967_ADMIN_SLOT);
+    asmb.op(0x54);
+    asmb.op(0x33);
+    asmb.op(0x14);
+    asmb.op(0x15);
+    asmb.push_label("revert");
+    asmb.op(0x57);
+    asmb.op(0x00);
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::AdminSlot {
+            slot: EIP1967_ADMIN_SLOT,
+        }
+    );
+
+    // CALLER == PUSH20 immutable admin with ISZERO -> JUMPI(revert).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push20(ADMIN_ADDRESS);
+    asmb.op(0x33);
+    asmb.op(0x14);
+    asmb.op(0x15);
+    asmb.push_label("revert");
+    asmb.op(0x57);
+    asmb.op(0x00);
+    asmb.label("revert");
+    asmb.op(0x5b);
+    emit_revert(&mut asmb);
+    assert_eq!(
+        classify_code(&asmb.finish()),
+        AccessControl::ImmutableAdmin {
+            address: ADMIN_ADDRESS
+        }
+    );
+}
+
+#[test]
+fn unprotected_privileged_sinks_flagged_high_severity() {
+    // Unprotected setOwner-style write: SSTORE(slot 0, CALLER).
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.op(0x33); // CALLER value
+    asmb.push0(); // slot 0
+    asmb.op(0x55);
+    asmb.op(0x00);
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(assessment.access, AccessControl::Public);
+    assert!(assessment.risks.iter().any(|risk| {
+        risk.severity == RiskSeverity::High
+            && matches!(risk.sink, PrivilegeSink::OwnerSlotWrite { .. })
+    }));
+
+    // Unprotected SELFDESTRUCT.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.op(0x33);
+    asmb.op(0xff);
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(assessment.access, AccessControl::Public);
+    assert!(assessment.risks.iter().any(|risk| {
+        risk.severity == RiskSeverity::High && matches!(risk.sink, PrivilegeSink::SelfDestruct)
+    }));
+
+    // Unprotected DELEGATECALL.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    for _ in 0..6 {
+        asmb.push0();
+    }
+    asmb.op(0xf4);
+    asmb.op(0x00);
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(assessment.access, AccessControl::Public);
+    assert!(assessment.risks.iter().any(|risk| {
+        risk.severity == RiskSeverity::High && matches!(risk.sink, PrivilegeSink::DelegateCall)
+    }));
+
+    // Unprotected EIP-1967 slot writes.
+    for slot in [EIP1967_IMPL_SLOT, EIP1967_ADMIN_SLOT, EIP1967_BEACON_SLOT] {
+        let mut asmb = Asm::new();
+        asmb.label("entry");
+        asmb.op(0x5b);
+        asmb.push1(0x01);
+        asmb.push32(slot);
+        asmb.op(0x55);
+        asmb.op(0x00);
+        let assessment = assess_code(&asmb.finish());
+        assert_eq!(assessment.access, AccessControl::Public);
+        assert!(assessment.risks.iter().any(|risk| {
+            risk.severity == RiskSeverity::High
+                && risk.sink == PrivilegeSink::Eip1967SlotWrite { slot }
+        }));
+    }
+
+    // A dominating owner guard suppresses the unprotected-sink risk.
+    let guarded = assess_code(&owner_slot_contract(0));
+    assert_eq!(
+        guarded.access,
+        AccessControl::OwnerSlot { slot: word_u64(0) }
+    );
+    assert!(guarded.risks.is_empty());
+}
+
+#[test]
+fn post_effect_guard_is_not_certified_and_risk_is_flagged() {
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.op(0x33); // CALLER
+    asmb.push0();
+    asmb.op(0x55); // SSTORE slot 0 = CALLER
+    emit_owner_guard(&mut asmb, 0, "ok");
+    emit_revert(&mut asmb);
+    asmb.label("ok");
+    asmb.op(0x5b);
+    asmb.op(0x00);
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(
+        assessment.access,
+        AccessControl::Public,
+        "a guard after a state-modifying sink must not certify the function"
+    );
+    assert!(assessment.risks.iter().any(|risk| {
+        risk.severity == RiskSeverity::High
+            && matches!(risk.sink, PrivilegeSink::OwnerSlotWrite { .. })
+    }));
+}
+
+#[test]
+fn guard_on_only_one_branch_is_not_dominating() {
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.op(0x36); // CALLDATASIZE (non-auth branch condition)
+    asmb.push_label("guarded");
+    asmb.op(0x57); // JUMPI
+    // Unguarded fallthrough sink.
+    asmb.push1(0x01);
+    asmb.push0();
+    asmb.op(0x55);
+    asmb.op(0x00);
+    // Guarded branch.
+    asmb.label("guarded");
+    asmb.op(0x5b);
+    emit_owner_guard(&mut asmb, 0, "guarded_ok");
+    emit_revert(&mut asmb);
+    asmb.label("guarded_ok");
+    asmb.op(0x5b);
+    asmb.push1(0x01);
+    asmb.push0();
+    asmb.op(0x55);
+    asmb.op(0x00);
+
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(
+        assessment.access,
+        AccessControl::Public,
+        "a guard present on only one branch does not dominate every path"
+    );
+    assert!(assessment.risks.iter().any(|risk| {
+        risk.severity == RiskSeverity::High
+            && matches!(risk.sink, PrivilegeSink::OwnerSlotWrite { .. })
+    }));
+}
+
+#[test]
+fn adversarial_sizes_pure_view_and_deep_diamonds_are_safe_and_deterministic() {
+    // Pure view function returns storage slot 0.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    asmb.push0();
+    asmb.op(0x54);
+    asmb.push0();
+    asmb.op(0x52);
+    asmb.push1(0x20);
+    asmb.push0();
+    asmb.op(0xf3); // RETURN
+    let assessment = assess_code(&asmb.finish());
+    assert_eq!(assessment.access, AccessControl::Public);
+    assert!(assessment.risks.is_empty());
+
+    // 24 KiB contract of chained JUMPDESTs terminates deterministically.
+    let mut big = vec![0x5b; 24 * 1024 - 1];
+    big.push(0x00);
+    let insns = disassemble(&big);
+    let cfg = ControlFlowGraph::build(&insns);
+    let first = classify_access_control(0, &insns, &cfg);
+    let second = classify_access_control(0, &insns, &cfg);
+    assert_eq!(first, AccessControl::Public);
+    assert_eq!(first, second);
+
+    // Deep diamond chain behind an entry owner guard.
+    let mut asmb = Asm::new();
+    asmb.label("entry");
+    asmb.op(0x5b);
+    emit_owner_guard(&mut asmb, 0, "body");
+    emit_revert(&mut asmb);
+    asmb.label("body");
+    asmb.op(0x5b);
+    for i in 0..120 {
+        let next = format!("branch_{i}");
+        asmb.op(0x36); // CALLDATASIZE
+        asmb.push_label(&next);
+        asmb.op(0x57);
+        asmb.op(0x00); // STOP fallthrough
+        asmb.label(&next);
+        asmb.op(0x5b);
+    }
+    asmb.op(0x00);
+    let code = asmb.finish();
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let first = classify_access_control(0, &insns, &cfg);
+    let second = classify_access_control(0, &insns, &cfg);
+    assert_eq!(first, AccessControl::OwnerSlot { slot: word_u64(0) });
+    assert_eq!(first, second);
 }
 
 fn hex4(bytes: [u8; 4]) -> String {
