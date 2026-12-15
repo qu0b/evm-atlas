@@ -1,8 +1,9 @@
+mod api;
 mod cmd;
 mod util;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use api::v1::{self, ErrorCode, ExitCode, Stream};
+use clap::{CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -10,16 +11,23 @@ use clap::{Parser, Subcommand};
     about = "From-scratch EVM bytecode reverse-engineering engine & deduplicated mainnet contract library"
 )]
 struct Cli {
+    /// Refuse to run (exit 4) unless this engine speaks the given NDJSON contract version.
+    #[arg(long, global = true, value_name = "N")]
+    contract_version: Option<u32>,
     #[command(subcommand)]
     cmd: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the engine and NDJSON contract versions.
+    Version(cmd::version::Args),
     /// Disassemble hex runtime bytecode (strips trailing Solidity/Vyper CBOR metadata).
     Disasm(cmd::disasm::Args),
     /// Analyze hex runtime bytecode and print structured JSON report.
     Analyze(cmd::analyze::Args),
+    /// Write or check the generated NDJSON contract JSON Schema.
+    Schema(cmd::schema::Args),
     /// Emit a Solidity-like reverse-engineered skeleton from DB or hex bytecode.
     Emit(cmd::emit::Args),
     /// Fetch bytecode for one or more mainnet addresses from archive RPC, analyze, and store.
@@ -34,16 +42,78 @@ enum Command {
     QuerySelector(cmd::query_selector::Args),
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
-        Command::Disasm(args) => cmd::disasm::run(args),
-        Command::Analyze(args) => cmd::analyze::run(args),
-        Command::Emit(args) => cmd::emit::run(args),
-        Command::Fetch(args) => cmd::fetch::run(args),
-        Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
-        Command::Reanalyze(args) => cmd::reanalyze::run(args),
-        Command::Stats(args) => cmd::stats::run(args),
-        Command::QuerySelector(args) => cmd::query_selector::run(args),
+fn main() -> std::process::ExitCode {
+    let code = match Cli::try_parse() {
+        Ok(cli) => run(cli),
+        // Help and `--version` displays are not errors; other parse failures are usage errors.
+        Err(err) if !err.use_stderr() => err.exit(),
+        Err(err) => {
+            let _ = err.print();
+            let message = err.to_string();
+            let message = message.lines().next().unwrap_or_default();
+            let message = message.strip_prefix("error: ").unwrap_or(message);
+            refuse(ExitCode::Usage, ErrorCode::Usage, message)
+        }
+    };
+    std::process::ExitCode::from(code as u8)
+}
+
+fn run(cli: Cli) -> ExitCode {
+    if let Some(requested) = cli.contract_version
+        && requested != v1::CONTRACT_VERSION
+    {
+        let message = format!(
+            "contract version {requested} is not supported; this engine speaks {} v{}",
+            v1::CONTRACT,
+            v1::CONTRACT_VERSION
+        );
+        eprintln!("error: {message}");
+        return refuse(
+            ExitCode::Refused,
+            ErrorCode::UnsupportedContractVersion,
+            &message,
+        );
     }
+    let result = match cli.cmd {
+        Command::Version(args) => cmd::version::run(args),
+        Command::Analyze(args) => cmd::analyze::run(args),
+        Command::Disasm(args) => cmd::disasm::run(args).map(|()| ExitCode::Ok),
+        Command::Schema(args) => cmd::schema::run(args).map(|()| ExitCode::Ok),
+        Command::Emit(args) => cmd::emit::run(args).map(|()| ExitCode::Ok),
+        Command::Fetch(args) => cmd::fetch::run(args).map(|()| ExitCode::Ok),
+        Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args).map(|()| ExitCode::Ok),
+        Command::Reanalyze(args) => cmd::reanalyze::run(args).map(|()| ExitCode::Ok),
+        Command::Stats(args) => cmd::stats::run(args).map(|()| ExitCode::Ok),
+        Command::QuerySelector(args) => cmd::query_selector::run(args).map(|()| ExitCode::Ok),
+    };
+    result.unwrap_or_else(|err| {
+        eprintln!("Error: {err:?}");
+        ExitCode::Fatal
+    })
+}
+
+/// Ends a run before its command starts. In NDJSON mode the client still gets a complete
+/// stream (header, run-level error, summary); the human message already went to stderr.
+fn refuse(code: ExitCode, error_code: ErrorCode, message: &str) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let ndjson = args
+        .iter()
+        .zip(args.iter().skip(1).map(Some).chain([None]))
+        .any(|(arg, next)| {
+            arg == "--format=ndjson" || (arg == "--format" && next.is_some_and(|n| n == "ndjson"))
+        });
+    if !ndjson {
+        return code;
+    }
+    let commands = Cli::command();
+    let command = args
+        .iter()
+        .find(|arg| commands.find_subcommand(arg.as_str()).is_some())
+        .map_or("unknown", String::as_str);
+    let write = || -> std::io::Result<ExitCode> {
+        let mut stream = Stream::start(std::io::stdout().lock(), command)?;
+        stream.fail(code, error_code, message.to_owned())?;
+        stream.finish()
+    };
+    write().unwrap_or(ExitCode::Fatal)
 }
