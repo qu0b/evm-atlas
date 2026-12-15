@@ -1,0 +1,544 @@
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const EIP1967_IMPL_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const EIP1967_BEACON_SLOT: &str =
+    "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+const IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
+const STANDARD_CODE: &str = "0x6080604052600080fd";
+
+const SQLITE_QUERY_SCRIPT: &str = r#"
+import json, sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+rows = con.execute(sys.argv[2]).fetchall()
+con.close()
+print(json.dumps(rows))
+"#;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "evm-atlas-cli-fetch-{}-{}-{}",
+            std::process::id(),
+            id,
+            tag
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn db(&self) -> PathBuf {
+        self.path.join("atlas.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct MockState {
+    codes: HashMap<String, String>,
+    storage: HashMap<(String, String), String>,
+    call_results: HashMap<(String, String), String>,
+    failing_calls: HashSet<(String, String)>,
+    eth_call_requests: Vec<(String, String)>,
+    request_count: usize,
+}
+
+impl MockState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_code(mut self, addr: &str, code: &str) -> Self {
+        self.codes
+            .insert(addr.to_ascii_lowercase(), code.to_string());
+        self
+    }
+
+    fn with_storage(mut self, addr: &str, slot: &str, value: &str) -> Self {
+        self.storage.insert(
+            (addr.to_ascii_lowercase(), slot.to_ascii_lowercase()),
+            value.to_string(),
+        );
+        self
+    }
+
+    fn with_call_result(mut self, to: &str, data: &str, result: &str) -> Self {
+        self.call_results.insert(
+            (to.to_ascii_lowercase(), data.to_ascii_lowercase()),
+            result.to_string(),
+        );
+        self
+    }
+
+    fn with_failing_call(mut self, to: &str, data: &str) -> Self {
+        self.failing_calls
+            .insert((to.to_ascii_lowercase(), data.to_ascii_lowercase()));
+        self
+    }
+}
+
+struct MockRpc {
+    url: String,
+    state: Arc<Mutex<MockState>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockRpc {
+    fn start(state: MockState) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc listener");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let state = Arc::new(Mutex::new(state));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_state = Arc::clone(&state);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = handle_connection(stream, &thread_state);
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            state,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn eth_call_requests(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .expect("mock state lock")
+            .eth_call_requests
+            .clone()
+    }
+
+    fn request_count(&self) -> usize {
+        self.state.lock().expect("mock state lock").request_count
+    }
+}
+
+impl Drop for MockRpc {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let body_start = header_end;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_end = (body_start + content_length).min(buf.len());
+    let request: Value = serde_json::from_slice(&buf[body_start..body_end]).unwrap_or(json!({}));
+    let id = request.get("id").cloned().unwrap_or(json!(1));
+    let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = request.get("params").cloned().unwrap_or(json!([]));
+    let response = match dispatch(state, method, &params) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(message) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
+        }
+    };
+    let body = serde_json::to_vec(&response).expect("serialize mock response");
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn param_str(params: &Value, idx: usize) -> String {
+    params
+        .get(idx)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Result<Value, String> {
+    let mut state = state
+        .lock()
+        .map_err(|_| "mock state poisoned".to_string())?;
+    state.request_count += 1;
+    match method {
+        "eth_blockNumber" => Ok(json!("0x64")),
+        "eth_getCode" => {
+            let addr = param_str(params, 0).to_ascii_lowercase();
+            let code = state
+                .codes
+                .get(&addr)
+                .cloned()
+                .unwrap_or_else(|| "0x".to_string());
+            Ok(json!(code))
+        }
+        "eth_getStorageAt" => {
+            let addr = param_str(params, 0).to_ascii_lowercase();
+            let slot = param_str(params, 1).to_ascii_lowercase();
+            let value = state
+                .storage
+                .get(&(addr, slot))
+                .cloned()
+                .unwrap_or_else(|| "0x0".to_string());
+            Ok(json!(value))
+        }
+        "eth_call" => {
+            let tx = params.get(0).cloned().unwrap_or_else(|| json!({}));
+            let to = tx
+                .get("to")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let data = tx
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            state.eth_call_requests.push((to.clone(), data.clone()));
+            let key = (to, data);
+            if state.failing_calls.contains(&key) {
+                return Err("execution reverted".to_string());
+            }
+            let result = state
+                .call_results
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| "0x".to_string());
+            Ok(json!(result))
+        }
+        _ => Err(format!("unsupported method {method}")),
+    }
+}
+
+struct AddressRow {
+    codehash: String,
+    address: String,
+    block_number: Option<i64>,
+    proxy_impl_addr: Option<String>,
+}
+
+fn sqlite_query(db: &Path, sql: &str) -> Value {
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(SQLITE_QUERY_SCRIPT)
+        .arg(db)
+        .arg(sql)
+        .output()
+        .expect("run python3 sqlite query");
+    assert!(
+        output.status.success(),
+        "sqlite query failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse sqlite query json")
+}
+
+fn persisted_address(db: &Path, address: &str) -> Option<AddressRow> {
+    let sql = format!(
+        "SELECT codehash, address, block_number, proxy_impl_addr FROM addresses WHERE address = '{address}'"
+    );
+    let rows = sqlite_query(db, &sql);
+    let row = rows.as_array()?.first()?.as_array()?;
+    Some(AddressRow {
+        codehash: row.first()?.as_str()?.to_string(),
+        address: row.get(1)?.as_str()?.to_string(),
+        block_number: row.get(2).and_then(Value::as_i64),
+        proxy_impl_addr: row.get(3).and_then(Value::as_str).map(str::to_string),
+    })
+}
+
+fn address_count(db: &Path) -> u64 {
+    let rows = sqlite_query(db, "SELECT COUNT(*) FROM addresses");
+    rows[0][0].as_u64().unwrap_or(u64::MAX)
+}
+
+fn run_fetch(rpc_url: &str, db: &Path, fetch_args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .arg("fetch")
+        .args(fetch_args)
+        .arg("--rpc")
+        .arg(rpc_url)
+        .arg("--db")
+        .arg(db)
+        .output()
+        .expect("run evm-atlas fetch")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn pad_address(suffix: &str) -> String {
+    format!("0x{:0>40}", suffix.to_ascii_lowercase())
+}
+
+fn word(suffix: &str) -> String {
+    format!("0x{:0>64}", suffix.to_ascii_lowercase())
+}
+
+fn slot_bytecode(slot: &str) -> String {
+    format!("0x7f{}f4", &slot[2..])
+}
+
+#[test]
+fn fetch_contract_json_and_persists_to_sqlite() {
+    let contract = pad_address("abcdef0123456789abcdef0123456789abcdef01");
+    let mock = MockRpc::start(MockState::new().with_code(&contract, STANDARD_CODE));
+    let dir = TempDir::new("standard");
+    let db = dir.db();
+    let mixed_input = format!("  0X{}  ", contract[2..].to_ascii_uppercase());
+
+    let output = run_fetch(mock.url(), &db, &[&mixed_input, "--json"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let analysis: Value = serde_json::from_str(&stdout(&output)).expect("valid json output");
+    let bytes = evm_re::decode_hex_bytecode(STANDARD_CODE).expect("decode standard bytecode");
+    let expected_codehash = evm_re::analyze_bytecode(&bytes).0.codehash;
+    assert_eq!(analysis["codehash"], json!(expected_codehash));
+
+    let row = persisted_address(&db, &contract).expect("persisted address row");
+    assert_eq!(row.address, contract);
+    assert_eq!(row.codehash, expected_codehash);
+    assert_eq!(row.block_number, Some(100));
+    assert_eq!(row.proxy_impl_addr, None);
+}
+
+#[test]
+fn fetch_eoa_empty_code_is_skipped() {
+    let eoa = pad_address("e0a");
+    let mock = MockRpc::start(MockState::new());
+    let dir = TempDir::new("eoa");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&eoa, "--json"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    assert!(stderr(&output).contains("EOA or empty code"));
+    assert!(persisted_address(&db, &eoa).is_none());
+    assert_eq!(address_count(&db), 0);
+}
+
+#[test]
+fn fetch_eip1967_implementation_proxy_slot() {
+    let proxy = pad_address("1001");
+    let implementation = pad_address("c0ffee01");
+    let proxy_code = slot_bytecode(EIP1967_IMPL_SLOT);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, &proxy_code)
+            // Short/unpadded storage word is right-aligned by the client.
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, "0xc0ffee01"),
+    );
+    let dir = TempDir::new("impl-proxy");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&proxy]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    assert!(stdout(&output).contains(&format!("impl={implementation}")));
+    let row = persisted_address(&db, &proxy).expect("persisted proxy row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation.clone()));
+    assert!(
+        persisted_address(&db, &implementation).is_none(),
+        "implementation should not be fetched without --follow-proxy"
+    );
+    assert_eq!(address_count(&db), 1);
+}
+
+#[test]
+fn fetch_eip1967_beacon_proxy_resolves_implementation() {
+    let proxy = pad_address("b001");
+    let beacon = pad_address("beac");
+    let implementation = pad_address("1a91e");
+    let proxy_code = slot_bytecode(EIP1967_BEACON_SLOT);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, &proxy_code)
+            .with_storage(&proxy, EIP1967_BEACON_SLOT, &word(&beacon[2..]))
+            .with_call_result(
+                &beacon,
+                IMPLEMENTATION_SELECTOR,
+                &word(&implementation[2..]),
+            ),
+    );
+    let dir = TempDir::new("beacon-proxy");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&proxy]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    assert!(stdout(&output).contains(&format!("impl={implementation}")));
+    let row = persisted_address(&db, &proxy).expect("persisted proxy row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation));
+    assert_eq!(
+        mock.eth_call_requests(),
+        vec![(beacon, IMPLEMENTATION_SELECTOR.to_string())]
+    );
+}
+
+#[test]
+fn fetch_beacon_proxy_falls_back_to_beacon_on_call_failure() {
+    let failed_proxy = pad_address("b002");
+    let failed_beacon = pad_address("beac2");
+    let zero_result_proxy = pad_address("b003");
+    let zero_result_beacon = pad_address("beac3");
+    let proxy_code = slot_bytecode(EIP1967_BEACON_SLOT);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&failed_proxy, &proxy_code)
+            .with_storage(
+                &failed_proxy,
+                EIP1967_BEACON_SLOT,
+                &word(&failed_beacon[2..]),
+            )
+            .with_failing_call(&failed_beacon, IMPLEMENTATION_SELECTOR)
+            .with_code(&zero_result_proxy, &proxy_code)
+            .with_storage(
+                &zero_result_proxy,
+                EIP1967_BEACON_SLOT,
+                &word(&zero_result_beacon[2..]),
+            )
+            .with_call_result(&zero_result_beacon, IMPLEMENTATION_SELECTOR, &word("")),
+    );
+    let dir = TempDir::new("beacon-fallback");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&failed_proxy, &zero_result_proxy]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let failed_row = persisted_address(&db, &failed_proxy).expect("failed beacon row");
+    assert_eq!(failed_row.proxy_impl_addr, Some(failed_beacon));
+    let zero_row = persisted_address(&db, &zero_result_proxy).expect("zero beacon row");
+    assert_eq!(zero_row.proxy_impl_addr, Some(zero_result_beacon));
+}
+
+#[test]
+fn fetch_follow_proxy_fetches_implementation_contract() {
+    let proxy = pad_address("f0110");
+    let implementation = pad_address("f0111");
+    let proxy_code = slot_bytecode(EIP1967_IMPL_SLOT);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, &proxy_code)
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_code(&implementation, STANDARD_CODE),
+    );
+    let dir = TempDir::new("follow-proxy");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let proxy_row = persisted_address(&db, &proxy).expect("proxy row");
+    assert_eq!(proxy_row.proxy_impl_addr, Some(implementation.clone()));
+
+    let impl_bytes = evm_re::decode_hex_bytecode(STANDARD_CODE).expect("decode impl bytecode");
+    let expected_impl_codehash = evm_re::analyze_bytecode(&impl_bytes).0.codehash;
+    let impl_row = persisted_address(&db, &implementation).expect("implementation row");
+    assert_eq!(impl_row.codehash, expected_impl_codehash);
+    assert_eq!(impl_row.proxy_impl_addr, None);
+    assert_eq!(address_count(&db), 2);
+}
+
+#[test]
+fn fetch_invalid_address_fails_cleanly() {
+    let mock = MockRpc::start(MockState::new());
+    let dir = TempDir::new("invalid");
+    let db = dir.db();
+    let bad_addresses = [
+        "0x1234",
+        "0x11111111111111111111111111111111111111111",
+        "0x111111111111111111111111111111111111111g",
+        "not-an-address",
+    ];
+
+    for bad in bad_addresses {
+        let output = run_fetch(mock.url(), &db, &[bad]);
+        assert!(
+            !output.status.success(),
+            "expected failure for {bad:?}, stdout: {}",
+            stdout(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            err.contains("invalid address"),
+            "expected invalid address message for {bad:?}, got: {err}"
+        );
+    }
+    assert_eq!(mock.request_count(), 0);
+}
