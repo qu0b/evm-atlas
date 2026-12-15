@@ -42,29 +42,45 @@ Fixture shape (all keys except ``pull_requests`` are optional)::
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 
+PR_LIST_LIMIT = 1000
+ISSUE_LIST_LIMIT = 2000
+
 SHA_RE = re.compile(r"\b([0-9a-f]{40})\b", re.IGNORECASE)
 LINKED_ISSUE_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b", re.IGNORECASE
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)\b", re.IGNORECASE
 )
+PR_URL_RE = re.compile(r"/pull/(\d+)\b", re.IGNORECASE)
+PR_REF_RE = re.compile(r"\bPR\s*#(\d+)\b", re.IGNORECASE)
 VERDICT_RE = re.compile(r"^\s*verdict:\s*(pass|changes|no-verdict)\s*$", re.IGNORECASE | re.M)
 FAMILY_RE = re.compile(r"^\s*family:\s*(.+?)\s*$", re.IGNORECASE | re.M)
 REVIEW_SHA_RE = re.compile(r"^\s*sha:\s*([0-9a-f]{40})\b", re.IGNORECASE | re.M)
 AUTHOR_FAMILY_RE = re.compile(
-    r"(?:author\s+model\s+family|author\s+family)\s*[:=]\s*([^\n]+)", re.IGNORECASE
+    r"^[\s>*_\-]*(?:(?:author(?:'s)?\s+)?model\s+family|author\s+family|family)"
+    r"\s*[:=]\s*(.+?)\s*$",
+    re.IGNORECASE | re.M,
 )
+INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
 
 CI_GREEN_VALUES = {"green", "pass", "passing", "success", "successful", "ok"}
 CI_FAIL_VALUES = {"red", "fail", "failing", "failure", "failed", "error", "errored"}
-CI_PENDING_VALUES = {"pending", "running", "in_progress", "queued", "expected", "waiting"}
+CI_PENDING_VALUES = {
+    "pending",
+    "running",
+    "in_progress",
+    "queued",
+    "expected",
+    "waiting",
+    "requested",
+}
 FAILED_CHECK_VALUES = {
     "FAILURE",
     "ERROR",
@@ -76,7 +92,15 @@ FAILED_CHECK_VALUES = {
     "FAIL",
 }
 OK_CHECK_VALUES = {"SUCCESS", "NEUTRAL", "SKIPPED", "PASS", "PASSED", "OK"}
-PENDING_CHECK_VALUES = {"PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "WAITING", "RUNNING"}
+PENDING_CHECK_VALUES = {
+    "PENDING",
+    "IN_PROGRESS",
+    "QUEUED",
+    "EXPECTED",
+    "WAITING",
+    "RUNNING",
+    "REQUESTED",
+}
 CONFLICTING_MERGEABLE_VALUES = {"CONFLICTING", "DIRTY"}
 
 FULL_PR_FIELDS = (
@@ -97,29 +121,99 @@ def normalize_repo_path(path: str) -> str:
     return text.lstrip("/")
 
 
+@cache
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a gitignore-style glob into a slash-aware regular expression."""
+    out = ["^"]
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            if index + 1 < len(pattern) and pattern[index + 1] == "*":
+                if index + 2 < len(pattern) and pattern[index + 2] == "/":
+                    out.append("(?:.*/)?")
+                    index += 3
+                    continue
+                out.append(".*")
+                index += 2
+                continue
+            out.append("[^/]*")
+            index += 1
+        elif char == "?":
+            out.append("[^/]")
+            index += 1
+        elif char == "[":
+            end = index + 1
+            if end < len(pattern) and pattern[end] in "!^":
+                end += 1
+            if end < len(pattern) and pattern[end] == "]":
+                end += 1
+            while end < len(pattern) and pattern[end] != "]":
+                end += 1
+            if end >= len(pattern):
+                out.append(re.escape(char))
+                index += 1
+                continue
+            stuff = pattern[index + 1 : end]
+            if stuff.startswith("!"):
+                stuff = "^" + stuff[1:]
+            out.append("[" + stuff + "]")
+            index = end + 1
+        else:
+            out.append(re.escape(char))
+            index += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _match_glob(path: str, pattern: str) -> bool:
+    return _glob_regex(pattern).fullmatch(path) is not None
+
+
+def _ancestor_dirs(path: str) -> list[str]:
+    parts = path.split("/")
+    return ["/".join(parts[:index]) for index in range(1, len(parts))]
+
+
 @dataclass(frozen=True)
 class CodeownersRule:
     """One parsed CODEOWNERS line."""
 
     pattern: str
     owners: tuple[str, ...]
+    negated: bool = False
 
     def matches(self, path: str) -> bool:
         """Return True when the repository-relative POSIX *path* matches this rule."""
         pattern = self.pattern.strip()
-        if pattern.startswith("/"):
+        anchored = pattern.startswith("/")
+        if anchored:
             pattern = pattern[1:]
         if not pattern:
             return False
-        if pattern.endswith("/"):
-            prefix = pattern.rstrip("/")
-            return path == prefix or path.startswith(prefix + "/")
+        path = normalize_repo_path(path)
+        directory = pattern.endswith("/")
+        if directory:
+            pattern = pattern.rstrip("/")
+        if not pattern:
+            return False
         has_glob = any(ch in pattern for ch in "*?[")
+        absolute_pattern = anchored or "/" in pattern
         if has_glob:
-            return fnmatch.fnmatchcase(path, pattern)
-        if "/" in pattern:
+            if directory:
+                if absolute_pattern:
+                    return any(_match_glob(prefix, pattern) for prefix in _ancestor_dirs(path))
+                return any(_match_glob(part, pattern) for part in path.split("/")[:-1])
+            if absolute_pattern:
+                return _match_glob(path, pattern)
+            return any(_match_glob(part, pattern) for part in path.split("/"))
+        if directory:
+            if absolute_pattern:
+                return path == pattern or path.startswith(pattern + "/")
+            return pattern in path.split("/")[:-1]
+        if absolute_pattern:
             return path == pattern or path.startswith(pattern + "/")
-        return path == pattern or path.rsplit("/", 1)[-1] == pattern
+        return pattern in path.split("/")
 
 
 def parse_codeowners(text: str) -> list[CodeownersRule]:
@@ -129,15 +223,20 @@ def parse_codeowners(text: str) -> list[CodeownersRule]:
         line = raw.strip()
         if not line or line.startswith("#") or line.startswith("["):
             continue
-        line = line.split(" #", 1)[0].strip()
+        line = INLINE_COMMENT_RE.sub("", line).strip()
+        if not line:
+            continue
         parts = line.split()
-        if len(parts) < 2:
-            continue
         pattern = parts[0]
-        owners = tuple(tok for tok in parts[1:] if tok.startswith("@") or "@" in tok)
-        if not owners:
+        negated = pattern.startswith("!")
+        if negated:
+            pattern = pattern[1:]
+        if not pattern:
             continue
-        rules.append(CodeownersRule(pattern=pattern, owners=owners))
+        owners = tuple(tok for tok in parts[1:] if tok.startswith("@") or "@" in tok)
+        if not owners and not negated:
+            continue
+        rules.append(CodeownersRule(pattern=pattern, owners=owners, negated=negated))
     return rules
 
 
@@ -160,7 +259,7 @@ def match_codeowners(
         for rule in rules:
             if rule.matches(file_path):
                 winner = rule
-        if winner is not None:
+        if winner is not None and not winner.negated:
             matched_paths.add(file_path)
             matched_rules.add(winner.pattern)
             owners.update(winner.owners)
@@ -213,6 +312,12 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+    return bool(value)
+
+
 def _linked_issues(raw_pr: dict[str, Any]) -> list[int]:
     issues: set[int] = set()
     raw_links = raw_pr.get("linked_issues")
@@ -232,6 +337,8 @@ def normalize_ci_explicit(value: Any) -> str | None:
     if value is None:
         return None
     text = str(value).strip().lower().replace("-", "_")
+    if not text:
+        return None
     if text in CI_GREEN_VALUES:
         return "green"
     if text in CI_FAIL_VALUES:
@@ -247,10 +354,29 @@ def _check_entries(raw_pr: dict[str, Any]) -> Any:
     return raw_pr.get("checks")
 
 
+def _check_status(check: dict[str, Any]) -> str:
+    """Classify one GitHub CheckRun or StatusContext rollup entry."""
+    status = str(check.get("status") or "").strip().upper()
+    conclusion = str(check.get("conclusion") or "").strip().upper()
+    state = str(check.get("state") or "").strip().upper()
+    if status in PENDING_CHECK_VALUES:
+        return "pending"
+    # CheckRun uses conclusion (with status COMPLETED); StatusContext uses state.
+    outcome = conclusion or state
+    if outcome in FAILED_CHECK_VALUES:
+        return "failing"
+    if outcome in OK_CHECK_VALUES:
+        return "green"
+    if outcome in PENDING_CHECK_VALUES:
+        return "pending"
+    return "unknown"
+
+
 def derive_ci_status(raw_pr: dict[str, Any]) -> str:
     """Derive green|failing|pending|unknown CI status from explicit status or rollup."""
-    explicit = raw_pr.get("ci_status", raw_pr.get("ci"))
-    normalized = normalize_ci_explicit(explicit)
+    normalized = normalize_ci_explicit(raw_pr.get("ci_status"))
+    if normalized is None:
+        normalized = normalize_ci_explicit(raw_pr.get("ci"))
     if normalized is not None:
         return normalized
     checks = _check_entries(raw_pr)
@@ -260,25 +386,11 @@ def derive_ci_status(raw_pr: dict[str, Any]) -> str:
     for check in checks:
         if isinstance(check, str):
             mapped = normalize_ci_explicit(check)
-            if mapped:
-                statuses.append(mapped)
+            statuses.append(mapped or "unknown")
             continue
         if not isinstance(check, dict):
             continue
-        conclusion = str(check.get("conclusion") or check.get("state") or "").strip().upper()
-        status = str(check.get("status") or "").strip().upper()
-        if status in PENDING_CHECK_VALUES:
-            statuses.append("pending")
-        elif conclusion in FAILED_CHECK_VALUES:
-            statuses.append("failing")
-        elif conclusion in OK_CHECK_VALUES:
-            statuses.append("green")
-        elif conclusion in PENDING_CHECK_VALUES:
-            statuses.append("pending")
-        elif conclusion:
-            statuses.append("unknown")
-        else:
-            statuses.append("pending" if status else "unknown")
+        statuses.append(_check_status(check))
     if not statuses:
         return "unknown"
     if "failing" in statuses:
@@ -318,6 +430,8 @@ def normalize_review_status(value: Any) -> str:
         return "no-verdict"
     if text in {"same-family", "same family"}:
         return "same-family"
+    if text in {"unknown-family", "unknown family", "family-unknown", "family unknown"}:
+        return "unknown-family"
     if text in {"stale", "outdated"}:
         return "stale"
     if text in {"", "none", "missing", "unknown"}:
@@ -329,6 +443,22 @@ def _norm_family(value: Any) -> str:
     if value is None:
         return ""
     return " ".join(str(value).strip().lower().split())
+
+
+def _review_sha(item: dict[str, Any]) -> Any:
+    for key in ("sha", "commit_id", "commitId", "head_sha", "headSha"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    commit = item.get("commit")
+    if isinstance(commit, dict):
+        for key in ("oid", "sha", "id"):
+            value = commit.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    elif isinstance(commit, str) and commit.strip():
+        return commit.strip()
+    return None
 
 
 def _review_records_from_pr(raw_pr: dict[str, Any]) -> list[dict[str, Any]]:
@@ -349,8 +479,7 @@ def _review_records_from_pr(raw_pr: dict[str, Any]) -> list[dict[str, Any]]:
             if state is not None:
                 verdict = state
         family = item.get("family") or item.get("review_family")
-        sha = item.get("sha") or item.get("commit") or item.get("head_sha") or item.get("commit_id")
-        records.append({"verdict": verdict, "family": family, "sha": sha})
+        records.append({"verdict": verdict, "family": family, "sha": _review_sha(item)})
     if raw_pr.get("review_verdict") is not None or raw_pr.get("review_family") is not None:
         records.append(
             {
@@ -362,16 +491,41 @@ def _review_records_from_pr(raw_pr: dict[str, Any]) -> list[dict[str, Any]]:
     return records
 
 
+def _is_review_issue(issue: dict[str, Any]) -> bool:
+    labels = {str(label).lower() for label in issue.get("labels") or []}
+    title = str(issue.get("title") or "").strip().lower()
+    return (
+        "stream:review" in labels
+        or title.startswith("[review]")
+        or title.startswith("review ")
+        or title.startswith("review:")
+    )
+
+
 def _extract_issue_reviews(
-    issues: list[dict[str, Any]], prs_by_sha: dict[str, int]
+    issues: list[dict[str, Any]],
+    prs_by_sha: dict[str, int],
+    pr_numbers: set[int] | None = None,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Extract review verdicts from linked review-issue comments keyed by PR number."""
+    """Extract review verdicts from review-issue comments keyed by PR number."""
     records: dict[int, list[dict[str, Any]]] = {}
-    if not prs_by_sha:
+    if not prs_by_sha and not pr_numbers:
         return records
+    known_prs = pr_numbers or set(prs_by_sha.values())
     for issue in issues:
+        if not _is_review_issue(issue):
+            continue
         body = str(issue.get("body") or "")
-        issue_targets = {sha.lower() for sha in SHA_RE.findall(body) if sha.lower() in prs_by_sha}
+        title = str(issue.get("title") or "")
+        issue_shas = {sha.lower() for sha in SHA_RE.findall(body)}
+        linked_prs = {int(match.group(1)) for match in PR_URL_RE.finditer(body)}
+        for match in PR_REF_RE.finditer(f"{title}\n{body}"):
+            linked_prs.add(int(match.group(1)))
+        for sha in issue_shas:
+            number = prs_by_sha.get(sha)
+            if number is not None:
+                linked_prs.add(number)
+        linked_prs &= known_prs
         comments = issue.get("comments") or []
         if not isinstance(comments, list):
             continue
@@ -387,22 +541,45 @@ def _extract_issue_reviews(
                 continue
             family_match = FAMILY_RE.search(text)
             sha_match = REVIEW_SHA_RE.search(text)
-            if sha_match:
-                shas = {sha_match.group(1).lower()}
-            else:
-                shas = issue_targets
-            for sha in shas:
-                pr_number = prs_by_sha.get(sha)
-                if pr_number is None:
-                    continue
-                records.setdefault(pr_number, []).append(
+            comment_shas = {sha_match.group(1).lower()} if sha_match else set(issue_shas)
+            targets: set[int] = set()
+            for sha in comment_shas:
+                number = prs_by_sha.get(sha)
+                if number is not None:
+                    targets.add(number)
+            if not targets:
+                targets = set(linked_prs)
+            if not targets:
+                continue
+            record_sha = next(iter(comment_shas)) if len(comment_shas) == 1 else None
+            for number in sorted(targets):
+                records.setdefault(number, []).append(
                     {
                         "verdict": verdict_match.group(1),
                         "family": family_match.group(1) if family_match else None,
-                        "sha": sha,
+                        "sha": record_sha,
                     }
                 )
     return records
+
+
+def _clean_sha(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{7,40}", text):
+        return text
+    return ""
+
+
+def _sha_matches(reviewed: str, head: str) -> bool:
+    if not reviewed or not head:
+        return True
+    if reviewed == head:
+        return True
+    if len(reviewed) >= 7 and (head.startswith(reviewed) or reviewed.startswith(head)):
+        return True
+    return False
 
 
 def compute_review_status(
@@ -410,7 +587,7 @@ def compute_review_status(
 ) -> str:
     """Compute cross-family review status for a PR head SHA."""
     explicit = raw_pr.get("review_status", raw_pr.get("reviewStatus"))
-    if explicit is not None:
+    if explicit is not None and str(explicit).strip():
         return normalize_review_status(explicit)
     head_sha = _head_sha(raw_pr)
     if not records:
@@ -418,38 +595,43 @@ def compute_review_status(
     author = _norm_family(author_family)
     stale = False
     same_family = False
+    cross_family_pass = False
     changes = False
     no_verdict = False
     unknown_family_pass = False
     for record in records:
         verdict = _normalize_verdict(record.get("verdict"))
-        family = _norm_family(record.get("family"))
-        sha = str(record.get("sha") or "").strip().lower()
-        if verdict == "pass":
-            if sha and head_sha and sha != head_sha:
-                stale = True
-                continue
-            if family and author and family == author:
-                same_family = True
-                continue
-            if family and author:
-                return "pass"
-            unknown_family_pass = True
+        if verdict not in {"pass", "changes", "no-verdict"}:
             continue
-        if verdict == "changes":
+        family = _norm_family(record.get("family"))
+        sha = _clean_sha(record.get("sha"))
+        if sha and head_sha and not _sha_matches(sha, head_sha):
+            stale = True
+            continue
+        if verdict == "pass":
+            if family and author:
+                if family == author:
+                    same_family = True
+                else:
+                    cross_family_pass = True
+            else:
+                unknown_family_pass = True
+        elif verdict == "changes":
             changes = True
         elif verdict == "no-verdict":
             no_verdict = True
-    if unknown_family_pass:
+    if cross_family_pass:
         return "pass"
-    if stale:
-        return "stale"
-    if same_family:
-        return "same-family"
     if changes:
         return "changes"
+    if same_family:
+        return "same-family"
     if no_verdict:
         return "no-verdict"
+    if unknown_family_pass:
+        return "unknown-family"
+    if stale:
+        return "stale"
     return "missing"
 
 
@@ -497,6 +679,23 @@ def _head_ref(raw_pr: dict[str, Any]) -> str:
     return str(raw_pr.get("head_ref") or raw_pr.get("headRefName") or "")
 
 
+def _clean_family(value: Any) -> str:
+    text = str(value).strip().strip("`*_\"'")
+    text = text.rstrip(".,;:")
+    if "`" in text:
+        text = text.split("`", 1)[0].strip()
+    if not text or text[0] in "),;:(":
+        return ""
+    return text
+
+
+def _family_from_text(text: str) -> str:
+    match = AUTHOR_FAMILY_RE.search(text)
+    if not match:
+        return ""
+    return _clean_family(match.group(1))
+
+
 def _author_family(
     raw_pr: dict[str, Any],
     labels: list[str],
@@ -505,24 +704,33 @@ def _author_family(
 ) -> str:
     direct = raw_pr.get("author_family") or raw_pr.get("authorFamily")
     if direct:
-        return str(direct)
+        cleaned = _clean_family(direct)
+        if cleaned:
+            return cleaned
+    from_body = _family_from_text(str(raw_pr.get("body") or ""))
+    if from_body:
+        return from_body
     for label in labels:
         lowered = label.lower()
         for prefix in ("family:", "author-family:", "model-family:"):
             if lowered.startswith(prefix):
-                return label[len(prefix) :].strip()
+                cleaned = _clean_family(label[len(prefix) :])
+                if cleaned:
+                    return cleaned
     for number in linked_issues:
         issue = issues_by_number.get(number)
         if not issue:
             continue
-        match = AUTHOR_FAMILY_RE.search(str(issue.get("body") or ""))
-        if match:
-            return match.group(1).strip()
+        from_issue = _family_from_text(str(issue.get("body") or ""))
+        if from_issue:
+            return from_issue
         for label in issue.get("labels", []):
             lowered = label.lower()
             for prefix in ("family:", "author-family:", "model-family:"):
                 if lowered.startswith(prefix):
-                    return label[len(prefix) :].strip()
+                    cleaned = _clean_family(label[len(prefix) :])
+                    if cleaned:
+                        return cleaned
     return ""
 
 
@@ -628,8 +836,10 @@ def normalize_prs(
     rules: list[CodeownersRule],
 ) -> list[PullRequest]:
     """Normalize raw fixture/gh PR objects into PullRequest records."""
+    raw_issues = _normalize_issues(raw_issues)
     issues_by_number = {issue["number"]: issue for issue in raw_issues}
     prs_by_sha: dict[str, int] = {}
+    pr_numbers: set[int] = set()
     prelim: list[tuple[dict[str, Any], int, str]] = []
     for raw in raw_prs:
         number = _as_int(raw.get("number", raw.get("id")), 0)
@@ -638,8 +848,9 @@ def normalize_prs(
         head_sha = _head_sha(raw)
         if head_sha:
             prs_by_sha[head_sha] = number
+        pr_numbers.add(number)
         prelim.append((raw, number, head_sha))
-    issue_reviews = _extract_issue_reviews(raw_issues, prs_by_sha)
+    issue_reviews = _extract_issue_reviews(raw_issues, prs_by_sha, pr_numbers)
 
     prs: list[PullRequest] = []
     for raw, number, head_sha in prelim:
@@ -651,7 +862,15 @@ def normalize_prs(
         review_status = compute_review_status(raw, records, author_family)
         files = _file_paths(raw.get("files"))
         owner_paths, owner_rules, owner_owners = match_codeowners(files, rules)
-        mergeable = str(raw.get("mergeable") or "").strip().upper()
+        mergeable_value = str(raw.get("mergeable") or "").strip().upper()
+        merge_state = str(raw.get("mergeStateStatus") or "").strip().upper()
+        if mergeable_value in CONFLICTING_MERGEABLE_VALUES:
+            mergeable = mergeable_value
+        elif merge_state in CONFLICTING_MERGEABLE_VALUES:
+            mergeable = merge_state
+        else:
+            mergeable = mergeable_value or merge_state
+        draft_raw = raw.get("is_draft", raw.get("isDraft", raw.get("draft", False)))
         pr = PullRequest(
             number=number,
             title=str(raw.get("title") or ""),
@@ -661,7 +880,7 @@ def normalize_prs(
             author_family=author_family,
             head_ref=_head_ref(raw),
             head_sha=head_sha,
-            draft=bool(raw.get("is_draft", raw.get("isDraft", raw.get("draft", False)))),
+            draft=_as_bool(draft_raw),
             files=files,
             labels=labels,
             ci_status=derive_ci_status(raw),
@@ -975,7 +1194,7 @@ def fetch_live(repo: str) -> dict[str, Any]:
                 "--state",
                 "open",
                 "--limit",
-                "200",
+                str(PR_LIST_LIMIT),
                 "--json",
                 FULL_PR_FIELDS,
             ]
@@ -990,7 +1209,7 @@ def fetch_live(repo: str) -> dict[str, Any]:
                 "--state",
                 "open",
                 "--limit",
-                "200",
+                str(PR_LIST_LIMIT),
                 "--json",
                 MIN_PR_FIELDS,
             ]
@@ -1006,7 +1225,7 @@ def fetch_live(repo: str) -> dict[str, Any]:
                 "--state",
                 "all",
                 "--limit",
-                "500",
+                str(ISSUE_LIST_LIMIT),
                 "--json",
                 ISSUE_FIELDS,
             ]
@@ -1062,15 +1281,23 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    rules = load_codeowners(args.codeowners)
+    try:
+        rules = load_codeowners(args.codeowners)
+    except (OSError, UnicodeError) as exc:
+        print(f"merge_readiness: cannot read {args.codeowners}: {exc}", file=sys.stderr)
+        return 2
     repo = args.repo
     if args.input is not None:
         try:
             root = load_input(args.input)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             print(f"merge_readiness: cannot read {args.input}: {exc}", file=sys.stderr)
             return 2
-        raw_prs, raw_issues = _extract_raw_prs(root)
+        try:
+            raw_prs, raw_issues = _extract_raw_prs(root)
+        except ValueError as exc:
+            print(f"merge_readiness: invalid fixture {args.input}: {exc}", file=sys.stderr)
+            return 2
     else:
         try:
             data = fetch_live(repo)

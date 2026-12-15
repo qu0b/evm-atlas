@@ -13,6 +13,7 @@ from io import StringIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest import mock
 
 
 def _load_module() -> ModuleType:
@@ -109,6 +110,49 @@ class CodeownersTests(unittest.TestCase):
         self.assertFalse(clean[0].owner_required)
         self.assertEqual(clean[0].codeowners_paths, [])
 
+    def test_anchored_directory_and_wildcard_matching(self) -> None:
+        rules = MR.parse_codeowners(
+            """
+# root-only anchor
+/SWARM.md @qu0b  # inline comment
+/docs/*.md @docs-team
+/crates/evm-re/src/analysis/ @qu0b
+*.toml @config
+**/*.json @json
+[optional section]
+"""
+        )
+        self.assertFalse(rules[0].matches("docs/SWARM.md"))
+        self.assertTrue(rules[0].matches("SWARM.md"))
+        self.assertTrue(rules[1].matches("docs/guide.md"))
+        self.assertFalse(rules[1].matches("docs/nested/guide.md"))
+        self.assertTrue(rules[2].matches("crates/evm-re/src/analysis/mod.rs"))
+        self.assertFalse(rules[2].matches("x/crates/evm-re/src/analysis/mod.rs"))
+        self.assertTrue(rules[3].matches("nested/Cargo.toml"))
+        self.assertTrue(rules[4].matches("Cargo.json"))
+        self.assertTrue(rules[4].matches("a/b/Cargo.json"))
+
+    def test_negation_and_comments(self) -> None:
+        rules = MR.parse_codeowners(
+            """
+*.md @docs-team
+!docs/private.md
+!secret.txt
+"""
+        )
+        paths, rule_patterns, owners = MR.match_codeowners(
+            ["README.md", "docs/guide.md", "docs/private.md", "secret.txt"], rules
+        )
+        self.assertEqual(paths, ["README.md", "docs/guide.md"])
+        self.assertEqual(rule_patterns, ["*.md"])
+        self.assertEqual(owners, ["@docs-team"])
+
+    def test_unanchored_directory_rule(self) -> None:
+        rules = MR.parse_codeowners("vendor/ @ops\n")
+        self.assertTrue(rules[0].matches("vendor/lib.rs"))
+        self.assertTrue(rules[0].matches("crates/vendor/lib.rs"))
+        self.assertFalse(rules[0].matches("vendorish/lib.rs"))
+
 
 class OverlapTests(unittest.TestCase):
     def test_exact_overlap(self) -> None:
@@ -124,13 +168,86 @@ class OverlapTests(unittest.TestCase):
         self.assertEqual(MR.path_overlap_kind("src/foo.rs", "src/foo/mod.rs"), "module-split")
         self.assertEqual(MR.path_overlap_kind("src/foo.rs", "src/foo/bar.rs"), "module-split")
         self.assertEqual(MR.path_overlap_kind("src/foo/bar.rs", "src/foo.rs"), "module-split")
+        self.assertEqual(
+            MR.path_overlap_kind("src/selector.rs", "src/selector/mod.rs"), "module-split"
+        )
+        self.assertEqual(
+            MR.path_overlap_kind("src/selector.rs", "src/selector/idioms/x.rs"),
+            "module-split",
+        )
         self.assertIsNone(MR.path_overlap_kind("src/foo.rs", "src/foo_bar.rs"))
         self.assertIsNone(MR.path_overlap_kind("src/foo.rs", "src/bar/mod.rs"))
+        self.assertIsNone(MR.path_overlap_kind("src/foo.rs", "src/foo/README.md"))
 
         left = _make_pr(1, files=["src/foo.rs"])
         right = _make_pr(2, files=["src/foo/bar.rs"])
         edges = MR.compute_conflict_edges(MR.normalize_prs([left, right], [], []))
         self.assertEqual(edges[0]["overlaps"][0]["kind"], "module-split")
+
+    def test_ci_status_checkrun_and_statuscontext_parsing(self) -> None:
+        def status(rollup: list[dict[str, Any]]) -> str:
+            return MR.derive_ci_status({"statusCheckRollup": rollup})
+
+        self.assertEqual(status([{"__typename": "StatusContext", "state": "SUCCESS"}]), "green")
+        self.assertEqual(status([{"__typename": "StatusContext", "state": "FAILURE"}]), "failing")
+        self.assertEqual(status([{"__typename": "StatusContext", "state": "ERROR"}]), "failing")
+        self.assertEqual(status([{"__typename": "StatusContext", "state": "PENDING"}]), "pending")
+        self.assertEqual(status([{"__typename": "StatusContext", "state": "EXPECTED"}]), "pending")
+        self.assertEqual(
+            status(
+                [
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": None},
+                ]
+            ),
+            "unknown",
+        )
+        self.assertEqual(status([{"__typename": "CheckRun", "status": "IN_PROGRESS"}]), "pending")
+        self.assertEqual(status([{"__typename": "CheckRun", "status": "REQUESTED"}]), "pending")
+        self.assertEqual(
+            status(
+                [
+                    {"__typename": "StatusContext", "state": "SUCCESS"},
+                    {"__typename": "StatusContext", "state": "FAILURE"},
+                ]
+            ),
+            "failing",
+        )
+        self.assertEqual(
+            status(
+                [
+                    {"__typename": "StatusContext", "state": "SUCCESS"},
+                    {"__typename": "CheckRun", "status": "QUEUED"},
+                ]
+            ),
+            "pending",
+        )
+        self.assertEqual(
+            status([{"name": "ci", "status": "COMPLETED", "conclusion": "SKIPPED"}]),
+            "green",
+        )
+        self.assertEqual(
+            MR.derive_ci_status(
+                {
+                    "ci_status": "",
+                    "statusCheckRollup": [{"__typename": "StatusContext", "state": "SUCCESS"}],
+                }
+            ),
+            "green",
+        )
+        self.assertEqual(MR.derive_ci_status({"ci": "pending"}), "pending")
+
+    def test_merge_state_status_dirty_flags_attention(self) -> None:
+        prs = [
+            _make_pr(
+                1,
+                files=["a.rs"],
+                mergeable="UNKNOWN",
+                mergeStateStatus="DIRTY",
+            )
+        ]
+        report = MR.build_report(prs, [], [])
+        self.assertEqual(report["merge_order"], [])
+        self.assertIn("merge-conflict", report["needs_attention"][0]["attention_reasons"])
 
     def test_no_conflict_for_disjoint_files(self) -> None:
         left = _make_pr(1, files=["a.rs"])
@@ -248,8 +365,150 @@ class ReportTests(unittest.TestCase):
                 ],
             }
         ]
-        report = MR.build_report([_make_pr(7, head_sha=sha)], issues, [])
+        report = MR.build_report([_make_pr(7, head_sha=sha, author_family="Anthropic")], issues, [])
         self.assertEqual(report["disjoint_wave"][0]["review_status"], "pass")
+
+    def test_review_status_stale_review_issue_and_unknown_family(self) -> None:
+        old_sha = f"{7:040x}"
+        new_sha = f"{8:040x}"
+        issues = [
+            {
+                "number": 71,
+                "title": "[review] PR #7",
+                "body": (
+                    f"https://github.com/qu0b/evm-atlas/pull/7 "
+                    f"(head SHA `{old_sha}`)\nAuthor model family: Anthropic"
+                ),
+                "labels": ["stream:review"],
+                "comments": [
+                    {
+                        "body": (
+                            f"verdict: pass\nfamily: OpenAI\nsha: {old_sha}\nagent: reviewer:test"
+                        )
+                    }
+                ],
+            },
+            {
+                "number": 72,
+                "title": "Task comment without stream label",
+                "body": "",
+                "labels": ["swarm:ready"],
+                "comments": [
+                    {
+                        "body": (
+                            f"verdict: pass\nfamily: OpenAI\nsha: {new_sha}\nagent: reviewer:test"
+                        )
+                    }
+                ],
+            },
+        ]
+        prs = [
+            _make_pr(7, head_sha=new_sha, author_family="Anthropic"),
+            _make_pr(8, head_sha=f"{9:040x}", author_family="Anthropic"),
+            _make_pr(
+                9,
+                head_sha=f"{10:040x}",
+                author_family="Anthropic",
+                reviews=[
+                    {
+                        "verdict": "pass",
+                        "sha": f"{10:040x}",
+                    }
+                ],
+            ),
+        ]
+        report = MR.build_report(prs, issues, [])
+        statuses = {pr["number"]: pr["review_status"] for pr in report["disjoint_wave"]}
+        self.assertEqual(statuses[7], "stale")
+        self.assertEqual(statuses[8], "missing")
+        self.assertEqual(statuses[9], "unknown-family")
+
+    def test_author_family_from_pr_body_and_issue_prose_ignored(self) -> None:
+        sha = f"{15:040x}"
+        pr = _make_pr(
+            15,
+            head_sha=sha,
+            body="## What changed\n\nAuthor model family: Anthropic\n",
+            reviews=[{"verdict": "pass", "family": "OpenAI", "sha": sha}],
+        )
+        issues = [
+            {
+                "number": 91,
+                "title": "Task",
+                "body": "Mentions `Author model family:` in prose only.\nAuthor model family: OpenAI\n",
+                "labels": [],
+                "comments": [],
+            },
+            {
+                "number": 92,
+                "title": "[review] PR #15",
+                "body": f"PR #15 head {sha}",
+                "labels": ["stream:review"],
+                "comments": [
+                    {
+                        "body": f"verdict: pass\nfamily: OpenAI\nsha: {sha}\nagent: r:t",
+                    }
+                ],
+            },
+        ]
+        report = MR.build_report([pr], issues, [])
+        entry = report["disjoint_wave"][0]
+        self.assertEqual(entry["author_family"], "Anthropic")
+        self.assertEqual(entry["review_status"], "pass")
+
+        no_body_family = _make_pr(
+            16,
+            head_sha=f"{16:040x}",
+            body="",
+            linked_issues=[91],
+            reviews=[{"verdict": "pass", "family": "OpenAI", "sha": f"{16:040x}"}],
+        )
+        report = MR.build_report([no_body_family], issues, [])
+        entry = report["disjoint_wave"][0]
+        self.assertEqual(entry["author_family"], "OpenAI")
+        self.assertEqual(entry["review_status"], "same-family")
+
+    def test_github_latest_review_commit_object_is_parsed_safely(self) -> None:
+        head_sha = f"{11:040x}"
+        old_sha = f"{12:040x}"
+        records = MR._review_records_from_pr(
+            {
+                "latestReviews": [
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": ""},
+                    },
+                    {
+                        "state": "APPROVED",
+                        "commit": {"oid": old_sha},
+                    },
+                ]
+            }
+        )
+        self.assertIsNone(records[0]["sha"])
+        self.assertEqual(records[1]["sha"], old_sha)
+        report = MR.build_report(
+            [
+                _make_pr(
+                    11,
+                    head_sha=head_sha,
+                    author_family="Anthropic",
+                    latestReviews=[{"state": "APPROVED", "commit": {"oid": old_sha}}],
+                )
+            ],
+            [],
+            [],
+        )
+        self.assertEqual(report["disjoint_wave"][0]["review_status"], "stale")
+
+    def test_linked_issue_colon_syntax(self) -> None:
+        prs = [
+            _make_pr(1, files=["a.rs"], body="Closes: #42"),
+            _make_pr(2, files=["b.rs"], body="Fixes #42"),
+        ]
+        report = MR.build_report(prs, [], [])
+        self.assertEqual(report["conflict_groups"][0]["numbers"], [1, 2])
+        self.assertEqual(report["conflict_groups"][0]["shared_issues"], [42])
 
 
 class CliRenderingTests(unittest.TestCase):
@@ -349,6 +608,79 @@ class CliRenderingTests(unittest.TestCase):
                 code = MR.main(["--input", str(Path(tmp) / "missing.json")])
             self.assertEqual(code, 2)
             self.assertIn("merge_readiness:", err.getvalue())
+
+            scalar = Path(tmp) / "scalar.json"
+            scalar.write_text('"not an object"', encoding="utf-8")
+            err = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(err):
+                code = MR.main(["--input", str(scalar)])
+            self.assertEqual(code, 2)
+            self.assertIn("merge_readiness:", err.getvalue())
+
+    def test_live_fetch_uses_high_limit_and_read_only_commands(self) -> None:
+        prs = [_make_pr(1, files=["a.rs"])]
+        issues = [{"number": 2, "title": "x", "body": "", "labels": [], "comments": []}]
+        calls: list[list[str]] = []
+
+        def fake_run_gh(args: list[str]) -> Any:
+            calls.append(args)
+            if args[0] == "pr":
+                return prs
+            return issues
+
+        with mock.patch.object(MR, "_run_gh", side_effect=fake_run_gh):
+            data = MR.fetch_live("qu0b/evm-atlas")
+        self.assertEqual(data["pull_requests"], prs)
+        self.assertEqual(data["issues"], issues)
+        self.assertEqual([call[:2] for call in calls], [["pr", "list"], ["issue", "list"]])
+        pr_call = calls[0]
+        issue_call = calls[1]
+        self.assertGreaterEqual(int(pr_call[pr_call.index("--limit") + 1]), 100)
+        self.assertGreaterEqual(int(issue_call[issue_call.index("--limit") + 1]), 100)
+        for call in calls:
+            self.assertNotIn("merge", call)
+            self.assertNotIn("edit", call)
+            self.assertNotIn("close", call)
+
+    def test_live_fetch_falls_back_to_min_fields_with_high_limit(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run_gh(args: list[str]) -> Any:
+            calls.append(args)
+            if args[0] == "pr" and len(calls) == 1:
+                raise RuntimeError("unsupported field")
+            if args[0] == "pr":
+                return []
+            return []
+
+        with mock.patch.object(MR, "_run_gh", side_effect=fake_run_gh):
+            data = MR.fetch_live("qu0b/evm-atlas")
+        self.assertEqual(data, {"pull_requests": [], "issues": []})
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("latestReviews", calls[1][calls[1].index("--json") + 1])
+        self.assertGreaterEqual(int(calls[1][calls[1].index("--limit") + 1]), 100)
+
+    def test_deterministic_output_with_review_issues(self) -> None:
+        sha = f"{13:040x}"
+        prs = [
+            _make_pr(13, head_sha=sha, author_family="Anthropic", files=["a.rs"]),
+            _make_pr(14, head_sha=f"{14:040x}", author_family="OpenAI", files=["b.rs"]),
+        ]
+        issues = [
+            {
+                "number": 90,
+                "title": "[review] PR #13",
+                "body": f"PR #13 head {sha}",
+                "labels": ["stream:review"],
+                "comments": [
+                    {"body": f"verdict: pass\nfamily: OpenAI\nsha: {sha}"},
+                ],
+            }
+        ]
+        one = MR.build_report(prs, issues, [])
+        two = MR.build_report(list(reversed(prs)), list(reversed(issues)), [])
+        self.assertEqual(MR.render_json(one), MR.render_json(two))
+        self.assertEqual(MR.render_markdown(one), MR.render_markdown(two))
 
 
 if __name__ == "__main__":
