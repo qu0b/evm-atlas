@@ -1,0 +1,10 @@
+id = "proxy/eip7702-delegation-designator"
+description = """
+An EIP-7702 delegation designator: exactly 0xef0100 followed by a 20-byte address.
+"""
+hex = "0xef0100a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9"
+
+[expect]
+proxy_kind = "eip7702_delegation"
+proxy_static_target = "0xa0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9"
+has_delegatecall = false
