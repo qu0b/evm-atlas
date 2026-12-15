@@ -10,7 +10,8 @@ use evm_re::metadata::strip_metadata;
 use evm_re::opcode::decode_opcode;
 use evm_re::selector::analyze_dispatch_and_events;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 
 /// Maximum number of reachable blocks included in one function/CFG analysis.
 pub const MAX_REACHABLE_BLOCKS: usize = 4096;
@@ -81,8 +82,10 @@ pub fn base_gas(opcode_byte: u8) -> u64 {
         0x0a => 10, // EXP (base; dynamic per exponent byte)
         0x0b => 5,  // SIGNEXTEND
 
-        // 0x10: Comparison & bitwise logic
-        0x10..=0x1e => 3,
+        // 0x10: Comparison & bitwise logic (LT..SAR); 0x1e is the post-Cancun CLZ
+        // extension present in the repo opcode table (EIP-7939, gas 5).
+        0x10..=0x1d => 3,
+        0x1e => 5,
 
         // 0x20: Keccak256 (base; dynamic data words + memory)
         0x20 => 30,
@@ -169,7 +172,7 @@ pub fn dynamic_cost_tags(opcode_byte: u8) -> &'static [DynamicCostTag] {
         0xf0 | 0xf5 => TAGS_CREATE,
         0xf1 | 0xf2 | 0xf4 | 0xfa => TAGS_CALL,
         0x51..=0x53 => TAGS_MEMORY,
-        0x37 | 0x39 | 0x3e | 0x5e => TAGS_COPY,
+        0x37 | 0x39 | 0x3c | 0x3e | 0x5e => TAGS_COPY,
         0xf3 | 0xfd => TAGS_RETURN,
         _ => TAGS_NONE,
     }
@@ -182,10 +185,13 @@ pub fn has_dynamic_cost(opcode_byte: u8) -> bool {
 
 /// Deterministic base-gas cost of a basic block's instruction slice.
 pub fn block_base_gas(insns: &[Instruction], block: &evm_re::cfg::BasicBlock) -> u64 {
-    insns[block.insn_start..block.insn_end]
+    insns
+        .get(block.insn_start..block.insn_end)
+        .unwrap_or(&[])
         .iter()
-        .map(|insn| base_gas(insn.opcode.byte))
-        .sum()
+        .fold(0u64, |acc, insn| {
+            acc.saturating_add(base_gas(insn.opcode.byte))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +270,8 @@ pub struct FunctionGasSummary {
     pub max_cfg_depth: usize,
     /// True when the reachable CFG has no cycles.
     pub is_acyclic: bool,
-    /// Shortest-path gas lower bound from entry to a terminal block (non-negative block weights).
+    /// Shortest-path gas lower bound from entry to a non-revert terminal block (falls back to
+    /// revert terminals only when no normal exit is reachable).
     pub min_gas_lower_bound: Option<u64>,
     /// Exact worst-case acyclic path gas; `None` when the reachable CFG contains a cycle.
     pub max_acyclic_gas: Option<u64>,
@@ -586,14 +593,6 @@ fn max_dag_depth(sg: &Subgraph, comps: &[Vec<usize>], component_of: &[usize]) ->
     depth.into_iter().max().unwrap_or(0)
 }
 
-fn has_cycle(sg: &Subgraph) -> bool {
-    sg.succ
-        .iter()
-        .enumerate()
-        .any(|(u, targets)| targets.contains(&u))
-        || compute_sccs(sg).iter().any(|comp| comp.len() > 1)
-}
-
 /// Natural loop node sets keyed by header index, from dominator back edges.
 fn natural_loops(
     sg: &Subgraph,
@@ -770,6 +769,8 @@ fn risky_opcode_category(byte: u8) -> Option<&'static str> {
         0x55 => Some("SSTORE"),
         0xf1 | 0xf2 | 0xf4 | 0xfa => Some("CALL"),
         0xa0..=0xa4 => Some("LOG"),
+        0xf0 | 0xf5 => Some("CREATE"),
+        0xff => Some("SELFDESTRUCT"),
         _ => None,
     }
 }
@@ -781,11 +782,14 @@ fn severity_for(bound: LoopBound, categories: &BTreeSet<&'static str>) -> Option
             _ => None,
         };
     }
-    let has_high = categories.contains("SSTORE") || categories.contains("CALL");
+    let has_state_mutation = categories
+        .iter()
+        .any(|category| matches!(*category, "SSTORE" | "CALL" | "CREATE" | "SELFDESTRUCT"));
     match bound {
         LoopBound::ConstantBounded => Some(RiskSeverity::Low),
-        LoopBound::CalldataBounded | LoopBound::StorageBounded | LoopBound::UnknownUnbounded => {
-            if has_high {
+        LoopBound::StorageBounded => Some(RiskSeverity::High),
+        LoopBound::CalldataBounded | LoopBound::UnknownUnbounded => {
+            if has_state_mutation {
                 Some(RiskSeverity::High)
             } else {
                 Some(RiskSeverity::Medium)
@@ -814,7 +818,7 @@ pub fn analyze_function_entry(
     if sg.nodes.is_empty() {
         return None;
     }
-    let cyclomatic_complexity = (sg.edge_count + 2).saturating_sub(sg.nodes.len());
+    let cyclomatic_complexity = (sg.edge_count + 2).saturating_sub(sg.nodes.len()).max(1);
     let block_gas: BTreeMap<usize, u64> = sg
         .nodes
         .iter()
@@ -825,17 +829,7 @@ pub fn analyze_function_entry(
         })
         .collect();
 
-    // Gas path bounds.
-    let entry_idx = sg.entry_idx.unwrap_or(0);
-    let min_gas_lower_bound = shortest_exit_gas(&sg, entry_idx, &block_gas);
-    let cyclic = has_cycle(&sg);
-    let max_acyclic_gas = if cyclic {
-        None
-    } else {
-        longest_dag_path_gas(&sg, entry_idx, &block_gas)
-    };
-
-    // SCC / DAG depth.
+    // SCCs first: reused for both cycle detection and condensation DAG depth.
     let comps = compute_sccs(&sg);
     let mut component_of = vec![usize::MAX; sg.nodes.len()];
     for (cid, comp) in comps.iter().enumerate() {
@@ -843,6 +837,18 @@ pub fn analyze_function_entry(
             component_of[idx] = cid;
         }
     }
+    let cyclic = comps
+        .iter()
+        .any(|comp| comp.len() > 1 || comp.iter().any(|&idx| sg.succ[idx].contains(&idx)));
+
+    // Gas path bounds.
+    let entry_idx = sg.entry_idx.unwrap_or(0);
+    let min_gas_lower_bound = shortest_exit_gas(&sg, entry_idx, &block_gas, cfg);
+    let max_acyclic_gas = if cyclic {
+        None
+    } else {
+        longest_dag_path_gas(&sg, entry_idx, &block_gas)
+    };
     let max_cfg_depth = max_dag_depth(&sg, &comps, &component_of);
 
     // Natural loops via dominators.
@@ -914,11 +920,7 @@ pub fn analyze_function_entry(
                 }
             }
         }
-        let header_pc = if raw.irreducible {
-            raw.header_idx
-        } else {
-            sg.nodes[raw.header_idx]
-        };
+        let header_pc = sg.nodes[raw.header_idx];
         let (bound, constant_bound) = if raw.irreducible {
             (LoopBound::UnknownUnbounded, None)
         } else {
@@ -926,7 +928,6 @@ pub fn analyze_function_entry(
         };
 
         let mut expensive_opcodes: BTreeMap<String, usize> = BTreeMap::new();
-        let mut categories: BTreeSet<&'static str> = BTreeSet::new();
         for &pc in &raw.pcs {
             let Some(block) = cfg.blocks.get(&pc) else {
                 continue;
@@ -936,9 +937,6 @@ pub fn analyze_function_entry(
                 if expensive_loop_opcode(byte) {
                     let name = decode_opcode(byte).name.to_string();
                     *expensive_opcodes.entry(name).or_insert(0) += 1;
-                }
-                if let Some(category) = risky_opcode_category(byte) {
-                    categories.insert(category);
                 }
             }
         }
@@ -970,29 +968,52 @@ pub fn analyze_function_entry(
                 }
             }
         }
-        if let Some(severity) = severity_for(info.bound, &categories) {
-            let reason = if opcodes.is_empty() {
-                "loop bound is not statically proven; execution may exhaust gas".to_string()
+        let has_nested_unbounded = loops.iter().any(|other| {
+            other.header_pc != info.header_pc
+                && other.loop_pcs.len() < info.loop_pcs.len()
+                && other.loop_pcs.iter().all(|pc| info.loop_pcs.contains(pc))
+                && matches!(
+                    other.bound,
+                    LoopBound::CalldataBounded
+                        | LoopBound::StorageBounded
+                        | LoopBound::UnknownUnbounded
+                )
+        });
+        let mut severity = severity_for(info.bound, &categories);
+        let mut nested_escalated = false;
+        if info.bound == LoopBound::StorageBounded
+            && has_nested_unbounded
+            && severity.is_none_or(|s| s != RiskSeverity::High)
+        {
+            severity = Some(RiskSeverity::High);
+            nested_escalated = true;
+        }
+        if let Some(severity) = severity {
+            let opcode_list = opcodes.iter().cloned().collect::<Vec<_>>().join(", ");
+            let mut reason = if opcodes.is_empty() {
+                if nested_escalated {
+                    "nested unbounded loops inside a storage-bounded loop may exhaust gas"
+                        .to_string()
+                } else {
+                    "loop bound is not statically proven; execution may exhaust gas".to_string()
+                }
             } else {
                 match info.bound {
-                    LoopBound::ConstantBounded => format!(
-                        "constant-bounded loop contains {}",
-                        opcodes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ),
-                    LoopBound::CalldataBounded => format!(
-                        "calldata-bounded loop contains {} (gas griefing risk)",
-                        opcodes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ),
+                    LoopBound::ConstantBounded => {
+                        format!("constant-bounded loop contains {opcode_list}")
+                    }
+                    LoopBound::CalldataBounded => {
+                        format!("calldata-bounded loop contains {opcode_list} (gas griefing risk)")
+                    }
                     LoopBound::StorageBounded => format!(
-                        "storage-bounded loop contains {} (unbounded storage iteration risk)",
-                        opcodes.iter().cloned().collect::<Vec<_>>().join(", ")
+                        "storage-bounded loop contains {opcode_list} (unbounded storage iteration risk)"
                     ),
-                    LoopBound::UnknownUnbounded => format!(
-                        "unbounded loop contains {}",
-                        opcodes.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ),
+                    LoopBound::UnknownUnbounded => format!("unbounded loop contains {opcode_list}"),
                 }
             };
+            if nested_escalated && !opcodes.is_empty() {
+                reason.push_str(" (nested unbounded loop escalation)");
+            }
             oog_findings.push(OogRiskFinding {
                 loop_header_pc: info.header_pc,
                 bound: info.bound,
@@ -1032,8 +1053,17 @@ impl OogRiskFinding {
     }
 }
 
-/// Dijkstra shortest path from entry to any terminal (zero-outdegree) block.
-fn shortest_exit_gas(sg: &Subgraph, entry: usize, block_gas: &BTreeMap<usize, u64>) -> Option<u64> {
+/// Dijkstra shortest path from entry to a terminal (zero-outdegree) block.
+///
+/// Normal exits take precedence over reverting terminals: an early `CALLVALUE -> REVERT`
+/// guard must not hide the cheaper success path and skew the static gas lower bound. Only when
+/// every reachable exit reverts do we fall back to revert terminals.
+fn shortest_exit_gas(
+    sg: &Subgraph,
+    entry: usize,
+    block_gas: &BTreeMap<usize, u64>,
+    cfg: &ControlFlowGraph,
+) -> Option<u64> {
     let n = sg.nodes.len();
     if n == 0 {
         return None;
@@ -1041,32 +1071,37 @@ fn shortest_exit_gas(sg: &Subgraph, entry: usize, block_gas: &BTreeMap<usize, u6
     let mut dist = vec![u64::MAX; n];
     let gas_of = |idx: usize| -> u64 { block_gas.get(&sg.nodes[idx]).copied().unwrap_or(0) };
     dist[entry] = gas_of(entry);
-    let mut visited = vec![false; n];
-    for _ in 0..n {
-        let mut best: Option<(usize, u64)> = None;
-        for i in 0..n {
-            if !visited[i] && dist[i] != u64::MAX && best.is_none_or(|(_, d)| dist[i] < d) {
-                best = Some((i, dist[i]));
-            }
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    heap.push(Reverse((dist[entry], entry)));
+    while let Some(Reverse((du, u))) = heap.pop() {
+        if du != dist[u] {
+            continue;
         }
-        let Some((u, du)) = best else {
-            break;
-        };
-        visited[u] = true;
         for &v in &sg.succ[u] {
             let cand = du.saturating_add(gas_of(v));
             if cand < dist[v] {
                 dist[v] = cand;
+                heap.push(Reverse((cand, v)));
             }
         }
     }
-    let mut min_exit: Option<u64> = None;
+    let mut min_success: Option<u64> = None;
+    let mut min_revert: Option<u64> = None;
     for (i, &d) in dist.iter().enumerate() {
-        if sg.succ[i].is_empty() && d != u64::MAX {
-            min_exit = Some(min_exit.map_or(d, |cur| cur.min(d)));
+        if !sg.succ[i].is_empty() || d == u64::MAX {
+            continue;
+        }
+        let reverts = cfg
+            .blocks
+            .get(&sg.nodes[i])
+            .is_some_and(|block| block.ends_with_revert);
+        if reverts {
+            min_revert = Some(min_revert.map_or(d, |cur| cur.min(d)));
+        } else {
+            min_success = Some(min_success.map_or(d, |cur| cur.min(d)));
         }
     }
-    min_exit
+    min_success.or(min_revert)
 }
 
 /// Longest path gas in an acyclic reachable subgraph (entry to any terminal block).
@@ -1527,7 +1562,7 @@ fn storage_bounded_loop_with_sstore_flags_high_oog() {
 }
 
 #[test]
-fn storage_bounded_loop_with_log_is_medium_risk() {
+fn storage_bounded_loop_with_log_is_high_risk() {
     let (code, _) = build(|a| {
         a.push_u8(0);
         a.push_label("header");
@@ -1557,7 +1592,7 @@ fn storage_bounded_loop_with_log_is_medium_risk() {
     assert_eq!(summary.loops[0].bound, LoopBound::StorageBounded);
     assert_eq!(summary.oog_findings.len(), 1);
     let finding = &summary.oog_findings[0];
-    assert_eq!(finding.severity, RiskSeverity::Medium);
+    assert_eq!(finding.severity, RiskSeverity::High);
     assert_eq!(finding.opcodes, vec!["LOG1".to_string()]);
 }
 
@@ -1866,4 +1901,416 @@ fn deterministic_json_report_identical_across_runs() {
     assert!(json_a.contains("\"gas_schedule\": \"cancun-shanghai\""));
     assert!(json_a.contains("\"bound\": \"StorageBounded\""));
     assert!(json_a.contains("\"severity\": \"High\""));
+}
+
+#[test]
+fn cancun_opcode_gas_constants_are_exact() {
+    assert_eq!(base_gas(0x00), 0); // STOP
+    assert_eq!(base_gas(0xf3), 0); // RETURN
+    assert_eq!(base_gas(0xfd), 0); // REVERT
+    assert_eq!(base_gas(0x5b), 1); // JUMPDEST
+    assert_eq!(base_gas(0x5f), 2); // PUSH0
+
+    assert_eq!(base_gas(0x01), 3); // ADD
+    assert_eq!(base_gas(0x03), 3); // SUB
+    assert_eq!(base_gas(0x02), 5); // MUL
+    for byte in [0x04, 0x05, 0x06, 0x07, 0x0b] {
+        assert_eq!(base_gas(byte), 5, "opcode 0x{byte:02x}");
+    }
+    assert_eq!(base_gas(0x08), 8); // ADDMOD
+    assert_eq!(base_gas(0x09), 8); // MULMOD
+    assert_eq!(base_gas(0x0a), 10); // EXP base
+    for byte in 0x10..=0x1d {
+        assert_eq!(base_gas(byte), 3, "bitwise/comparison opcode 0x{byte:02x}");
+    }
+    assert_eq!(base_gas(0x1e), 5); // CLZ post-Cancun extension
+    assert_eq!(base_gas(0x20), 30); // KECCAK256 base
+
+    for byte in 0x60..=0x9f {
+        assert_eq!(base_gas(byte), 3, "push/dup/swap opcode 0x{byte:02x}");
+    }
+    for byte in [0x51, 0x52, 0x53, 0x5e] {
+        assert_eq!(base_gas(byte), 3, "memory/mcopy opcode 0x{byte:02x}");
+    }
+    assert_eq!(base_gas(0x54), 100); // SLOAD warm
+    assert_eq!(base_gas(0x55), 100); // SSTORE base
+    assert_eq!(base_gas(0x56), 8); // JUMP
+    assert_eq!(base_gas(0x57), 10); // JUMPI
+    assert_eq!(base_gas(0x5c), 100); // TLOAD
+    assert_eq!(base_gas(0x5d), 100); // TSTORE
+
+    assert_eq!(base_gas(0x31), 100); // BALANCE warm
+    assert_eq!(base_gas(0x3b), 100); // EXTCODESIZE warm
+    assert_eq!(base_gas(0x3c), 100); // EXTCODECOPY warm
+    assert_eq!(base_gas(0x3f), 100); // EXTCODEHASH warm
+    assert_eq!(base_gas(0x40), 20); // BLOCKHASH
+    assert_eq!(base_gas(0x47), 5); // SELFBALANCE
+    assert_eq!(base_gas(0x49), 3); // BLOBHASH
+    assert_eq!(base_gas(0x4a), 2); // BLOBBASEFEE
+
+    for k in 0..=4u8 {
+        assert_eq!(base_gas(0xa0 + k), 375 + 375 * u64::from(k));
+    }
+    assert_eq!(base_gas(0xf0), 32_000); // CREATE
+    assert_eq!(base_gas(0xf5), 32_000); // CREATE2
+    for byte in [0xf1, 0xf2, 0xf4, 0xfa] {
+        assert_eq!(base_gas(byte), 700, "call opcode 0x{byte:02x}");
+    }
+    assert_eq!(base_gas(0xff), 5_000); // SELFDESTRUCT
+
+    assert!(dynamic_cost_tags(0x5c).contains(&DynamicCostTag::StorageRead));
+    assert!(dynamic_cost_tags(0x5d).contains(&DynamicCostTag::StorageWrite));
+    assert!(dynamic_cost_tags(0x5e).contains(&DynamicCostTag::Copy));
+    assert!(dynamic_cost_tags(0xf5).contains(&DynamicCostTag::ContractCreation));
+    for byte in 0xa0..=0xa4 {
+        assert!(dynamic_cost_tags(byte).contains(&DynamicCostTag::Logging));
+    }
+
+    // PUSH0 TLOAD POP PUSH0 PUSH0 TSTORE PUSH0 PUSH0 PUSH0 MCOPY LOG2 CREATE2 STOP
+    let code = [
+        0x5f, 0x5c, 0x50, 0x5f, 0x5f, 0x5d, 0x5f, 0x5f, 0x5f, 0x5e, 0xa2, 0xf5, 0x00,
+    ];
+    let summary = analyze_entry(&code, 0).expect("single block");
+    let expected = 2 + 100 + 2 + 2 + 2 + 100 + 2 + 2 + 2 + 3 + (375 + 2 * 375) + 32_000;
+    assert_eq!(summary.min_gas_lower_bound, Some(expected));
+    assert_eq!(summary.max_acyclic_gas, Some(expected));
+}
+
+#[test]
+fn dead_predecessor_cannot_poison_natural_loop_membership() {
+    let (code, labels) = build(|a| {
+        a.push_u8(0);
+        a.push_label("header");
+        a.op(0x56);
+        // Unreachable block with a static edge into the loop body and an SLOAD condition.
+        // If dead predecessors leak into predecessor maps, this poisons loop membership and
+        // turns the constant-bounded loop into StorageBounded.
+        a.label("dead");
+        a.push0();
+        a.op(0x54); // SLOAD
+        a.push_u8(5);
+        a.op(0x10); // LT
+        a.push0();
+        a.op(0x50); // POP
+        a.push_label("body");
+        a.op(0x56); // JUMP body
+        a.label("header");
+        a.op(0x80); // DUP1
+        a.push_u8(5);
+        a.op(0x10); // LT
+        a.push_label("body");
+        a.op(0x57);
+        a.push_label("exit");
+        a.op(0x56);
+        a.label("body");
+        a.push_u8(1);
+        a.op(0x01);
+        a.push_label("header");
+        a.op(0x56);
+        a.label("exit");
+        a.op(0x00);
+    });
+    let summary = analyze_entry(&code, 0).expect("entry block exists");
+    assert_eq!(summary.reachable_blocks, 5);
+    assert_eq!(summary.loops.len(), 1);
+    let loop_info = &summary.loops[0];
+    assert_eq!(loop_info.bound, LoopBound::ConstantBounded);
+    assert_eq!(loop_info.constant_bound, Some(5));
+    assert_eq!(loop_info.header_pc, labels["header"]);
+    assert!(!loop_info.loop_pcs.contains(&labels["dead"]));
+    assert!(loop_info.loop_pcs.contains(&labels["header"]));
+    assert!(loop_info.loop_pcs.contains(&labels["body"]));
+    assert!(!loop_info.loop_pcs.contains(&labels["exit"]));
+    assert!(summary.oog_findings.is_empty());
+}
+
+#[test]
+fn revert_guard_branch_does_not_skew_min_gas_lower_bound() {
+    let (code, labels) = build(|a| {
+        a.op(0x34); // CALLVALUE
+        a.push_label("revert");
+        a.op(0x57); // JUMPI revert when non-zero
+        a.push_u8(0x2a);
+        a.push0();
+        a.op(0x52); // MSTORE
+        a.push_u8(0x20);
+        a.push0();
+        a.op(0xf3); // RETURN
+        a.label("revert");
+        a.push0();
+        a.push0();
+        a.op(0xfd); // REVERT
+    });
+    let summary = analyze_entry(&code, 0).expect("entry block exists");
+    assert_eq!(summary.reachable_blocks, 3);
+    let entry_gas = summary.block_gas[&0];
+    let revert_gas = summary.block_gas[&labels["revert"]];
+    let success_pc = summary
+        .block_gas
+        .keys()
+        .copied()
+        .find(|pc| *pc != 0 && *pc != labels["revert"])
+        .expect("success block");
+    let success_gas = summary.block_gas[&success_pc];
+    assert!(success_gas > revert_gas);
+    // The revert guard path is cheaper, but must not define the function's lower bound.
+    assert_eq!(summary.min_gas_lower_bound, Some(entry_gas + success_gas));
+    assert!(summary.min_gas_lower_bound.unwrap() > entry_gas + revert_gas);
+    assert_eq!(
+        summary.max_acyclic_gas,
+        Some(entry_gas + success_gas.max(revert_gas))
+    );
+
+    let revert_only = [0x5f, 0x5f, 0xfd];
+    let r = analyze_entry(&revert_only, 0).expect("revert-only entry");
+    assert_eq!(r.min_gas_lower_bound, Some(4));
+}
+
+#[test]
+fn nested_storage_and_calldata_loops_escalate_oog_risk() {
+    let (code, labels) = build(|a| {
+        a.push_u8(0);
+        a.push_label("outer_header");
+        a.op(0x56);
+        a.label("outer_header");
+        a.op(0x80);
+        a.push0();
+        a.op(0x54); // SLOAD outer bound
+        a.op(0x10);
+        a.push_label("outer_body");
+        a.op(0x57);
+        a.push_label("outer_exit");
+        a.op(0x56);
+        a.label("outer_body");
+        a.push_u8(0);
+        a.push_label("inner_header");
+        a.op(0x56);
+        a.label("inner_header");
+        a.op(0x80);
+        a.op(0x36); // CALLDATASIZE inner bound
+        a.op(0x10);
+        a.push_label("inner_body");
+        a.op(0x57);
+        a.push_label("inner_exit");
+        a.op(0x56);
+        a.label("inner_body");
+        a.push0();
+        a.push0();
+        a.op(0x55); // SSTORE inside nested loop
+        a.push_u8(1);
+        a.op(0x01);
+        a.push_label("inner_header");
+        a.op(0x56);
+        a.label("inner_exit");
+        a.push_u8(1);
+        a.op(0x01);
+        a.push_label("outer_header");
+        a.op(0x56);
+        a.label("outer_exit");
+        a.op(0x00);
+    });
+    let summary = analyze_entry(&code, 0).expect("entry block exists");
+    assert_eq!(summary.loops.len(), 2);
+    let outer = summary
+        .loops
+        .iter()
+        .find(|l| l.header_pc == labels["outer_header"])
+        .expect("outer loop");
+    let inner = summary
+        .loops
+        .iter()
+        .find(|l| l.header_pc == labels["inner_header"])
+        .expect("inner loop");
+    assert_eq!(outer.bound, LoopBound::StorageBounded);
+    assert_eq!(inner.bound, LoopBound::CalldataBounded);
+    assert_eq!(outer.nesting_depth, 1);
+    assert_eq!(inner.nesting_depth, 2);
+    assert_eq!(inner.parent_header, Some(labels["outer_header"]));
+    assert!(inner.loop_pcs.iter().all(|pc| outer.loop_pcs.contains(pc)));
+    let outer_finding = summary
+        .oog_findings
+        .iter()
+        .find(|f| f.loop_header_pc == outer.header_pc)
+        .expect("outer finding");
+    assert_eq!(outer_finding.bound, LoopBound::StorageBounded);
+    assert_eq!(outer_finding.severity, RiskSeverity::High);
+    assert!(outer_finding.opcodes.contains(&"SSTORE".to_string()));
+    let inner_finding = summary
+        .oog_findings
+        .iter()
+        .find(|f| f.loop_header_pc == inner.header_pc)
+        .expect("inner finding");
+    assert_eq!(inner_finding.bound, LoopBound::CalldataBounded);
+    assert_eq!(inner_finding.severity, RiskSeverity::High);
+    assert!(inner_finding.opcodes.contains(&"SSTORE".to_string()));
+}
+
+#[test]
+fn irreducible_two_entry_loop_terminates_and_reports_risk() {
+    let (code, labels) = build(|a| {
+        a.push_u8(1);
+        a.push_label("a");
+        a.op(0x57); // entry -> a
+        a.push_label("b");
+        a.op(0x56); // entry -> b
+        a.label("a");
+        a.push_u8(0);
+        a.push_label("b");
+        a.op(0x57); // a -> b
+        a.push_label("exit");
+        a.op(0x56); // a -> exit
+        a.label("b");
+        a.push0();
+        a.push0();
+        a.op(0x55); // SSTORE inside the irreducible SCC
+        a.push_label("a");
+        a.op(0x56); // b -> a
+        a.label("exit");
+        a.op(0x00);
+    });
+    let summary = analyze_entry(&code, 0).expect("entry block exists");
+    let irreducible: Vec<&LoopInfo> = summary.loops.iter().filter(|l| l.irreducible).collect();
+    assert_eq!(irreducible.len(), 1);
+    let loop_info = irreducible[0];
+    assert_eq!(loop_info.bound, LoopBound::UnknownUnbounded);
+    assert_eq!(loop_info.latch_pcs.len(), 0);
+    assert_eq!(loop_info.nesting_depth, 1);
+    assert_eq!(
+        loop_info.header_pc,
+        labels["a"].min(labels["b"]),
+        "irreducible header must be the minimum PC in the SCC, not a node index"
+    );
+    assert!(loop_info.loop_pcs.contains(&labels["a"]));
+    assert!(loop_info.loop_pcs.contains(&labels["b"]));
+    assert!(!summary.is_acyclic);
+    assert_eq!(summary.max_acyclic_gas, None);
+    assert!(summary.min_gas_lower_bound.is_some());
+    let finding = summary
+        .oog_findings
+        .iter()
+        .find(|f| f.loop_header_pc == loop_info.header_pc)
+        .expect("irreducible finding");
+    assert_eq!(finding.bound, LoopBound::UnknownUnbounded);
+    assert_eq!(finding.severity, RiskSeverity::High);
+    assert_eq!(finding.opcodes, vec!["SSTORE".to_string()]);
+}
+
+#[test]
+fn adversarial_24kb_diamond_nested_loop_and_backedges() {
+    use std::time::{Duration, Instant};
+
+    const DIAMONDS: usize = 370;
+    const BACKEDGES: usize = 1000;
+    let (code, _labels) = build(|a| {
+        // Nested storage/calldata loops.
+        a.push_u8(0);
+        a.push_label("outer_header");
+        a.op(0x56);
+        a.label("outer_header");
+        a.op(0x80);
+        a.push0();
+        a.op(0x54);
+        a.op(0x10);
+        a.push_label("outer_body");
+        a.op(0x57);
+        a.push_label("after_loops");
+        a.op(0x56);
+        a.label("outer_body");
+        a.push_u8(0);
+        a.push_label("inner_header");
+        a.op(0x56);
+        a.label("inner_header");
+        a.op(0x80);
+        a.op(0x36);
+        a.op(0x10);
+        a.push_label("inner_body");
+        a.op(0x57);
+        a.push_label("inner_exit");
+        a.op(0x56);
+        a.label("inner_body");
+        a.push_u8(1);
+        a.op(0x01);
+        a.push_label("inner_header");
+        a.op(0x56);
+        a.label("inner_exit");
+        a.push_u8(1);
+        a.op(0x01);
+        a.push_label("outer_header");
+        a.op(0x56);
+        a.label("after_loops");
+
+        // Deep diamond chain.
+        for i in 0..DIAMONDS {
+            let join = format!("join_{i}");
+            a.push_u8(1);
+            a.push_label(&join);
+            a.op(0x57);
+            for _ in 0..10 {
+                a.push_u8(0x11);
+                a.op(0x50);
+            }
+            a.push_label(&join);
+            a.op(0x56);
+            a.label(&join);
+        }
+
+        // 1000 conditional back-edges sharing one dominated header.
+        a.label("loop_header");
+        for _ in 0..BACKEDGES {
+            a.op(0x5b); // JUMPDEST
+            a.push0();
+            a.push_u8(5);
+            a.op(0x10); // LT constant bound
+            a.push_label("loop_header");
+            a.op(0x57); // JUMPI back to header, fallthrough otherwise
+        }
+
+        // Reachable filler to make the contract exactly 24 KiB.
+        while a.bytes.len() + 1 < 24_576 {
+            let remaining = 24_576 - 1 - a.bytes.len();
+            if remaining >= 3 {
+                a.push_u8(0);
+                a.op(0x50);
+            } else {
+                a.op(0x50);
+            }
+        }
+        a.op(0x00);
+    });
+    assert_eq!(code.len(), 24_576);
+
+    let start = Instant::now();
+    let report = analyze_contract(&code);
+    let elapsed = start.elapsed();
+    assert_eq!(report.bytecode_len, 24_576);
+    assert!(!report.functions.is_empty());
+    let summary = report
+        .functions
+        .iter()
+        .max_by_key(|f| f.reachable_blocks)
+        .expect("summary");
+    assert_eq!(summary.entry_pc, 0);
+    assert!(summary.reachable_blocks <= MAX_REACHABLE_BLOCKS);
+    assert!(!summary.truncated);
+    assert!(summary.max_cfg_depth > 100);
+    assert!(summary.loops.len() >= 3);
+    assert!(
+        summary
+            .loops
+            .iter()
+            .any(|l| { l.bound == LoopBound::ConstantBounded && l.latch_pcs.len() >= BACKEDGES })
+    );
+    let json_a = report.to_json_pretty();
+    let start_second = Instant::now();
+    let report_b = analyze_contract(&code);
+    let elapsed_second = start_second.elapsed();
+    assert_eq!(json_a, report_b.to_json_pretty());
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "24KiB adversarial analysis took too long: {elapsed:?}"
+    );
+    assert!(
+        elapsed_second < Duration::from_millis(750),
+        "second 24KiB adversarial analysis took too long: {elapsed_second:?}"
+    );
 }
