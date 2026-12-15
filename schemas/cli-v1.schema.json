@@ -1,0 +1,408 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Record",
+  "description": "One NDJSON line.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "header"
+        }
+      },
+      "$ref": "#/$defs/Header",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "version"
+        }
+      },
+      "$ref": "#/$defs/Version",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "contract"
+        }
+      },
+      "$ref": "#/$defs/Contract",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "error"
+        }
+      },
+      "$ref": "#/$defs/Error",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "summary"
+        }
+      },
+      "$ref": "#/$defs/Summary",
+      "required": [
+        "type"
+      ]
+    }
+  ],
+  "$defs": {
+    "Contract": {
+      "description": "Analysis result for one input bytecode.",
+      "type": "object",
+      "properties": {
+        "analysis": {
+          "description": "Full `evm-re` `ContractAnalysis` JSON, versioned by `evm-re` (`--include analysis`)."
+        },
+        "block_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "codehash": {
+          "description": "`0x` + lowercase keccak256 of the raw runtime bytecode.",
+          "type": "string"
+        },
+        "disasm": {
+          "description": "One disassembled instruction per entry (`--include disasm`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Event"
+          }
+        },
+        "exec_len": {
+          "description": "Length without the trailing compiler metadata.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "functions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Function"
+          }
+        },
+        "has_fallback_or_receive": {
+          "type": "boolean"
+        },
+        "index": {
+          "description": "0-based position of the input item.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "instruction_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "metadata": {
+          "description": "Compiler metadata found in the bytecode tail, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Metadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proxy": {
+          "$ref": "#/$defs/Proxy"
+        },
+        "raw_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "skeleton": {
+          "description": "Solidity-like skeleton (`--include skeleton`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "codehash",
+        "raw_len",
+        "exec_len",
+        "instruction_count",
+        "block_count",
+        "functions",
+        "events",
+        "has_fallback_or_receive",
+        "proxy"
+      ]
+    },
+    "Error": {
+      "description": "An item error (`index` set) or a fatal error for the whole run (`index` null).",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "ErrorCode": {
+      "oneOf": [
+        {
+          "description": "Input is not valid hex bytecode.",
+          "type": "string",
+          "const": "invalid_hex"
+        },
+        {
+          "description": "Reading an input failed.",
+          "type": "string",
+          "const": "io"
+        },
+        {
+          "description": "Invalid command-line arguments.",
+          "type": "string",
+          "const": "usage"
+        },
+        {
+          "description": "The client asked for a contract version this engine does not speak.",
+          "type": "string",
+          "const": "unsupported_contract_version"
+        },
+        {
+          "description": "Analysis failed unexpectedly.",
+          "type": "string",
+          "const": "internal"
+        }
+      ]
+    },
+    "Event": {
+      "description": "A statically known event emitted by a `LOG1`..`LOG4` instruction.",
+      "type": "object",
+      "properties": {
+        "log_arity": {
+          "description": "Number of topics of the LOG opcode (1..4).",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "pc": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "topic0": {
+          "description": "`0x` + 64 lowercase hex chars.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "topic0",
+        "log_arity",
+        "pc"
+      ]
+    },
+    "Function": {
+      "description": "A recovered external function.",
+      "type": "object",
+      "properties": {
+        "entry_pc": {
+          "description": "Byte offset of the function's entry block.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "mutability": {
+          "$ref": "#/$defs/Mutability"
+        },
+        "selector": {
+          "description": "`0x` + 8 lowercase hex chars.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selector",
+        "mutability",
+        "entry_pc"
+      ]
+    },
+    "Header": {
+      "description": "First record of every stream.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Subcommand that produced the stream, such as `analyze`.",
+          "type": "string"
+        },
+        "contract": {
+          "description": "Always [`CONTRACT`].",
+          "type": "string"
+        },
+        "contract_version": {
+          "description": "Always [`CONTRACT_VERSION`] for this module.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "engine_version": {
+          "description": "`evm-atlas` crate version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "contract",
+        "contract_version",
+        "command",
+        "engine_version"
+      ]
+    },
+    "Metadata": {
+      "type": "object",
+      "properties": {
+        "compiler": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compiler_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "Mutability": {
+      "type": "string",
+      "enum": [
+        "pure",
+        "view",
+        "nonpayable",
+        "payable"
+      ]
+    },
+    "Proxy": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Proxy classification in snake_case, such as `none` or `eip1167_minimal_proxy`.",
+          "type": "string"
+        },
+        "static_target": {
+          "description": "Implementation address embedded in the bytecode, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "Summary": {
+      "description": "Last record of every complete stream.",
+      "type": "object",
+      "properties": {
+        "errors": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "exit_code": {
+          "description": "The process exit code.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "items": {
+          "description": "Items processed: `ok + errors`.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ok": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "items",
+        "ok",
+        "errors",
+        "exit_code"
+      ]
+    },
+    "Version": {
+      "description": "Answer to `version --format ndjson`, used by clients as a handshake.",
+      "type": "object",
+      "properties": {
+        "contract": {
+          "type": "string"
+        },
+        "contract_version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "engine_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "contract",
+        "contract_version",
+        "engine_version"
+      ]
+    }
+  }
+}
