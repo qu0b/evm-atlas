@@ -7,7 +7,9 @@ import asyncio
 import json
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from .eval_loop import evaluate_store
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
@@ -15,7 +17,7 @@ from .rpc import ArchiveRpcClient
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evm-atlas-py",
         description="Orchestration, Sourcify ground-truth bootstrap, and eval harness for evm-atlas",
@@ -28,6 +30,7 @@ def main() -> None:
     p_rpc.add_argument(
         "--rpc", default=None, help="RPC URL (defaults to ETH_RPC_URL or http://127.0.0.1:8545)"
     )
+    p_rpc.add_argument("--json", action="store_true")
 
     p_boot = sub.add_parser(
         "bootstrap-sourcify",
@@ -46,6 +49,7 @@ def main() -> None:
     p_sync.add_argument("--to-block", type=int, required=True)
     p_sync.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_sync.add_argument("--rpc", default=None)
+    p_sync.add_argument("--json", action="store_true")
 
     p_eval = sub.add_parser(
         "eval",
@@ -80,6 +84,7 @@ def main() -> None:
     p_llm_lift.add_argument("--llm-url", default=None)
     p_llm_lift.add_argument("--model", default=None)
     p_llm_lift.add_argument("--api-key", default=None)
+    p_llm_lift.add_argument("--json", action="store_true")
 
     p_llm_diag = sub.add_parser(
         "llm-diagnose",
@@ -92,15 +97,78 @@ def main() -> None:
     p_llm_diag.add_argument("--llm-url", default=None)
     p_llm_diag.add_argument("--model", default=None)
     p_llm_diag.add_argument("--api-key", default=None)
+    p_llm_diag.add_argument("--json", action="store_true")
 
-    args = parser.parse_args()
+    return parser
+
+
+def format_eval_summary(report: dict[str, Any]) -> str:
+    """Render a human-readable eval summary from an `evaluate_store` report."""
+    lines = [f"Evaluated {report['contracts_evaluated']} verified unique bytecodes:"]
+    s = report["selectors"]
+    e = report["events"]
+    m = report["mutability"]
+    lines.append(
+        f"  Selectors : P={s['precision']:.4f}  R={s['recall']:.4f}  F1={s['f1']:.4f} "
+        f"(tp={s['tp']} pred={s['pred']} gt={s['gt']})"
+    )
+    lines.append(
+        f"  Events    : P={e['precision']:.4f}  R={e['recall']:.4f}  F1={e['f1']:.4f} "
+        f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
+    )
+    lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    for c in report["per_contract"]:
+        if c["missed_selectors"] or c["extra_selectors"]:
+            lines.append("")
+            lines.append(
+                f"  [{c['contract_name']} | {c['compiler_version']} | {c['codehash'][:14]}]"
+                f" tp={c['tp_selectors']}/{c['gt_selectors']}"
+            )
+            if c["missed_selectors"]:
+                lines.append(
+                    f"    missed ({len(c['missed_selectors'])}): "
+                    f"{', '.join(c['missed_selectors'][:6])}"
+                )
+            if c["extra_selectors"]:
+                lines.append(
+                    f"    extra  ({len(c['extra_selectors'])}): "
+                    f"{', '.join(c['extra_selectors'][:6])}"
+                )
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.cmd == "sync-blocks":
+        if args.from_block < 0 or args.to_block < 0:
+            parser.error("--from-block and --to-block must be non-negative")
+        if args.from_block > args.to_block:
+            parser.error("--from-block must be <= --to-block")
+    elif args.cmd == "llm-lift":
+        if args.limit < 1:
+            parser.error("--limit must be >= 1")
+        if not 1 <= args.concurrency <= 32:
+            parser.error("--concurrency must be between 1 and 32")
+    elif args.cmd == "llm-diagnose":
+        if args.max_cases < 1:
+            parser.error("--max-cases must be >= 1")
 
     if args.cmd == "rpc-check":
         with ArchiveRpcClient(url=args.rpc) as rpc:
-            print(
-                f"Connected to {rpc.url} | chain_id={rpc.chain_id()} | head_block={rpc.block_number()}"
-            )
-        return
+            chain_id = rpc.chain_id()
+            head_block = rpc.block_number()
+            if args.json:
+                print(
+                    json.dumps(
+                        {"url": rpc.url, "chain_id": chain_id, "head_block": head_block},
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Connected to {rpc.url} | chain_id={chain_id} | head_block={head_block}")
+        return 0
 
     if args.cmd == "bootstrap-sourcify":
         res = bootstrap_from_sourcify(
@@ -110,27 +178,41 @@ def main() -> None:
             use_rpc_fallback=not args.no_rpc,
         )
         print(json.dumps(res, indent=2))
-        return
+        return 0
 
     if args.cmd == "sync-blocks":
-        cli_bin = find_rust_cli()
-        rows = []
+        rows: list[dict[str, Any]] = []
         with ArchiveRpcClient(url=args.rpc) as rpc:
             for blk in range(args.from_block, args.to_block + 1):
                 created = rpc.scan_block_creations(blk)
                 rows.extend(created)
-                if created:
+                if created and not args.json:
                     print(f"block {blk}: found {len(created)} new contract(s)")
         if not rows:
-            print("No top-level deployments found in range.")
-            return
-        with tempfile.NamedTemporaryFile(
-            "w", suffix=".jsonl", delete=False, encoding="utf-8"
-        ) as tmp:
-            for row in rows:
-                tmp.write(json.dumps(row) + "\n")
-            tmp_path = Path(tmp.name)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "from_block": args.from_block,
+                            "to_block": args.to_block,
+                            "contracts_found": 0,
+                            "contracts": [],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print("No top-level deployments found in range.")
+            return 0
+        cli_bin = find_rust_cli()
+        tmp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".jsonl", delete=False, encoding="utf-8"
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                for row in rows:
+                    tmp.write(json.dumps(row) + "\n")
             subprocess.run(
                 [
                     str(cli_bin),
@@ -144,42 +226,29 @@ def main() -> None:
                 check=True,
             )
         finally:
-            tmp_path.unlink(missing_ok=True)
-        return
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "from_block": args.from_block,
+                        "to_block": args.to_block,
+                        "contracts_found": len(rows),
+                        "contracts": rows,
+                    },
+                    indent=2,
+                )
+            )
+        return 0
 
     if args.cmd == "eval":
         report = evaluate_store(args.db)
         if args.json:
             print(json.dumps(report, indent=2))
-            return
-        print(f"Evaluated {report['contracts_evaluated']} verified unique bytecodes:")
-        s = report["selectors"]
-        e = report["events"]
-        m = report["mutability"]
-        print(
-            f"  Selectors : P={s['precision']:.4f}  R={s['recall']:.4f}  F1={s['f1']:.4f} "
-            f"(tp={s['tp']} pred={s['pred']} gt={s['gt']})"
-        )
-        print(
-            f"  Events    : P={e['precision']:.4f}  R={e['recall']:.4f}  F1={e['f1']:.4f} "
-            f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
-        )
-        print(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
-        for c in report["per_contract"]:
-            if c["missed_selectors"] or c["extra_selectors"]:
-                print(
-                    f"\n  [{c['contract_name']} | {c['compiler_version']} | {c['codehash'][:14]}]"
-                    f" tp={c['tp_selectors']}/{c['gt_selectors']}"
-                )
-                if c["missed_selectors"]:
-                    print(
-                        f"    missed ({len(c['missed_selectors'])}): {', '.join(c['missed_selectors'][:6])}"
-                    )
-                if c["extra_selectors"]:
-                    print(
-                        f"    extra  ({len(c['extra_selectors'])}): {', '.join(c['extra_selectors'][:6])}"
-                    )
-        return
+            return 0
+        print(format_eval_summary(report))
+        return 0
 
     if args.cmd == "llm-status":
         print(
@@ -192,7 +261,7 @@ def main() -> None:
                 indent=2,
             )
         )
-        return
+        return 0
 
     if args.cmd == "llm-lift":
         rows = asyncio.run(
@@ -208,6 +277,9 @@ def main() -> None:
                 api_key=args.api_key,
             )
         )
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
         print(f"Lifted {len(rows)} contract(s):")
         for r in rows:
             print(
@@ -215,7 +287,7 @@ def main() -> None:
                 f"ptok={r.get('prompt_tokens')} (cached={r.get('cached_tokens')}) "
                 f"ctok={r.get('completion_tokens')}"
             )
-        return
+        return 0
 
     if args.cmd == "llm-diagnose":
         rows = asyncio.run(
@@ -229,15 +301,21 @@ def main() -> None:
                 api_key=args.api_key,
             )
         )
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
         if not rows:
             print("No failing contracts to diagnose!")
-            return
+            return 0
         for r in rows:
             print(
                 f"\n=== Diagnosis: {r['contract_name']} ({r['codehash'][:14]}) [{r['elapsed_ms']}ms] ==="
             )
             print(r["content"])
+        return 0
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
