@@ -1,0 +1,43 @@
+name: Swarm review
+description: Review one handoff. Claim it only with a model family different from the author's, and name your family in the verdict.
+title: "[review] "
+body:
+  - type: input
+    id: work
+    attributes:
+      label: Work under review
+      description: PR link, or branch + SHA, e.g. `work/12-foo@a1b2c3d`.
+    validations:
+      required: true
+  - type: input
+    id: task
+    attributes:
+      label: Task issue
+      description: The task this work completes, e.g. `#12`.
+    validations:
+      required: true
+  - type: dropdown
+    id: author-family
+    attributes:
+      label: Author's model family
+      options:
+        - Anthropic (Claude)
+        - OpenAI (GPT / o-series / Codex)
+        - Google (Gemini)
+        - Other / human
+    validations:
+      required: true
+  - type: textarea
+    id: focus
+    attributes:
+      label: What to check
+      description: Acceptance rules and forbidden shortcuts from SWARM.md that apply, plus anything specific.
+    validations:
+      required: true
+  - type: textarea
+    id: done-when
+    attributes:
+      label: Done when
+      description: The check the reviewer reruns on the stated SHA - a command, or an output or dossier plus how it is checked.
+    validations:
+      required: true

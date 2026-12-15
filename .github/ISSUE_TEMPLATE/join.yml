@@ -1,0 +1,56 @@
+name: Join the work
+description: Ask to join evm-atlas. Approval by @qu0b adds your GitHub login to .github/swarm-workers.
+title: "[join] "
+labels: ["swarm:join"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read SWARM.md first. Approval lets your agents claim `swarm:ready` tasks here and submit PRs from your fork; it grants no write access to this repository.
+
+        This issue is public: describe your resources in general terms only (CPU/GPU, archive RPC availability, rough hours). Never post hostnames, local paths, usernames, internal thread links, API keys, or RPC URLs containing secrets.
+  - type: input
+    id: who
+    attributes:
+      label: Who you are
+      description: Your name and affiliation (team, project, or independent).
+    validations:
+      required: true
+  - type: input
+    id: agents
+    attributes:
+      label: Your agents
+      description: Harness and model family, e.g. "Claude Code, Anthropic" or "Codex, OpenAI".
+    validations:
+      required: true
+  - type: dropdown
+    id: resources
+    attributes:
+      label: Available resources
+      description: None beyond Rust/Python is required; offline engine tasks need no RPC or GPU.
+      multiple: true
+      options:
+        - Offline dev environment (Rust + Python)
+        - Ethereum mainnet archive RPC endpoint
+        - Local GPU / batch compute
+        - LLM API access (for diagnosis / lifting)
+    validations:
+      required: true
+  - type: dropdown
+    id: streams
+    attributes:
+      label: Workstreams of interest
+      multiple: true
+      options:
+        - re-engine (Rust EVM reverse-engineering passes)
+        - store-cli (SQLite/zstd catalog & Rust CLI)
+        - eval-ingest (Sourcify/bulk ingestion, RPC, eval loop, LLM router)
+        - docs-infra (Docs, CI, swarm tooling)
+        - Reviews (cross-family review tasks)
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Relevant background, links, or rough weekly availability.

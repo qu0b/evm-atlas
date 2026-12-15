@@ -1,0 +1,21 @@
+[package]
+name = "evm-atlas-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "evm-atlas"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+evm-re = { path = "../evm-re" }
+evm-store = { path = "../evm-store" }
+hex.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true

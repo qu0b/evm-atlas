@@ -1,0 +1,12 @@
+/target/
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.redb
+.env
+__pycache__/
+*.pyc
+.venv/
+py/.venv/
+.pytest_cache/

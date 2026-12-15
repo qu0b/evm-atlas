@@ -1,0 +1,223 @@
+"""CLI entrypoint for Python orchestration (`evm-atlas-py`)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .eval_loop import evaluate_store
+from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
+from .rpc import ArchiveRpcClient
+from .sourcify import bootstrap_from_sourcify, find_rust_cli
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="evm-atlas-py",
+        description="Orchestration, Sourcify ground-truth bootstrap, and eval harness for evm-atlas",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_rpc = sub.add_parser("rpc-check", help="Check connectivity to the configured Ethereum RPC endpoint")
+    p_rpc.add_argument("--rpc", default=None, help="RPC URL (defaults to ETH_RPC_URL or http://127.0.0.1:8545)")
+
+    p_boot = sub.add_parser(
+        "bootstrap-sourcify",
+        help="Fetch verified contracts from Sourcify v2, analyze via evm-re, and store ground truth",
+    )
+    p_boot.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_boot.add_argument("--rpc", default=None)
+    p_boot.add_argument("--no-rpc", action="store_true")
+    p_boot.add_argument("--addresses", nargs="+", required=True)
+
+    p_sync = sub.add_parser(
+        "sync-blocks",
+        help="Scan a range of mainnet blocks for new top-level contract deployments via archive RPC",
+    )
+    p_sync.add_argument("--from-block", type=int, required=True)
+    p_sync.add_argument("--to-block", type=int, required=True)
+    p_sync.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_sync.add_argument("--rpc", default=None)
+
+    p_eval = sub.add_parser(
+        "eval",
+        help="Score evm-re recovered selectors, events, and mutability against verified ground truth",
+    )
+    p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_eval.add_argument("--json", action="store_true")
+
+    p_llm_status = sub.add_parser(
+        "llm-status",
+        help="Inspect configured LLM API status and local CPU core count",
+    )
+    p_llm_status.add_argument("--provider", choices=["openai", "anthropic", "gemini"], default=None)
+    p_llm_status.add_argument("--llm-url", default=None)
+    p_llm_status.add_argument("--model", default=None)
+
+    p_llm_lift = sub.add_parser(
+        "llm-lift",
+        help="Batch-lift contracts using any configured LLM API (OpenAI-compatible/Anthropic/Gemini)",
+    )
+    p_llm_lift.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_llm_lift.add_argument("--codehashes", nargs="*", default=None)
+    p_llm_lift.add_argument("--limit", type=int, default=8)
+    p_llm_lift.add_argument("--concurrency", type=int, default=4)
+    p_llm_lift.add_argument(
+        "--effort",
+        choices=["none", "low", "high", "max"],
+        default="low",
+        help="Reasoning effort tier (when supported by backend)",
+    )
+    p_llm_lift.add_argument("--provider", choices=["openai", "anthropic", "gemini"], default=None)
+    p_llm_lift.add_argument("--llm-url", default=None)
+    p_llm_lift.add_argument("--model", default=None)
+    p_llm_lift.add_argument("--api-key", default=None)
+
+    p_llm_diag = sub.add_parser(
+        "llm-diagnose",
+        help="Use any configured LLM API to diagnose eval failure patterns for evm-re",
+    )
+    p_llm_diag.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_llm_diag.add_argument("--max-cases", type=int, default=3)
+    p_llm_diag.add_argument("--effort", choices=["none", "low", "high", "max"], default="high")
+    p_llm_diag.add_argument("--provider", choices=["openai", "anthropic", "gemini"], default=None)
+    p_llm_diag.add_argument("--llm-url", default=None)
+    p_llm_diag.add_argument("--model", default=None)
+    p_llm_diag.add_argument("--api-key", default=None)
+
+    args = parser.parse_args()
+
+    if args.cmd == "rpc-check":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            print(f"Connected to {rpc.url} | chain_id={rpc.chain_id()} | head_block={rpc.block_number()}")
+        return
+
+    if args.cmd == "bootstrap-sourcify":
+        res = bootstrap_from_sourcify(
+            addresses=args.addresses,
+            db_path=args.db,
+            rpc_url=args.rpc,
+            use_rpc_fallback=not args.no_rpc,
+        )
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.cmd == "sync-blocks":
+        cli_bin = find_rust_cli()
+        rows = []
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            for blk in range(args.from_block, args.to_block + 1):
+                created = rpc.scan_block_creations(blk)
+                rows.extend(created)
+                if created:
+                    print(f"block {blk}: found {len(created)} new contract(s)")
+        if not rows:
+            print("No top-level deployments found in range.")
+            return
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tmp:
+            for row in rows:
+                tmp.write(json.dumps(row) + "\n")
+            tmp_path = Path(tmp.name)
+        try:
+            subprocess.run(
+                [str(cli_bin), "ingest-jsonl", str(tmp_path), "--db", str(args.db), "--source", "rpc_sync"],
+                check=True,
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return
+
+    if args.cmd == "eval":
+        report = evaluate_store(args.db)
+        if args.json:
+            print(json.dumps(report, indent=2))
+            return
+        print(f"Evaluated {report['contracts_evaluated']} verified unique bytecodes:")
+        s = report["selectors"]
+        e = report["events"]
+        m = report["mutability"]
+        print(
+            f"  Selectors : P={s['precision']:.4f}  R={s['recall']:.4f}  F1={s['f1']:.4f} "
+            f"(tp={s['tp']} pred={s['pred']} gt={s['gt']})"
+        )
+        print(
+            f"  Events    : P={e['precision']:.4f}  R={e['recall']:.4f}  F1={e['f1']:.4f} "
+            f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
+        )
+        print(
+            f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})"
+        )
+        for c in report["per_contract"]:
+            if c["missed_selectors"] or c["extra_selectors"]:
+                print(
+                    f"\n  [{c['contract_name']} | {c['compiler_version']} | {c['codehash'][:14]}]"
+                    f" tp={c['tp_selectors']}/{c['gt_selectors']}"
+                )
+                if c["missed_selectors"]:
+                    print(f"    missed ({len(c['missed_selectors'])}): {', '.join(c['missed_selectors'][:6])}")
+                if c["extra_selectors"]:
+                    print(f"    extra  ({len(c['extra_selectors'])}): {', '.join(c['extra_selectors'][:6])}")
+        return
+
+    if args.cmd == "llm-status":
+        print(
+            json.dumps(
+                check_llm_status(
+                    provider=args.provider,
+                    base_url=args.llm_url,
+                    model=args.model,
+                ),
+                indent=2,
+            )
+        )
+        return
+
+    if args.cmd == "llm-lift":
+        rows = asyncio.run(
+            batch_lift_contracts(
+                db_path=args.db,
+                codehashes=args.codehashes,
+                limit=args.limit,
+                concurrency=args.concurrency,
+                reasoning_effort=args.effort,
+                provider=args.provider,
+                base_url=args.llm_url,
+                model=args.model,
+                api_key=args.api_key,
+            )
+        )
+        print(f"Lifted {len(rows)} contract(s):")
+        for r in rows:
+            print(
+                f"  {r['codehash'][:14]} | {r['elapsed_ms']}ms | "
+                f"ptok={r.get('prompt_tokens')} (cached={r.get('cached_tokens')}) "
+                f"ctok={r.get('completion_tokens')}"
+            )
+        return
+
+    if args.cmd == "llm-diagnose":
+        rows = asyncio.run(
+            diagnose_eval_failures(
+                db_path=args.db,
+                max_cases=args.max_cases,
+                reasoning_effort=args.effort,
+                provider=args.provider,
+                base_url=args.llm_url,
+                model=args.model,
+                api_key=args.api_key,
+            )
+        )
+        if not rows:
+            print("No failing contracts to diagnose!")
+            return
+        for r in rows:
+            print(f"\n=== Diagnosis: {r['contract_name']} ({r['codehash'][:14]}) [{r['elapsed_ms']}ms] ===")
+            print(r["content"])
+
+
+if __name__ == "__main__":
+    main()

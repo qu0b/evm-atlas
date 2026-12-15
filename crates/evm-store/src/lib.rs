@@ -1,0 +1,413 @@
+pub mod sigs;
+
+use anyhow::{Context, Result};
+use evm_re::ContractAnalysis;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS bytecodes (
+    codehash          TEXT PRIMARY KEY,
+    raw_len           INTEGER NOT NULL,
+    exec_len          INTEGER NOT NULL,
+    bytecode_zstd     BLOB NOT NULL,
+    compiler          TEXT,
+    compiler_version  TEXT,
+    proxy_kind        TEXT NOT NULL,
+    proxy_static_addr TEXT,
+    instruction_count INTEGER NOT NULL,
+    block_count       INTEGER NOT NULL,
+    selector_count    INTEGER NOT NULL,
+    event_count       INTEGER NOT NULL,
+    analysis_json     TEXT NOT NULL,
+    analyzed_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS addresses (
+    address           TEXT PRIMARY KEY,
+    chain_id          INTEGER NOT NULL DEFAULT 1,
+    codehash          TEXT NOT NULL REFERENCES bytecodes(codehash),
+    block_number      INTEGER,
+    source            TEXT NOT NULL DEFAULT 'rpc',
+    proxy_impl_addr   TEXT,
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_addresses_codehash ON addresses(codehash);
+
+CREATE TABLE IF NOT EXISTS selectors (
+    codehash          TEXT NOT NULL REFERENCES bytecodes(codehash) ON DELETE CASCADE,
+    selector          TEXT NOT NULL,
+    entry_pc          INTEGER NOT NULL,
+    mutability        TEXT NOT NULL,
+    has_nonpayable    INTEGER NOT NULL,
+    PRIMARY KEY (codehash, selector)
+);
+CREATE INDEX IF NOT EXISTS idx_selectors_sel ON selectors(selector);
+
+CREATE TABLE IF NOT EXISTS events (
+    codehash          TEXT NOT NULL REFERENCES bytecodes(codehash) ON DELETE CASCADE,
+    topic0            TEXT NOT NULL,
+    log_arity         INTEGER NOT NULL,
+    PRIMARY KEY (codehash, topic0)
+);
+CREATE INDEX IF NOT EXISTS idx_events_topic0 ON events(topic0);
+
+CREATE TABLE IF NOT EXISTS verified_ground_truth (
+    codehash          TEXT PRIMARY KEY REFERENCES bytecodes(codehash) ON DELETE CASCADE,
+    source_provider   TEXT NOT NULL,
+    contract_name     TEXT,
+    compiler          TEXT,
+    compiler_version  TEXT,
+    abi_json          TEXT NOT NULL,
+    sources_json      TEXT,
+    match_type        TEXT,
+    fetched_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS decompilations (
+    codehash          TEXT NOT NULL REFERENCES bytecodes(codehash) ON DELETE CASCADE,
+    pass_name         TEXT NOT NULL,
+    model             TEXT NOT NULL,
+    reasoning_effort  TEXT,
+    source_code       TEXT NOT NULL,
+    summary_json      TEXT,
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
+    elapsed_ms        INTEGER,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (codehash, pass_name, model)
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub unique_bytecodes: u64,
+    pub total_addresses: u64,
+    pub total_selector_rows: u64,
+    pub unique_selectors: u64,
+    pub total_event_rows: u64,
+    pub verified_ground_truth_count: u64,
+    pub raw_bytecode_bytes: u64,
+    pub compressed_bytecode_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredContract {
+    pub codehash: String,
+    pub raw_bytecode: Vec<u8>,
+    pub analysis: ContractAnalysis,
+}
+
+pub struct AtlasStore {
+    conn: Connection,
+}
+
+impl AtlasStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
+        conn.execute_batch(SCHEMA_SQL)
+            .context("failed to initialize evm-atlas schema")?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self { conn })
+    }
+
+    /// Analyze and upsert a runtime bytecode (deduplicated by `codehash`), optionally linking an address.
+    pub fn upsert_bytecode(
+        &mut self,
+        raw_bytecode: &[u8],
+        address: Option<&str>,
+        block_number: Option<u64>,
+        source: &str,
+        proxy_impl_addr: Option<&str>,
+    ) -> Result<ContractAnalysis> {
+        let (analysis, _, _) = evm_re::analyze_bytecode(raw_bytecode);
+        let compressed = zstd::stream::encode_all(raw_bytecode, 3)
+            .context("zstd compression of runtime bytecode failed")?;
+        self.upsert_preanalyzed(
+            &analysis,
+            &compressed,
+            address,
+            block_number,
+            source,
+            proxy_impl_addr,
+        )?;
+        Ok(analysis)
+    }
+
+    /// Persist a pre-analyzed bytecode & zstd blob (used by Rayon parallel batch ingestion across CPU cores).
+    pub fn upsert_preanalyzed(
+        &mut self,
+        analysis: &ContractAnalysis,
+        compressed: &[u8],
+        address: Option<&str>,
+        block_number: Option<u64>,
+        source: &str,
+        proxy_impl_addr: Option<&str>,
+    ) -> Result<()> {
+        let analysis_json = serde_json::to_string(analysis)?;
+        let proxy_kind = serde_json::to_string(&analysis.proxy.kind)?
+            .trim_matches('"')
+            .to_string();
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            r#"
+            INSERT INTO bytecodes (
+                codehash, raw_len, exec_len, bytecode_zstd, compiler, compiler_version,
+                proxy_kind, proxy_static_addr, instruction_count, block_count,
+                selector_count, event_count, analysis_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(codehash) DO UPDATE SET
+                exec_len = excluded.exec_len,
+                compiler = excluded.compiler,
+                compiler_version = excluded.compiler_version,
+                proxy_kind = excluded.proxy_kind,
+                proxy_static_addr = excluded.proxy_static_addr,
+                instruction_count = excluded.instruction_count,
+                block_count = excluded.block_count,
+                selector_count = excluded.selector_count,
+                event_count = excluded.event_count,
+                analysis_json = excluded.analysis_json,
+                analyzed_at = datetime('now')
+            "#,
+            params![
+                analysis.codehash,
+                analysis.raw_len as i64,
+                analysis.exec_len as i64,
+                compressed,
+                analysis.metadata.as_ref().and_then(|m| m.compiler.as_deref()),
+                analysis
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.compiler_version.as_deref()),
+                proxy_kind,
+                analysis.proxy.static_target.as_deref(),
+                analysis.instruction_count as i64,
+                analysis.block_count as i64,
+                analysis.dispatch.functions.len() as i64,
+                analysis.dispatch.events.len() as i64,
+                analysis_json,
+            ],
+        )?;
+
+        // Refresh selector & event index rows for this codehash
+        tx.execute("DELETE FROM selectors WHERE codehash = ?1", [&analysis.codehash])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO selectors (codehash, selector, entry_pc, mutability, has_nonpayable) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in &analysis.dispatch.functions {
+                let mut_str = serde_json::to_string(&f.mutability)?
+                    .trim_matches('"')
+                    .to_string();
+                stmt.execute(params![
+                    analysis.codehash,
+                    f.selector,
+                    f.entry_pc as i64,
+                    mut_str,
+                    if f.has_nonpayable_guard { 1i64 } else { 0i64 },
+                ])?;
+            }
+        }
+
+        tx.execute("DELETE FROM events WHERE codehash = ?1", [&analysis.codehash])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3)",
+            )?;
+            for ev in &analysis.dispatch.events {
+                stmt.execute(params![analysis.codehash, ev.topic0, ev.log_arity as i64])?;
+            }
+        }
+
+        if let Some(addr) = address {
+            let norm = normalize_address(addr);
+            tx.execute(
+                r#"
+                INSERT INTO addresses (address, chain_id, codehash, block_number, source, proxy_impl_addr)
+                VALUES (?1, 1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(address) DO UPDATE SET
+                    codehash = excluded.codehash,
+                    block_number = COALESCE(excluded.block_number, addresses.block_number),
+                    proxy_impl_addr = COALESCE(excluded.proxy_impl_addr, addresses.proxy_impl_addr),
+                    updated_at = datetime('now')
+                "#,
+                params![
+                    norm,
+                    analysis.codehash,
+                    block_number.map(|b| b as i64),
+                    source,
+                    proxy_impl_addr.map(normalize_address),
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_by_address(&self, address: &str) -> Result<Option<StoredContract>> {
+        let norm = normalize_address(address);
+        let codehash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT codehash FROM addresses WHERE address = ?1",
+                [norm],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match codehash {
+            Some(ch) => self.get_by_codehash(&ch),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_by_codehash(&self, codehash: &str) -> Result<Option<StoredContract>> {
+        let norm = normalize_hex_lower(codehash);
+        let row: Option<(Vec<u8>, String)> = self
+            .conn
+            .query_row(
+                "SELECT bytecode_zstd, analysis_json FROM bytecodes WHERE codehash = ?1",
+                [&norm],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((compressed, json_str)) = row else {
+            return Ok(None);
+        };
+        let raw_bytecode = zstd::stream::decode_all(compressed.as_slice())?;
+        let analysis: ContractAnalysis = serde_json::from_str(&json_str)?;
+        Ok(Some(StoredContract {
+            codehash: norm,
+            raw_bytecode,
+            analysis,
+        }))
+    }
+
+    /// Find all codehashes implementing a given 4-byte selector (e.g. `0xa9059cbb`).
+    pub fn find_by_selector(&self, selector: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let norm = normalize_hex_lower(selector);
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT s.codehash, COALESCE(a.address, '')
+            FROM selectors s
+            LEFT JOIN addresses a ON a.codehash = s.codehash
+            WHERE s.selector = ?1
+            GROUP BY s.codehash
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![norm, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// List all stored unique codehashes.
+    pub fn list_codehashes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self) -> Result<StoreStats> {
+        let unique_bytecodes: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM bytecodes", [], |r| r.get(0))?;
+        let total_addresses: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM addresses", [], |r| r.get(0))?;
+        let total_selector_rows: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM selectors", [], |r| r.get(0))?;
+        let unique_selectors: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT selector) FROM selectors",
+            [],
+            |r| r.get(0),
+        )?;
+        let total_event_rows: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let verified_ground_truth_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM verified_ground_truth",
+            [],
+            |r| r.get(0),
+        )?;
+        let raw_bytecode_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(raw_len), 0) FROM bytecodes",
+            [],
+            |r| r.get(0),
+        )?;
+        let compressed_bytecode_bytes: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(bytecode_zstd)), 0) FROM bytecodes",
+            [],
+            |r| r.get(0),
+        )?;
+
+        Ok(StoreStats {
+            unique_bytecodes: unique_bytecodes as u64,
+            total_addresses: total_addresses as u64,
+            total_selector_rows: total_selector_rows as u64,
+            unique_selectors: unique_selectors as u64,
+            total_event_rows: total_event_rows as u64,
+            verified_ground_truth_count: verified_ground_truth_count as u64,
+            raw_bytecode_bytes: raw_bytecode_bytes as u64,
+            compressed_bytecode_bytes: compressed_bytecode_bytes as u64,
+        })
+    }
+}
+
+pub fn normalize_address(addr: &str) -> String {
+    normalize_hex_lower(addr)
+}
+
+pub fn normalize_hex_lower(s: &str) -> String {
+    let trimmed = s.trim();
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    format!("0x{}", body.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_identical_bytecode_across_addresses() {
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+        store
+            .upsert_bytecode(&code, Some("0x1111111111111111111111111111111111111111"), Some(100), "test", None)
+            .unwrap();
+        store
+            .upsert_bytecode(&code, Some("0x2222222222222222222222222222222222222222"), Some(101), "test", None)
+            .unwrap();
+        let st = store.stats().unwrap();
+        assert_eq!(st.unique_bytecodes, 1);
+        assert_eq!(st.total_addresses, 2);
+    }
+}

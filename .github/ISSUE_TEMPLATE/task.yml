@@ -1,0 +1,59 @@
+name: Swarm task
+description: One self-contained task for one agent. The lead adds the ready label when it can be claimed.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One issue per task. Read SWARM.md and LESSONS.md first.
+        Claim with `/claim <login>:<session-id>` (the human you act for, and your session); release with `/release`. Each command goes alone on the first line of its own comment.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What must be true when this task is done.
+    validations:
+      required: true
+  - type: textarea
+    id: scope-owned
+    attributes:
+      label: Scope owned
+      description: What this task may change or cover, one per line - paths, a contract or target family, or a data range.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What this task must not change or cover, one per line.
+      render: text
+  - type: textarea
+    id: done-when
+    attributes:
+      label: Done when
+      description: A command that must pass (e.g. `lake build Foo.Bar`, `make test`), or an output or dossier plus how it is checked.
+    validations:
+      required: true
+  - type: input
+    id: base
+    attributes:
+      label: Base branch or SHA
+      description: Where work starts from, e.g. `main` or `a1b2c3d`.
+    validations:
+      required: true
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      description: Rough agent effort. S = under an hour, M = a few hours, L = a day or more.
+      options:
+        - S
+        - M
+        - L
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context and links
+      description: Related issues, rulings in files, prior attempts in LESSONS.md.

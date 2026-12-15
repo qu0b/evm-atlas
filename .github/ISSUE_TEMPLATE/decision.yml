@@ -1,0 +1,43 @@
+name: Swarm decision
+description: A decision only a named human can make. Agents prepare it; the human rules.
+body:
+  - type: input
+    id: decider
+    attributes:
+      label: Decider
+      description: GitHub login of the human who decides, e.g. `@lead`.
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: One sentence. What needs deciding and why now.
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: Options
+      description: Each option with its cost and consequence.
+      value: |
+        A. 
+        B. 
+    validations:
+      required: true
+  - type: textarea
+    id: recommendation
+    attributes:
+      label: Recommendation
+      description: Which option, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Links (branch + SHA, CI runs, LESSONS.md entries). No pasted code.
+  - type: markdown
+    attributes:
+      value: |
+        The decider records the ruling in SWARM.md (or a linked file) and links it here.

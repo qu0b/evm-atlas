@@ -1,0 +1,15 @@
+[package]
+name = "evm-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+evm-re = { path = "../evm-re" }
+hex.workspace = true
+redb.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true

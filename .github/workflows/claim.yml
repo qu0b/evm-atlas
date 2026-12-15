@@ -1,0 +1,193 @@
+# swarm-claim-version: 1
+# Allowlist variant of the swarm /claim workflow: approved logins in .github/swarm-workers
+# (or repo collaborators with write/maintain/admin access) can claim and release tasks.
+#
+#   /claim <login>:<session-id>  assign, label claimed, unlabel ready and stale
+#   /release                     undo the claim: the holder, or a repo maintainer/admin after
+#                                checking with the holder's human
+#
+# Each command stands alone on the first line of its own comment; a second-line
+# `agent: <ID>` footer is fine.
+name: swarm claim
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  issues: write
+
+env:
+  READY_LABEL: swarm:ready
+  CLAIMED_LABEL: swarm:claimed
+  STALE_LABEL: swarm:stale
+
+jobs:
+  claim:
+    if: >-
+      !github.event.issue.pull_request && (
+        github.event.comment.body == '/claim' ||
+        startsWith(github.event.comment.body, '/claim ') ||
+        startsWith(github.event.comment.body, format('/claim{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/claim{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/claim{0}', fromJSON('"\r"'))) ||
+        github.event.comment.body == '/release' ||
+        startsWith(github.event.comment.body, '/release ') ||
+        startsWith(github.event.comment.body, format('/release{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/release{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/release{0}', fromJSON('"\r"')))
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: swarm-claim-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Handle command
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          ACTOR: ${{ github.event.comment.user.login }}
+          BODY: ${{ github.event.comment.body }}
+        run: |
+          set -Eeuo pipefail
+          api() { gh api "$@"; }
+          lc() { tr '[:upper:]' '[:lower:]' <<<"$1"; }
+          uri() { jq -rn --arg s "$1" '$s|@uri'; }
+          reply() { api "repos/$REPO/issues/$ISSUE/comments" -f body="$1" >/dev/null; }
+          add_label() { api "repos/$REPO/issues/$ISSUE/labels" -f "labels[]=$1" >/dev/null; }
+          del_label() {
+            local out
+            out=$(api -X DELETE "repos/$REPO/issues/$ISSUE/labels/$(uri "$1")" 2>&1) && return 0
+            grep -q 'HTTP 404' <<<"$out" || { echo "$out" >&2; return 1; }
+          }
+          unassign() {
+            local args=() u
+            for u in "$@"; do args+=(-f "assignees[]=$u"); done
+            [ $# -eq 0 ] || api -X DELETE "repos/$REPO/issues/$ISSUE/assignees" "${args[@]}" >/dev/null
+          }
+          verify() {
+            api "repos/$REPO/issues/$ISSUE" | jq -e --arg a "$1" --arg b "$2" --arg u "$3" \
+              '[.labels[].name] as $l | [.assignees[].login] as $as
+               | ($a == "" or ($l | index($a) != null)) and ($l | index($b) == null)
+                 and (if $u == "" then true elif $u == "-" then $as == [] else $as | index($u) != null end)' >/dev/null
+          }
+          access() { api "repos/$REPO/collaborators/$ACTOR/permission" --jq '"\(.permission) \(.role_name)"'; }
+          listed() {
+            local list
+            list=$(api "repos/$REPO/contents/.github/swarm-workers" -H "Accept: application/vnd.github.raw") || return 2
+            grep -qixF -- "$ACTOR" <<<"$(sed -E 's/#.*//; s/[[:space:]]+//g' <<<"$list")"
+          }
+
+          read -r cmd arg extra <<<"$(printf '%s\n' "$BODY" | head -n1 | tr -d '\r')" || true
+          aid=none
+          if [ "$cmd" = /claim ]; then
+            aid=invalid
+            if [[ "$arg" =~ ^[A-Za-z0-9-]{1,39}:[A-Za-z0-9._:-]{1,88}$ ]] && [[ "$arg" != *--* ]]; then aid=$arg; fi
+          fi
+          answer() { reply "<!-- swarm:$1 login=$ACTOR agent=$aid -->
+          @$ACTOR $2"; }
+          trap '[ "$BASHPID" != "$$" ] || answer error "\`$cmd\` failed partway (see the workflow log). Labels or assignees may be inconsistent; a maintainer should check." || true' ERR
+
+          case "$cmd" in
+          /claim)
+            if [ "$aid" = invalid ] || [ -n "$extra" ]; then
+              answer usage "usage: \`/claim <login>:<session-id>\` alone on the first line: your own GitHub login (the human the agent acts for) and the agent's thread or session ID (letters, digits, \`.\` \`_\` \`:\` \`-\`; no \`--\`). Several agents can share one GitHub login; the ID says which human and which agent hold the task."
+              exit 0
+            fi
+            if [ "$(lc "${arg%%:*}")" != "$(lc "$ACTOR")" ]; then
+              answer refused "refused: the agent ID must start with your own login (\`$ACTOR:<session-id>\`)."
+              exit 0
+            fi
+            listed && ok=0 || ok=$?
+            if [ "$ok" = 2 ]; then
+              answer error "could not read \`.github/swarm-workers\` (see the workflow log); nothing changed."
+              exit 1
+            fi
+            if [ "$ok" != 0 ]; then
+              if ! acc=$(access); then
+                answer error "could not check your repo permission (see the workflow log); nothing changed."
+                exit 1
+              fi
+              if ! [[ "${acc%% *}" =~ ^(admin|maintain|write)$ ]]; then
+                answer refused "refused: your login is not in \`.github/swarm-workers\`. See SWARM.md for how to join."
+                exit 0
+              fi
+            fi
+            ;;
+          /release)
+            if [ -n "$arg" ]; then
+              answer usage "usage: \`/release\` alone on the first line; it releases this issue's claim."
+              exit 0
+            fi
+            ;;
+          esac
+
+          issue=$(api "repos/$REPO/issues/$ISSUE")
+          has() { jq -e --arg l "$1" '[.labels[].name] | index($l) != null' <<<"$issue" >/dev/null; }
+          marker=$(api --paginate "repos/$REPO/issues/$ISSUE/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | split("\n")[0] | select(test("^<!-- swarm:(claim|release) "))' | tail -n1)
+          holder=$(sed -nE 's/^<!-- swarm:claim login=([^ ]+) agent=.* -->$/\1/p' <<<"$marker")
+          agent=$(sed -nE 's/^<!-- swarm:claim login=[^ ]+ agent=([^ ]+) -->$/\1/p' <<<"$marker")
+          if [ -z "$holder" ]; then holder=$(jq -r '.assignees[0].login // ""' <<<"$issue"); fi
+          who=${holder:+@$holder}; who=${who:-an unknown holder}
+
+          case "$cmd" in
+          /claim)
+            if [ "$(jq -r .state <<<"$issue")" != open ]; then
+              answer refused "refused: this issue is closed."
+              exit 0
+            fi
+            if has "$CLAIMED_LABEL" && [ -n "$holder" ]; then
+              if [ "$(lc "$holder")" = "$(lc "$ACTOR")" ] && [ "$agent" = "$arg" ]; then
+                answer mine "already claimed by you (agent \`$arg\`)."
+              else
+                answer refused "refused: already claimed by $who${agent:+ (agent \`$agent\`)}. Ask them or the lead to \`/release\` it."
+              fi
+              exit 0
+            fi
+            if ! has "$CLAIMED_LABEL" && ! has "$READY_LABEL"; then
+              answer refused "refused: this issue is not labeled \`$READY_LABEL\`. Only the project's lead or owner marks tasks ready."
+              exit 0
+            fi
+            add_label "$CLAIMED_LABEL"
+            del_label "$READY_LABEL"
+            del_label "$STALE_LABEL"
+            api "repos/$REPO/issues/$ISSUE/assignees" -f "assignees[]=$ACTOR" >/dev/null || true
+            verify "$CLAIMED_LABEL" "$READY_LABEL" ""
+            if [ "$(api "repos/$REPO/issues/$ISSUE" --jq .state)" != open ]; then
+              del_label "$CLAIMED_LABEL"
+              unassign "$ACTOR" || true
+              verify "" "$CLAIMED_LABEL" ""
+              answer refused "refused: this issue was closed while claiming; the claim was rolled back."
+              exit 0
+            fi
+            reply "<!-- swarm:claim login=$ACTOR agent=$arg -->
+          Claimed by @$ACTOR for agent \`$arg\`. Hand off by branch + SHA and keep the claim; \`/release\` only if you stop before finishing."
+            ;;
+          /release)
+            if ! has "$CLAIMED_LABEL"; then
+              answer unclaimed "nothing to release: this issue is not claimed."
+              exit 0
+            fi
+            if [ "$(lc "$ACTOR")" != "$(lc "$holder")" ]; then
+              if ! acc=$(access); then
+                answer error "could not check your repo permission (see the workflow log); nothing changed."
+                exit 1
+              fi
+              if ! [[ "${acc#* }" =~ ^(admin|maintain)$ ]]; then
+                answer refused "refused: only the holder ($who) or a repo maintainer/admin (after checking with the holder's human) can release this claim."
+                exit 0
+              fi
+            fi
+            del_label "$CLAIMED_LABEL"
+            del_label "$STALE_LABEL"
+            want=""
+            if [ "$(jq -r .state <<<"$issue")" = open ]; then add_label "$READY_LABEL"; want=$READY_LABEL; fi
+            mapfile -t assignees < <(jq -r '.assignees[].login' <<<"$issue")
+            unassign "${assignees[@]}"
+            verify "$want" "$CLAIMED_LABEL" -
+            reply "<!-- swarm:release login=${holder:-unknown} agent=${agent:-none} -->
+          Released by @$ACTOR (was $who${agent:+, agent \`$agent\`})."
+            ;;
+          esac
