@@ -219,6 +219,7 @@ enum Provenance {
     CallValue,
     CalldataWord(u64),
     CalldataWordDynamic(String),
+    CopiedBytes(String),
     StorageSlot(String),
     StorageMapping(String),
     Computed,
@@ -235,6 +236,7 @@ impl Provenance {
             Provenance::CallValue => "CallValue".to_string(),
             Provenance::CalldataWord(off) => format!("CalldataWord({off})"),
             Provenance::CalldataWordDynamic(expr) => format!("CalldataWordDynamic({expr})"),
+            Provenance::CopiedBytes(expr) => format!("CopiedBytes({expr})"),
             Provenance::StorageSlot(slot) => format!("StorageSlot({slot})"),
             Provenance::StorageMapping(m) => format!("StorageMapping({m})"),
             Provenance::Computed => "Computed".to_string(),
@@ -328,38 +330,37 @@ struct MemState {
 }
 
 impl MemState {
-    fn store_word(&mut self, offset: u64, value: Sym) {
-        if offset > MAX_MEM_OFFSET {
+    /// Invalidate every tracked 32-byte word that overlaps the byte range
+    /// `[start, start + len)`. Invalidating even writes whose start is beyond `MAX_MEM_OFFSET`
+    /// is important at the cap boundary: an out-of-cap write can still partially overwrite a
+    /// tracked word that begins at or below the cap.
+    fn invalidate_range(&mut self, start: u64, len: u64) {
+        if len == 0 || self.writes.is_empty() {
             return;
         }
-        let end = offset.saturating_add(32);
+        let end = start.saturating_add(len);
+        let lower = start.saturating_sub(31);
         let overlapping: Vec<u64> = self
             .writes
-            .range(offset.saturating_sub(31)..end)
+            .range(lower..)
+            .take_while(|&(&k, _)| k < end)
             .map(|(&k, _)| k)
-            .filter(|&k| k < end && k.saturating_add(32) > offset)
+            .filter(|&k| k.saturating_add(32) > start)
             .collect();
         for key in overlapping {
             self.writes.remove(&key);
         }
-        if self.writes.len() < MAX_MEM_WRITES {
+    }
+
+    fn store_word(&mut self, offset: u64, value: Sym) {
+        self.invalidate_range(offset, 32);
+        if offset <= MAX_MEM_OFFSET && self.writes.len() < MAX_MEM_WRITES {
             self.writes.insert(offset, value);
         }
     }
 
     fn store_byte(&mut self, offset: u64) {
-        if offset > MAX_MEM_OFFSET {
-            return;
-        }
-        let overlapping: Vec<u64> = self
-            .writes
-            .range(offset.saturating_sub(31)..=offset)
-            .map(|(&k, _)| k)
-            .filter(|&k| k <= offset && offset < k.saturating_add(32))
-            .collect();
-        for key in overlapping {
-            self.writes.remove(&key);
-        }
+        self.invalidate_range(offset, 1);
     }
 
     fn load_word(&self, offset: u64) -> Option<Sym> {
@@ -487,6 +488,87 @@ fn classify_mask(mask: &[u8; 32]) -> Option<SolType> {
 // Symbolic block execution
 // ---------------------------------------------------------------------------
 
+fn invalidate_memory_output(state: &mut BlockState, dest: &Sym, size: &Sym) {
+    if size.as_u64() == Some(0) {
+        return;
+    }
+    match (dest.as_u64(), size.as_u64()) {
+        (Some(d), Some(sz)) => state.mem.invalidate_range(d, sz),
+        _ => state.mem.clear(),
+    }
+}
+
+fn exec_external_copy(state: &mut BlockState, dest: &Sym, size: &Sym, kind: &str) {
+    if size.as_u64() == Some(0) {
+        return;
+    }
+    invalidate_memory_output(state, dest, size);
+    if let (Some(d), Some(sz)) = (dest.as_u64(), size.as_u64())
+        && sz >= 32
+        && d <= MAX_MEM_OFFSET
+        && state.mem.writes.len() < MAX_MEM_WRITES
+    {
+        let provenance = if kind == "calldatacopy" {
+            Provenance::CalldataWordDynamic(format!("{kind}(dest=0x{d:x}, size=0x{sz:x})"))
+        } else {
+            Provenance::CopiedBytes(format!("{kind}(dest=0x{d:x}, size=0x{sz:x})"))
+        };
+        state.mem.writes.insert(
+            d,
+            Sym {
+                provenance,
+                ty: None,
+                constant: None,
+            },
+        );
+    }
+}
+
+fn exec_mcopy(state: &mut BlockState, dest: &Sym, src: &Sym, size: &Sym) {
+    if size.as_u64() == Some(0) {
+        return;
+    }
+    let (Some(d), Some(s), Some(sz)) = (dest.as_u64(), src.as_u64(), size.as_u64()) else {
+        state.mem.clear();
+        return;
+    };
+    let end = s.saturating_add(sz);
+    let mut copied: Vec<(u64, Sym)> = Vec::new();
+    for (&k, value) in &state.mem.writes {
+        if k >= s
+            && let Some(k_end) = k.checked_add(32)
+            && k_end <= end
+            && let Some(new_off) = d.checked_add(k - s)
+        {
+            copied.push((new_off, value.clone()));
+        }
+    }
+    state.mem.invalidate_range(d, sz);
+    for (new_off, value) in copied {
+        if new_off <= MAX_MEM_OFFSET && state.mem.writes.len() < MAX_MEM_WRITES {
+            state.mem.writes.insert(new_off, value);
+        }
+    }
+    // If the copy region starts with bytes whose source word is not tracked, record a dynamic
+    // marker rather than leaving an empty slot (the prior MSTORE at `d` was invalidated above).
+    if sz >= 32
+        && d <= MAX_MEM_OFFSET
+        && !state.mem.writes.contains_key(&d)
+        && state.mem.writes.len() < MAX_MEM_WRITES
+    {
+        state.mem.writes.insert(
+            d,
+            Sym {
+                provenance: Provenance::CopiedBytes(format!(
+                    "mcopy(dest=0x{d:x}, src=0x{s:x}, size=0x{sz:x})"
+                )),
+                ty: None,
+                constant: None,
+            },
+        );
+    }
+}
+
 fn exec_insn(state: &mut BlockState, insn: &Instruction) {
     match insn.opcode.byte {
         0x5f => push_sym(&mut state.stack, Sym::constant_u64(0)),
@@ -576,6 +658,30 @@ fn exec_insn(state: &mut BlockState, insn: &Instruction) {
                 state.mem.clear();
             }
         }
+        0x37 | 0x39 | 0x3e => {
+            let dest = pop_sym(&mut state.stack);
+            let _src = pop_sym(&mut state.stack);
+            let size = pop_sym(&mut state.stack);
+            let kind = match insn.opcode.byte {
+                0x37 => "calldatacopy",
+                0x39 => "codecopy",
+                _ => "returndatacopy",
+            };
+            exec_external_copy(state, &dest, &size, kind);
+        }
+        0x3c => {
+            let _address = pop_sym(&mut state.stack);
+            let dest = pop_sym(&mut state.stack);
+            let _src = pop_sym(&mut state.stack);
+            let size = pop_sym(&mut state.stack);
+            exec_external_copy(state, &dest, &size, "extcodecopy");
+        }
+        0x5e => {
+            let dest = pop_sym(&mut state.stack);
+            let src = pop_sym(&mut state.stack);
+            let size = pop_sym(&mut state.stack);
+            exec_mcopy(state, &dest, &src, &size);
+        }
         0x54 => {
             let slot = pop_sym(&mut state.stack);
             let label = slot_storage_label(&slot);
@@ -615,34 +721,13 @@ fn exec_insn(state: &mut BlockState, insn: &Instruction) {
         0x20 => {
             let offset = pop_sym(&mut state.stack);
             let size = pop_sym(&mut state.stack);
-            let mut mapped = None;
-            if offset.as_u64() == Some(0)
-                && size.as_u64() == Some(0x40)
-                && let Some(base) = state.mem.load_word(0x20).and_then(|s| s.as_u64())
-            {
-                let key = state
-                    .mem
-                    .load_word(0)
-                    .map(|s| s.provenance.describe())
-                    .unwrap_or_else(|| "Unknown".to_string());
-                mapped = Some(Provenance::StorageMapping(format!(
-                    "mapping(slot=0x{base:x}, key={key})"
-                )));
-            }
-            let value = if let Some(provenance) = mapped {
-                Sym {
-                    provenance,
-                    ty: Some(SolType::Bytes32),
-                    constant: None,
-                }
-            } else if let (Some(off), Some(sz)) = (offset.as_u64(), size.as_u64())
+            let value = if let (Some(off), Some(sz)) = (offset.as_u64(), size.as_u64())
                 && off == 0
                 && sz == 0x40
                 && let (Some(a), Some(b)) = (
                     state.mem.load_word(0).and_then(|s| s.constant),
                     state.mem.load_word(0x20).and_then(|s| s.constant),
-                )
-            {
+                ) {
                 let mut buf = [0u8; 64];
                 buf[..32].copy_from_slice(&a);
                 buf[32..].copy_from_slice(&b);
@@ -653,6 +738,22 @@ fn exec_insn(state: &mut BlockState, insn: &Instruction) {
                 word_from_hex(&hash)
                     .map(Sym::constant_word)
                     .unwrap_or_else(|| Sym::computed(Some(SolType::Bytes32)))
+            } else if offset.as_u64() == Some(0)
+                && size.as_u64() == Some(0x40)
+                && let Some(base) = state.mem.load_word(0x20).and_then(|s| s.as_u64())
+            {
+                let key = state
+                    .mem
+                    .load_word(0)
+                    .map(|s| s.provenance.describe())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                Sym {
+                    provenance: Provenance::StorageMapping(format!(
+                        "mapping(slot=0x{base:x}, key={key})"
+                    )),
+                    ty: Some(SolType::Bytes32),
+                    constant: None,
+                }
             } else {
                 Sym::computed(Some(SolType::Bytes32))
             };
@@ -887,6 +988,27 @@ fn exec_insn(state: &mut BlockState, insn: &Instruction) {
             let _a = pop_sym(&mut state.stack);
             let _b = pop_sym(&mut state.stack);
             push_sym(&mut state.stack, Sym::computed(None));
+        }
+        0xf1 | 0xf2 => {
+            let _gas = pop_sym(&mut state.stack);
+            let _address = pop_sym(&mut state.stack);
+            let _value = pop_sym(&mut state.stack);
+            let _in_offset = pop_sym(&mut state.stack);
+            let _in_size = pop_sym(&mut state.stack);
+            let out_offset = pop_sym(&mut state.stack);
+            let out_size = pop_sym(&mut state.stack);
+            invalidate_memory_output(state, &out_offset, &out_size);
+            push_sym(&mut state.stack, Sym::unknown());
+        }
+        0xf4 | 0xfa => {
+            let _gas = pop_sym(&mut state.stack);
+            let _address = pop_sym(&mut state.stack);
+            let _in_offset = pop_sym(&mut state.stack);
+            let _in_size = pop_sym(&mut state.stack);
+            let out_offset = pop_sym(&mut state.stack);
+            let out_size = pop_sym(&mut state.stack);
+            invalidate_memory_output(state, &out_offset, &out_size);
+            push_sym(&mut state.stack, Sym::unknown());
         }
         0x56 => {
             let _dest = pop_sym(&mut state.stack);
@@ -1191,6 +1313,7 @@ fn infer_data_type(sym: &Sym, canonical: Option<SolType>) -> SolType {
         | Provenance::StorageMapping(_)
         | Provenance::Constant => SolType::Uint(256),
         Provenance::CalldataWordDynamic(_) => SolType::Uint(256),
+        Provenance::CopiedBytes(_) => SolType::Bytes32,
         Provenance::Computed => SolType::Uint(256),
         Provenance::Unknown => SolType::Bytes32,
     }
@@ -1304,6 +1427,14 @@ fn build_log_site(raw: &RawLog, selectors: Vec<String>) -> LogSite {
             truncated = true;
             shape = PayloadShape::TooLarge;
         }
+        let span_fits = match offset.checked_add(size) {
+            Some(_) => true,
+            None => {
+                truncated = true;
+                shape = PayloadShape::TooLarge;
+                false
+            }
+        };
         if size % 32 != 0 && shape != PayloadShape::TooLarge {
             shape = PayloadShape::Mixed;
         }
@@ -1311,29 +1442,31 @@ fn build_log_site(raw: &RawLog, selectors: Vec<String>) -> LogSite {
         let word_count = usize::try_from(capped_bytes.div_ceil(32))
             .unwrap_or(MAX_LOG_DATA_WORDS)
             .min(MAX_LOG_DATA_WORDS);
-        for i in 0..word_count {
-            let word_offset = match offset.checked_add((i as u64) * 32) {
-                Some(value) => value,
-                None => {
+        if span_fits {
+            for i in 0..word_count {
+                let word_offset = match offset.checked_add((i as u64) * 32) {
+                    Some(value) => value,
+                    None => {
+                        truncated = true;
+                        break;
+                    }
+                };
+                let sym = if word_offset <= MAX_MEM_OFFSET {
+                    raw.mem.load_word(word_offset).unwrap_or_else(Sym::unknown)
+                } else {
                     truncated = true;
-                    break;
+                    Sym::unknown()
+                };
+                if let Some(value) = sym.as_u64()
+                    && value > 0
+                    && value % 32 == 0
+                    && value < size
+                {
+                    head_pointers.push(value);
                 }
-            };
-            let sym = if word_offset <= MAX_MEM_OFFSET {
-                raw.mem.load_word(word_offset).unwrap_or_else(Sym::unknown)
-            } else {
-                truncated = true;
-                Sym::unknown()
-            };
-            if let Some(value) = sym.as_u64()
-                && value > 0
-                && value % 32 == 0
-                && value < size
-            {
-                head_pointers.push(value);
+                let canonical = canonical_nonindexed.get(i).copied();
+                data_pairs.push((infer_data_type(&sym, canonical), sym.provenance.clone()));
             }
-            let canonical = canonical_nonindexed.get(i).copied();
-            data_pairs.push((infer_data_type(&sym, canonical), sym.provenance.clone()));
         }
     }
 
@@ -2203,4 +2336,441 @@ fn mapping_storage_provenance_and_bytesn_inference() {
     assert_eq!(log.indexed[2].ty, SolType::Bytes(20));
     assert!(log.pseudo_declaration.contains("bytes4 indexed arg1"));
     assert!(log.pseudo_declaration.contains("bytes20 indexed arg2"));
+}
+
+#[test]
+fn standard_event_topic0_hashes_match_spec() {
+    assert_eq!(
+        word_hex(&keccak_word("Transfer(address,address,uint256)")),
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    );
+    assert_eq!(
+        word_hex(&keccak_word("Approval(address,address,uint256)")),
+        "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+    );
+    assert_eq!(
+        word_hex(&keccak_word("OwnershipTransferred(address,address)")),
+        "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0"
+    );
+}
+
+#[test]
+fn log4_preserves_topic0_through_topic3_order() {
+    let topic0 = keccak_word("Ordered4(address,uint64,bytes32)");
+    let body = |asm: &mut Asm| {
+        // LOG4 pops offset, size, topic0, topic1, topic2, topic3: push deepest topic first.
+        asm.push_u64(68);
+        asm.op(0x35); // topic3: raw calldata[68] -> bytes32
+        asm.push_u64(36);
+        asm.op(0x35);
+        let mut mask64 = [0u8; 8];
+        mask64.copy_from_slice(&u64::MAX.to_be_bytes());
+        asm.push_bytes(&mask64);
+        asm.op(0x16); // topic2: calldata[36] & uint64 mask -> uint64
+        asm.op(0x33); // topic1: CALLER -> address
+        asm.push_word(topic0); // topic0
+        // Non-indexed payload at 0x80 from calldata[4].
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_u64(0x80);
+        asm.op(0x52);
+        asm.push_u64(0x20);
+        asm.push_u64(0x80);
+        asm.op(0xa4);
+    };
+    let code = build_contract([0x4a, 0x4b, 0x4c, 0x4d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 1);
+    let log = &result.logs[0];
+    assert_eq!(log.arity, 4);
+    let expected_hash = word_hex(&topic0);
+    assert!(matches!(
+        &log.topic0,
+        Topic0Info::Constant { hash, known_signature }
+            if hash == &expected_hash && known_signature.is_none()
+    ));
+    assert_eq!(log.indexed.len(), 3);
+    assert_eq!(log.indexed[0].name, "arg0");
+    assert_eq!(log.indexed[0].ty, SolType::Address);
+    assert_eq!(log.indexed[0].provenance, Provenance::Caller);
+    assert_eq!(log.indexed[1].name, "arg1");
+    assert_eq!(log.indexed[1].ty, SolType::Uint(64));
+    assert_eq!(log.indexed[1].provenance, Provenance::CalldataWord(36));
+    assert_eq!(log.indexed[2].name, "arg2");
+    assert_eq!(log.indexed[2].ty, SolType::Bytes32);
+    assert_eq!(log.indexed[2].provenance, Provenance::CalldataWord(68));
+    assert_eq!(log.data.words.len(), 1);
+    assert_eq!(log.data.words[0].provenance, Provenance::CalldataWord(4));
+    assert_eq!(log.data.words[0].ty, SolType::Uint(256));
+    assert_eq!(
+        log.pseudo_declaration,
+        format!(
+            "event Event_{}(address indexed arg0, uint64 indexed arg1, bytes32 indexed arg2, uint256 arg3)",
+            expected_hash.get(2..10).unwrap_or("unknown")
+        )
+    );
+}
+
+#[test]
+fn partial_overlap_and_cap_boundary_invalidate_memory_words() {
+    let topic = keccak_word("OverlapCase(uint256)");
+    let body = |asm: &mut Asm| {
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_u64(0x80);
+        asm.op(0x52); // MSTORE(0x80, calldata[4])
+        asm.op(0x34);
+        asm.push_u64(0x90);
+        asm.op(0x52); // MSTORE(0x90, CALLVALUE) partially overlaps 0x80..0xa0
+        // First log reads the now-invalidated 0x80 word.
+        asm.push_word(topic);
+        asm.push_u64(0x20);
+        asm.push_u64(0x80);
+        asm.op(0xa1);
+        // Second log reads the intact latest write at 0x90.
+        asm.push_word(topic);
+        asm.push_u64(0x20);
+        asm.push_u64(0x90);
+        asm.op(0xa1);
+        // Tracked word starting exactly at the cap, then an out-of-cap overlapping write.
+        asm.op(0x33);
+        asm.push_u64(MAX_MEM_OFFSET);
+        asm.op(0x52);
+        asm.push_u64(0x2a);
+        asm.push_u64(MAX_MEM_OFFSET + 1);
+        asm.op(0x52);
+        asm.push_word(topic);
+        asm.push_u64(0x20);
+        asm.push_u64(MAX_MEM_OFFSET);
+        asm.op(0xa1);
+    };
+    let code = build_contract([0x5a, 0x5b, 0x5c, 0x5d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 3);
+    assert_eq!(result.logs[0].data.words[0].provenance, Provenance::Unknown);
+    assert_eq!(result.logs[1].data.words.len(), 1);
+    assert_eq!(
+        result.logs[1].data.words[0].provenance,
+        Provenance::CallValue
+    );
+    assert_eq!(result.logs[1].data.words[0].ty, SolType::Uint(256));
+    assert_eq!(result.logs[2].data.words.len(), 1);
+    assert_eq!(result.logs[2].data.words[0].provenance, Provenance::Unknown);
+}
+
+#[test]
+fn calldatacopy_and_mcopy_clobber_stale_mstore_words() {
+    let topic = keccak_word("Buffers(uint256)");
+    let body = |asm: &mut Asm| {
+        // Stale MSTORE at 0x80, then CALLDATACOPY overwrites [0x80..0xa0).
+        asm.op(0x33); // CALLER
+        asm.push_u64(0x80);
+        asm.op(0x52);
+        asm.push_u64(0x20); // size
+        asm.push_u64(0x20); // calldata source offset
+        asm.push_u64(0x80); // destination offset (top)
+        asm.op(0x37); // CALLDATACOPY
+        asm.push_word(topic);
+        asm.push_u64(0x20);
+        asm.push_u64(0x80);
+        asm.op(0xa1);
+
+        // Stale MSTORE at 0xc0, then MCOPY copies the word at 0x100 over it.
+        asm.op(0x34); // CALLVALUE at 0x100
+        asm.push_u64(0x100);
+        asm.op(0x52);
+        asm.op(0x33); // CALLER stale at 0xc0
+        asm.push_u64(0xc0);
+        asm.op(0x52);
+        asm.push_u64(0x20); // size
+        asm.push_u64(0x100); // source offset
+        asm.push_u64(0xc0); // destination offset (top)
+        asm.op(0x5e); // MCOPY
+        asm.push_word(topic);
+        asm.push_u64(0x20);
+        asm.push_u64(0xc0);
+        asm.op(0xa1);
+    };
+    let code = build_contract([0x6a, 0x6b, 0x6c, 0x6d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 2);
+    assert!(matches!(
+        &result.logs[0].data.words[0].provenance,
+        Provenance::CalldataWordDynamic(expr) if expr.contains("calldatacopy")
+    ));
+    assert_eq!(
+        result.logs[1].data.words[0].provenance,
+        Provenance::CallValue
+    );
+    assert_eq!(result.logs[1].data.words[0].ty, SolType::Uint(256));
+}
+
+#[test]
+fn indexed_keccak256_dynamic_topic_is_bytes32_not_uint256() {
+    let topic0 = keccak_word("HashedString(string)");
+    let body = |asm: &mut Asm| {
+        // memory[0x80..0xa0) = calldata[4] as stand-in string bytes.
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_u64(0x80);
+        asm.op(0x52);
+        // keccak256(offset=0x80, size=0x20) -> indexed topic1.
+        asm.push_u64(0x20); // size
+        asm.push_u64(0x80); // offset (top)
+        asm.op(0x20);
+        // Non-indexed payload word at 0xc0.
+        asm.push_u64(36);
+        asm.op(0x35);
+        asm.push_u64(0xc0);
+        asm.op(0x52);
+        asm.push_word(topic0);
+        asm.push_u64(0x20);
+        asm.push_u64(0xc0);
+        asm.op(0xa2);
+    };
+    let code = build_contract([0x7a, 0x7b, 0x7c, 0x7d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 1);
+    let log = &result.logs[0];
+    assert_eq!(log.arity, 2);
+    assert_eq!(log.indexed.len(), 1);
+    assert_eq!(log.indexed[0].ty, SolType::Bytes32);
+    assert_ne!(log.indexed[0].ty, SolType::Uint(256));
+    assert_eq!(log.indexed[0].provenance, Provenance::Computed);
+    assert_eq!(log.data.words.len(), 1);
+    assert_eq!(log.data.words[0].provenance, Provenance::CalldataWord(36));
+    assert!(
+        log.pseudo_declaration
+            .ends_with("(bytes32 indexed arg0, uint256 arg1)")
+    );
+}
+
+#[test]
+fn zero_sized_log_emits_no_args_despite_prior_mstore() {
+    let topic0 = keccak_word("Empty()");
+    let body = |asm: &mut Asm| {
+        asm.op(0x34); // CALLVALUE
+        asm.push_u64(0x80);
+        asm.op(0x52); // MSTORE(0x80, CALLVALUE)
+        asm.push_word(topic0);
+        asm.push_u64(0); // size = 0
+        asm.push_u64(0x80); // offset
+        asm.op(0xa1);
+    };
+    let code = build_contract([0x8a, 0x8b, 0x8c, 0x8d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 1);
+    let log = &result.logs[0];
+    assert_eq!(log.arity, 1);
+    assert!(log.indexed.is_empty());
+    assert_eq!(log.data.offset, Some(0x80));
+    assert_eq!(log.data.size, Some(0));
+    assert_eq!(log.data.shape, PayloadShape::Static);
+    assert!(log.data.words.is_empty());
+    assert!(!log.data.truncated);
+    assert!(log.pseudo_declaration.ends_with("()"));
+    assert!(!log.pseudo_declaration.contains("arg0"));
+}
+
+#[test]
+fn log_offset_plus_size_overflow_is_truncated_and_bounded() {
+    let topic0 = keccak_word("Overflow(uint256)");
+    let body = |asm: &mut Asm| {
+        // offset = u64::MAX, size = 0x20 -> offset + size overflows u64.
+        asm.push_word(topic0);
+        asm.push_u64(0x20);
+        asm.push_u64(u64::MAX);
+        asm.op(0xa1);
+        // offset = u64::MAX - 16, size = 0x40 -> overflow even before second word.
+        asm.push_word(topic0);
+        asm.push_u64(0x40);
+        asm.push_u64(u64::MAX - 16);
+        asm.op(0xa1);
+        // Both offset and size are u256::MAX.
+        asm.push_word(topic0);
+        asm.push_word([0xff; 32]);
+        asm.push_word([0xff; 32]);
+        asm.op(0xa1);
+        // offset = 0, size = u64::MAX -> clamped to MAX_LOG_DATA_WORDS.
+        asm.push_word(topic0);
+        asm.push_u64(u64::MAX);
+        asm.push_u64(0);
+        asm.op(0xa1);
+    };
+    let code = build_contract([0x9a, 0x9b, 0x9c, 0x9d], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 4);
+    assert_eq!(result.logs[0].data.offset, Some(u64::MAX));
+    assert_eq!(result.logs[0].data.size, Some(0x20));
+    assert!(result.logs[0].data.truncated);
+    assert_eq!(result.logs[0].data.shape, PayloadShape::TooLarge);
+    assert!(result.logs[0].data.words.is_empty());
+
+    assert_eq!(result.logs[1].data.offset, Some(u64::MAX - 16));
+    assert_eq!(result.logs[1].data.size, Some(0x40));
+    assert!(result.logs[1].data.truncated);
+    assert_eq!(result.logs[1].data.shape, PayloadShape::TooLarge);
+    assert!(result.logs[1].data.words.is_empty());
+
+    assert!(result.logs[2].data.truncated);
+    assert_eq!(result.logs[2].data.shape, PayloadShape::TooLarge);
+    assert!(result.logs[2].data.words.is_empty());
+
+    assert!(result.logs[3].data.truncated);
+    assert_eq!(result.logs[3].data.shape, PayloadShape::TooLarge);
+    assert_eq!(result.logs[3].data.words.len(), MAX_LOG_DATA_WORDS);
+    assert!(
+        result
+            .logs
+            .iter()
+            .all(|log| log.data.words.len() <= MAX_LOG_DATA_WORDS)
+    );
+}
+
+#[test]
+fn free_memory_pointer_and_yul_scratch_do_not_corrupt_payload() {
+    let topic0 = keccak_word("PointerPayload(uint256)");
+    let body = |asm: &mut Asm| {
+        // MSTORE(0x40, 0x80): initialize free-memory pointer.
+        asm.push_u64(0x80);
+        asm.push_u64(0x40);
+        asm.op(0x52);
+        // Yul --via-ir scratch-space writes at 0x00 and 0x20.
+        asm.op(0x33);
+        asm.push_u64(0x00);
+        asm.op(0x52);
+        asm.op(0x34);
+        asm.push_u64(0x20);
+        asm.op(0x52);
+        // MSTORE(mload(0x40), calldata[4]): write event payload at pointer.
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_u64(0x40);
+        asm.op(0x51);
+        asm.op(0x52);
+        // MSTORE(0x40, mload(0x40) + 0x20): advance pointer.
+        asm.push_u64(0x40);
+        asm.op(0x51);
+        asm.push_u64(0x20);
+        asm.op(0x01);
+        asm.push_u64(0x40);
+        asm.op(0x52);
+        // Emit log using the old pointer, which must remain intact.
+        asm.push_word(topic0);
+        asm.push_u64(0x20);
+        asm.push_u64(0x80);
+        asm.op(0xa1);
+    };
+    let code = build_contract([0xaa, 0xab, 0xac, 0xad], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 1);
+    let log = &result.logs[0];
+    assert_eq!(log.data.offset, Some(0x80));
+    assert_eq!(log.data.size, Some(0x20));
+    assert_eq!(log.data.words.len(), 1);
+    assert_eq!(log.data.words[0].provenance, Provenance::CalldataWord(4));
+    assert_eq!(log.data.words[0].ty, SolType::Uint(256));
+}
+
+#[test]
+fn cross_block_merge_does_not_leak_stale_mstore() {
+    let topic0 = keccak_word("Merged(uint256)");
+    let body = |asm: &mut Asm| {
+        // Branch on calldata[4] & 1.
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_u64(1);
+        asm.op(0x16);
+        asm.push_label("branch_b");
+        asm.op(0x57); // JUMPI
+
+        // Branch A: MSTORE(0x80, CALLVALUE).
+        asm.op(0x34);
+        asm.push_u64(0x80);
+        asm.op(0x52);
+        asm.push_label("merge");
+        asm.op(0x56); // JUMP
+
+        asm.label("branch_b");
+        // Branch B: MSTORE(0x80, CALLER).
+        asm.op(0x33);
+        asm.push_u64(0x80);
+        asm.op(0x52);
+
+        asm.label("merge");
+        asm.push_word(topic0);
+        asm.push_u64(0x20);
+        asm.push_u64(0x80);
+        asm.op(0xa1);
+    };
+    let code = build_contract([0xba, 0xbb, 0xbc, 0xbd], &body);
+    let result = analyze_events(&code);
+
+    assert_eq!(result.logs.len(), 1);
+    let log = &result.logs[0];
+    assert_eq!(log.data.words.len(), 1);
+    assert_eq!(log.data.words[0].provenance, Provenance::Unknown);
+}
+
+#[test]
+fn stress_24k_bytecode_with_500_mstores_and_log4_stays_bounded() {
+    let topic0 = keccak_word("Stress(uint256,address,uint256)");
+    let body = |asm: &mut Asm| {
+        for i in 0..500u64 {
+            let offset = 0x100 + i * 0x20;
+            asm.push_u64((i % 251) + 1);
+            asm.push_u64(offset);
+            asm.op(0x52);
+        }
+        // topic3 raw calldata[36]
+        asm.push_u64(36);
+        asm.op(0x35);
+        // topic2 CALLER
+        asm.op(0x33);
+        // topic1 raw calldata[4]
+        asm.push_u64(4);
+        asm.op(0x35);
+        // topic0
+        asm.push_word(topic0);
+        asm.push_u64(0x20);
+        asm.push_u64(0x100);
+        asm.op(0xa4);
+    };
+    let mut code = build_contract([0xca, 0xcb, 0xcc, 0xcd], &body);
+    let target = 24 * 1024;
+    assert!(
+        code.len() < target,
+        "body unexpectedly large: {}",
+        code.len()
+    );
+    while code.len() < target {
+        if code.len() + 2 <= target {
+            code.push(0x5f); // PUSH0
+            code.push(0x50); // POP (balanced unreachable padding)
+        } else {
+            code.push(0x00);
+        }
+    }
+    assert_eq!(code.len(), target);
+
+    let first = analyze_events(&code);
+    let second = analyze_events(&code);
+    assert_eq!(first, second);
+    assert_eq!(first.logs.len(), 1);
+    let log = &first.logs[0];
+    assert_eq!(log.arity, 4);
+    assert_eq!(log.indexed.len(), 3);
+    assert_eq!(log.data.offset, Some(0x100));
+    assert_eq!(log.data.size, Some(0x20));
+    assert_eq!(log.data.words.len(), 1);
+    assert_eq!(log.data.words[0].provenance, Provenance::Constant);
+    assert_eq!(log.data.words[0].ty, SolType::Uint(256));
+    assert!(first.logs.iter().all(|l| l.data.words.len() <= 128));
 }
