@@ -156,7 +156,7 @@ impl<'a> BytecodeRow<'a> {
             bytecode_zstd,
             analysis_json,
             analysis_version: stamp.analysis_version,
-            engine_fingerprint: stamp.engine.fingerprint,
+            engine_fingerprint: stamp.fingerprint(),
         })
     }
 }
@@ -518,19 +518,26 @@ fn schema_version(conn: &Connection) -> Result<u32> {
 }
 
 /// Version stamp of a serialized analysis. Analyses written before the versioned envelope carry
-/// neither field and count as version 1 with an empty fingerprint.
+/// neither field and count as version 1 with an empty fingerprint; analyses migrated forward
+/// from v1 carry `"engine": null`, which also means an empty fingerprint.
 #[derive(Deserialize)]
 struct AnalysisStamp {
     #[serde(default = "legacy_analysis_version")]
     analysis_version: i64,
     #[serde(default)]
-    engine: EngineStamp,
+    engine: Option<EngineStamp>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct EngineStamp {
     #[serde(default)]
     fingerprint: String,
+}
+
+impl AnalysisStamp {
+    fn fingerprint(self) -> String {
+        self.engine.map(|e| e.fingerprint).unwrap_or_default()
+    }
 }
 
 fn legacy_analysis_version() -> i64 {
@@ -680,6 +687,27 @@ mod tests {
     fn analyzed(bytes: &[u8]) -> (ContractAnalysis, Vec<u8>) {
         let compressed = zstd::stream::encode_all(bytes, 3).unwrap();
         (evm_re::analyze_bytecode(bytes).0, compressed)
+    }
+
+    #[test]
+    fn analysis_stamp_reads_legacy_migrated_and_stamped_json() {
+        let stamp = |json: &str| {
+            let s: AnalysisStamp = serde_json::from_str(json).unwrap();
+            (s.analysis_version, s.fingerprint())
+        };
+        // Pre-envelope JSON has neither field.
+        assert_eq!(stamp(r#"{"codehash":"0x00"}"#), (1, String::new()));
+        // Analyses migrated forward from v1 carry `"engine": null`.
+        assert_eq!(
+            stamp(r#"{"analysis_version":2,"engine":null}"#),
+            (2, String::new())
+        );
+        assert_eq!(
+            stamp(
+                r#"{"analysis_version":2,"engine":{"crate_version":"0.1.0","fingerprint":"f669fe9e6e6d35f1"}}"#
+            ),
+            (2, "f669fe9e6e6d35f1".to_string())
+        );
     }
 
     #[test]
