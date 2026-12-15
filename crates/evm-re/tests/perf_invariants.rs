@@ -2,7 +2,7 @@ use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::metadata::strip_metadata;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const VYPER_CBOR: [u8; 11] = [
@@ -108,6 +108,13 @@ fn emit_guard(a: &mut Asm, tag: &str) {
     a.op(0x5B); // JUMPDEST
 }
 
+fn emit_log3(a: &mut Asm, topic: [u8; 32]) {
+    // topic3, topic2 = 0; topic1 = signature; size, offset = 0.
+    a.ops(&[0x5F, 0x5F]);
+    a.push32(topic);
+    a.ops(&[0x5F, 0x5F, 0xA3]); // LOG3
+}
+
 fn emit_body(a: &mut Asm, index: usize, rich: bool) {
     let storage_ops = if rich { 8 } else { 2 };
     for step in 0..storage_ops {
@@ -120,22 +127,19 @@ fn emit_body(a: &mut Asm, index: usize, rich: bool) {
         a.op(0x55); // SSTORE
     }
     if rich {
-        a.op(0x35); // CALLDATALOAD
+        a.ops(&[0x5F, 0x35]); // PUSH0 CALLDATALOAD
         a.push1(((index + 7) & 0xFF) as u8);
-        a.ops(&[0x52, 0x60, 0x20, 0x60, 0x00, 0x20]); // MSTORE; KECCAK256
+        a.ops(&[0x52, 0x60, 0x20, 0x60, 0x00, 0x20]); // MSTORE; PUSH1 32/0; KECCAK256
         a.op(0x54); // SLOAD
         a.op(0x50); // POP
     }
-    a.push32(topic_for(index));
-    a.ops(&[0x5F, 0x5F, 0xA3]); // PUSH0 PUSH0 LOG3
+    emit_log3(a, topic_for(index));
     a.ops(&[0x5F, 0x5F, 0xF3]); // PUSH0 PUSH0 RETURN
 }
 
 fn build_solidity_dispatcher(function_count: usize, rich: bool, min_len: usize) -> Vec<u8> {
     let mut a = Asm::new();
-    a.op(0x36); // CALLDATASIZE
-    a.push1(0x04);
-    a.op(0x10); // LT
+    a.ops(&[0x60, 0x04, 0x36, 0x10]); // PUSH1 4 CALLDATASIZE LT: calldatasize < 4
     a.push2_label("fallback");
     a.op(0x57); // JUMPI
     a.ops(&[0x5F, 0x35, 0x60, 0xE0, 0x1C]); // PUSH0 CALLDATALOAD PUSH1 224 SHR
@@ -207,8 +211,7 @@ fn pad_to(a: &mut Asm, min_len: usize) {
         a.op(0x51); // MLOAD
         a.op(0x50); // POP
         if block.is_multiple_of(32) {
-            a.push32(topic_for(block + 1));
-            a.ops(&[0x5F, 0x5F, 0xA3]); // PUSH0 PUSH0 LOG3
+            emit_log3(a, topic_for(block + 1));
         }
         block += 1;
     }
@@ -226,10 +229,27 @@ fn dispatcher_scaling_is_linear_and_bounded() {
         let elapsed = started.elapsed();
 
         assert_eq!(analysis.dispatch.functions.len(), size);
+        let recovered: BTreeSet<String> = analysis
+            .dispatch
+            .functions
+            .iter()
+            .map(|func| func.selector.clone())
+            .collect();
+        let expected: BTreeSet<String> = (0..size)
+            .map(|index| {
+                let hex: String = selector_for(index)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                format!("0x{hex}")
+            })
+            .collect();
+        assert_eq!(recovered, expected);
         assert_eq!(analysis.block_count, cfg.blocks.len());
         assert_eq!(analysis.instruction_count, insns.len());
         assert!(analysis.instruction_count <= analysis.exec_len);
         assert!(analysis.block_count <= analysis.instruction_count);
+        // Generous wall-clock bound: catches super-linear blowups without flaking on loaded CI.
         assert!(
             elapsed < Duration::from_secs(2),
             "{size}-selector dispatcher took {elapsed:?}, expected well under 2s"
@@ -254,11 +274,11 @@ fn dispatcher_scaling_is_linear_and_bounded() {
 fn large_contract_pipeline_stays_bounded() {
     let min_bytes = 16 * 1024;
     let contracts = [
-        stride_contract(80, min_bytes),
-        build_vyper_contract(48, min_bytes),
+        (stride_contract(80, min_bytes), 80usize),
+        (build_vyper_contract(48, min_bytes), 48usize),
     ];
 
-    for raw in contracts {
+    for (raw, expected_functions) in contracts {
         assert!(raw.len() >= min_bytes);
         let (exec_slice, metadata) = strip_metadata(&raw);
         assert!(!exec_slice.is_empty());
@@ -278,10 +298,12 @@ fn large_contract_pipeline_stays_bounded() {
         let started = Instant::now();
         let (analysis, analyzed_insns, analyzed_cfg) = analyze_bytecode(&raw);
         let elapsed = started.elapsed();
+        // Generous wall-clock bound: catches catastrophic regressions without CI flakiness.
         assert!(
             elapsed < Duration::from_secs(5),
             "16KB+ contract took {elapsed:?} in debug mode"
         );
+        assert_eq!(analysis.dispatch.functions.len(), expected_functions);
         assert_eq!(analysis.raw_len, raw.len());
         assert_eq!(analysis.exec_len, exec_slice.len());
         assert_eq!(analysis.instruction_count, insns.len());

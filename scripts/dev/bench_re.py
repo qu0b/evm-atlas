@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,13 @@ def _topic(label: str) -> bytes:
     return hashlib.sha256(f"topic:{label}".encode("ascii")).digest()
 
 
+def _emit_log3(a: Assembler, topic: bytes) -> None:
+    """Emit a stack-balanced LOG3 with topic0 and two zero indexed topics."""
+    a.ops(bytes((0x5F, 0x5F)))  # topic3, topic2 = 0
+    a.push32(topic)
+    a.ops(bytes((0x5F, 0x5F, 0xA3)))  # size, offset, LOG3
+
+
 ERC20_FUNCTIONS = (
     ("transfer", bytes.fromhex("a9059cbb"), "Transfer"),
     ("approve", bytes.fromhex("095ea7b3"), "Approval"),
@@ -143,14 +151,13 @@ def _emit_body(a: Assembler, index: int, *, storage_ops: int, event: str | None)
         a.op(0x55)  # SSTORE
     if storage_ops >= 6:
         # Mapping-style keyed storage access plus an internal arithmetic loop body.
-        a.op(0x35)  # CALLDATALOAD
+        a.ops(bytes((0x5F, 0x35)))  # PUSH0 CALLDATALOAD
         a.push1((index + 7) & 0xFF)
         a.ops(bytes((0x52, 0x60, 0x20, 0x60, 0x00, 0x20)))  # MSTORE; PUSH1 32/0; KECCAK256
         a.op(0x54)  # SLOAD
         a.op(0x50)  # POP
     if event is not None:
-        a.push32(_topic(event))
-        a.ops(bytes((0x5F, 0x5F, 0xA3)))  # PUSH0 PUSH0 LOG3
+        _emit_log3(a, _topic(event))
     a.ops(bytes((0x5F, 0x5F, 0xF3)))  # PUSH0 PUSH0 RETURN
 
 
@@ -158,10 +165,8 @@ def _build_solidity_dispatcher(
     specs: list[tuple[bytes, int, str | None]],
 ) -> bytes:
     a = Assembler()
-    # CALLDATASIZE < 4 -> fallback
-    a.op(0x36)
-    a.push1(0x04)
-    a.op(0x10)  # LT
+    # PUSH1 4 CALLDATASIZE LT -> calldatasize < 4 -> fallback
+    a.ops(bytes((0x60, 0x04, 0x36, 0x10)))
     a.push2_label("fallback")
     a.op(0x57)  # JUMPI
     # selector = CALLDATALOAD(0) >> 224
@@ -213,21 +218,20 @@ def generate_eip1967_proxy() -> bytes:
     a.op(0x5B)
     a.op(0x50)  # POP
     a.push32(EIP1967_IMPL_SLOT)
-    a.op(0x54)  # SLOAD
+    a.op(0x54)  # SLOAD -> [impl]
     a.push2_label("forward")
-    a.op(0x56)  # JUMP
-    a.label("fallback")
-    a.op(0x5B)
-    a.ops(bytes((0x5F, 0x5F, 0xFD)))
+    a.op(0x56)  # JUMP carrying [impl] to forward
     a.label("forward")
     a.op(0x5B)
-    # Copy calldata, delegatecall to implementation, copy returndata, return.
+    # Copy calldata, delegatecall to the SLOADed implementation, copy returndata, return.
     a.ops(bytes((0x36, 0x5F, 0x5F, 0x37)))  # CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY
-    a.ops(bytes((0x5F, 0x5F, 0x36, 0x5F, 0x5F, 0x5A, 0xF4)))  # args + GAS DELEGATECALL
-    a.ops(bytes((0x3D, 0x82, 0x80, 0x3E, 0x90, 0x3D, 0x91)))  # RETURNDATACOPY
+    # Push retSize, retOffset, argsSize, argsOffset, DUP5(impl), GAS, DELEGATECALL.
+    a.ops(bytes((0x5F, 0x5F, 0x36, 0x5F, 0x84, 0x5A, 0xF4)))
+    a.ops(bytes((0x90, 0x50)))  # SWAP1 POP: drop original impl, keep success
+    a.ops(bytes((0x3D, 0x5F, 0x5F, 0x3E)))  # RETURNDATACOPY(0, 0, returndatasize)
     a.push2_label("success")
-    a.op(0x57)  # JUMPI
-    a.ops(bytes((0x3D, 0x5F, 0x5F, 0x3E, 0x3D, 0x5F, 0xFD)))  # bubble revert data
+    a.op(0x57)  # JUMPI on success
+    a.ops(bytes((0x3D, 0x5F, 0xFD)))  # bubble revert data
     a.label("success")
     a.op(0x5B)
     a.ops(bytes((0x3D, 0x5F, 0xF3)))  # RETURNDATASIZE PUSH0 RETURN
@@ -319,8 +323,7 @@ def generate_synthetic_16kb() -> bytes:
         a.op(0x51)  # MLOAD
         a.op(0x50)  # POP
         if block_index % 32 == 0:
-            a.push32(_topic(f"synthetic-block-{block_index}"))
-            a.ops(bytes((0x5F, 0x5F, 0xA3)))
+            _emit_log3(a, _topic(f"synthetic-block-{block_index}"))
         block_index += 1
     a.ops(bytes((0x00, 0x00)))  # STOP STOP: guarantee non-metadata tail
     return a.finish()
@@ -334,6 +337,26 @@ GENERATORS = {
     "vyper-mload-cbor": generate_vyper_mload_cbor,
     "vault-amm": generate_vault_amm,
     "synthetic-16kb": generate_synthetic_16kb,
+}
+
+# Live analyzer recovery expectations used to catch generator/analyzer regressions.
+ARCHETYPE_EXPECTATIONS: dict[str, dict[str, Any]] = {
+    "erc20-small": {"functions": 6, "events": 2, "proxy": "none"},
+    "dispatcher-40": {"functions": 40, "events": 8, "proxy": "none"},
+    "eip1167-clone": {"functions": 0, "events": 0, "proxy": "eip1167_minimal_proxy"},
+    "eip1967-proxy": {
+        "functions": 0,
+        "events": 0,
+        "proxy": "eip1967_transparent_or_uups",
+    },
+    "vyper-mload-cbor": {
+        "functions": 4,
+        "events": 3,
+        "proxy": "none",
+        "compiler": "vyper",
+    },
+    "vault-amm": {"functions": 10, "events": 5, "proxy": "none"},
+    "synthetic-16kb": {"functions": 12, "min_events": 3, "proxy": "none"},
 }
 
 
@@ -363,11 +386,14 @@ def discover_binary(
     """Resolve the evm-atlas CLI binary by documented precedence."""
     exe = _exe_name()
     for value, source in ((explicit, "--bin"), (env_bin, "EVM_ATLAS_BIN")):
-        if value:
-            path = Path(value).expanduser()
-            if not _is_executable(path):
-                raise BenchError(f"{source} points to a missing executable: {path}")
-            return path
+        if value is None:
+            continue
+        if not value.strip():
+            raise BenchError(f"{source} path is empty")
+        path = Path(value).expanduser()
+        if not _is_executable(path):
+            raise BenchError(f"{source} points to a missing executable: {path}")
+        return path
 
     candidates: list[Path] = []
     if cargo_target_dir:
@@ -440,10 +466,27 @@ def compute_stats(
     }
 
 
-def _run_cli_once(binary: Path, bytecode: bytes) -> tuple[float, dict[str, Any]]:
-    cmd = [str(binary), "analyze", "0x" + bytecode.hex()]
+@contextlib.contextmanager
+def bytecode_arg_file(bytecode: bytes) -> Iterator[str]:
+    """Write bytecode hex to a temp file passed via ``@path`` and always clean it up."""
+    fd, path = tempfile.mkstemp(prefix="evm-atlas-bench-", suffix=".hex")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write("0x")
+            handle.write(bytecode.hex())
+        yield f"@{path}"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+
+
+def _run_cli_once(binary: Path, bytecode_arg: str) -> tuple[float, dict[str, Any]]:
+    cmd = [str(binary), "analyze", bytecode_arg]
     started = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise BenchError(f"failed to execute {binary}: {exc}") from exc
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip().splitlines()
@@ -458,29 +501,64 @@ def _run_cli_once(binary: Path, bytecode: bytes) -> tuple[float, dict[str, Any]]
     return elapsed_ms, parsed
 
 
+def _validate_recovery(
+    name: str,
+    parsed: dict[str, Any],
+    functions: int,
+    events: int,
+) -> None:
+    expected = ARCHETYPE_EXPECTATIONS.get(name)
+    if expected is None:
+        return
+    if "functions" in expected and functions != expected["functions"]:
+        raise BenchError(
+            f"{name}: recovered {functions} functions, expected {expected['functions']}"
+        )
+    if "events" in expected and events != expected["events"]:
+        raise BenchError(f"{name}: recovered {events} events, expected {expected['events']}")
+    if "min_events" in expected and events < expected["min_events"]:
+        raise BenchError(
+            f"{name}: recovered {events} events, expected at least {expected['min_events']}"
+        )
+    proxy = parsed.get("proxy") if isinstance(parsed.get("proxy"), dict) else {}
+    proxy_kind = proxy.get("kind") if isinstance(proxy, dict) else None
+    if "proxy" in expected and proxy_kind != expected["proxy"]:
+        raise BenchError(f"{name}: detected proxy {proxy_kind!r}, expected {expected['proxy']!r}")
+    metadata = parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {}
+    compiler = metadata.get("compiler") if isinstance(metadata, dict) else None
+    if "compiler" in expected and compiler != expected["compiler"]:
+        raise BenchError(
+            f"{name}: detected compiler {compiler!r}, expected {expected['compiler']!r}"
+        )
+
+
 def benchmark_archetype(
     binary: Path, name: str, bytecode: bytes, iterations: int
 ) -> dict[str, Any]:
     timings: list[float] = []
     last: dict[str, Any] = {}
-    for _ in range(iterations):
-        elapsed_ms, parsed = _run_cli_once(binary, bytecode)
-        raw_len = int(parsed.get("raw_len", len(bytecode)))
-        if raw_len != len(bytecode):
-            raise BenchError(
-                f"{name}: analyzer reported raw_len={raw_len}, expected {len(bytecode)}"
-            )
-        timings.append(elapsed_ms)
-        last = parsed
+    with bytecode_arg_file(bytecode) as bytecode_arg:
+        for _ in range(iterations):
+            elapsed_ms, parsed = _run_cli_once(binary, bytecode_arg)
+            raw_len = int(parsed.get("raw_len", len(bytecode)))
+            if raw_len != len(bytecode):
+                raise BenchError(
+                    f"{name}: analyzer reported raw_len={raw_len}, expected {len(bytecode)}"
+                )
+            timings.append(elapsed_ms)
+            last = parsed
     dispatch = last.get("dispatch") if isinstance(last.get("dispatch"), dict) else {}
     functions = dispatch.get("functions") if isinstance(dispatch, dict) else []
     events = dispatch.get("events") if isinstance(dispatch, dict) else []
+    function_count = len(functions) if isinstance(functions, list) else 0
+    event_count = len(events) if isinstance(events, list) else 0
+    _validate_recovery(name, last, function_count, event_count)
     return compute_stats(
         name=name,
         timings_ms=timings,
         bytes_analyzed=len(bytecode),
-        functions=len(functions) if isinstance(functions, list) else 0,
-        events=len(events) if isinstance(events, list) else 0,
+        functions=function_count,
+        events=event_count,
         blocks=int(last.get("block_count", 0)),
         instructions=int(last.get("instruction_count", 0)),
     )
@@ -580,8 +658,17 @@ def run_self_test() -> int:
     ):
         raise BenchError(f"unexpected parsed args: {parsed}")
     _expect_parse_error(parser, ["--iterations", "0"])
+    _expect_parse_error(parser, ["--iterations", "-1"])
     _expect_parse_error(parser, ["--iterations", "nope"])
     _expect_parse_error(parser, ["--archetype", "does-not-exist"])
+    try:
+        generate_archetype("does-not-exist")
+    except BenchError:
+        pass
+    else:
+        raise BenchError("generate_archetype accepted an unknown archetype")
+    if set(ARCHETYPE_EXPECTATIONS) != set(ARCHETYPES):
+        raise BenchError("recovery expectations do not cover all archetypes")
 
     generated: dict[str, bytes] = {}
     for name in ARCHETYPES:
@@ -599,6 +686,8 @@ def run_self_test() -> int:
         raise BenchError("eip1167 clone suffix mismatch")
     if 0xF4 not in generated["eip1967-proxy"]:
         raise BenchError("eip1967 proxy must contain DELEGATECALL")
+    if 0x54 not in generated["eip1967-proxy"]:
+        raise BenchError("eip1967 proxy must SLOAD its implementation slot")
     if len(generated["vyper-mload-cbor"]) < 128 or VYPER_CBOR not in generated["vyper-mload-cbor"]:
         raise BenchError("vyper archetype missing MLOAD dispatcher/CBOR metadata")
     if len(generated["synthetic-16kb"]) < 16 * 1024:
@@ -630,7 +719,58 @@ def run_self_test() -> int:
     )
     if single["median_ms"] != 0.0 or single["p95_ms"] != 0.0 or single["kb_per_sec"] != 0.0:
         raise BenchError(f"unexpected zero-duration stats: {single}")
+    if percentile([7.0], 95.0) != 7.0:
+        raise BenchError("p95 on one sample must return that sample")
+    if percentile([1.0, 2.0], 95.0) != 2.0:
+        raise BenchError("p95 on two samples must return the maximum")
+    if percentile([1.0, 2.0, 3.0], 95.0) != 3.0:
+        raise BenchError("p95 on three samples must return the maximum")
+    if percentile([float(i) for i in range(1, 21)], 95.0) != 19.0:
+        raise BenchError("p95 nearest-rank on 20 samples must return the 19th")
+    for bad_percentile in (0.0, -1.0, 100.1):
+        try:
+            percentile([1.0], bad_percentile)
+        except BenchError:
+            pass
+        else:
+            raise BenchError(f"percentile accepted invalid p={bad_percentile}")
+    try:
+        percentile([], 95.0)
+    except BenchError:
+        pass
+    else:
+        raise BenchError("percentile accepted an empty sample list")
     json.dumps({"results": [sample, single]}, sort_keys=True)
+
+    with bytecode_arg_file(b"\x60\x00") as temp_arg:
+        if not temp_arg.startswith("@"):
+            raise BenchError("temp bytecode argument must use @path syntax")
+        temp_path = Path(temp_arg[1:])
+        if not temp_path.is_file() or temp_path.read_text(encoding="ascii") != "0x6000":
+            raise BenchError("temp bytecode file contents mismatch")
+    if temp_path.exists():
+        raise BenchError("temp bytecode file was not cleaned up")
+    try:
+        with bytecode_arg_file(b"\x00") as error_arg:
+            error_temp_path = Path(error_arg[1:])
+            raise BenchError("simulated failure")
+    except BenchError:
+        pass
+    if error_temp_path.exists():
+        raise BenchError("temp bytecode file was not cleaned up after failure")
+
+    for empty_kwargs in (
+        {"explicit": ""},
+        {"explicit": "   "},
+        {"env_bin": ""},
+        {"explicit": str(Path("/definitely/missing/evm-atlas"))},
+    ):
+        try:
+            discover_binary(**empty_kwargs)
+        except BenchError:
+            pass
+        else:
+            raise BenchError(f"discover_binary accepted invalid input: {empty_kwargs}")
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -652,6 +792,13 @@ def run_self_test() -> int:
         repo_bin.chmod(0o755)
         if discover_binary(repo_root=root) != repo_bin:
             raise BenchError("repo target discovery failed")
+        if (
+            discover_binary(explicit=str(explicit), env_bin=str(repo_bin), repo_root=root)
+            != explicit
+        ):
+            raise BenchError("explicit --bin must take precedence over EVM_ATLAS_BIN")
+        if discover_binary(env_bin=str(repo_bin), repo_root=root) != repo_bin:
+            raise BenchError("EVM_ATLAS_BIN must take precedence over repo targets")
         path_bin = root / "path-bin"
         empty_root = root / "empty"
         empty_root.mkdir()
