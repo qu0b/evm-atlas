@@ -43,23 +43,12 @@ pub fn parse_metadata(bytecode: &[u8]) -> Option<ContractMetadata> {
         return Some(meta);
     }
     // Vyper >=0.3.10 appends immutable values (and sometimes other trailing data) *after* the
-    // CBOR tail. Scan backwards in 32-byte word steps first, then handle bounded non-aligned
-    // trailing data. Only Vyper metadata is accepted here so ordinary bytecode cannot easily
-    // false-positive.
+    // CBOR tail. Scan backwards from the end in increasing trailer length so the nearest valid
+    // Vyper CBOR tail wins (word-aligned and non-aligned trailers are considered together).
+    // Only Vyper metadata is accepted here and the trailing region must look like immutable
+    // data rather than zero padding, so ordinary Solidity bytecode cannot easily false-positive.
     let max_tail = MAX_IMMUTABLE_TRAILER.min(bytecode.len().saturating_sub(4));
-    for back in (32..=max_tail).step_by(32) {
-        let end = bytecode.len() - back;
-        if let Some(mut meta) = parse_metadata_at_end(bytecode, end)
-            && meta.compiler.as_deref() == Some("vyper")
-        {
-            meta.tail_len = bytecode.len() - meta.offset;
-            return Some(meta);
-        }
-    }
     for back in 1..=max_tail {
-        if back % 32 == 0 {
-            continue;
-        }
         let end = bytecode.len() - back;
         if end < 4 {
             break;
@@ -77,12 +66,21 @@ pub fn parse_metadata(bytecode: &[u8]) -> Option<ContractMetadata> {
         }
         if let Some(mut meta) = parse_metadata_at_end(bytecode, end)
             && meta.compiler.as_deref() == Some("vyper")
+            && is_plausible_vyper_trailer(&bytecode[end..])
         {
             meta.tail_len = bytecode.len() - meta.offset;
             return Some(meta);
         }
     }
     None
+}
+
+/// A Vyper >=0.3.10 post-CBOR immutable trailer consists of 32-byte immutable words (possibly
+/// followed by bounded unaligned compiler data). Reject all-zero trailing data: that is ordinary
+/// zero padding, not an immutable section, and treating it as a trailer causes false positives
+/// when a Vyper-like CBOR map is embedded inside Solidity bytecode.
+fn is_plausible_vyper_trailer(trailer: &[u8]) -> bool {
+    !trailer.is_empty() && trailer.len() <= MAX_IMMUTABLE_TRAILER && trailer.iter().any(|&b| b != 0)
 }
 
 /// Find all trailing and embedded valid CBOR metadata tails in `bytecode`.
@@ -110,9 +108,22 @@ pub fn find_all_metadata(bytecode: &[u8]) -> Vec<ContractMetadata> {
             found.push(meta);
         }
     }
-    found.sort_unstable_by_key(|m| (m.offset, m.tail_len));
-    found.dedup_by_key(|m| m.offset);
-    found
+    // Sort by start offset, preferring the longer tail when two candidates start at the same
+    // offset, then drop duplicate starts and overlapping tails (e.g. a valid-looking CBOR tail
+    // accidentally embedded inside another metadata map's digest bytes).
+    found.sort_unstable_by_key(|m| (m.offset, std::cmp::Reverse(m.tail_len)));
+    let mut deduped: Vec<ContractMetadata> = Vec::with_capacity(found.len());
+    let mut last_end = 0usize;
+    for meta in found {
+        if let Some(last) = deduped.last()
+            && (meta.offset == last.offset || meta.offset < last_end)
+        {
+            continue;
+        }
+        last_end = meta.offset + meta.tail_len;
+        deduped.push(meta);
+    }
+    deduped
 }
 
 fn parse_vyper_array_metadata(
@@ -162,7 +173,9 @@ fn parse_vyper_array_metadata(
         return None;
     }
     if !saw_vyper_map {
-        if version_parts.len() == 3 {
+        // The legacy flat array form is `[0, major, minor]`; requiring the leading zero avoids
+        // accepting arbitrary 3-element CBOR integer arrays as Vyper metadata.
+        if version_parts.len() == 3 && version_parts[0] == "0" {
             compiler = Some("vyper".to_string());
             compiler_version = Some(version_parts.join("."));
             keys.push("vyper_array".to_string());
@@ -385,8 +398,13 @@ impl<'a> CborCursor<'a> {
             _ => return None,
         };
         // Reject non-canonical (over-wide) integer/length encodings. Major 7 covers simple
-        // values and floats, whose payload bits are not integer lengths.
-        if major != 7 && !minimal {
+        // values (where over-wide simple values are still non-canonical) and floats, whose
+        // payload bits are not integer lengths.
+        if major != 7 {
+            if !minimal {
+                return None;
+            }
+        } else if info == 24 && val < 24 {
             return None;
         }
         Some((major, val))
