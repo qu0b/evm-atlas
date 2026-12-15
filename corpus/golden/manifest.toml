@@ -1,0 +1,322 @@
+schema_version = 1
+description = "Offline license-clean golden ABI corpus for evm-eval (synthetic runtime bytecode; no verified source text)"
+
+[[contract]]
+id = "sol04-erc20"
+name = "LegacyERC20"
+path = "contracts/sol04-erc20.json"
+compiler_family = "solidity"
+compiler_version = "0.4.26"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x0499f09882c299190b158e4fcdedc81c5aa614de771bcda8a010d460d440fff7"
+description = "Synthetic Solidity 0.4 legacy linear EQ dispatcher with ERC20 surface"
+via_ir = false
+
+[[contract]]
+id = "sol04-king-of-ether"
+name = "KingOfEther"
+path = "contracts/sol04-king-of-ether.json"
+compiler_family = "solidity"
+compiler_version = "0.4.26"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x462b9218b30779bce32d924865edef666d6a137a64f4fcbd2b9eaed784e435ed"
+description = "Synthetic Solidity 0.4 payable entrypoint and view getter"
+via_ir = false
+
+[[contract]]
+id = "sol05-ownable"
+name = "Ownable"
+path = "contracts/sol05-ownable.json"
+compiler_family = "solidity"
+compiler_version = "0.5.17"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xdad34b41f301182b0997c44aea8e36091f81cd0b7c81174d561ceddeb83bd861"
+description = "Synthetic Solidity 0.5 ownable contract with GT/LT binary-search dispatcher"
+via_ir = false
+
+[[contract]]
+id = "sol06-erc721-minimal"
+name = "MinimalERC721"
+path = "contracts/sol06-erc721-minimal.json"
+compiler_family = "solidity"
+compiler_version = "0.6.12"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x3775e555eaa36218a5864ca86499e89b5a60ccc181a74c09d863f4fec83e7062"
+description = "Synthetic Solidity 0.6 ERC721 dispatcher with LOG3/LOG4 event topics"
+via_ir = false
+
+[[contract]]
+id = "sol07-pausable"
+name = "Pausable"
+path = "contracts/sol07-pausable.json"
+compiler_family = "solidity"
+compiler_version = "0.7.6"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x274403e800edfddc8d13676c683b9aa7274730760bc47006c3003d2595d2e3d0"
+description = "Synthetic Solidity 0.7 pausable contract with binary pivot dispatch"
+via_ir = false
+
+[[contract]]
+id = "sol08-vault"
+name = "SyntheticVault"
+path = "contracts/sol08-vault.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xd0c70902f22ec7af746a1572e2ee0a09293daa5b1c32d4ce3a20f2a1885fb8da"
+description = "Synthetic Solidity 0.8 legacy vault with payable deposit and events"
+via_ir = false
+
+[[contract]]
+id = "sol08-erc20-via-ir"
+name = "ViaIrERC20"
+path = "contracts/sol08-erc20-via-ir.json"
+compiler_family = "solidity"
+compiler_version = "0.8.20"
+category = "solidity-via-ir"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x8f3d7046046a6f58d8d3c3fdf29f3fe391b3467a28cbc14759c1859394a835e8"
+description = "Synthetic Solidity 0.8.20 via-ir dispatcher; decimals() is view in ABI but optimized constant body"
+via_ir = true
+
+[[contract]]
+id = "sol08-via-ir-vault"
+name = "ViaIrVault"
+path = "contracts/sol08-via-ir-vault.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "solidity-via-ir"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xc43c1a3d437cb7c63de9a2f4eff140fa2289170a9aa80b4bb5d07b03a0e50169"
+description = "Synthetic Solidity 0.8.24 via-ir vault with nested tuple ABI and an event declared but never emitted"
+via_ir = true
+
+[[contract]]
+id = "sol08-via-ir-factory"
+name = "ViaIrFactory"
+path = "contracts/sol08-via-ir-factory.json"
+compiler_family = "solidity"
+compiler_version = "0.8.26"
+category = "solidity-via-ir"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xe9c615b6757d48aebad85ac797388f82abe8b6be7bd76eb7388224cc968898d9"
+description = "Synthetic Solidity 0.8.26 via-ir factory with inverted compare branches"
+via_ir = true
+
+[[contract]]
+id = "sol08-erc1155-via-ir"
+name = "ViaIrERC1155"
+path = "contracts/sol08-erc1155-via-ir.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "solidity-via-ir"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xe9f849f6e02fbb8b3e7474c420dbd26daa156a9ef8d0bdf64b5907be057850f5"
+description = "Synthetic Solidity 0.8.24 via-ir ERC1155 surface with arrays and bytes"
+via_ir = true
+
+[[contract]]
+id = "vyper02-token"
+name = "VyperToken"
+path = "contracts/vyper02-token.json"
+compiler_family = "vyper"
+compiler_version = "0.2.16"
+category = "vyper"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xeae892371692231aa3ef102c769d2ef504201f2d6aa2b76902aae30f5cdec61b"
+description = "Synthetic Vyper 0.2 token with skip-over-helpers preamble and scratch-memory selector"
+via_ir = false
+
+[[contract]]
+id = "vyper03-pool"
+name = "VyperPool"
+path = "contracts/vyper03-pool.json"
+compiler_family = "vyper"
+compiler_version = "0.3.10"
+category = "vyper"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xc03018df714e4e53a879f120c03fbe412a686be36c0932ab9467941d999ecd85"
+description = "Synthetic Vyper 0.3 pool with four-argument nonpayable entrypoint"
+via_ir = false
+
+[[contract]]
+id = "vyper04-vault"
+name = "VyperVault"
+path = "contracts/vyper04-vault.json"
+compiler_family = "vyper"
+compiler_version = "0.4.0"
+category = "vyper"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xf2b155458f933aca0a329ba4322ddc683481a550794455152ebf7fe4e3b5180b"
+description = "Synthetic Vyper 0.4 vault with PUSH0-capable runtime"
+via_ir = false
+
+[[contract]]
+id = "vyper04-registry"
+name = "VyperRegistry"
+path = "contracts/vyper04-registry.json"
+compiler_family = "vyper"
+compiler_version = "0.4.0"
+category = "vyper"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x3c2c5427db1524ee31879748655bcaa156894cfad460c92442024af3e305f979"
+description = "Synthetic Vyper 0.4 registry with bytes32 mapping keys"
+via_ir = false
+
+[[contract]]
+id = "proxy-eip1167-minimal"
+name = "MinimalProxyClone"
+path = "contracts/proxy-eip1167-minimal.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x114828b24f645cc6b00eb91e6b24ae16300389b4a7a91c77d90df0af7beeb92f"
+description = "Synthetic EIP-1167 minimal proxy clone runtime bytecode"
+via_ir = false
+proxy_kind = "eip1167-minimal-proxy"
+
+[[contract]]
+id = "proxy-eip1967-transparent"
+name = "TransparentProxy"
+path = "contracts/proxy-eip1967-transparent.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x28328cd020b5dc88802dff42dab56d939b9c5598da8bab77f93e8123ed46b9d6"
+description = "Synthetic EIP-1967 proxy with admin/implementation/upgradeTo and delegatecall fallback"
+via_ir = false
+proxy_kind = "eip1967-transparent-or-uups"
+
+[[contract]]
+id = "proxy-eip1967-beacon"
+name = "BeaconProxy"
+path = "contracts/proxy-eip1967-beacon.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x3cc143c2cdfd4d2fef945b96711b1269bba1a4f6db5786e750c3c31281399be9"
+description = "Synthetic EIP-1967 beacon proxy forwarding via delegatecall"
+via_ir = false
+proxy_kind = "eip1967-beacon-proxy"
+
+[[contract]]
+id = "proxy-eip1822-uups"
+name = "UupsProxiableProxy"
+path = "contracts/proxy-eip1822-uups.json"
+compiler_family = "solidity"
+compiler_version = "0.7.6"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x0f6606d81e013d2db5d8a61954d08c17fff21189989358d04aa474dd9186b69f"
+description = "Synthetic EIP-1822 UUPS proxy runtime with proxiable slot and delegatecall fallback"
+via_ir = false
+proxy_kind = "eip1822-uups"
+
+[[contract]]
+id = "proxy-eip2535-diamond"
+name = "DiamondProxy"
+path = "contracts/proxy-eip2535-diamond.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x536a3c3dedc75dfdabfc6c237c3c2d422769b4a745893ece415488912caca36a"
+description = "Synthetic EIP-2535 diamond loupe dispatcher plus delegatecall fallback"
+via_ir = false
+proxy_kind = "eip2535-diamond"
+
+[[contract]]
+id = "proxy-custom-delegatecall"
+name = "CustomDelegatecallProxy"
+path = "contracts/proxy-custom-delegatecall.json"
+compiler_family = "solidity"
+compiler_version = "0.6.12"
+category = "proxy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xc8252c8b70d60ddd9ba87cd5cb728c71b2c97a6da63679e6d177ed83181e3e69"
+description = "Synthetic custom delegatecall forwarding proxy"
+via_ir = false
+proxy_kind = "custom-delegatecall"
+
+[[contract]]
+id = "eip7702-delegation-alpha"
+name = "DelegationDesignatorAlpha"
+path = "contracts/eip7702-delegation-alpha.json"
+compiler_family = "eip7702"
+compiler_version = "delegation-designator"
+category = "eip7702"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xdfe7c7677e3d245aaff2e3e94db902f5fb37475eb611959c71ee641508dcf49a"
+description = "Synthetic EIP-7702 EOA delegation designator pointing at a synthetic target"
+via_ir = false
+proxy_kind = "eip7702-delegation"
+
+[[contract]]
+id = "eip7702-delegation-beta"
+name = "DelegationDesignatorBeta"
+path = "contracts/eip7702-delegation-beta.json"
+compiler_family = "eip7702"
+compiler_version = "delegation-designator"
+category = "eip7702"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xabc66045225106093bac446762639f434af85abf181a5ba905a7696172a161c3"
+description = "Second synthetic EIP-7702 delegation designator with a distinct target"
+via_ir = false
+proxy_kind = "eip7702-delegation"
+
+[[contract]]
+id = "sol06-multisend"
+name = "Multisend"
+path = "contracts/sol06-multisend.json"
+compiler_family = "solidity"
+compiler_version = "0.6.12"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0x016b4aac788908365512bd569c798175320aa8c8bcd32304a6c940b7d0685efd"
+description = "Synthetic Solidity 0.6 multisend with an event declared but never emitted"
+via_ir = false
+
+[[contract]]
+id = "sol08-registry"
+name = "SimpleRegistry"
+path = "contracts/sol08-registry.json"
+compiler_family = "solidity"
+compiler_version = "0.8.24"
+category = "solidity-legacy"
+license = "MIT"
+provenance = "synthetic"
+codehash = "0xd3b23aa7f7c379c76b094bc9a7a67dc7257216968e9d68a4e10f9b5e173d2cb8"
+description = "Synthetic Solidity 0.8 registry with legacy linear dispatcher"
+via_ir = false

@@ -1,0 +1,37 @@
+{
+  "name": "UupsProxiableProxy",
+  "bytecode": "0x366004106100625760003560e01c806352d1902d146100685780633659cfe614610074575b7fc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3c87d5876cf622bcf7545036600060003760006000366000335af43d600060003e3d6000f35b60006000fd5b34156100625760005450005b341561006257600060005560007fbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b60006000a200",
+  "abi": [
+    {
+      "type": "function",
+      "name": "proxiableUUID",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "upgradeTo",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "Upgraded",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

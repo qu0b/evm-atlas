@@ -1,0 +1,25 @@
+{
+  "name": "DiamondProxy",
+  "bytecode": "0x36600410610023575f3560e01c80637a0ed62714610027578063cdffacc614610033575b5f5ffd5b34156100235760005450005b3415610023576000545000",
+  "abi": [
+    {
+      "type": "function",
+      "name": "facets",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "facetAddress",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes4"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    }
+  ]
+}

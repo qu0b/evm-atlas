@@ -1,0 +1,44 @@
+{
+  "name": "TransparentProxy",
+  "bytecode": "0x3660041061006c575f3560e01c8063f851a440146100705780635c60da1b1461007c5780633659cfe614610088575b7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc545036600060003760006000366000335af43d600060003e3d6000f35b5f5ffd5b341561006c5760005450005b341561006c5760005450005b341561006c57600060005560007fbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b60006000a200",
+  "abi": [
+    {
+      "type": "function",
+      "name": "admin",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "implementation",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "upgradeTo",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "Upgraded",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

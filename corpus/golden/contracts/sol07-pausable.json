@@ -1,0 +1,56 @@
+{
+  "name": "Pausable",
+  "bytecode": "0x3660041061006e5760003560e01c80638456cb59116100435780635c975abb116100335780633f4ba83a146100bf5761006e565b80635c975abb146100745761006e565b8063b187bd261161005e5780638456cb591461008c5761006e565b8063b187bd26146100805761006e565b60006000fd5b341561006e5760005450005b341561006e5760005450005b341561006e5760006000557f62e78cea01bee320cd4e420270b5ea74000d11b0c9f74754ebdbfc544b05a25860006000a1005b341561006e5760006000557f5db9ee0a495bf2e6ff9c91a7834c1ba4fdd244a5e8aa4e537bd38aeae4b073aa60006000a100",
+  "abi": [
+    {
+      "type": "function",
+      "name": "paused",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "isPaused",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "pause",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "unpause",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "Paused",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "Unpaused",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

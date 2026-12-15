@@ -1,0 +1,13 @@
+{
+  "name": "BeaconProxy",
+  "bytecode": "0x36600410610056575f3560e01c806359659e901461005a575b7fa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50545036600060003760006000366000335af43d600060003e3d6000f35b5f5ffd5b3415610056576000545000",
+  "abi": [
+    {
+      "type": "function",
+      "name": "beacon",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    }
+  ]
+}
