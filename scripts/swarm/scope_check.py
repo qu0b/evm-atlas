@@ -22,6 +22,8 @@ STATE_LABELS = ("swarm:ready", "swarm:claimed", "swarm:stale")
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 _FENCE_RE = re.compile(r"^\s*```")
 _PATH_HINT_RE = re.compile(r"[/.*?\[\]{}]")
+_GLOB_META_RE = re.compile(r"[*?\[{]")
+_RUST_MOD_FILE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\.rs$")
 _FIELD_HEADER_RE = re.compile(
     r"^(?:goal|out\s+of\s+scope|done\s+when|base|size|stream|needs|context|"
     r"what\s+changed|checklist|requirements?|scope\s*\([^)]*\))\b",
@@ -185,14 +187,39 @@ def _is_boundary(line: str) -> bool:
     return False
 
 
-def _clean_path(raw: str) -> str:
-    path = raw.strip().strip("`").strip()
-    if path.startswith("./"):
+def _strip_markdown_emphasis(token: str) -> str:
+    value = str(token).strip()
+    for marker in ("**", "__"):
+        if value.startswith(marker) and value.endswith(marker) and len(value) >= 2 * len(marker):
+            inner = value[len(marker) : -len(marker)].strip()
+            if inner and not inner.startswith(("*", "/")) and not inner.endswith(("*", "/")):
+                return inner
+    return value
+
+
+def _normalize_slashes(path: str) -> str:
+    path = re.sub(r"/+", "/", path)
+    while path.startswith("./"):
         path = path[2:]
+    while "/./" in path:
+        path = path.replace("/./", "/")
+    if path == ".":
+        return ""
+    return path
+
+
+def _clean_path(raw: str, *, strip_markdown: bool = True) -> str:
+    path = str(raw).strip()
+    if strip_markdown:
+        path = _strip_markdown_emphasis(path)
+    path = path.strip("`").strip()
+    if strip_markdown:
+        path = _strip_markdown_emphasis(path)
+    path = _normalize_slashes(path)
     path = path.rstrip(",;")
     if path.endswith(".") and not path.endswith(".."):
         path = path[:-1]
-    return path.strip()
+    return path.strip().strip("`").strip()
 
 
 def _looks_like_path(token: str) -> bool:
@@ -204,22 +231,39 @@ def _looks_like_path(token: str) -> bool:
 
 
 def _line_paths(line: str) -> list[str]:
+    if _FENCE_RE.match(line):
+        return []
     bullet = _BULLET_RE.match(line)
     item = bullet.group(1).strip() if bullet else line.strip()
+    if not item:
+        return []
+    item = re.sub(r"\s*\([^)]*\)\s*$", "", item).strip()
     if not item or _FENCE_RE.match(item):
         return []
-    if bullet is None and not item.startswith("`"):
-        candidate = item.split(maxsplit=1)[0].rstrip(",;.")
-        if not _looks_like_path(candidate):
-            return []
 
+    candidates: list[str] = []
     spans = re.findall(r"`([^`]+)`", item)
     if spans:
-        return [p for p in (_clean_path(s) for s in spans) if _looks_like_path(p)]
+        for span in spans:
+            cleaned = _clean_path(span, strip_markdown=False)
+            if _looks_like_path(cleaned):
+                candidates.append(cleaned)
 
-    token = item.split(maxsplit=1)[0].rstrip(",;.")
-    cleaned = _clean_path(token)
-    return [cleaned] if _looks_like_path(cleaned) else []
+    if not candidates:
+        if bullet is None and not item.startswith(("`", "*", "_")):
+            candidate = item.split(maxsplit=1)[0].rstrip(",;.")
+            if not _looks_like_path(_clean_path(candidate)):
+                return []
+        token = item.split(maxsplit=1)[0].rstrip(",;.")
+        cleaned = _clean_path(token)
+        if _looks_like_path(cleaned):
+            candidates.append(cleaned)
+
+    out: list[str] = []
+    for path in candidates:
+        if path and path not in out:
+            out.append(path)
+    return out
 
 
 def parse_scope_patterns(body: str) -> list[str]:
@@ -254,9 +298,44 @@ def _expand_braces(pattern: str) -> list[str]:
     return out
 
 
+def _normalize_pattern(pattern: str) -> str:
+    value = str(pattern).strip()
+    if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
+        value = value[1:-1].strip()
+    return _normalize_slashes(value)
+
+
 def _as_glob(pattern: str) -> list[str]:
-    expanded = _expand_braces(pattern)
-    return [f"{item}*" if item.endswith("/") else item for item in expanded]
+    expanded = _expand_braces(_normalize_pattern(pattern))
+    out: list[str] = []
+    for item in expanded:
+        item = _normalize_slashes(item)
+        if not item:
+            continue
+        if item.endswith("/"):
+            item = item + "**"
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _module_split_variants(item: str) -> list[str]:
+    if _GLOB_META_RE.search(item) or not item.endswith(".rs"):
+        return []
+    basename = item.rsplit("/", 1)[-1]
+    if basename == "mod.rs" or not _RUST_MOD_FILE_RE.match(basename):
+        return []
+    return [item[:-3] + "/**"]
+
+
+def _pattern_variants(pattern: str) -> list[str]:
+    variants: list[str] = []
+    for item in _as_glob(pattern):
+        variants.append(item)
+        for extra in _module_split_variants(item):
+            if extra not in variants:
+                variants.append(extra)
+    return variants
 
 
 def _tokenize(pattern: str) -> list[tuple[str, str]]:
@@ -266,9 +345,10 @@ def _tokenize(pattern: str) -> list[tuple[str, str]]:
     while index < length:
         char = pattern[index]
         if char == "*":
+            start = index
             while index < length and pattern[index] == "*":
                 index += 1
-            tokens.append(("*", ""))
+            tokens.append(("globstar" if index - start >= 2 else "star", ""))
             continue
         if char == "?":
             tokens.append(("?", ""))
@@ -305,10 +385,12 @@ def _alphabet(tokens: list[tuple[str, str]]) -> list[str]:
 
 def _token_accepts(token: tuple[str, str], char: str) -> bool:
     kind, value = token
-    if kind == "?":
+    if kind == "globstar":
         return True
     if kind == "lit":
         return value == char
+    if kind in ("star", "?"):
+        return True
     if kind == "[":
         return fnmatch.fnmatchcase(char, f"[{value}]")
     return False
@@ -324,79 +406,133 @@ def _globs_overlap(pattern_a: str, pattern_b: str) -> bool:
     visited: set[tuple[int, int]] = {start}
     queue: deque[tuple[int, int]] = deque([start])
 
+    def push(state: tuple[int, int]) -> None:
+        if state not in visited:
+            visited.add(state)
+            queue.append(state)
+
     while queue:
         index_a, index_b = queue.popleft()
         if index_a == end_a and index_b == end_b:
             return True
 
-        if index_a < end_a and tokens_a[index_a][0] == "*":
-            next_state = (index_a + 1, index_b)
-            if next_state not in visited:
-                visited.add(next_state)
-                queue.append(next_state)
-        if index_b < end_b and tokens_b[index_b][0] == "*":
-            next_state = (index_a, index_b + 1)
-            if next_state not in visited:
-                visited.add(next_state)
-                queue.append(next_state)
+        if index_a < end_a and tokens_a[index_a][0] in ("star", "globstar"):
+            push((index_a + 1, index_b))
+            if (
+                tokens_a[index_a][0] == "globstar"
+                and index_a + 1 < end_a
+                and tokens_a[index_a + 1] == ("lit", "/")
+            ):
+                push((index_a + 2, index_b))
+        if index_b < end_b and tokens_b[index_b][0] in ("star", "globstar"):
+            push((index_a, index_b + 1))
+            if (
+                tokens_b[index_b][0] == "globstar"
+                and index_b + 1 < end_b
+                and tokens_b[index_b + 1] == ("lit", "/")
+            ):
+                push((index_a, index_b + 2))
 
         if index_a == end_a or index_b == end_b:
             continue
         token_a = tokens_a[index_a]
         token_b = tokens_b[index_b]
-        star_a = token_a[0] == "*"
-        star_b = token_b[0] == "*"
+        star_a = token_a[0] in ("star", "globstar")
+        star_b = token_b[0] in ("star", "globstar")
         if star_a and star_b:
             continue
         if star_a:
-            if any(_token_accepts(token_b, char) for char in alphabet):
-                next_state = (index_a, index_b + 1)
-                if next_state not in visited:
-                    visited.add(next_state)
-                    queue.append(next_state)
+            if any(
+                _token_accepts(token_a, char) and _token_accepts(token_b, char) for char in alphabet
+            ):
+                push((index_a, index_b + 1))
             continue
         if star_b:
-            if any(_token_accepts(token_a, char) for char in alphabet):
-                next_state = (index_a + 1, index_b)
-                if next_state not in visited:
-                    visited.add(next_state)
-                    queue.append(next_state)
+            if any(
+                _token_accepts(token_a, char) and _token_accepts(token_b, char) for char in alphabet
+            ):
+                push((index_a + 1, index_b))
             continue
         if any(
             _token_accepts(token_a, char) and _token_accepts(token_b, char) for char in alphabet
         ):
-            next_state = (index_a + 1, index_b + 1)
-            if next_state not in visited:
-                visited.add(next_state)
-                queue.append(next_state)
+            push((index_a + 1, index_b + 1))
 
     return False
+
+
+def _glob_match(pattern: str, path: str) -> bool:
+    tokens = _tokenize(pattern)
+    end = len(tokens)
+    path_length = len(path)
+    memo: dict[tuple[int, int], bool] = {}
+
+    def match(index: int, position: int) -> bool:
+        key = (index, position)
+        if key in memo:
+            return memo[key]
+        if index == end:
+            result = position == path_length
+        else:
+            kind, value = tokens[index]
+            if kind == "star":
+                result = match(index + 1, position) or (
+                    position < path_length and match(index, position + 1)
+                )
+            elif kind == "globstar":
+                result = match(index + 1, position)
+                if not result and index + 1 < end and tokens[index + 1] == ("lit", "/"):
+                    result = match(index + 2, position)
+                if not result and position < path_length:
+                    result = match(index, position + 1)
+            else:
+                result = (
+                    position < path_length
+                    and _token_accepts(tokens[index], path[position])
+                    and match(index + 1, position + 1)
+                )
+        memo[key] = result
+        return result
+
+    return match(0, 0)
 
 
 def patterns_overlap(pattern_a: str, pattern_b: str) -> bool:
     """Return True when two scope entries can select at least one common path."""
 
-    for left in _as_glob(pattern_a):
-        for right in _as_glob(pattern_b):
+    variants_a = _pattern_variants(pattern_a)
+    variants_b = _pattern_variants(pattern_b)
+    for left in variants_a:
+        for right in variants_b:
             if _globs_overlap(left, right):
                 return True
     return False
 
 
 def _strip_dot_slash(path: str) -> str:
-    return path[2:] if path.startswith("./") else path
+    return _normalize_slashes(path)
+
+
+def _normalize_concrete_path(path: str) -> str:
+    normalized = _normalize_slashes(str(path).strip())
+    return normalized.rstrip("/") if normalized.endswith("/") and normalized != "/" else normalized
 
 
 def pattern_matches_path(pattern: str, path: str) -> bool:
     """Return True when a scope entry covers a concrete repository path."""
 
-    normalized = _strip_dot_slash(path)
-    for candidate in _as_glob(pattern):
-        if candidate.endswith("/"):
-            if normalized.startswith(candidate):
+    normalized = _normalize_concrete_path(path.replace("\\", "/"))
+    if not normalized:
+        return False
+    path_variants = [normalized]
+    path_variants.extend(_module_split_variants(normalized))
+    for candidate in _pattern_variants(pattern):
+        for path_variant in path_variants:
+            if path_variant.endswith("/**"):
+                if _globs_overlap(candidate, path_variant):
+                    return True
+            elif _glob_match(candidate, path_variant):
                 return True
-        elif fnmatch.fnmatchcase(normalized, candidate):
-            return True
     return False
 
 

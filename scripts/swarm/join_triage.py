@@ -21,7 +21,7 @@ from typing import Any
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _LOGIN_INLINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\*\*|__)?\s*(?:github\s+)?(?:login|username)"
-    r"(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*@?(\S+)\s*$",
+    r"\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*?)\s*$",
     re.IGNORECASE,
 )
 _FAMILY_INLINE_RE = re.compile(
@@ -32,8 +32,9 @@ _FAMILY_INLINE_RE = re.compile(
 _HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s+(.+?)\s*|\*\*([^*]+)\*\*\s*:?\s*)$")
 
 _HYGIENE_RULES: list[tuple[str, re.Pattern[str]]] = [
-    ("hygiene/local-path", re.compile(r"(?<![\w.])/(?:home|Users)/[\w.-]+")),
-    ("hygiene/local-path", re.compile(r"\b[A-Za-z]:\\Users\\")),
+    ("hygiene/local-path", re.compile(r"(?<![\w.])/(?:home|Users|root)/[\w.-]+")),
+    ("hygiene/local-path", re.compile(r"\b[A-Za-z]:[/\\]Users[/\\]")),
+    ("hygiene/local-path", re.compile(r"(?<![\w.])~/[\w.-]+")),
     ("hygiene/token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36}\b")),
     ("hygiene/token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{40,}\b")),
     ("hygiene/token", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
@@ -44,6 +45,10 @@ _HYGIENE_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "hygiene/token",
         re.compile(r"(?i)\bauthorization:\s*bearer\s+[A-Za-z0-9._-]{16,}"),
+    ),
+    (
+        "hygiene/email",
+        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
     ),
     (
         "hygiene/rpc-key",
@@ -188,7 +193,7 @@ def _section_lines(body: str, heading_keywords: tuple[str, ...]) -> list[str]:
             heading = (heading_match.group(1) or heading_match.group(2) or "").strip().lower()
             active = any(keyword in heading for keyword in heading_keywords)
             continue
-        if inline and active is False:
+        if inline:
             label = inline.group(1).strip().lower()
             if any(keyword in label for keyword in heading_keywords):
                 collected.append(inline.group(2).strip())
@@ -206,17 +211,29 @@ def _section_lines(body: str, heading_keywords: tuple[str, ...]) -> list[str]:
     return collected
 
 
+def _clean_login_candidate(raw: str) -> str:
+    value = raw.strip().strip("`").strip()
+    for marker in ("**", "__"):
+        if value.startswith(marker):
+            value = value[len(marker) :].strip()
+        if value.endswith(marker):
+            value = value[: -len(marker)].strip()
+    value = value.strip("`").strip()
+    if value.startswith("@"):
+        value = value[1:].strip()
+    return value
+
+
 def extract_login(body: str) -> str | None:
     """Extract an explicitly declared GitHub login from the issue body."""
 
     for line in body.splitlines():
         match = _LOGIN_INLINE_RE.match(line)
         if match:
-            return match.group(1).strip().strip("`@").strip()
+            return _clean_login_candidate(match.group(1))
     section = _section_lines(body, ("github login", "login", "username"))
     if section:
-        token = section[0].split()[0].strip("`@")
-        return token
+        return _clean_login_candidate(section[0])
     return None
 
 
@@ -270,6 +287,54 @@ def parse_workers_file(text: str) -> tuple[list[str], list[dict[str, Any]]]:
     return comments, entries
 
 
+def _safe_family(family: Any) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(family or ""))
+    return " ".join(text.split())
+
+
+def _safe_number(number: Any) -> str:
+    if isinstance(number, int) and not isinstance(number, bool):
+        return str(number)
+    if isinstance(number, str):
+        text = number.strip()
+        if re.fullmatch(r"\d+", text):
+            return text
+    return "?"
+
+
+def _join_line(login: str, family: str, number: Any) -> str:
+    return f"{login} # family={_safe_family(family)} join=#{_safe_number(number)}"
+
+
+def _addition_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+    number = item.get("number")
+    if isinstance(number, int) and not isinstance(number, bool):
+        return (0, number, "")
+    if isinstance(number, str) and number.strip().isdigit():
+        return (0, int(number.strip()), "")
+    return (1, 0, str(number or ""))
+
+
+def _issue_sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+    return _addition_sort_key(item)
+
+
+def _split_leading_header(text: str) -> tuple[str, str]:
+    """Split leading comment/blank lines from the entries/rest of a workers file."""
+
+    header_lines: list[str] = []
+    rest_lines: list[str] = []
+    in_header = True
+    for line in text.splitlines():
+        stripped = line.strip()
+        if in_header and (not stripped or stripped.startswith("#")):
+            header_lines.append(line)
+        else:
+            in_header = False
+            rest_lines.append(line)
+    return "\n".join(header_lines), "\n".join(rest_lines)
+
+
 def merge_workers(
     current_text: str,
     additions: list[dict[str, Any]],
@@ -277,11 +342,13 @@ def merge_workers(
     """Merge approved join additions into a sorted, deduplicated workers file.
 
     Each addition is a dict with ``login``, ``family``, and ``number`` keys.
-    Existing comment/blank lines and entry lines (including inline comments)
-    are preserved.
+    Existing leading header comments and entry lines (including inline
+    comments) are preserved.
     """
 
-    comments, existing = parse_workers_file(current_text)
+    header_text, rest_text = _split_leading_header(current_text)
+    header_comments = header_text.split("\n") if header_text else []
+    trailing_comments, existing = parse_workers_file(rest_text)
     existing_keys: set[str] = set()
     merged_entries: list[dict[str, Any]] = []
     for entry in existing:
@@ -294,17 +361,16 @@ def merge_workers(
     added: list[dict[str, Any]] = []
     skipped_existing: list[dict[str, Any]] = []
     skipped_duplicate: list[dict[str, Any]] = []
+    skipped_invalid: list[dict[str, Any]] = []
     seen_requested: set[str] = set()
-    for addition in sorted(
-        additions,
-        key=lambda item: (item.get("number") is None, item.get("number") or 0),
-    ):
+    for addition in sorted(additions, key=_addition_sort_key):
         login = str(addition.get("login") or "").strip()
         family = str(addition.get("family") or "").strip()
         number = addition.get("number")
-        key = login.lower()
-        if not login:
+        if not valid_login(login):
+            skipped_invalid.append({"login": login, "family": family, "number": number})
             continue
+        key = login.lower()
         if key in existing_keys:
             skipped_existing.append({"login": login, "family": family, "number": number})
             continue
@@ -312,10 +378,10 @@ def merge_workers(
             skipped_duplicate.append({"login": login, "family": family, "number": number})
             continue
         seen_requested.add(key)
-        line = f"{login} # family={family} join=#{number}"
+        line = _join_line(login, family, number)
         entry = {
             "login": login,
-            "comment": f"family={family} join=#{number}",
+            "comment": f"family={_safe_family(family)} join=#{_safe_number(number)}",
             "raw": line,
         }
         merged_entries.append(entry)
@@ -329,7 +395,9 @@ def merge_workers(
         )
 
     merged_entries.sort(key=lambda item: (item["login"].lower(), item["login"]))
-    output_lines = comments + [entry["raw"] for entry in merged_entries]
+    output_lines = header_comments + [entry["raw"] for entry in merged_entries]
+    if trailing_comments:
+        output_lines.extend(trailing_comments)
     merged_text = "\n".join(output_lines)
     if merged_text:
         merged_text += "\n"
@@ -347,6 +415,7 @@ def merge_workers(
         "added": added,
         "skipped_existing": skipped_existing,
         "skipped_duplicate": skipped_duplicate,
+        "skipped_invalid": skipped_invalid,
         "changed": merged_text != current_text,
     }
 
@@ -365,7 +434,7 @@ def triage_issues(
         if labels and "swarm:join" not in labels:
             continue
         issues.append(issue)
-    issues.sort(key=lambda item: (item.get("number") is None, item.get("number") or 0))
+    issues.sort(key=_issue_sort_key)
 
     reports: list[dict[str, Any]] = []
     additions: list[dict[str, Any]] = []
@@ -422,9 +491,7 @@ def triage_issues(
             report["reasons"].append("duplicate-login")
         elif key in added_keys:
             report["status"] = "added"
-            report["line"] = (
-                f"{report['login']} # family={report['family']} join=#{report['number']}"
-            )
+            report["line"] = _join_line(report["login"], report["family"] or "", report["number"])
         elif key in existing_skipped:
             report["status"] = "already-listed"
 
@@ -436,7 +503,7 @@ def triage_issues(
                 "login": item["login"],
                 "family": item["family"],
                 "number": item["number"],
-                "line": f"{item['login']} # family={item['family']} join=#{item['number']}",
+                "line": _join_line(item["login"] or "", item["family"] or "", item["number"]),
             }
             for item in reports
             if item["status"] != "rejected"

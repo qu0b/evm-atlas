@@ -25,12 +25,14 @@ FAMILIES = (
     "Open-weight / local",
     "Other / human",
 )
+# Only labels provisioned by scripts/swarm/labels.sh are mapped here. The
+# "Other / human" family has no provisioned label; payloads omit a family label
+# and rely on the reviewer-family check in the body instead of failing --apply.
 FAMILY_LABELS = {
     "Anthropic": "review:not-anthropic",
     "OpenAI": "review:not-openai",
     "Google": "review:not-google",
     "Open-weight / local": "review:not-open-weight",
-    "Other / human": "review:not-other",
 }
 _FAMILY_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\*\*|__)?\s*(?:author(?:'s)?\s+)?(?:model\s+)?family"
@@ -38,6 +40,10 @@ _FAMILY_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_AGENT_RE = re.compile(r"^[A-Za-z0-9-]{1,39}:[A-Za-z0-9._:-]{1,88}$")
+_FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_CLAIM_MARKER_RE = re.compile(r"^<!--\s*swarm:claim\s+login=([^\s]+)\s+agent=([^\s]+)\s*-->$")
+_RELEASE_MARKER_RE = re.compile(r"^<!--\s*swarm:release\b")
 _GREEN = {"success", "neutral", "skipped", "pass", "passing", "green"}
 _FAIL = {
     "failure",
@@ -101,13 +107,9 @@ def _is_open(item: dict[str, Any]) -> bool:
 
 
 def _get_head_sha(pr: dict[str, Any]) -> str:
-    value = (
-        pr.get("headRefOid")
-        or pr.get("head_sha")
-        or pr.get("sha")
-        or (pr.get("head") or {}).get("sha")
-        or ""
-    )
+    head = pr.get("head")
+    head_sha = head.get("sha") if isinstance(head, dict) else None
+    value = pr.get("headRefOid") or pr.get("head_sha") or pr.get("sha") or head_sha or ""
     return str(value).strip().lower()
 
 
@@ -165,7 +167,7 @@ def parse_family(body: str | None) -> str | None:
 
     if not body:
         return None
-    for line in str(body).splitlines():
+    for line in _active_lines(str(body)):
         match = _FAMILY_LINE_RE.match(line)
         if match:
             value = match.group(1).strip().strip("`*_ ").strip()
@@ -323,6 +325,7 @@ def build_review_payload(
     pr: dict[str, Any],
     family: str,
     repo: str | None = None,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Build a review.yml-compatible payload for a PR."""
 
@@ -331,7 +334,10 @@ def build_review_payload(
     pr_url = _get_pr_url(pr, repo)
     pr_title = str(pr.get("title") or f"PR #{number}")
     task_ref = _extract_task_ref(pr)
-    label = FAMILY_LABELS.get(family, f"review:not-{family.lower().replace(' ', '-')}")
+    label = FAMILY_LABELS.get(family)
+    labels = ["swarm:ready", "stream:review"]
+    if label is not None:
+        labels.append(label)
 
     focus_lines = [
         "- Confirm the PR implements the linked task and changes only files inside its "
@@ -340,6 +346,11 @@ def build_review_payload(
         f"- Confirm CI is green on the exact head SHA `{head_sha}`.",
         f"- The reviewer must use a model family other than `{family}`.",
     ]
+    if label is None:
+        focus_lines.append(
+            "- No `review:not-*` label is provisioned for this family; verify the "
+            "reviewer's declared family manually and reject same-family verdicts."
+        )
     done_when_lines = [
         "- [ ] Check out the exact PR head SHA and confirm `git rev-parse HEAD` equals "
         f"`{head_sha}`.",
@@ -359,34 +370,34 @@ def build_review_payload(
     )
     focus = "\n".join(focus_lines)
     done_when = "\n".join(done_when_lines)
-    body = "\n".join(
-        [
-            "## Work under review",
-            "",
-            pr_url,
-            "",
-            "## Task issue",
-            "",
-            task_ref or "Not linked in the PR body.",
-            "",
-            "## Author's model family",
-            "",
-            family,
-            "",
-            "## What to check",
-            "",
-            focus,
-            "",
-            "## Done when",
-            "",
-            done_when,
-            "",
-        ]
-    )
+    body_lines = [
+        "## Work under review",
+        "",
+        pr_url,
+        "",
+        "## Task issue",
+        "",
+        task_ref or "Not linked in the PR body.",
+        "",
+        "## Author's model family",
+        "",
+        family,
+        "",
+        "## What to check",
+        "",
+        focus,
+        "",
+        "## Done when",
+        "",
+        done_when,
+    ]
+    if agent:
+        body_lines.extend(["", f"agent: {agent}"])
+    body = "\n".join(body_lines) + "\n"
     return {
         "pr": number,
         "title": f"[review] PR #{number}: {pr_title}",
-        "labels": ["swarm:ready", "stream:review", label],
+        "labels": labels,
         "review_not_label": label,
         "body": body,
         "work": pr_url,
@@ -396,6 +407,7 @@ def build_review_payload(
         "head_sha": head_sha,
         "focus": focus,
         "done_when": done_when,
+        "agent": agent,
     }
 
 
@@ -404,6 +416,7 @@ def analyze_prs(
     *,
     include_drafts: bool = False,
     repo: str | None = None,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     """Inspect open PRs and return routing analysis plus issue payloads."""
 
@@ -452,7 +465,7 @@ def analyze_prs(
         analyzed.append(record)
         if needs_review:
             assert family is not None
-            payloads.append(build_review_payload(pr, family, effective_repo))
+            payloads.append(build_review_payload(pr, family, effective_repo, agent))
 
     analyzed.sort(key=lambda item: (item["number"] is None, item["number"] or 0))
     payloads.sort(key=lambda item: (item["pr"] is None, item["pr"] or 0))
@@ -462,6 +475,31 @@ def analyze_prs(
         "payloads": payloads,
         "payload_count": len(payloads),
     }
+
+
+def _active_lines(text: str) -> list[str]:
+    """Return lines outside fenced code blocks and Markdown blockquotes."""
+
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    for line in str(text).splitlines():
+        fence = _FENCE_LINE_RE.match(line)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+            elif marker[0] == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        if line.strip().startswith(">"):
+            continue
+        out.append(line)
+    return out
 
 
 def parse_verdict_comment(text: str | None) -> dict[str, str | None]:
@@ -475,9 +513,10 @@ def parse_verdict_comment(text: str | None) -> dict[str, str | None]:
     }
     if not text:
         return parsed
-    for line in str(text).splitlines():
+    for line in _active_lines(str(text)):
         cleaned = line.strip()
-        cleaned = re.sub(r"^[-*]\s+", "", cleaned)
+        cleaned = re.sub(r"^[-*+]\s+", "", cleaned)
+        cleaned = re.sub(r"^\[\s*[xX]?\s*\]\s*", "", cleaned)
         cleaned = cleaned.replace("**", "").replace("__", "")
         match = re.match(r"^(verdict|family|sha|agent)\s*:\s*(.+?)\s*$", cleaned, re.IGNORECASE)
         if not match:
@@ -489,7 +528,64 @@ def parse_verdict_comment(text: str | None) -> dict[str, str | None]:
     return parsed
 
 
-def validate_verdict(pr: dict[str, Any], comment_text: str | None) -> dict[str, Any]:
+def _login_only(value: Any) -> str | None:
+    if isinstance(value, dict):
+        for key in ("login", "name", "agent", "user"):
+            if key in value:
+                result = _login_only(value[key])
+                if result:
+                    return result
+        return None
+    if isinstance(value, str):
+        text = value.strip().lstrip("@").strip()
+        if not text:
+            return None
+        if ":" in text:
+            text = text.split(":", 1)[0].strip()
+        return text or None
+    return None
+
+
+def _explicit_holder(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("claim_holder", "holder", "claimed_by", "claim_login", "review_holder", "claim"):
+        if key in item:
+            holder = _login_only(item.get(key))
+            if holder:
+                return holder
+    return None
+
+
+def _assignee_holder(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    assignees = item.get("assignees")
+    if isinstance(assignees, list):
+        for value in assignees:
+            holder = _login_only(value)
+            if holder:
+                return holder
+    return _login_only(item.get("assignee")) if item.get("assignee") else None
+
+
+def _comment_author(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("author", "user", "commenter", "reviewer", "login"):
+        if key in item:
+            holder = _login_only(item.get(key))
+            if holder:
+                return holder
+    return None
+
+
+def validate_verdict(
+    pr: dict[str, Any],
+    comment_text: str | None,
+    holder: str | None = None,
+    comment_author: str | None = None,
+) -> dict[str, Any]:
     """Validate one returned verdict comment against a PR's current head SHA."""
 
     head_sha = _get_head_sha(pr)
@@ -524,6 +620,22 @@ def validate_verdict(pr: dict[str, Any], comment_text: str | None) -> dict[str, 
     elif reviewer_family is not None and reviewer_family == author_family:
         reasons.append("same-family")
 
+    expected_holder = _login_only(holder) or _explicit_holder(pr)
+    commenter = _login_only(comment_author)
+    raw_agent = (parsed.get("agent") or "").strip().lstrip("@")
+    if expected_holder:
+        if not raw_agent:
+            reasons.append("missing-agent")
+        else:
+            agent_login = raw_agent.split(":", 1)[0].strip()
+            if not _AGENT_RE.match(raw_agent) or "--" in raw_agent:
+                reasons.append("invalid-agent")
+            if agent_login.lower() != expected_holder.lower():
+                reasons.append("non-holder")
+        if commenter and commenter.lower() != expected_holder.lower():
+            if "non-holder" not in reasons:
+                reasons.append("non-holder")
+
     return {
         "valid": not reasons,
         "reasons": reasons,
@@ -532,6 +644,8 @@ def validate_verdict(pr: dict[str, Any], comment_text: str | None) -> dict[str, 
         "author_family": author_family,
         "sha": raw_sha or None,
         "head_sha": head_sha or None,
+        "agent": raw_agent or None,
+        "holder": expected_holder,
         "passed": verdict == "pass" and not reasons,
     }
 
@@ -613,7 +727,7 @@ def _load_input(path: Path) -> dict[str, Any]:
 
 
 def _looks_like_verdict(text: str) -> bool:
-    return re.search(r"(?im)^\s*(?:[-*]\s+)?verdict\s*:", text) is not None
+    return parse_verdict_comment(text).get("verdict") is not None
 
 
 def _comment_text(item: Any) -> str:
@@ -627,22 +741,274 @@ def _comment_text(item: Any) -> str:
     return ""
 
 
-def _comment_pr_number(item: Any) -> int | None:
+def _comment_issue_number(item: Any) -> int | None:
     if not isinstance(item, dict):
         return None
-    for key in ("pr", "pr_number", "pull_number", "issue_number"):
+    for key in ("issue_number", "issue"):
         value = item.get(key)
         if isinstance(value, int):
             return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
-    for key in ("pr_url", "issue_url", "url"):
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    for key in ("issue_url", "html_url", "url"):
         value = item.get(key)
         if isinstance(value, str):
-            match = re.search(r"/(?:pull|issues)/(\d+)\b", value)
+            match = re.search(r"/issues/(\d+)\b", value)
             if match:
                 return int(match.group(1))
     return None
+
+
+def _comment_pr_number(item: Any) -> int | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("pr", "pr_number", "pull_number"):
+        value = item.get(key)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip().lstrip("#")
+            if stripped.isdigit():
+                return int(stripped)
+            match = re.search(r"/pulls?/(\d+)\b", value)
+            if match:
+                return int(match.group(1))
+    for key in ("pr_url", "pull_request_url", "html_url", "url", "issue_url"):
+        value = item.get(key)
+        if isinstance(value, str):
+            match = re.search(r"/pulls?/(\d+)\b", value)
+            if match:
+                return int(match.group(1))
+    for key in ("issue_number", "issue", "issue_url", "html_url", "url"):
+        value = item.get(key)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip().lstrip("#")
+            if stripped.isdigit():
+                return int(stripped)
+            match = re.search(r"/issues/(\d+)\b", value)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _first_nonempty_line(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    return stripped.splitlines()[0].strip()
+
+
+def _holder_from_markers(comments: list[Any]) -> tuple[str | None, bool]:
+    holder: str | None = None
+    seen = False
+    for item in comments:
+        line = _first_nonempty_line(_comment_text(item))
+        if not line:
+            continue
+        claim_match = _CLAIM_MARKER_RE.match(line)
+        if claim_match:
+            holder = claim_match.group(1).strip().lstrip("@")
+            seen = True
+            continue
+        if _RELEASE_MARKER_RE.match(line):
+            holder = None
+            seen = True
+    return holder, seen
+
+
+def _all_issues(data: dict[str, Any]) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for key in ("issues", "review_issues"):
+        value = data.get(key)
+        if not isinstance(value, list):
+            continue
+        for issue in value:
+            if not isinstance(issue, dict):
+                continue
+            number = issue.get("number")
+            if isinstance(number, int):
+                if number in seen:
+                    continue
+                seen.add(number)
+            issues.append(issue)
+    return issues
+
+
+def _issue_pr_number(issue: dict[str, Any], prs: list[dict[str, Any]]) -> int | None:
+    for key in ("pr", "pr_number", "pull_number"):
+        value = issue.get(key)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip().lstrip("#")
+            if stripped.isdigit():
+                return int(stripped)
+            match = re.search(r"/pulls?/(\d+)\b", value)
+            if match:
+                return int(match.group(1))
+    text = "\n".join(str(issue.get(key) or "") for key in ("title", "body", "url", "html_url"))
+    for pattern in (
+        r"/pulls?/(\d+)\b",
+        r"\bPR\s*#\s*(\d+)\b",
+        r"\bPR\s+(\d+)\b",
+    ):
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return int(match.group(1))
+    explicit_sha = str(issue.get("head_sha") or issue.get("sha") or "").strip().lower()
+    if not explicit_sha:
+        match = re.search(r"\b[0-9a-fA-F]{40}\b", text)
+        explicit_sha = match.group(0).lower() if match else ""
+    matches: list[int] = []
+    for pr in prs:
+        sha = _get_head_sha(pr)
+        number = pr.get("number")
+        if not isinstance(number, int) or not _SHA_RE.match(sha):
+            continue
+        if explicit_sha:
+            if sha == explicit_sha:
+                matches.append(number)
+        elif _sha_in_text(sha, text):
+            matches.append(number)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _is_review_issue_like(issue: dict[str, Any]) -> bool:
+    labels = _extract_labels(issue)
+    if "stream:review" in labels:
+        return True
+    title = str(issue.get("title") or "")
+    if "[review]" in title.lower():
+        return True
+    if any(key in issue for key in ("pr", "pr_number", "pull_number")):
+        return True
+    text = "\n".join(str(issue.get(key) or "") for key in ("body", "url", "html_url"))
+    return re.search(r"/pulls?/\d+\b", text) is not None
+
+
+def _verdict_issue_index(data: dict[str, Any], prs: list[dict[str, Any]]) -> dict[str, Any]:
+    issues = _all_issues(data)
+    issues_by_number = {
+        int(issue["number"]): issue for issue in issues if isinstance(issue.get("number"), int)
+    }
+    comments_by_issue: dict[int, list[Any]] = {}
+    for number, issue in issues_by_number.items():
+        embedded = issue.get("comments")
+        if isinstance(embedded, list):
+            comments_by_issue.setdefault(number, []).extend(embedded)
+    for key in ("comments", "issue_comments"):
+        value = data.get(key)
+        if isinstance(value, list):
+            for item in value:
+                number = _comment_issue_number(item)
+                if number is not None:
+                    comments_by_issue.setdefault(number, []).append(item)
+
+    issue_to_pr: dict[int, int] = {}
+    pr_issue_numbers: dict[int, list[int]] = {}
+    issue_holders: dict[int, str | None] = {}
+    for number, issue in issues_by_number.items():
+        if _is_review_issue_like(issue):
+            pr_number = _issue_pr_number(issue, prs)
+            if pr_number is not None:
+                issue_to_pr[number] = pr_number
+                pr_issue_numbers.setdefault(pr_number, []).append(number)
+        holder = _explicit_holder(issue)
+        if holder is None:
+            marker_holder, seen = _holder_from_markers(comments_by_issue.get(number, []))
+            if not seen:
+                body_line = _first_nonempty_line(str(issue.get("body") or ""))
+                body_match = _CLAIM_MARKER_RE.match(body_line)
+                if body_match:
+                    marker_holder = body_match.group(1).strip().lstrip("@")
+                    seen = True
+            holder = marker_holder if seen else _assignee_holder(issue)
+        issue_holders[number] = holder
+    return {
+        "issues_by_number": issues_by_number,
+        "issue_to_pr": issue_to_pr,
+        "pr_issue_numbers": pr_issue_numbers,
+        "issue_holders": issue_holders,
+    }
+
+
+def _holder_for_pr(pr: dict[str, Any], context: dict[str, Any]) -> str | None:
+    explicit = _explicit_holder(pr)
+    if explicit is not None:
+        return explicit
+    number = pr.get("number")
+    if not isinstance(number, int):
+        return None
+    issue_numbers = context["pr_issue_numbers"].get(number, [])
+    if not issue_numbers:
+        return None
+    head_sha = _get_head_sha(pr)
+    matching = [
+        issue_number
+        for issue_number in issue_numbers
+        if _issue_matches_pr(context["issues_by_number"][issue_number], pr, head_sha)
+    ]
+    candidates = matching or issue_numbers
+    return context["issue_holders"].get(max(candidates))
+
+
+def _meta_for(
+    item: Any,
+    *,
+    source: str,
+    holder: str | None,
+) -> dict[str, Any]:
+    meta = dict(item) if isinstance(item, dict) else {}
+    meta["source"] = source
+    meta["_holder"] = holder
+    meta["_comment_author"] = _comment_author(item)
+    return meta
+
+
+def _resolve_target_pr(
+    item: Any,
+    text: str,
+    *,
+    prs: list[dict[str, Any]],
+    by_number: dict[int, dict[str, Any]],
+    context: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    raw_number = _comment_pr_number(item)
+    target: dict[str, Any] | None = None
+    holder: str | None = None
+    source_issue_number = _comment_issue_number(item)
+    if raw_number is not None:
+        target = by_number.get(raw_number)
+        if target is None and raw_number in context["issue_to_pr"]:
+            mapped = context["issue_to_pr"][raw_number]
+            target = by_number.get(mapped)
+            holder = context["issue_holders"].get(raw_number)
+        if target is None and raw_number in context["issue_holders"]:
+            holder = context["issue_holders"].get(raw_number)
+    if source_issue_number is not None and source_issue_number != raw_number:
+        if source_issue_number in context["issue_to_pr"]:
+            mapped = context["issue_to_pr"][source_issue_number]
+            if target is None:
+                target = by_number.get(mapped)
+            if holder is None:
+                holder = context["issue_holders"].get(source_issue_number)
+        elif holder is None and source_issue_number in context["issue_holders"]:
+            holder = context["issue_holders"].get(source_issue_number)
+    if target is None:
+        parsed_sha = (parse_verdict_comment(text).get("sha") or "").lower()
+        matches = [pr for pr in prs if parsed_sha and _get_head_sha(pr) == parsed_sha]
+        if len(matches) == 1:
+            target = matches[0]
+    if target is None and len(prs) == 1:
+        target = prs[0]
+    if target is not None and holder is None:
+        holder = _explicit_holder(item) or _holder_for_pr(target, context)
+    return target, holder
 
 
 def _gather_verdict_comments(
@@ -651,32 +1017,88 @@ def _gather_verdict_comments(
     prs = [
         pr for pr in (data.get("prs") or data.get("pull_requests") or []) if isinstance(pr, dict)
     ]
-    by_number = {int(pr["number"]): pr for pr in prs if isinstance(pr.get("number"), int)}
-    choices: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+    by_number: dict[int, dict[str, Any]] = {}
+    for pr in prs:
+        number = pr.get("number")
+        if isinstance(number, int):
+            by_number[number] = pr
 
     single_pr = data.get("pr") if isinstance(data.get("pr"), dict) else None
     if single_pr is not None:
         prs.append(single_pr)
         if isinstance(single_pr.get("number"), int):
             by_number[int(single_pr["number"])] = single_pr
+    context = _verdict_issue_index(data, prs)
+    choices: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+
+    def add_choice(
+        target: dict[str, Any] | None,
+        text: str,
+        meta: dict[str, Any],
+    ) -> None:
+        if target is not None and text and text.strip():
+            choices.append((target, text, meta))
+
+    if single_pr is not None:
+        holder = _holder_for_pr(single_pr, context)
         for key in ("comment", "verdict", "verdict_comment"):
             text = data.get(key)
             if isinstance(text, str) and text.strip():
-                choices.append((single_pr, text, {"source": "pr"}))
+                add_choice(single_pr, text, _meta_for({}, source="pr", holder=holder))
         for item in single_pr.get("comments") or []:
             text = _comment_text(item)
             if text and _looks_like_verdict(text):
-                choices.append((single_pr, text, {"source": "pr"}))
+                add_choice(
+                    single_pr,
+                    text,
+                    _meta_for(
+                        item,
+                        source="pr",
+                        holder=_explicit_holder(item) or holder,
+                    ),
+                )
 
     for pr in prs:
+        holder = _holder_for_pr(pr, context)
         for item in pr.get("comments") or []:
             text = _comment_text(item)
             if text and _looks_like_verdict(text):
-                meta = item if isinstance(item, dict) else {}
-                choices.append((pr, text, {"source": "pr", **meta}))
+                add_choice(
+                    pr,
+                    text,
+                    _meta_for(
+                        item,
+                        source="pr",
+                        holder=_explicit_holder(item) or holder,
+                    ),
+                )
 
-    top_items = []
-    for key in ("verdicts", "comments"):
+    for issue_number, issue in context["issues_by_number"].items():
+        holder = context["issue_holders"].get(issue_number)
+        pr_number = context["issue_to_pr"].get(issue_number)
+        for item in issue.get("comments") or []:
+            text = _comment_text(item)
+            if not text or not _looks_like_verdict(text):
+                continue
+            target = by_number.get(pr_number) if pr_number is not None else None
+            item_holder = _explicit_holder(item) or holder
+            if target is None:
+                target, item_holder = _resolve_target_pr(
+                    item,
+                    text,
+                    prs=prs,
+                    by_number=by_number,
+                    context=context,
+                )
+                item_holder = _explicit_holder(item) or item_holder or holder
+            add_choice(
+                target,
+                text,
+                _meta_for(item, source="issue", holder=item_holder),
+            )
+
+    top_items: list[tuple[str, Any]] = []
+    for key in ("verdicts", "comments", "issue_comments"):
         value = data.get(key)
         if isinstance(value, list):
             top_items.extend((key, item) for item in value)
@@ -686,21 +1108,17 @@ def _gather_verdict_comments(
         text = _comment_text(item)
         if not text:
             continue
-        if source == "comments" and not _looks_like_verdict(text):
+        if source in ("comments", "issue_comments") and not _looks_like_verdict(text):
             continue
-        meta = dict(item) if isinstance(item, dict) else {}
-        meta["source"] = source
-        pr_number = _comment_pr_number(item)
-        target = by_number.get(pr_number) if pr_number is not None else None
-        if target is None:
-            parsed_sha = (parse_verdict_comment(text).get("sha") or "").lower()
-            matches = [pr for pr in prs if _get_head_sha(pr) == parsed_sha and parsed_sha]
-            if len(matches) == 1:
-                target = matches[0]
-        if target is None and len(prs) == 1:
-            target = prs[0]
+        target, holder = _resolve_target_pr(
+            item,
+            text,
+            prs=prs,
+            by_number=by_number,
+            context=context,
+        )
         if target is not None:
-            choices.append((target, text, meta))
+            add_choice(target, text, _meta_for(item, source=source, holder=holder))
 
     deduped: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     seen: set[tuple[Any, str]] = set()
@@ -715,7 +1133,14 @@ def _gather_verdict_comments(
 def verify_verdicts(data: dict[str, Any]) -> dict[str, Any]:
     results = []
     for pr, text, meta in _gather_verdict_comments(data):
-        outcome = validate_verdict(pr, text)
+        holder = meta.get("_holder") if isinstance(meta, dict) else None
+        comment_author = meta.get("_comment_author") if isinstance(meta, dict) else None
+        outcome = validate_verdict(
+            pr,
+            text,
+            holder=holder,
+            comment_author=comment_author,
+        )
         outcome["pr"] = pr.get("number")
         outcome["url"] = _get_pr_url(pr, data.get("repo"))
         if isinstance(meta, dict) and meta.get("source"):
@@ -730,33 +1155,80 @@ def verify_verdicts(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _gh_api_list(endpoint: str) -> list[dict[str, Any]]:
+    raw = _run_gh(["api", "--paginate", endpoint, "--jq", ".[]"])
+    decoder = json.JSONDecoder()
+    items: list[dict[str, Any]] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, list):
+            for nested in value:
+                collect(nested)
+        elif isinstance(value, dict):
+            items.append(value)
+
+    index = 0
+    length = len(raw)
+    while index < length:
+        while index < length and raw[index].isspace():
+            index += 1
+        if index >= length:
+            break
+        try:
+            value, end = decoder.raw_decode(raw, index)
+        except ValueError as exc:
+            raise RuntimeError(f"could not parse gh api output for {endpoint}") from exc
+        collect(value)
+        index = end
+    return items
+
+
 def _fetch_live_verdict_data(repo: str) -> dict[str, Any]:
     data = _fetch_live(repo)
     for pr in data.get("prs") or []:
         number = pr.get("number")
         comments: list[dict[str, Any]] = []
-        for endpoint in (
-            f"repos/{repo}/issues/{number}/comments",
-            f"repos/{repo}/pulls/{number}/comments",
-        ):
-            raw = _run_gh(["api", "--paginate", endpoint])
-            try:
-                loaded = json.loads(raw)
-            except ValueError:
-                loaded = []
-            if isinstance(loaded, list):
-                comments.extend(item for item in loaded if isinstance(item, dict))
+        if number is not None:
+            for endpoint in (
+                f"repos/{repo}/issues/{number}/comments",
+                f"repos/{repo}/pulls/{number}/comments",
+            ):
+                comments.extend(_gh_api_list(endpoint))
         pr["comments"] = comments
-    issue_comments: list[dict[str, Any]] = []
+    issue_map: dict[int, dict[str, Any]] = {}
     for issue in data.get("issues") or []:
         number = issue.get("number")
-        raw = _run_gh(["api", "--paginate", f"repos/{repo}/issues/{number}/comments"])
-        try:
-            loaded = json.loads(raw)
-        except ValueError:
-            loaded = []
-        if isinstance(loaded, list):
-            issue_comments.extend(item for item in loaded if isinstance(item, dict))
+        if isinstance(number, int):
+            issue_map[number] = issue
+    try:
+        raw_all = _run_gh(
+            [
+                "issue",
+                "list",
+                "-R",
+                repo,
+                "--state",
+                "all",
+                "--label",
+                "stream:review",
+                "--limit",
+                "200",
+                "--json",
+                "number,title,body,url,labels,state",
+            ]
+        )
+        for issue in json.loads(raw_all):
+            if isinstance(issue, dict) and isinstance(issue.get("number"), int):
+                issue_map.setdefault(issue["number"], issue)
+    except (RuntimeError, ValueError):
+        pass
+    data["issues"] = list(issue_map.values())
+    issue_comments: list[dict[str, Any]] = []
+    for issue in data["issues"]:
+        number = issue.get("number")
+        if number is None:
+            continue
+        issue_comments.extend(_gh_api_list(f"repos/{repo}/issues/{number}/comments"))
     data["comments"] = issue_comments
     return data
 
@@ -782,10 +1254,8 @@ def _print_analysis_text(result: dict[str, Any]) -> None:
             f"{' '.join(flags) or 'ok'}"
         )
     for payload in result["payloads"]:
-        print(
-            f"PAYLOAD PR #{payload['pr']} label={payload['review_not_label']} "
-            f"title={payload['title']}"
-        )
+        label = payload["review_not_label"] or "manual-family-check"
+        print(f"PAYLOAD PR #{payload['pr']} label={label} title={payload['title']}")
     print(f"route_review: {len(result['prs'])} PR(s), {result['payload_count']} payload(s)")
 
 
@@ -850,10 +1320,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="validate returned verdict comments instead of routing PRs",
     )
+    parser.add_argument(
+        "--agent",
+        help="agent ID (login:session-id) appended to generated review issue bodies",
+    )
     args = parser.parse_args(argv)
 
+    if args.agent is not None and (not _AGENT_RE.match(args.agent) or "--" in args.agent):
+        print(
+            "route_review: invalid --agent (expected <login>:<session-id>)",
+            file=sys.stderr,
+        )
+        return 2
     if args.apply and args.input is not None:
         print("route_review: --apply is only supported in live --repo mode", file=sys.stderr)
+        return 2
+    if args.apply and args.verify_verdict:
+        print("route_review: --apply cannot be combined with --verify-verdict", file=sys.stderr)
+        return 2
+    if args.apply and not args.agent:
+        print(
+            "route_review: --apply requires --agent <login>:<session-id> for the issue footer",
+            file=sys.stderr,
+        )
         return 2
 
     try:
@@ -879,7 +1368,12 @@ def main(argv: list[str] | None = None) -> int:
             _print_verdicts_text(result)
         return 1 if result["invalid_count"] or result["missing"] else 0
 
-    result = analyze_prs(data, include_drafts=args.include_drafts, repo=args.repo)
+    result = analyze_prs(
+        data,
+        include_drafts=args.include_drafts,
+        repo=args.repo,
+        agent=args.agent,
+    )
     if args.apply and args.repo:
         try:
             result["created"] = _apply_payloads(args.repo, result["payloads"])

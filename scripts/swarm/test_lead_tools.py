@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.swarm import join_triage, route_review, scope_check
 
@@ -66,11 +67,40 @@ class ScopeCheckTests(unittest.TestCase):
         self.assertTrue(
             scope_check.patterns_overlap("crates/evm-re/src/", "crates/evm-re/src/ir.rs")
         )
-        self.assertFalse(
+        self.assertTrue(
             scope_check.patterns_overlap("crates/evm-re/src/ir/", "crates/evm-re/src/ir.rs")
         )
-        self.assertFalse(
+        self.assertTrue(
             scope_check.pattern_matches_path("crates/evm-re/src/ir/", "crates/evm-re/src/ir.rs")
+        )
+        self.assertFalse(
+            scope_check.patterns_overlap("crates/evm-re/src/ir", "crates/evm-re/src/ir_extra.rs")
+        )
+        self.assertFalse(
+            scope_check.pattern_matches_path(
+                "crates/evm-re/src/ir", "crates/evm-re/src/ir_extra.rs"
+            )
+        )
+
+    def test_rust_module_split_overlap(self) -> None:
+        self.assertTrue(
+            scope_check.patterns_overlap("crates/evm-re/src/foo.rs", "crates/evm-re/src/foo/mod.rs")
+        )
+        self.assertTrue(
+            scope_check.patterns_overlap("crates/evm-re/src/foo.rs", "crates/evm-re/src/foo/**")
+        )
+        self.assertFalse(
+            scope_check.patterns_overlap(
+                "crates/evm-re/src/foo.rs", "crates/evm-re/src/foo_extra.rs"
+            )
+        )
+        self.assertTrue(
+            scope_check.pattern_matches_path(
+                "crates/evm-re/src/foo.rs", "crates/evm-re/src/foo/mod.rs"
+            )
+        )
+        self.assertTrue(
+            scope_check.pattern_matches_path("crates/evm-re/src/foo/", "crates/evm-re/src/foo.rs")
         )
 
     def test_glob_overlaps(self) -> None:
@@ -103,6 +133,40 @@ class ScopeCheckTests(unittest.TestCase):
                 "crates/evm-re/src/{ir.rs,ir/**}",
                 "crates/evm-re/src/cfa.rs",
             )
+        )
+
+    def test_double_star_glob_overlap(self) -> None:
+        self.assertTrue(scope_check.patterns_overlap("a/**/*.rs", "a/b/c.rs"))
+        self.assertTrue(scope_check.patterns_overlap("a/**/*.rs", "a/c.rs"))
+        self.assertTrue(scope_check.patterns_overlap("a/*.rs", "a/b/c.rs"))
+        self.assertTrue(scope_check.pattern_matches_path("a/**/*.rs", "a/b/c.rs"))
+
+    def test_path_normalization_and_markdown_bullets(self) -> None:
+        body = "\n".join(
+            [
+                "## Scope owned",
+                "- `./scripts//swarm/./a.py` (new file)",
+                "- **`scripts/swarm/b.py`** (new file)",
+                "- **scripts/swarm/c.py** (new file)",
+                "- ./scripts//swarm/./d.py (new file)",
+                "- `./scripts/swarm/e/`",
+                "## Out of scope",
+                "- `scripts/swarm/bad.py`",
+            ]
+        )
+        self.assertEqual(
+            scope_check.parse_scope_patterns(body),
+            [
+                "scripts/swarm/a.py",
+                "scripts/swarm/b.py",
+                "scripts/swarm/c.py",
+                "scripts/swarm/d.py",
+                "scripts/swarm/e/",
+            ],
+        )
+        self.assertTrue(scope_check.patterns_overlap("scripts//swarm/./a.py", "scripts/swarm/a.py"))
+        self.assertTrue(
+            scope_check.pattern_matches_path("scripts/swarm/e/", "./scripts/swarm/e/x.py")
         )
 
     def test_find_conflicts_task_task_pr_and_candidate(self) -> None:
@@ -351,6 +415,191 @@ class RouteReviewTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["valid_count"], 1)
 
+    def test_verdict_ignores_fenced_code_and_quoted_lines(self) -> None:
+        fenced = (
+            "Example format:\n"
+            "```text\n"
+            "verdict: pass\n"
+            "family: OpenAI\n"
+            f"sha: {HEAD_A}\n"
+            "```\n"
+            "verdict: changes\n"
+            "family: OpenAI\n"
+            f"sha: {HEAD_A}\n"
+            "agent: bob:s1\n"
+        )
+        parsed = route_review.parse_verdict_comment(fenced)
+        self.assertEqual(parsed["verdict"], "changes")
+        quoted = (
+            f"> verdict: pass\n> family: OpenAI\n> sha: {HEAD_A}\n"
+            "verdict: pass\n"
+            "family: Google\n"
+            f"sha: {HEAD_A}\n"
+            "agent: bob:s1\n"
+        )
+        parsed = route_review.parse_verdict_comment(quoted)
+        self.assertEqual(parsed["family"], "Google")
+        self.assertIsNone(
+            route_review.parse_verdict_comment("> verdict: pass\n> family: OpenAI\n")["verdict"]
+        )
+
+    def test_markdown_bold_verdict_is_detected_and_validated(self) -> None:
+        comment = f"**verdict:** pass\n**family:** OpenAI\n**sha:** {HEAD_A}\n**agent:** bob:s1\n"
+        self.assertTrue(route_review._looks_like_verdict(comment))
+        result = route_review.validate_verdict(self._pr(), comment)
+        self.assertTrue(result["valid"])
+        self.assertTrue(result["passed"])
+
+    def test_same_family_case_insensitive_and_holder_checks(self) -> None:
+        lower = route_review.validate_verdict(
+            self._pr(),
+            f"verdict: pass\nfamily: anthropic\nsha: {HEAD_A}\nagent: bob:s1",
+        )
+        self.assertIn("same-family", lower["reasons"])
+        holder_ok = route_review.validate_verdict(
+            self._pr(),
+            f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_A}\nagent: bob:s1",
+            holder="bob",
+        )
+        self.assertTrue(holder_ok["valid"])
+        non_holder = route_review.validate_verdict(
+            self._pr(),
+            f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_A}\nagent: mallory:s1",
+            holder="bob",
+        )
+        self.assertIn("non-holder", non_holder["reasons"])
+        by_author = route_review.validate_verdict(
+            self._pr(),
+            f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_A}\nagent: bob:s1",
+            holder="bob",
+            comment_author="mallory",
+        )
+        self.assertIn("non-holder", by_author["reasons"])
+        missing = route_review.validate_verdict(
+            self._pr(),
+            f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_A}",
+            holder="bob",
+        )
+        self.assertIn("missing-agent", missing["reasons"])
+
+    def test_other_human_payload_avoids_unprovisioned_label(self) -> None:
+        payload = route_review.build_review_payload(
+            self._pr(), "Other / human", "example/repo", agent="qu0b:lead-1"
+        )
+        self.assertNotIn("review:not-other", payload["labels"])
+        self.assertIsNone(payload["review_not_label"])
+        self.assertIn("stream:review", payload["labels"])
+        self.assertTrue(payload["body"].rstrip().endswith("agent: qu0b:lead-1"))
+
+    def test_apply_requires_valid_agent(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                route_review.main(["--repo", "example/repo", "--apply"]),
+                2,
+            )
+            self.assertEqual(
+                route_review.main(["--repo", "example/repo", "--apply", "--agent", "bad--agent"]),
+                2,
+            )
+
+    def test_multiple_review_issues_and_missing_review_issues(self) -> None:
+        data = {
+            "issues": [
+                {
+                    "number": 40,
+                    "title": "[review] PR #10 old",
+                    "labels": ["stream:review"],
+                    "body": f"sha {HEAD_B}",
+                },
+                {
+                    "number": 41,
+                    "title": "[review] PR #10 current",
+                    "labels": ["stream:review"],
+                    "body": f"sha {HEAD_A}",
+                },
+            ],
+            "prs": [self._pr()],
+        }
+        result = route_review.analyze_prs(data)
+        self.assertTrue(result["prs"][0]["has_open_review"])
+        self.assertEqual(result["payload_count"], 0)
+        empty = route_review.analyze_prs({"prs": [self._pr()]})
+        self.assertTrue(empty["prs"][0]["missing_review"])
+        self.assertEqual(empty["payload_count"], 1)
+
+    def test_stale_verdict_on_review_issue_with_multiple_prs(self) -> None:
+        other_pr = self._pr(
+            number=11,
+            url="https://github.com/example/repo/pull/11",
+            body="Model family: OpenAI",
+            headRefOid=HEAD_C,
+        )
+        fixture = {
+            "prs": [self._pr(), other_pr],
+            "issues": [
+                {
+                    "number": 50,
+                    "title": "[review] PR #10",
+                    "labels": ["stream:review"],
+                    "body": f"https://github.com/example/repo/pull/10 reviewed {HEAD_A}",
+                    "comments": [{"body": "<!-- swarm:claim login=bob agent=bob:s1 -->"}],
+                }
+            ],
+            "comments": [
+                {
+                    "body": f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_B}\nagent: bob:s1",
+                    "issue_url": "https://api.github.com/repos/example/repo/issues/50",
+                }
+            ],
+        }
+        result = route_review.verify_verdicts(fixture)
+        self.assertEqual(result["invalid_count"], 1)
+        self.assertEqual(result["verdicts"][0]["pr"], 10)
+        self.assertIn("stale-sha", result["verdicts"][0]["reasons"])
+
+    def test_review_issue_marker_holder_rejects_non_holder(self) -> None:
+        fixture = {
+            "prs": [self._pr()],
+            "issues": [
+                {
+                    "number": 51,
+                    "title": "[review] PR #10",
+                    "labels": ["stream:review"],
+                    "body": f"https://github.com/example/repo/pull/10 {HEAD_A}",
+                    "comments": [{"body": "<!-- swarm:claim login=bob agent=bob:s1 -->"}],
+                }
+            ],
+            "comments": [
+                {
+                    "body": f"verdict: pass\nfamily: OpenAI\nsha: {HEAD_A}\nagent: mallory:s1",
+                    "issue_url": "https://api.github.com/repos/example/repo/issues/51",
+                }
+            ],
+        }
+        result = route_review.verify_verdicts(fixture)
+        self.assertEqual(result["invalid_count"], 1)
+        self.assertIn("non-holder", result["verdicts"][0]["reasons"])
+
+    def test_gh_api_list_parses_paginated_and_ndjson(self) -> None:
+        with mock.patch.object(
+            route_review,
+            "_run_gh",
+            return_value='[{"body": "a"}][{"body": "b"}]',
+        ):
+            self.assertEqual(
+                [item["body"] for item in route_review._gh_api_list("endpoint")],
+                ["a", "b"],
+            )
+        with mock.patch.object(
+            route_review,
+            "_run_gh",
+            return_value='{"body": "a"}\n{"body": "b"}\n',
+        ):
+            self.assertEqual(
+                [item["body"] for item in route_review._gh_api_list("endpoint")],
+                ["a", "b"],
+            )
+
 
 class JoinTriageTests(unittest.TestCase):
     def test_hygiene_rejects_local_paths(self) -> None:
@@ -496,6 +745,77 @@ class JoinTriageTests(unittest.TestCase):
             self.assertIn("alice # family=OpenAI join=#7", content)
             self.assertIn("# header\n", content)
             self.assertIn("qu0b\n", content)
+
+    def test_hygiene_rejects_emails_and_rpc_keys(self) -> None:
+        email = "alice" + "@" + "example.com"
+        rules = {item["rule"] for item in join_triage.hygiene_findings(f"mail {email}")}
+        self.assertIn("hygiene/email", rules)
+        rpc_url = "https://" + "mainnet.infura.io/v3/" + "a" * 32
+        rules = {item["rule"] for item in join_triage.hygiene_findings(rpc_url)}
+        self.assertIn("hygiene/rpc-key", rules)
+
+    def test_login_length_boundaries(self) -> None:
+        self.assertTrue(join_triage.valid_login("a"))
+        self.assertTrue(join_triage.valid_login("a" * 39))
+        self.assertFalse(join_triage.valid_login("a" * 40))
+        self.assertFalse(join_triage.valid_login(""))
+        self.assertFalse(join_triage.valid_login("a_b"))
+        self.assertFalse(join_triage.valid_login("@alice"))
+
+    def test_duplicate_login_case_insensitive_against_existing(self) -> None:
+        current = "# header\n\nQu0b # legacy\nalice\n"
+        merge = join_triage.merge_workers(
+            current,
+            [
+                {"login": "qu0b", "family": "OpenAI", "number": 9},
+                {"login": "ALICE", "family": "Google", "number": 10},
+            ],
+        )
+        self.assertEqual(merge["added"], [])
+        self.assertEqual(len(merge["skipped_existing"]), 2)
+        self.assertEqual(merge["merged"], "# header\n\nalice\nQu0b # legacy\n")
+
+    def test_merge_sanitizes_malicious_additions(self) -> None:
+        merge = join_triage.merge_workers(
+            "qu0b\n",
+            [
+                {"login": "good-login", "family": "OpenAI\nmallory", "number": 1},
+                {"login": "bad\nlogin", "family": "Google", "number": 2},
+            ],
+        )
+        self.assertEqual([item["login"] for item in merge["added"]], ["good-login"])
+        self.assertEqual([item["login"] for item in merge["skipped_invalid"]], ["bad\nlogin"])
+        self.assertEqual(merge["merged"].count("\n"), 2)
+        self.assertNotIn("\nmallory\n", merge["merged"])
+        self.assertIn("good-login # family=OpenAI mallory join=#1", merge["merged"])
+
+    def test_triage_rejects_malformed_explicit_login_and_email(self) -> None:
+        email = "dev" + "@" + "example.com"
+        data = {
+            "issues": [
+                {
+                    "number": 11,
+                    "title": "space login",
+                    "labels": ["swarm:join"],
+                    "author": {"login": "fallback"},
+                    "body": "GitHub login: alice extra\nModel family: OpenAI",
+                },
+                {
+                    "number": 12,
+                    "title": "email",
+                    "labels": ["swarm:join"],
+                    "author": {"login": "clean-login"},
+                    "body": f"Contact me at {email}\nModel family: Google",
+                },
+            ]
+        }
+        result = join_triage.triage_issues(data, "qu0b\n")
+        reports = {item["number"]: item for item in result["issues"]}
+        self.assertEqual(reports[11]["status"], "rejected")
+        self.assertIn("invalid-login", reports[11]["reasons"])
+        self.assertEqual(reports[12]["status"], "rejected")
+        self.assertIn("hygiene/email", reports[12]["reasons"])
+        self.assertEqual(result["added"], [])
 
 
 if __name__ == "__main__":
