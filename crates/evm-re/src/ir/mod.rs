@@ -1,105 +1,23 @@
+//! Per-block symbolic stack & scratch-memory lifter.
+//!
+//! Recovers static storage slots, Solidity and Vyper mapping layouts, ERC-7201
+//! namespaced storage base slots, calldata argument offsets, and revert/custom-error
+//! selectors.
+
+mod errors;
+mod expr;
+mod storage;
+
+pub use expr::SymExpr;
+pub use storage::{StorageAccessKind, StorageSlotSummary};
+
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use errors::RevertSelectorTracker;
+use expr::fold_binop;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Lightweight symbolic expression recovered during per-block stack lifting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum SymExpr {
-    Const(String),
-    ConstU64(u64),
-    CalldataLoad(Box<SymExpr>),
-    CalldataSize,
-    Caller,
-    CallValue,
-    Origin,
-    Address,
-    Timestamp,
-    BlockNumber,
-    ChainId,
-    SLoad(Box<SymExpr>),
-    TLoad(Box<SymExpr>),
-    MLoad(Box<SymExpr>),
-    Keccak256 {
-        offset: Box<SymExpr>,
-        size: Box<SymExpr>,
-    },
-    MappingSlot {
-        base_slot: u64,
-        key: Box<SymExpr>,
-    },
-    BinOp {
-        op: &'static str,
-        lhs: Box<SymExpr>,
-        rhs: Box<SymExpr>,
-    },
-    UnaryOp {
-        op: &'static str,
-        arg: Box<SymExpr>,
-    },
-    StackInput(usize),
-    Unknown(String),
-}
-
-impl SymExpr {
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            SymExpr::ConstU64(v) => Some(*v),
-            _ => None,
-        }
-    }
-
-    pub fn format_short(&self) -> String {
-        match self {
-            SymExpr::ConstU64(v) => format!("0x{v:x}"),
-            SymExpr::Const(h) => h.clone(),
-            SymExpr::CalldataLoad(off) => format!("calldata[{}]", off.format_short()),
-            SymExpr::CalldataSize => "calldatasize".to_string(),
-            SymExpr::Caller => "msg.sender".to_string(),
-            SymExpr::CallValue => "msg.value".to_string(),
-            SymExpr::Origin => "tx.origin".to_string(),
-            SymExpr::Address => "address(this)".to_string(),
-            SymExpr::Timestamp => "block.timestamp".to_string(),
-            SymExpr::BlockNumber => "block.number".to_string(),
-            SymExpr::ChainId => "block.chainid".to_string(),
-            SymExpr::SLoad(slot) => format!("sload({})", slot.format_short()),
-            SymExpr::TLoad(slot) => format!("tload({})", slot.format_short()),
-            SymExpr::MLoad(off) => format!("mload({})", off.format_short()),
-            SymExpr::Keccak256 { offset, size } => {
-                format!(
-                    "keccak256({}, {})",
-                    offset.format_short(),
-                    size.format_short()
-                )
-            }
-            SymExpr::MappingSlot { base_slot, key } => {
-                format!("mapping[slot=0x{base_slot:x}][{}]", key.format_short())
-            }
-            SymExpr::BinOp { op, lhs, rhs } => {
-                format!("({} {} {})", lhs.format_short(), op, rhs.format_short())
-            }
-            SymExpr::UnaryOp { op, arg } => format!("({op} {})", arg.format_short()),
-            SymExpr::StackInput(i) => format!("arg_stack_{i}"),
-            SymExpr::Unknown(s) => s.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageAccessKind {
-    Read,
-    Write,
-    ReadWrite,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageSlotSummary {
-    /// Hex representation of static slot (e.g. `0x0`) or `mapping(slot=0x2)`.
-    pub slot: String,
-    pub is_mapping: bool,
-    pub access: StorageAccessKind,
-}
+use storage::{StorageTracker, mapping_slot_from_memory};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SymbolicSummary {
@@ -113,20 +31,26 @@ pub struct SymbolicSummary {
     pub delegatecall_count: usize,
     pub create_count: usize,
     pub selfdestruct_count: usize,
+    /// 4-byte revert/custom-error selectors found feeding `REVERT`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revert_selectors: Vec<String>,
+    /// ERC-7201 namespaced storage base constants (`PUSH32 <slot>` feeding storage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub erc7201_slots: Vec<String>,
 }
 
 /// Run a per-block symbolic stack & scratch-memory lifter across all basic blocks
-/// to recover static storage slots, Solidity `keccak256(key || slot)` mappings,
-/// and calldata argument offsets.
+/// to recover static storage slots, Solidity/Vyper mapping layouts, ERC-7201
+/// namespaced storage bases, calldata argument offsets, and revert error selectors.
 pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> SymbolicSummary {
-    let mut slot_reads: BTreeSet<(String, bool)> = BTreeSet::new();
-    let mut slot_writes: BTreeSet<(String, bool)> = BTreeSet::new();
     let mut calldata_offsets: BTreeSet<u64> = BTreeSet::new();
     let mut external_call_count = 0usize;
     let mut staticcall_count = 0usize;
     let mut delegatecall_count = 0usize;
     let mut create_count = 0usize;
     let mut selfdestruct_count = 0usize;
+    let mut storage = StorageTracker::new();
+    let mut revert_errors = RevertSelectorTracker::new();
 
     for blk in cfg.blocks.values() {
         let mut stack: Vec<SymExpr> = Vec::with_capacity(32);
@@ -223,7 +147,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x43 => stack.push(SymExpr::BlockNumber),
                 0x46 => stack.push(SymExpr::ChainId),
 
-                // Scratch memory (0x00 / 0x20 used by Solidity for mapping keccak256(key || slot))
+                // Scratch memory (Solidity/Vyper mapping hashing and revert data)
                 0x52 => {
                     // MSTORE(offset, value)
                     let off = pop(&mut stack, &mut next_input);
@@ -247,19 +171,8 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x20 => {
                     let off = pop(&mut stack, &mut next_input);
                     let size = pop(&mut stack, &mut next_input);
-                    // Solidity mapping layout: MSTORE(0x00, key); MSTORE(0x20, base_slot); KECCAK256(0x00, 0x40)
-                    if off.as_u64() == Some(0)
-                        && size.as_u64() == Some(0x40)
-                        && let Some(base) = mem.get(&0x20).and_then(SymExpr::as_u64)
-                    {
-                        let key = mem
-                            .get(&0x00)
-                            .cloned()
-                            .unwrap_or_else(|| SymExpr::Unknown("key".into()));
-                        stack.push(SymExpr::MappingSlot {
-                            base_slot: base,
-                            key: Box::new(key),
-                        });
+                    if let Some(mapped) = mapping_slot_from_memory(&mem, &off, &size) {
+                        stack.push(mapped);
                     } else {
                         stack.push(SymExpr::Keccak256 {
                             offset: Box::new(off),
@@ -270,14 +183,14 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 // SLOAD(slot)
                 0x54 => {
                     let slot = pop(&mut stack, &mut next_input);
-                    record_slot(&slot, &mut slot_reads);
+                    storage.record_read(&slot);
                     stack.push(SymExpr::SLoad(Box::new(slot)));
                 }
                 // SSTORE(slot, value)
                 0x55 => {
                     let slot = pop(&mut stack, &mut next_input);
                     let _val = pop(&mut stack, &mut next_input);
-                    record_slot(&slot, &mut slot_writes);
+                    storage.record_write(&slot);
                 }
                 // TLOAD / TSTORE
                 0x5c => {
@@ -287,6 +200,12 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x5d => {
                     let _slot = pop(&mut stack, &mut next_input);
                     let _val = pop(&mut stack, &mut next_input);
+                }
+                // REVERT(offset, size)
+                0xfd => {
+                    let off = pop(&mut stack, &mut next_input);
+                    let size = pop(&mut stack, &mut next_input);
+                    revert_errors.record_revert(&mem, &off, &size);
                 }
                 // Calls / Creates / Selfdestruct
                 0xf1 => {
@@ -316,26 +235,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         }
     }
 
-    // Merge read/write sets into StorageSlotSummary
-    let mut merged: BTreeMap<(String, bool), StorageAccessKind> = BTreeMap::new();
-    for key in slot_reads {
-        merged.insert(key, StorageAccessKind::Read);
-    }
-    for key in slot_writes {
-        merged
-            .entry(key)
-            .and_modify(|k| *k = StorageAccessKind::ReadWrite)
-            .or_insert(StorageAccessKind::Write);
-    }
-
-    let storage_slots = merged
-        .into_iter()
-        .map(|((slot, is_mapping), access)| StorageSlotSummary {
-            slot,
-            is_mapping,
-            access,
-        })
-        .collect();
+    let (storage_slots, erc7201_slots) = storage.finish();
 
     SymbolicSummary {
         storage_slots,
@@ -345,54 +245,9 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         delegatecall_count,
         create_count,
         selfdestruct_count,
+        revert_selectors: revert_errors.finish(),
+        erc7201_slots,
     }
-}
-
-fn record_slot(expr: &SymExpr, target: &mut BTreeSet<(String, bool)>) {
-    match expr {
-        SymExpr::ConstU64(v) => {
-            target.insert((format!("0x{v:x}"), false));
-        }
-        SymExpr::Const(h) => {
-            target.insert((h.clone(), false));
-        }
-        SymExpr::MappingSlot { base_slot, .. } => {
-            target.insert((format!("0x{base_slot:x}"), true));
-        }
-        SymExpr::BinOp {
-            op: "ADD",
-            lhs,
-            rhs,
-        } => {
-            // Struct field inside mapping: `keccak256(key || base_slot) + field_offset`
-            if let SymExpr::MappingSlot { base_slot, .. } = lhs.as_ref() {
-                target.insert((format!("0x{base_slot:x}"), true));
-            } else if let SymExpr::MappingSlot { base_slot, .. } = rhs.as_ref() {
-                target.insert((format!("0x{base_slot:x}"), true));
-            }
-        }
-        _ => {}
-    }
-}
-
-fn fold_binop(op: u8, lhs: &SymExpr, rhs: &SymExpr) -> Option<SymExpr> {
-    let (SymExpr::ConstU64(a), SymExpr::ConstU64(b)) = (lhs, rhs) else {
-        return None;
-    };
-    let res = match op {
-        0x01 => a.wrapping_add(*b),
-        0x02 => a.wrapping_mul(*b),
-        0x03 => a.wrapping_sub(*b),
-        0x04 if *b != 0 => a / b,
-        0x06 if *b != 0 => a % b,
-        0x16 => a & b,
-        0x17 => a | b,
-        0x18 => a ^ b,
-        0x1b if *a < 64 => b.wrapping_shl(*a as u32),
-        0x1c if *a < 64 => b.wrapping_shr(*a as u32),
-        _ => return None,
-    };
-    Some(SymExpr::ConstU64(res))
 }
 
 fn apply_generic_stack(stack: &mut Vec<SymExpr>, next_input: &mut usize, insn: &Instruction) {
