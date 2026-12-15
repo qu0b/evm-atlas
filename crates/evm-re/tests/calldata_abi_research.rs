@@ -11,8 +11,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 const MAX_BLOCK_VISITS: usize = 4;
 const MAX_STEPS: usize = 4096;
+const MAX_QUEUE: usize = 2048;
 const MAX_STACK: usize = 256;
-const LOW_MASK_WIDTHS: [u16; 8] = [8, 16, 32, 64, 96, 128, 160, 256];
+/// Upper bound on inferred parameter positions so an adversarial aligned
+/// `CALLDATALOAD` offset or huge `CALLDATASIZE` guard can never allocate a
+/// multi-gigabyte parameter vector.
+const MAX_INFERRED_ARGS: usize = 64;
 
 /// Minimal 256-bit unsigned integer (four big-endian `u64` limbs) used only by this prototype.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -177,8 +181,9 @@ impl ParamType {
         match self {
             ParamType::Uint(_) => 1,
             ParamType::Int(_) | ParamType::Bytes(_) => 2,
-            ParamType::Address | ParamType::Bool => 3,
-            ParamType::DynamicBytes | ParamType::DynamicUint256Array => 4,
+            ParamType::Bool => 3,
+            ParamType::Address => 4,
+            ParamType::DynamicBytes | ParamType::DynamicUint256Array => 5,
         }
     }
 }
@@ -192,19 +197,26 @@ struct ArgTypeState {
 
 impl ArgTypeState {
     fn refine(&mut self, ty: ParamType) {
-        match self.kind {
-            None => self.kind = Some(ty),
-            Some(current) if ty.specificity() > current.specificity() => self.kind = Some(ty),
-            Some(_) => {}
-        }
+        let Some(current) = self.kind else {
+            self.kind = Some(ty);
+            return;
+        };
+        let chosen = match (current, ty) {
+            (ParamType::Uint(a), ParamType::Uint(b)) => ParamType::Uint(a.min(b)),
+            (ParamType::Int(a), ParamType::Int(b)) => ParamType::Int(a.min(b)),
+            (ParamType::Bytes(a), ParamType::Bytes(b)) => ParamType::Bytes(a.min(b)),
+            (current, new) if new.specificity() > current.specificity() => new,
+            (current, _) => current,
+        };
+        self.kind = Some(chosen);
     }
 
     fn resolve(&self) -> String {
-        if self.dynamic_bytes {
-            return ParamType::DynamicBytes.canonical();
-        }
         if self.dynamic_array {
             return ParamType::DynamicUint256Array.canonical();
+        }
+        if self.dynamic_bytes {
+            return ParamType::DynamicBytes.canonical();
         }
         self.kind
             .map(ParamType::canonical)
@@ -220,25 +232,59 @@ struct InferenceEvidence {
 
 impl InferenceEvidence {
     fn touch(&mut self, idx: usize) {
-        self.args.entry(idx).or_default();
+        if idx < MAX_INFERRED_ARGS {
+            self.args.entry(idx).or_default();
+        }
     }
 
     fn refine(&mut self, idx: usize, ty: ParamType) {
-        self.args.entry(idx).or_default().refine(ty);
+        if idx < MAX_INFERRED_ARGS {
+            self.args.entry(idx).or_default().refine(ty);
+        }
+    }
+
+    fn refine_from_mask(&mut self, idx: usize, mask: U256) {
+        if idx >= MAX_INFERRED_ARGS || mask == U256::ZERO || mask == U256::MAX {
+            return;
+        }
+        if mask == U256::ONE {
+            self.refine(idx, ParamType::Bool);
+            return;
+        }
+        if let Some(width) = (8..=248)
+            .step_by(8)
+            .find(|&width| mask == U256::low_bits_mask(width))
+        {
+            if width == 160 {
+                self.refine(idx, ParamType::Address);
+            } else {
+                self.refine(idx, ParamType::Uint(width as u16));
+            }
+            return;
+        }
+        if let Some(nbytes) = (1usize..32).find(|&nbytes| mask == U256::high_bytes_mask(nbytes)) {
+            self.refine(idx, ParamType::Bytes(nbytes as u16));
+        }
     }
 
     fn mark_dynamic_bytes(&mut self, idx: usize) {
-        self.args.entry(idx).or_default().dynamic_bytes = true;
+        if idx < MAX_INFERRED_ARGS {
+            self.args.entry(idx).or_default().dynamic_bytes = true;
+        }
     }
 
     fn mark_dynamic_array(&mut self, idx: usize) {
-        self.args.entry(idx).or_default().dynamic_array = true;
+        if idx < MAX_INFERRED_ARGS {
+            self.args.entry(idx).or_default().dynamic_array = true;
+        }
     }
 
     fn record_min_total_calldata(&mut self, total_bytes: u64) {
         let payload = total_bytes.saturating_sub(4);
         let words = payload.saturating_add(31) / 32;
-        let args = usize::try_from(words).unwrap_or(usize::MAX);
+        let args = usize::try_from(words)
+            .unwrap_or(usize::MAX)
+            .min(MAX_INFERRED_ARGS);
         self.min_args = self.min_args.max(args);
     }
 
@@ -249,7 +295,7 @@ impl InferenceEvidence {
             .next_back()
             .map(|&idx| idx.saturating_add(1))
             .unwrap_or(0);
-        let arg_count = self.min_args.max(max_seen);
+        let arg_count = self.min_args.max(max_seen).min(MAX_INFERRED_ARGS);
         (0..arg_count)
             .map(|idx| {
                 self.args
@@ -281,8 +327,11 @@ enum AbsVal {
     CallDataWord { idx: usize, mask: Option<U256> },
     DynamicPtr { idx: usize, offset: u64 },
     DynamicLen { idx: usize },
+    DynamicArraySize { idx: usize },
+    DynamicElement { idx: usize },
     IsZero(Box<AbsVal>),
     ShiftLeft { shift: u64, inner: Box<AbsVal> },
+    ShiftRight { shift: u64, inner: Box<AbsVal> },
 }
 
 struct StepState<'a> {
@@ -336,15 +385,21 @@ impl StepState<'_> {
             0x35 => self.step_calldataload(),
             0x37 => self.step_calldatacopy(),
             0x01 => self.step_add(),
+            0x02 => self.step_mul(),
             0x03 => self.step_sub(),
+            0x05 => self.step_sdiv(),
+            0x07 => self.step_smod(),
+            0x0b => self.step_signextend(),
             0x10 => self.step_lt(),
             0x11 => self.step_gt(),
+            0x12 => self.step_slt(),
+            0x13 => self.step_sgt(),
             0x14 => self.step_eq(),
             0x15 => self.step_iszero(),
             0x16 => self.step_and(),
-            0x0b => self.step_signextend(),
             0x1b => self.step_shl(),
             0x1c => self.step_shr(),
+            0x1d => self.step_sar(),
             _ => {
                 for _ in 0..insn.opcode.inputs {
                     let _ = self.pop();
@@ -360,15 +415,17 @@ impl StepState<'_> {
         let offset = self.pop();
         let result = match offset {
             AbsVal::Const(value) => match value.to_u64() {
-                Some(off) if off >= 4 && (off - 4) % 32 == 0 => {
+                Some(off) if off >= 4 && (off - 4).is_multiple_of(32) => {
                     match usize::try_from((off - 4) / 32) {
-                        Ok(idx) => {
+                        Ok(idx) if idx < MAX_INFERRED_ARGS => {
                             self.evidence.touch(idx);
                             AbsVal::CallDataWord { idx, mask: None }
                         }
-                        Err(_) => AbsVal::Unknown,
+                        _ => AbsVal::Unknown,
                     }
                 }
+                // Offsets below 4 address the selector/prefix, and unaligned
+                // offsets are never ABI head words.
                 _ => AbsVal::Unknown,
             },
             AbsVal::CallDataWord { idx, .. } => AbsVal::DynamicLen { idx },
@@ -377,8 +434,12 @@ impl StepState<'_> {
                     AbsVal::DynamicLen { idx }
                 } else {
                     self.evidence.mark_dynamic_array(idx);
-                    AbsVal::Unknown
+                    AbsVal::DynamicElement { idx }
                 }
+            }
+            AbsVal::DynamicElement { idx } => {
+                self.evidence.mark_dynamic_array(idx);
+                AbsVal::Unknown
             }
             _ => AbsVal::Unknown,
         };
@@ -386,16 +447,22 @@ impl StepState<'_> {
     }
 
     fn step_calldatacopy(&mut self) {
-        let dest = self.pop();
+        let _dest = self.pop();
         let offset = self.pop();
         let size = self.pop();
-        for value in [&dest, &offset, &size] {
-            if let AbsVal::DynamicPtr { idx, .. } | AbsVal::DynamicLen { idx } = value {
+        // A scaled length (`len * 32`) is array-copy evidence, not bytes evidence.
+        if let AbsVal::DynamicArraySize { idx } = &size {
+            self.evidence.mark_dynamic_array(*idx);
+            return;
+        }
+        match &offset {
+            AbsVal::DynamicPtr { idx, offset } if *offset >= 32 => {
                 self.evidence.mark_dynamic_bytes(*idx);
             }
-        }
-        if let AbsVal::CallDataWord { idx, .. } = &offset {
-            self.evidence.mark_dynamic_bytes(*idx);
+            AbsVal::CallDataWord { idx, .. } | AbsVal::DynamicElement { idx } => {
+                self.evidence.mark_dynamic_bytes(*idx);
+            }
+            _ => {}
         }
     }
 
@@ -418,6 +485,21 @@ impl StepState<'_> {
                 },
                 None => AbsVal::Unknown,
             },
+            (AbsVal::DynamicPtr { idx, offset }, AbsVal::Unknown)
+            | (AbsVal::Unknown, AbsVal::DynamicPtr { idx, offset }) => {
+                if offset >= 32 {
+                    AbsVal::DynamicElement { idx }
+                } else {
+                    AbsVal::Unknown
+                }
+            }
+            (AbsVal::DynamicElement { idx }, AbsVal::Const(c))
+            | (AbsVal::Const(c), AbsVal::DynamicElement { idx }) => match c.to_u64() {
+                Some(_) => AbsVal::DynamicElement { idx },
+                None => AbsVal::Unknown,
+            },
+            (AbsVal::DynamicElement { idx }, AbsVal::Unknown)
+            | (AbsVal::Unknown, AbsVal::DynamicElement { idx }) => AbsVal::DynamicElement { idx },
             (AbsVal::CallDataRemaining(k), AbsVal::Const(c))
             | (AbsVal::Const(c), AbsVal::CallDataRemaining(k)) => match c.to_u64() {
                 Some(extra) if extra <= k => AbsVal::CallDataRemaining(k - extra),
@@ -428,6 +510,51 @@ impl StepState<'_> {
         self.push(result);
     }
 
+    fn step_mul(&mut self) {
+        let a = self.pop();
+        let b = self.pop();
+        let result = match (&a, &b) {
+            (AbsVal::DynamicLen { idx }, AbsVal::Const(c))
+            | (AbsVal::Const(c), AbsVal::DynamicLen { idx })
+                if c.to_u64() == Some(32) =>
+            {
+                self.evidence.mark_dynamic_array(*idx);
+                AbsVal::DynamicArraySize { idx: *idx }
+            }
+            _ => AbsVal::Unknown,
+        };
+        self.push(result);
+    }
+
+    fn step_sdiv(&mut self) {
+        let a = self.pop();
+        let b = self.pop();
+        self.refine_signed_word(&a);
+        self.refine_signed_word(&b);
+        self.push(AbsVal::Unknown);
+    }
+
+    fn step_smod(&mut self) {
+        let a = self.pop();
+        let b = self.pop();
+        self.refine_signed_word(&a);
+        self.refine_signed_word(&b);
+        self.push(AbsVal::Unknown);
+    }
+
+    fn step_sar(&mut self) {
+        let _shift = self.pop();
+        let value = self.pop();
+        self.refine_signed_word(&value);
+        self.push(AbsVal::Unknown);
+    }
+
+    fn refine_signed_word(&mut self, value: &AbsVal) {
+        if let AbsVal::CallDataWord { idx, .. } = value {
+            self.evidence.refine(*idx, ParamType::Int(256));
+        }
+    }
+
     fn step_sub(&mut self) {
         let a = self.pop();
         let b = self.pop();
@@ -436,6 +563,10 @@ impl StepState<'_> {
             (AbsVal::CallDataSize, AbsVal::Const(c)) => match c.to_u64() {
                 Some(k) => AbsVal::CallDataRemaining(k),
                 None => AbsVal::Unknown,
+            },
+            (AbsVal::CallDataRemaining(k), AbsVal::Const(c)) => match c.to_u64() {
+                Some(extra) if extra <= k => AbsVal::CallDataRemaining(k - extra),
+                _ => AbsVal::Unknown,
             },
             _ => AbsVal::Unknown,
         };
@@ -449,9 +580,21 @@ impl StepState<'_> {
             (AbsVal::Const(x), AbsVal::Const(y)) => {
                 self.push(bool_const(*x < *y));
             }
+            // `1 < x` is the unsigned `x > 1` bool validation guard.
+            (AbsVal::Const(one), AbsVal::CallDataWord { idx, .. }) if *one == U256::ONE => {
+                self.evidence.refine(*idx, ParamType::Bool);
+                self.push(AbsVal::Unknown);
+            }
+            // `x < 2` constrains an ABI bool to {0, 1}.
+            (AbsVal::CallDataWord { idx, .. }, AbsVal::Const(limit))
+                if limit.to_u64() == Some(2) =>
+            {
+                self.evidence.refine(*idx, ParamType::Bool);
+                self.push(AbsVal::Unknown);
+            }
             _ => {
                 if let Some(offset) = calldatasize_offset(&a)
-                    && let AbsVal::Const(threshold) = b
+                    && let AbsVal::Const(threshold) = &b
                     && let Some(threshold) = threshold.to_u64()
                 {
                     self.evidence
@@ -474,13 +617,59 @@ impl StepState<'_> {
                 self.push(AbsVal::Unknown);
             }
             _ => {
-                if let AbsVal::Const(threshold) = a
+                if let AbsVal::Const(threshold) = &a
                     && let Some(offset) = calldatasize_offset(&b)
                     && let Some(threshold) = threshold.to_u64()
                 {
                     self.evidence
                         .record_min_total_calldata(threshold.saturating_add(offset));
                 }
+                self.push(AbsVal::Unknown);
+            }
+        }
+    }
+
+    fn step_slt(&mut self) {
+        let a = self.pop();
+        let b = self.pop();
+        match (&a, &b) {
+            (AbsVal::Const(x), AbsVal::Const(y)) => {
+                self.push(bool_const(signed_less(*x, *y)));
+            }
+            _ => {
+                // Honest calldata lengths are non-negative, so `slt` is also used
+                // by Solidity `--via-ir` for `calldatasize - 4` bounds checks.
+                if let Some(offset) = calldatasize_offset(&a)
+                    && let AbsVal::Const(threshold) = &b
+                    && let Some(threshold) = threshold.to_u64()
+                {
+                    self.evidence
+                        .record_min_total_calldata(threshold.saturating_add(offset));
+                }
+                self.refine_signed_word(&a);
+                self.refine_signed_word(&b);
+                self.push(AbsVal::Unknown);
+            }
+        }
+    }
+
+    fn step_sgt(&mut self) {
+        let a = self.pop();
+        let b = self.pop();
+        match (&a, &b) {
+            (AbsVal::Const(x), AbsVal::Const(y)) => {
+                self.push(bool_const(signed_less(*y, *x)));
+            }
+            _ => {
+                if let AbsVal::Const(threshold) = &a
+                    && let Some(offset) = calldatasize_offset(&b)
+                    && let Some(threshold) = threshold.to_u64()
+                {
+                    self.evidence
+                        .record_min_total_calldata(threshold.saturating_add(offset));
+                }
+                self.refine_signed_word(&a);
+                self.refine_signed_word(&b);
                 self.push(AbsVal::Unknown);
             }
         }
@@ -508,6 +697,16 @@ impl StepState<'_> {
                 }
                 self.push(AbsVal::Unknown);
             }
+            // Vyper validates addresses with `shr(160, word) == 0`.
+            (AbsVal::ShiftRight { shift, inner }, AbsVal::Const(c))
+            | (AbsVal::Const(c), AbsVal::ShiftRight { shift, inner })
+                if *shift == 160 && c.is_zero() =>
+            {
+                if let AbsVal::CallDataWord { idx, .. } = inner.as_ref() {
+                    self.evidence.refine(*idx, ParamType::Address);
+                }
+                self.push(AbsVal::Unknown);
+            }
             _ => self.push(AbsVal::Unknown),
         }
     }
@@ -517,8 +716,17 @@ impl StepState<'_> {
         let result = match value {
             AbsVal::Const(c) => bool_const(c.is_zero()),
             AbsVal::IsZero(inner) => {
-                if let AbsVal::CallDataWord { idx, .. } = *inner {
+                if let AbsVal::CallDataWord { idx, mask } = *inner
+                    && (mask.is_none() || mask == Some(U256::ONE))
+                {
                     self.evidence.refine(idx, ParamType::Bool);
+                }
+                AbsVal::Unknown
+            }
+            // `iszero(shr(160, word))` is the Vyper address clamp.
+            AbsVal::ShiftRight { shift: 160, inner } => {
+                if let AbsVal::CallDataWord { idx, .. } = inner.as_ref() {
+                    self.evidence.refine(*idx, ParamType::Address);
                 }
                 AbsVal::Unknown
             }
@@ -547,26 +755,16 @@ impl StepState<'_> {
             Some(previous) => previous.and(mask),
             None => mask,
         };
-        if mask != U256::MAX {
-            if let Some(width) = LOW_MASK_WIDTHS
-                .iter()
-                .copied()
-                .find(|&width| mask == U256::low_bits_mask(width as usize))
-            {
-                if width == 160 {
-                    self.evidence.refine(idx, ParamType::Address);
-                } else {
-                    self.evidence.refine(idx, ParamType::Uint(width));
-                }
-            } else if let Some(nbytes) =
-                (1u16..32).find(|&nbytes| mask == U256::high_bytes_mask(nbytes as usize))
-            {
-                self.evidence.refine(idx, ParamType::Bytes(nbytes));
-            }
-        }
+        // Refine from the effective combined mask so repeated masks cannot
+        // widen an already-narrowed parameter (e.g. AND 0xffff then AND 0xff).
+        self.evidence.refine_from_mask(idx, combined);
         AbsVal::CallDataWord {
             idx,
-            mask: Some(combined),
+            mask: if combined == U256::MAX {
+                None
+            } else {
+                Some(combined)
+            },
         }
     }
 
@@ -602,7 +800,35 @@ impl StepState<'_> {
                     shift: bits,
                     inner: Box::new(val),
                 },
-                None => AbsVal::Unknown,
+                None => AbsVal::Const(U256::ZERO),
+            },
+            (
+                AbsVal::Const(shift),
+                AbsVal::ShiftRight {
+                    shift: inner_shift,
+                    inner,
+                },
+            ) => match shift.to_u64() {
+                Some(bits)
+                    if bits == inner_shift && bits > 0 && bits < 256 && bits.is_multiple_of(8) =>
+                {
+                    let nbytes = ((256 - bits) / 8) as u16;
+                    if let AbsVal::CallDataWord { idx, .. } = inner.as_ref() {
+                        self.evidence.refine(*idx, ParamType::Bytes(nbytes));
+                    }
+                    *inner
+                }
+                Some(bits) if bits >= 256 => AbsVal::Const(U256::ZERO),
+                _ => AbsVal::Unknown,
+            },
+            // `len << 5` is a uint256[] byte-size (`len * 32`), not bytes.
+            (AbsVal::Const(shift), AbsVal::DynamicLen { idx }) => match shift.to_u64() {
+                Some(5) => {
+                    self.evidence.mark_dynamic_array(idx);
+                    AbsVal::DynamicArraySize { idx }
+                }
+                Some(bits) if bits >= 256 => AbsVal::Const(U256::ZERO),
+                _ => AbsVal::Unknown,
             },
             _ => AbsVal::Unknown,
         };
@@ -624,28 +850,71 @@ impl StepState<'_> {
                     inner,
                 },
             ) if shift.to_u64() == Some(inner_shift) => {
-                if let AbsVal::CallDataWord { idx, .. } = inner.as_ref()
-                    && inner_shift <= 256
+                if inner_shift <= 256
+                    && let AbsVal::CallDataWord { idx, .. } = inner.as_ref()
                 {
                     let kept_bits = 256 - inner_shift as usize;
                     if kept_bits == 160 {
                         self.evidence.refine(*idx, ParamType::Address);
-                    } else if let Some(width) = LOW_MASK_WIDTHS
-                        .iter()
-                        .copied()
-                        .find(|&width| width as usize == kept_bits)
-                    {
-                        self.evidence.refine(*idx, ParamType::Uint(width));
+                    } else if kept_bits > 0 && kept_bits < 256 && kept_bits.is_multiple_of(8) {
+                        self.evidence
+                            .refine(*idx, ParamType::Uint(kept_bits as u16));
                     }
                 }
                 *inner
             }
             (AbsVal::Const(shift), val @ AbsVal::CallDataWord { idx, .. }) => {
-                if shift.to_u64() == Some(224) {
-                    self.evidence.refine(idx, ParamType::Bytes(4));
+                match shift.to_u64() {
+                    Some(0) => val,
+                    Some(bits) if bits >= 256 => AbsVal::Const(U256::ZERO),
+                    Some(bits) => {
+                        // `SHR(shift)` extracts the high `(256 - shift)` bits.
+                        if bits.is_multiple_of(8) {
+                            let nbytes = (256 - bits) / 8;
+                            if (1..=31).contains(&nbytes) {
+                                self.evidence.refine(idx, ParamType::Bytes(nbytes as u16));
+                            }
+                        }
+                        AbsVal::ShiftRight {
+                            shift: bits,
+                            inner: Box::new(val),
+                        }
+                    }
+                    None => AbsVal::Const(U256::ZERO),
                 }
-                val
             }
+            (
+                AbsVal::Const(shift),
+                AbsVal::ShiftRight {
+                    shift: inner_shift,
+                    inner,
+                },
+            ) => match shift.to_u64() {
+                Some(0) => AbsVal::ShiftRight {
+                    shift: inner_shift,
+                    inner,
+                },
+                Some(bits) => {
+                    let total = inner_shift.saturating_add(bits);
+                    if total >= 256 {
+                        AbsVal::Const(U256::ZERO)
+                    } else if let AbsVal::CallDataWord { idx, .. } = inner.as_ref() {
+                        if total.is_multiple_of(8) {
+                            let nbytes = (256 - total) / 8;
+                            if (1..=31).contains(&nbytes) {
+                                self.evidence.refine(*idx, ParamType::Bytes(nbytes as u16));
+                            }
+                        }
+                        AbsVal::ShiftRight {
+                            shift: total,
+                            inner: inner.clone(),
+                        }
+                    } else {
+                        AbsVal::Unknown
+                    }
+                }
+                None => AbsVal::Const(U256::ZERO),
+            },
             _ => AbsVal::Unknown,
         };
         self.push(result);
@@ -654,6 +923,16 @@ impl StepState<'_> {
 
 fn bool_const(value: bool) -> AbsVal {
     AbsVal::Const(if value { U256::ONE } else { U256::ZERO })
+}
+
+fn signed_less(a: U256, b: U256) -> bool {
+    let a_negative = a.0[0] & (1u64 << 63) != 0;
+    let b_negative = b.0[0] & (1u64 << 63) != 0;
+    if a_negative != b_negative {
+        a_negative
+    } else {
+        a < b
+    }
 }
 
 fn shift_to_usize(bits: u64) -> usize {
@@ -684,6 +963,8 @@ fn infer_function_params(
     let mut queue = VecDeque::new();
     queue.push_back((start_block_pc, start_insn_idx, Vec::new()));
     let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut scheduled: BTreeMap<usize, usize> = BTreeMap::new();
+    scheduled.insert(start_block_pc, 1);
     let mut steps = 0usize;
 
     while let Some((block_pc, start_idx, stack)) = queue.pop_front() {
@@ -713,8 +994,19 @@ fn infer_function_params(
             };
             state.step(insn);
         }
+        if queue.len() >= MAX_QUEUE {
+            continue;
+        }
         for edge in &block.edges {
+            if queue.len() >= MAX_QUEUE {
+                break;
+            }
             if let Some(target) = cfg.blocks.get(&edge.target_pc) {
+                let pending = scheduled.entry(edge.target_pc).or_insert(0);
+                if *pending >= MAX_BLOCK_VISITS {
+                    continue;
+                }
+                *pending += 1;
                 queue.push_back((edge.target_pc, target.insn_start, state.stack.clone()));
             }
         }
@@ -1254,4 +1546,346 @@ fn adversarial_inputs_are_safe_and_deterministic() {
         let missing = infer_function_params(&sample_insns, &sample_cfg, usize::MAX);
         assert!(missing.param_types.is_empty());
     }
+}
+
+#[test]
+fn multi_use_params_keep_most_specific_type() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 2, "revert");
+    // Arg 0 loaded unmasked for an event-like MSTORE, then masked as an address,
+    // then loaded unmasked again; the generic later load must not clobber it.
+    load_static_arg(&mut asm, 0x04);
+    asm.op(0x5f);
+    asm.op(0x52); // MSTORE
+    load_static_arg(&mut asm, 0x04);
+    push_low_mask(&mut asm, 160);
+    asm.op(0x16);
+    asm.op(0x50);
+    load_static_arg(&mut asm, 0x04);
+    asm.op(0x50);
+    // Arg 1 used as bytes4, then also loaded unmasked.
+    load_static_arg(&mut asm, 0x24);
+    push_high_bytes_mask(&mut asm, 4);
+    asm.op(0x16);
+    asm.op(0x50);
+    load_static_arg(&mut asm, 0x24);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["address", "bytes4"]);
+}
+
+#[test]
+fn bytes4_and_uint32_are_discriminated() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 4, "revert");
+    // High-bit mask selects the ABI bytes4 left-aligned value.
+    load_static_arg(&mut asm, 0x04);
+    push_high_bytes_mask(&mut asm, 4);
+    asm.op(0x16);
+    asm.op(0x50);
+    // Low-bit mask selects uint32.
+    load_static_arg(&mut asm, 0x24);
+    push_low_mask(&mut asm, 32);
+    asm.op(0x16);
+    asm.op(0x50);
+    // `SHL(224); SHR(224)` keeps the low 32 bits: uint32 cleanup.
+    load_static_arg(&mut asm, 0x44);
+    asm.push_u64(224);
+    asm.op(0x1b);
+    asm.push_u64(224);
+    asm.op(0x1c);
+    asm.op(0x50);
+    // A lone `SHR(224)` extracts the high 4 bytes: bytes4 selector/value form.
+    load_static_arg(&mut asm, 0x64);
+    asm.push_u64(224);
+    asm.op(0x1c);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(
+        inferred.param_types,
+        vec!["bytes4", "uint32", "uint32", "bytes4"]
+    );
+}
+
+#[test]
+fn signextend_narrows_signed_params_and_signed_ops_infer_int() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 3, "revert");
+    // Signed comparison first yields int256, then SIGNEXTEND narrows to int24.
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(0);
+    asm.op(0x12); // SLT
+    asm.op(0x50);
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(2);
+    asm.op(0x0b); // SIGNEXTEND 2 -> int24
+    asm.op(0x50);
+    // SIGNEXTEND byte 0 -> int8.
+    load_static_arg(&mut asm, 0x24);
+    asm.push_u64(0);
+    asm.op(0x0b);
+    asm.op(0x50);
+    // SDIV alone identifies a signed 256-bit parameter.
+    load_static_arg(&mut asm, 0x44);
+    asm.push_u64(1);
+    asm.op(0x05); // SDIV
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["int24", "int8", "int256"]);
+}
+
+#[test]
+fn vyper_shr160_address_clamp_is_recognized() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 2, "revert");
+    // assert iszero(shr(160, word))
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(160);
+    asm.op(0x1c);
+    asm.op(0x15);
+    asm.op(0x50);
+    // assert eq(shr(160, word), 0)
+    load_static_arg(&mut asm, 0x24);
+    asm.push_u64(160);
+    asm.op(0x1c);
+    asm.push_u64(0);
+    asm.op(0x14);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["address", "address"]);
+}
+
+#[test]
+fn via_ir_slt_guard_and_dynamic_bytes_decoding() {
+    let mut asm = Asm::new();
+    // SLT(CALLDATASIZE - 4, 64) bound check, as emitted by Solidity --via-ir.
+    asm.push_u64(64);
+    asm.push_u64(4);
+    asm.op(0x36);
+    asm.op(0x03);
+    asm.op(0x12);
+    asm.jumpi("revert");
+    load_static_arg(&mut asm, 0x04);
+    push_low_mask(&mut asm, 160);
+    asm.op(0x16);
+    asm.op(0x50);
+    load_static_arg(&mut asm, 0x24);
+    asm.push_u64(4);
+    asm.op(0x01);
+    asm.op(0x80);
+    asm.op(0x35);
+    asm.op(0x90);
+    asm.push_u64(0x20);
+    asm.op(0x01);
+    asm.op(0x5f);
+    asm.op(0x37);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["address", "bytes"]);
+}
+
+#[test]
+fn via_ir_slt_guard_and_dynamic_uint256_array_decoding() {
+    let mut asm = Asm::new();
+    asm.push_u64(32);
+    asm.push_u64(4);
+    asm.op(0x36);
+    asm.op(0x03);
+    asm.op(0x12);
+    asm.jumpi("revert");
+    // Array length at offset word + 4, byte size = len << 5, CALDATACOPY payload.
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(4);
+    asm.op(0x01);
+    asm.op(0x80);
+    asm.op(0x35);
+    asm.push_u64(5);
+    asm.op(0x1b);
+    asm.op(0x90);
+    asm.push_u64(0x20);
+    asm.op(0x01);
+    asm.op(0x5f);
+    asm.op(0x37);
+    // Loop-style element load at data pointer + unknown index.
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(4);
+    asm.op(0x01);
+    asm.push_u64(0x20);
+    asm.op(0x01);
+    asm.op(0x5f);
+    asm.op(0x54); // SLOAD -> Unknown index
+    asm.op(0x01);
+    asm.op(0x35);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["uint256[]"]);
+}
+
+#[test]
+fn multi_dynamic_head_words_infer_tuple_types() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 3, "revert");
+    load_static_arg(&mut asm, 0x04);
+    push_low_mask(&mut asm, 160);
+    asm.op(0x16);
+    asm.op(0x50);
+    // bytes at head word 1 (offset 0x24).
+    load_static_arg(&mut asm, 0x24);
+    asm.push_u64(4);
+    asm.op(0x01);
+    asm.op(0x80);
+    asm.op(0x35);
+    asm.op(0x90);
+    asm.push_u64(0x20);
+    asm.op(0x01);
+    asm.op(0x5f);
+    asm.op(0x37);
+    // uint256[] at head word 2 (offset 0x44).
+    load_static_arg(&mut asm, 0x44);
+    asm.push_u64(4);
+    asm.op(0x01);
+    asm.op(0x80);
+    asm.op(0x35);
+    asm.op(0x50);
+    asm.push_u64(0x20);
+    asm.op(0x01);
+    asm.op(0x35);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["address", "bytes", "uint256[]"]);
+}
+
+#[test]
+fn repeated_masks_narrow_to_smallest_width() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 2, "revert");
+    load_static_arg(&mut asm, 0x04);
+    push_low_mask(&mut asm, 16);
+    asm.op(0x16);
+    push_low_mask(&mut asm, 8);
+    asm.op(0x16);
+    asm.op(0x50);
+    load_static_arg(&mut asm, 0x24);
+    push_low_mask(&mut asm, 8);
+    asm.op(0x16);
+    push_low_mask(&mut asm, 16);
+    asm.op(0x16);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["uint8", "uint8"]);
+}
+
+#[test]
+fn bool_and_mask_and_lt_guard_are_recognized() {
+    let mut asm = Asm::new();
+    emit_calldata_guard(&mut asm, 2, "revert");
+    load_static_arg(&mut asm, 0x04);
+    asm.push_u64(1);
+    asm.op(0x16);
+    asm.op(0x50);
+    // LT(1, x) is equivalent to the GT(x, 1) revert guard.
+    load_static_arg(&mut asm, 0x24);
+    asm.push_u64(1);
+    asm.op(0x10);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["bool", "bool"]);
+}
+
+#[test]
+fn adversarial_huge_and_unaligned_calldataload_offsets_are_ignored() {
+    let mut asm = Asm::new();
+    // CALLDATALOAD(u256::MAX).
+    asm.push_word([0xff; 32]);
+    asm.op(0x35);
+    asm.op(0x50);
+    // A huge aligned offset would map to parameter index 1_000_000.
+    asm.push_u64(4 + 32 * 1_000_000);
+    asm.op(0x35);
+    asm.op(0x50);
+    // Selector/prefix reads (< 4) and unaligned reads must not create params.
+    for offset in [0u64, 1, 2, 3, 5, 33, 35] {
+        asm.push_u64(offset);
+        asm.op(0x35);
+        asm.op(0x50);
+    }
+    asm.op(0x00);
+    let inferred = infer_code(&asm.finish());
+    assert!(inferred.param_types.is_empty());
+}
+
+#[test]
+fn offset_36_without_offset_4_leaves_a_default_gap_argument() {
+    let mut asm = Asm::new();
+    load_static_arg(&mut asm, 0x24);
+    push_low_mask(&mut asm, 160);
+    asm.op(0x16);
+    asm.op(0x50);
+    asm.op(0x00);
+    let inferred = infer_code(&asm.finish());
+    assert_eq!(inferred.param_types, vec!["uint256", "address"]);
+}
+
+#[test]
+fn huge_calldatasize_guard_is_clamped_and_deterministic() {
+    let mut asm = Asm::new();
+    asm.push_u64(u64::MAX);
+    asm.op(0x36);
+    asm.op(0x10);
+    asm.jumpi("revert");
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    let code = asm.finish();
+    let first = infer_code(&code);
+    let second = infer_code(&code);
+    assert_eq!(first, second);
+    assert_eq!(first.param_types.len(), MAX_INFERRED_ARGS);
+}
+
+#[test]
+fn deep_diamond_24k_bytecode_is_bounded_and_deterministic() {
+    let mut asm = Asm::new();
+    for i in 0..64usize {
+        asm.push_u64(1);
+        asm.jumpi(&format!("true_{i}"));
+        load_static_arg(&mut asm, 0x04);
+        push_low_mask(&mut asm, 160);
+        asm.op(0x16);
+        asm.op(0x50);
+        asm.push_label(&format!("end_{i}"));
+        asm.op(0x56);
+        asm.jumpdest(&format!("true_{i}"));
+        load_static_arg(&mut asm, 0x24);
+        asm.op(0x50);
+        asm.jumpdest(&format!("end_{i}"));
+    }
+    while asm.code.len() < 24 * 1024 {
+        asm.op(0x5f);
+        asm.op(0x50);
+    }
+    asm.op(0x00);
+    let code = asm.finish();
+    assert!(code.len() >= 24 * 1024);
+    let (_, insns, cfg) = analyze_bytecode(&code);
+    let first = infer_function_params(&insns, &cfg, 0);
+    let second = infer_function_params(&insns, &cfg, 0);
+    assert_eq!(first, second);
+    assert!(first.param_types.len() <= MAX_INFERRED_ARGS);
 }
