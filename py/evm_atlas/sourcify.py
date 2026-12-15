@@ -21,34 +21,45 @@ from .rpc import ArchiveRpcClient
 
 SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields=all"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+MAX_RETRY_AFTER_SECONDS = 30.0
 _ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+
+
+def _is_executable_file(candidate: Path) -> bool:
+    try:
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    except OSError:
+        return False
 
 
 def find_rust_cli() -> Path:
     """Locate the `evm-atlas` binary in deterministic precedence order."""
-    env_bin = os.environ.get("EVM_ATLAS_BIN")
+    env_bin = os.environ.get("EVM_ATLAS_BIN", "").strip()
     if env_bin:
         candidate = Path(env_bin)
-        if candidate.exists():
+        if _is_executable_file(candidate):
             return candidate
 
-    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
     if cargo_target_dir:
         target_root = Path(cargo_target_dir)
         for profile in ("release", "debug"):
             candidate = target_root / profile / "evm-atlas"
-            if candidate.exists():
+            if _is_executable_file(candidate):
                 return candidate
 
     repo_root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
         candidate = repo_root / "target" / profile / "evm-atlas"
-        if candidate.exists():
+        if _is_executable_file(candidate):
             return candidate
 
     which_bin = shutil.which("evm-atlas")
     if which_bin:
-        return Path(which_bin)
+        candidate = Path(which_bin)
+        if _is_executable_file(candidate):
+            return candidate
 
     raise FileNotFoundError(
         "evm-atlas binary not found: checked EVM_ATLAS_BIN, CARGO_TARGET_DIR, "
@@ -66,16 +77,22 @@ def normalize_address(raw: str) -> str | None:
     return addr
 
 
+def _validate_chain_id(chain_id: int) -> int:
+    if isinstance(chain_id, bool) or not isinstance(chain_id, int) or chain_id <= 0:
+        raise ValueError(f"chain_id must be a positive integer, got {chain_id!r}")
+    return chain_id
+
+
 def _parse_retry_after(value: str | None) -> float | None:
-    if value is None:
+    if not isinstance(value, str):
         return None
     try:
         delay = float(value.strip())
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     if not math.isfinite(delay) or delay < 0:
         return None
-    return delay
+    return min(delay, MAX_RETRY_AFTER_SECONDS)
 
 
 def fetch_sourcify_contract(
@@ -87,6 +104,7 @@ def fetch_sourcify_contract(
     sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any] | None:
     """Fetch a Sourcify v2 contract payload with retries/backoff for transient failures."""
+    _validate_chain_id(chain_id)
     normalized = normalize_address(address)
     if normalized is None:
         return None
@@ -94,6 +112,8 @@ def fetch_sourcify_contract(
     url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized)
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     retries = max(0, max_retries)
+    if not math.isfinite(backoff_base) or backoff_base < 0:
+        backoff_base = 0.0
 
     for attempt in range(retries + 1):
         resp: httpx.Response | None = None
@@ -116,8 +136,22 @@ def fetch_sourcify_contract(
                 _parse_retry_after(resp.headers.get("Retry-After")) if resp is not None else None
             )
             delay = retry_after if retry_after is not None else backoff_base * (2**attempt)
-            sleeper(delay)
+            sleeper(max(0.0, delay))
     return None
+
+
+def _normalize_runtime_bytecode(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    body = raw[2:] if raw[:2].lower() == "0x" else raw
+    if body == "":
+        return "0x"
+    if len(body) % 2 != 0 or _HEX_RE.fullmatch(body) is None:
+        return None
+    return "0x" + body.lower()
 
 
 def extract_sourcify_record(
@@ -130,15 +164,17 @@ def extract_sourcify_record(
     runtime_hex: str | None = None
     runtime = data.get("runtimeBytecode")
     if isinstance(runtime, dict):
-        onchain = runtime.get("onchainBytecode")
-        recompiled = runtime.get("recompiledBytecode")
-        if isinstance(onchain, str) and onchain:
-            runtime_hex = onchain
-        elif isinstance(recompiled, str) and recompiled:
-            runtime_hex = recompiled
+        onchain = _normalize_runtime_bytecode(runtime.get("onchainBytecode"))
+        recompiled = _normalize_runtime_bytecode(runtime.get("recompiledBytecode"))
+        for candidate in (onchain, recompiled):
+            if candidate is not None and candidate != "0x":
+                runtime_hex = candidate
+                break
+        if runtime_hex is None and (onchain == "0x" or recompiled == "0x"):
+            runtime_hex = "0x"
 
     abi = data.get("abi")
-    if abi is None:
+    if not isinstance(abi, list):
         return runtime_hex, None
 
     comp = data.get("compilation")
@@ -152,13 +188,18 @@ def extract_sourcify_record(
         "storageLayout": data.get("storageLayout"),
         "compilerSettings": comp.get("compilerSettings"),
     }
+    try:
+        abi_json = json.dumps(abi)
+        sources_json = json.dumps(sources_payload)
+    except (TypeError, ValueError):
+        return runtime_hex, None
     ground_truth = {
         "source_provider": "sourcify_v2",
         "contract_name": comp.get("name"),
         "compiler": comp.get("compiler"),
         "compiler_version": comp.get("compilerVersion"),
-        "abi_json": json.dumps(abi),
-        "sources_json": json.dumps(sources_payload),
+        "abi_json": abi_json,
+        "sources_json": sources_json,
         "match_type": data.get("runtimeMatch") or data.get("match"),
     }
     return runtime_hex, ground_truth
@@ -175,11 +216,13 @@ def bootstrap_from_sourcify(
     """Fetch verified contracts from Sourcify v2, run Rust `evm-atlas` analysis,
     and store verified ABI/source/compiler metadata as ground truth in SQLite.
     """
+    _validate_chain_id(chain_id)
     cli_bin = find_rust_cli()
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     rows_to_ingest: list[dict[str, Any]] = []
     ground_truth_by_addr: dict[str, dict[str, Any]] = {}
+    seen_addresses: set[str] = set()
     stats = {"requested": len(addresses), "sourcify_found": 0, "ingested": 0, "skipped": 0}
 
     rpc: ArchiveRpcClient | None = None
@@ -199,7 +242,14 @@ def bootstrap_from_sourcify(
                 if addr is None:
                     stats["skipped"] += 1
                     continue
-                data = fetch_sourcify_contract(addr, http, chain_id=chain_id)
+                if addr in seen_addresses:
+                    stats["skipped"] += 1
+                    continue
+                seen_addresses.add(addr)
+                try:
+                    data = fetch_sourcify_contract(addr, http, chain_id=chain_id)
+                except httpx.HTTPError:
+                    data = None
                 runtime_hex: str | None = None
                 ground_truth: dict[str, Any] | None = None
 
@@ -237,12 +287,14 @@ def bootstrap_from_sourcify(
     if not rows_to_ingest:
         return stats
 
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tmp:
-        for row in rows_to_ingest:
-            tmp.write(json.dumps(row) + "\n")
-        tmp_path = Path(tmp.name)
-
+    tmp_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".jsonl", delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            for row in rows_to_ingest:
+                tmp.write(json.dumps(row) + "\n")
         subprocess.run(
             [
                 str(cli_bin),
@@ -257,7 +309,8 @@ def bootstrap_from_sourcify(
         )
         stats["ingested"] = len(rows_to_ingest)
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
     # Link verified_ground_truth rows by codehash resolved from addresses table
     conn = sqlite3.connect(db_path)
