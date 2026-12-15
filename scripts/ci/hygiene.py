@@ -36,10 +36,14 @@ BAD_SUFFIXES = (
 )
 BAD_NAMES = (".env",)
 POINTER_FILES = ("CLAUDE.md",)
-EMAIL_OK = re.compile(
-    r"^(?:\d+\+)?[a-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$"
-)
+EMAIL_OK = re.compile(r"^(?:\d+\+)?[a-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$")
 ALLOW = re.compile(r"hygiene:\s*allow\s+([a-z-]+)")
+TRAILER_LINE = re.compile(
+    r"(?i)^[ \t]*(?:co-authored-by|signed-off-by|reviewed-by|acked-by)[ \t]*:"
+)
+ANGLE_EMAIL = re.compile(r"<([^<>\s]+)>")
+THREAD_TRAILER = re.compile(r"(?i)^[ \t]*(?:[a-z0-9-]*-)?thread-id[ \t]*:[ \t]*\S")
+THREAD_URL = re.compile(r"(?i)\bhttps?://[^\s/]+/threads/[^\s)]+")
 WORD = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
 SALT = "evm-atlas-hygiene\0"
 
@@ -200,6 +204,14 @@ def scan_commits(root: Path, rng: str, deny: set[str], allowed: set[str]) -> lis
         emails = {author.lower(), committer.lower()}
         if any(not (EMAIL_OK.match(e) or e in allowed) for e in emails):
             out.append(f"commit {sha_[:12]}:0: hygiene/commit-email")
+        for n, line in enumerate(body.splitlines(), 1):
+            if TRAILER_LINE.match(line):
+                for email in ANGLE_EMAIL.findall(line):
+                    addr = email.lower()
+                    if not (EMAIL_OK.match(addr) or addr in allowed):
+                        out.append(f"commit {sha_[:12]}:{n}: hygiene/commit-email")
+            if THREAD_TRAILER.match(line) or THREAD_URL.search(line):
+                out.append(f"commit {sha_[:12]}:{n}: hygiene/commit-thread-id")
         out.extend(scan_text(f"commit {sha_[:12]} message", body, deny, allow_waivers=False))
     return out
 
