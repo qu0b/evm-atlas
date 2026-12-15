@@ -1,0 +1,3 @@
+# Salted SHA-256 digests of denylisted private identifiers (one 64-hex digest per line).
+# Never place plaintext identifiers in comments here.
+# Owners generate lines locally via: python3 scripts/ci/hygiene.py --hash-token <name>

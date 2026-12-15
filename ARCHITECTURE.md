@@ -85,3 +85,52 @@ This compares `evm-re` against Sourcify verified ground truth across all stored 
 2. **Pluggable LLM API Router (`py/evm_atlas/llm.py`):**
    - Provider-agnostic async client supporting **OpenAI-compatible APIs** (OpenAI, OpenRouter, DeepSeek, local vLLM), **Anthropic Messages API**, and **Google Gemini API** (`--provider openai|anthropic|gemini`, `EVM_ATLAS_LLM_URL`, `EVM_ATLAS_LLM_MODEL`, `EVM_ATLAS_LLM_API_KEY`).
    - Supports diagnosing `eval` misses into new deterministic Rust rules (`llm-diagnose`) and optional semantic naming/lifting passes (`llm-lift`).
+
+## Engine Pipeline & Schema Versioning
+
+- **Versioned `ContractAnalysis` envelope (`crates/evm-re/src/analysis/`):** Every serialized
+  analysis carries `analysis_version: u32` (v2; legacy v0.1 JSON without the field migrates from
+  v1), an `engine` stamp (`crate_version` + deterministic 16-hex `fingerprint` over pass/idiom
+  versions), `sections` (`BTreeMap<String, Section>` for Stage 3/4 extension passes), and
+  `diagnostics` (pass errors, exploration caps, and caught panics).
+- **Forward-only migrations:** Readers call `ContractAnalysis::from_json`; older JSON migrates
+  forward in memory, while newer JSON fails loudly with `SchemaError::TooNew`. Frozen samples per
+  version guard backward compatibility.
+- **Zero-touch registries (`crates/evm-re/build.rs`):** Directories named `passes` or `idioms`
+  under `crates/evm-re/src/` are scanned at compile time so new passes and compiler idioms add a
+  file without editing shared lists. See [`crates/evm-re/PASSES.md`](crates/evm-re/PASSES.md).
+
+## Engine Boundary (Rust ↔ Python CLI Contract v1)
+
+- **Single source of truth:** Rust (`crates/evm-re`, `crates/evm-store`, `crates/evm-eval`,
+  `crates/evm-atlas-cli`) owns `atlas.db` (all SQLite DDL, migrations, and queries) and all
+  deterministic analysis and ABI evaluation. Python (`py/evm_atlas`) owns external HTTP/RPC
+  orchestration and optional LLM passes, talking to Rust exclusively through `py/evm_atlas/engine.py`.
+- **Versioned NDJSON wire protocol (`contract_version = 1`):** Machine-mode CLI commands emit
+  UTF-8 NDJSON on `stdout` framed by a leading `header` record and trailing `summary` record
+  (truncated streams fail even on exit 0), with human logs on `stderr` and fixed exit codes
+  (`0` ok, `1` fatal, `2` usage, `3` item errors, `4` schema/version refusal).
+- **Drift prevention:** Wire DTOs in `crates/evm-atlas-cli/src/api/v1.rs` generate
+  `schemas/cli-v1.schema.json` via `schemars`, verified by both Rust tests and the CI `contract`
+  job (`EVM_ATLAS_REQUIRE_ENGINE=1`). Once Python migrates to `engine.py`, `sqlite3` and direct
+  `subprocess` imports are banned in `py/evm_atlas/` (except `engine.py`) via ruff `TID251`.
+
+## Data Boundary & Datasets
+
+- **In git (small, human-reviewable):** Source code, `crates/evm-re/tests/fixtures/*.toml`,
+  `corpus/idioms/<category>/<slug>.toml` (compiler idioms & failure patterns), the offline golden
+  eval corpus (`corpus/golden/`), generated wire schemas (`schemas/`), and dataset **manifests**
+  (`datasets/manifests/<dataset>/<release>.json`).
+- **Off git (bulk chain data):** Content-addressed, append-only `.ndjson.zst` segments (`bytecodes`,
+  `addresses`, `ground-truth` ABI/compiler metadata — never verified source code) hosted on GitHub
+  Releases or HTTPS mirrors. Manifests pin both compressed `sha256` (transport integrity) and
+  decompressed `content_sha256` (reproducibility across zstd versions); `dataset verify` checks both
+  hashes plus per-row `keccak256(code) == codehash`.
+- **In-git bytecode licensing policy:** Only (a) synthetic/hand-assembled bytecode, (b) bytecode
+  compiled from repo-owned MIT/Apache-2.0 source, or (c) mainnet bytecode whose verified source has
+  a permissive SPDX license (`MIT`, `Apache-2.0`, `BSD-*`, `CC0-1.0`, `Unlicense`) may be committed
+  to git. All other contracts are cited by `codehash` and live off-git.
+- **Local store scaling (`crates/evm-store`):** Batched `BEGIN IMMEDIATE` transactions
+  (`upsert_batch` with `prepare_cached`), in-batch and store-checked `codehash` deduplication
+  before analysis, blob-only keyset-paginated `reanalyze` (never parsing old `analysis_json`),
+  `PRAGMA user_version` migrations, and laptop-friendly defaults (`cache_size = -65536` / 64 MiB).

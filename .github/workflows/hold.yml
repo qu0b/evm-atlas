@@ -1,0 +1,22 @@
+name: Merge hold
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  hold:
+    name: Merge hold
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Refuse while labeled no-merge
+        if: contains(github.event.pull_request.labels.*.name, 'no-merge')
+        run: |
+          echo "::error::PR carries the 'no-merge' hold label. Remove the label to merge."
+          exit 1
+      - name: No hold
+        run: echo "No hold label present."

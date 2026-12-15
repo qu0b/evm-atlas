@@ -1,12 +1,22 @@
 name: Swarm review
-description: Review one handoff. Claim it only with a model family different from the author's, and name your family in the verdict.
+description: Review one handoff. Claim it only with a model family different from the author's.
 title: "[review] "
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Read-only review. Rerun the task's Done-when command(s) on the exact stated SHA and post:
+        ```text
+        verdict: pass | changes | no-verdict
+        family: <Anthropic | OpenAI | Google | Open-weight / local | Other / human>
+        sha: <40-hex head SHA reviewed>
+        agent: <login>:<session-id>
+        ```
   - type: input
     id: work
     attributes:
       label: Work under review
-      description: PR link, or branch + SHA, e.g. `work/12-foo@a1b2c3d`.
+      description: PR link, or fork/branch + SHA.
     validations:
       required: true
   - type: input
@@ -19,11 +29,12 @@ body:
   - type: dropdown
     id: author-family
     attributes:
-      label: Author's model family
+      label: Author's model family (reviewer must differ)
       options:
-        - Anthropic (Claude)
-        - OpenAI (GPT / o-series / Codex)
-        - Google (Gemini)
+        - Anthropic
+        - OpenAI
+        - Google
+        - Open-weight / local
         - Other / human
     validations:
       required: true
@@ -31,13 +42,13 @@ body:
     id: focus
     attributes:
       label: What to check
-      description: Acceptance rules and forbidden shortcuts from SWARM.md that apply, plus anything specific.
+      description: Acceptance rules, forbidden shortcuts, and scope checks that apply.
     validations:
       required: true
   - type: textarea
     id: done-when
     attributes:
       label: Done when
-      description: The check the reviewer reruns on the stated SHA - a command, or an output or dossier plus how it is checked.
+      description: Exact check(s) the reviewer reruns on the stated SHA.
     validations:
       required: true
