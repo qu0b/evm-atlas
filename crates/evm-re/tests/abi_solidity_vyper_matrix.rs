@@ -141,13 +141,44 @@ fn push_caller_mapping_slot(builder: &mut CodeBuilder, base_slot: u8) {
     builder.op(0x20); // KECCAK256(0x00, 0x40)
 }
 
-fn emit_log3(builder: &mut CodeBuilder, event_signature: &str) {
-    builder.op(0x5f); // topic2 (indexed)
-    builder.op(0x5f); // topic1 (indexed)
-    builder.push_bytes(&topic32(event_signature)); // topic0 (non-indexed)
+/// Write `keccak256(calldata[offset] || base_slot)` onto the stack.
+fn push_calldata_mapping_slot(builder: &mut CodeBuilder, offset: u8, base_slot: u8) {
+    builder.push1(offset);
+    builder.op(0x35); // CALLDATALOAD(key)
+    builder.op(0x5f);
+    builder.op(0x52); // MSTORE(0x00, key)
+    builder.push1(base_slot);
+    builder.push1(0x20);
+    builder.op(0x52); // MSTORE(0x20, base_slot)
+    builder.push1(0x40);
+    builder.op(0x5f);
+    builder.op(0x20); // KECCAK256(0x00, 0x40)
+}
+
+fn emit_log(builder: &mut CodeBuilder, arity: u8, event_signature: &str) {
+    assert!((1..=4).contains(&arity));
+    for _ in 1..arity {
+        builder.op(0x5f); // indexed topics (values are irrelevant to topic0 recovery)
+    }
+    builder.push_bytes(&topic32(event_signature)); // topic0
     builder.op(0x5f); // size
     builder.op(0x5f); // offset
-    builder.op(0xa3); // LOG3
+    builder.op(0xa0 + arity); // LOGn
+}
+
+fn emit_log3(builder: &mut CodeBuilder, event_signature: &str) {
+    emit_log(builder, 3, event_signature);
+}
+
+/// Shared internal CALLVALUE guard trampoline used by `--via-ir` style bodies: the caller
+/// pushes its continuation PC and the helper entry before `JUMP`, and the helper returns via a
+/// dynamic `JUMP` that RC-CFA resolves.
+fn start_shared_guard_body(builder: &mut CodeBuilder, name: &str) {
+    builder.label(&format!("{name}_entry"));
+    builder.push_label(&format!("{name}_ret"));
+    builder.push_label("check_value");
+    builder.op(0x56); // JUMP
+    builder.label(&format!("{name}_ret"));
 }
 
 fn solc_0_8_26_metadata() -> Vec<u8> {
@@ -251,6 +282,305 @@ fn build_erc20() -> Vec<u8> {
     let mut bytecode = b.finish();
     bytecode.extend_from_slice(&solc_0_8_26_metadata());
     bytecode
+}
+
+fn build_erc721() -> Vec<u8> {
+    let mut b = CodeBuilder::new();
+
+    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.push_label("revert");
+    b.op(0x57);
+
+    b.raw(&[0x5f, 0x35, 0x60, 0xe0, 0x1c]);
+    for (signature, body) in [
+        ("supportsInterface(bytes4)", "supports_interface"),
+        ("ownerOf(uint256)", "owner_of"),
+        ("transferFrom(address,address,uint256)", "transfer_from"),
+        ("setApprovalForAll(address,bool)", "set_approval_for_all"),
+    ] {
+        b.op(0x80);
+        b.push_bytes(&selector_bytes(signature));
+        b.op(0x14);
+        b.push_label(body);
+        b.op(0x57);
+    }
+    b.label("revert");
+    b.raw(&[0x5f, 0x5f, 0xfd]);
+
+    // supportsInterface(bytes4): pure (calldata-only boolean computation, no storage/state reads)
+    start_guarded_body(&mut b, "supports_interface");
+    b.raw(&[0x60, 0x04, 0x35]); // PUSH1 4 CALLDATALOAD
+    b.raw(&[0x60, 0x00, 0x52]); // MSTORE(0x00, interfaceId)
+    b.raw(&[0x60, 0x20, 0x60, 0x00, 0xf3]); // RETURN(0x00, 0x20)
+
+    // ownerOf(uint256): mapping base slot 2 read
+    start_guarded_body(&mut b, "owner_of");
+    push_calldata_mapping_slot(&mut b, 0x04, 0x02);
+    b.raw(&[0x54, 0x50, 0x00]); // SLOAD POP STOP
+
+    // transferFrom(address,address,uint256): mapping base slot 2 write + LOG4 Transfer
+    start_guarded_body(&mut b, "transfer_from");
+    b.push1(0x01);
+    push_calldata_mapping_slot(&mut b, 0x44, 0x02); // tokenId at calldata[4 + 64]
+    b.op(0x55); // SSTORE
+    emit_log(&mut b, 4, "Transfer(address,address,uint256)");
+    b.op(0x00);
+
+    // setApprovalForAll(address,bool): mapping base slot 3 write + LOG3 ApprovalForAll
+    start_guarded_body(&mut b, "set_approval_for_all");
+    b.push1(0x01);
+    push_caller_mapping_slot(&mut b, 0x03);
+    b.op(0x55); // SSTORE
+    emit_log(&mut b, 3, "ApprovalForAll(address,address,bool)");
+    b.op(0x00);
+
+    let mut bytecode = b.finish();
+    bytecode.extend_from_slice(&solc_0_8_26_metadata());
+    bytecode
+}
+
+fn build_erc4626_vault() -> Vec<u8> {
+    let mut b = CodeBuilder::new();
+
+    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.push_label("revert");
+    b.op(0x57);
+
+    b.raw(&[0x5f, 0x35, 0x60, 0xe0, 0x1c]);
+    for (signature, body) in [
+        ("asset()", "asset"),
+        ("totalAssets()", "total_assets"),
+        ("deposit(uint256,address)", "deposit"),
+        ("withdraw(uint256,address,address)", "withdraw"),
+    ] {
+        b.op(0x80);
+        b.push_bytes(&selector_bytes(signature));
+        b.op(0x14);
+        b.push_label(body);
+        b.op(0x57);
+    }
+    b.label("revert");
+    b.raw(&[0x5f, 0x5f, 0xfd]);
+
+    // asset(): static slot 0 read
+    start_guarded_body(&mut b, "asset");
+    b.raw(&[0x5f, 0x54, 0x50, 0x00]); // PUSH0 SLOAD POP STOP
+
+    // totalAssets(): static slot 1 read
+    start_guarded_body(&mut b, "total_assets");
+    b.raw(&[0x60, 0x01, 0x54, 0x50, 0x00]); // PUSH1 1 SLOAD POP STOP
+
+    // deposit(uint256,address): mapping base slot 2 write + totalAssets slot 1 write + LOG3 Deposit
+    start_guarded_body(&mut b, "deposit");
+    b.raw(&[0x60, 0x04, 0x35, 0x50]); // assets arg at calldata[4]
+    b.push1(0x01);
+    push_calldata_mapping_slot(&mut b, 0x24, 0x02); // receiver at calldata[36]
+    b.op(0x55); // SSTORE mapping slot 2
+    b.push1(0x01);
+    b.push1(0x01);
+    b.op(0x55); // SSTORE slot 1
+    emit_log(&mut b, 3, "Deposit(address,address,uint256,uint256)");
+    b.op(0x00);
+
+    // withdraw(uint256,address,address): mapping base slot 2 read/write + LOG4 Withdraw
+    start_guarded_body(&mut b, "withdraw");
+    b.raw(&[0x60, 0x04, 0x35, 0x50]); // assets arg at calldata[4]
+    push_calldata_mapping_slot(&mut b, 0x24, 0x02); // receiver at calldata[36]
+    b.raw(&[0x54, 0x50]); // SLOAD POP
+    b.push1(0x01);
+    push_calldata_mapping_slot(&mut b, 0x44, 0x02); // owner at calldata[68]
+    b.op(0x55); // SSTORE mapping slot 2
+    emit_log(
+        &mut b,
+        4,
+        "Withdraw(address,address,address,uint256,uint256)",
+    );
+    b.op(0x00);
+
+    let mut bytecode = b.finish();
+    bytecode.extend_from_slice(&solc_0_8_26_metadata());
+    bytecode
+}
+
+fn build_via_ir_binary_dispatch() -> Vec<u8> {
+    let mut b = CodeBuilder::new();
+
+    // CALLDATASIZE < 4 -> revert
+    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.push_label("revert");
+    b.op(0x57);
+
+    // SHR(0xe0) selector extraction + root GT pivot (< balanceOf -> lower, else upper).
+    b.raw(&[0x5f, 0x35, 0x60, 0xe0, 0x1c]);
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("balanceOf(address)"));
+    b.op(0x11); // GT
+    b.push_label("lower");
+    b.op(0x57);
+
+    // Upper half: LT pivot separates transfer (greater) from balanceOf (equal).
+    b.label("upper");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("balanceOf(address)"));
+    b.op(0x10); // LT
+    b.push_label("cmp_transfer");
+    b.op(0x57);
+
+    b.label("cmp_balance");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("balanceOf(address)"));
+    b.op(0x14);
+    b.push_label("balance_of_entry");
+    b.op(0x57);
+    b.push_label("revert");
+    b.op(0x56);
+
+    b.label("cmp_transfer");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("transfer(address,uint256)"));
+    b.op(0x14);
+    b.push_label("transfer_entry");
+    b.op(0x57);
+    b.push_label("revert");
+    b.op(0x56);
+
+    // Lower half: GT pivot separates approve (less) from totalSupply (equal).
+    b.label("lower");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("totalSupply()"));
+    b.op(0x11); // GT
+    b.push_label("cmp_approve");
+    b.op(0x57);
+
+    b.label("cmp_total_supply");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("totalSupply()"));
+    b.op(0x14);
+    b.push_label("total_supply_entry");
+    b.op(0x57);
+    b.push_label("revert");
+    b.op(0x56);
+
+    b.label("cmp_approve");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("approve(address,uint256)"));
+    b.op(0x14);
+    b.push_label("approve_entry");
+    b.op(0x57);
+    b.push_label("revert");
+    b.op(0x56);
+
+    b.label("revert");
+    b.raw(&[0x5f, 0x5f, 0xfd]);
+
+    // Shared internal CALLVALUE guard helper (callee returns via stack-passed continuation PC).
+    b.label("check_value");
+    b.op(0x34); // CALLVALUE
+    b.op(0x15); // ISZERO
+    b.push_label("check_value_ok");
+    b.op(0x57); // JUMPI
+    b.raw(&[0x5f, 0x5f, 0xfd]);
+    b.label("check_value_ok");
+    b.op(0x56); // JUMP (dynamic return)
+
+    // totalSupply(): SLOAD(0)
+    start_shared_guard_body(&mut b, "total_supply");
+    b.raw(&[0x5f, 0x54, 0x00]); // PUSH0 SLOAD STOP
+
+    // balanceOf(address): mapping base slot 2 read
+    start_shared_guard_body(&mut b, "balance_of");
+    push_calldata_mapping_slot(&mut b, 0x04, 0x02);
+    b.raw(&[0x54, 0x00]); // SLOAD STOP
+
+    // transfer(address,uint256): mapping base slot 2 write + LOG3 Transfer
+    start_shared_guard_body(&mut b, "transfer");
+    b.push1(0x01);
+    push_caller_mapping_slot(&mut b, 0x02);
+    b.op(0x55);
+    emit_log(&mut b, 3, "Transfer(address,address,uint256)");
+    b.op(0x00);
+
+    // approve(address,uint256): mapping base slot 3 write + LOG3 Approval
+    start_shared_guard_body(&mut b, "approve");
+    b.push1(0x01);
+    push_caller_mapping_slot(&mut b, 0x03);
+    b.op(0x55);
+    emit_log(&mut b, 3, "Approval(address,address,uint256)");
+    b.op(0x00);
+
+    b.finish()
+}
+
+fn build_mined_zero_xor_sub_dispatch() -> Vec<u8> {
+    let mut b = CodeBuilder::new();
+
+    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.push_label("revert");
+    b.op(0x57);
+
+    // Selector extraction + mined zero-selector (`0x00000000`) check in the same block.
+    b.raw(&[0x5f, 0x35, 0x60, 0xe0, 0x1c]);
+    b.op(0x80); // DUP1
+    b.op(0x15); // ISZERO
+    b.push_label("zero_body");
+    b.op(0x57);
+
+    // XOR + ISZERO equality idiom.
+    b.label("dispatch_xor");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("totalSupply()"));
+    b.op(0x18); // XOR
+    b.op(0x15); // ISZERO
+    b.push_label("total_supply_body");
+    b.op(0x57);
+
+    // SUB + ISZERO equality idiom.
+    b.label("dispatch_sub");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("balanceOf(address)"));
+    b.op(0x03); // SUB
+    b.op(0x15); // ISZERO
+    b.push_label("balance_body");
+    b.op(0x57);
+
+    // Non-inverted SUB: nonzero difference jumps to revert, equality falls through to body.
+    b.label("dispatch_noninv");
+    b.op(0x80);
+    b.push_bytes(&selector_bytes("approve(address,uint256)"));
+    b.op(0x03); // SUB
+    b.push_label("revert");
+    b.op(0x57);
+
+    // approve(address,uint256): fallthrough body from non-inverted SUB comparison.
+    start_guarded_body(&mut b, "approve_body");
+    b.push1(0x01);
+    push_caller_mapping_slot(&mut b, 0x03);
+    b.op(0x55);
+    emit_log(&mut b, 3, "Approval(address,address,uint256)");
+    b.op(0x00);
+
+    b.label("revert");
+    b.raw(&[0x5f, 0x5f, 0xfd]);
+
+    // Mined zero selector (`claim`): slot 0 write + LOG3 Transfer.
+    start_guarded_body(&mut b, "zero_body");
+    b.raw(&[0x60, 0x04, 0x35, 0x50]); // calldata arg at offset 4
+    b.push1(0x01); // value
+    b.push1(0x00); // slot 0
+    b.op(0x55); // SSTORE
+    emit_log(&mut b, 3, "Transfer(address,address,uint256)");
+    b.op(0x00);
+
+    // totalSupply(): slot 0 read
+    start_guarded_body(&mut b, "total_supply_body");
+    b.raw(&[0x5f, 0x54, 0x50, 0x00]); // PUSH0 SLOAD POP STOP
+
+    // balanceOf(address): mapping base slot 2 read
+    start_guarded_body(&mut b, "balance_body");
+    push_calldata_mapping_slot(&mut b, 0x04, 0x02);
+    b.raw(&[0x54, 0x50, 0x00]); // SLOAD POP STOP
+
+    b.finish()
 }
 
 fn build_ownable_pausable() -> Vec<u8> {
@@ -801,4 +1131,425 @@ fn signature_enriched_solidity_skeleton() {
     assert!(emitted.contains("event Approval(address,address,uint256);"));
     assert!(!emitted.contains("unresolved_"));
     assert!(!emitted.contains("UnknownEvent_"));
+}
+
+#[test]
+fn erc721_erc165_end_to_end_matrix() {
+    let bytecode = build_erc721();
+    let (analysis, _, _) = analyze_bytecode(&bytecode);
+
+    let metadata = analysis.metadata.as_ref().expect("solc metadata parsed");
+    assert_eq!(metadata.compiler.as_deref(), Some("solc"));
+    assert_eq!(metadata.compiler_version.as_deref(), Some("0.8.26"));
+
+    assert_eq!(selector_hex("supportsInterface(bytes4)"), "0x01ffc9a7");
+    assert_eq!(selector_hex("ownerOf(uint256)"), "0x6352211e");
+    assert_eq!(
+        selector_hex("transferFrom(address,address,uint256)"),
+        "0x23b872dd"
+    );
+    assert_eq!(
+        selector_hex("setApprovalForAll(address,bool)"),
+        "0xa22cb465"
+    );
+
+    assert_eq!(analysis.dispatch.functions.len(), 4);
+    let selectors: Vec<&str> = analysis
+        .dispatch
+        .functions
+        .iter()
+        .map(|f| f.selector.as_str())
+        .collect();
+    assert_eq!(
+        selectors,
+        vec![
+            "0x01ffc9a7", // supportsInterface(bytes4)
+            "0x23b872dd", // transferFrom(address,address,uint256)
+            "0x6352211e", // ownerOf(uint256)
+            "0xa22cb465", // setApprovalForAll(address,bool)
+        ]
+    );
+
+    assert_eq!(
+        find_function(&analysis, "0x01ffc9a7").mutability,
+        Mutability::Pure
+    );
+    assert_eq!(
+        find_function(&analysis, "0x6352211e").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0x23b872dd").mutability,
+        Mutability::Nonpayable
+    );
+    assert_eq!(
+        find_function(&analysis, "0xa22cb465").mutability,
+        Mutability::Nonpayable
+    );
+
+    // ERC-721 Transfer has three indexed params -> LOG4; ApprovalForAll -> LOG3.
+    let transfer_topic = keccak256_hex(b"Transfer(address,address,uint256)");
+    let approval_for_all_topic = keccak256_hex(b"ApprovalForAll(address,address,bool)");
+    assert_eq!(
+        transfer_topic,
+        "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    );
+    assert_eq!(
+        approval_for_all_topic,
+        "0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31"
+    );
+    assert_eq!(analysis.dispatch.events.len(), 2);
+    assert_eq!(find_event(&analysis, &transfer_topic).log_arity, 4);
+    assert_eq!(find_event(&analysis, &approval_for_all_topic).log_arity, 3);
+
+    // Owners mapping (slot 2) is read by ownerOf and written by transferFrom;
+    // operator approvals mapping (slot 3) is written by setApprovalForAll.
+    assert_eq!(analysis.symbolic.storage_slots.len(), 2);
+    let owners_slot = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x2")
+        .expect("owner mapping slot 2");
+    assert!(owners_slot.is_mapping);
+    assert_eq!(owners_slot.access, evm_re::ir::StorageAccessKind::ReadWrite);
+    let operator_slot = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x3")
+        .expect("operator approvals mapping slot 3");
+    assert!(operator_slot.is_mapping);
+    assert_eq!(operator_slot.access, evm_re::ir::StorageAccessKind::Write);
+
+    assert!(analysis.symbolic.calldata_offsets.contains(&4));
+    assert!(analysis.symbolic.calldata_offsets.contains(&68));
+    assert!(!analysis.dispatch.has_fallback_or_receive);
+
+    let skeleton = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    for selector in &selectors {
+        assert!(
+            skeleton.contains(selector),
+            "skeleton missing selector {selector}"
+        );
+    }
+    assert!(skeleton.contains(&transfer_topic));
+    assert!(skeleton.contains(&approval_for_all_topic));
+    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
+    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
+    assert!(skeleton.contains("compiler=solc version=0.8.26"));
+}
+
+#[test]
+fn erc4626_vault_end_to_end_matrix() {
+    let bytecode = build_erc4626_vault();
+    let (analysis, _, _) = analyze_bytecode(&bytecode);
+
+    let metadata = analysis.metadata.as_ref().expect("solc metadata parsed");
+    assert_eq!(metadata.compiler.as_deref(), Some("solc"));
+    assert_eq!(metadata.compiler_version.as_deref(), Some("0.8.26"));
+
+    assert_eq!(selector_hex("asset()"), "0x38d52e0f");
+    assert_eq!(selector_hex("totalAssets()"), "0x01e1d114");
+    assert_eq!(selector_hex("deposit(uint256,address)"), "0x6e553f65");
+    assert_eq!(
+        selector_hex("withdraw(uint256,address,address)"),
+        "0xb460af94"
+    );
+
+    assert_eq!(analysis.dispatch.functions.len(), 4);
+    let selectors: Vec<&str> = analysis
+        .dispatch
+        .functions
+        .iter()
+        .map(|f| f.selector.as_str())
+        .collect();
+    assert_eq!(
+        selectors,
+        vec![
+            "0x01e1d114", // totalAssets()
+            "0x38d52e0f", // asset()
+            "0x6e553f65", // deposit(uint256,address)
+            "0xb460af94", // withdraw(uint256,address,address)
+        ]
+    );
+
+    assert_eq!(
+        find_function(&analysis, "0x38d52e0f").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0x01e1d114").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0x6e553f65").mutability,
+        Mutability::Nonpayable
+    );
+    assert_eq!(
+        find_function(&analysis, "0xb460af94").mutability,
+        Mutability::Nonpayable
+    );
+
+    let deposit_topic = keccak256_hex(b"Deposit(address,address,uint256,uint256)");
+    let withdraw_topic = keccak256_hex(b"Withdraw(address,address,address,uint256,uint256)");
+    assert_eq!(
+        deposit_topic,
+        "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7"
+    );
+    assert_eq!(
+        withdraw_topic,
+        "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db"
+    );
+    assert_eq!(analysis.dispatch.events.len(), 2);
+    assert_eq!(find_event(&analysis, &deposit_topic).log_arity, 3);
+    assert_eq!(find_event(&analysis, &withdraw_topic).log_arity, 4);
+
+    // asset() slot 0 read, totalAssets() slot 1 read/write (deposit updates it),
+    // and share balances mapping slot 2 read/write across deposit/withdraw.
+    assert_eq!(analysis.symbolic.storage_slots.len(), 3);
+    let asset_slot = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x0")
+        .expect("asset slot 0");
+    assert!(!asset_slot.is_mapping);
+    assert_eq!(asset_slot.access, evm_re::ir::StorageAccessKind::Read);
+    let total_assets_slot = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x1")
+        .expect("totalAssets slot 1");
+    assert!(!total_assets_slot.is_mapping);
+    assert_eq!(
+        total_assets_slot.access,
+        evm_re::ir::StorageAccessKind::ReadWrite
+    );
+    let shares_slot = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x2")
+        .expect("shares mapping slot 2");
+    assert!(shares_slot.is_mapping);
+    assert_eq!(shares_slot.access, evm_re::ir::StorageAccessKind::ReadWrite);
+
+    for offset in [4u64, 36, 68] {
+        assert!(
+            analysis.symbolic.calldata_offsets.contains(&offset),
+            "missing calldata offset {offset}"
+        );
+    }
+    assert!(!analysis.dispatch.has_fallback_or_receive);
+
+    let skeleton = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    for selector in &selectors {
+        assert!(
+            skeleton.contains(selector),
+            "skeleton missing selector {selector}"
+        );
+    }
+    assert!(skeleton.contains(&deposit_topic));
+    assert!(skeleton.contains(&withdraw_topic));
+    assert!(skeleton.contains("slot_0; // 0x0 (read)"));
+    assert!(skeleton.contains("slot_1; // 0x1 (read/write)"));
+    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
+    assert!(skeleton.contains("compiler=solc version=0.8.26"));
+}
+
+#[test]
+fn via_ir_binary_dispatch_and_shared_callvalue_helper() {
+    let bytecode = build_via_ir_binary_dispatch();
+    let (analysis, _, _) = analyze_bytecode(&bytecode);
+
+    assert_eq!(analysis.dispatch.functions.len(), 4);
+    let selectors: Vec<&str> = analysis
+        .dispatch
+        .functions
+        .iter()
+        .map(|f| f.selector.as_str())
+        .collect();
+    assert_eq!(
+        selectors,
+        vec![
+            "0x095ea7b3", // approve(address,uint256)
+            "0x18160ddd", // totalSupply()
+            "0x70a08231", // balanceOf(address)
+            "0xa9059cbb", // transfer(address,uint256)
+        ]
+    );
+
+    // Every entrypoint reaches the shared CALLVALUE helper; its dynamic return JUMP is
+    // resolved by RC-CFA, so no function retains an unresolved dynamic jump.
+    for func in &analysis.dispatch.functions {
+        assert!(
+            func.has_nonpayable_guard,
+            "shared CALLVALUE helper guard missing for {}",
+            func.selector
+        );
+        assert!(
+            !func.has_dynamic_jumps,
+            "RC-CFA should resolve shared helper return for {}",
+            func.selector
+        );
+    }
+    assert!(
+        analysis.dispatch.resolved_dynamic_jump_blocks >= 1,
+        "RC-CFA should record resolved shared-helper return jump"
+    );
+    assert!(analysis.dispatch.cfa_states_explored > 0);
+
+    assert_eq!(
+        find_function(&analysis, "0x18160ddd").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0x70a08231").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0xa9059cbb").mutability,
+        Mutability::Nonpayable
+    );
+    assert_eq!(
+        find_function(&analysis, "0x095ea7b3").mutability,
+        Mutability::Nonpayable
+    );
+
+    let transfer_topic = keccak256_hex(b"Transfer(address,address,uint256)");
+    let approval_topic = keccak256_hex(b"Approval(address,address,uint256)");
+    assert_eq!(analysis.dispatch.events.len(), 2);
+    assert_eq!(find_event(&analysis, &transfer_topic).log_arity, 3);
+    assert_eq!(find_event(&analysis, &approval_topic).log_arity, 3);
+
+    assert_eq!(analysis.symbolic.storage_slots.len(), 3);
+    let slot0 = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x0")
+        .expect("totalSupply slot 0");
+    assert!(!slot0.is_mapping);
+    assert_eq!(slot0.access, evm_re::ir::StorageAccessKind::Read);
+    let balances = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x2")
+        .expect("balances mapping slot 2");
+    assert!(balances.is_mapping);
+    assert_eq!(balances.access, evm_re::ir::StorageAccessKind::ReadWrite);
+    let allowances = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x3")
+        .expect("allowances mapping slot 3");
+    assert!(allowances.is_mapping);
+    assert_eq!(allowances.access, evm_re::ir::StorageAccessKind::Write);
+
+    let skeleton = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    for selector in &selectors {
+        assert!(
+            skeleton.contains(selector),
+            "skeleton missing selector {selector}"
+        );
+    }
+    assert!(skeleton.contains(&transfer_topic));
+    assert!(skeleton.contains(&approval_topic));
+    assert!(skeleton.contains("slot_0; // 0x0 (read)"));
+    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
+    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
+}
+
+#[test]
+fn mined_zero_selector_and_xor_sub_dispatch_idioms() {
+    let bytecode = build_mined_zero_xor_sub_dispatch();
+    let (analysis, _, _) = analyze_bytecode(&bytecode);
+
+    assert_eq!(analysis.dispatch.functions.len(), 4);
+    let selectors: Vec<&str> = analysis
+        .dispatch
+        .functions
+        .iter()
+        .map(|f| f.selector.as_str())
+        .collect();
+    assert_eq!(
+        selectors,
+        vec![
+            "0x00000000", // mined zero selector
+            "0x095ea7b3", // approve(address,uint256) via non-inverted SUB
+            "0x18160ddd", // totalSupply() via XOR + ISZERO
+            "0x70a08231", // balanceOf(address) via SUB + ISZERO
+        ]
+    );
+
+    assert_eq!(
+        find_function(&analysis, "0x00000000").mutability,
+        Mutability::Nonpayable
+    );
+    assert_eq!(
+        find_function(&analysis, "0x095ea7b3").mutability,
+        Mutability::Nonpayable
+    );
+    assert_eq!(
+        find_function(&analysis, "0x18160ddd").mutability,
+        Mutability::View
+    );
+    assert_eq!(
+        find_function(&analysis, "0x70a08231").mutability,
+        Mutability::View
+    );
+
+    let transfer_topic = keccak256_hex(b"Transfer(address,address,uint256)");
+    let approval_topic = keccak256_hex(b"Approval(address,address,uint256)");
+    assert_eq!(analysis.dispatch.events.len(), 2);
+    assert_eq!(find_event(&analysis, &transfer_topic).log_arity, 3);
+    assert_eq!(find_event(&analysis, &approval_topic).log_arity, 3);
+
+    // Mined zero-selector claim writes slot 0; totalSupply reads it. balanceOf reads mapping
+    // slot 2; approve writes mapping slot 3.
+    assert_eq!(analysis.symbolic.storage_slots.len(), 3);
+    let slot0 = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x0")
+        .expect("claim/totalSupply slot 0");
+    assert!(!slot0.is_mapping);
+    assert_eq!(slot0.access, evm_re::ir::StorageAccessKind::ReadWrite);
+    let balances = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x2")
+        .expect("balances mapping slot 2");
+    assert!(balances.is_mapping);
+    assert_eq!(balances.access, evm_re::ir::StorageAccessKind::Read);
+    let allowances = analysis
+        .symbolic
+        .storage_slots
+        .iter()
+        .find(|s| s.slot == "0x3")
+        .expect("allowances mapping slot 3");
+    assert!(allowances.is_mapping);
+    assert_eq!(allowances.access, evm_re::ir::StorageAccessKind::Write);
+
+    assert!(analysis.symbolic.calldata_offsets.contains(&4));
+    assert!(!analysis.dispatch.has_fallback_or_receive);
+
+    let skeleton = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    for selector in &selectors {
+        assert!(
+            skeleton.contains(selector),
+            "skeleton missing selector {selector}"
+        );
+    }
+    assert!(skeleton.contains(&transfer_topic));
+    assert!(skeleton.contains(&approval_topic));
+    assert!(skeleton.contains("slot_0; // 0x0 (read/write)"));
+    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read)"));
+    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
 }
