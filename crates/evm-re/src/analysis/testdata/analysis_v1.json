@@ -1,0 +1,53 @@
+{
+  "codehash": "0x5ccb84bf57e6c368905521d2352f0120278bd05684ee7bb4a13eb274f0bec862",
+  "raw_len": 42,
+  "exec_len": 42,
+  "instruction_count": 32,
+  "block_count": 7,
+  "valid_jumpdest_count": 3,
+  "dynamic_jump_block_count": 0,
+  "metadata": null,
+  "proxy": {
+    "kind": "none",
+    "static_target": null,
+    "slots_to_probe": [],
+    "has_delegatecall": false
+  },
+  "dispatch": {
+    "functions": [
+      {
+        "selector": "0x18160ddd",
+        "entry_pc": 25,
+        "mutability": "view",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 3,
+        "has_dynamic_jumps": false
+      }
+    ],
+    "events": [],
+    "has_fallback_or_receive": false,
+    "dispatcher_blocks": [
+      0,
+      7,
+      22,
+      38
+    ],
+    "resolved_dynamic_jump_blocks": 0,
+    "cfa_states_explored": 8
+  },
+  "symbolic": {
+    "storage_slots": [
+      {
+        "slot": "0x0",
+        "is_mapping": false,
+        "access": "read"
+      }
+    ],
+    "calldata_offsets": [],
+    "external_call_count": 0,
+    "staticcall_count": 0,
+    "delegatecall_count": 0,
+    "create_count": 0,
+    "selfdestruct_count": 0
+  }
+}
