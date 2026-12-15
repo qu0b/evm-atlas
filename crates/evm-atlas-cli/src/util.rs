@@ -11,6 +11,9 @@ pub fn load_bytecode_arg(arg: &str) -> Result<Vec<u8>> {
             .context("failed to read bytecode from stdin")?;
         buf
     } else if let Some(path) = arg.strip_prefix('@') {
+        if path.is_empty() {
+            bail!("failed to read bytecode file: empty path after '@'");
+        }
         std::fs::read_to_string(path).with_context(|| format!("failed to read {path}"))?
     } else {
         arg.to_string()
@@ -53,8 +56,14 @@ pub fn parse_block_num(block: &str) -> Option<u64> {
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         u64::from_str_radix(hex_part, 16).ok()
     } else {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         trimmed.parse::<u64>().ok()
     }
 }
@@ -77,17 +86,38 @@ pub fn normalize_selector(input: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn temp_file(tag: &str, contents: &str) -> std::path::PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "evm-atlas-util-test-{tag}-{}-{id}.hex",
-            std::process::id()
-        ));
-        std::fs::write(&path, contents).unwrap();
-        path
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(tag: &str, contents: impl AsRef<[u8]>) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "evm-atlas-util-test-{tag}-{}-{id}.hex",
+                std::process::id()
+            ));
+            std::fs::write(&path, contents).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn arg(&self) -> String {
+            format!("@{}", self.path.display())
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     #[test]
@@ -98,30 +128,61 @@ mod tests {
         );
         assert_eq!(load_bytecode_arg("6080604052").unwrap().len(), 5);
 
-        let path = temp_file("ok", "0x60016000\n");
-        let arg = format!("@{}", path.display());
+        let file = TempFile::new("ok", "0x60016000\n");
         assert_eq!(
-            load_bytecode_arg(&arg).unwrap(),
+            load_bytecode_arg(&file.arg()).unwrap(),
             vec![0x60, 0x01, 0x60, 0x00]
         );
-        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn load_bytecode_arg_handles_empty_and_whitespace_only_inputs() {
+        for literal in ["", "0x", " \n\t  "] {
+            assert!(load_bytecode_arg(literal).unwrap().is_empty());
+        }
+        for contents in ["", "0x", " \n\t  "] {
+            let file = TempFile::new("empty", contents);
+            assert!(load_bytecode_arg(&file.arg()).unwrap().is_empty());
+        }
     }
 
     #[test]
     fn load_bytecode_arg_reports_missing_file_and_bad_hex() {
-        let missing = temp_file("missing", "");
-        std::fs::remove_file(&missing).unwrap();
-        let arg = format!("@{}", missing.display());
-        let err = load_bytecode_arg(&arg).unwrap_err();
+        let missing = TempFile::new("missing", "");
+        std::fs::remove_file(missing.path()).unwrap();
+        let err = load_bytecode_arg(&missing.arg()).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("failed to read"), "unexpected error: {msg}");
 
-        let err = load_bytecode_arg("0xnothex").unwrap_err();
-        let msg = format!("{err:#}");
+        for bad in ["0xnothex", "0x123", "12345", "0x60 0g", "0xé"] {
+            let err = load_bytecode_arg(bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("invalid hex bytecode"),
+                "input {bad:?} produced unexpected error: {msg}"
+            );
+        }
+
+        let odd_file = TempFile::new("odd", "0x123\n");
+        let msg = format!("{:#}", load_bytecode_arg(&odd_file.arg()).unwrap_err());
         assert!(
             msg.contains("invalid hex bytecode"),
             "unexpected error: {msg}"
         );
+
+        let empty_arg = format!("{:#}", load_bytecode_arg("@").unwrap_err());
+        assert!(
+            empty_arg.contains("empty path after '@'"),
+            "unexpected error: {empty_arg}"
+        );
+    }
+
+    #[test]
+    fn load_bytecode_arg_reports_invalid_utf8_file() {
+        let file = TempFile::new("invalid-utf8", [0xff, 0xfe, 0x80]);
+        let msg = format!("{:#}", load_bytecode_arg(&file.arg()).unwrap_err());
+        assert!(msg.contains("failed to read"), "unexpected error: {msg}");
+        assert!(msg.contains("UTF-8"), "unexpected error: {msg}");
     }
 
     #[test]
@@ -130,11 +191,24 @@ mod tests {
         assert_eq!(parse_block_num(" 42 \n"), Some(42));
         assert_eq!(parse_block_num("0x2a"), Some(42));
         assert_eq!(parse_block_num(" 0X2A\t"), Some(42));
+        assert_eq!(parse_block_num("0X0"), Some(0));
         assert_eq!(parse_block_num("0xffffffffffffffff"), Some(u64::MAX));
         assert_eq!(parse_block_num("0x"), None);
         assert_eq!(parse_block_num("0xzz"), None);
         assert_eq!(parse_block_num("-1"), None);
+        assert_eq!(parse_block_num("-0"), None);
+        assert_eq!(parse_block_num("0x-1"), None);
+        assert_eq!(parse_block_num("0x+1"), None);
+        assert_eq!(parse_block_num("+1"), None);
+        assert_eq!(parse_block_num("1_0"), None);
         assert_eq!(parse_block_num("   "), None);
+    }
+
+    #[test]
+    fn parse_block_num_rejects_overflow() {
+        assert_eq!(parse_block_num("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_block_num("18446744073709551616"), None);
+        assert_eq!(parse_block_num("0x10000000000000000"), None);
     }
 
     #[test]
@@ -143,6 +217,10 @@ mod tests {
         assert_eq!(normalize_selector("0xa9059cbb").unwrap(), "0xa9059cbb");
         assert_eq!(normalize_selector("0xA9059CBB").unwrap(), "0xa9059cbb");
         assert_eq!(normalize_selector(" \t0XDeadBeef\n").unwrap(), "0xdeadbeef");
+        assert_eq!(
+            normalize_selector("\u{00a0}00000000\u{2003}").unwrap(),
+            "0x00000000"
+        );
     }
 
     #[test]
@@ -150,11 +228,15 @@ mod tests {
         for bad in [
             "",
             "0x",
+            "abc",
             "0xa9059cb",
             "0xa9059cbb0",
             "0xzzzzzzzz",
             "a9059cbg",
             "0x a9059cbb",
+            "0x0xa9059cbb",
+            "éééé",
+            "1234567é",
         ] {
             let err = normalize_selector(bad).unwrap_err();
             let msg = format!("{err:#}");

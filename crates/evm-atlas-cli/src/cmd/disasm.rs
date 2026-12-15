@@ -36,14 +36,19 @@ pub fn run(args: Args) -> Result<()> {
         load_bytecode_arg(&bc)?
     } else {
         let store = AtlasStore::open(&args.db)?;
-        let stored = if let Some(addr) = args.address {
-            store.get_by_address(&addr)?
+        if let Some(addr) = args.address {
+            store
+                .get_by_address(&addr)?
+                .with_context(|| format!("contract not found in store for address {addr}"))?
+                .raw_bytecode
         } else if let Some(ch) = args.codehash {
-            store.get_by_codehash(&ch)?
+            store
+                .get_by_codehash(&ch)?
+                .with_context(|| format!("contract not found in store for codehash {ch}"))?
+                .raw_bytecode
         } else {
             bail!("provide bytecode, --address, or --codehash");
-        };
-        stored.context("contract not found in store")?.raw_bytecode
+        }
     };
     let (analysis, insns, cfg) = analyze_bytecode(&bytes);
     if let Some(meta) = &analysis.metadata {
@@ -100,5 +105,41 @@ pub fn run(args: Args) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailWriter {
+        kind: io::ErrorKind,
+    }
+
+    impl Write for FailWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.kind, "injected write failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_stops_cleanly_on_broken_pipe() {
+        let mut out = FailWriter {
+            kind: io::ErrorKind::BrokenPipe,
+        };
+        assert!(!write_line(&mut out, "0x0000: STOP").unwrap());
+    }
+
+    #[test]
+    fn write_line_propagates_other_write_errors() {
+        let mut out = FailWriter {
+            kind: io::ErrorKind::Other,
+        };
+        let err = write_line(&mut out, "0x0000: STOP").unwrap_err();
+        assert!(err.to_string().contains("injected write failure"));
     }
 }

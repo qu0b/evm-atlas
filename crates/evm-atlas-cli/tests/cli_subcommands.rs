@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -176,6 +176,103 @@ fn analyze_accepts_inline_file_and_stdin_bytecode() {
 }
 
 #[test]
+fn bytecode_input_edge_cases_are_handled_cleanly() {
+    let dir = TempDir::new("inputs");
+    let empty_file = dir.path().join("empty.hex");
+    std::fs::write(&empty_file, "").expect("write empty file");
+    let ws_file = dir.path().join("whitespace.hex");
+    std::fs::write(&ws_file, " \n\t\n").expect("write whitespace file");
+    let odd_file = dir.path().join("odd.hex");
+    std::fs::write(&odd_file, "0x123\n").expect("write odd file");
+    let bad_utf8_file = dir.path().join("invalid-utf8.hex");
+    std::fs::write(&bad_utf8_file, [0xff, 0xfe, 0x80]).expect("write invalid utf8 file");
+    let common_empty_arg = format!("@{}", empty_file.display());
+    let common_ws_arg = format!("@{}", ws_file.display());
+
+    let assert_empty_analysis = |output: &Output, context: &str| {
+        assert_success(output, context);
+        let json: Value =
+            serde_json::from_slice(&output.stdout).expect("empty analysis output is JSON");
+        assert_eq!(json["raw_len"].as_u64(), Some(0), "{context}");
+        assert_eq!(json["instruction_count"].as_u64(), Some(0), "{context}");
+    };
+
+    assert_empty_analysis(
+        &run_in(dir.path(), &["analyze", "0x"], None),
+        "analyze empty 0x literal",
+    );
+    assert_empty_analysis(
+        &run_in(dir.path(), &["analyze", &common_empty_arg], None),
+        "analyze empty @file",
+    );
+    assert_empty_analysis(
+        &run_in(dir.path(), &["analyze", &common_ws_arg], None),
+        "analyze whitespace-only @file",
+    );
+    assert_empty_analysis(
+        &run_in(dir.path(), &["analyze", "-"], Some(b"")),
+        "analyze empty stdin",
+    );
+    assert_empty_analysis(
+        &run_in(dir.path(), &["analyze", "-"], Some(b" \n\t")),
+        "analyze whitespace-only stdin",
+    );
+
+    for args in [
+        vec!["disasm", "0x"],
+        vec!["disasm", &common_empty_arg],
+        vec!["disasm", &common_ws_arg],
+    ] {
+        let output = run_in(dir.path(), &args, None);
+        assert_success(&output, &format!("disasm {args:?}"));
+        assert_eq!(stdout_str(&output), "", "disasm {args:?}");
+    }
+    let empty_stdin = run_in(dir.path(), &["disasm", "-"], Some(b""));
+    assert_success(&empty_stdin, "disasm empty stdin");
+    assert_eq!(stdout_str(&empty_stdin), "");
+
+    let odd_arg = format!("@{}", odd_file.display());
+    for (context, args) in [
+        ("analyze odd literal", vec!["analyze", "0x123"]),
+        ("disasm odd literal", vec!["disasm", "abc"]),
+        ("analyze odd @file", vec!["analyze", &odd_arg]),
+    ] {
+        let output = run_in(dir.path(), &args, None);
+        let stderr = assert_failure(&output, context);
+        assert!(
+            stderr.contains("invalid hex bytecode"),
+            "{context}: unexpected stderr: {stderr}"
+        );
+    }
+
+    let bad_utf8_arg = format!("@{}", bad_utf8_file.display());
+    let bad_utf8_file_out = run_in(dir.path(), &["analyze", &bad_utf8_arg], None);
+    let stderr = assert_failure(&bad_utf8_file_out, "analyze invalid utf8 @file");
+    assert!(
+        stderr.contains("failed to read"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(stderr.contains("UTF-8"), "unexpected stderr: {stderr}");
+
+    let bad_utf8_stdin = run_in(dir.path(), &["analyze", "-"], Some(&[0xff, 0xfe, 0x80]));
+    let stderr = assert_failure(&bad_utf8_stdin, "analyze invalid utf8 stdin");
+    assert!(
+        stderr.contains("failed to read bytecode from stdin"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(stderr.contains("UTF-8"), "unexpected stderr: {stderr}");
+
+    for args in [vec!["analyze", "@"], vec!["disasm", "@"]] {
+        let output = run_in(dir.path(), &args, None);
+        let stderr = assert_failure(&output, &format!("empty file arg {args:?}"));
+        assert!(
+            stderr.contains("empty path after '@'"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn disasm_supports_files_limits_blocks_and_metadata() {
     let dir = TempDir::new("disasm");
     let code = "0x60806040525b600000";
@@ -186,6 +283,7 @@ fn disasm_supports_files_limits_blocks_and_metadata() {
     assert!(inline_stdout.contains("0x0000: PUSH1 0x80"));
     assert!(inline_stdout.contains("0x0005: JUMPDEST"));
     assert_eq!(inline_stdout.lines().count(), 6);
+    assert!(stderr_str(&inline).is_empty());
 
     let limited = run_in(dir.path(), &["disasm", code, "--limit", "2"], None);
     assert_success(&limited, "disasm --limit");
@@ -212,6 +310,14 @@ fn disasm_supports_files_limits_blocks_and_metadata() {
     assert_success(&from_file, "disasm @file");
     assert_eq!(stdout_str(&from_file), inline_stdout);
 
+    let from_stdin = run_in(
+        dir.path(),
+        &["disasm", "-"],
+        Some(format!("{code}\n").as_bytes()),
+    );
+    assert_success(&from_stdin, "disasm stdin");
+    assert_eq!(stdout_str(&from_stdin), inline_stdout);
+
     let meta_hex = metadata_bytecode();
     let meta = run_in(dir.path(), &["disasm", &meta_hex], None);
     assert_success(&meta, "disasm metadata");
@@ -232,22 +338,98 @@ fn disasm_supports_files_limits_blocks_and_metadata() {
     assert_eq!(meta_stdout.lines().count(), 4);
     assert!(meta_stdout.contains("0x0005: STOP"));
     assert!(!meta_stdout.contains("a264697066"));
+    assert!(!meta_stdout.contains("stripped"));
+    assert!(!meta_stderr.contains("0x0005: STOP"));
 
     // Closing the reader early (like `| head -n 5`) must not panic or fail the process.
-    let big = format!("0x{}", "00".repeat(20_000));
-    let mut child = Command::new(bin())
-        .args(["disasm", &big])
-        .current_dir(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn evm-atlas for broken pipe");
-    drop(child.stdout.take());
-    let output = child
-        .wait_with_output()
-        .expect("wait for evm-atlas broken pipe");
-    assert_success(&output, "disasm broken pipe");
+    let big_file = dir.path().join("big.hex");
+    std::fs::write(&big_file, format!("0x{}\n", "00".repeat(20_000)))
+        .expect("write big bytecode file");
+    let big_arg = format!("@{}", big_file.display());
+    let run_with_closed_head = |extra_args: &[&str]| {
+        let mut args = vec!["disasm", big_arg.as_str()];
+        args.extend_from_slice(extra_args);
+        let mut child = Command::new(bin())
+            .args(&args)
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn evm-atlas for broken pipe");
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut head = Vec::new();
+        for _ in 0..5 {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).expect("read disasm line");
+            assert!(n > 0, "disasm exited before emitting 5 lines");
+            head.push(line);
+        }
+        drop(stdout);
+        let output = child
+            .wait_with_output()
+            .expect("wait for evm-atlas broken pipe");
+        assert_success(&output, "disasm broken pipe");
+        assert_eq!(head.len(), 5);
+        assert!(
+            stderr_str(&output).is_empty(),
+            "unexpected stderr: {}",
+            stderr_str(&output)
+        );
+    };
+    run_with_closed_head(&[]);
+    run_with_closed_head(&["--blocks"]);
+}
+
+#[test]
+fn disasm_edge_cases_for_limits_blocks_and_dynamic_jumps() {
+    let dir = TempDir::new("disasm-edge");
+    let code = "0x60806040525b600000";
+
+    let single = run_in(dir.path(), &["disasm", "00"], None);
+    assert_success(&single, "disasm single instruction");
+    assert_eq!(stdout_str(&single), "0x0000: STOP\n");
+    let single_blocks = run_in(dir.path(), &["disasm", "00", "--blocks"], None);
+    assert_success(&single_blocks, "disasm single instruction --blocks");
+    assert_eq!(
+        stdout_str(&single_blocks),
+        "; --- block 0x0000..0x0001 edges=[] ---\n0x0000: STOP\n"
+    );
+
+    for extra in [vec!["--limit", "0"], vec!["--blocks", "--limit", "0"]] {
+        let mut args = vec!["disasm", code];
+        args.extend_from_slice(&extra);
+        let output = run_in(dir.path(), &args, None);
+        assert_success(&output, &format!("disasm {extra:?}"));
+        assert_eq!(stdout_str(&output), "", "disasm {extra:?}");
+    }
+
+    let one = run_in(dir.path(), &["disasm", code, "--limit", "1"], None);
+    assert_success(&one, "disasm --limit 1");
+    assert_eq!(stdout_str(&one), "0x0000: PUSH1 0x80\n");
+    let one_blocks = run_in(
+        dir.path(),
+        &["disasm", code, "--blocks", "--limit", "1"],
+        None,
+    );
+    assert_success(&one_blocks, "disasm --blocks --limit 1");
+    assert_eq!(
+        stdout_str(&one_blocks),
+        "; --- block 0x0000..0x0005 edges=[0x0005:Fallthrough] ---\n0x0000: PUSH1 0x80\n"
+    );
+
+    let dynamic = "0x3556";
+    let dynamic_analysis = run_in(dir.path(), &["analyze", dynamic], None);
+    assert_success(&dynamic_analysis, "analyze dynamic jump");
+    let json: Value = serde_json::from_slice(&dynamic_analysis.stdout).expect("analysis JSON");
+    assert_eq!(json["dynamic_jump_block_count"].as_u64(), Some(1));
+
+    let dynamic_blocks = run_in(dir.path(), &["disasm", dynamic, "--blocks"], None);
+    assert_success(&dynamic_blocks, "disasm dynamic jump");
+    assert_eq!(
+        stdout_str(&dynamic_blocks),
+        "; --- block 0x0000..0x0002 edges=[] ---\n0x0000: CALLDATALOAD\n0x0001: JUMP\n"
+    );
 }
 
 #[test]
@@ -357,6 +539,44 @@ fn offline_store_round_trip() {
         );
     }
 
+    let zero_limit = run_in(
+        dir.path(),
+        &[
+            "query-selector",
+            "0x18160ddd",
+            "--db",
+            &db_str,
+            "--limit",
+            "0",
+        ],
+        None,
+    );
+    assert_success(&zero_limit, "query-selector --limit 0");
+    assert_eq!(stdout_str(&zero_limit), "");
+
+    let one_limit = run_in(
+        dir.path(),
+        &[
+            "query-selector",
+            "0x18160ddd",
+            "--db",
+            &db_str,
+            "--limit",
+            "1",
+        ],
+        None,
+    );
+    assert_success(&one_limit, "query-selector --limit 1");
+    assert_eq!(stdout_str(&one_limit).lines().count(), 1);
+
+    let unknown_selector = run_in(
+        dir.path(),
+        &["query-selector", "0xdeadbeef", "--db", &db_str],
+        None,
+    );
+    assert_success(&unknown_selector, "query-selector unknown selector");
+    assert_eq!(stdout_str(&unknown_selector), "");
+
     let inline_disasm = run_in(dir.path(), &["disasm", SAMPLE_SELECTOR_BYTECODE], None);
     assert_success(&inline_disasm, "disasm inline sample");
     assert!(!stdout_str(&inline_disasm).is_empty());
@@ -383,6 +603,41 @@ fn offline_store_round_trip() {
     assert_success(&by_codehash, "disasm --codehash");
     assert_eq!(stdout_str(&by_codehash), stdout_str(&inline_disasm));
 
+    let missing_address = run_in(
+        dir.path(),
+        &[
+            "disasm",
+            "--address",
+            "0x3333333333333333333333333333333333333333",
+            "--db",
+            &db_str,
+        ],
+        None,
+    );
+    let stderr = assert_failure(&missing_address, "disasm missing address");
+    assert!(
+        stderr.contains(
+            "contract not found in store for address 0x3333333333333333333333333333333333333333"
+        ),
+        "unexpected stderr: {stderr}"
+    );
+    let missing_codehash = run_in(
+        dir.path(),
+        &["disasm", "--codehash", "0xdeadbeef", "--db", &db_str],
+        None,
+    );
+    let stderr = assert_failure(&missing_codehash, "disasm missing codehash");
+    assert!(
+        stderr.contains("contract not found in store for codehash 0xdeadbeef"),
+        "unexpected stderr: {stderr}"
+    );
+    let no_source = run_in(dir.path(), &["disasm", "--db", &db_str], None);
+    let stderr = assert_failure(&no_source, "disasm without source");
+    assert!(
+        stderr.contains("provide bytecode, --address, or --codehash"),
+        "unexpected stderr: {stderr}"
+    );
+
     let emit = run_in(
         dir.path(),
         &["emit", "--codehash", &codehash, "--db", &db_str],
@@ -407,4 +662,44 @@ fn offline_store_round_trip() {
     assert_eq!(stats_after_json["unique_bytecodes"].as_u64(), Some(1));
     assert_eq!(stats_after_json["total_addresses"].as_u64(), Some(2));
     assert_eq!(stats_after_json["unique_selectors"].as_u64(), Some(1));
+}
+
+#[test]
+fn query_selector_handles_empty_db_and_malformed_input() {
+    let dir = TempDir::new("query-empty");
+    let db = dir.path().join("nested").join("atlas.db");
+    let db_str = db.to_str().expect("utf-8 db path");
+
+    for selector in ["0xa9059cbb", "a9059cbb", "0XA9059CBB"] {
+        let output = run_in(
+            dir.path(),
+            &["query-selector", selector, "--db", db_str],
+            None,
+        );
+        assert_success(&output, &format!("query-selector empty db {selector:?}"));
+        assert_eq!(stdout_str(&output), "");
+    }
+    assert!(db.exists(), "query-selector should open/create the store");
+
+    let bad_db = dir.path().join("bad-selector.db");
+    let bad_db_str = bad_db.to_str().expect("utf-8 db path");
+    for bad_selector in ["nothex", "0x1234", ""] {
+        let output = run_in(
+            dir.path(),
+            &["query-selector", bad_selector, "--db", bad_db_str],
+            None,
+        );
+        let stderr = assert_failure(
+            &output,
+            &format!("query-selector malformed {bad_selector:?}"),
+        );
+        assert!(
+            stderr.contains("invalid 4-byte selector"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+    assert!(
+        !bad_db.exists(),
+        "malformed selector must fail before opening the db"
+    );
 }
