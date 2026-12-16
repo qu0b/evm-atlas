@@ -1,6 +1,8 @@
 use evm_store::AtlasStore;
+use evm_store::dataset::PromotionSummary;
 use evm_store::progress::{
-    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SourcifyRef,
+    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SegmentManifestEntry,
+    SourcifyRef,
 };
 use evm_store::verify::{
     ImmutableRange, SubmissionBundle, VerificationReport, VerificationTier, keccak256_hex,
@@ -93,6 +95,7 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         optimizer_runs: Some(200),
         via_ir: false,
         sources: BTreeMap::from([("Token.sol".into(), "contract Token {}".into())]),
+        contract_name: Some("Token".into()),
         immutable_ranges: vec![],
         compiled_runtime_hex: target_hex.clone(),
         pass_name: Some("recompile".into()),
@@ -392,6 +395,266 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         .unwrap();
     assert!(show_db.status.success());
     assert!(String::from_utf8_lossy(&show_db.stdout).contains("(0/1)"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_submission_with_mock_solc_and_dataset_promote_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("mock_solc_promote");
+
+    // Target contract with a 20-byte immutable address at offset 6..26 (> 80B total exec len)
+    let mut target_exec = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x73];
+    target_exec.extend_from_slice(&[0xaa; 20]);
+    target_exec.extend_from_slice(&[0x50, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    target_exec.extend_from_slice(&[0x00; 64]);
+
+    let mut compiled_exec = target_exec.clone();
+    for b in &mut compiled_exec[6..26] {
+        *b = 0x00; // unpopulated immutable placeholder emitted by solc
+    }
+
+    let compiled_hex = hex::encode(&compiled_exec);
+    let target_hex = format!("0x{}", hex::encode(&target_exec));
+    let target_ch = keccak256_hex(&target_exec);
+
+    // Mock solc binary reading --standard-json from stdin and emitting deployedBytecode + immutableReferences
+    let fake_solc = root.join("fake-solc");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+assert "--standard-json" in sys.argv[1:]
+req = json.load(sys.stdin)
+sources = req.get("sources", {{}})
+if any("SYNTAX_ERROR" in v.get("content", "") for v in sources.values()):
+    print(json.dumps({{"errors": [{{"severity": "error", "formattedMessage": "ParserError: SYNTAX_ERROR"}}]}}))
+    sys.exit(0)
+print(json.dumps({{
+    "contracts": {{
+        "Vault.sol": {{
+            "Vault": {{
+                "evm": {{
+                    "deployedBytecode": {{
+                        "object": "{compiled_hex}",
+                        "immutableReferences": {{
+                            "42": [{{"start": 6, "length": 20}}]
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}))
+"#
+    );
+    fs::write(&fake_solc, script).unwrap();
+    let mut perms = fs::metadata(&fake_solc).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_solc, perms).unwrap();
+
+    // 1. Live --solc verification with empty compiled_runtime_hex and empty immutable_ranges
+    let bundle = SubmissionBundle {
+        schema_version: 1,
+        codehash: target_ch.clone(),
+        submitter: "alice".into(),
+        license: "MIT OR Apache-2.0".into(),
+        language: "solidity".into(),
+        compiler: "solc".into(),
+        compiler_version: "0.8.26".into(),
+        evm_version: Some("cancun".into()),
+        optimizer_runs: Some(200),
+        via_ir: false,
+        sources: BTreeMap::from([("Vault.sol".into(), "contract Vault {}".into())]),
+        contract_name: Some("Vault".into()),
+        immutable_ranges: vec![],
+        compiled_runtime_hex: String::new(),
+        pass_name: Some("solc-recompile".into()),
+        model: Some("model-z".into()),
+    };
+    let bundle_path = root.join("staging/bundles/vault.json");
+    fs::create_dir_all(bundle_path.parent().unwrap()).unwrap();
+    fs::write(&bundle_path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "verify-submission",
+            "--submission",
+            bundle_path.to_str().unwrap(),
+            "--bytecode",
+            &target_hex,
+            "--solc",
+            fake_solc.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: VerificationReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(rep.accepted);
+    assert_eq!(rep.tier, Some(VerificationTier::BytecodeExecMatch));
+    assert_eq!(rep.masked_bytes, 20);
+
+    // 2. Path traversal in source filename is rejected before invoking solc
+    let mut bad_path_bundle = bundle.clone();
+    bad_path_bundle.sources = BTreeMap::from([("../escape.sol".into(), "contract X {}".into())]);
+    let bad_path_file = root.join("bad_path.json");
+    fs::write(
+        &bad_path_file,
+        serde_json::to_vec_pretty(&bad_path_bundle).unwrap(),
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "verify-submission",
+            "--submission",
+            bad_path_file.to_str().unwrap(),
+            "--bytecode",
+            &target_hex,
+            "--solc",
+            fake_solc.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    // 3. Compiler error is rejected cleanly
+    let mut err_bundle = bundle;
+    err_bundle.sources = BTreeMap::from([("Vault.sol".into(), "SYNTAX_ERROR".into())]);
+    let err_file = root.join("staging/bundles/syntax_err.json");
+    fs::write(&err_file, serde_json::to_vec_pretty(&err_bundle).unwrap()).unwrap();
+
+    // 4. Populate local SQLite DB with target + a Sourcify contract, export segments via CLI,
+    //    verify segments, and run `evm-atlas dataset promote --solc` end-to-end!
+    let db_path = root.join("atlas.db");
+    let sourcify_code = [0x60, 0x42, 0x00];
+    {
+        let mut store = AtlasStore::open(&db_path).unwrap();
+        store
+            .upsert_bytecode(
+                &target_exec,
+                Some("0x1111111111111111111111111111111111111111"),
+                Some(21_000_000),
+                "xatu",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_bytecode(
+                &target_exec,
+                Some("0x1111111111111111111111111111111111111112"),
+                Some(21_000_001),
+                "xatu",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_bytecode(
+                &sourcify_code,
+                Some("0x2222222222222222222222222222222222222222"),
+                Some(21_000_002),
+                "xatu",
+                None,
+            )
+            .unwrap();
+    }
+
+    let staged_indexed = root.join("staging/indexed/xatu.ndjson.zst");
+    let out = Command::new(cli_bin())
+        .args([
+            "dataset",
+            "export-indexed",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--ref-kind",
+            "xatu",
+            "--out",
+            staged_indexed.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let idx_entry: SegmentManifestEntry = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(idx_entry.row_count, 3);
+    assert_eq!(idx_entry.unique_codehashes, 2);
+
+    let out = Command::new(cli_bin())
+        .args([
+            "dataset",
+            "verify-segment",
+            "--kind",
+            "indexed",
+            staged_indexed.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let verified_entry: SegmentManifestEntry = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(verified_entry.content_sha256, idx_entry.content_sha256);
+
+    let staged_sourcify = root.join("staging/sourcify-refs/s.ndjson.zst");
+    let out = Command::new(cli_bin())
+        .args([
+            "dataset",
+            "export-sourcify-refs",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--out",
+            staged_sourcify.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(cli_bin())
+        .args([
+            "dataset",
+            "promote",
+            "--staging",
+            root.join("staging").to_str().unwrap(),
+            "--segments",
+            root.join("segments").to_str().unwrap(),
+            "--index",
+            root.join("index").to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--solc",
+            fake_solc.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.staged_bundles_checked, 2);
+    assert_eq!(summary.bundles_accepted, 1);
+    assert_eq!(summary.bundles_rejected, 1);
+    assert_eq!(summary.progress.totals.unique_codehashes, 2);
+    assert_eq!(summary.progress.totals.total_addresses, 3);
+    assert_eq!(
+        summary.progress.tiers.bytecode_exec_match.unique_codehashes,
+        1
+    );
+    assert_eq!(summary.progress.tiers.bytecode_exec_match.addresses, 2);
+    assert_eq!(summary.progress.tiers.unresolved.unique_codehashes, 1);
+    assert_eq!(summary.progress.totals.address_coverage_pct, 66.6667);
 
     let _ = fs::remove_dir_all(&root);
 }

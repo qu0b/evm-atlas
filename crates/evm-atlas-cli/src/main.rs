@@ -36,6 +36,8 @@ enum Command {
     VerifySubmission(cmd::verify_submission::Args),
     /// Roll up or display overarching decompilation progress across indexed contracts.
     Progress(cmd::progress::Args),
+    /// Export, verify, and promote content-addressed dataset segments and staged submissions.
+    Dataset(cmd::dataset::Args),
 }
 
 fn main() -> Result<()> {
@@ -51,5 +53,6 @@ fn main() -> Result<()> {
         Command::QuerySelector(args) => cmd::query_selector::run(args),
         Command::VerifySubmission(args) => cmd::verify_submission::run(args),
         Command::Progress(args) => cmd::progress::run(args),
+        Command::Dataset(args) => cmd::dataset::run(args),
     }
 }

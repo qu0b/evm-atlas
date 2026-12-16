@@ -11,6 +11,9 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use tiny_keccak::{Hasher, Keccak};
 
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
@@ -99,9 +102,13 @@ pub struct SubmissionBundle {
     pub via_ir: bool,
     #[serde(default)]
     pub sources: BTreeMap<String, String>,
+    /// Optional target contract name when `sources` declares multiple contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_name: Option<String>,
     #[serde(default)]
     pub immutable_ranges: Vec<ImmutableRange>,
-    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex).
+    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with `--solc`).
+    #[serde(default)]
     pub compiled_runtime_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_name: Option<String>,
@@ -542,6 +549,251 @@ pub fn verify_submission_bundle(
         &compiled,
         &submission.immutable_ranges,
     ))
+}
+
+fn validate_source_path(name: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.split('/').any(|seg| seg == "..")
+    {
+        bail!("invalid source path {:?} in submission bundle", name);
+    }
+    Ok(())
+}
+
+/// Build a deterministic Solidity Standard JSON Input payload for `solc --standard-json`.
+pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<serde_json::Value> {
+    if !submission.language.eq_ignore_ascii_case("solidity") {
+        bail!(
+            "solc standard-json runner only supports language=\"solidity\" (got {:?})",
+            submission.language
+        );
+    }
+    if submission.sources.is_empty() {
+        bail!("submission bundle has empty `sources`; cannot compile with solc");
+    }
+
+    let mut sources_obj = serde_json::Map::new();
+    for (filename, content) in &submission.sources {
+        validate_source_path(filename)?;
+        sources_obj.insert(filename.clone(), serde_json::json!({ "content": content }));
+    }
+
+    let mut settings = serde_json::Map::new();
+    if let Some(runs) = submission.optimizer_runs {
+        settings.insert(
+            "optimizer".to_string(),
+            serde_json::json!({ "enabled": true, "runs": runs }),
+        );
+    } else {
+        settings.insert(
+            "optimizer".to_string(),
+            serde_json::json!({ "enabled": false }),
+        );
+    }
+    if let Some(evm_ver) = &submission.evm_version {
+        settings.insert(
+            "evmVersion".to_string(),
+            serde_json::Value::String(evm_ver.clone()),
+        );
+    }
+    if submission.via_ir {
+        settings.insert("viaIR".to_string(), serde_json::Value::Bool(true));
+    }
+    settings.insert(
+        "outputSelection".to_string(),
+        serde_json::json!({
+            "*": {
+                "*": [
+                    "evm.deployedBytecode.object",
+                    "evm.deployedBytecode.immutableReferences"
+                ]
+            }
+        }),
+    );
+
+    Ok(serde_json::json!({
+        "language": "Solidity",
+        "sources": sources_obj,
+        "settings": settings,
+    }))
+}
+
+/// Compile `submission.sources` deterministically via `solc_bin --standard-json` and extract
+/// `(compiled_runtime_bytes, compiler_immutable_ranges)`.
+pub fn compile_submission_with_solc(
+    submission: &SubmissionBundle,
+    solc_bin: &Path,
+) -> Result<(Vec<u8>, Vec<ImmutableRange>)> {
+    let std_json = build_solc_standard_json(submission)?;
+    let input_bytes = serde_json::to_vec(&std_json)?;
+
+    let mut child = Command::new(solc_bin)
+        .arg("--standard-json")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn solc binary {}", solc_bin.display()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&input_bytes)
+            .context("failed to write standard-json input to solc stdin")?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .context("failed while waiting for solc")?;
+    if !output.status.success() {
+        bail!(
+            "solc exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .context("failed to parse solc standard-json stdout")?;
+
+    if let Some(errors) = parsed.get("errors").and_then(|v| v.as_array()) {
+        let fatal: Vec<String> = errors
+            .iter()
+            .filter(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"))
+            .map(|e| {
+                e.get("formattedMessage")
+                    .or_else(|| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("compiler error")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        if !fatal.is_empty() {
+            bail!("solc compilation failed: {}", fatal.join("; "));
+        }
+    }
+
+    let contracts = parsed
+        .get("contracts")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow::anyhow!("solc output missing `contracts` object"))?;
+
+    let mut candidates: Vec<(String, String, Vec<ImmutableRange>)> = Vec::new();
+    for (_file, file_contracts) in contracts {
+        let Some(map) = file_contracts.as_object() else {
+            continue;
+        };
+        for (name, artifact) in map {
+            if let Some(want) = &submission.contract_name
+                && name != want
+            {
+                continue;
+            }
+            let Some(deployed) = artifact.get("evm").and_then(|e| e.get("deployedBytecode")) else {
+                continue;
+            };
+            let Some(obj_hex) = deployed.get("object").and_then(|o| o.as_str()) else {
+                continue;
+            };
+            let trimmed = obj_hex.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut imm_ranges = Vec::new();
+            if let Some(imm_map) = deployed
+                .get("immutableReferences")
+                .and_then(|m| m.as_object())
+            {
+                for (ast_id, arr) in imm_map {
+                    if let Some(items) = arr.as_array() {
+                        for item in items {
+                            if let (Some(off), Some(len)) = (
+                                item.get("start").and_then(|v| v.as_u64()),
+                                item.get("length").and_then(|v| v.as_u64()),
+                            ) {
+                                imm_ranges.push(ImmutableRange {
+                                    offset: off as usize,
+                                    len: len as usize,
+                                    label: Some(format!("immutable_{ast_id}")),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            imm_ranges.sort_by_key(|r| (r.offset, r.len));
+            candidates.push((name.clone(), trimmed.to_string(), imm_ranges));
+        }
+    }
+
+    if candidates.is_empty() {
+        bail!(
+            "solc produced no non-empty deployedBytecode.object (contract_name={:?})",
+            submission.contract_name
+        );
+    }
+    if candidates.len() > 1 {
+        let names: Vec<&str> = candidates.iter().map(|(n, _, _)| n.as_str()).collect();
+        bail!(
+            "solc produced multiple contracts ({}); specify `contract_name` in submission bundle",
+            names.join(", ")
+        );
+    }
+
+    let (_, obj_hex, imm_ranges) = candidates.into_iter().next().unwrap();
+    if obj_hex.contains("__$") {
+        bail!("compiled deployedBytecode contains unlinked library placeholder");
+    }
+    let bytes = decode_hex_bytecode(&obj_hex)
+        .context("failed to decode solc deployedBytecode.object hex")?;
+    Ok((bytes, imm_ranges))
+}
+
+/// Validate a [`SubmissionBundle`] and verify it either via live `solc_bin --standard-json`
+/// compilation (when `solc_bin` is `Some`) or via its embedded `compiled_runtime_hex`.
+pub fn verify_submission_with_compiler(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    solc_bin: Option<&Path>,
+) -> Result<VerificationReport> {
+    let Some(bin) = solc_bin else {
+        return verify_submission_bundle(submission, target_runtime);
+    };
+
+    if submission.schema_version != 1 {
+        bail!(
+            "unsupported submission schema_version {} (expected 1)",
+            submission.schema_version
+        );
+    }
+    if submission.submitter.trim().is_empty() {
+        bail!("submission submitter must not be empty");
+    }
+    if !is_allowed_submission_license(&submission.license) {
+        bail!(
+            "submission license {:?} is not in permissive allowlist {:?}",
+            submission.license,
+            ALLOWED_SUBMISSION_LICENSES
+        );
+    }
+    let expected_codehash = keccak256_hex(target_runtime);
+    let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
+    if claimed_codehash != expected_codehash {
+        bail!(
+            "submission codehash {claimed_codehash} does not match target bytecode codehash {expected_codehash}"
+        );
+    }
+
+    let (compiled, compiler_immutables) = compile_submission_with_solc(submission, bin)?;
+    let ranges = if submission.immutable_ranges.is_empty() {
+        &compiler_immutables
+    } else {
+        &submission.immutable_ranges
+    };
+    Ok(verify_compiled_bytecode(target_runtime, &compiled, ranges))
 }
 
 #[cfg(test)]

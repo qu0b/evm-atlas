@@ -1,4 +1,5 @@
 pub mod analyze;
+pub mod dataset;
 pub mod disasm;
 pub mod emit;
 pub mod fetch;
