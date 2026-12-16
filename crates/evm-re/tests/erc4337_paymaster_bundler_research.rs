@@ -288,6 +288,23 @@ fn banned_validation_opcode(byte: u8) -> Option<&'static str> {
     }
 }
 
+fn banned_validation_opcode_at(slice: &[Instruction], idx: usize) -> Option<&'static str> {
+    let insn = &slice[idx];
+    if let Some(name) = banned_validation_opcode(insn.opcode.byte) {
+        return Some(name);
+    }
+    if insn.opcode.byte == 0x5a {
+        // ERC-7562 permits GAS only when immediately followed by a call opcode.
+        let followed_by_call = slice
+            .get(idx + 1)
+            .is_some_and(|next| matches!(next.opcode.byte, 0xf1 | 0xf4 | 0xfa));
+        if !followed_by_call {
+            return Some("GAS");
+        }
+    }
+    None
+}
+
 fn push_as_address20(insn: &Instruction) -> Option<[u8; 20]> {
     if !insn.opcode.is_push() || insn.immediate.is_empty() {
         return None;
@@ -471,10 +488,11 @@ impl<'a> FunctionContext<'a> {
         })
     }
 
-    fn first_success_return(&self) -> Option<(usize, &'static str)> {
+    fn first_sponsoring_return(&self) -> Option<(usize, &'static str)> {
         for &pc in &self.blocks {
             if let Some(slice) = self.block_slice(pc)
                 && let Some(insn) = slice.iter().find(|i| i.opcode.byte == 0xf3)
+                && !block_returns_sig_validation_failed(slice)
             {
                 return Some((insn.pc, "RETURN"));
             }
@@ -638,6 +656,18 @@ fn compute_must_protected(
 // Detector 2: unprotected paymaster callback guard detection
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardVal {
+    Caller,
+    EntryPoint,
+    Cond { equal_when_true: bool },
+    Other,
+}
+
+fn guard_pop(stack: &mut Vec<GuardVal>) -> GuardVal {
+    stack.pop().unwrap_or(GuardVal::Other)
+}
+
 fn detect_caller_entrypoint_guard(
     slice: &[Instruction],
     _blk: &BasicBlock,
@@ -646,27 +676,90 @@ fn detect_caller_entrypoint_guard(
         return None;
     }
     let jumpi_idx = slice.len() - 1;
-    let cmp_idx = (0..jumpi_idx)
-        .rev()
-        .find(|&i| matches!(slice[i].opcode.byte, 0x14 | 0x18 | 0x03))?;
-    let cmp_byte = slice[cmp_idx].opcode.byte;
-    let prefix = &slice[..cmp_idx];
-    if !prefix.iter().any(|i| i.opcode.byte == 0x33) {
-        return None;
+    let mut stack: Vec<GuardVal> = Vec::new();
+    for insn in &slice[..jumpi_idx] {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f..=0x7f => {
+                let val = if push_as_address20(insn).is_some_and(is_canonical_entrypoint) {
+                    GuardVal::EntryPoint
+                } else {
+                    GuardVal::Other
+                };
+                stack.push(val);
+            }
+            0x80..=0x8f => {
+                let depth = (byte - 0x80) as usize;
+                let val = if stack.len() > depth {
+                    stack[stack.len() - 1 - depth]
+                } else {
+                    GuardVal::Other
+                };
+                stack.push(val);
+            }
+            0x90..=0x9f => {
+                let depth = (byte - 0x90 + 1) as usize;
+                let len = stack.len();
+                if len > depth {
+                    stack.swap(len - 1, len - 1 - depth);
+                }
+            }
+            0x50 => {
+                let _ = stack.pop();
+            }
+            0x33 => stack.push(GuardVal::Caller),
+            0x54 => {
+                let _ = stack.pop();
+                stack.push(GuardVal::EntryPoint);
+            }
+            0x15 => {
+                let val = guard_pop(&mut stack);
+                match val {
+                    GuardVal::Cond { equal_when_true } => stack.push(GuardVal::Cond {
+                        equal_when_true: !equal_when_true,
+                    }),
+                    _ => stack.push(GuardVal::Other),
+                }
+            }
+            0x14 | 0x18 | 0x03 => {
+                let a = guard_pop(&mut stack);
+                let b = guard_pop(&mut stack);
+                let pair = matches!(
+                    (a, b),
+                    (GuardVal::Caller, GuardVal::EntryPoint)
+                        | (GuardVal::EntryPoint, GuardVal::Caller)
+                );
+                if pair {
+                    stack.push(GuardVal::Cond {
+                        equal_when_true: byte == 0x14,
+                    });
+                } else {
+                    stack.push(GuardVal::Other);
+                }
+            }
+            _ => {
+                let inputs = insn.opcode.inputs as usize;
+                let outputs = insn.opcode.outputs as usize;
+                for _ in 0..inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..outputs {
+                    stack.push(GuardVal::Other);
+                }
+            }
+        }
+        if stack.len() > 128 {
+            let drop_count = stack.len() - 128;
+            stack.drain(0..drop_count);
+        }
     }
-    let has_ep_push = prefix
-        .iter()
-        .any(|i| push_as_address20(i).is_some_and(is_canonical_entrypoint));
-    let has_sload = prefix.iter().any(|i| i.opcode.byte == 0x54);
-    if !(has_ep_push || has_sload) {
+    // JUMPI pops the destination first, then the condition.
+    let _dest = guard_pop(&mut stack);
+    let cond = guard_pop(&mut stack);
+    let GuardVal::Cond { equal_when_true } = cond else {
         return None;
-    }
-    let inversions = usize::from(cmp_byte != 0x14)
-        + slice[cmp_idx + 1..jumpi_idx]
-            .iter()
-            .filter(|i| i.opcode.byte == 0x15)
-            .count();
-    Some(if inversions.is_multiple_of(2) {
+    };
+    Some(if equal_when_true {
         AuthorizedBranch::True
     } else {
         AuthorizedBranch::False
@@ -728,8 +821,8 @@ fn detect_unprotected_paymaster_callbacks(ctx: &FunctionContext<'_>, out: &mut V
 fn detect_banned_validation_opcodes(ctx: &FunctionContext<'_>, out: &mut Vec<Finding>) {
     for &pc in &ctx.blocks {
         if let Some(slice) = ctx.block_slice(pc) {
-            for insn in slice {
-                if let Some(name) = banned_validation_opcode(insn.opcode.byte) {
+            for (idx, insn) in slice.iter().enumerate() {
+                if let Some(name) = banned_validation_opcode_at(slice, idx) {
                     out.push(Finding::new(
                         Detector::Erc7562BannedValidationOpcode,
                         Severity::High,
@@ -751,8 +844,170 @@ fn detect_banned_validation_opcodes(ctx: &FunctionContext<'_>, out: &mut Vec<Fin
 // Detector 3: unauthenticated open paymaster sponsorship
 // ---------------------------------------------------------------------------
 
+fn word_is_address_one(word: &[u8; 32]) -> bool {
+    word[..31].iter().all(|&b| b == 0) && word[31] == 1
+}
+
+const TAG_RECOVERED_SIGNER: u8 = 1;
+const TAG_TRUSTED_SIGNER: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct ProvVal {
+    tags: u8,
+    constant: Option<[u8; 32]>,
+}
+
+impl ProvVal {
+    const fn other() -> Self {
+        Self {
+            tags: 0,
+            constant: None,
+        }
+    }
+}
+
+fn prov_pop(stack: &mut Vec<ProvVal>) -> ProvVal {
+    stack.pop().unwrap_or(ProvVal::other())
+}
+
+fn is_signer_address_push(insn: &Instruction) -> bool {
+    if insn.opcode.byte == 0x73 {
+        return insn.immediate.iter().any(|&b| b != 0);
+    }
+    if insn.opcode.byte == 0x7f {
+        return push_as_address20(insn).is_some_and(|addr| addr.iter().any(|&b| b != 0));
+    }
+    false
+}
+
+fn block_has_verified_ecrecover(slice: &[Instruction]) -> (bool, bool) {
+    let mut stack: Vec<ProvVal> = Vec::new();
+    let mut saw_ecrecover_call = false;
+    let mut saw_signer_comparison = false;
+    for insn in slice {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f..=0x7f => {
+                let constant = insn.imm_as_word32();
+                let tags = if is_signer_address_push(insn) {
+                    TAG_TRUSTED_SIGNER
+                } else {
+                    0
+                };
+                stack.push(ProvVal { tags, constant });
+            }
+            0x80..=0x8f => {
+                let depth = (byte - 0x80) as usize;
+                let val = if stack.len() > depth {
+                    stack[stack.len() - 1 - depth]
+                } else {
+                    ProvVal::other()
+                };
+                stack.push(val);
+            }
+            0x90..=0x9f => {
+                let depth = (byte - 0x90 + 1) as usize;
+                let len = stack.len();
+                if len > depth {
+                    stack.swap(len - 1, len - 1 - depth);
+                }
+            }
+            0x50 => {
+                let _ = stack.pop();
+            }
+            0x51 => {
+                // MLOAD reads ecrecover's returned signer (or returndata copy).
+                let _ = prov_pop(&mut stack);
+                stack.push(ProvVal {
+                    tags: TAG_RECOVERED_SIGNER,
+                    constant: None,
+                });
+            }
+            0x54 => {
+                // SLOAD reads a trusted signer/owner from storage.
+                let _ = prov_pop(&mut stack);
+                stack.push(ProvVal {
+                    tags: TAG_TRUSTED_SIGNER,
+                    constant: None,
+                });
+            }
+            0x14 | 0x18 | 0x03 => {
+                let a = prov_pop(&mut stack);
+                let b = prov_pop(&mut stack);
+                let recovered_vs_trusted = (a.tags & TAG_RECOVERED_SIGNER != 0
+                    && b.tags & TAG_TRUSTED_SIGNER != 0)
+                    || (b.tags & TAG_RECOVERED_SIGNER != 0 && a.tags & TAG_TRUSTED_SIGNER != 0);
+                if recovered_vs_trusted {
+                    saw_signer_comparison = true;
+                }
+                stack.push(ProvVal {
+                    tags: a.tags | b.tags,
+                    constant: None,
+                });
+            }
+            0x15 => {
+                let a = prov_pop(&mut stack);
+                stack.push(ProvVal {
+                    tags: a.tags,
+                    constant: None,
+                });
+            }
+            0xf1 | 0xf4 | 0xfa => {
+                if stack.len() >= 2
+                    && let Some(word) = stack[stack.len() - 2].constant
+                    && word_is_address_one(&word)
+                {
+                    saw_ecrecover_call = true;
+                }
+                let inputs = insn.opcode.inputs as usize;
+                let outputs = insn.opcode.outputs as usize;
+                for _ in 0..inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..outputs {
+                    stack.push(ProvVal::other());
+                }
+            }
+            _ => {
+                let inputs = insn.opcode.inputs as usize;
+                let outputs = insn.opcode.outputs as usize;
+                let mut combined_tags = 0u8;
+                for _ in 0..inputs {
+                    combined_tags |= prov_pop(&mut stack).tags;
+                }
+                for _ in 0..outputs {
+                    stack.push(ProvVal {
+                        tags: combined_tags,
+                        constant: None,
+                    });
+                }
+            }
+        }
+        if stack.len() > 128 {
+            let drop_count = stack.len() - 128;
+            stack.drain(0..drop_count);
+        }
+    }
+    (saw_ecrecover_call, saw_signer_comparison)
+}
+
+fn has_verified_ecrecover_signature(ctx: &FunctionContext<'_>) -> bool {
+    let mut saw_ecrecover = false;
+    let mut saw_comparison = false;
+    for &pc in &ctx.blocks {
+        if let Some(slice) = ctx.block_slice(pc) {
+            let (call, comparison) = block_has_verified_ecrecover(slice);
+            saw_ecrecover |= call;
+            saw_comparison |= comparison;
+        }
+    }
+    saw_ecrecover && saw_comparison
+}
+
 fn has_sponsor_signature_check(ctx: &FunctionContext<'_>) -> bool {
-    let has_call = ctx.has_reachable_opcode(0xfa) || ctx.has_reachable_opcode(0xf1);
+    let has_call = ctx.has_reachable_opcode(0xfa)
+        || ctx.has_reachable_opcode(0xf1)
+        || ctx.has_reachable_opcode(0xf4);
     if !has_call {
         return false;
     }
@@ -766,21 +1021,94 @@ fn has_sponsor_signature_check(ctx: &FunctionContext<'_>) -> bool {
     if has_is_valid_signature_selector {
         return true;
     }
-    for &pc in &ctx.blocks {
-        let Some(slice) = ctx.block_slice(pc) else {
-            continue;
-        };
-        for (idx, insn) in slice.iter().enumerate() {
-            if insn.opcode.byte != 0xfa {
-                continue;
+    has_verified_ecrecover_signature(ctx)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimpleVal {
+    Const(u64),
+    Unknown,
+}
+
+fn block_returns_sig_validation_failed(slice: &[Instruction]) -> bool {
+    let mut stack: Vec<SimpleVal> = Vec::new();
+    let mut memory: BTreeMap<u64, u64> = BTreeMap::new();
+    for insn in slice {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f..=0x7f => {
+                let val = match insn.imm_as_u64() {
+                    Some(v) => SimpleVal::Const(v),
+                    None => SimpleVal::Unknown,
+                };
+                stack.push(val);
             }
-            let lookback = idx.min(6);
-            for back in 1..=lookback {
-                let prev = &slice[idx - back];
-                if prev.opcode.is_push() && prev.imm_as_u64() == Some(1) {
-                    return true;
+            0x80..=0x8f => {
+                let depth = (byte - 0x80) as usize;
+                let val = if stack.len() > depth {
+                    stack[stack.len() - 1 - depth]
+                } else {
+                    SimpleVal::Unknown
+                };
+                stack.push(val);
+            }
+            0x90..=0x9f => {
+                let depth = (byte - 0x90 + 1) as usize;
+                let len = stack.len();
+                if len > depth {
+                    stack.swap(len - 1, len - 1 - depth);
                 }
             }
+            0x50 => {
+                let _ = stack.pop();
+            }
+            0x51 => {
+                let offset = stack.pop().unwrap_or(SimpleVal::Unknown);
+                let val = match offset {
+                    SimpleVal::Const(o) => memory
+                        .get(&o)
+                        .map(|&v| SimpleVal::Const(v))
+                        .unwrap_or(SimpleVal::Unknown),
+                    SimpleVal::Unknown => SimpleVal::Unknown,
+                };
+                stack.push(val);
+            }
+            0x52 => {
+                let offset = stack.pop().unwrap_or(SimpleVal::Unknown);
+                let value = stack.pop().unwrap_or(SimpleVal::Unknown);
+                if let (SimpleVal::Const(o), SimpleVal::Const(v)) = (offset, value) {
+                    memory.insert(o, v);
+                }
+            }
+            0xf3 => {
+                let offset = stack.pop().unwrap_or(SimpleVal::Unknown);
+                let size = stack.pop().unwrap_or(SimpleVal::Unknown);
+                if let (SimpleVal::Const(o), SimpleVal::Const(s)) = (offset, size) {
+                    // ERC-4337 SIG_VALIDATION_FAILED is validationData word `1`. Accept
+                    // either a bare uint256 return or ABI-encoded (bytes, uint256) where
+                    // validationData sits in the second word.
+                    let bare_failed = s == 32 && memory.get(&o).copied() == Some(1);
+                    let abi_failed = s >= 0x40
+                        && o.checked_add(0x20)
+                            .is_some_and(|word1| memory.get(&word1).copied() == Some(1));
+                    return bare_failed || abi_failed;
+                }
+                return false;
+            }
+            _ => {
+                let inputs = insn.opcode.inputs as usize;
+                let outputs = insn.opcode.outputs as usize;
+                for _ in 0..inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..outputs {
+                    stack.push(SimpleVal::Unknown);
+                }
+            }
+        }
+        if stack.len() > 256 {
+            let drop_count = stack.len() - 256;
+            stack.drain(0..drop_count);
         }
     }
     false
@@ -839,7 +1167,7 @@ fn has_erc20_balance_or_allowance_check(ctx: &FunctionContext<'_>) -> bool {
 }
 
 fn detect_unauthenticated_open_sponsorship(ctx: &FunctionContext<'_>, out: &mut Vec<Finding>) {
-    let Some((return_pc, return_opcode)) = ctx.first_success_return() else {
+    let Some((return_pc, return_opcode)) = ctx.first_sponsoring_return() else {
         return;
     };
     if has_sponsor_signature_check(ctx)
@@ -1222,6 +1550,19 @@ fn push_call_args_staticcall(asm: &mut Asm, target: &[u8]) {
     asm.op(0x5a); // GAS
 }
 
+fn emit_ecrecover_with_signer_check(asm: &mut Asm, revert_label: &str) {
+    push_call_args_staticcall(asm, &[0x01]); // ecrecover precompile
+    asm.op(0xfa); // STATICCALL
+    asm.op(0x50); // POP call success flag
+    asm.push_u64(0);
+    asm.op(0x51); // MLOAD recovered signer
+    asm.push_u64(0x05);
+    asm.op(0x54); // SLOAD trusted signer
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi(revert_label);
+}
+
 fn emit_return_success(asm: &mut Asm) {
     asm.push_u64(0);
     asm.push_u64(0);
@@ -1483,10 +1824,9 @@ fn timestamp_selfbalance_in_execute_and_postop_not_flagged() {
         ],
     );
     body_header(&mut asm, "validate");
-    push_call_args_staticcall(&mut asm, &[0x01]);
-    asm.op(0xfa);
-    asm.op(0x50);
+    emit_ecrecover_with_signer_check(&mut asm, "vrev");
     emit_return_success(&mut asm);
+    emit_revert_block(&mut asm, "vrev");
 
     body_header(&mut asm, "execute");
     asm.op(0x42); // TIMESTAMP allowed outside validation
@@ -1556,10 +1896,9 @@ fn invalid_reachable_flagged_but_unreachable_invalid_ignored() {
 #[test]
 fn cbor_metadata_antispoof_strips_banned_opcodes_and_fake_selectors() {
     let mut code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
-        push_call_args_staticcall(a, &[0x01]);
-        a.op(0xfa);
-        a.op(0x50);
+        emit_ecrecover_with_signer_check(a, "vrev");
         emit_return_success(a);
+        emit_revert_block(a, "vrev");
     });
     let mut payload = Vec::new();
     payload.extend_from_slice(&SEL_POSTOP_V07);
@@ -1812,12 +2151,31 @@ fn open_paymaster_always_reverting_is_not_flagged() {
 }
 
 #[test]
-fn open_paymaster_accepts_ecrecover_staticcall() {
+fn open_paymaster_unchecked_ecrecover_without_signer_comparison_is_flagged() {
     let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
         push_call_args_staticcall(a, &[0x01]);
         a.op(0xfa);
         a.op(0x50);
+        a.push_u64(0);
+        a.op(0x51); // MLOAD recovered signer but never compare it
+        a.op(0x50);
         emit_return_success(a);
+    });
+    let report = analyze_paymaster(&code);
+    assert_eq!(
+        findings_for(&report, Detector::UnauthenticatedOpenPaymasterSponsorship).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn open_paymaster_accepts_ecrecover_with_trusted_signer_comparison() {
+    let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        emit_ecrecover_with_signer_check(a, "rev");
+        emit_return_success(a);
+        emit_revert_block(a, "rev");
     });
     let report = analyze_paymaster(&code);
     assert!(
@@ -2076,13 +2434,7 @@ fn clean_verifying_paymaster_v07_has_zero_findings() {
     );
     body_header(&mut asm, "validate");
     emit_guard_prefix_v07(&mut asm, "vrev");
-    push_call_args_staticcall(&mut asm, &[0x01]); // ecrecover precompile
-    asm.op(0xfa);
-    asm.op(0x50);
-    asm.op(0x50);
-    asm.op(0x50);
-    asm.op(0x50);
-    asm.op(0x50);
+    emit_ecrecover_with_signer_check(&mut asm, "vrev");
     emit_return_success(&mut asm);
     emit_revert_block(&mut asm, "vrev");
 
@@ -2352,6 +2704,392 @@ fn adversarial_24kib_unreachable_data_ignored_latency_under_one_second() {
     assert!(
         elapsed < std::time::Duration::from_secs(1),
         "24 KiB unreachable data analysis took {elapsed:?}"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team hardening regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn validation_banned_opcode_in_internal_helper_via_jump_is_flagged() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[(SEL_VALIDATE_PAYMASTER_V07, "validate")]);
+    body_header(&mut asm, "validate");
+    asm.jump("helper");
+    asm.label("helper");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x42); // TIMESTAMP in internal helper
+    asm.op(0x50);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+
+    let report = analyze_paymaster(&asm.finish());
+    let banned = findings_for(&report, Detector::Erc7562BannedValidationOpcode);
+    assert_eq!(banned.len(), 1, "{:?}", report.findings);
+    assert_eq!(banned[0].opcode, "TIMESTAMP");
+    assert_eq!(banned[0].function, "validatePaymasterUserOp");
+    assert_eq!(banned[0].selector, hex4(SEL_VALIDATE_PAYMASTER_V07));
+}
+
+#[test]
+fn banned_opcode_in_execute_helper_not_flagged_for_validation() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (SEL_VALIDATE_USEROP_V07, "validate"),
+            ([0xb6, 0x1d, 0x27, 0xf6], "execute"),
+        ],
+    );
+    body_header(&mut asm, "validate");
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+
+    body_header(&mut asm, "execute");
+    asm.jump("exec_helper");
+    asm.label("exec_helper");
+    asm.op(0x5b);
+    asm.op(0x42); // TIMESTAMP allowed in execute helper
+    asm.op(0x44); // PREVRANDAO allowed in execute helper
+    asm.op(0x50);
+    asm.op(0x50);
+    emit_return_success(&mut asm);
+
+    let report = analyze_paymaster(&asm.finish());
+    assert!(
+        findings_for(&report, Detector::Erc7562BannedValidationOpcode).is_empty(),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc7562_gas_immediately_before_staticcall_is_not_flagged() {
+    let code = single_function_contract(SEL_VALIDATE_USEROP_V07, |a| {
+        push_call_args_staticcall(a, &[0x11; 20]); // emits GAS; STATICCALL
+        a.op(0xfa);
+        a.op(0x50);
+        emit_return_success(a);
+    });
+    let report = analyze_paymaster(&code);
+    assert!(
+        findings_for(&report, Detector::Erc7562BannedValidationOpcode).is_empty(),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc7562_standalone_gas_in_validation_is_flagged() {
+    let code = single_function_contract(SEL_VALIDATE_USEROP_V07, |a| {
+        a.op(0x5a); // standalone GAS not followed by a call opcode
+        a.op(0x50);
+        emit_return_success(a);
+    });
+    let report = analyze_paymaster(&code);
+    let banned = findings_for(&report, Detector::Erc7562BannedValidationOpcode);
+    assert_eq!(banned.len(), 1, "{:?}", report.findings);
+    assert_eq!(banned[0].opcode, "GAS");
+    assert_eq!(banned[0].severity, Severity::High);
+}
+
+#[test]
+fn caller_guard_rejects_decoy_push_and_unrelated_sload_comparison() {
+    let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        a.push_exact(&EP_V07[4..]);
+        a.op(0x50); // POP canonical EntryPoint push
+        a.push_u64(0);
+        a.op(0x54); // SLOAD unrelated value
+        a.op(0x50); // POP
+        a.op(0x33); // CALLER
+        a.push_u64(0);
+        a.op(0x14); // CALLER == 0, not EntryPoint
+        a.op(0x15);
+        a.jumpi("rev");
+        a.push_u64(0);
+        a.push_u64(0);
+        a.op(0x55); // unprotected SSTORE
+        emit_return_success(a);
+        emit_revert_block(a, "rev");
+    });
+    let report = analyze_paymaster(&code);
+    let findings = findings_for(&report, Detector::UnprotectedPaymasterCallback);
+    assert_eq!(findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(findings[0].opcode, "SSTORE");
+}
+
+#[test]
+fn caller_guard_decoy_in_validate_does_not_protect_unguarded_postop() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (SEL_VALIDATE_PAYMASTER_V07, "validate"),
+            (SEL_POSTOP_V07, "postop"),
+        ],
+    );
+    body_header(&mut asm, "validate");
+    emit_guard_prefix_v07(&mut asm, "vrev");
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0x20); // KECCAK256 allowlist auth
+    asm.op(0x54); // SLOAD(keccak256(...))
+    asm.op(0x50);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0x55); // guarded SSTORE
+    emit_return_success(&mut asm);
+    emit_revert_block(&mut asm, "vrev");
+
+    body_header(&mut asm, "postop");
+    for _ in 0..7 {
+        asm.op(0x5f);
+    }
+    asm.op(0xf1); // unguarded CALL in postOp
+    asm.op(0x50);
+    asm.op(0x00);
+
+    let report = analyze_paymaster(&asm.finish());
+    let findings = findings_for(&report, Detector::UnprotectedPaymasterCallback);
+    assert_eq!(findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(findings[0].function, "postOp");
+    assert_eq!(findings[0].opcode, "CALL");
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.function != "validatePaymasterUserOp")
+    );
+}
+
+#[test]
+fn open_paymaster_sig_validation_failed_stub_is_not_flagged() {
+    let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        a.push_u64(1); // value
+        a.push_u64(0); // offset
+        a.op(0x52); // MSTORE mem[0] = 1
+        a.push_u64(0x20); // return size
+        a.push_u64(0); // return offset
+        a.op(0xf3); // RETURN validationData = SIG_VALIDATION_FAILED
+    });
+    let report = analyze_paymaster(&code);
+    assert!(
+        findings_for(&report, Detector::UnauthenticatedOpenPaymasterSponsorship).is_empty(),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn open_paymaster_unchecked_ecrecover_pop_only_is_flagged() {
+    let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        push_call_args_staticcall(a, &[0x01]);
+        a.op(0xfa);
+        a.op(0x50);
+        emit_return_success(a);
+    });
+    let report = analyze_paymaster(&code);
+    assert_eq!(
+        findings_for(&report, Detector::UnauthenticatedOpenPaymasterSponsorship).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn open_paymaster_accepts_solidity_and_vyper_allowlist_orderings() {
+    for (first, second) in [(0x01u64, 0x02u64), (0x02u64, 0x01u64)] {
+        let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+            a.push_u64(first); // slot or sender depending on compiler
+            a.push_u64(second);
+            a.op(0x20); // KECCAK256
+            a.op(0x54); // SLOAD(keccak256(...))
+            a.op(0x50);
+            emit_return_success(a);
+        });
+        let report = analyze_paymaster(&code);
+        assert!(
+            findings_for(&report, Detector::UnauthenticatedOpenPaymasterSponsorship).is_empty(),
+            "order ({first:#x}, {second:#x}): {:?}",
+            report.findings
+        );
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn postop_noop_without_sinks_is_not_flagged() {
+    let code = single_function_contract(SEL_POSTOP_V07, |a| {
+        emit_guard_prefix_v07(a, "rev");
+        emit_return_success(a);
+        emit_revert_block(a, "rev");
+    });
+    let report = analyze_paymaster(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn postop_eq_calldataload4_two_clean() {
+    let code = single_function_contract(SEL_POSTOP_V07, |a| {
+        emit_guard_prefix_v07(a, "rev");
+        a.push_u64(4);
+        a.op(0x35); // CALLDATALOAD(4) -> PostOpMode
+        a.push_u64(2);
+        a.op(0x14); // EQ(..., PostOpMode.postOpReverted)
+        a.jumpi("reverted");
+        for _ in 0..7 {
+            a.op(0x5f);
+        }
+        a.op(0xf1); // settlement CALL
+        a.op(0x50);
+        a.op(0x00);
+
+        a.label("reverted");
+        a.op(0x5b);
+        emit_return_success(a);
+        emit_revert_block(a, "rev");
+    });
+    let report = analyze_paymaster(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn postop_iszero_calldataload4_clean() {
+    let code = single_function_contract(SEL_POSTOP_V07, |a| {
+        emit_guard_prefix_v07(a, "rev");
+        a.push_u64(4);
+        a.op(0x35); // CALLDATALOAD(4)
+        a.op(0x15); // ISZERO -> opSucceeded
+        a.jumpi("succeeded");
+        emit_return_success(a);
+
+        a.label("succeeded");
+        a.op(0x5b);
+        for _ in 0..7 {
+            a.op(0x5f);
+        }
+        a.op(0xf1);
+        a.op(0x50);
+        a.op(0x00);
+        emit_revert_block(a, "rev");
+    });
+    let report = analyze_paymaster(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn postop_context_and_actual_gas_cost_offsets_are_flagged() {
+    for offset in [0x24u64, 0x44u64] {
+        let code = single_function_contract(SEL_POSTOP_V07, |a| {
+            emit_guard_prefix_v07(a, "rev");
+            a.push_u64(offset);
+            a.op(0x35); // CALLDATALOAD(36) context or CALLDATALOAD(68) actualGasCost
+            a.push_u64(1);
+            a.op(0x14);
+            a.jumpi("other");
+            for _ in 0..7 {
+                a.op(0x5f);
+            }
+            a.op(0xf1);
+            a.op(0x50);
+            a.op(0x00);
+
+            a.label("other");
+            a.op(0x5b);
+            emit_return_success(a);
+            emit_revert_block(a, "rev");
+        });
+        let report = analyze_paymaster(&code);
+        assert_eq!(
+            findings_for(&report, Detector::PostOpMissingRevertModeHandling).len(),
+            1,
+            "offset {offset:#x}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn unreachable_data_with_fake_selectors_and_cbor_tail_never_false_positives() {
+    let mut code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        a.push_u64(0);
+        a.push_u64(0);
+        a.op(0x20);
+        a.op(0x54);
+        a.op(0x50);
+        emit_return_success(a);
+    });
+    code.extend_from_slice(&[0x42, 0x44, 0xff, 0xf0, 0x31, 0x55, 0xf1, 0xfe]);
+    code.extend_from_slice(&SEL_POSTOP_V07);
+    code.extend_from_slice(&SEL_VALIDATE_PAYMASTER_V07);
+    code.extend_from_slice(&[0x55, 0xf1, 0x44, 0xff]);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0x42, 0x44, 0xff, 0x55, 0xf1, 0xfe]);
+    payload.extend_from_slice(&SEL_POSTOP_V07);
+    code.extend_from_slice(&cbor_metadata_tail(&payload));
+
+    let report = analyze_paymaster(&code);
+    assert!(report.metadata_stripped);
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].name, "validatePaymasterUserOp");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn validation_banned_opcode_in_internal_helper_with_dynamic_return_is_flagged() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[(SEL_VALIDATE_PAYMASTER_V07, "validate")]);
+    body_header(&mut asm, "validate");
+    let _ = asm.push_label("after"); // return PC kept on stack
+    asm.jump("helper");
+    asm.label("after");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+
+    asm.label("helper");
+    asm.op(0x5b);
+    asm.op(0x42); // TIMESTAMP in helper
+    asm.op(0x50);
+    asm.op(0x56); // dynamic JUMP back to return PC
+
+    let report = analyze_paymaster(&asm.finish());
+    let banned = findings_for(&report, Detector::Erc7562BannedValidationOpcode);
+    assert_eq!(banned.len(), 1, "{:?}", report.findings);
+    assert_eq!(banned[0].opcode, "TIMESTAMP");
+}
+
+#[test]
+fn open_paymaster_abi_encoded_sig_validation_failed_stub_is_not_flagged() {
+    let code = single_function_contract(SEL_VALIDATE_PAYMASTER_V07, |a| {
+        // ABI return (bytes(""), 1): word0=0x40 offset, word1=1 validationData,
+        // word2=0 context length.
+        a.push_u64(0x40);
+        a.push_u64(0);
+        a.op(0x52);
+        a.push_u64(1);
+        a.push_u64(0x20);
+        a.op(0x52);
+        a.push_u64(0);
+        a.push_u64(0x40);
+        a.op(0x52);
+        a.push_u64(0x60);
+        a.push_u64(0);
+        a.op(0xf3);
+    });
+    let report = analyze_paymaster(&code);
+    assert!(
+        findings_for(&report, Detector::UnauthenticatedOpenPaymasterSponsorship).is_empty(),
+        "{:?}",
+        report.findings
     );
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
