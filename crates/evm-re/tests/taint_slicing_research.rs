@@ -318,17 +318,17 @@ impl TaintState {
     fn mem_write(&mut self, offset: AbsVal, val: AbsVal, truncated: &mut bool) {
         if let Some(off) = offset.known() {
             if self.mem.contains_key(&off) || self.mem.len() < MAX_MEM_SLOTS {
-                let joined = match self.mem.get(&off) {
-                    Some(existing) => existing.join(val),
-                    None => val,
-                };
-                self.mem.insert(off, joined);
+                // Strong update: a store at a known offset replaces the previous
+                // value (killing stale taint), mirroring EVM overwrite semantics.
+                self.mem.insert(off, val);
             } else {
                 *truncated = true;
                 self.mem_unknown = self.mem_unknown.join(val);
                 self.mem_unknown_dirty = true;
             }
         } else {
+            // Symbolic/unknown offset: conservatively taint every read that
+            // could alias this write instead of dropping provenance.
             self.mem_unknown = self.mem_unknown.join(val);
             self.mem_unknown_dirty = true;
         }
@@ -523,8 +523,8 @@ fn apply_binop(
     sinks: &mut BTreeMap<(usize, SinkKind), Flow>,
 ) -> AbsVal {
     let mut flow = a.flow.join(b.flow);
-    if op == 0x06 {
-        // MOD is a common weak-randomness reducer.
+    if matches!(op, 0x06 | 0x07) {
+        // MOD/SMOD are common weak-randomness reducers.
         let block_env = a
             .flow
             .taint
@@ -647,7 +647,10 @@ fn exec_taint_insn(
             let a = st.pop();
             let c = st.pop();
             let d = st.pop();
-            let flow = a.flow.join(c.flow).join(d.flow);
+            let mut flow = a.flow.join(c.flow).join(d.flow);
+            if flow.taint.contains(Taint::BLOCK_ENV) {
+                flow.random_mix = flow.random_mix.join(Taint::BLOCK_ENV);
+            }
             if !st.push(AbsVal {
                 flow,
                 cval: ConstVal::Unknown,
@@ -690,9 +693,11 @@ fn exec_taint_insn(
         0x37 => {
             let dest = st.pop();
             let _src = st.pop();
-            let _size = st.pop();
-            let tainted = AbsVal::source(Taint::CALLDATA);
-            st.mem_write(dest, tainted, truncated_memory);
+            let size = st.pop();
+            if size.known() != Some(0) {
+                let tainted = AbsVal::source(Taint::CALLDATA);
+                st.mem_write(dest, tainted, truncated_memory);
+            }
         }
         0x38 => {
             if !st.push(AbsVal::unknown()) {
@@ -731,9 +736,11 @@ fn exec_taint_insn(
         0x3e => {
             let dest = st.pop();
             let _src = st.pop();
-            let _size = st.pop();
-            let tainted = AbsVal::source(Taint::RETURN_DATA);
-            st.mem_write(dest, tainted, truncated_memory);
+            let size = st.pop();
+            if size.known() != Some(0) {
+                let tainted = AbsVal::source(Taint::RETURN_DATA);
+                st.mem_write(dest, tainted, truncated_memory);
+            }
         }
         // Block environment sources
         0x40 => {
@@ -778,14 +785,16 @@ fn exec_taint_insn(
         }
         0x5e => {
             let dest = st.pop();
-            let _src = st.pop();
+            let src = st.pop();
             let size = st.pop();
-            let flow = st.mem_range_flow(_src, size);
-            let val = AbsVal {
-                flow,
-                cval: ConstVal::Unknown,
-            };
-            st.mem_write(dest, val, truncated_memory);
+            if size.known() != Some(0) {
+                let flow = st.mem_range_flow(src, size);
+                let val = AbsVal {
+                    flow,
+                    cval: ConstVal::Unknown,
+                };
+                st.mem_write(dest, val, truncated_memory);
+            }
         }
         // KECCAK256
         0x20 => {
@@ -892,7 +901,7 @@ fn exec_taint_insn(
                 .join(args_off.flow)
                 .join(args_len.flow);
             record_sink(sinks, insn.pc, SinkKind::CallPayload, payload);
-            if ret_len.known().unwrap_or(0) > 0 {
+            if ret_len.known() != Some(0) {
                 st.mem_write(
                     ret_off,
                     AbsVal::source(Taint::RETURN_DATA),
@@ -922,7 +931,7 @@ fn exec_taint_insn(
                 .join(args_off.flow)
                 .join(args_len.flow);
             record_sink(sinks, insn.pc, SinkKind::CallPayload, payload);
-            if ret_len.known().unwrap_or(0) > 0 {
+            if ret_len.known() != Some(0) {
                 st.mem_write(
                     ret_off,
                     AbsVal::source(Taint::RETURN_DATA),
@@ -1020,8 +1029,13 @@ impl ProvState {
         }
 
         let mut mem = self.mem.clone();
+        let mut mem_unknown = self.mem_unknown.join(&other.mem_unknown);
+        let mut mem_unknown_dirty = self.mem_unknown_dirty || other.mem_unknown_dirty;
         for (k, v) in &other.mem {
             if mem.len() >= MAX_MEM_SLOTS && !mem.contains_key(k) {
+                // Never silently drop provenance when the slot map is full.
+                mem_unknown = mem_unknown.join(v);
+                mem_unknown_dirty = true;
                 continue;
             }
             let joined = match mem.get(k) {
@@ -1034,8 +1048,8 @@ impl ProvState {
         Self {
             stack,
             mem,
-            mem_unknown: self.mem_unknown.join(&other.mem_unknown),
-            mem_unknown_dirty: self.mem_unknown_dirty || other.mem_unknown_dirty,
+            mem_unknown,
+            mem_unknown_dirty,
         }
     }
 
@@ -1061,11 +1075,8 @@ impl ProvState {
     fn mem_write(&mut self, offset: ProvVal, val: ProvVal) {
         if let Some(off) = offset.cval.as_known() {
             if self.mem.contains_key(&off) || self.mem.len() < MAX_MEM_SLOTS {
-                let joined = match self.mem.get(&off) {
-                    Some(existing) => existing.join(&val),
-                    None => val,
-                };
-                self.mem.insert(off, joined);
+                // Strong update matches the forward taint engine.
+                self.mem.insert(off, val);
             } else {
                 self.mem_unknown = self.mem_unknown.join(&val);
                 self.mem_unknown_dirty = true;
@@ -1085,10 +1096,45 @@ impl ProvState {
         if let Some(off) = offset.cval.as_known() {
             if let Some(v) = self.mem.get(&off) {
                 out = out.join(v);
+                if self.mem_unknown_dirty {
+                    out.cval = ConstVal::Unknown;
+                }
             }
         } else {
             for v in self.mem.values() {
                 out = out.join(v);
+            }
+            if !self.mem.is_empty() {
+                out.cval = ConstVal::Unknown;
+            }
+        }
+        out
+    }
+
+    /// Collect provenance for all memory words overlapping `[offset, offset + size)`.
+    fn mem_range(&self, offset: ProvVal, size: ProvVal) -> ProvVal {
+        let mut out = if self.mem_unknown_dirty {
+            self.mem_unknown.clone()
+        } else {
+            ProvVal::bottom()
+        };
+        match (offset.cval.as_known(), size.cval.as_known()) {
+            (Some(off), Some(sz)) => {
+                let end = off.saturating_add(sz);
+                for (_, v) in self.mem.range(off..end) {
+                    out = out.join(v);
+                }
+                if self.mem_unknown_dirty {
+                    out.cval = ConstVal::Unknown;
+                }
+            }
+            _ => {
+                for v in self.mem.values() {
+                    out = out.join(v);
+                }
+                if !self.mem.is_empty() {
+                    out.cval = ConstVal::Unknown;
+                }
             }
         }
         out
@@ -1344,7 +1390,8 @@ fn exec_prov_insn(
             let dest = st.pop();
             let src = st.pop();
             let size = st.pop();
-            add_deps(deps, pc, &[&dest, &src, &size]);
+            let src_mem = st.mem_range(src.clone(), size.clone());
+            add_deps(deps, pc, &[&dest, &src, &size, &src_mem]);
             st.mem_write(dest, ProvVal::from_def(pc));
         }
         0x37 | 0x39 | 0x3c | 0x3e => {
@@ -1403,16 +1450,22 @@ fn exec_prov_insn(
             }
             let refs: Vec<&ProvVal> = popped.iter().collect();
             add_deps(deps, pc, &refs);
-            if matches!(b, 0xf1 | 0xf2 | 0xf4 | 0xfa) && popped.len() >= 7 {
+            if popped.len() >= 7 {
+                // CALL/CALLCODE: gas, addr, value, argsOff, argsSize, retOff, retSize.
+                let payload = st.mem_range(popped[3].clone(), popped[4].clone());
+                add_deps(deps, pc, &[&payload]);
                 let ret_off = popped[5].clone();
                 let ret_len = popped[6].clone();
-                if ret_len.cval.as_known().unwrap_or(0) > 0 {
+                if ret_len.cval.as_known() != Some(0) {
                     st.mem_write(ret_off, ProvVal::from_def(pc));
                 }
             } else if popped.len() >= 6 {
+                // DELEGATECALL/STATICCALL: gas, addr, argsOff, argsSize, retOff, retSize.
+                let payload = st.mem_range(popped[2].clone(), popped[3].clone());
+                add_deps(deps, pc, &[&payload]);
                 let ret_off = popped[4].clone();
                 let ret_len = popped[5].clone();
-                if ret_len.cval.as_known().unwrap_or(0) > 0 {
+                if ret_len.cval.as_known() != Some(0) {
                     st.mem_write(ret_off, ProvVal::from_def(pc));
                 }
             }
@@ -1479,6 +1532,10 @@ fn fold_prov_binop(op: u8, a: ConstVal, b: ConstVal) -> ConstVal {
             0x18 => x ^ y,
             0x1b if x < 64 => y.wrapping_shl(x as u32),
             0x1c if x < 64 => y.wrapping_shr(x as u32),
+            0x1d if x < 64 => {
+                let shift = x as u32;
+                ((y as i64) >> shift) as u64
+            }
             _ => return ConstVal::Unknown,
         }),
         _ => ConstVal::Unknown,
@@ -1533,6 +1590,10 @@ fn compute_control_dependence(insns: &[Instruction], cfg: &ControlFlowGraph) -> 
         let Some(block) = cfg.blocks.get(&pc) else {
             continue;
         };
+        if block.insn_end <= block.insn_start || block.insn_end > insns.len() {
+            succ[i].push(exit);
+            continue;
+        }
         let last = &insns[block.insn_end - 1];
         if last.opcode.byte == 0x57 {
             branch_pc.insert(pc, last.pc);
@@ -1627,7 +1688,9 @@ fn compute_control_dependence(insns: &[Instruction], cfg: &ControlFlowGraph) -> 
         }
         let ip = ipdom[a].unwrap_or(exit);
         for &b in &succ[a] {
-            if b == exit || has_bit(&pdom[b], a) {
+            // Skip a successor that post-dominates the branch: it is executed on
+            // every path out of `a`, so no control dependence on `a` exists.
+            if b == exit || has_bit(&pdom[a], b) {
                 continue;
             }
             let mut cur = b;
@@ -2183,6 +2246,200 @@ fn build_create2_salt() -> Fixture {
     fixture(a)
 }
 
+fn build_const_slot_calldata_value_sstore() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x04);
+    a.mark("calldataload_value");
+    a.op(0x35); // value = CALLDATALOAD(4)
+    a.push1(0x05); // constant storage slot
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_calldata_slot_const_value_sstore() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x2a); // constant value
+    a.push1(0x04);
+    a.mark("calldataload_slot");
+    a.op(0x35); // slot = CALLDATALOAD(4)
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_mstore_overwrite_taint_kill() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x04);
+    a.op(0x35); // tainted value
+    a.push1(0x80);
+    a.mark("tainted_mstore");
+    a.op(0x52);
+    a.push1(0x42); // clean constant
+    a.push1(0x80);
+    a.mark("clean_mstore");
+    a.op(0x52);
+    a.push1(0x80);
+    a.mark("mload");
+    a.op(0x51);
+    a.push1(0x00);
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_calldatacopy_mload_delegatecall() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x20); // size
+    a.push1(0x00); // src
+    a.push1(0x00); // dest
+    a.mark("calldatacopy");
+    a.op(0x37);
+    a.push1(0x00); // retSize
+    a.push1(0x00); // retOffset
+    a.push1(0x00); // argsSize
+    a.push1(0x00); // argsOffset
+    a.push1(0x00);
+    a.mark("mload");
+    a.op(0x51);
+    a.push1(0xff); // gas
+    a.mark("delegatecall");
+    a.op(0xf4);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_returndatacopy_mload_sstore() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x20); // size
+    a.push1(0x00); // src
+    a.push1(0x00); // dest
+    a.mark("returndatacopy");
+    a.op(0x3e);
+    a.push1(0x00);
+    a.mark("mload");
+    a.op(0x51);
+    a.push1(0x01); // constant slot
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_mcopy_taint_provenance() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x04);
+    a.mark("calldataload");
+    a.op(0x35);
+    a.push1(0x00);
+    a.mark("source_mstore");
+    a.op(0x52);
+    a.push1(0x20); // size
+    a.push1(0x00); // src
+    a.push1(0x20); // dest
+    a.mark("mcopy");
+    a.op(0x5e);
+    a.push1(0x20);
+    a.mark("dest_mload");
+    a.op(0x51);
+    a.push1(0x00);
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_symbolic_mstore_conservative() -> Fixture {
+    let mut a = Asm::new();
+    a.push1(0x04);
+    a.mark("calldataload_value");
+    a.op(0x35);
+    a.push1(0x00);
+    a.mark("calldataload_offset");
+    a.op(0x35);
+    a.mark("symbolic_mstore");
+    a.op(0x52);
+    a.push1(0x80);
+    a.mark("known_mload");
+    a.op(0x51);
+    a.push1(0x00);
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_nested_guards_slice() -> Fixture {
+    let mut a = Asm::new();
+    a.mark("outer_caller");
+    a.op(0x33); // CALLER
+    a.push20([0xaa; 20]);
+    a.mark("outer_eq");
+    a.op(0x14);
+    a.mark("outer_iszero");
+    a.op(0x15);
+    a.push_label("revert_outer");
+    a.mark("outer_jumpi");
+    a.op(0x57);
+
+    // Second, inner guard block.
+    a.push1(0x00);
+    a.mark("inner_sload");
+    a.op(0x54);
+    a.push1(0x01);
+    a.mark("inner_eq");
+    a.op(0x14);
+    a.mark("inner_iszero");
+    a.op(0x15);
+    a.push_label("revert_inner");
+    a.mark("inner_jumpi");
+    a.op(0x57);
+
+    // Guarded sink body: SSTORE(const slot, calldata value).
+    a.push1(0x04);
+    a.mark("data_calldataload");
+    a.op(0x35);
+    a.push1(0x00);
+    a.mark("sink_sstore");
+    a.op(0x55);
+    a.op(0x00);
+
+    a.label("revert_outer");
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+
+    a.label("revert_inner");
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+
+    a.mark("dead_block");
+    a.label("dead_block");
+    a.push1(0x01);
+    a.push1(0x02);
+    a.op(0x01);
+    a.op(0x50);
+    a.op(0x00);
+    fixture(a)
+}
+
+fn build_timestamp_mod_sstore() -> Fixture {
+    let mut a = Asm::new();
+    a.op(0x42); // TIMESTAMP
+    a.push1(0x0a);
+    a.mark("mod");
+    a.op(0x06);
+    a.push1(0x01);
+    a.mark("sstore");
+    a.op(0x55);
+    a.op(0x00);
+    fixture(a)
+}
+
 fn build_multi_function() -> Fixture {
     let mut a = Asm::new();
     // Dispatcher: selector = calldataload(0) >> 0xe0
@@ -2606,4 +2863,155 @@ fn analysis_and_slicing_are_deterministic() {
     let a4 = analyze_taint(&insns, &cfg);
     assert_eq!(a3, a4);
     let _ = f.bytecode.len();
+}
+
+#[test]
+fn constant_slot_with_calldata_value_is_not_arbitrary_write() {
+    let f = build_const_slot_calldata_value_sstore();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let slot = analysis
+        .flow_at(pc, SinkKind::SstoreSlot)
+        .expect("sstore slot sink recorded");
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(slot.taint.is_empty());
+    assert!(slot.unhashed.is_empty());
+    assert!(value.taint.contains(Taint::CALLDATA));
+    assert!(value.unhashed.contains(Taint::CALLDATA));
+    assert!(!analysis.has_finding(FindingKind::ArbitraryStorageWrite, pc));
+    assert!(analysis.findings.is_empty());
+}
+
+#[test]
+fn calldata_slot_with_constant_value_is_arbitrary_write() {
+    let f = build_calldata_slot_const_value_sstore();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let slot = analysis
+        .flow_at(pc, SinkKind::SstoreSlot)
+        .expect("sstore slot sink recorded");
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(slot.taint.contains(Taint::CALLDATA));
+    assert!(slot.unhashed.contains(Taint::CALLDATA));
+    assert!(value.taint.is_empty());
+    assert!(analysis.has_finding(FindingKind::ArbitraryStorageWrite, pc));
+}
+
+#[test]
+fn mstore_clean_overwrite_kills_prior_taint() {
+    let f = build_mstore_overwrite_taint_kill();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(value.taint.is_empty());
+    assert!(analysis.findings.is_empty());
+}
+
+#[test]
+fn calldatacopy_mload_delegatecall_is_tainted() {
+    let f = build_calldatacopy_mload_delegatecall();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["delegatecall"];
+    let target = analysis
+        .flow_at(pc, SinkKind::DelegatecallTarget)
+        .expect("delegatecall target sink recorded");
+    assert!(target.taint.contains(Taint::CALLDATA));
+    assert!(analysis.has_finding(FindingKind::TaintedDelegatecallTarget, pc));
+}
+
+#[test]
+fn returndatacopy_propagates_return_data_taint() {
+    let f = build_returndatacopy_mload_sstore();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(value.taint.contains(Taint::RETURN_DATA));
+    assert!(!value.taint.contains(Taint::CALLDATA));
+    assert!(!analysis.has_finding(FindingKind::ArbitraryStorageWrite, pc));
+}
+
+#[test]
+fn mcopy_propagates_taint_and_backward_slice() {
+    let f = build_mcopy_taint_provenance();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(value.taint.contains(Taint::CALLDATA));
+    assert!(analysis.findings.is_empty());
+
+    let report = slice_for_sink(&f.insns, &f.cfg, pc);
+    let slice: BTreeSet<usize> = report.slice_pcs.iter().copied().collect();
+    assert!(slice.contains(&f.pcs["mcopy"]));
+    assert!(slice.contains(&f.pcs["dest_mload"]));
+    assert!(slice.contains(&f.pcs["source_mstore"]));
+    assert!(slice.contains(&f.pcs["calldataload"]));
+}
+
+#[test]
+fn symbolic_mstore_taint_is_not_dropped() {
+    let f = build_symbolic_mstore_conservative();
+    let analysis = analyze_taint(&f.insns, &f.cfg);
+    let pc = f.pcs["sstore"];
+    let value = analysis
+        .flow_at(pc, SinkKind::SstoreValue)
+        .expect("sstore value sink recorded");
+    assert!(value.taint.contains(Taint::CALLDATA));
+}
+
+#[test]
+fn nested_guard_backward_slice_retains_both_guards() {
+    let f = build_nested_guards_slice();
+    let sink_pc = f.pcs["sink_sstore"];
+    let report = slice_for_sink(&f.insns, &f.cfg, sink_pc);
+    assert!(!report.truncated);
+    let slice: BTreeSet<usize> = report.slice_pcs.iter().copied().collect();
+    // Inner guard and its dependencies.
+    assert!(slice.contains(&f.pcs["inner_jumpi"]));
+    assert!(slice.contains(&f.pcs["inner_sload"]));
+    assert!(slice.contains(&f.pcs["inner_eq"]));
+    assert!(slice.contains(&f.pcs["inner_iszero"]));
+    // Outer transitive guard and its dependencies.
+    assert!(slice.contains(&f.pcs["outer_jumpi"]));
+    assert!(slice.contains(&f.pcs["outer_caller"]));
+    assert!(slice.contains(&f.pcs["outer_eq"]));
+    assert!(slice.contains(&f.pcs["outer_iszero"]));
+    // Data path to the sink.
+    assert!(slice.contains(&f.pcs["data_calldataload"]));
+    // Unreachable dead code is stripped.
+    assert!(!slice.contains(&f.pcs["dead_block"]));
+    assert!(report.control_insns >= 2);
+}
+
+#[test]
+fn prevrandao_weak_randomness_vs_timestamp_deadline_safe() {
+    let prevrandao = build_prevrandao_mod_sstore();
+    let analysis = analyze_taint(&prevrandao.insns, &prevrandao.cfg);
+    let pc = prevrandao.pcs["sstore"];
+    assert!(analysis.has_finding(FindingKind::WeakOnchainRandomness, pc));
+
+    let timestamp_mod = build_timestamp_mod_sstore();
+    let analysis = analyze_taint(&timestamp_mod.insns, &timestamp_mod.cfg);
+    let pc = timestamp_mod.pcs["sstore"];
+    assert!(analysis.has_finding(FindingKind::WeakOnchainRandomness, pc));
+
+    let deadline = build_deadline_check();
+    let analysis = analyze_taint(&deadline.insns, &deadline.cfg);
+    let pc = deadline.pcs["guard_jumpi"];
+    let cond = analysis
+        .flow_at(pc, SinkKind::BranchCondition)
+        .expect("branch condition sink recorded");
+    assert!(cond.taint.contains(Taint::BLOCK_ENV));
+    assert!(!cond.random_mix.contains(Taint::BLOCK_ENV));
+    assert!(!analysis.has_finding(FindingKind::WeakOnchainRandomness, pc));
+    assert!(analysis.findings.is_empty());
 }
