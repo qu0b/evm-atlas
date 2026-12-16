@@ -239,6 +239,7 @@ enum Val {
         is_get_pool: bool,
     },
     Delta(u64),
+    SwapOutput(u64),
 }
 
 impl Val {
@@ -522,17 +523,19 @@ impl MemState {
             }
         }
         // also scan const byte stream for factory
-        for start in offset..end.saturating_sub(FACTORY.len() as u64) {
-            let mut ok = true;
-            for (j, expected) in FACTORY.iter().enumerate() {
-                if self.const_bytes.get(&(start + j as u64)) != Some(expected) {
-                    ok = false;
+        if end >= offset.saturating_add(FACTORY.len() as u64) {
+            for start in offset..=end - FACTORY.len() as u64 {
+                let mut ok = true;
+                for (j, expected) in FACTORY.iter().enumerate() {
+                    if self.const_bytes.get(&(start + j as u64)) != Some(expected) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    has_factory = true;
                     break;
                 }
-            }
-            if ok {
-                has_factory = true;
-                break;
             }
         }
         if size == 0 {
@@ -753,11 +756,11 @@ fn simulate_block(insns: &[Instruction], block: &evm_re::cfg::BasicBlock) -> Blo
                     _ => CmpOp::Sgt,
                 };
                 if let (Val::Const { bytes: ab, .. }, Val::Const { bytes: bb, .. }) = (&a, &b_val) {
+                    // EVM comparison semantics: operands are (top, second) and the
+                    // operator computes `top OP second`, i.e. `a OP b` here.
                     let ord = match op {
-                        CmpOp::Lt => const_compare_unsigned(ab, bb),
-                        CmpOp::Gt => const_compare_unsigned(bb, ab),
-                        CmpOp::Slt => const_compare_signed(ab, bb),
-                        CmpOp::Sgt => const_compare_signed(bb, ab),
+                        CmpOp::Lt | CmpOp::Gt => const_compare_unsigned(ab, bb),
+                        CmpOp::Slt | CmpOp::Sgt => const_compare_signed(ab, bb),
                     };
                     let truth = match op {
                         CmpOp::Lt | CmpOp::Slt => ord == std::cmp::Ordering::Less,
@@ -806,10 +809,17 @@ fn simulate_block(insns: &[Instruction], block: &evm_re::cfg::BasicBlock) -> Blo
                 let in_offset = pop(&mut stack);
                 let _in_size = pop(&mut stack);
                 let ret_offset = pop(&mut stack);
-                let _ret_size = pop(&mut stack);
+                let ret_size = pop(&mut stack);
                 let call = inspect_call(insn.pc, CallKind::Call, &mem, in_offset.clone());
                 if let Some(r) = ret_offset.as_u64() {
-                    mem.store_word(r, Val::Unknown);
+                    if call.selector == Some(SEL_SWAP) {
+                        mem.store_word(r, Val::SwapOutput(0));
+                        if ret_size.as_u64().unwrap_or(0) >= 64 {
+                            mem.store_word(r.saturating_add(32), Val::SwapOutput(1));
+                        }
+                    } else {
+                        mem.store_word(r, Val::Unknown);
+                    }
                 }
                 sim.calls.push(call);
                 stack.push(Val::Unknown);
@@ -899,10 +909,22 @@ struct AuthGuard {
     unauthorized_target: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeltaCheckKind {
+    /// A complete signed check that rejects non-positive (<= 0 or < 1) int256 values.
+    SignedPositive,
+    /// `ISZERO(SHR(255, delta))`: top bit clear, i.e. a non-negative int256.
+    SignBitNonNegative,
+    /// Unsigned nonzero check such as `GT(delta, 0)`. Insufficient on its own
+    /// because `int256(-1)` is `U256::MAX`.
+    UnsignedNonZero,
+}
+
 #[derive(Debug, Clone)]
 struct PositivityGuard {
     block_pc: usize,
     delta_offset: u64,
+    kind: DeltaCheckKind,
     authorized_target: usize,
     unauthorized_target: usize,
 }
@@ -911,6 +933,7 @@ struct PositivityGuard {
 struct SlippageGuard {
     block_pc: usize,
     cmp_pc: usize,
+    rejects_low_output: bool,
 }
 
 fn block_is_revert(cfg: &ControlFlowGraph, pc: usize) -> bool {
@@ -929,9 +952,9 @@ fn negate_val(v: Val) -> Val {
 
 fn is_pool_identity(v: &Val) -> Option<&'static str> {
     match v {
-        Val::Const { bytes, push_len } if *push_len == 20 => {
+        Val::Const { bytes, push_len } if (15..=20).contains(push_len) => {
             if bytes[..12].iter().all(|&b| b == 0) && bytes[12..].iter().any(|&b| b != 0) {
-                Some("PUSH20 constant pool")
+                Some("PUSH15..PUSH20 constant pool")
             } else {
                 None
             }
@@ -984,10 +1007,73 @@ fn recognize_pool_auth(pred: &Val) -> Option<&'static str> {
     }
 }
 
-fn recognize_positive_delta(pred: &Val) -> Option<u64> {
+fn delta_checks_from_val(pred: &Val) -> Vec<(u64, DeltaCheckKind)> {
     match pred {
+        Val::Not(inner) => match inner.as_ref() {
+            // `NOT(ISZERO(x))` is the boolean `x != 0` predicate.
+            Val::IsZero(inner2) => delta_checks_from_val(inner2),
+            // `!(delta < 1)` signed is `delta >= 1`, which implies `delta > 0`.
+            Val::Cmp {
+                op: CmpOp::Slt,
+                a,
+                b,
+            } => match (a.as_ref(), b.as_u64()) {
+                (Val::Delta(off), Some(1)) => vec![(*off, DeltaCheckKind::SignedPositive)],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
         Val::Cmp {
             op: CmpOp::Sgt,
+            a,
+            b,
+        } => match (a.as_ref(), b.as_ref()) {
+            // Only signed SGT(delta, 0) is a complete check here. Unsigned GT is
+            // NOT accepted.
+            (Val::Delta(off), other) if other.is_zero() => {
+                vec![(*off, DeltaCheckKind::SignedPositive)]
+            }
+            _ => Vec::new(),
+        },
+        Val::Cmp {
+            op: CmpOp::Slt,
+            a,
+            b,
+        } => match (a.as_ref(), b.as_ref()) {
+            (other, Val::Delta(off)) if other.is_zero() => {
+                vec![(*off, DeltaCheckKind::SignedPositive)]
+            }
+            _ => Vec::new(),
+        },
+        // Conjunction: combine partial checks, e.g. sign-bit clear AND unsigned > 0.
+        Val::Bin { op: 0x16, a, b } => {
+            let mut checks = delta_checks_from_val(a);
+            checks.extend(delta_checks_from_val(b));
+            checks
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn sign_bit_nonnegative(v: &Val) -> Option<u64> {
+    let Val::IsZero(inner) = v else {
+        return None;
+    };
+    let Val::Bin { op: 0x1c, a, b } = inner.as_ref() else {
+        return None;
+    };
+    if a.as_u64() == Some(255)
+        && let Val::Delta(off) = b.as_ref()
+    {
+        return Some(*off);
+    }
+    None
+}
+
+fn unsigned_nonzero_delta(v: &Val) -> Option<u64> {
+    match v {
+        Val::Cmp {
+            op: CmpOp::Gt,
             a,
             b,
         } => match (a.as_ref(), b.as_ref()) {
@@ -995,7 +1081,7 @@ fn recognize_positive_delta(pred: &Val) -> Option<u64> {
             _ => None,
         },
         Val::Cmp {
-            op: CmpOp::Slt,
+            op: CmpOp::Lt,
             a,
             b,
         } => match (a.as_ref(), b.as_ref()) {
@@ -1003,6 +1089,87 @@ fn recognize_positive_delta(pred: &Val) -> Option<u64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn recognize_delta_checks(pred: &Val) -> Vec<(u64, DeltaCheckKind)> {
+    let mut out = Vec::new();
+    // Unwrap `NOT(ISZERO(x))` so the inner conjunction/value is examined.
+    let normalized = match pred {
+        Val::Not(inner) if matches!(inner.as_ref(), Val::IsZero(_)) => {
+            if let Val::IsZero(inner2) = inner.as_ref() {
+                inner2.as_ref()
+            } else {
+                pred
+            }
+        }
+        other => other,
+    };
+    out.extend(delta_checks_from_val(normalized));
+    if let Val::Bin { op: 0x16, a, b } = normalized {
+        if let Some(off) = sign_bit_nonnegative(a) {
+            out.push((off, DeltaCheckKind::SignBitNonNegative));
+        }
+        if let Some(off) = sign_bit_nonnegative(b) {
+            out.push((off, DeltaCheckKind::SignBitNonNegative));
+        }
+        if let Some(off) = unsigned_nonzero_delta(a) {
+            out.push((off, DeltaCheckKind::UnsignedNonZero));
+        }
+        if let Some(off) = unsigned_nonzero_delta(b) {
+            out.push((off, DeltaCheckKind::UnsignedNonZero));
+        }
+    }
+    // Also recognize the partials directly when they appear as standalone guards.
+    if let Some(off) = sign_bit_nonnegative(normalized) {
+        out.push((off, DeltaCheckKind::SignBitNonNegative));
+    }
+    if let Some(off) = unsigned_nonzero_delta(normalized) {
+        out.push((off, DeltaCheckKind::UnsignedNonZero));
+    }
+    out.sort_by_key(|(off, kind)| (*off, *kind as u8));
+    out.dedup();
+    out
+}
+
+fn cmp_rejects_low_output(cond: &Val) -> bool {
+    let (base, negated) = match cond {
+        Val::Not(inner) => (inner.as_ref(), true),
+        other => (other, false),
+    };
+    let Val::Cmp { op, a, b } = base else {
+        return false;
+    };
+    let a_out = matches!(a.as_ref(), Val::SwapOutput(_));
+    let b_out = matches!(b.as_ref(), Val::SwapOutput(_));
+    if a_out == b_out {
+        // Fall back to treating an unknown non-constant operand as the swap output
+        // when provenance was lost (e.g. output passed through arithmetic).
+        let a_const = a.as_const().is_some();
+        let b_const = b.as_const().is_some();
+        if a_const == b_const {
+            return false;
+        }
+        let a_is_out = !a_const;
+        let low_when_cmp_true = match op {
+            CmpOp::Lt | CmpOp::Slt => a_is_out,
+            CmpOp::Gt | CmpOp::Sgt => !a_is_out,
+        };
+        return if negated {
+            !low_when_cmp_true
+        } else {
+            low_when_cmp_true
+        };
+    }
+    // For a OP b: Lt/Slt true means a < b; Gt/Sgt true means a > b.
+    let low_when_cmp_true = match op {
+        CmpOp::Lt | CmpOp::Slt => a_out,
+        CmpOp::Gt | CmpOp::Sgt => b_out,
+    };
+    if negated {
+        !low_when_cmp_true
+    } else {
+        low_when_cmp_true
     }
 }
 
@@ -1040,36 +1207,36 @@ fn classify_guards(
         let false_pred = negate_val(jumpi.cond.clone());
 
         if !true_revert {
-            if let Some(kind) = recognize_pool_auth(&true_pred) {
-                let _ = kind;
+            if recognize_pool_auth(&true_pred).is_some() {
                 auth_guards.push(AuthGuard {
                     block_pc,
                     authorized_target: dest,
                     unauthorized_target: false_dest,
                 });
             }
-            if let Some(off) = recognize_positive_delta(&true_pred) {
+            for (off, kind) in recognize_delta_checks(&true_pred) {
                 pos_guards.push(PositivityGuard {
                     block_pc,
                     delta_offset: off,
+                    kind,
                     authorized_target: dest,
                     unauthorized_target: false_dest,
                 });
             }
         }
         if !false_revert {
-            if let Some(kind) = recognize_pool_auth(&false_pred) {
-                let _ = kind;
+            if recognize_pool_auth(&false_pred).is_some() {
                 auth_guards.push(AuthGuard {
                     block_pc,
                     authorized_target: false_dest,
                     unauthorized_target: dest,
                 });
             }
-            if let Some(off) = recognize_positive_delta(&false_pred) {
+            for (off, kind) in recognize_delta_checks(&false_pred) {
                 pos_guards.push(PositivityGuard {
                     block_pc,
                     delta_offset: off,
+                    kind,
                     authorized_target: false_dest,
                     unauthorized_target: dest,
                 });
@@ -1078,7 +1245,21 @@ fn classify_guards(
         if let Some(cmp_pc) = jumpi.last_cmp_pc
             && (true_revert || false_revert)
         {
-            slippage_guards.push(SlippageGuard { block_pc, cmp_pc });
+            let revert_cond = if true_revert != false_revert {
+                if true_revert {
+                    Some(&true_pred)
+                } else {
+                    Some(&false_pred)
+                }
+            } else {
+                None
+            };
+            let rejects_low_output = revert_cond.map(cmp_rejects_low_output).unwrap_or(false);
+            slippage_guards.push(SlippageGuard {
+                block_pc,
+                cmp_pc,
+                rejects_low_output,
+            });
         }
     }
 }
@@ -1407,12 +1588,16 @@ fn detect_spot_or_zero_window(region: &FunctionRegion<'_>, findings: &mut Vec<Fi
                 let is_proper = call
                     .observe_windows
                     .as_ref()
-                    .map(|w| w.iter().any(|&x| x >= 600))
+                    .map(|w| {
+                        if w.len() < 2 {
+                            return false;
+                        }
+                        let max = w.iter().copied().max().unwrap_or(0);
+                        let min = w.iter().copied().min().unwrap_or(0);
+                        max.saturating_sub(min) >= 600
+                    })
                     .unwrap_or(false);
-                let is_short = match &call.observe_windows {
-                    Some(w) => w.len() <= 1 || w.iter().copied().max().unwrap_or(0) < 60,
-                    None => true,
-                };
+                let is_short = !is_proper;
                 if is_proper {
                     has_proper_twap = true;
                 }
@@ -1467,43 +1652,60 @@ fn has_post_swap_slippage_check(
     swap_block: usize,
     swap_pc: usize,
 ) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(swap_block);
-    visited.insert(swap_block);
-    while let Some(block_pc) = queue.pop_front() {
-        if visited.len() > MAX_FUNCTION_BLOCKS {
-            break;
+    // Explore forward from the swap block tracking whether every path to a
+    // normal (non-reverting) exit has passed a correctly-polarized slippage
+    // guard. A guard sitting on only one branch does not protect the other.
+    let mut visited: BTreeSet<(usize, bool)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, bool)> = VecDeque::new();
+    queue.push_back((swap_block, false));
+    while let Some((block_pc, seen_guard)) = queue.pop_front() {
+        if !visited.insert((block_pc, seen_guard)) {
+            continue;
         }
-        for guard in &region.slippage_guards {
-            if guard.block_pc != block_pc {
-                continue;
-            }
-            if block_pc == swap_block && guard.cmp_pc <= swap_pc {
-                continue;
-            }
-            return true;
+        if visited.len() > MAX_FUNCTION_BLOCKS * 2 {
+            return false;
         }
-        if let Some(block) = region.cfg.blocks.get(&block_pc) {
-            for edge in &block.edges {
-                if region.reachable.contains(&edge.target_pc) && visited.insert(edge.target_pc) {
-                    queue.push_back(edge.target_pc);
-                }
+        let guard_here = region.slippage_guards.iter().any(|g| {
+            g.block_pc == block_pc
+                && g.rejects_low_output
+                && !(block_pc == swap_block && g.cmp_pc <= swap_pc)
+        });
+        let seen_guard = seen_guard || guard_here;
+        let Some(block) = region.cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        let next_blocks: Vec<usize> = block
+            .edges
+            .iter()
+            .map(|e| e.target_pc)
+            .filter(|t| region.reachable.contains(t))
+            .collect();
+        if next_blocks.is_empty() {
+            // Reverting paths undo the swap and are safe; a normal exit without
+            // a guard is not.
+            if !block.ends_with_revert && !seen_guard {
+                return false;
             }
+            continue;
+        }
+        for target in next_blocks {
+            queue.push_back((target, seen_guard));
         }
     }
-    false
+    true
 }
 
 fn call_has_extreme_limit(region: &FunctionRegion<'_>, block_pc: usize, call: &CallSite) -> bool {
-    if let Some(word) = call.args.get(3).and_then(Val::as_const) {
-        if is_extreme_sqrt_limit(&word) {
-            return true;
-        }
-        // If the fourth ABI word is resolved to a concrete non-extreme constant, trust it.
-        return false;
+    if let Some(arg) = call.args.get(3) {
+        // If the fourth ABI word is resolved to a concrete value, trust it.
+        // Dynamic/calldata limits are caller-supplied and must not be treated as
+        // hardcoded extreme limits even if unrelated constants appear in the block.
+        return arg
+            .as_const()
+            .map(|word| is_extreme_sqrt_limit(&word))
+            .unwrap_or(false);
     }
-    // Fallback when memory construction was not statically resolved: check constants in block.
+    // Fallback only when memory construction was not statically resolved at all.
     region
         .sims
         .get(&block_pc)
@@ -1565,18 +1767,24 @@ fn detect_unchecked_delta(region: &FunctionRegion<'_>, findings: &mut Vec<Findin
             let Some(delta_off) = delta_off else {
                 continue;
             };
-            let guarded = region.pos_guards.iter().any(|g| {
-                g.delta_offset == delta_off
-                    && guard_dominates_sink(
-                        region.cfg,
-                        &region.dom,
-                        &mut reach_cache,
-                        g.block_pc,
-                        g.authorized_target,
-                        g.unauthorized_target,
-                        block_pc,
-                    )
-            });
+            let mut dominates = |kind: DeltaCheckKind| {
+                region.pos_guards.iter().any(|g| {
+                    g.delta_offset == delta_off
+                        && g.kind == kind
+                        && guard_dominates_sink(
+                            region.cfg,
+                            &region.dom,
+                            &mut reach_cache,
+                            g.block_pc,
+                            g.authorized_target,
+                            g.unauthorized_target,
+                            block_pc,
+                        )
+                })
+            };
+            let guarded = dominates(DeltaCheckKind::SignedPositive)
+                || (dominates(DeltaCheckKind::SignBitNonNegative)
+                    && dominates(DeltaCheckKind::UnsignedNonZero));
             if !guarded {
                 findings.push(Finding {
                     detector: Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck,
@@ -1903,6 +2111,88 @@ fn emit_require_positive_slt(a: &mut Asm, delta_offset: u64) {
     a.jumpi("revert");
 }
 
+fn emit_require_positive_gt_unsigned(a: &mut Asm, delta_offset: u64) {
+    // UNSIGNED GT(delta, 0): int256(-1) == U256::MAX passes this!
+    a.push0();
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.op(0x11); // GT(delta, 0) unsigned
+    a.op(0x15);
+    a.jumpi("revert");
+}
+
+fn emit_require_negative_slt(a: &mut Asm, delta_offset: u64) {
+    // require(delta < 0) signed: SLT(delta, 0), inverted polarity.
+    a.push0();
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.op(0x12); // SLT(delta, 0)
+    a.op(0x15);
+    a.jumpi("revert");
+}
+
+fn emit_require_slt_one_negated(a: &mut Asm, delta_offset: u64) {
+    // require(!(delta < 1)): SLT(delta, 1), ISZERO, require ISZERO, JUMPI revert.
+    a.push_u64(1);
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.op(0x12); // SLT(delta, 1)
+    a.op(0x15); // ISZERO -> delta >= 1
+    a.op(0x15); // require
+    a.jumpi("revert");
+}
+
+fn emit_require_sign_bit_only(a: &mut Asm, delta_offset: u64) {
+    // Sign bit clear alone still allows delta == 0 and must not clear the finding.
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.push_u64(255);
+    a.op(0x1c); // SHR(255, delta)
+    a.op(0x15); // ISZERO -> non-negative
+    a.op(0x15); // require
+    a.jumpi("revert");
+}
+
+fn emit_require_sign_bit_and_gt(a: &mut Asm, delta_offset: u64) {
+    // require(iszero(shr(255, delta)) && gt(delta, 0))
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.push_u64(255);
+    a.op(0x1c); // SHR(255, delta)
+    a.op(0x15); // ISZERO: sign bit clear
+    a.push0();
+    a.push_u64(delta_offset);
+    a.op(0x35);
+    a.op(0x11); // GT(delta, 0) unsigned
+    a.op(0x16); // AND
+    a.op(0x15); // require
+    a.jumpi("revert");
+}
+
+fn emit_require_allowed_mapping_vyper(a: &mut Asm) {
+    // Vyper key order: keccak256(slot . caller) at slot 0.
+    a.push0();
+    a.push0();
+    a.op(0x52); // mstore(0, 0) slot
+    a.op(0x33); // CALLER
+    a.push_u64(0x20);
+    a.op(0x52); // mstore(0x20, caller)
+    a.push_u64(0x40);
+    a.push0();
+    a.op(0x20); // KECCAK256(0, 0x40)
+    a.op(0x54); // SLOAD
+    a.op(0x15);
+    a.jumpi("revert");
+}
+
+fn emit_require_caller_eq_push15(a: &mut Asm, addr15: [u8; 15]) {
+    a.op(0x33);
+    a.push_slice(&addr15); // PUSH15 immutable pool with leading zero bytes
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("revert");
+}
+
 fn emit_sstore_dummy(a: &mut Asm) {
     a.push_u64(1);
     a.push_u64(0);
@@ -1967,13 +2257,36 @@ fn emit_swap_call(a: &mut Asm, limit_word: [u8; 32]) {
     emit_call(a, 0, 0xa4, 0x200, 0x40);
 }
 
+fn emit_swap_call_dynamic_limit(a: &mut Asm, calldata_offset: u64) {
+    a.store_selector(0, SEL_SWAP);
+    a.mstore_u64(4, 0x1234);
+    a.mstore_u64(0x24, 0);
+    a.mstore_u64(0x44, 0x1000);
+    // sqrtPriceLimitX96 comes from caller calldata, not a hardcoded extreme.
+    a.push_u64(calldata_offset);
+    a.op(0x35);
+    a.push_u64(0x64);
+    a.op(0x52);
+    a.mstore_u64(0x84, 0xa0);
+    emit_call(a, 0, 0xa4, 0x200, 0x40);
+}
+
 fn emit_post_swap_slippage_guard(a: &mut Asm) {
-    // require(amountOut >= amountOutMin): LT -> ISZERO -> JUMPI revert
+    // require(amountOut > amountOutMin): LT(min, out) -> ISZERO -> JUMPI revert
     a.push_u64(0x200);
     a.op(0x51); // MLOAD amountOut
     a.push_u64(0x1234);
-    a.op(0x10); // LT
+    a.op(0x10); // LT (min < out)
     a.op(0x15);
+    a.jumpi("revert");
+}
+
+fn emit_inverted_post_swap_slippage_guard(a: &mut Asm) {
+    // WRONG polarity: revert when amountOut > amountOutMin.
+    a.push_u64(0x1234);
+    a.push_u64(0x200);
+    a.op(0x51); // MLOAD amountOut (top)
+    a.op(0x11); // GT(out, minOut)
     a.jumpi("revert");
 }
 
@@ -2535,4 +2848,249 @@ fn adversarial_24kib_guard_flood_stays_under_one_second() {
         "analysis took {elapsed:?}"
     );
     assert!(!report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Red-team audit regressions: signedness, pool-vs-consumer, anti-decoy, slippage, data sections
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn unsigned_gt_delta_guard_still_flags_signedness_finding() {
+    // int256(-1) == U256::MAX passes unsigned GT(delta, 0), so this guard MUST NOT clear.
+    let code = swap_callback_with_guard(|a| emit_require_positive_gt_unsigned(a, 4), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck));
+}
+
+#[test]
+fn inverted_negative_slt_delta_guard_still_flags_signedness_finding() {
+    // require(delta < 0) admits negative int256 values; must still flag.
+    let code = swap_callback_with_guard(|a| emit_require_negative_slt(a, 4), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck));
+}
+
+#[test]
+fn slt_one_negated_guard_clears_signedness_finding() {
+    // require(!(delta < 1)) -> signed delta >= 1 -> positive.
+    let code = swap_callback_with_guard(|a| emit_require_slt_one_negated(a, 4), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(!report.has_detector(Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck));
+}
+
+#[test]
+fn sign_bit_and_unsigned_gt_guard_clears_signedness_finding() {
+    // iszero(shr(255, delta)) && gt(delta, 0) rejects negatives AND zero.
+    let code = swap_callback_with_guard(|a| emit_require_sign_bit_and_gt(a, 4), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(!report.has_detector(Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck));
+}
+
+#[test]
+fn sign_bit_only_guard_still_flags_missing_zero_check() {
+    let code = swap_callback_with_guard(|a| emit_require_sign_bit_only(a, 4), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UncheckedSignedDeltaOverflowOrMissingZeroCheck));
+}
+
+#[test]
+fn pool_implementing_slot0_is_not_flagged_as_spot_consumer() {
+    let code = dispatch_contract(vec![
+        (
+            SEL_SLOT0,
+            "slot0",
+            Box::new(|a| {
+                a.push0();
+                a.op(0x54); // SLOAD sqrtPriceX96
+                a.push0();
+                a.op(0x52);
+                a.push_u64(0x20);
+                a.push0();
+                a.op(0xf3); // RETURN
+            }),
+        ),
+        (
+            [0xde, 0xad, 0xbe, 0xef],
+            "swapMutation",
+            Box::new(|a| {
+                emit_sstore_dummy(a);
+                a.store_selector(0, SEL_TRANSFER);
+                a.push20([0x33; 20]);
+                a.push_u64(4);
+                a.op(0x52);
+                a.push_u64(100);
+                a.push_u64(0x24);
+                a.op(0x52);
+                emit_call(a, 0, 0x44, 0, 0);
+                a.op(0x00);
+            }),
+        ),
+    ]);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(
+        !report.has_detector(Detector::ManipulableSpotSlot0OrZeroWindowTwap),
+        "pool implementing slot0() must not be treated as a slot0 consumer: {:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn decoy_pool_init_code_hash_without_caller_compare_still_flags_callback() {
+    let code = single_fn_contract(SEL_SWAP_CALLBACK, |a| {
+        // Compute CREATE2-style pool hash but compare against a constant, not CALLER.
+        a.push32(POOL_INIT_CODE_HASH);
+        a.push0();
+        a.op(0x52);
+        a.push_u64(0xff);
+        a.push_u64(0x20);
+        a.op(0x52);
+        a.push20(FACTORY);
+        a.push_u64(0x40);
+        a.op(0x52);
+        a.push_u64(0x60);
+        a.push0();
+        a.op(0x20); // KECCAK256
+        a.push20(TEST_POOL);
+        a.op(0x14);
+        a.op(0x15);
+        a.jumpi("revert");
+        emit_erc20_transfer_delta(a, 4);
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+#[test]
+fn decoy_pool_init_code_hash_constant_without_compare_still_flags_callback() {
+    let code = single_fn_contract(SEL_SWAP_CALLBACK, |a| {
+        // Init hash sits in code but is never bound to CALLER at all.
+        a.push32(POOL_INIT_CODE_HASH);
+        a.push0();
+        a.op(0x52);
+        emit_erc20_transfer_delta(a, 4);
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+#[test]
+fn vyper_mapping_key_order_allowed_pools_guard_blocks_callback_finding() {
+    let code = swap_callback_with_guard(emit_require_allowed_mapping_vyper, 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(!report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+#[test]
+fn push15_immutable_pool_guard_blocks_callback_finding() {
+    let addr15 = [0xcd; 15];
+    let code = swap_callback_with_guard(move |a| emit_require_caller_eq_push15(a, addr15), 4);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(!report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+#[test]
+fn guard_after_erc20_call_sink_still_flags_callback() {
+    let code = single_fn_contract(SEL_SWAP_CALLBACK, |a| {
+        emit_erc20_transfer_delta(a, 4);
+        emit_require_caller_eq_const(a, TEST_POOL);
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UnprotectedUniswapV3Callback));
+}
+
+#[test]
+fn user_supplied_calldata_sqrt_limit_clears_unbounded_swap_finding() {
+    let code = single_fn_contract([0x21, 0x22, 0x23, 0x24], |a| {
+        // Unrelated extreme constant in the same block must not taint a dynamic limit.
+        a.push32(max_sqrt_ratio_word());
+        a.op(0x50);
+        emit_swap_call_dynamic_limit(a, 0x84);
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(!report.has_detector(Detector::UnboundedSqrtPriceLimitOrZeroSlippageSwap));
+}
+
+#[test]
+fn inverted_post_swap_slippage_polarity_still_flags() {
+    let code = single_fn_contract([0x21, 0x22, 0x23, 0x24], |a| {
+        emit_swap_call(a, min_sqrt_ratio_plus_one_word());
+        emit_inverted_post_swap_slippage_guard(a);
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UnboundedSqrtPriceLimitOrZeroSlippageSwap));
+}
+
+#[test]
+fn non_dominating_post_swap_slippage_branch_still_flags() {
+    let code = single_fn_contract([0x21, 0x22, 0x23, 0x24], |a| {
+        emit_swap_call(a, min_sqrt_ratio_plus_one_word());
+        a.push0();
+        a.jumpi("no_guard");
+        emit_post_swap_slippage_guard(a);
+        a.jump("exit");
+        a.label("no_guard");
+        a.op(0x00);
+        a.label("exit");
+        a.op(0x00);
+    });
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.has_detector(Detector::UnboundedSqrtPriceLimitOrZeroSlippageSwap));
+}
+
+#[test]
+fn insufficient_twap_windows_below_600s_all_flag() {
+    for windows in [vec![300u64, 0], vec![1800u64], vec![0u64, 0]] {
+        let windows_for_body = windows.clone();
+        let code = single_fn_contract([0x12, 0x34, 0x56, 0x78], move |a| {
+            emit_observe_call(a, &windows_for_body);
+            emit_sstore_dummy(a);
+            a.op(0x00);
+        });
+        let report = analyze_concentrated_liquidity(&code);
+        assert!(
+            report.has_detector(Detector::ManipulableSpotSlot0OrZeroWindowTwap),
+            "windows={windows:?} should flag"
+        );
+    }
+}
+
+#[test]
+fn cbor_and_unreachable_data_with_all_selectors_cannot_spoof() {
+    let mut code = single_fn_contract([0xaa, 0xbb, 0xcc, 0xdd], |a| {
+        a.op(0x00);
+    });
+    let fake_callback = single_fn_contract(SEL_SWAP_CALLBACK, |a| {
+        emit_sstore_dummy(a);
+        emit_erc20_transfer_delta(a, 4);
+        a.op(0x00);
+    });
+    let fake_spot = single_fn_contract(SEL_SLOT0, |a| {
+        emit_sstore_dummy(a);
+        a.op(0x00);
+    });
+    let fake_swap = single_fn_contract([0x21, 0x22, 0x23, 0x24], |a| {
+        emit_swap_call(a, min_sqrt_ratio_plus_one_word());
+        a.op(0x00);
+    });
+    code.extend_from_slice(&fake_callback);
+    code.extend_from_slice(&fake_spot);
+    code.extend_from_slice(&fake_swap);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&SEL_SWAP_CALLBACK);
+    payload.extend_from_slice(&SEL_SLOT0);
+    payload.extend_from_slice(&SEL_SWAP);
+    append_cbor_metadata(&mut code, &payload);
+    let report = analyze_concentrated_liquidity(&code);
+    assert!(report.metadata_stripped);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
 }
