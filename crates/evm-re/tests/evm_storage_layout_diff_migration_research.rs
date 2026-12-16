@@ -447,6 +447,28 @@ fn parse_cbor_metadata(slice: &[u8]) -> Option<BTreeSet<String>> {
     }
 }
 
+fn is_instruction_boundary(raw: &[u8], offset: usize) -> bool {
+    let mut pc = 0usize;
+    while pc < offset {
+        let Some(&op) = raw.get(pc) else {
+            return false;
+        };
+        let imm_len = if (0x60..=0x7f).contains(&op) {
+            (op - 0x5f) as usize
+        } else {
+            0
+        };
+        let Some(next) = pc.checked_add(1).and_then(|p| p.checked_add(imm_len)) else {
+            return false;
+        };
+        if next > offset {
+            return false;
+        }
+        pc = next;
+    }
+    pc == offset
+}
+
 fn strip_cbor_metadata(raw: &[u8]) -> (Vec<u8>, Option<MetadataInfo>) {
     if raw.len() < 4 {
         return (raw.to_vec(), None);
@@ -456,6 +478,9 @@ fn strip_cbor_metadata(raw: &[u8]) -> (Vec<u8>, Option<MetadataInfo>) {
         return (raw.to_vec(), None);
     }
     let offset = raw.len() - 2 - cbor_len;
+    if !is_instruction_boundary(raw, offset) {
+        return (raw.to_vec(), None);
+    }
     let slice = &raw[offset..raw.len() - 2];
     if let Some(keys) = parse_cbor_metadata(slice) {
         (
@@ -627,13 +652,29 @@ fn likely_namespace_root(v: U256) -> bool {
     v.low_byte() == 0 && v.to_be_bytes()[..16].iter().any(|&b| b != 0)
 }
 
+/// ERC-7201 roots always end in a zero low byte, so a direct `PUSH32(root + k)`
+/// constant keeps the same high 31 bytes while encoding `k` in its low byte.
+/// Recover `(root, k)` when the masked constant looks like a full-entropy root.
+/// EIP-1967/EIP-1822 proxy slots are never treated as namespaced constants.
+fn namespaced_constant_parts(v: U256) -> Option<(U256, u32)> {
+    if proxy_role_for_slot(v).is_some() {
+        return None;
+    }
+    let root = v.bit_and(U256::from_u64(0xff).bit_not());
+    if likely_namespace_root(root) {
+        Some((root, v.low_byte() as u32))
+    } else {
+        None
+    }
+}
+
 fn classify_plain_constant(v: U256) -> SlotTarget {
     if let Some(role) = proxy_role_for_slot(v) {
         SlotTarget::Proxy { role, slot: v }
-    } else if likely_namespace_root(v) {
+    } else if let Some((root, offset)) = namespaced_constant_parts(v) {
         SlotTarget::Namespaced {
-            root: v,
-            offset: U256::ZERO,
+            root,
+            offset: U256::from_u64(offset as u64),
             id_hash: None,
         }
     } else {
@@ -929,7 +970,10 @@ impl LayoutBuilder {
             // Replace same-kind entries, but preserve conflicting non-scalar kinds for diffing.
             if let Some(existing) = entry.iter_mut().find(|f| {
                 std::mem::discriminant(&f.kind) == std::mem::discriminant(&kind)
-                    && matches!(f.kind, FieldKind::Mapping { .. } | FieldKind::Proxy(_))
+                    && matches!(
+                        f.kind,
+                        FieldKind::Mapping { .. } | FieldKind::Proxy(_) | FieldKind::DynamicArray
+                    )
             }) {
                 *existing = new_field;
             } else {
@@ -1131,7 +1175,10 @@ fn invalidate_mem_words(state: &mut ExecState, start: usize, end: usize) {
 }
 
 fn write_mem_word(state: &mut ExecState, offset: usize, value: Value) {
-    invalidate_mem_words(state, offset, offset.saturating_add(32));
+    let Some(end) = offset.checked_add(32) else {
+        return;
+    };
+    invalidate_mem_words(state, offset, end);
     if let Some(const_val) = const_from_value(&value) {
         let bytes = const_val.to_be_bytes();
         for (i, byte) in bytes.iter().enumerate() {
@@ -1145,10 +1192,16 @@ fn write_mem_word(state: &mut ExecState, offset: usize, value: Value) {
     state.mem_words.insert(offset, value);
 }
 
+const MAX_ANALYZED_MEM_OP: usize = 1 << 20;
+
 fn read_concrete_mem_bytes(state: &ExecState, offset: usize, len: usize) -> Option<Vec<u8>> {
+    if len > MAX_ANALYZED_MEM_OP {
+        return None;
+    }
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        out.push(*state.mem_bytes.get(&(offset + i))?);
+        let idx = offset.checked_add(i)?;
+        out.push(*state.mem_bytes.get(&idx)?);
     }
     Some(out)
 }
@@ -1156,10 +1209,10 @@ fn read_concrete_mem_bytes(state: &ExecState, offset: usize, len: usize) -> Opti
 fn as_base_location(value: &Value) -> Option<BaseLocation> {
     match value {
         Value::Const(v) => {
-            if likely_namespace_root(*v) {
+            if let Some((root, offset)) = namespaced_constant_parts(*v) {
                 Some(BaseLocation::Namespaced {
-                    root: *v,
-                    offset: U256::ZERO,
+                    root,
+                    offset: U256::from_u64(offset as u64),
                     id_hash: None,
                 })
             } else {
@@ -1370,7 +1423,10 @@ fn apply_or(a: Value, b: Value) -> Value {
             }
             let value = x.value.zip(y.value).map(|(a, b)| a.bit_or(b));
             let offset = x.bit_offset.min(y.bit_offset);
-            let end = (x.bit_offset + x.bit_width).max(y.bit_offset + y.bit_width);
+            let end = x
+                .bit_offset
+                .saturating_add(x.bit_width)
+                .max(y.bit_offset.saturating_add(y.bit_width));
             Value::Bits(BitValue {
                 target: None,
                 value,
@@ -1402,16 +1458,16 @@ fn apply_or(a: Value, b: Value) -> Value {
 fn apply_add(a: Value, b: Value) -> Value {
     match (a, b) {
         (Value::Const(x), Value::Const(y)) => {
-            if likely_namespace_root(x) {
+            if let Some((root, offset)) = namespaced_constant_parts(x) {
                 Value::NsSlot {
-                    root: x,
-                    offset: y,
+                    root,
+                    offset: U256::from_u64(offset as u64).wrapping_add(y),
                     id_hash: None,
                 }
-            } else if likely_namespace_root(y) {
+            } else if let Some((root, offset)) = namespaced_constant_parts(y) {
                 Value::NsSlot {
-                    root: y,
-                    offset: x,
+                    root,
+                    offset: U256::from_u64(offset as u64).wrapping_add(x),
                     id_hash: None,
                 }
             } else {
@@ -1473,7 +1529,10 @@ fn apply_add(a: Value, b: Value) -> Value {
         (Value::Bits(x), Value::Bits(y)) => {
             let value = x.value.zip(y.value).map(|(a, b)| a.wrapping_add(b));
             let offset = x.bit_offset.min(y.bit_offset);
-            let end = (x.bit_offset + x.bit_width).max(y.bit_offset + y.bit_width);
+            let end = x
+                .bit_offset
+                .saturating_add(x.bit_width)
+                .max(y.bit_offset.saturating_add(y.bit_width));
             Value::Bits(BitValue {
                 target: None,
                 value,
@@ -1668,7 +1727,11 @@ fn execute_step(
             let shift = pop_value(&mut state.stack);
             let value = pop_value(&mut state.stack);
             if let Some(shift) = const_u32(&shift) {
-                let result = shift_left_result(value, shift);
+                let result = if shift >= 256 {
+                    Value::Const(U256::ZERO)
+                } else {
+                    shift_left_result(value, shift)
+                };
                 state.stack.push(result);
             } else {
                 state.stack.push(Value::Unknown);
@@ -1678,7 +1741,11 @@ fn execute_step(
             let shift = pop_value(&mut state.stack);
             let value = pop_value(&mut state.stack);
             if let Some(shift) = const_u32(&shift) {
-                let result = shift_right_result(value, shift, builder);
+                let result = if shift >= 256 {
+                    Value::Const(U256::ZERO)
+                } else {
+                    shift_right_result(value, shift, builder)
+                };
                 state.stack.push(result);
             } else {
                 state.stack.push(Value::Unknown);
@@ -1737,8 +1804,10 @@ fn execute_step(
                 const_from_value(&value),
             ) {
                 let off = off as usize;
-                invalidate_mem_words(state, off, off + 1);
-                state.mem_bytes.insert(off, v.low_byte());
+                if let Some(end) = off.checked_add(1) {
+                    invalidate_mem_words(state, off, end);
+                    state.mem_bytes.insert(off, v.low_byte());
+                }
             }
         }
         0x51 => {
@@ -1773,13 +1842,19 @@ fn execute_step(
             ) {
                 let d = d as usize;
                 let s = s as usize;
-                let l = l as usize;
-                invalidate_mem_words(state, d, d.saturating_add(l));
-                for i in 0..l {
-                    if let Some(byte) = code.get(s.saturating_add(i)) {
-                        state.mem_bytes.insert(d + i, *byte);
-                    } else {
-                        state.mem_bytes.remove(&(d + i));
+                if let Ok(l) = usize::try_from(l)
+                    && l <= MAX_ANALYZED_MEM_OP
+                {
+                    invalidate_mem_words(state, d, d.saturating_add(l));
+                    for i in 0..l {
+                        let (Some(dst), Some(src)) = (d.checked_add(i), s.checked_add(i)) else {
+                            break;
+                        };
+                        if let Some(byte) = code.get(src) {
+                            state.mem_bytes.insert(dst, *byte);
+                        } else {
+                            state.mem_bytes.remove(&dst);
+                        }
                     }
                 }
             }
@@ -1793,10 +1868,16 @@ fn execute_step(
                 const_from_value(&len).and_then(U256::to_u64),
             ) {
                 let d = d as usize;
-                let l = l as usize;
-                invalidate_mem_words(state, d, d.saturating_add(l));
-                for i in 0..l {
-                    state.mem_bytes.remove(&(d + i));
+                if let Ok(l) = usize::try_from(l)
+                    && l <= MAX_ANALYZED_MEM_OP
+                {
+                    invalidate_mem_words(state, d, d.saturating_add(l));
+                    for i in 0..l {
+                        let Some(dst) = d.checked_add(i) else {
+                            break;
+                        };
+                        state.mem_bytes.remove(&dst);
+                    }
                 }
             }
         }
@@ -1814,8 +1895,10 @@ fn execute_step(
                 (Some(off), Some(64)) => process_keccak64(state, off as usize),
                 (Some(off), Some(sz)) => {
                     let off = off as usize;
-                    let sz = sz as usize;
-                    if let Some(bytes) = read_concrete_mem_bytes(state, off, sz) {
+                    if let Ok(sz) = usize::try_from(sz)
+                        && sz <= MAX_ANALYZED_MEM_OP
+                        && let Some(bytes) = read_concrete_mem_bytes(state, off, sz)
+                    {
                         Value::Const(U256::from_be_bytes(keccak256(&bytes)))
                     } else {
                         Value::Unknown
@@ -2267,6 +2350,15 @@ impl SlotEntry {
     fn signature(&self) -> SlotSignature {
         let (depth, order) = match self.kind {
             EntryKind::Mapping { depth, order } => (depth, order as u8),
+            EntryKind::Proxy(role) => (
+                0,
+                match role {
+                    ProxyRole::Implementation => 1,
+                    ProxyRole::Admin => 2,
+                    ProxyRole::Beacon => 3,
+                    ProxyRole::Proxiable => 4,
+                },
+            ),
             _ => (0, 0),
         };
         (
@@ -3399,6 +3491,32 @@ mod tests {
         cat(&[push_u256(root), push_u64(offset), vec![0x01, 0x54, 0x50]])
     }
 
+    fn direct_push32_read(slot: U256) -> Vec<u8> {
+        cat(&[push_u256(slot), vec![0x54, 0x50]])
+    }
+
+    fn direct_namespace_mapping_read(root: U256, offset: u64, key_expr: Vec<u8>) -> Vec<u8> {
+        let base = root.wrapping_add(U256::from_u64(offset));
+        let mut out = Vec::new();
+        out.extend(mstore_expr(0, key_expr));
+        out.extend(mstore_expr(0x20, push_u256(base)));
+        out.extend(keccak_mem(0, 0x40));
+        out.extend(vec![0x54, 0x50]);
+        out
+    }
+
+    fn mapping2d_read_vyper(base: u64, key1: Vec<u8>, key2: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(mstore_expr(0, push_u64(base)));
+        out.extend(mstore_expr(0x20, key1));
+        out.extend(keccak_mem(0, 0x40));
+        out.extend(cat(&[push_u64(0), vec![0x52]])); // mstore(0, h1)
+        out.extend(mstore_expr(0x20, key2));
+        out.extend(keccak_mem(0, 0x40));
+        out.extend(vec![0x54, 0x50]);
+        out
+    }
+
     fn solidity_cbor_metadata(fake_tail: &[u8]) -> Vec<u8> {
         let mut digest = [0u8; 34];
         digest[0] = 0x12;
@@ -4292,5 +4410,507 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "24 KiB adversarial diff took {elapsed:?}"
         );
+    }
+
+    // --- Red-team regression suite -----------------------------------------
+
+    #[test]
+    fn red_team_push0_and_push1_zero_are_equivalent() {
+        let v1 = cat(&[
+            vec![0x60, 0x00, 0x54, 0x50],       // PUSH1 0x00 SLOAD POP
+            vec![0x60, 0x00, 0x60, 0x01, 0x55], // PUSH1 0 PUSH1 1 SSTORE
+            vec![0x60, 0x00, 0x54, 0x50],
+            vec![0x00],
+        ]);
+        let v2 = cat(&[
+            vec![0x5f, 0x54, 0x50],       // PUSH0 SLOAD POP
+            vec![0x5f, 0x60, 0x01, 0x55], // PUSH0 PUSH1 1 SSTORE
+            vec![0x60, 0x00, 0x54, 0x50],
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeUpgrade);
+        assert_clean(&report);
+        let l1 = recover_layout(&v1);
+        let l2 = recover_layout(&v2);
+        assert_eq!(l1.fields, l2.fields);
+    }
+
+    #[test]
+    fn red_team_uint256_to_address_and_bool_flags_narrowing() {
+        let v1 = cat(&[slot_read(0), vec![0x00]]);
+        let v2 = cat(&[packed_read(0, 0, 160), packed_read(0, 160, 8), vec![0x00]]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &report,
+            FindingCode::PackedBitfieldOverlapOrTypeNarrowing
+        ));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::High && f.detail.contains("narrowed"))
+        );
+        assert!(
+            report
+                .diffs
+                .iter()
+                .any(|d| d.v1_type.as_deref() == Some("uint256"))
+        );
+    }
+
+    #[test]
+    fn red_team_clean_high_bit_bool_and_uint88_packing_is_safe_with_appends() {
+        let v1 = cat(&[packed_read(0, 0, 160), vec![0x00]]);
+        let v2 = cat(&[
+            packed_read(0, 0, 160),
+            packed_read(0, 160, 8),
+            packed_read(0, 168, 88),
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeWithAppends);
+        assert_clean(&report);
+        let layout = recover_layout(&v2);
+        let fields = slot_fields(&layout, U256::from_u64(0));
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.bit_offset == 0 && f.bit_width == 160)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.bit_offset == 160 && f.bit_width == 8)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.bit_offset == 168 && f.bit_width == 88)
+        );
+    }
+
+    #[test]
+    fn red_team_splitting_occupied_uint96_bitfield_is_flagged() {
+        let v1 = cat(&[packed_read(0, 160, 96), vec![0x00]]);
+        let v2 = cat(&[packed_read(0, 160, 32), packed_read(0, 192, 64), vec![0x00]]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &report,
+            FindingCode::PackedBitfieldOverlapOrTypeNarrowing
+        ));
+        assert!(report.breaking_findings >= 1);
+    }
+
+    #[test]
+    fn red_team_mapping1d_to_mapping2d_collision_solidity() {
+        let v1 = cat(&[mapping_read(2, vec![0x33], false), vec![0x00]]);
+        let v2 = cat(&[mapping2d_read(2, vec![0x33], vec![0x34]), vec![0x00]]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(!report.findings.is_empty());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn red_team_mapping1d_to_mapping2d_collision_vyper() {
+        let v1 = cat(&[mapping_read(3, vec![0x33], true), vec![0x00]]);
+        let v2 = cat(&[mapping2d_read_vyper(3, vec![0x33], vec![0x34]), vec![0x00]]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(!report.findings.is_empty());
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn red_team_mapping1d_to_dynamic_array_collision_both_orders() {
+        for vyper in [false, true] {
+            let v1 = cat(&[mapping_read(4, vec![0x33], vyper), vec![0x00]]);
+            let v2 = cat(&[dynamic_array_element_read(4, vec![0x33]), vec![0x00]]);
+            let report = verify_upgrade(&v1, &v2);
+            assert_eq!(report.verdict, Verdict::BreakingMigration, "vyper={vyper}");
+            assert!(has_finding(&report, FindingCode::SlotKindCollision));
+        }
+    }
+
+    #[test]
+    fn red_team_dynamic_array_add_keccak_is_preserved_without_fp() {
+        let v1 = cat(&[dynamic_array_element_read(5, vec![0x33]), vec![0x00]]);
+        let v2 = cat(&[
+            dynamic_array_element_read(5, vec![0x34]),
+            dynamic_array_element_read(5, vec![0x35]),
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeUpgrade);
+        assert_clean(&report);
+        assert!(report.diffs.iter().any(|d| d.change == DiffKind::Preserved));
+        let layout = recover_layout(&v2);
+        let fields = slot_fields(&layout, U256::from_u64(5));
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].kind, FieldKind::DynamicArray);
+    }
+
+    #[test]
+    fn red_team_direct_push32_root_plus_offset_is_namespaced_and_clean_append() {
+        let root = erc7201_root("example.main");
+        let v1 = cat(&[direct_push32_read(root), vec![0x00]]);
+        let v2 = cat(&[
+            direct_push32_read(root),
+            direct_push32_read(root.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let l1 = recover_layout(&v1);
+        assert!(l1.namespaces.contains_key(&root));
+        let l2 = recover_layout(&v2);
+        assert!(l2.namespaces.contains_key(&root));
+        assert!(l2.fields.iter().any(|f| {
+            f.location
+                == FieldLocation::Namespaced {
+                    root,
+                    offset: U256::from_u64(1),
+                }
+        }));
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeWithAppends);
+        assert_clean(&report);
+    }
+
+    #[test]
+    fn red_team_direct_push32_offset_and_add_form_are_equivalent() {
+        let root = erc7201_root("example.main");
+        let v1 = cat(&[direct_namespace_read(root, 1), vec![0x00]]);
+        let v2 = cat(&[
+            direct_push32_read(root.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let l1 = recover_layout(&v1);
+        let l2 = recover_layout(&v2);
+        assert_eq!(l1.fields, l2.fields);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeUpgrade);
+        assert_clean(&report);
+    }
+
+    #[test]
+    fn red_team_namespace_direct_scalar_to_formula_mapping_is_flagged() {
+        let root = erc7201_root("example.main");
+        let v1 = cat(&[
+            direct_push32_read(root.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let v2 = cat(&[
+            erc7201_mapping_read("example.main", 1, vec![0x33]),
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &report,
+            FindingCode::Erc7201NamespaceRootDriftOrRemoval
+        ));
+    }
+
+    #[test]
+    fn red_team_direct_namespace_root_mutation_and_drop_are_flagged() {
+        let root1 = erc7201_root("evm-atlas.storage.v1");
+        let root2 = erc7201_root("evm-atlas.storage.v2");
+        let v1 = cat(&[
+            direct_push32_read(root1.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let mutated = cat(&[
+            direct_push32_read(root2.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &mutated);
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &report,
+            FindingCode::Erc7201NamespaceRootDriftOrRemoval
+        ));
+
+        let dropped = cat(&[slot_read(0), vec![0x00]]);
+        let drop_report = verify_upgrade(&v1, &dropped);
+        assert_eq!(drop_report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &drop_report,
+            FindingCode::Erc7201NamespaceRootDriftOrRemoval
+        ));
+    }
+
+    #[test]
+    fn red_team_disjoint_direct_erc7201_namespace_append_is_clean() {
+        let root1 = erc7201_root("evm-atlas.storage.v1");
+        let root2 = erc7201_root("evm-atlas.storage.v2");
+        let v1 = cat(&[direct_push32_read(root1), vec![0x00]]);
+        let v2 = cat(&[
+            direct_push32_read(root1),
+            direct_push32_read(root2),
+            direct_push32_read(root2.wrapping_add(U256::from_u64(1))),
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_eq!(report.verdict, Verdict::SafeWithAppends);
+        assert_clean(&report);
+        let layout = recover_layout(&v2);
+        assert!(layout.namespaces.contains_key(&root1));
+        assert!(layout.namespaces.contains_key(&root2));
+    }
+
+    #[test]
+    fn red_team_transient_never_collides_with_eip1967_proxy_slot() {
+        let implementation = proxy_slot_table().implementation;
+        let v1 = cat(&[slot_read_u256(implementation), slot_read(0), vec![0x00]]);
+        let v2 = cat(&[
+            slot_read_u256(implementation),
+            slot_read(0),
+            push_u256(implementation),
+            vec![0x5c, 0x50], // TLOAD implementation slot; POP
+            vec![0x5f],
+            push_u256(implementation),
+            vec![0x5d], // TSTORE implementation slot, 0
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_clean(&report);
+        assert!(!has_finding(&report, FindingCode::SlotKindCollision));
+        let layout = recover_layout(&v2);
+        assert!(
+            layout
+                .fields
+                .iter()
+                .any(|f| f.kind == FieldKind::Proxy(ProxyRole::Implementation))
+        );
+        assert_eq!(layout.transient.len(), 1);
+        assert_eq!(
+            layout.transient[0].kind,
+            FieldKind::Proxy(ProxyRole::Implementation)
+        );
+
+        // Entirely transient proxy constant must not pollute persistent fields.
+        let p1 = cat(&[slot_read(0), vec![0x00]]);
+        let p2 = cat(&[
+            slot_read(0),
+            push_u256(implementation),
+            vec![0x5c, 0x50],
+            vec![0x5f],
+            push_u256(implementation),
+            vec![0x5d],
+            vec![0x00],
+        ]);
+        let transient_only = verify_upgrade(&p1, &p2);
+        assert_clean(&transient_only);
+        let layout2 = recover_layout(&p2);
+        assert!(
+            layout2
+                .fields
+                .iter()
+                .all(|f| !matches!(f.kind, FieldKind::Proxy(_)))
+        );
+        assert_eq!(slot_fields(&layout2, U256::from_u64(0)).len(), 1);
+    }
+
+    #[test]
+    fn red_team_transient_never_collides_with_erc7201_namespace_slots() {
+        let root = erc7201_root("example.main");
+        let v1 = cat(&[erc7201_read("example.main", 0), vec![0x00]]);
+        let v2 = cat(&[
+            erc7201_read("example.main", 0),
+            push_u256(root),
+            vec![0x5c, 0x50], // TLOAD namespace offset 0
+            vec![0x5f],
+            push_u256(root.wrapping_add(U256::from_u64(1))),
+            vec![0x5d], // TSTORE namespace offset 1, 0
+            vec![0x00],
+        ]);
+        let report = verify_upgrade(&v1, &v2);
+        assert_clean(&report);
+        let layout = recover_layout(&v2);
+        assert_eq!(layout.transient.len(), 2);
+        assert!(layout.fields.iter().all(|f| matches!(
+            f.location,
+            FieldLocation::Namespaced { root: r, offset }
+                if r == root && offset == U256::ZERO
+        )));
+        assert_eq!(
+            layout.namespaces.get(&root),
+            Some(&Some(keccak_u256(b"example.main")))
+        );
+    }
+
+    #[test]
+    fn red_team_dead_code_spoofed_proxy_and_namespace_constants_ignored() {
+        let implementation = proxy_slot_table().implementation;
+        let root = erc7201_root("example.main");
+        let mut dead = Vec::new();
+        dead.extend(slot_read_u256(implementation));
+        dead.extend(direct_namespace_read(root, 0));
+        dead.extend(direct_push32_read(root.wrapping_add(U256::from_u64(1))));
+        dead.extend(mapping_read(9, vec![0x33], false));
+        dead.extend(slot_write(11));
+
+        let raw_stop = cat(&[slot_read(0), vec![0x00], dead.clone()]);
+        let layout = recover_layout(&raw_stop);
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(slot_fields(&layout, U256::from_u64(0)).len(), 1);
+        assert!(
+            layout
+                .fields
+                .iter()
+                .all(|f| !matches!(f.kind, FieldKind::Proxy(_)))
+        );
+        assert!(layout.namespaces.is_empty());
+        assert!(layout.unreachable_instruction_count > 0);
+
+        let mut code = slot_read(2);
+        let jump_pc = code.len();
+        let dest = jump_pc + 4 + dead.len();
+        code.extend_from_slice(&[0x61, (dest >> 8) as u8, dest as u8, 0x56]);
+        code.extend_from_slice(&dead);
+        assert_eq!(code.len(), dest);
+        code.push(0x5b);
+        code.extend_from_slice(&slot_read(3));
+        code.push(0x00);
+        let layout2 = recover_layout(&code);
+        assert_eq!(slot_fields(&layout2, U256::from_u64(2)).len(), 1);
+        assert_eq!(slot_fields(&layout2, U256::from_u64(3)).len(), 1);
+        assert_eq!(layout2.fields.len(), 2);
+        assert!(
+            layout2
+                .fields
+                .iter()
+                .all(|f| !matches!(f.kind, FieldKind::Proxy(_)))
+        );
+        assert!(layout2.namespaces.is_empty());
+    }
+
+    #[test]
+    fn red_team_report_json_escapes_quotes_backslashes_newlines_and_controls() {
+        let v1 = cat(&[slot_read(0), vec![0x00]]);
+        let v2 = cat(&[mapping_read(0, vec![0x33], false), vec![0x00]]);
+        let label = "upgrade \"v2\" \\ path\nline\ttab\u{0001}end";
+        let report = verify_upgrade_labeled(&v1, &v2, label);
+        let json = report_json(&report);
+        assert!(json.contains("\\\"v2\\\""));
+        assert!(json.contains("\\\\ path"));
+        assert!(json.contains("\\nline"));
+        assert!(json.contains("\\ttab"));
+        assert!(json.contains("\\u0001end"));
+        let parsed: MigrationReport = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn red_team_adversarial_24kib_mixed_diff_is_below_one_second() {
+        fn mixed(root: U256, extra: u64, tamper: bool) -> Vec<u8> {
+            let mut code = Vec::new();
+            let mut i = 0u64;
+            while code.len() < 24 * 1024 {
+                match i % 5 {
+                    0 => code.extend_from_slice(&slot_read(i)),
+                    1 => code.extend_from_slice(&packed_read(i, 0, 160)),
+                    2 => code.extend_from_slice(&mapping_read(i, vec![0x33], false)),
+                    3 => code.extend_from_slice(&erc7201_read("example.main", i % 4)),
+                    _ => code.extend_from_slice(&direct_push32_read(
+                        root.wrapping_add(U256::from_u64(i % 3)),
+                    )),
+                }
+                i += 1;
+            }
+            if tamper {
+                code.extend_from_slice(&direct_namespace_mapping_read(root, 2, vec![0x33]));
+            } else {
+                code.extend_from_slice(&slot_read(extra));
+            }
+            code.push(0x00);
+            code
+        }
+        let root = erc7201_root("example.main");
+        let v1 = mixed(root, 0, false);
+        let v2 = mixed(root, 9000, true);
+        assert!(v1.len() >= 24 * 1024);
+        assert!(v2.len() >= 24 * 1024);
+        let started = Instant::now();
+        let report = verify_upgrade(&v1, &v2);
+        let elapsed = started.elapsed();
+        assert_eq!(report.verdict, Verdict::BreakingMigration);
+        assert!(has_finding(
+            &report,
+            FindingCode::Erc7201NamespaceRootDriftOrRemoval
+        ));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "24 KiB mixed adversarial diff took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn red_team_cbor_trailer_inside_push_immediate_is_not_stripped() {
+        // A tiny valid CBOR map with a known key ("solc"), followed by its
+        // two-byte big-endian length, hidden inside a PUSH32 immediate.
+        let cbor = vec![0xa1, 0x64, b's', b'o', b'l', b'c', 0x00];
+        let mut raw = cat(&[slot_read(0), vec![0x7f]]);
+        let mut immediate = vec![0u8; 32];
+        let tail = cbor.len() + 2;
+        immediate[32 - tail..32 - 2].copy_from_slice(&cbor);
+        immediate[30] = (cbor.len() >> 8) as u8;
+        immediate[31] = (cbor.len() & 0xff) as u8;
+        raw.extend_from_slice(&immediate);
+        let (stripped, info) = strip_cbor_metadata(&raw);
+        assert_eq!(stripped, raw);
+        assert!(info.is_none());
+        let layout = recover_layout(&raw);
+        assert_eq!(layout.metadata_stripped, raw.len());
+        assert_eq!(slot_fields(&layout, U256::from_u64(0)).len(), 1);
+    }
+
+    #[test]
+    fn red_team_extreme_memory_and_shift_constants_do_not_panic() {
+        let raw = cat(&[
+            slot_read(0),
+            vec![0x5f],
+            push_u64(u64::MAX),
+            vec![0x52], // MSTORE at usize::MAX offset
+            vec![0x60, 0xff],
+            push_u64(u64::MAX),
+            vec![0x53], // MSTORE8 at usize::MAX offset
+            push_u64(u64::MAX),
+            vec![0x5f, 0x20, 0x50], // KECCAK256 with huge size
+            push_u64(u64::MAX),
+            vec![0x5f],
+            push_u64(u64::MAX),
+            vec![0x39], // CODECOPY with huge length/dest
+            push_u64(u64::MAX),
+            push_u64(u64::MAX),
+            push_u64(u64::MAX),
+            vec![0x37], // CALLDATACOPY with huge length/dest
+            push_u64(u64::MAX),
+            vec![0x51, 0x50], // MLOAD at usize::MAX
+            push_u64(1),
+            push_u64(u32::MAX as u64),
+            vec![0x1b],
+            push_u64(1),
+            vec![0x17, 0x50], // huge SHL then OR
+            push_u64(1),
+            push_u64(u32::MAX as u64),
+            vec![0x1c, 0x50], // huge SHR
+            vec![0x00],
+        ]);
+        let layout = recover_layout(&raw);
+        assert_eq!(slot_fields(&layout, U256::from_u64(0)).len(), 1);
+        assert_eq!(layout.fields.len(), 1);
     }
 }
