@@ -1220,9 +1220,17 @@ fn build_block_ranges(nodes: &[IrNode]) -> Vec<BlockRange> {
     blocks
 }
 
+fn window_has_boundary(block: &[IrNode], i: usize, len: usize) -> bool {
+    block[i..i + len]
+        .iter()
+        .enumerate()
+        .any(|(offset, node)| node.is_op(0x5b) || (offset > 0 && node.label.is_some()))
+}
+
 fn match_algebraic_pattern(block: &[IrNode], i: usize) -> Option<(usize, Vec<IrNode>)> {
     let end = block.len();
     if i + 7 <= end
+        && !window_has_boundary(block, i, 7)
         && block[i].is_op(0x80)
         && block[i + 1].is_op(0x80)
         && block[i + 2].literal_value() == Some(U256_ONE)
@@ -1241,7 +1249,7 @@ fn match_algebraic_pattern(block: &[IrNode], i: usize) -> Option<(usize, Vec<IrN
             ],
         ));
     }
-    if i + 1 < end && block[i].is_op(0x80) {
+    if i + 1 < end && !window_has_boundary(block, i, 2) && block[i].is_op(0x80) {
         let second = match block[i + 1].kind {
             IrKind::Op(byte) => byte,
             _ => return None,
@@ -1284,6 +1292,7 @@ fn match_algebraic_pattern(block: &[IrNode], i: usize) -> Option<(usize, Vec<IrN
 fn match_constant_fold(block: &[IrNode], i: usize) -> Option<(usize, Vec<IrNode>)> {
     // Unary literal fold: PUSH c; ISZERO/NOT.
     if i + 1 < block.len()
+        && !window_has_boundary(block, i, 2)
         && let Some(value) = block[i].literal_value()
         && let IrKind::Op(op) = block[i + 1].kind
         && matches!(op, 0x15 | 0x19)
@@ -1293,6 +1302,7 @@ fn match_constant_fold(block: &[IrNode], i: usize) -> Option<(usize, Vec<IrNode>
     }
     // Binary literal fold: PUSH a; PUSH b; OP -> PUSH (b OP a), matching EVM top-first order.
     if i + 2 < block.len()
+        && !window_has_boundary(block, i, 3)
         && let (Some(a), Some(b)) = (block[i].literal_value(), block[i + 1].literal_value())
         && let IrKind::Op(op) = block[i + 2].kind
         && op_is_binary_value(op)
@@ -1401,50 +1411,211 @@ fn simulate_condition(block: &[IrNode]) -> AbsVal {
     stack.pop().unwrap_or(AbsVal::Unknown)
 }
 
-fn simplify_block_once(block: &mut Vec<IrNode>) -> (bool, usize) {
+const STACK_LIMIT: i64 = 1024;
+const DEPTH_UNSAFE: i64 = STACK_LIMIT + 1;
+
+fn node_stack_effect(node: &IrNode) -> (i64, i64) {
+    match &node.kind {
+        IrKind::Push { .. } => (0, 1),
+        IrKind::Op(byte) => {
+            let info = decode_opcode(*byte);
+            (info.inputs as i64, info.outputs as i64)
+        }
+    }
+}
+
+fn sequence_net_delta(nodes: &[IrNode]) -> i64 {
+    nodes
+        .iter()
+        .map(|node| {
+            let (inputs, outputs) = node_stack_effect(node);
+            outputs - inputs
+        })
+        .sum()
+}
+
+fn sequence_peak_delta(nodes: &[IrNode]) -> i64 {
+    let mut delta = 0i64;
+    let mut peak = 0i64;
+    for node in nodes {
+        let (inputs, outputs) = node_stack_effect(node);
+        delta += outputs - inputs;
+        if delta > peak {
+            peak = delta;
+        }
+    }
+    peak
+}
+
+fn sequence_min_required(nodes: &[IrNode]) -> i64 {
+    let mut delta = 0i64;
+    let mut required = 0i64;
+    for node in nodes {
+        let (inputs, outputs) = node_stack_effect(node);
+        let need = inputs - delta;
+        if need > required {
+            required = need;
+        }
+        delta += outputs - inputs;
+    }
+    required
+}
+
+/// A rewrite is only sound if it preserves both the minimum incoming stack depth (so underflow
+/// behavior is unchanged) and the maximum stack depth reached (so 1024-item overflow behavior is
+/// unchanged). `depth_bound` is an upper bound on the stack depth at the window start.
+fn rewrite_stack_safe(depth_bound: i64, original: &[IrNode], replacement: &[IrNode]) -> bool {
+    if !(0..=STACK_LIMIT).contains(&depth_bound) {
+        return false;
+    }
+    if sequence_net_delta(original) != sequence_net_delta(replacement)
+        || sequence_min_required(original) != sequence_min_required(replacement)
+    {
+        return false;
+    }
+    let max_peak = sequence_peak_delta(original).max(sequence_peak_delta(replacement));
+    depth_bound
+        .checked_add(max_peak)
+        .is_some_and(|depth| depth <= STACK_LIMIT)
+}
+
+fn compute_block_entry_depth_bounds(nodes: &[IrNode], ranges: &[BlockRange]) -> Vec<i64> {
+    let mut bounds = vec![-1i64; ranges.len()];
+    if ranges.is_empty() {
+        return bounds;
+    }
+    let mut label_to_block: HashMap<usize, usize> = HashMap::new();
+    for (idx, range) in ranges.iter().enumerate() {
+        if let Some(label) = range.label {
+            label_to_block.insert(label, idx);
+        }
+    }
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); ranges.len()];
+    for (idx, range) in ranges.iter().enumerate() {
+        let Some(last) = nodes.get(range.end.saturating_sub(1)) else {
+            return vec![DEPTH_UNSAFE; ranges.len()];
+        };
+        let fallthrough = if idx + 1 < ranges.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        match &last.kind {
+            IrKind::Op(0x56) | IrKind::Op(0x57) => {
+                let Some(push) = range.end.checked_sub(2).and_then(|j| nodes.get(j)) else {
+                    return vec![DEPTH_UNSAFE; ranges.len()];
+                };
+                let Some(target) = push.jump_target() else {
+                    return vec![DEPTH_UNSAFE; ranges.len()];
+                };
+                let Some(&target_block) = label_to_block.get(&target) else {
+                    return vec![DEPTH_UNSAFE; ranges.len()];
+                };
+                edges[idx].push(target_block);
+                if last.is_op(0x57)
+                    && let Some(fall) = fallthrough
+                {
+                    edges[idx].push(fall);
+                }
+            }
+            IrKind::Op(byte) if is_halting_opcode(*byte) => {}
+            _ => {
+                if let Some(fall) = fallthrough {
+                    edges[idx].push(fall);
+                }
+            }
+        }
+    }
+    bounds[0] = 0;
+    let mut queue = VecDeque::new();
+    queue.push_back(0usize);
+    let mut relaxations = 0usize;
+    const MAX_RELAXATIONS: usize = 500_000;
+    while let Some(idx) = queue.pop_front() {
+        let net = sequence_net_delta(&nodes[ranges[idx].start..ranges[idx].end]);
+        let cand = bounds[idx].saturating_add(net).min(DEPTH_UNSAFE);
+        for &next in &edges[idx] {
+            if cand > bounds[next] {
+                relaxations += 1;
+                if relaxations > MAX_RELAXATIONS {
+                    return vec![DEPTH_UNSAFE; ranges.len()];
+                }
+                bounds[next] = cand;
+                queue.push_back(next);
+            }
+        }
+    }
+    bounds
+}
+
+fn simplify_block_once(block: &mut Vec<IrNode>, entry_depth_bound: i64) -> (bool, usize) {
     let mut changed = false;
     let mut opaque = 0usize;
+    let base_bound = if entry_depth_bound < 0 {
+        DEPTH_UNSAFE
+    } else {
+        entry_depth_bound.min(DEPTH_UNSAFE)
+    };
 
     // 1) Algebraic opaque predicates.
     let mut out = Vec::with_capacity(block.len());
     let mut i = 0;
+    let mut delta = 0i64;
     while i < block.len() {
+        let depth_here = base_bound.saturating_add(delta);
         if let Some((len, replacement)) = match_algebraic_pattern(block, i) {
-            let mut replacement = replacement;
-            if block[i].label.is_some() && !replacement.is_empty() {
-                replacement[0].label = block[i].label;
+            let original = &block[i..i + len];
+            if rewrite_stack_safe(depth_here, original, &replacement) {
+                let mut replacement = replacement;
+                if block[i].label.is_some() && !replacement.is_empty() {
+                    replacement[0].label = block[i].label;
+                }
+                out.extend(replacement);
+                delta = delta.saturating_add(sequence_net_delta(original));
+                i += len;
+                changed = true;
+                opaque += 1;
+                continue;
             }
-            out.extend(replacement);
-            i += len;
-            changed = true;
-            opaque += 1;
-        } else {
-            out.push(block[i].clone());
-            i += 1;
         }
+        delta = delta.saturating_add(sequence_net_delta(&block[i..i + 1]));
+        out.push(block[i].clone());
+        i += 1;
     }
     *block = out;
 
     // 2) Literal constant folding and PUSH literal; POP cleanup.
     let mut out = Vec::with_capacity(block.len());
     let mut i = 0;
+    let mut delta = 0i64;
     while i < block.len() {
+        let depth_here = base_bound.saturating_add(delta);
         if i + 1 < block.len() && block[i].literal_value().is_some() && block[i + 1].is_op(0x50) {
-            // PUSH literal; POP has no stack requirement and no effect.
-            i += 2;
-            changed = true;
-            continue;
+            // PUSH literal; POP is only a no-op when it cannot overflow the 1024-slot stack.
+            let original = &block[i..i + 2];
+            let replacement: Vec<IrNode> = Vec::new();
+            if rewrite_stack_safe(depth_here, original, &replacement) {
+                delta = delta.saturating_add(sequence_net_delta(original));
+                i += 2;
+                changed = true;
+                continue;
+            }
         }
         if let Some((len, replacement)) = match_constant_fold(block, i) {
-            let mut replacement = replacement;
-            if block[i].label.is_some() && !replacement.is_empty() {
-                replacement[0].label = block[i].label;
+            let original = &block[i..i + len];
+            if rewrite_stack_safe(depth_here, original, &replacement) {
+                let mut replacement = replacement;
+                if block[i].label.is_some() && !replacement.is_empty() {
+                    replacement[0].label = block[i].label;
+                }
+                out.extend(replacement);
+                delta = delta.saturating_add(sequence_net_delta(original));
+                i += len;
+                changed = true;
+                continue;
             }
-            out.extend(replacement);
-            i += len;
-            changed = true;
-            continue;
         }
+        delta = delta.saturating_add(sequence_net_delta(&block[i..i + 1]));
         out.push(block[i].clone());
         i += 1;
     }
@@ -1463,15 +1634,18 @@ fn simplify_block_once(block: &mut Vec<IrNode>) -> (bool, usize) {
         } else {
             vec![IrNode::op(0x50), target_push, IrNode::op(0x56)]
         };
-        block.truncate(len - 2);
-        block.extend(replacement);
-        changed = true;
-        opaque += 1;
+        let prefix = &block[..len - 2];
+        let prefix_depth_bound = base_bound.saturating_add(sequence_net_delta(prefix));
+        if rewrite_stack_safe(prefix_depth_bound, &block[len - 2..], &replacement) {
+            block.truncate(len - 2);
+            block.extend(replacement);
+            changed = true;
+            opaque += 1;
+        }
     }
 
     (changed, opaque)
 }
-
 fn simplify_program(nodes: &mut Vec<IrNode>) -> (bool, usize) {
     let mut any_changed = false;
     let mut total_opaque = 0usize;
@@ -1479,15 +1653,17 @@ fn simplify_program(nodes: &mut Vec<IrNode>) -> (bool, usize) {
         let mut changed = false;
         let mut opaque = 0usize;
         let ranges = build_block_ranges(nodes);
+        let depth_bounds = compute_block_entry_depth_bounds(nodes, &ranges);
         let mut rebuilt = Vec::with_capacity(nodes.len());
         let mut cursor = 0usize;
-        for range in ranges {
+        for (range_idx, range) in ranges.iter().enumerate() {
             while cursor < range.start {
                 rebuilt.push(nodes[cursor].clone());
                 cursor += 1;
             }
             let mut block: Vec<IrNode> = nodes[range.start..range.end].to_vec();
-            let (block_changed, block_opaque) = simplify_block_once(&mut block);
+            let (block_changed, block_opaque) =
+                simplify_block_once(&mut block, depth_bounds[range_idx]);
             changed |= block_changed;
             opaque += block_opaque;
             rebuilt.extend(block);
@@ -2683,9 +2859,9 @@ fn reference_evm_arithmetic_and_signed_corners_match_expected_words() {
 }
 
 #[test]
-fn randomized_obfuscated_programs_have_differential_equivalence_64_plus() {
+fn randomized_obfuscated_programs_have_differential_equivalence_128_plus() {
     let mut rng = 0x1234_5678_9abc_def0u64;
-    for case in 0..64usize {
+    for case in 0..160usize {
         let mut parts = vec![Part::Push1(0x00), Part::Byte(0x35)];
         let mut next_label = 100usize;
         let mut decoy_labels = Vec::new();
@@ -2834,4 +3010,482 @@ fn adversarial_24kib_bytecode_stays_under_one_second() {
     assert!(out.dead_blocks_pruned >= 1);
     assert!(out.code.len() < len_before);
     assert!(!out.code.contains(&0xff));
+}
+
+// ---------------------------------------------------------------------------
+// Red-team soundness regressions: stack limits, relocation, cycles, fixpoint
+// ---------------------------------------------------------------------------
+
+fn run_with_word(code: &[u8], word: U256) -> ExecResult {
+    let input = default_input(word.to_be_bytes().to_vec(), U256_ZERO);
+    exec_evm(code, &input, &valid_jumpdests(code), MAX_EVM_STEPS)
+}
+
+fn stack_overflow_pair(code: &[u8]) -> (ExecResult, ExecResult, DeobfuscationOutput) {
+    let out = deobfuscate_and_verify(code);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let original = exec_evm(code, &input, &valid_jumpdests(code), MAX_EVM_STEPS);
+    let transformed = exec_evm(
+        &out.code,
+        &input,
+        &valid_jumpdests(&out.code),
+        MAX_EVM_STEPS,
+    );
+    assert!(
+        out.report.equivalence_verified,
+        "overflowing program must still be equivalent (fallback={:?})",
+        out.report.fallback_reason
+    );
+    assert_eq!(
+        original.halt_kind,
+        HaltKind::StackOverflow,
+        "test setup must overflow"
+    );
+    assert_eq!(
+        original, transformed,
+        "deobfuscation changed stack-overflow behavior"
+    );
+    (original, transformed, out)
+}
+
+#[test]
+fn stack_overflow_preserved_dup1_xor_equal_at_1024() {
+    let mut xor_code = vec![0x5f; 1024];
+    xor_code.extend([0x80, 0x18, 0x00]);
+    let (_, _, out_xor) = stack_overflow_pair(&xor_code);
+    assert_eq!(out_xor.report.fallback_reason, None);
+    assert!(
+        out_xor.report.opaque_predicates_removed == 0,
+        "unsafe depth rewrite must be suppressed"
+    );
+
+    let mut eq_code = vec![0x5f; 1024];
+    eq_code.extend([0x80, 0x14, 0x00]);
+    let (_, _, out_eq) = stack_overflow_pair(&eq_code);
+    assert_eq!(out_eq.report.fallback_reason, None);
+    assert_eq!(out_eq.report.opaque_predicates_removed, 0);
+}
+
+#[test]
+fn stack_overflow_preserved_dup1_at_1023_succeeds_equivalently() {
+    let mut code = vec![0x5f; 1023];
+    code.extend([0x80, 0x18, 0x00]);
+    let out = deobfuscate_and_verify(&code);
+    assert!(out.report.equivalence_verified);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let original = exec_evm(
+        code.as_slice(),
+        &input,
+        &valid_jumpdests(&code),
+        MAX_EVM_STEPS,
+    );
+    let transformed = exec_evm(
+        &out.code,
+        &input,
+        &valid_jumpdests(&out.code),
+        MAX_EVM_STEPS,
+    );
+    assert_eq!(original.halt_kind, HaltKind::Stop);
+    assert_eq!(original, transformed);
+    assert!(out.report.opaque_predicates_removed >= 1);
+}
+
+#[test]
+fn stack_overflow_preserved_even_product_at_1022() {
+    let mut code = vec![0x5f; 1022];
+    code.extend([0x80, 0x80, 0x60, 0x01, 0x01, 0x02, 0x60, 0x01, 0x16, 0x00]);
+    let (_, _, out) = stack_overflow_pair(&code);
+    assert_eq!(out.report.fallback_reason, None);
+    assert_eq!(
+        out.report.opaque_predicates_removed, 0,
+        "near-limit product rewrite must be suppressed"
+    );
+}
+
+#[test]
+fn stack_overflow_preserved_binary_fold_and_push_pop_at_limit() {
+    let mut binary = vec![0x5f; 1023];
+    binary.extend([0x60, 0x01, 0x60, 0x01, 0x01, 0x00]);
+    let (_, _, out_binary) = stack_overflow_pair(&binary);
+    assert_eq!(out_binary.report.fallback_reason, None);
+
+    let mut push_pop = vec![0x5f; 1024];
+    push_pop.extend([0x60, 0x01, 0x50, 0x00]);
+    let (_, _, out_push_pop) = stack_overflow_pair(&push_pop);
+    assert_eq!(out_push_pop.report.fallback_reason, None);
+    assert_eq!(out_push_pop.code, push_pop);
+}
+
+#[test]
+fn stack_overflow_preserved_constant_jumpi_suffix_at_limit() {
+    // 1023 PUSH0, then condition=1, then a valid jump target push that would overflow.
+    let mut code = vec![0x5f; 1023];
+    code.extend([0x60, 0x01]); // condition = 1
+    // PUSH2 target; JUMPI; target JUMPDEST; STOP (target pc = 1029).
+    let target = 1029usize;
+    code.push(0x61);
+    code.push((target >> 8) as u8);
+    code.push(target as u8);
+    code.push(0x57);
+    assert_eq!(code.len(), target);
+    code.push(0x5b);
+    code.push(0x00);
+    let (_, _, out) = stack_overflow_pair(&code);
+    assert_eq!(out.report.fallback_reason, None);
+    assert_eq!(
+        out.report.opaque_predicates_removed, 0,
+        "JUMPI rewrite must be suppressed when the suffix would overflow"
+    );
+}
+
+#[test]
+fn mid_window_jumpdest_blocks_opaque_folding() {
+    // DUP1; JUMPDEST; XOR must not be folded as a two-instruction window, and the
+    // JUMPDEST must remain present as a valid destination afterwards.
+    let xor_code = assemble(&[
+        Part::Push1(0x00),
+        Part::Byte(0x35),
+        Part::Byte(0x80),
+        Part::Byte(0x5b),
+        Part::Byte(0x18),
+        Part::Push1(0x00),
+        Part::Byte(0x52),
+        Part::Push1(0x20),
+        Part::Push1(0x00),
+        Part::Byte(0xf3),
+    ]);
+    let out = deobfuscate_and_verify(&xor_code);
+    assert!(out.report.equivalence_verified);
+    assert_eq!(out.report.opaque_predicates_removed, 0);
+    assert_eq!(
+        disassemble(&out.code)
+            .iter()
+            .filter(|insn| insn.opcode.byte == 0x5b)
+            .count(),
+        1,
+        "mid-window JUMPDEST must survive"
+    );
+    let res = run_with_word(&out.code, U256::from_u64(0xdead));
+    assert_eq!(res.halt_kind, HaltKind::Return);
+    assert_eq!(res.return_data, U256_ZERO.to_be_bytes());
+
+    // Same check for the seven-instruction algebraic tautology window.
+    let product_code = assemble(&[
+        Part::Push1(0x00),
+        Part::Byte(0x35),
+        Part::Byte(0x80),
+        Part::Byte(0x80),
+        Part::Byte(0x5b),
+        Part::Push1(1),
+        Part::Byte(0x01),
+        Part::Byte(0x02),
+        Part::Push1(1),
+        Part::Byte(0x16),
+        Part::Push1(0x00),
+        Part::Byte(0x52),
+        Part::Push1(0x20),
+        Part::Push1(0x00),
+        Part::Byte(0xf3),
+    ]);
+    let out = deobfuscate_and_verify(&product_code);
+    assert!(out.report.equivalence_verified);
+    assert_eq!(out.report.opaque_predicates_removed, 0);
+    assert_eq!(
+        disassemble(&out.code)
+            .iter()
+            .filter(|insn| insn.opcode.byte == 0x5b)
+            .count(),
+        1,
+        "mid-window JUMPDEST in product window must survive"
+    );
+}
+
+#[test]
+fn invalid_dest_jumpi_untaken_succeeds_and_falls_back_unchanged() {
+    let code = assemble(&[
+        Part::Push1(0),    // condition false
+        Part::Push1(0x99), // invalid destination (not a JUMPDEST)
+        Part::Byte(0x57),  // JUMPI (not taken)
+        Part::Push1(0x2a),
+        Part::Push1(0x00),
+        Part::Byte(0x52),
+        Part::Push1(0x20),
+        Part::Push1(0x00),
+        Part::Byte(0xf3),
+    ]);
+    let out = deobfuscate_and_verify(&code);
+    assert_eq!(out.code, code);
+    assert_eq!(
+        out.report.fallback_reason.as_deref(),
+        Some("invalid_static_jump_target")
+    );
+    assert!(out.report.equivalence_verified);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let res = exec_evm(&code, &input, &valid_jumpdests(&code), MAX_EVM_STEPS);
+    assert_eq!(res.halt_kind, HaltKind::Return);
+    let expected = U256::from_u64(0x2a);
+    assert_eq!(res.return_data, expected.to_be_bytes());
+}
+
+#[test]
+fn invalid_dest_jumpi_taken_still_halts_bad_jump_after_deobfuscation() {
+    let code = assemble(&[
+        Part::Push1(1),    // condition true
+        Part::Push1(0x99), // invalid destination (not a JUMPDEST)
+        Part::Byte(0x57),  // JUMPI (taken -> BadJump)
+        Part::Byte(0x00),
+    ]);
+    let out = deobfuscate_and_verify(&code);
+    assert_eq!(out.code, code);
+    assert_eq!(
+        out.report.fallback_reason.as_deref(),
+        Some("invalid_static_jump_target")
+    );
+    assert!(out.report.equivalence_verified);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let original = exec_evm(&code, &input, &valid_jumpdests(&code), MAX_EVM_STEPS);
+    let transformed = exec_evm(
+        &out.code,
+        &input,
+        &valid_jumpdests(&out.code),
+        MAX_EVM_STEPS,
+    );
+    assert_eq!(original.halt_kind, HaltKind::BadJump);
+    assert_eq!(original, transformed);
+}
+
+#[test]
+fn non_jump_push_constant_not_corrupted_by_relocation() {
+    // Original layout: entry folds away (5 bytes), a live JUMPDEST moves from pc 5 to pc 0,
+    // and the later target moves from pc 16 to pc 12. The SSTORE constant 0x05 happens to
+    // equal the original JUMPDEST pc and must NOT be rewritten to the relocated pc.
+    let code = assemble(&[
+        Part::Push1(0),
+        Part::PushLabel1(5),
+        Part::Byte(0x57),
+        Part::Label(5),
+        Part::Byte(0x5b),
+        Part::Push1(0x05), // constant value, not a jump target
+        Part::Push1(0x00),
+        Part::Byte(0x55), // SSTORE key 0, value 5
+        Part::Push1(1),
+        Part::PushLabel1(16),
+        Part::Byte(0x57),
+        Part::Label(16),
+        Part::Byte(0x5b),
+        Part::Push1(0x00),
+        Part::Byte(0x54),
+        Part::Push1(0x00),
+        Part::Byte(0x52),
+        Part::Push1(0x20),
+        Part::Push1(0x00),
+        Part::Byte(0xf3),
+    ]);
+    assert_eq!(code[5], 0x5b);
+    assert_eq!((code[6], code[7]), (0x60, 0x05));
+    let out = deobfuscate_and_verify(&code);
+    assert!(out.report.fallback_reason.is_none());
+    assert!(out.report.equivalence_verified);
+    assert!(out.code.len() < code.len());
+    assert!(
+        out.code.windows(2).any(|w| w == [0x60, 0x05]),
+        "constant PUSH1 0x05 must survive byte-for-byte"
+    );
+    let res = run_with_word(&out.code, U256_ZERO);
+    assert_eq!(res.halt_kind, HaltKind::Return);
+    assert_eq!(res.storage_writes.get(&U256_ZERO), Some(&U256::from_u64(5)));
+    assert_eq!(res.return_data, U256::from_u64(5).to_be_bytes());
+}
+
+#[test]
+fn trampoline_self_loop_hits_same_step_limit_without_hanging() {
+    let code = assemble(&[
+        Part::Label(0),
+        Part::Byte(0x5b),
+        Part::PushLabel1(0),
+        Part::Byte(0x56),
+    ]);
+    let start = std::time::Instant::now();
+    let out = deobfuscate(&code);
+    assert!(
+        start.elapsed().as_millis() < 1000,
+        "cycle deobfuscation must not hang"
+    );
+    assert!(out.report.fallback_reason.is_none());
+    assert_eq!(out.code, code);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let original = exec_evm(&code, &input, &valid_jumpdests(&code), 5_000);
+    let transformed = exec_evm(&out.code, &input, &valid_jumpdests(&out.code), 5_000);
+    assert_eq!(original.halt_kind, HaltKind::StepLimit);
+    assert_eq!(original, transformed);
+}
+
+#[test]
+fn trampoline_two_cycle_hits_same_step_limit_without_hanging() {
+    let code = assemble(&[
+        Part::PushLabel1(0),
+        Part::Byte(0x56),
+        Part::Label(0),
+        Part::Byte(0x5b),
+        Part::PushLabel1(1),
+        Part::Byte(0x56),
+        Part::Label(1),
+        Part::Byte(0x5b),
+        Part::PushLabel1(0),
+        Part::Byte(0x56),
+    ]);
+    let start = std::time::Instant::now();
+    let out = deobfuscate(&code);
+    assert!(
+        start.elapsed().as_millis() < 1000,
+        "two-cycle deobfuscation must not hang"
+    );
+    assert!(out.report.fallback_reason.is_none());
+    assert_eq!(out.code, code);
+    let input = default_input(Vec::new(), U256_ZERO);
+    let original = exec_evm(&code, &input, &valid_jumpdests(&code), 5_000);
+    let transformed = exec_evm(&out.code, &input, &valid_jumpdests(&out.code), 5_000);
+    assert_eq!(original.halt_kind, HaltKind::StepLimit);
+    assert_eq!(original, transformed);
+}
+
+#[test]
+fn side_effecting_jump_block_not_dropped_as_trampoline() {
+    let code = assemble(&[
+        Part::PushLabel1(0),
+        Part::Byte(0x56),
+        Part::Label(0),
+        Part::Byte(0x5b),
+        Part::PushLabel1(1),
+        Part::Byte(0x56), // pure trampoline A -> B
+        Part::Label(1),
+        Part::Byte(0x5b),
+        Part::Push1(1),
+        Part::Push1(0),
+        Part::Byte(0x55), // SSTORE(0, 1): side effect before JUMP
+        Part::PushLabel1(2),
+        Part::Byte(0x56),
+        Part::Label(2),
+        Part::Byte(0x5b),
+        Part::Push1(0),
+        Part::Byte(0x54),
+        Part::Push1(0),
+        Part::Byte(0x52),
+        Part::Push1(0x20),
+        Part::Push1(0),
+        Part::Byte(0xf3),
+    ]);
+    let out = deobfuscate_and_verify(&code);
+    assert!(out.report.equivalence_verified);
+    assert!(
+        out.report.trampolines_collapsed >= 1,
+        "the pure trampoline should still collapse"
+    );
+    let res = run_with_word(&out.code, U256_ZERO);
+    assert_eq!(res.halt_kind, HaltKind::Return);
+    assert_eq!(
+        res.storage_writes.get(&U256_ZERO),
+        Some(&U256_ONE),
+        "side-effect block must execute exactly once"
+    );
+    assert_eq!(res.return_data, U256_ONE.to_be_bytes());
+    assert!(
+        disassemble(&out.code)
+            .iter()
+            .any(|insn| insn.opcode.byte == 0x55),
+        "SSTORE instruction must not be optimized away"
+    );
+}
+
+#[test]
+fn corner_values_for_all_opaque_predicates_match_expected() {
+    let corners = [
+        U256_ZERO,
+        U256_ONE,
+        U256::from_u64(2),
+        U256::max_int256(),
+        U256::min_int256(),
+        U256_MAX,
+    ];
+    let gadgets: [(&[u8], U256); 8] = [
+        (&[0x80, 0x14], U256_ONE),  // DUP1 EQ
+        (&[0x80, 0x18], U256_ZERO), // DUP1 XOR
+        (&[0x80, 0x03], U256_ZERO), // DUP1 SUB
+        (&[0x80, 0x10], U256_ZERO), // DUP1 LT
+        (&[0x80, 0x11], U256_ZERO), // DUP1 GT
+        (&[0x80, 0x12], U256_ZERO), // DUP1 SLT
+        (&[0x80, 0x13], U256_ZERO), // DUP1 SGT
+        (
+            &[0x80, 0x80, 0x60, 0x01, 0x01, 0x02, 0x60, 0x01, 0x16],
+            U256_ZERO,
+        ),
+    ];
+    for (gadget, expected) in gadgets {
+        let mut code = vec![0x60, 0x00, 0x35];
+        code.extend_from_slice(gadget);
+        code.extend([0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        let out = deobfuscate_and_verify(&code);
+        assert!(out.report.equivalence_verified);
+        assert!(out.report.opaque_predicates_removed >= 1);
+        for x in corners {
+            let original = run_with_word(&code, x);
+            let transformed = run_with_word(&out.code, x);
+            assert_eq!(original.halt_kind, HaltKind::Return);
+            assert_eq!(original, transformed);
+            assert_eq!(transformed.return_data, expected.to_be_bytes());
+        }
+    }
+}
+
+#[test]
+fn dynamic_indirect_jumpi_falls_back_unchanged() {
+    let code = assemble(&[
+        Part::PushLabel1(0),
+        Part::Push1(0x00),
+        Part::Byte(0x90), // SWAP1: JUMPI destination is computed, not a preceding PUSH
+        Part::Byte(0x57),
+        Part::Label(0),
+        Part::Byte(0x5b),
+        Part::Byte(0x00),
+    ]);
+    let out = deobfuscate_and_verify(&code);
+    assert_eq!(out.code, code);
+    assert!(
+        out.report
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("dynamic")
+    );
+    assert!(out.report.equivalence_verified);
+}
+
+#[test]
+fn fixpoint_convergence_is_bounded_and_idempotent() {
+    // A long chain of adjacent constant folds needs several fixpoint iterations.
+    let mut code = vec![0x60, 0x01, 0x60, 0x01, 0x01]; // PUSH1 1; PUSH1 1; ADD
+    for _ in 0..30 {
+        code.extend([0x60, 0x01, 0x01]); // PUSH1 1; ADD
+    }
+    code.extend([
+        0x60, 0x00, 0x52, // MSTORE
+        0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN 32 bytes
+    ]);
+    let start = std::time::Instant::now();
+    let out = deobfuscate_and_verify(&code);
+    assert!(
+        start.elapsed().as_millis() < 1000,
+        "fixpoint folding took too long"
+    );
+    assert!(out.report.equivalence_verified);
+    assert!(out.report.fallback_reason.is_none());
+    assert!(out.code.len() < code.len());
+    let res = run_with_word(&out.code, U256_ZERO);
+    assert_eq!(res.halt_kind, HaltKind::Return);
+    assert_eq!(res.return_data, U256::from_u64(32).to_be_bytes());
+
+    let again = deobfuscate(&out.code);
+    assert_eq!(again.code, out.code, "deobfuscation must reach a fixpoint");
+    assert_eq!(again.report.opaque_predicates_removed, 0);
+    assert!(again.report.fallback_reason.is_none());
 }
