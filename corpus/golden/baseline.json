@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "contracts": 24,
+  "baseline": {
+    "selector_precision": 1.0,
+    "selector_recall": 1.0,
+    "selector_f1": 1.0,
+    "event_precision": 1.0,
+    "event_recall": 0.9333,
+    "event_f1": 0.9655,
+    "mutability_accuracy": 0.9855
+  },
+  "thresholds": {
+    "selector_precision": 1.0,
+    "selector_recall": 1.0,
+    "selector_f1": 1.0,
+    "event_precision": 1.0,
+    "event_recall": 0.9333,
+    "event_f1": 0.9655,
+    "mutability_accuracy": 0.9855
+  }
+}

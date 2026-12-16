@@ -1,0 +1,57 @@
+{
+  "name": "VyperRegistry",
+  "bytecode": "0x366004106100355760003560e01c60005260005180638eaa6ac014610039578063ba44593c146100455780638da5cb5b1461007a575b5f5ffd5b34156100355760005450005b341561003557600060005560007fcb7d4455895001415186ba044ea427ef1c6519bc61551c1c4aafb423828a5e0460006000a2005b3415610035576000545000",
+  "abi": [
+    {
+      "type": "function",
+      "name": "get",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "set",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "owner",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "Updated",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

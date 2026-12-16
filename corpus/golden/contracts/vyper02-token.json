@@ -1,0 +1,62 @@
+{
+  "name": "VyperToken",
+  "bytecode": "0x60001561000a576000005b366004106100405760003560e01c600052600051806318160ddd1461004657806370a0823114610052578063a9059cbb1461005e575b60006000fd5b34156100405760005450005b34156100405760005450005b3415610040576000600055600060007fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60006000a300",
+  "abi": [
+    {
+      "type": "function",
+      "name": "totalSupply",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "balanceOf",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "transfer",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "Transfer",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

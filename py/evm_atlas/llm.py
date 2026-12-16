@@ -15,11 +15,15 @@ Configure via CLI flags or env vars:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import math
 import os
+import re
 import sqlite3
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +56,165 @@ Vyper memory-backed selector, Solidity via-ir optimization, indirect jump, event
 or CALLVALUE guard variant) and propose a concise, general Rust detection rule for `crates/evm-re`."""
 
 
+SUPPORTED_PROVIDERS = ("openai", "anthropic", "gemini")
+_TRANSIENT_LLM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+class LlmProviderError(RuntimeError):
+    """Structured error returned by or raised while calling an LLM provider."""
+
+    def __init__(
+        self,
+        provider: str,
+        message: str,
+        status_code: int | None = None,
+        retriable: bool = False,
+    ) -> None:
+        self.provider = provider
+        self.message = message
+        self.status_code = status_code
+        self.retriable = retriable
+        super().__init__(f"{provider}: {message}")
+
+
+def _redact_secret(text: str, secret: str | None = None) -> str:
+    redacted = text
+    if secret:
+        redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = re.sub(
+        r"(?i)(\b(?:key|api_key|access_token)=)[^&\s'\"<>)]+",
+        r"\1[REDACTED]",
+        redacted,
+    )
+    redacted = re.sub(
+        r"(?i)((?:authorization|x-api-key|x-goog-api-key)\s*[:=]\s*(?:bearer\s+)?)"
+        r"[^\s,;\"'<>]+",
+        r"\1[REDACTED]",
+        redacted,
+    )
+    return redacted
+
+
+def _response_detail(resp: httpx.Response, secret: str | None = None) -> str:
+    try:
+        text = resp.text
+    except Exception:
+        text = ""
+    # Redact before truncating so a secret straddling the truncation boundary cannot leak.
+    text = _redact_secret(" ".join(text.split()), secret)
+    if len(text) > 200:
+        text = text[:200] + "..."
+    return text or _redact_secret(resp.reason_phrase or "", secret)
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float | None:
+    raw = resp.headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return min(value, _MAX_RETRY_AFTER_SECONDS)
+
+
+async def _maybe_sleep(delay: float, sleep_fn: Callable[[float], Any] | None) -> None:
+    if sleep_fn is None:
+        await asyncio.sleep(delay)
+        return
+    result = sleep_fn(delay)
+    if inspect.isawaitable(result):
+        await result
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    provider: str,
+    api_key: str | None,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    max_retries: int = 3,
+    backoff_base: float = 0.25,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> httpx.Response:
+    retries = max(0, max_retries)
+    base = max(0.0, backoff_base)
+    for attempt in range(retries + 1):
+        try:
+            resp = await client.post(url, headers=headers, params=params, json=payload)
+        except httpx.TransportError as exc:
+            if attempt < retries:
+                await _maybe_sleep(base * (2**attempt), sleep_fn)
+                continue
+            detail = _redact_secret(f"{type(exc).__name__}: {exc}", api_key)
+            raise LlmProviderError(
+                provider=provider,
+                message=f"transport error: {detail}",
+                status_code=None,
+                retriable=True,
+            ) from None
+        if resp.status_code in _TRANSIENT_LLM_STATUS_CODES:
+            if attempt < retries:
+                delay = _retry_after_seconds(resp)
+                if delay is None:
+                    delay = base * (2**attempt)
+                await _maybe_sleep(delay, sleep_fn)
+                continue
+            detail = _response_detail(resp, api_key)
+            raise LlmProviderError(
+                provider=provider,
+                message=f"HTTP {resp.status_code}: {detail}",
+                status_code=resp.status_code,
+                retriable=True,
+            )
+        if resp.status_code >= 400:
+            detail = _response_detail(resp, api_key)
+            raise LlmProviderError(
+                provider=provider,
+                message=f"HTTP {resp.status_code}: {detail}",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        return resp
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _parse_json_response(provider: str, resp: httpx.Response, api_key: str | None) -> Any:
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise LlmProviderError(
+            provider=provider,
+            message="invalid JSON response",
+            status_code=resp.status_code,
+            retriable=False,
+        ) from exc
+
+
+def _payload_error(
+    provider: str, data: Any, status_code: int, api_key: str | None
+) -> LlmProviderError | None:
+    if isinstance(data, dict) and data.get("error") is not None:
+        err = data["error"]
+        if isinstance(err, dict):
+            raw_msg = err.get("message") or err.get("status") or str(err)
+        else:
+            raw_msg = str(err)
+        return LlmProviderError(
+            provider=provider,
+            message=_redact_secret(f"provider error: {raw_msg}", api_key),
+            status_code=status_code,
+            retriable=False,
+        )
+    return None
+
+
 def resolve_llm_config(
     provider: str | None = None,
     base_url: str | None = None,
@@ -64,11 +227,10 @@ def resolve_llm_config(
         "anthropic": "https://api.anthropic.com",
         "gemini": "https://generativelanguage.googleapis.com",
     }
-    url = (
-        base_url
-        or os.environ.get("EVM_ATLAS_LLM_URL")
-        or default_urls.get(prov, DEFAULT_OPENAI_BASE_URL)
-    ).rstrip("/")
+    if prov not in default_urls:
+        allowed = ", ".join(SUPPORTED_PROVIDERS)
+        raise ValueError(f"Unsupported LLM provider {prov!r}; expected one of: {allowed}")
+    url = (base_url or os.environ.get("EVM_ATLAS_LLM_URL") or default_urls[prov]).rstrip("/")
     mdl = model or os.environ.get("EVM_ATLAS_LLM_MODEL")
     key = api_key or os.environ.get("EVM_ATLAS_LLM_API_KEY")
     if not key:
@@ -89,7 +251,7 @@ def check_llm_status(
     cfg = resolve_llm_config(provider=provider, base_url=base_url, model=model)
     info: dict[str, Any] = {
         "provider": cfg["provider"],
-        "llm_base_url": cfg["base_url"],
+        "llm_base_url": _redact_secret(cfg["base_url"] or "", cfg["api_key"]),
         "default_model": cfg["model"],
         "api_key_configured": bool(cfg["api_key"]),
         "llm_reachable": False,
@@ -110,7 +272,8 @@ def check_llm_status(
                 if r.status_code == 200:
                     info["llm_reachable"] = True
         except Exception as exc:
-            info["llm_error"] = f"{type(exc).__name__}: {exc}"
+            message = _redact_secret(str(exc), cfg["api_key"])
+            info["llm_error"] = f"{type(exc).__name__}: {message}"
     else:
         info["llm_reachable"] = bool(cfg["api_key"])
     return info
@@ -123,9 +286,19 @@ async def _chat_complete(
     user_prompt: str,
     reasoning_effort: str = "low",
     max_tokens: int = 4096,
+    max_retries: int = 3,
+    backoff_base: float = 0.25,
+    sleep_fn: Callable[[float], Any] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     provider = cfg["provider"] or "openai"
+    if provider not in SUPPORTED_PROVIDERS:
+        raise LlmProviderError(
+            provider=provider,
+            message="unsupported provider",
+            status_code=None,
+            retriable=False,
+        )
     base_url = cfg["base_url"] or DEFAULT_OPENAI_BASE_URL
     model = cfg["model"]
     if not model:
@@ -144,15 +317,64 @@ async def _chat_complete(
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
         }
-        resp = await client.post(f"{base_url}/v1/messages", headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+        resp = await _post_with_retry(
+            client,
+            f"{base_url}/v1/messages",
+            provider=provider,
+            api_key=api_key,
+            headers=headers,
+            payload=payload,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
+        data = _parse_json_response(provider, resp, api_key)
+        if not isinstance(data, dict):
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: expected JSON object",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        err = _payload_error(provider, data, resp.status_code, api_key)
+        if err is not None:
+            raise err
+        content = data.get("content")
+        if not isinstance(content, list) or not content:
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: missing or empty content",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text":
+                block_text = block.get("text")
+                if isinstance(block_text, str):
+                    text_parts.append(block_text)
+            elif block_type == "thinking":
+                thinking = block.get("thinking")
+                if not isinstance(thinking, str):
+                    thinking = block.get("text")
+                if isinstance(thinking, str):
+                    thinking_parts.append(thinking)
+        if not text_parts and not thinking_parts:
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: no text or thinking content blocks",
+                status_code=resp.status_code,
+                retriable=False,
+            )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        text_parts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
-        usage = data.get("usage") or {}
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return {
             "content": "\n".join(text_parts),
-            "reasoning": "",
+            "reasoning": "\n".join(thinking_parts),
             "prompt_tokens": usage.get("input_tokens"),
             "completion_tokens": usage.get("output_tokens"),
             "cached_tokens": usage.get("cache_read_input_tokens"),
@@ -166,18 +388,81 @@ async def _chat_complete(
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": max_tokens},
         }
-        resp = await client.post(
+        resp = await _post_with_retry(
+            client,
             f"{base_url}/v1beta/models/{model}:generateContent",
+            provider=provider,
+            api_key=api_key,
             params=params,
-            json=payload,
+            payload=payload,
+            max_retries=max_retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
         )
-        resp.raise_for_status()
-        data = resp.json()
+        data = _parse_json_response(provider, resp, api_key)
+        if not isinstance(data, dict):
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: expected JSON object",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        err = _payload_error(provider, data, resp.status_code, api_key)
+        if err is not None:
+            raise err
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            feedback = data.get("promptFeedback")
+            block_reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+            suffix = f" (blockReason={block_reason})" if block_reason else ""
+            raise LlmProviderError(
+                provider=provider,
+                message=f"malformed response: missing or empty candidates{suffix}",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        first = candidates[0]
+        if not isinstance(first, dict):
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: invalid candidate object",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        candidate_content = first.get("content")
+        if not isinstance(candidate_content, dict):
+            finish_reason = first.get("finishReason")
+            suffix = f" (finishReason={finish_reason})" if finish_reason else ""
+            raise LlmProviderError(
+                provider=provider,
+                message=f"malformed response: candidate has no content{suffix}",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        parts = candidate_content.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: empty candidate content parts",
+                status_code=resp.status_code,
+                retriable=False,
+            )
+        part_texts = [
+            part["text"]
+            for part in parts
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        if not part_texts:
+            raise LlmProviderError(
+                provider=provider,
+                message="malformed response: no text parts in candidate",
+                status_code=resp.status_code,
+                retriable=False,
+            )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-        usage = data.get("usageMetadata") or {}
+        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
         return {
-            "content": "\n".join(p.get("text", "") for p in parts if "text" in p),
+            "content": "\n".join(part_texts),
             "reasoning": "",
             "prompt_tokens": usage.get("promptTokenCount"),
             "completion_tokens": usage.get("candidatesTokenCount"),
@@ -206,18 +491,88 @@ async def _chat_complete(
     if reasoning_effort and reasoning_effort != "none":
         payload["reasoning_effort"] = reasoning_effort
 
-    resp = await client.post(endpoint, headers=headers, json=payload)
-    resp.raise_for_status()
-    data = resp.json()
+    resp = await _post_with_retry(
+        client,
+        endpoint,
+        provider=provider,
+        api_key=api_key,
+        headers=headers,
+        payload=payload,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+    data = _parse_json_response(provider, resp, api_key)
+    if not isinstance(data, dict):
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: expected JSON object",
+            status_code=resp.status_code,
+            retriable=False,
+        )
+    err = _payload_error(provider, data, resp.status_code, api_key)
+    if err is not None:
+        raise err
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: missing or empty choices",
+            status_code=resp.status_code,
+            retriable=False,
+        )
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: invalid choice object",
+            status_code=resp.status_code,
+            retriable=False,
+        )
+    message = first.get("message")
+    if not isinstance(message, dict):
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: missing message in choice",
+            status_code=resp.status_code,
+            retriable=False,
+        )
+    content_value = message.get("content")
+    if content_value is None:
+        content_text = ""
+    elif isinstance(content_value, str):
+        content_text = content_value
+    else:
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: non-string message content",
+            status_code=resp.status_code,
+            retriable=False,
+        )
+    reasoning_value = message.get("reasoning_content")
+    if reasoning_value is None:
+        reasoning_text = ""
+    elif isinstance(reasoning_value, str):
+        reasoning_text = reasoning_value
+    else:
+        raise LlmProviderError(
+            provider=provider,
+            message="malformed response: non-string reasoning_content",
+            status_code=resp.status_code,
+            retriable=False,
+        )
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    choice = data["choices"][0]["message"]
-    usage = data.get("usage") or {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = (
+        prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None
+    )
     return {
-        "content": choice.get("content") or "",
-        "reasoning": choice.get("reasoning_content") or "",
+        "content": content_text,
+        "reasoning": reasoning_text,
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
-        "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        "cached_tokens": cached_tokens,
         "elapsed_ms": elapsed_ms,
     }
 

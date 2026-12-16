@@ -1,0 +1,62 @@
+{
+  "name": "ViaIrFactory",
+  "bytecode": "0x36600410610082575f3560e01c8063f79b99e91415610050575b3415610082576000600055600060007f94bfd9af14ef450884c8a7ddb5734e2e1e14e70a1c84f0801cc5a29e34d2642860006000a3005b806324b82c9d1415610069575b34156100825760005450005b80635c60da1b1415610082575b34156100825760005450005b5f5ffd",
+  "abi": [
+    {
+      "type": "function",
+      "name": "deploy",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "computeAddress",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "implementation",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "Deployed",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "bytes32",
+          "indexed": true
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

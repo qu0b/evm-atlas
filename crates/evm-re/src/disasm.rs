@@ -103,6 +103,21 @@ pub fn disassemble(code: &[u8]) -> Vec<Instruction> {
     out
 }
 
+/// Look up the instruction starting exactly at `pc` using binary search over `insns`.
+pub fn instruction_at_pc(insns: &[Instruction], pc: usize) -> Option<&Instruction> {
+    let idx = insns.partition_point(|insn| insn.pc < pc);
+    insns.get(idx).filter(|insn| insn.pc == pc)
+}
+
+/// Deterministic human-readable disassembly listing, one instruction per line.
+pub fn format_listing(insns: &[Instruction]) -> String {
+    insns
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

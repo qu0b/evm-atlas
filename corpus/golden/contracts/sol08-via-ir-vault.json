@@ -1,0 +1,130 @@
+{
+  "name": "ViaIrVault",
+  "bytecode": "0x366004106100c3575f3560e01c806347e7ef24141561004e575b34156100c357600060005560007f2da466a7b24304f47e87fa2e1e5a81b9831ce54fec19055ce277ca2f39ba42c460006000a2005b8063f3fef3a31415610090575b34156100c357600060005560007f7084f5476618d8e60b11ef0d7d3f06914655adb8793e28ff7f018d4c76d505d560006000a2005b806327e235e314156100a9575b34156100c35760005450005b806358d00b9f14156100c3575b34156100c3576000600055005b5f5ffd",
+  "abi": [
+    {
+      "type": "function",
+      "name": "deposit",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "withdraw",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "balances",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "submitBatch",
+      "inputs": [
+        {
+          "name": "orders",
+          "type": "tuple[2][]",
+          "components": [
+            {
+              "name": "maker",
+              "type": "address"
+            },
+            {
+              "name": "extra",
+              "type": "tuple",
+              "components": [
+                {
+                  "name": "nonce",
+                  "type": "uint256"
+                },
+                {
+                  "name": "memo",
+                  "type": "bytes32"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "Deposited",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "Withdrawn",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "EmergencyShutdown",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}
