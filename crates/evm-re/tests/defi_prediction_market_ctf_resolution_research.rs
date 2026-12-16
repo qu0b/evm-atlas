@@ -692,6 +692,7 @@ enum ValKind {
     CalldataWord(u64),
     StorageSlot(Slot),
     Storage(Slot),
+    Transient(Slot),
     Hash(HashInfo),
     Pred(Pred),
     Add {
@@ -884,9 +885,7 @@ fn pred_implies_auth(pred: &Pred) -> bool {
             let mut pairs = [(&**a, &**b), (&**b, &**a)];
             for (x, y) in pairs.iter_mut() {
                 if let ValKind::Caller = x.kind {
-                    if let ValKind::Const(_, width) = y.kind
-                        && (15..=20).contains(&width)
-                    {
+                    if is_authority_address_const(y) {
                         return true;
                     }
                     if matches!(y.kind, ValKind::Storage(_)) {
@@ -918,13 +917,23 @@ fn pred_implies_auth(pred: &Pred) -> bool {
             _ => false,
         },
         (PredKind::Gt(a, b), false) => {
-            (matches!(&a.kind, ValKind::Storage(Slot::Mapping { key, .. }) if key.has_caller())
-                && b.is_zero_const())
-                || (matches!(&b.kind, ValKind::Storage(Slot::Mapping { key, .. }) if key.has_caller())
-                    && a.is_zero_const())
+            matches!(&a.kind, ValKind::Storage(Slot::Mapping { key, .. }) if key.has_caller())
+                && b.is_zero_const()
+        }
+        (PredKind::Lt(a, b), false) => {
+            a.is_zero_const()
+                && matches!(&b.kind, ValKind::Storage(Slot::Mapping { key, .. }) if key.has_caller())
         }
         _ => false,
     }
+}
+
+fn is_authority_address_const(v: &Val) -> bool {
+    let ValKind::Const(w, width) = &v.kind else {
+        return false;
+    };
+    let width_ok = (15..=20).contains(width) || (*width == 32 && w[..12].iter().all(|&b| b == 0));
+    width_ok && w[12..].iter().any(|&b| b != 0)
 }
 
 fn slot_is_resolution_state(slot: &Slot, cond_arg: u64, den_base: Option<u64>) -> bool {
@@ -979,6 +988,7 @@ fn pred_implies_resolved_active(pred: &Pred, cond_arg: u64, den_base: Option<u64
     match (&pred.kind, pred.neg) {
         (PredKind::Zero(inner), true) => check_storage(inner),
         (PredKind::Gt(a, b), false) => check_storage(a) && b.is_zero_const(),
+        (PredKind::Lt(a, b), false) => a.is_zero_const() && check_storage(b),
         (PredKind::Eq(a, b), false) => {
             (check_storage(a) && matches!(&b.kind, ValKind::Const(w, _) if !word_is_zero(w)))
                 || (check_storage(b) && matches!(&a.kind, ValKind::Const(w, _) if !word_is_zero(w)))
@@ -995,12 +1005,8 @@ fn pred_implies_positive(pred: &Pred, den_val: &Val) -> bool {
     }
     match (&pred.kind, pred.neg) {
         (PredKind::Zero(inner), true) => **inner == *den_val,
-        (PredKind::Gt(a, b), false) => {
-            (**a == *den_val && b.is_zero_const()) || (**b == *den_val && a.is_zero_const())
-        }
-        (PredKind::Lt(a, b), false) => {
-            (**a == *den_val && b.is_zero_const()) || (**b == *den_val && a.is_zero_const())
-        }
+        (PredKind::Gt(a, b), false) => **a == *den_val && b.is_zero_const(),
+        (PredKind::Lt(a, b), false) => a.is_zero_const() && **b == *den_val,
         (PredKind::Eq(a, b), false) => {
             let other = if **a == *den_val {
                 Some(&**b)
@@ -1010,6 +1016,84 @@ fn pred_implies_positive(pred: &Pred, den_val: &Val) -> bool {
                 None
             };
             other.is_some_and(|o| matches!(&o.kind, ValKind::Const(w, _) if !word_is_zero(w)))
+        }
+        _ => false,
+    }
+}
+
+fn val_eq_loose(a: &Val, b: &Val) -> bool {
+    match (&a.kind, &b.kind) {
+        (ValKind::Const(wa, _), ValKind::Const(wb, _)) => wa == wb,
+        _ => a == b,
+    }
+}
+
+fn pred_implies_le_const(pred: &Pred, num: &Val, den: &Val) -> bool {
+    if !pred.neg
+        && let PredKind::And(a, b) = &pred.kind
+    {
+        return pred_implies_le_const(a, num, den) || pred_implies_le_const(b, num, den);
+    }
+    match (&pred.kind, pred.neg) {
+        // NOT(num > den) => num <= den
+        (PredKind::Gt(a, b), true) => val_eq_loose(a, num) && val_eq_loose(b, den),
+        // NOT(den < num) => num <= den
+        (PredKind::Lt(a, b), true) => val_eq_loose(a, den) && val_eq_loose(b, num),
+        // Strict variants also imply <= den.
+        (PredKind::Lt(a, b), false) => val_eq_loose(a, num) && val_eq_loose(b, den),
+        (PredKind::Gt(a, b), false) => val_eq_loose(a, den) && val_eq_loose(b, num),
+        _ => false,
+    }
+}
+
+fn pred_implies_transient_zero(pred: &Pred, slot: &Slot) -> bool {
+    if !pred.neg
+        && let PredKind::And(a, b) = &pred.kind
+    {
+        return pred_implies_transient_zero(a, slot) || pred_implies_transient_zero(b, slot);
+    }
+    match (&pred.kind, pred.neg) {
+        (PredKind::Zero(inner), false) => {
+            matches!(&inner.kind, ValKind::Transient(s) if s == slot)
+        }
+        (PredKind::Eq(a, b), false) => {
+            (matches!(&a.kind, ValKind::Transient(s) if s == slot) && b.is_zero_const())
+                || (matches!(&b.kind, ValKind::Transient(s) if s == slot) && a.is_zero_const())
+        }
+        _ => false,
+    }
+}
+
+fn pred_implies_storage_neq_const(pred: &Pred, slot: &Slot, enter: &Val) -> bool {
+    let enter_word = enter.const_word_ref();
+    if !pred.neg
+        && let PredKind::And(a, b) = &pred.kind
+    {
+        return pred_implies_storage_neq_const(a, slot, enter)
+            || pred_implies_storage_neq_const(b, slot, enter);
+    }
+    let is_slot = |v: &Val| matches!(&v.kind, ValKind::Storage(s) if s == slot);
+    match (&pred.kind, pred.neg) {
+        (PredKind::Zero(inner), false) => {
+            is_slot(inner) && enter_word.is_some_and(|w| !word_is_zero(w))
+        }
+        (PredKind::Eq(a, b), false) => {
+            // Slot == c implies slot != enter when c != enter.
+            let pair_ok = |s: &Val, c: &Val| {
+                is_slot(s)
+                    && c.const_word_ref()
+                        .is_some_and(|cw| enter_word.is_some_and(|ew| cw != ew))
+            };
+            pair_ok(a, b) || pair_ok(b, a)
+        }
+        (PredKind::Eq(a, b), true) => {
+            // Slot != enter is exactly the guard we need.
+            let pair_ok = |s: &Val, c: &Val| {
+                is_slot(s)
+                    && c.const_word_ref()
+                        .is_some_and(|cw| enter_word.is_some_and(|ew| cw == ew))
+            };
+            pair_ok(a, b) || pair_ok(b, a)
         }
         _ => false,
     }
@@ -1050,14 +1134,18 @@ fn pred_implies_collateral_guard(pred: &Pred) -> bool {
     {
         return pred_implies_collateral_guard(a) || pred_implies_collateral_guard(b);
     }
-    let is_amount = |v: &Val| matches!(v.kind, ValKind::CalldataWord(_) | ValKind::Const(_, _));
+    // The compared operand must be the caller-supplied amount, not an
+    // arbitrary/zero constant (which would make `msg.value > 0` look safe).
+    let is_amount = |v: &Val| matches!(v.kind, ValKind::CalldataWord(_));
     match (&pred.kind, pred.neg) {
         // not(callvalue < amount) => callvalue >= amount
         (PredKind::Lt(a, b), true) => matches!(a.kind, ValKind::CallValue) && is_amount(b),
-        // callvalue > amount (also treats >= for constant guard purposes)
+        // callvalue > amount
         (PredKind::Gt(a, b), false) => matches!(a.kind, ValKind::CallValue) && is_amount(b),
         // amount < callvalue => callvalue > amount
-        (PredKind::Lt(a, b), false) => matches!(b.kind, ValKind::CallValue) && is_amount(a),
+        (PredKind::Lt(a, b), false) => is_amount(a) && matches!(b.kind, ValKind::CallValue),
+        // not(amount > callvalue) => callvalue >= amount
+        (PredKind::Gt(a, b), true) => is_amount(a) && matches!(b.kind, ValKind::CallValue),
         // callvalue == amount
         (PredKind::Eq(a, b), false) => {
             (matches!(a.kind, ValKind::CallValue) && is_amount(b))
@@ -1118,8 +1206,12 @@ enum EffectKind {
     SLoad {
         slot: Slot,
     },
+    TLoad {
+        slot: Slot,
+    },
     TStore {
         slot: Slot,
+        value: Val,
     },
     ExternalCall {
         call_id: u32,
@@ -1263,8 +1355,8 @@ impl<'c, 'a> Runner<'c, 'a> {
 
     fn small_slot_const(v: &Val) -> Option<u64> {
         match &v.kind {
-            ValKind::Const(w, width) => {
-                if *width <= 2 && w[..30].iter().all(|&b| b == 0) {
+            ValKind::Const(w, _) => {
+                if w[..30].iter().all(|&b| b == 0) {
                     Some(u16::from_be_bytes([w[30], w[31]]) as u64)
                 } else {
                     None
@@ -1277,18 +1369,22 @@ impl<'c, 'a> Runner<'c, 'a> {
     fn do_keccak(&mut self, offset: &Val, size: &Val) -> Val {
         let off = offset.as_u64();
         let sz = size.as_u64();
-        let vals: Vec<Val> = if let (Some(off), Some(0x40)) = (off, sz) {
-            let w0 = self
-                .mem
-                .get(&off)
-                .cloned()
-                .unwrap_or_else(|| Val::other(0x4000_0000u32.wrapping_add(off as u32)));
-            let w1 = self
-                .mem
-                .get(&(off + 0x20))
-                .cloned()
-                .unwrap_or_else(|| Val::other(0x5000_0000u32.wrapping_add(off as u32)));
-            vec![w0, w1]
+        let vals: Vec<Val> = if let (Some(off), Some(sz)) = (off, sz) {
+            if off <= 0x1000 && sz > 0 && sz <= 0x100 && sz % 0x20 == 0 {
+                let mut out = Vec::new();
+                for k in 0..(sz / 0x20) {
+                    let key = off + 0x20 * k;
+                    let v = self
+                        .mem
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| Val::other(0x4000_0000u32.wrapping_add(key as u32)));
+                    out.push(v);
+                }
+                out
+            } else {
+                vec![]
+            }
         } else {
             vec![]
         };
@@ -1724,11 +1820,11 @@ impl<'c, 'a> Runner<'c, 'a> {
                 }
                 0x5d => {
                     let slot = self.pop_slot();
-                    let _value = self.pop();
+                    let value = self.pop();
                     self.effects.push(Effect {
                         block_pc: self.block_pc,
                         pc: insn.pc,
-                        kind: EffectKind::TStore { slot },
+                        kind: EffectKind::TStore { slot, value },
                     });
                 }
                 0x5c => {
@@ -1736,11 +1832,13 @@ impl<'c, 'a> Runner<'c, 'a> {
                     self.effects.push(Effect {
                         block_pc: self.block_pc,
                         pc: insn.pc,
-                        kind: EffectKind::SLoad { slot },
+                        kind: EffectKind::TLoad { slot: slot.clone() },
                     });
-                    self.push(Val::other(
-                        (self.block_pc as u32).wrapping_mul(199).wrapping_add(8),
-                    ));
+                    self.push(Val {
+                        kind: ValKind::Transient(slot),
+                        add_derived: false,
+                        sub_derived: false,
+                    });
                 }
                 0xf1 | 0xf2 | 0xf4 | 0xfa => {
                     let arity = if op == 0xf4 || op == 0xfa { 6 } else { 7 };
@@ -1834,6 +1932,69 @@ fn exec_block<'c, 'a>(block: &Block, entry_stack: &[Val], ctx: &'c mut ExecCtx<'
         effects: runner.effects,
         cond: runner.cond,
     }
+}
+
+fn canonicalize_val(v: &Val, from_stack: &[Val], to_stack: &[Val]) -> Val {
+    let mut out = match &v.kind {
+        ValKind::Pred(p) => Val {
+            kind: ValKind::Pred(canonicalize_pred(p, from_stack, to_stack)),
+            add_derived: v.add_derived,
+            sub_derived: v.sub_derived,
+        },
+        ValKind::Add { lhs, rhs, depth } => Val {
+            kind: ValKind::Add {
+                lhs: Box::new(canonicalize_val(lhs, from_stack, to_stack)),
+                rhs: Box::new(canonicalize_val(rhs, from_stack, to_stack)),
+                depth: *depth,
+            },
+            add_derived: v.add_derived,
+            sub_derived: v.sub_derived,
+        },
+        ValKind::Sub { lhs, rhs, depth } => Val {
+            kind: ValKind::Sub {
+                lhs: Box::new(canonicalize_val(lhs, from_stack, to_stack)),
+                rhs: Box::new(canonicalize_val(rhs, from_stack, to_stack)),
+                depth: *depth,
+            },
+            add_derived: v.add_derived,
+            sub_derived: v.sub_derived,
+        },
+        _ => v.clone(),
+    };
+    for (from, to) in from_stack.iter().zip(to_stack.iter()) {
+        if out == *from {
+            out = to.clone();
+            break;
+        }
+    }
+    out
+}
+
+fn canonicalize_pred(p: &Pred, from_stack: &[Val], to_stack: &[Val]) -> Pred {
+    let kind = match &p.kind {
+        PredKind::Zero(v) => PredKind::Zero(Box::new(canonicalize_val(v, from_stack, to_stack))),
+        PredKind::Eq(a, b) => PredKind::Eq(
+            Box::new(canonicalize_val(a, from_stack, to_stack)),
+            Box::new(canonicalize_val(b, from_stack, to_stack)),
+        ),
+        PredKind::Lt(a, b) => PredKind::Lt(
+            Box::new(canonicalize_val(a, from_stack, to_stack)),
+            Box::new(canonicalize_val(b, from_stack, to_stack)),
+        ),
+        PredKind::Gt(a, b) => PredKind::Gt(
+            Box::new(canonicalize_val(a, from_stack, to_stack)),
+            Box::new(canonicalize_val(b, from_stack, to_stack)),
+        ),
+        PredKind::And(a, b) => PredKind::And(
+            Box::new(canonicalize_pred(a, from_stack, to_stack)),
+            Box::new(canonicalize_pred(b, from_stack, to_stack)),
+        ),
+        PredKind::Or(a, b) => PredKind::Or(
+            Box::new(canonicalize_pred(a, from_stack, to_stack)),
+            Box::new(canonicalize_pred(b, from_stack, to_stack)),
+        ),
+    };
+    Pred { neg: p.neg, kind }
 }
 
 fn join_val(a: &Val, b: &Val, id: u32) -> Val {
@@ -2129,7 +2290,8 @@ fn analyze_function(
                     pred: if pushed_const == Some(true) {
                         None
                     } else {
-                        Some(cond.clone())
+                        let target_stack = entry_stacks.get(&t).cloned().unwrap_or_default();
+                        Some(canonicalize_pred(&cond, &out.stack_out, &target_stack))
                     },
                 });
             }
@@ -2142,7 +2304,12 @@ fn analyze_function(
                     pred: if pushed_const == Some(false) {
                         None
                     } else {
-                        Some(cond.negate())
+                        let target_stack = entry_stacks.get(&f).cloned().unwrap_or_default();
+                        Some(canonicalize_pred(
+                            &cond.negate(),
+                            &out.stack_out,
+                            &target_stack,
+                        ))
                     },
                 });
             }
@@ -2251,6 +2418,68 @@ fn burn_from_effect(effect: &Effect) -> Option<BurnInfo> {
     None
 }
 
+fn val_mentions_storage_slot(v: &Val, slot_key: &str) -> bool {
+    match &v.kind {
+        ValKind::Storage(s) => s.key() == slot_key,
+        ValKind::Add { lhs, rhs, .. } | ValKind::Sub { lhs, rhs, .. } => {
+            val_mentions_storage_slot(lhs, slot_key) || val_mentions_storage_slot(rhs, slot_key)
+        }
+        _ => false,
+    }
+}
+
+fn collect_sload_keys(fa: &FunctionAnalysis) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for e in &fa.effects {
+        if let EffectKind::SLoad { slot } = &e.kind {
+            keys.insert(slot.key());
+        }
+    }
+    keys
+}
+
+fn burn_is_valid(
+    effect: &Effect,
+    burn: &BurnInfo,
+    allowed_bases: Option<&BTreeSet<u64>>,
+    sload_keys: &BTreeSet<String>,
+    zero_needs_evidence: bool,
+) -> bool {
+    let EffectKind::SStore { slot, value } = &effect.kind else {
+        return false;
+    };
+    if let Some(bases) = allowed_bases
+        && !bases.is_empty()
+        && let Slot::Mapping {
+            base: Some(base), ..
+        } = slot
+        && !bases.contains(base)
+    {
+        return false;
+    }
+    if !burn.is_zero {
+        let tied = match &value.kind {
+            ValKind::Sub { lhs, rhs, .. } => {
+                val_mentions_storage_slot(lhs, &burn.slot_key)
+                    || val_mentions_storage_slot(rhs, &burn.slot_key)
+            }
+            _ => false,
+        };
+        if !tied && !sload_keys.contains(&burn.slot_key) {
+            return false;
+        }
+    } else if zero_needs_evidence {
+        let in_sload = sload_keys.contains(&burn.slot_key);
+        let in_bases = allowed_bases.is_some_and(
+            |bases| matches!(slot, Slot::Mapping { base: Some(b), .. } if bases.contains(b)),
+        );
+        if !in_sload && !in_bases {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_payout_call(effect: &Effect, transfer_sel: [u8; 4]) -> bool {
     matches!(
         &effect.kind,
@@ -2272,7 +2501,9 @@ fn is_payout_call(effect: &Effect, transfer_sel: [u8; 4]) -> bool {
 fn payout_without_burn_or_lock(
     fa: &FunctionAnalysis,
     transfer_sel: [u8; 4],
-    lock_ok: Option<&BTreeSet<usize>>,
+    lock_ok: Option<&BTreeSet<(usize, usize)>>,
+    allowed_bases: Option<&BTreeSet<u64>>,
+    sload_keys: &BTreeSet<String>,
 ) -> bool {
     // State: (block_pc, burned, lock_written)
     let mut visited: BTreeSet<(usize, bool, bool)> = BTreeSet::new();
@@ -2285,12 +2516,13 @@ fn payout_without_burn_or_lock(
         let effects = fa.block_effects.get(&pc);
         if let Some(effects) = effects {
             for e in effects {
-                if let Some(b) = burn_from_effect(e) {
-                    let _ = b;
+                if let Some(b) = burn_from_effect(e)
+                    && burn_is_valid(e, &b, allowed_bases, sload_keys, false)
+                {
                     burned = true;
                 }
-                if let Some(lock_blocks) = lock_ok
-                    && lock_blocks.contains(&pc)
+                if let Some(lock_effects) = lock_ok
+                    && lock_effects.contains(&(pc, e.pc))
                 {
                     locked = true;
                 }
@@ -2306,53 +2538,104 @@ fn payout_without_burn_or_lock(
     false
 }
 
+fn pred_implies_transient_neq_const(pred: &Pred, slot: &Slot, enter: &Val) -> bool {
+    let enter_word = enter.const_word_ref();
+    if !pred.neg
+        && let PredKind::And(a, b) = &pred.kind
+    {
+        return pred_implies_transient_neq_const(a, slot, enter)
+            || pred_implies_transient_neq_const(b, slot, enter);
+    }
+    let is_slot = |v: &Val| matches!(&v.kind, ValKind::Transient(s) if s == slot);
+    match (&pred.kind, pred.neg) {
+        (PredKind::Zero(inner), false) => {
+            is_slot(inner) && enter_word.is_some_and(|w| !word_is_zero(w))
+        }
+        (PredKind::Eq(a, b), false) => {
+            let pair_ok = |s: &Val, c: &Val| {
+                is_slot(s)
+                    && c.const_word_ref()
+                        .is_some_and(|cw| enter_word.is_some_and(|ew| cw != ew))
+            };
+            pair_ok(a, b) || pair_ok(b, a)
+        }
+        (PredKind::Eq(a, b), true) => {
+            let pair_ok = |s: &Val, c: &Val| {
+                is_slot(s)
+                    && c.const_word_ref()
+                        .is_some_and(|cw| enter_word.is_some_and(|ew| cw == ew))
+            };
+            pair_ok(a, b) || pair_ok(b, a)
+        }
+        _ => false,
+    }
+}
+
 fn has_valid_reentrancy_lock(
     fa: &FunctionAnalysis,
     transfer_sel: [u8; 4],
-    cond_arg: u64,
-    den_base: Option<u64>,
-) -> BTreeSet<usize> {
-    let mut lock_blocks = BTreeSet::new();
-    // Candidate persistent lock writes: static storage slot written nonzero.
+    _cond_arg: u64,
+    _den_base: Option<u64>,
+) -> BTreeSet<(usize, usize)> {
+    let mut lock_effects = BTreeSet::new();
+    // Candidate persistent/transient lock acquisitions: static slot written
+    // nonzero, guarded by a dominating initial-state check, and later released.
     for e in &fa.effects {
-        let EffectKind::SStore { slot, value } = &e.kind else {
-            continue;
+        let (slot, value, transient) = match &e.kind {
+            EffectKind::SStore { slot, value } => (slot, value, false),
+            EffectKind::TStore { slot, value } => (slot, value, true),
+            _ => continue,
         };
         if !matches!(slot, Slot::Static(_)) || value.is_zero_const() {
             continue;
         }
-        // The lock slot must be pre-checked as zero on a dominating edge.
         let lock_slot = slot.clone();
-        let guard_ok = block_reachable_without_guard(fa, e.block_pc, &|p| {
-            if let PredKind::Zero(inner) = &p.kind
-                && !p.neg
-                && matches!(&inner.kind, ValKind::Storage(s) if *s == lock_slot)
-            {
-                return true;
-            }
-            if let PredKind::Eq(a, b) = &p.kind
-                && !p.neg
-                && ((matches!(&a.kind, ValKind::Storage(s) if *s == lock_slot)
-                    && b.is_zero_const())
-                    || (matches!(&b.kind, ValKind::Storage(s) if *s == lock_slot)
-                        && a.is_zero_const()))
-            {
-                return true;
-            }
-            false
-        });
+        let guard_ok = if transient {
+            block_reachable_without_guard(fa, e.block_pc, &|p| {
+                pred_implies_transient_neq_const(p, &lock_slot, value)
+            })
+        } else {
+            block_reachable_without_guard(fa, e.block_pc, &|p| {
+                pred_implies_storage_neq_const(p, &lock_slot, value)
+            })
+        };
         if guard_ok {
             continue;
         }
-        // Lock must also be written before payout on all paths. Reuse the burn
-        // BFS by treating this block as a lock acquisition block.
-        let _ = (cond_arg, den_base);
-        lock_blocks.insert(e.block_pc);
+        // A real lock must be released (written back to a different value)
+        // after acquisition; write-only / never-reset slots are decoys.
+        let released = fa.effects.iter().any(|later| {
+            if later.block_pc < e.block_pc || (later.block_pc == e.block_pc && later.pc <= e.pc) {
+                return false;
+            }
+            match (&later.kind, transient) {
+                (
+                    EffectKind::SStore {
+                        slot: s2,
+                        value: v2,
+                    },
+                    false,
+                ) => *s2 == lock_slot && !val_eq_loose(v2, value),
+                (
+                    EffectKind::TStore {
+                        slot: s2,
+                        value: v2,
+                    },
+                    true,
+                ) => *s2 == lock_slot && !val_eq_loose(v2, value),
+                _ => false,
+            }
+        });
+        if !released {
+            continue;
+        }
+        lock_effects.insert((e.block_pc, e.pc));
     }
-    // Verify payout cannot be reached before the lock block.
-    if lock_blocks.is_empty() {
-        return lock_blocks;
+    if lock_effects.is_empty() {
+        return lock_effects;
     }
+    // Verify payout cannot be reached before lock acquisition, respecting
+    // instruction order within a block.
     let mut visited: BTreeSet<(usize, bool)> = BTreeSet::new();
     let mut queue = VecDeque::new();
     queue.push_back((fa.entry_pc, false));
@@ -2361,11 +2644,11 @@ fn has_valid_reentrancy_lock(
         if !visited.insert((pc, locked)) {
             continue;
         }
-        if lock_blocks.contains(&pc) {
-            locked = true;
-        }
         if let Some(effects) = fa.block_effects.get(&pc) {
             for e in effects {
+                if lock_effects.contains(&(pc, e.pc)) {
+                    locked = true;
+                }
                 if is_payout_call(e, transfer_sel) && !locked {
                     ok = false;
                 }
@@ -2375,7 +2658,7 @@ fn has_valid_reentrancy_lock(
             queue.push_back((edge.to, locked));
         }
     }
-    if ok { lock_blocks } else { BTreeSet::new() }
+    if ok { lock_effects } else { BTreeSet::new() }
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,6 +2676,21 @@ fn getter_denominator_base(functions: &[FunctionAnalysis], den_selector: [u8; 4]
         }
     }
     None
+}
+
+fn getter_mapping_bases(functions: &[FunctionAnalysis], sel: [u8; 4]) -> BTreeSet<u64> {
+    let mut bases = BTreeSet::new();
+    if let Some(f) = functions.iter().find(|f| f.selector == sel) {
+        for e in &f.effects {
+            if let EffectKind::SLoad {
+                slot: Slot::Mapping { base: Some(b), .. },
+            } = &e.kind
+            {
+                bases.insert(*b);
+            }
+        }
+    }
+    bases
 }
 
 fn resolution_slot_writes(fa: &FunctionAnalysis) -> (BTreeSet<String>, Option<(Slot, Val)>) {
@@ -2484,6 +2782,56 @@ fn detector_unauthenticated_resolution(
     })
 }
 
+fn binary_complement_valid(
+    fa: &FunctionAnalysis,
+    den_block: usize,
+    den_val: &Val,
+    num_writes: &[&Effect],
+) -> bool {
+    for (idx, e) in num_writes.iter().enumerate() {
+        let EffectKind::SStore { value, .. } = &e.kind else {
+            continue;
+        };
+        let ValKind::Sub { lhs, rhs, .. } = &value.kind else {
+            continue;
+        };
+        let lhs_is_den = match (lhs.const_word_ref(), den_val.const_word_ref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => **lhs == *den_val,
+        };
+        if !lhs_is_den {
+            continue;
+        }
+        let yes = (**rhs).clone();
+        let has_yes = num_writes.iter().enumerate().any(|(j, other)| {
+            j != idx
+                && matches!(&other.kind, EffectKind::SStore { value, .. } if val_eq_loose(value, &yes))
+        });
+        if !has_yes {
+            continue;
+        }
+        let all_expected = num_writes.iter().all(|other| match &other.kind {
+            EffectKind::SStore { value: v, .. } => val_eq_loose(v, &yes) || val_eq_loose(v, value),
+            _ => false,
+        });
+        if !all_expected {
+            continue;
+        }
+        let guard = |p: &Pred| pred_implies_le_const(p, &yes, den_val);
+        if block_reachable_without_guard(fa, den_block, &guard) {
+            continue;
+        }
+        if num_writes
+            .iter()
+            .any(|w| block_reachable_without_guard(fa, w.block_pc, &guard))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn detector_denominator_mismatch(fa: &FunctionAnalysis, den_base: Option<u64>) -> Option<Finding> {
     if fa.name != "reportPayouts" && fa.name != "resolveMarket" {
         return None;
@@ -2533,9 +2881,12 @@ fn detector_denominator_mismatch(fa: &FunctionAnalysis, den_base: Option<u64>) -
     } else if matches!(&den_val.kind, ValKind::CalldataWord(_)) {
         reasons.insert("unvalidated_calldata_payout_denominator".to_string());
     } else if matches!(&den_val.kind, ValKind::Const(w, _) if !word_is_zero(w)) {
-        // Non-constant numerator(s) against a hardcoded denominator with no
-        // sum relation are unvalidated.
-        reasons.insert("unvalidated_individual_payout_ratio".to_string());
+        // Non-constant numerator(s) against a hardcoded denominator are only
+        // safe for a validated binary complement pair: yes <= den and
+        // no = den - yes (sum of the two outcomes is exactly den).
+        if !binary_complement_valid(fa, den_block, &den_val, &num_writes) {
+            reasons.insert("unvalidated_individual_payout_ratio".to_string());
+        }
     } else if !den_val.add_derived {
         // Non-constant denominator must be proven accumulated from numerators
         // via ADD (loop merge preserves add_derived provenance).
@@ -2575,7 +2926,11 @@ fn detector_denominator_mismatch(fa: &FunctionAnalysis, den_base: Option<u64>) -
     })
 }
 
-fn detector_redeem_double_claim(fa: &FunctionAnalysis, den_base: Option<u64>) -> Option<Finding> {
+fn detector_redeem_double_claim(
+    fa: &FunctionAnalysis,
+    den_base: Option<u64>,
+    balance_bases: &BTreeSet<u64>,
+) -> Option<Finding> {
     if fa.name != "redeemPositions" && fa.name != "claimWinnings" {
         return None;
     }
@@ -2607,23 +2962,34 @@ fn detector_redeem_double_claim(fa: &FunctionAnalysis, den_base: Option<u64>) ->
     }
 
     // Persistent outcome-token burn (SSTORE) must precede payout on all paths,
-    // or a valid persistent reentrancy lock must do so. TSTORE-only is ignored.
-    let lock_blocks = has_valid_reentrancy_lock(fa, transfer_sel, cond_arg, den_base);
-    let lock_opt = if lock_blocks.is_empty() {
+    // or a valid persistent/transient reentrancy lock must do so. TSTORE-only
+    // claim flags are transient and cannot prevent cross-transaction replay.
+    let lock_effects = has_valid_reentrancy_lock(fa, transfer_sel, cond_arg, den_base);
+    let lock_opt = if lock_effects.is_empty() {
         None
     } else {
-        Some(&lock_blocks)
+        Some(&lock_effects)
     };
-    if payout_without_burn_or_lock(fa, transfer_sel, lock_opt) {
-        let has_sstore_burn = fa.effects.iter().any(|e| burn_from_effect(e).is_some());
-        let has_tstore = fa
-            .effects
-            .iter()
-            .any(|e| matches!(e.kind, EffectKind::TStore { .. }));
-        if !has_sstore_burn && has_tstore {
+    let sload_keys = collect_sload_keys(fa);
+    let allowed_bases = if balance_bases.is_empty() {
+        None
+    } else {
+        Some(balance_bases)
+    };
+    let has_valid_burn = fa.effects.iter().any(|e| {
+        burn_from_effect(e).is_some_and(|b| burn_is_valid(e, &b, allowed_bases, &sload_keys, false))
+    });
+    let has_tstore_claim = fa.effects.iter().any(|e| {
+        matches!(e.kind, EffectKind::TStore { .. }) && !lock_effects.contains(&(e.block_pc, e.pc))
+    });
+    let transient_only_claim = !has_valid_burn && has_tstore_claim;
+    if payout_without_burn_or_lock(fa, transfer_sel, lock_opt, allowed_bases, &sload_keys) {
+        if transient_only_claim {
             reasons.insert("transient_tstore_only_does_not_burn_balance".to_string());
         }
         reasons.insert("missing_persistent_burn_or_reentrancy_lock_before_payout".to_string());
+    } else if transient_only_claim {
+        reasons.insert("transient_tstore_only_does_not_burn_balance".to_string());
     }
 
     if reasons.is_empty() {
@@ -2656,6 +3022,35 @@ fn is_mint_store(effect: &Effect) -> bool {
     )
 }
 
+fn block_can_reach(fa: &FunctionAnalysis, from: usize, to: usize) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(from);
+    queue.push_back(from);
+    while let Some(pc) = queue.pop_front() {
+        for edge in fa.edges.iter().filter(|e| e.from == pc) {
+            if edge.to == to {
+                return true;
+            }
+            if visited.insert(edge.to) {
+                queue.push_back(edge.to);
+            }
+        }
+    }
+    false
+}
+
+fn has_call_success_guard(fa: &FunctionAnalysis, call_id: u32) -> bool {
+    fa.edges.iter().any(|e| {
+        e.pred
+            .as_ref()
+            .is_some_and(|p| pred_implies_call_success(p, call_id))
+    })
+}
+
 fn detector_split_merge_conservation(fa: &FunctionAnalysis) -> Option<Finding> {
     if fa.name != "splitPosition" && fa.name != "mergePositions" {
         return None;
@@ -2671,10 +3066,10 @@ fn detector_split_merge_conservation(fa: &FunctionAnalysis) -> Option<Finding> {
         }
         let mut protected = true;
         for m in &mints {
-            // Collateral guard: checked transferFrom return status dominating
-            // mint, OR CALLVALUE >= amount dominating mint.
+            // Collateral guard: if collateral is pulled with transferFrom, its
+            // return status must be checked and dominate the mint. Only when
+            // no transferFrom is involved can CALLVALUE >= amount guard it.
             let mut reachable_without_pull = true;
-            // transferFrom calls.
             let tf_calls: Vec<(usize, u32)> = fa
                 .effects
                 .iter()
@@ -2687,17 +3082,24 @@ fn detector_split_merge_conservation(fa: &FunctionAnalysis) -> Option<Finding> {
                     _ => None,
                 })
                 .collect();
-            for (_call_block, call_id) in &tf_calls {
-                if !block_reachable_without_guard(fa, m.block_pc, &|p| {
-                    pred_implies_call_success(p, *call_id)
-                }) {
+            let relevant_tf: Vec<(usize, u32)> = tf_calls
+                .iter()
+                .copied()
+                .filter(|(call_block, _)| block_can_reach(fa, *call_block, m.block_pc))
+                .collect();
+            if !relevant_tf.is_empty() {
+                let all_checked = relevant_tf
+                    .iter()
+                    .all(|(_cb, call_id)| has_call_success_guard(fa, *call_id));
+                let any_dominates = relevant_tf.iter().any(|(_cb, call_id)| {
+                    !block_reachable_without_guard(fa, m.block_pc, &|p| {
+                        pred_implies_call_success(p, *call_id)
+                    })
+                });
+                if all_checked && any_dominates {
                     reachable_without_pull = false;
-                    break;
                 }
-            }
-            // CALLVALUE collateral guard.
-            if reachable_without_pull
-                && !block_reachable_without_guard(fa, m.block_pc, &pred_implies_collateral_guard)
+            } else if !block_reachable_without_guard(fa, m.block_pc, &pred_implies_collateral_guard)
             {
                 reachable_without_pull = false;
             }
@@ -2717,6 +3119,7 @@ fn detector_split_merge_conservation(fa: &FunctionAnalysis) -> Option<Finding> {
         if !release_exists {
             return None;
         }
+        let sload_keys = collect_sload_keys(fa);
         let mut violation = false;
         let mut mismatch = false;
         let mut insufficient = false;
@@ -2739,7 +3142,9 @@ fn detector_split_merge_conservation(fa: &FunctionAnalysis) -> Option<Finding> {
             }
             if let Some(effects) = fa.block_effects.get(&pc) {
                 for e in effects {
-                    if let Some(b) = burn_from_effect(e) {
+                    if let Some(b) = burn_from_effect(e)
+                        && burn_is_valid(e, &b, None, &sload_keys, true)
+                    {
                         burns.push(b);
                     }
                     if is_payout_call(e, transfer_sel) {
@@ -2854,6 +3259,7 @@ fn analyze(raw_bytecode: &[u8]) -> SecurityReport {
 
     let den_selector = selector(SIG_PAYOUT_DENOMINATOR);
     let den_base = getter_denominator_base(&functions, den_selector);
+    let balance_bases = getter_mapping_bases(&functions, selector(SIG_BALANCE_OF));
 
     let mut findings: Vec<Finding> = Vec::new();
     for fa in &functions {
@@ -2863,7 +3269,7 @@ fn analyze(raw_bytecode: &[u8]) -> SecurityReport {
         if let Some(f) = detector_denominator_mismatch(fa, den_base) {
             findings.push(f);
         }
-        if let Some(f) = detector_redeem_double_claim(fa, den_base) {
+        if let Some(f) = detector_redeem_double_claim(fa, den_base, &balance_bases) {
             findings.push(f);
         }
         if let Some(f) = detector_split_merge_conservation(fa) {
@@ -2989,6 +3395,12 @@ impl Asm {
         }
     }
 
+    fn push_u64(&mut self, value: u64) {
+        let bytes = value.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        self.push_bytes_width(&bytes[first..]);
+    }
+
     fn label(&mut self, name: &str) {
         self.labels.insert(name.to_string(), self.code.len());
         self.code.push(0x5b);
@@ -3059,6 +3471,37 @@ impl Asm {
         self.op(0x54); // SLOAD
     }
 
+    fn mapping_sstore_key_arg_const(&mut self, arg_off: u8, base_slot: u64, value: u64) {
+        self.push_u64(value);
+        self.push1(arg_off);
+        self.op(0x35);
+        self.push0();
+        self.op(0x52);
+        self.push_slot(base_slot);
+        self.push1(0x20);
+        self.op(0x52);
+        self.push1(0x40);
+        self.push0();
+        self.op(0x20);
+        self.op(0x55);
+    }
+
+    fn mapping_sstore_key_arg_calldata(&mut self, arg_off: u8, base_slot: u64, val_off: u8) {
+        self.push1(val_off);
+        self.op(0x35);
+        self.push1(arg_off);
+        self.op(0x35);
+        self.push0();
+        self.op(0x52);
+        self.push_slot(base_slot);
+        self.push1(0x20);
+        self.op(0x52);
+        self.push1(0x40);
+        self.push0();
+        self.op(0x20);
+        self.op(0x55);
+    }
+
     fn mapping_sload_caller(&mut self, base_slot: u64, slot_first: bool) {
         if slot_first {
             self.push_slot(base_slot);
@@ -3082,6 +3525,10 @@ impl Asm {
     }
 
     fn mapping_sstore_caller_zero(&mut self, base_slot: u64) {
+        self.mapping_sstore_caller_const(base_slot, 0);
+    }
+
+    fn mapping_sstore_caller_const(&mut self, base_slot: u64, value: u64) {
         self.op(0x33); // CALLER
         self.push0();
         self.op(0x52);
@@ -3091,25 +3538,43 @@ impl Asm {
         self.push1(0x40);
         self.push0();
         self.op(0x20); // slot address
-        self.push0(); // value 0
+        self.push_u64(value); // value
         self.op(0x90); // SWAP1 => [value, slot] top slot
         self.op(0x55); // SSTORE
     }
 
     fn mapping_sstore_caller_sub(&mut self, base_slot: u64, amount_arg_off: u8) {
+        self.mapping_sstore_caller_sub_order(base_slot, amount_arg_off, false);
+    }
+
+    fn mapping_sstore_caller_sub_order(
+        &mut self,
+        base_slot: u64,
+        amount_arg_off: u8,
+        slot_first: bool,
+    ) {
         // value = SLOAD(balance) - calldata[amount_arg_off]
         // Push amount first, then balance on top so SUB yields Sub(balance, amount).
         self.push1(amount_arg_off);
         self.op(0x35); // amount
-        self.mapping_sload_caller_without_dup(base_slot);
+        self.mapping_sload_caller_without_dup_order(base_slot, slot_first);
         self.op(0x03); // SUB
         // value on stack; compute slot address
-        self.op(0x33); // CALLER (but value below)
-        self.push0();
-        self.op(0x52);
-        self.push_slot(base_slot);
-        self.push1(0x20);
-        self.op(0x52);
+        if slot_first {
+            self.push_slot(base_slot);
+            self.push0();
+            self.op(0x52);
+            self.op(0x33); // CALLER
+            self.push1(0x20);
+            self.op(0x52);
+        } else {
+            self.op(0x33); // CALLER (but value below)
+            self.push0();
+            self.op(0x52);
+            self.push_slot(base_slot);
+            self.push1(0x20);
+            self.op(0x52);
+        }
         self.push1(0x40);
         self.push0();
         self.op(0x20); // slot address on top, value below
@@ -3117,12 +3582,25 @@ impl Asm {
     }
 
     fn mapping_sload_caller_without_dup(&mut self, base_slot: u64) {
-        self.op(0x33);
-        self.push0();
-        self.op(0x52);
-        self.push_slot(base_slot);
-        self.push1(0x20);
-        self.op(0x52);
+        self.mapping_sload_caller_without_dup_order(base_slot, false);
+    }
+
+    fn mapping_sload_caller_without_dup_order(&mut self, base_slot: u64, slot_first: bool) {
+        if slot_first {
+            self.push_slot(base_slot);
+            self.push0();
+            self.op(0x52);
+            self.op(0x33);
+            self.push1(0x20);
+            self.op(0x52);
+        } else {
+            self.op(0x33);
+            self.push0();
+            self.op(0x52);
+            self.push_slot(base_slot);
+            self.push1(0x20);
+            self.op(0x52);
+        }
         self.push1(0x40);
         self.push0();
         self.op(0x20);
@@ -3404,20 +3882,78 @@ fn build_clean_binary_market() -> Vec<u8> {
 // A helper to mint `value` into mapping[caller] at `slot` while preserving stack
 // discipline: emits value computation then mapping slot computation then SSTORE.
 fn emit_mint_caller(a: &mut Asm, value_arg_off: u8, base_slot: u64) {
+    emit_mint_caller_order(a, value_arg_off, base_slot, false);
+}
+
+fn emit_mint_caller_order(a: &mut Asm, value_arg_off: u8, base_slot: u64, slot_first: bool) {
     // value = calldata[value_arg_off]
     a.push1(value_arg_off);
     a.op(0x35); // value on stack
-    // slot address = keccak(caller, base_slot)
-    a.op(0x33);
-    a.push0();
-    a.op(0x52); // mem[0] = caller
-    a.push_slot(base_slot);
-    a.push1(0x20);
-    a.op(0x52); // mem[0x20] = slot
+    // slot address = keccak(caller, base_slot) (or slot||caller for Vyper)
+    if slot_first {
+        a.push_slot(base_slot);
+        a.push0();
+        a.op(0x52);
+        a.op(0x33);
+        a.push1(0x20);
+        a.op(0x52);
+    } else {
+        a.op(0x33);
+        a.push0();
+        a.op(0x52); // mem[0] = caller
+        a.push_slot(base_slot);
+        a.push1(0x20);
+        a.op(0x52); // mem[0x20] = slot
+    }
     a.push1(0x40);
     a.push0();
     a.op(0x20); // slot addr top, value next
     a.op(0x55);
+}
+
+fn emit_report_clean_writes(a: &mut Asm, fail: &str) {
+    // numerator = calldata[0x44] keyed by conditionId arg0
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    // denominator = calldata[0x44] + calldata[0x64], with ISZERO revert
+    a.push1(0x44);
+    a.op(0x35);
+    a.push1(0x64);
+    a.op(0x35);
+    a.op(0x01);
+    a.guard_revert_if_zero_on_stack(fail);
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+}
+
+fn emit_den_view(a: &mut Asm) {
+    a.label("den_view");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.push0();
+    a.op(0x52);
+    a.push1(0x20);
+    a.push0();
+    a.op(0xf3);
+}
+
+fn emit_balance_view(a: &mut Asm, base_slot: u64) {
+    a.label("bal_view");
+    a.op(0x50);
+    a.mapping_sload_caller(base_slot, false);
+    a.push0();
+    a.op(0x52);
+    a.push1(0x20);
+    a.push0();
+    a.op(0xf3);
 }
 
 fn build_clean_full_market() -> Vec<u8> {
@@ -4966,4 +5502,927 @@ fn function_reports_include_all_discovered_market_selectors() {
     ] {
         assert!(names.contains(expected), "missing {}", expected);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Red-team audit regressions
+// ---------------------------------------------------------------------------
+
+const BINARY_DEN: u64 = 1_000_000_000_000_000_000;
+const UNRELATED_SLOT: u64 = 12;
+const NUM_SLOT_ALT: u64 = 13;
+
+#[test]
+fn ctf_keccak_multiword_caller_binding_is_accepted() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    // conditionId = keccak(caller, arg0, arg1) compared with arg2.
+    a.op(0x33);
+    a.push0();
+    a.op(0x52);
+    a.push1(0x04);
+    a.op(0x35);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x24);
+    a.op(0x35);
+    a.push1(0x40);
+    a.op(0x52);
+    a.push1(0x60);
+    a.push0();
+    a.op(0x20);
+    a.push1(0x44);
+    a.op(0x35);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    emit_report_clean_writes(&mut a, "fail");
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(report.findings.is_empty(), "{}", report.to_json());
+}
+
+#[test]
+fn ctf_keccak_binding_mixing_origin_is_rejected() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    // keccak(caller, origin) compared with calldata arg0: ORIGIN phishing.
+    a.op(0x33);
+    a.push0();
+    a.op(0x52);
+    a.op(0x32);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.push1(0x04);
+    a.op(0x35);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    emit_report_clean_writes(&mut a, "fail");
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("UnauthenticatedOrReplayableMarketResolution");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("authorization")));
+}
+
+#[test]
+fn push32_padded_oracle_authority_is_accepted() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    let mut padded = [0u8; 32];
+    padded[12..].copy_from_slice(&ORACLE);
+    a.op(0x33);
+    a.push_bytes_width(&padded); // PUSH32 padded address immutable
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    emit_report_clean_writes(&mut a, "fail");
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("UnauthenticatedOrReplayableMarketResolution")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn report_inverted_finality_polarity_is_flagged() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    // Inverted finality: require(payoutDenominator == 1), allowing replay.
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.push1(1);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_report_clean_writes(&mut a, "fail");
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("UnauthenticatedOrReplayableMarketResolution");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("finality")));
+}
+
+#[test]
+fn report_tstore_only_finality_is_flagged() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    // Finality flag lives in transient storage only.
+    a.push_slot(RESOLVED_SLOT);
+    a.op(0x5c); // TLOAD
+    a.guard_require_zero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(RESOLVED_SLOT);
+    a.op(0x5d); // TSTORE
+    emit_report_clean_writes(&mut a, "fail");
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("UnauthenticatedOrReplayableMarketResolution");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("finality")));
+}
+
+#[test]
+fn denominator_inverted_polarity_is_flagged() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    a.push1(0x44);
+    a.op(0x35);
+    a.push1(0x64);
+    a.op(0x35);
+    a.op(0x01); // den = arg0x44 + arg0x64
+    a.op(0x80); // keep den for SSTORE
+    // Inverted guard: require(den == 0).
+    a.guard_require_zero_on_stack("fail");
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("PayoutDenominatorZeroOrSumMismatch");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("nonzero")));
+}
+
+#[test]
+fn denominator_impossible_lt_guard_is_flagged() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    a.push1(0x44);
+    a.op(0x35);
+    a.push1(0x64);
+    a.op(0x35);
+    a.op(0x01); // den
+    a.op(0x80); // keep den
+    // Compute den < 0 (impossible predicate); must not count as den > 0.
+    a.push0();
+    a.op(0x90);
+    a.op(0x10); // LT => den < 0
+    a.op(0x15);
+    a.jumpi("fail");
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("PayoutDenominatorZeroOrSumMismatch");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("nonzero")));
+}
+
+#[test]
+fn binary_complement_payout_is_clean() {
+    let resolve_sel = selector(SIG_RESOLVE_MARKET);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(resolve_sel, "resolve"), (den_view, "den_view")]);
+    a.label("resolve");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    // require(yes <= 1e18): revert when yes > 1e18.
+    a.push_u64(BINARY_DEN);
+    a.push1(0x24);
+    a.op(0x35);
+    a.op(0x11); // GT(yes, den)
+    a.jumpi("fail");
+    // yes numerator
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x24);
+    // no = 1e18 - yes
+    a.push1(0x24);
+    a.op(0x35);
+    a.push_u64(BINARY_DEN);
+    a.op(0x03);
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(NUM_SLOT_ALT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    // denominator = 1e18 constant
+    a.mapping_sstore_key_arg_const(0x04, DENOM_SLOT, BINARY_DEN);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("PayoutDenominatorZeroOrSumMismatch")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+    assert!(report.findings.is_empty(), "{}", report.to_json());
+}
+
+#[test]
+fn binary_complement_without_le_guard_is_flagged() {
+    let resolve_sel = selector(SIG_RESOLVE_MARKET);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(resolve_sel, "resolve"), (den_view, "den_view")]);
+    a.label("resolve");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    // missing yes <= 1e18 guard
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x24);
+    a.push1(0x24);
+    a.op(0x35);
+    a.push_u64(BINARY_DEN);
+    a.op(0x03);
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(NUM_SLOT_ALT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.mapping_sstore_key_arg_const(0x04, DENOM_SLOT, BINARY_DEN);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("PayoutDenominatorZeroOrSumMismatch");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(
+        hits[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("ratio") || r.contains("match"))
+    );
+}
+
+#[test]
+fn caller_supplied_denominator_mismatch_is_flagged() {
+    let resolve_sel = selector(SIG_RESOLVE_MARKET);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(resolve_sel, "resolve"), (den_view, "den_view")]);
+    a.label("resolve");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    // Caller-supplied denominator with a nonzero guard but no sum check.
+    a.push1(0x24);
+    a.op(0x35);
+    a.op(0x80);
+    a.guard_require_nonzero_on_stack("fail");
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("PayoutDenominatorZeroOrSumMismatch");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(
+        hits[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("calldata") || r.contains("denominator"))
+    );
+}
+
+#[test]
+fn loop_accumulated_denominator_with_iszero_revert_is_clean() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    // Stack [i, den] with den on top.
+    a.push1(2);
+    a.push0();
+    a.label("loop");
+    a.op(0x81); // DUP2 -> i
+    a.op(0x15); // ISZERO
+    a.jumpi("done");
+    a.push1(0x44);
+    a.op(0x35);
+    a.op(0x01); // den += calldata[0x44]
+    a.op(0x90); // [newden, i]
+    a.push1(1);
+    a.op(0x90); // [newden, 1, i]
+    a.op(0x03); // SUB -> i - 1
+    a.op(0x90); // [i-1, newden]
+    a.jump("loop");
+    a.label("done");
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    // ISZERO(den) revert guard, keeping den for SSTORE.
+    a.guard_revert_if_zero_on_stack("fail");
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.return_empty();
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(report.findings.is_empty(), "{}", report.to_json());
+}
+
+#[test]
+fn dead_block_denominator_guard_cannot_spoof() {
+    let report_sel = selector(SIG_REPORT_PAYOUTS);
+    let den_view = selector(SIG_PAYOUT_DENOMINATOR);
+    let mut a = Asm::new();
+    a.dispatcher(&[(report_sel, "report"), (den_view, "den_view")]);
+    a.label("report");
+    a.op(0x50);
+    a.guard_caller_eq(ORACLE, "fail");
+    a.mapping_sload_key_arg(0x04, DENOM_SLOT);
+    a.guard_require_zero_on_stack("fail");
+    a.mapping_sstore_key_arg_calldata(0x04, NUM_SLOT, 0x44);
+    a.push1(0x44);
+    a.op(0x35);
+    a.push1(0x64);
+    a.op(0x35);
+    a.op(0x01);
+    a.push1(0x04);
+    a.op(0x35);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(DENOM_SLOT);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.op(0x55);
+    a.return_empty();
+    // Unreachable block that looks like a nonzero denominator guard.
+    a.label("dead_guard");
+    a.push1(0x44);
+    a.op(0x35);
+    a.op(0x80);
+    a.guard_require_nonzero_on_stack("fail");
+    a.op(0x00);
+    emit_den_view(&mut a);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(report.dead_blocks_ignored >= 1);
+    let hits = report.findings_for("PayoutDenominatorZeroOrSumMismatch");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("nonzero")));
+}
+
+#[test]
+fn redeem_post_call_burn_with_transient_lock_is_clean() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // Transient reentrancy lock: TLOAD(lock)==0, TSTORE(lock,1), release 0.
+    a.push_slot(LOCK_SLOT);
+    a.op(0x5c);
+    a.guard_require_zero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x5d);
+    a.emit_call_transfer_checked("fail");
+    // burn after CALL, protected by the transient lock.
+    a.mapping_sstore_caller_zero(BAL_SLOT_0);
+    a.push0();
+    a.push_slot(LOCK_SLOT);
+    a.op(0x5d);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn redeem_tstore_only_burn_with_valid_lock_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // valid persistent lock
+    a.push_slot(LOCK_SLOT);
+    a.op(0x54);
+    a.guard_require_zero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    // TSTORE-only claimed/burn mapping write
+    a.op(0x33);
+    a.push0();
+    a.op(0x52);
+    a.push_slot(BAL_SLOT_0);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push0();
+    a.op(0x20);
+    a.push0();
+    a.op(0x90);
+    a.op(0x5d);
+    a.emit_call_transfer_checked("fail");
+    a.push0();
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(
+        hits[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("transient") || r.contains("burn"))
+    );
+}
+
+#[test]
+fn redeem_inverted_lock_guard_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // Inverted lock guard: require(lock != 0), then set lock = 1.
+    a.push_slot(LOCK_SLOT);
+    a.op(0x54);
+    a.guard_require_nonzero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.emit_call_transfer_checked("fail");
+    a.push0();
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn redeem_mismatched_lock_slot_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // guard checks LOCK_SLOT but acquisition writes UNRELATED_SLOT.
+    a.push_slot(LOCK_SLOT);
+    a.op(0x54);
+    a.guard_require_zero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(UNRELATED_SLOT);
+    a.op(0x55);
+    a.emit_call_transfer_checked("fail");
+    a.push0();
+    a.push_slot(UNRELATED_SLOT);
+    a.op(0x55);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn redeem_write_only_lock_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // Zero-guarded acquisition never released.
+    a.push_slot(LOCK_SLOT);
+    a.op(0x54);
+    a.guard_require_zero_on_stack("fail");
+    a.push1(1);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn redeem_unrelated_slot_write_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let bal_view = selector(SIG_BALANCE_OF);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem"), (bal_view, "bal_view")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // balanceOf getter exposes BAL_SLOT_0; redeem zeros an unrelated slot.
+    a.mapping_sstore_caller_zero(UNRELATED_SLOT);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    emit_balance_view(&mut a, BAL_SLOT_0);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("burn")));
+}
+
+#[test]
+fn redeem_unrelated_sub_slot_is_flagged() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let bal_view = selector(SIG_BALANCE_OF);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem"), (bal_view, "bal_view")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // self-consistent subtraction but on an unrelated slot vs balanceOf.
+    a.mapping_sstore_caller_sub(UNRELATED_SLOT, 0x84);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    emit_balance_view(&mut a, BAL_SLOT_0);
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn split_unchecked_transfer_from_with_callvalue_guard_is_flagged() {
+    let split_sel = selector(SIG_SPLIT_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(split_sel, "split")]);
+    a.label("split");
+    a.op(0x50);
+    // CALLVALUE >= amount guard is present, but transferFrom return ignored.
+    a.push1(0x84);
+    a.op(0x35);
+    a.op(0x34);
+    a.op(0x10);
+    a.jumpi("fail");
+    a.emit_call_transfer_from_unchecked();
+    emit_mint_caller(&mut a, 0x84, BAL_SLOT_0);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("SplitMergeCollateralConservationBypass");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(hits[0].reasons.iter().any(|r| r.contains("collateral")));
+}
+
+#[test]
+fn split_callvalue_nonzero_only_is_flagged() {
+    let split_sel = selector(SIG_SPLIT_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(split_sel, "split")]);
+    a.label("split");
+    a.op(0x50);
+    // require(msg.value > 0) is not a msg.value >= amount check.
+    a.push0();
+    a.op(0x34);
+    a.op(0x11);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_mint_caller(&mut a, 0x84, BAL_SLOT_0);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("SplitMergeCollateralConservationBypass");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+}
+
+#[test]
+fn split_callvalue_ge_alternate_orientation_is_clean() {
+    let split_sel = selector(SIG_SPLIT_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(split_sel, "split")]);
+    a.label("split");
+    a.op(0x50);
+    // require(!(amount > msg.value)) == msg.value >= amount.
+    a.op(0x34);
+    a.push1(0x84);
+    a.op(0x35);
+    a.op(0x11);
+    a.jumpi("fail");
+    emit_mint_caller(&mut a, 0x84, BAL_SLOT_0);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("SplitMergeCollateralConservationBypass")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn split_vyper_slot_first_mapping_order_is_clean() {
+    let split_sel = selector(SIG_SPLIT_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(split_sel, "split")]);
+    a.label("split");
+    a.op(0x50);
+    a.emit_call_transfer_from_checked("fail");
+    emit_mint_caller_order(&mut a, 0x84, BAL_SLOT_0, true);
+    emit_mint_caller_order(&mut a, 0x84, BAL_SLOT_1, true);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("SplitMergeCollateralConservationBypass")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn merge_vyper_slot_first_mapping_order_is_clean() {
+    let merge_sel = selector(SIG_MERGE_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(merge_sel, "merge")]);
+    a.label("merge");
+    a.op(0x50);
+    a.mapping_sstore_caller_sub_order(BAL_SLOT_0, 0x84, true);
+    a.mapping_sstore_caller_sub_order(BAL_SLOT_1, 0x84, true);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("SplitMergeCollateralConservationBypass")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn merge_unrelated_zero_decoy_is_flagged_as_missing_burn() {
+    let merge_sel = selector(SIG_MERGE_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(merge_sel, "merge")]);
+    a.label("merge");
+    a.op(0x50);
+    a.mapping_sstore_caller_sub(BAL_SLOT_0, 0x84);
+    a.mapping_sstore_caller_zero(UNRELATED_SLOT);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    let hits = report.findings_for("SplitMergeCollateralConservationBypass");
+    assert_eq!(hits.len(), 1, "{}", report.to_json());
+    assert!(
+        hits[0]
+            .reasons
+            .iter()
+            .any(|r| r.contains("without_burning_all") || r.contains("collateral")),
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn merge_all_zero_unrelated_writes_are_flagged() {
+    let merge_sel = selector(SIG_MERGE_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(merge_sel, "merge")]);
+    a.label("merge");
+    a.op(0x50);
+    a.mapping_sstore_caller_zero(UNRELATED_SLOT);
+    a.mapping_sstore_caller_zero(BAL_SLOT_0);
+    a.emit_call_transfer_checked("fail");
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("SplitMergeCollateralConservationBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn merge_post_call_burns_without_lock_is_flagged() {
+    let merge_sel = selector(SIG_MERGE_POSITION);
+    let mut a = Asm::new();
+    a.dispatcher(&[(merge_sel, "merge")]);
+    a.label("merge");
+    a.op(0x50);
+    a.emit_call_transfer_checked("fail");
+    a.mapping_sstore_caller_sub(BAL_SLOT_0, 0x84);
+    a.mapping_sstore_caller_sub(BAL_SLOT_1, 0x84);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert_eq!(
+        report
+            .findings_for("SplitMergeCollateralConservationBypass")
+            .len(),
+        1,
+        "{}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn redeem_oz_nonzero_sentinel_lock_is_clean() {
+    let redeem_sel = selector(SIG_REDEEM_POSITIONS);
+    let mut a = Asm::new();
+    a.dispatcher(&[(redeem_sel, "redeem")]);
+    a.label("redeem");
+    a.op(0x50);
+    a.mapping_sload_key_arg(0x44, DENOM_SLOT);
+    a.guard_require_nonzero_on_stack("fail");
+    // OZ-style status: require(status != 2), acquired=2, released=1.
+    a.push_slot(LOCK_SLOT);
+    a.op(0x54);
+    a.push1(2);
+    a.op(0x14);
+    a.op(0x15);
+    a.op(0x15);
+    a.jumpi("fail");
+    a.push1(2);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.emit_call_transfer_checked("fail");
+    a.push1(1);
+    a.push_slot(LOCK_SLOT);
+    a.op(0x55);
+    a.return_empty();
+    a.revert_block("fail");
+    let report = analyze(&a.finish());
+    assert!(
+        report
+            .findings_for("RedeemPositionsDoubleClaimOrUnresolvedBypass")
+            .is_empty(),
+        "{}",
+        report.to_json()
+    );
 }
