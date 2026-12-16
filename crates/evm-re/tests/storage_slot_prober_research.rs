@@ -28,12 +28,9 @@ pub fn keccak256_bytes(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Exact EIP-7201 formula:
-/// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`.
-pub fn erc7201_slot(namespace_id: &str) -> [u8; 32] {
-    let mut inner = keccak256_bytes(namespace_id.as_bytes());
-    // Subtract one as a wrapping 256-bit big-endian integer.
-    for byte in inner.iter_mut().rev() {
+/// Subtract one as a wrapping 256-bit big-endian integer (including full borrow).
+fn decrement_word256(mut word: [u8; 32]) -> [u8; 32] {
+    for byte in word.iter_mut().rev() {
         if *byte == 0 {
             *byte = 0xff;
         } else {
@@ -41,10 +38,21 @@ pub fn erc7201_slot(namespace_id: &str) -> [u8; 32] {
             break;
         }
     }
-    let mut outer = keccak256_bytes(&inner);
+    word
+}
+
+/// Apply the ERC-7201 outer hash and low-byte mask to an already-hashed inner digest.
+fn erc7201_slot_from_inner(inner: [u8; 32]) -> [u8; 32] {
+    let mut outer = keccak256_bytes(&decrement_word256(inner));
     // `& ~bytes32(uint256(0xff))`: clear the lowest 8 bits.
     outer[31] = 0;
     outer
+}
+
+/// Exact EIP-7201 formula:
+/// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`.
+pub fn erc7201_slot(namespace_id: &str) -> [u8; 32] {
+    erc7201_slot_from_inner(keccak256_bytes(namespace_id.as_bytes()))
 }
 
 pub fn word_to_hex(word: &[u8; 32]) -> String {
@@ -1483,15 +1491,23 @@ fn infer_entry(
 
                 if operator_ctx && depth >= 2 {
                     name = Some("_operatorApprovals".to_string());
-                    ty = "mapping(address => mapping(address => bool))".to_string();
+                    ty = if depth == 2 {
+                        "mapping(address => mapping(address => bool))".to_string()
+                    } else {
+                        mapping_type_for_depth(depth)
+                    };
                     confidence = 0.92;
                     evidence.insert("rule:erc721_operator_approvals".to_string());
                 } else if allowance_ctx
                     && (depth >= 2 || has_selector(&all_context, "allowance(address,address)"))
                 {
                     name = Some("_allowances".to_string());
-                    ty = "mapping(address => mapping(address => uint256))".to_string();
-                    confidence = if depth >= 2 { 0.91 } else { 0.76 };
+                    ty = if depth == 2 {
+                        "mapping(address => mapping(address => uint256))".to_string()
+                    } else {
+                        mapping_type_for_depth(depth)
+                    };
+                    confidence = if depth == 2 { 0.91 } else { 0.76 };
                     evidence.insert("rule:erc20_allowances".to_string());
                 } else if nonces_ctx && depth == 1 {
                     name = Some("_nonces".to_string());
@@ -1521,7 +1537,7 @@ fn infer_entry(
     }
 
     // Clamp confidence into [0.0, 1.0] and round to millesimal precision for stable JSON.
-    let confidence = ((confidence.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0;
+    let confidence = normalize_confidence(confidence);
 
     Inferred {
         key: key.clone(),
@@ -1535,6 +1551,13 @@ fn infer_entry(
         writers: raw.writers.iter().cloned().collect(),
         evidence,
     }
+}
+
+fn normalize_confidence(confidence: f64) -> f64 {
+    if !confidence.is_finite() {
+        return 0.0;
+    }
+    ((confidence.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0
 }
 
 fn compact_word_hex(word: &[u8; 32]) -> String {
@@ -1558,7 +1581,11 @@ fn dedupe_names_and_finalize(mut inferred_entries: Vec<Inferred>) -> StorageLayo
             entry.name = Some(format!("slot_{fallback_index}"));
             fallback_index += 1;
             entry.evidence.insert("rule:generic_fallback".to_string());
-            entry.confidence = ((entry.confidence.clamp(0.0, 0.35)) * 1000.0).round() / 1000.0;
+            entry.confidence = if entry.confidence.is_finite() {
+                ((entry.confidence.clamp(0.0, 0.35)) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            };
         }
     }
 
@@ -2723,4 +2750,519 @@ fn emits_deterministic_json_schema_and_solidity_declarations() {
     assert!(solidity.contains("mapping(address => uint256) internal _balances;"));
     assert!(solidity.contains("uint256 internal _totalSupply;"));
     assert!(solidity.contains("abstract contract RecoveredStorageLayout"));
+}
+
+#[test]
+fn erc7201_slot_handles_256_bit_borrow_and_low_byte_mask() {
+    // 0 - 1 wraps to all 0xff across every byte boundary.
+    assert_eq!(decrement_word256([0u8; 32]), [0xffu8; 32]);
+
+    let mut borrow_one = [0u8; 32];
+    borrow_one[30] = 0x01;
+    let mut expected_one = borrow_one;
+    expected_one[30] = 0x00;
+    expected_one[31] = 0xff;
+    assert_eq!(decrement_word256(borrow_one), expected_one);
+
+    let mut borrow_two = [0u8; 32];
+    borrow_two[29] = 0x01;
+    let mut expected_two = borrow_two;
+    expected_two[29] = 0x00;
+    expected_two[30] = 0xff;
+    expected_two[31] = 0xff;
+    assert_eq!(decrement_word256(borrow_two), expected_two);
+
+    let mut no_borrow = [0u8; 32];
+    no_borrow[31] = 0x05;
+    let mut expected_no_borrow = no_borrow;
+    expected_no_borrow[31] = 0x04;
+    assert_eq!(decrement_word256(no_borrow), expected_no_borrow);
+
+    let mut sample_inner = keccak256_bytes(b"erc7201-borrow-test");
+    sample_inner[30] = 0;
+    sample_inner[31] = 0;
+    for inner in [[0u8; 32], borrow_one, borrow_two, sample_inner] {
+        let slot = erc7201_slot_from_inner(inner);
+        assert_eq!(slot[31], 0, "lowest byte must be cleared");
+        let mut expected = keccak256_bytes(&decrement_word256(inner));
+        expected[31] = 0;
+        assert_eq!(slot, expected);
+    }
+
+    for id in [
+        "openzeppelin.storage.ERC20",
+        "openzeppelin.storage.Ownable",
+        "openzeppelin.storage.Governor",
+    ] {
+        let via_inner = erc7201_slot_from_inner(keccak256_bytes(id.as_bytes()));
+        assert_eq!(erc7201_slot(id), via_inner);
+        assert_eq!(erc7201_slot_hex(id), word_to_hex(&via_inner));
+        assert_eq!(erc7201_slot(id)[31], 0);
+    }
+}
+
+#[test]
+fn resolves_erc20_storage_all_fields_and_add_vs_direct_offsets() {
+    let base = erc7201_slot("openzeppelin.storage.ERC20");
+    let base_plus = |k: u64| word_add(&base, &word_from_u64(k));
+
+    // Direct PUSH32(base + 2) and ADD(PUSH32(base), 2) must resolve identically.
+    let mut direct_asm = Asm::new();
+    emit_sload_word(&mut direct_asm, base_plus(2));
+    direct_asm.op(0x00);
+    let direct = analyze_storage_slots(&direct_asm.finish());
+
+    let mut add_asm = Asm::new();
+    emit_namespace_field_access(&mut add_asm, base, 2);
+    add_asm.op(0x00);
+    let added = analyze_storage_slots(&add_asm.finish());
+
+    assert_eq!(direct.storage.len(), 1);
+    assert_eq!(added.storage.len(), 1);
+    assert_eq!(direct.storage, added.storage);
+    assert_eq!(added.storage[0].offset, 2);
+    assert_eq!(added.storage[0].inferred_name, "_totalSupply");
+    assert_eq!(
+        added.storage[0].namespace_id.as_deref(),
+        Some("openzeppelin.storage.ERC20")
+    );
+    assert!(
+        added.storage[0]
+            .evidence
+            .iter()
+            .any(|e| e == "namespace_field_offset:2")
+    );
+
+    // All five ERC20Storage fields at base + 0..=4, alternating ADD and direct push.
+    let mut asm = Asm::new();
+    emit_namespace_field_access(&mut asm, base, 0);
+    emit_sload_word(&mut asm, base_plus(1));
+    emit_namespace_field_access(&mut asm, base, 2);
+    emit_sload_word(&mut asm, base_plus(3));
+    emit_namespace_field_access(&mut asm, base, 4);
+    asm.op(0x00);
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 5);
+    let expected = [
+        (0u64, "_balances", "mapping(address => uint256)"),
+        (
+            1,
+            "_allowances",
+            "mapping(address => mapping(address => uint256))",
+        ),
+        (2, "_totalSupply", "uint256"),
+        (3, "_name", "string"),
+        (4, "_symbol", "string"),
+    ];
+    for (idx, (offset, name, ty)) in expected.iter().enumerate() {
+        let entry = &schema.storage[idx];
+        assert_eq!(entry.offset, *offset);
+        assert_eq!(entry.inferred_name, *name);
+        assert_eq!(entry.storage_type, *ty);
+        assert_eq!(entry.slot, word_to_hex(&base_plus(*offset)));
+        assert_eq!(
+            entry.namespace_id.as_deref(),
+            Some("openzeppelin.storage.ERC20")
+        );
+        assert!(entry.confidence >= 0.95 && entry.confidence <= 1.0);
+    }
+    assert_eq!(
+        schema.matched_namespaces,
+        vec!["openzeppelin.storage.ERC20".to_string()]
+    );
+}
+
+#[test]
+fn non_namespace_push32_slots_do_not_false_match_namespaces() {
+    let base = erc7201_slot("openzeppelin.storage.ERC20");
+    let below_base = word_sub(&base, &word_from_u64(1));
+    let above_window = word_add(&base, &word_from_u64(65));
+    let random_word =
+        parse_const_word("0xdeadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef");
+    let zero_tail_far =
+        parse_const_word("0x00000000000000000000000000000000000000000000000000000000deadbe00");
+    assert_ne!(below_base[31], 0);
+    assert_ne!(above_window[31], 0);
+
+    let mut asm = Asm::new();
+    for word in [below_base, above_window, random_word, zero_tail_far] {
+        emit_sload_word(&mut asm, word);
+    }
+    asm.op(0x00);
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 4);
+    assert!(schema.matched_namespaces.is_empty());
+    for entry in &schema.storage {
+        assert_eq!(entry.namespace_id, None);
+        assert!(entry.inferred_name.starts_with("slot_"));
+        assert!(
+            !entry
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("erc7201_namespace:"))
+        );
+    }
+}
+
+#[test]
+fn log3_transfer_topic_and_non_storage_constants_are_not_slots() {
+    let transfer_topic =
+        parse_const_word("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+    let topic_b =
+        parse_const_word("0x0000000000000000000000000000000000000000000000000000000000001234");
+    let topic_c =
+        parse_const_word("0x0000000000000000000000000000000000000000000000000000000000005678");
+    let eip1967_impl =
+        parse_const_word("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
+    let ownable = erc7201_slot("openzeppelin.storage.Ownable");
+
+    let mut asm = Asm::new();
+    // Non-storage arithmetic: use a known slot constant as MSTORE payload only.
+    asm.push_word(eip1967_impl);
+    asm.push_u64(0);
+    asm.op(0x52);
+    // LOG3 with the canonical ERC-20/721 Transfer topic0.
+    asm.push_word(topic_c);
+    asm.push_word(topic_b);
+    asm.push_word(transfer_topic);
+    asm.push_u64(0x20);
+    asm.push_u64(0);
+    asm.op(0xa3);
+    // The only real storage access in the block.
+    emit_namespace_field_access(&mut asm, ownable, 0);
+    asm.op(0x00);
+
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 1);
+    let entry = &schema.storage[0];
+    assert_eq!(entry.inferred_name, "_owner");
+    assert_eq!(entry.slot, word_to_hex(&ownable));
+    assert_eq!(
+        entry.namespace_id.as_deref(),
+        Some("openzeppelin.storage.Ownable")
+    );
+    let forbidden = [
+        word_to_hex(&transfer_topic),
+        word_to_hex(&topic_b),
+        word_to_hex(&topic_c),
+        word_to_hex(&eip1967_impl),
+    ];
+    assert!(
+        schema.storage.iter().all(|e| !forbidden.contains(&e.slot)),
+        "LOG topics and non-storage constants must not leak as slots: {:?}",
+        schema.storage
+    );
+}
+
+#[test]
+fn infers_erc721_mappings_with_realistic_selector_overlap() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("fn_ownerOf", sel("ownerOf(uint256)")),
+            ("fn_balanceOf", sel("balanceOf(address)")),
+            ("fn_getApproved", sel("getApproved(uint256)")),
+            (
+                "fn_isApprovedForAll",
+                sel("isApprovedForAll(address,address)"),
+            ),
+            (
+                "fn_transferFrom",
+                sel("transferFrom(address,address,uint256)"),
+            ),
+            ("fn_approve", sel("approve(address,uint256)")),
+            (
+                "fn_setApprovalForAll",
+                sel("setApprovalForAll(address,bool)"),
+            ),
+        ],
+    );
+    asm.label("fn_ownerOf");
+    emit_mapping_function_body(
+        &mut asm,
+        word_from_u64(0),
+        1,
+        MappingConvention::SolidityKeySlot,
+    );
+    asm.label("fn_balanceOf");
+    emit_mapping_function_body(
+        &mut asm,
+        word_from_u64(1),
+        1,
+        MappingConvention::SolidityKeySlot,
+    );
+    asm.label("fn_getApproved");
+    emit_mapping_function_body(
+        &mut asm,
+        word_from_u64(2),
+        1,
+        MappingConvention::SolidityKeySlot,
+    );
+    asm.label("fn_isApprovedForAll");
+    emit_mapping_function_body(
+        &mut asm,
+        word_from_u64(3),
+        2,
+        MappingConvention::SolidityKeySlot,
+    );
+    asm.label("fn_transferFrom");
+    emit_mapping_access(
+        &mut asm,
+        word_from_u64(0),
+        1,
+        MappingConvention::SolidityKeySlot,
+        None,
+    );
+    emit_mapping_access(
+        &mut asm,
+        word_from_u64(1),
+        1,
+        MappingConvention::SolidityKeySlot,
+        Some(1),
+    );
+    asm.op(0x00);
+    asm.label("fn_approve");
+    emit_mapping_access(
+        &mut asm,
+        word_from_u64(2),
+        1,
+        MappingConvention::SolidityKeySlot,
+        Some(1),
+    );
+    asm.op(0x00);
+    asm.label("fn_setApprovalForAll");
+    emit_mapping_access(
+        &mut asm,
+        word_from_u64(3),
+        2,
+        MappingConvention::SolidityKeySlot,
+        Some(1),
+    );
+    asm.op(0x00);
+
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 4);
+    let names: Vec<&str> = schema
+        .storage
+        .iter()
+        .map(|e| e.inferred_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "_owners",
+            "_balances",
+            "_tokenApprovals",
+            "_operatorApprovals"
+        ],
+        "ERC-721 slots must not collide or cross-name: {:?}",
+        schema.storage
+    );
+    let by_name: BTreeMap<&str, &StorageEntry> = schema
+        .storage
+        .iter()
+        .map(|e| (e.inferred_name.as_str(), e))
+        .collect();
+    assert_eq!(by_name["_owners"].slot, "0x0");
+    assert_eq!(
+        by_name["_owners"].storage_type,
+        "mapping(uint256 => address)"
+    );
+    assert_eq!(by_name["_balances"].slot, "0x1");
+    assert_eq!(
+        by_name["_balances"].storage_type,
+        "mapping(address => uint256)"
+    );
+    assert_eq!(by_name["_tokenApprovals"].slot, "0x2");
+    assert_eq!(
+        by_name["_tokenApprovals"].storage_type,
+        "mapping(uint256 => address)"
+    );
+    assert_eq!(by_name["_operatorApprovals"].slot, "0x3");
+    assert_eq!(
+        by_name["_operatorApprovals"].storage_type,
+        "mapping(address => mapping(address => bool))"
+    );
+    assert!(
+        by_name["_owners"]
+            .readers
+            .contains(&selector_hex("ownerOf(uint256)"))
+    );
+    assert!(
+        by_name["_operatorApprovals"]
+            .readers
+            .contains(&selector_hex("isApprovedForAll(address,address)"))
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&schema.to_json_pretty()).unwrap();
+    let storage = json["storage"].as_array().unwrap();
+    assert!(
+        storage
+            .iter()
+            .any(|v| v["inferred_name"] == "_operatorApprovals"
+                && v["type"] == "mapping(address => mapping(address => bool))")
+    );
+    let solidity = schema.emit_solidity_storage();
+    assert!(solidity.contains("mapping(uint256 => address) internal _owners;"));
+    assert!(solidity.contains("mapping(address => uint256) internal _balances;"));
+    assert!(
+        solidity
+            .contains("mapping(address => mapping(address => bool)) internal _operatorApprovals;")
+    );
+}
+
+#[test]
+fn deduplicates_repeated_semantic_hints_across_distinct_slots() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("fn_balanceOf", sel("balanceOf(address)"))]);
+    asm.label("fn_balanceOf");
+    for slot in 0..3u64 {
+        emit_mapping_access(
+            &mut asm,
+            word_from_u64(slot),
+            1,
+            MappingConvention::SolidityKeySlot,
+            None,
+        );
+    }
+    asm.op(0x00);
+
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 3);
+    let names: Vec<&str> = schema
+        .storage
+        .iter()
+        .map(|e| e.inferred_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["_balances", "_balances_2", "_balances_3"]);
+    assert_eq!(
+        names.iter().copied().collect::<BTreeSet<_>>().len(),
+        3,
+        "schema identifiers must be unique"
+    );
+    for entry in &schema.storage {
+        assert!(entry.evidence.iter().any(|e| e == "rule:balance_mapping"));
+        assert_eq!(entry.storage_type, "mapping(address => uint256)");
+    }
+
+    let solidity = schema.emit_solidity_storage();
+    let mut declared = Vec::new();
+    for line in solidity.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find(" internal ") {
+            let rest = &trimmed[idx + " internal ".len()..];
+            if let Some(end) = rest.find(';') {
+                declared.push(rest[..end].to_string());
+            }
+        }
+    }
+    assert_eq!(declared.len(), 3);
+    assert_eq!(
+        declared.iter().collect::<BTreeSet<_>>().len(),
+        3,
+        "Solidity declarations must be unique: {declared:?}"
+    );
+    assert_eq!(solidity.matches("internal _balances;").count(), 1);
+    assert_eq!(solidity.matches("internal _balances_2;").count(), 1);
+    assert_eq!(solidity.matches("internal _balances_3;").count(), 1);
+    assert_eq!(
+        solidity.matches('{').count(),
+        solidity.matches('}').count(),
+        "Solidity output braces must balance"
+    );
+}
+
+#[test]
+fn confidence_is_finite_and_bounded() {
+    assert_eq!(normalize_confidence(f64::NAN), 0.0);
+    assert_eq!(normalize_confidence(f64::INFINITY), 0.0);
+    assert_eq!(normalize_confidence(f64::NEG_INFINITY), 0.0);
+    assert_eq!(normalize_confidence(-0.5), 0.0);
+    assert_eq!(normalize_confidence(1.5), 1.0);
+    assert_eq!(normalize_confidence(0.87654), 0.877);
+
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("fn_balanceOf", sel("balanceOf(address)")),
+            ("fn_owner", sel("owner()")),
+            ("fn_fallback", sel("mint()")),
+        ],
+    );
+    asm.label("fn_balanceOf");
+    emit_mapping_function_body(
+        &mut asm,
+        word_from_u64(0),
+        1,
+        MappingConvention::SolidityKeySlot,
+    );
+    asm.label("fn_owner");
+    emit_sload_small(&mut asm, 5);
+    asm.op(0x00);
+    asm.label("fn_fallback");
+    emit_sload_small(&mut asm, 9);
+    asm.op(0x00);
+    let schema = analyze_storage_slots(&asm.finish());
+    assert_eq!(schema.storage.len(), 3);
+    assert!(
+        schema
+            .storage
+            .iter()
+            .any(|e| e.evidence.iter().any(|ev| ev == "rule:generic_fallback"))
+    );
+    for entry in &schema.storage {
+        assert!(
+            entry.confidence.is_finite(),
+            "confidence must never be NaN/Inf: {}",
+            entry.confidence
+        );
+        assert!(entry.confidence >= 0.0 && entry.confidence <= 1.0);
+        let json = serde_json::to_string(entry).unwrap();
+        assert!(!json.contains("NaN"));
+    }
+}
+
+#[test]
+fn handles_24kib_contract_with_100_slots_under_200ms() {
+    let mut asm = Asm::new();
+    for slot in 0..100u64 {
+        emit_sload_small(&mut asm, slot);
+    }
+    // Pad the reachable block to 24 KiB with stack-neutral PUSH0/POP pairs
+    // (JUMPDESTs would split the CFG into thousands of basic blocks).
+    while asm.code.len() < 24 * 1024 - 3 {
+        asm.op(0x5f);
+        asm.op(0x50);
+    }
+    while asm.code.len() < 24 * 1024 - 1 {
+        asm.op(0x5b);
+    }
+    asm.op(0x00);
+    let code = asm.finish();
+    assert_eq!(code.len(), 24 * 1024);
+
+    let start = std::time::Instant::now();
+    let schema = analyze_storage_slots(&code);
+    let elapsed = start.elapsed();
+    assert_eq!(schema.storage.len(), 100);
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "100-slot 24 KiB analysis must stay under 200 ms debug, took {:?}",
+        elapsed
+    );
+    assert_eq!(schema.storage[0].inferred_name, "slot_0");
+    assert_eq!(schema.storage[99].inferred_name, "slot_99");
+    for entry in &schema.storage {
+        assert!(entry.confidence.is_finite());
+        assert!(entry.confidence >= 0.0 && entry.confidence <= 1.0);
+    }
+    let solidity = schema.emit_solidity_storage();
+    assert_eq!(
+        solidity.matches('{').count(),
+        solidity.matches('}').count(),
+        "Solidity output braces must balance"
+    );
+    assert_eq!(solidity.matches(" internal ").count(), 100);
 }
