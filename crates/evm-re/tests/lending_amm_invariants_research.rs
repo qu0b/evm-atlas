@@ -162,6 +162,8 @@ const ROLE_SIGNATURES: &[(&str, FunctionRole, &[&str])] = &[
             "repay(address,uint256)",
             "repay(uint256,address)",
             "repay(uint256,uint256,address)",
+            "repayBorrow(uint256)",
+            "repayBorrow(address,uint256)",
         ],
     ),
     (
@@ -172,6 +174,7 @@ const ROLE_SIGNATURES: &[(&str, FunctionRole, &[&str])] = &[
             "liquidate(address,address,uint256)",
             "liquidate(address,uint256,address)",
             "liquidateBorrow(address,uint256,address)",
+            "liquidateBorrow(address,uint256,address,address)",
         ],
     ),
     (
@@ -186,17 +189,30 @@ const ROLE_SIGNATURES: &[(&str, FunctionRole, &[&str])] = &[
             "setCollateralFactor(address,uint256)",
             "setCollateralFactor(address,uint256,uint256)",
             "setCollateralFactor(address,uint256,uint256,uint256)",
+            "_setCollateralFactor(address,uint256)",
         ],
     ),
     (
         "swapExactTokensForTokens",
         FunctionRole::RouterSwap,
-        &["swapExactTokensForTokens(uint256,uint256,address[],address,uint256)"],
+        &[
+            "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
+            "swapExactTokensForETH(uint256,uint256,address[],address,uint256)",
+        ],
     ),
     (
         "swapExactETHForTokens",
         FunctionRole::RouterSwap,
         &["swapExactETHForTokens(uint256,address[],address,uint256)"],
+    ),
+    (
+        "swapTokensForExactTokens",
+        FunctionRole::RouterSwap,
+        &[
+            "swapTokensForExactTokens(uint256,uint256,address[],address,uint256)",
+            "swapTokensForExactETH(uint256,uint256,address[],address,uint256)",
+            "swapETHForExactTokens(uint256,address[],address,uint256)",
+        ],
     ),
     (
         "swapV2",
@@ -209,6 +225,30 @@ const ROLE_SIGNATURES: &[(&str, FunctionRole, &[&str])] = &[
         &["swap(address,bool,int256,uint160,bytes)"],
     ),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapKind {
+    ExactIn,
+    ExactOut,
+}
+
+fn router_swap_kind(selector: &str) -> Option<SwapKind> {
+    match selector {
+        "0x38ed1739" | "0x7ff36ab5" | "0x18cbafe5" => Some(SwapKind::ExactIn),
+        "0x8803dbee" | "0x4a25d94a" | "0xfb3bdb41" => Some(SwapKind::ExactOut),
+        _ => None,
+    }
+}
+
+fn router_bound_slots(selector: &str) -> &'static [u8] {
+    match selector {
+        // swapExact*ForTokens / swapTokensForExact*: amountOutMin/amountInMax at arg #2 (0x24).
+        "0x38ed1739" | "0x18cbafe5" | "0x8803dbee" | "0x4a25d94a" => &[0x24],
+        // swapExactETHForTokens(uint256 amountOutMin, ...): amountOutMin at arg #1 (0x04).
+        "0x7ff36ab5" => &[0x04],
+        _ => &[],
+    }
+}
 
 fn build_role_table() -> BTreeMap<String, (&'static str, FunctionRole)> {
     let mut table = BTreeMap::new();
@@ -240,19 +280,73 @@ const TAG_CMP_EQ: u32 = 1 << 11;
 const MAX_REGION_STATES: usize = 4_096;
 const MAX_EVIDENCE_PCS: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Lt,
+    Gt,
+    Eq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CmpExpr {
+    op: CmpOp,
+    /// Tags of the EVM left operand (top of stack / first popped).
+    left_tags: u32,
+    /// Tags of the EVM right operand (second popped).
+    right_tags: u32,
+    left_slot: Option<u8>,
+    right_slot: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Val {
+    tags: u32,
+    cmp: Option<CmpExpr>,
+    inv: bool,
+    const_val: Option<u64>,
+    calldata_slot: Option<u8>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct RawGuard {
     jumpi_pc: usize,
     compare_pc: usize,
-    cond_tags: u32,
+    cond: Val,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct GuardInfo {
     jumpi_pc: usize,
     compare_pc: usize,
     cond_tags: u32,
+    cmp: Option<CmpExpr>,
+    /// True when the effective reverting condition is the logical negation of the comparison.
+    negated: bool,
     reverts: bool,
+}
+
+impl GuardInfo {
+    fn order_relation(&self) -> Option<Relation> {
+        if !self.reverts {
+            return None;
+        }
+        let cmp = self.cmp?;
+        match (cmp.op, self.negated) {
+            (CmpOp::Lt, false) => Some(Relation::Lt),
+            (CmpOp::Lt, true) => Some(Relation::Ge),
+            (CmpOp::Gt, false) => Some(Relation::Gt),
+            (CmpOp::Gt, true) => Some(Relation::Le),
+            (CmpOp::Eq, _) => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -276,29 +370,89 @@ struct RegionFacts {
     caller_pcs: Vec<usize>,
 }
 
+fn is_deadline_guard(g: &GuardInfo) -> bool {
+    let Some(cmp) = g.cmp else {
+        return false;
+    };
+    let Some(rel) = g.order_relation() else {
+        return false;
+    };
+    if (g.cond_tags & TAG_CMP_ORDER) == 0 || (g.cond_tags & TAG_TIMESTAMP) == 0 {
+        return false;
+    }
+    let left_time = (cmp.left_tags & TAG_TIMESTAMP) != 0;
+    let right_time = (cmp.right_tags & TAG_TIMESTAMP) != 0;
+    if left_time == right_time {
+        return false;
+    }
+    // Safe deadline guards revert only once timestamp has reached/exceeded the deadline.
+    // Inverted guards (`TIMESTAMP < deadline -> revert`) must not be certified as safe.
+    matches!(
+        (left_time, rel),
+        (true, Relation::Gt | Relation::Ge) | (false, Relation::Lt | Relation::Le)
+    )
+}
+
+fn is_slippage_guard(g: &GuardInfo, kind: SwapKind, bound_slots: &[u8]) -> bool {
+    let Some(cmp) = g.cmp else {
+        return false;
+    };
+    let Some(rel) = g.order_relation() else {
+        return false;
+    };
+    if (g.cond_tags & TAG_CMP_ORDER) == 0
+        || (g.cond_tags & TAG_CALLDATA) == 0
+        || (g.cond_tags & TAG_TIMESTAMP) != 0
+    {
+        return false;
+    }
+    let left_bound = cmp
+        .left_slot
+        .is_some_and(|slot| bound_slots.contains(&slot));
+    let right_bound = cmp
+        .right_slot
+        .is_some_and(|slot| bound_slots.contains(&slot));
+    match (kind, left_bound, right_bound) {
+        // Exact-input swap: revert when amountOut < amountOutMin.
+        (SwapKind::ExactIn, false, true) => matches!(rel, Relation::Lt | Relation::Le),
+        (SwapKind::ExactIn, true, false) => matches!(rel, Relation::Gt | Relation::Ge),
+        // Exact-output swap: revert when amountIn > amountInMax.
+        (SwapKind::ExactOut, false, true) => matches!(rel, Relation::Gt | Relation::Ge),
+        (SwapKind::ExactOut, true, false) => matches!(rel, Relation::Lt | Relation::Le),
+        // Fallback when the bound slot cannot be identified: assume the non-bound actual
+        // amount is on the left/top operand (the common Solidity codegen shape).
+        (SwapKind::ExactIn, _, _) => matches!(rel, Relation::Lt | Relation::Le),
+        (SwapKind::ExactOut, _, _) => matches!(rel, Relation::Gt | Relation::Ge),
+    }
+}
+
 impl RegionFacts {
     fn has_sload(&self) -> bool {
         !self.sload_pcs.is_empty()
     }
 
-    fn has_slippage_guard(&self) -> bool {
-        self.guards.iter().any(|g| {
-            g.reverts
-                && (g.cond_tags & TAG_CMP_ORDER) != 0
-                && (g.cond_tags & TAG_CALLDATA) != 0
-                && (g.cond_tags & TAG_TIMESTAMP) == 0
-        })
+    fn has_slippage_guard(&self, kind: SwapKind, bound_slots: &[u8]) -> bool {
+        self.guards
+            .iter()
+            .any(|g| is_slippage_guard(g, kind, bound_slots))
     }
 
     fn has_deadline_guard(&self) -> bool {
-        self.guards.iter().any(|g| {
-            g.reverts && (g.cond_tags & TAG_CMP_ORDER) != 0 && (g.cond_tags & TAG_TIMESTAMP) != 0
-        })
+        self.guards.iter().any(is_deadline_guard)
     }
 
     fn has_k_invariant_check(&self) -> bool {
         self.guards.iter().any(|g| {
-            g.reverts && (g.cond_tags & TAG_CMP_ORDER) != 0 && (g.cond_tags & TAG_MUL) != 0
+            g.reverts
+                && (g.cond_tags & TAG_CMP_ORDER) != 0
+                && (g.cond_tags & TAG_MUL) != 0
+                && (g.cond_tags & TAG_SLOAD) != 0
+        })
+    }
+
+    fn has_v3_callback_balance_check(&self) -> bool {
+        self.guards.iter().any(|g| {
+            g.reverts && (g.cond_tags & TAG_CMP_ORDER) != 0 && (g.cond_tags & TAG_CALL_RESULT) != 0
         })
     }
 
@@ -308,6 +462,7 @@ impl RegionFacts {
                 g.reverts
                     && (g.cond_tags & TAG_CMP_ORDER) != 0
                     && (g.cond_tags & (TAG_MUL | TAG_DIV)) != 0
+                    && (g.cond_tags & TAG_SLOAD) != 0
             })
     }
 
@@ -318,42 +473,60 @@ impl RegionFacts {
                     && g.jumpi_pc < call_pc
                     && (g.cond_tags & TAG_CMP_ORDER) != 0
                     && (g.cond_tags & (TAG_MUL | TAG_DIV)) != 0
+                    && (g.cond_tags & TAG_SLOAD) != 0
             })
     }
 
     fn has_caller_guard(&self) -> bool {
-        self.guards
-            .iter()
-            .any(|g| g.reverts && (g.cond_tags & TAG_CALLER) != 0 && (g.cond_tags & TAG_CMP) != 0)
+        self.guards.iter().any(|g| {
+            if !g.reverts || (g.cond_tags & TAG_CALLER) == 0 || (g.cond_tags & TAG_CMP) == 0 {
+                return false;
+            }
+            let Some(cmp) = g.cmp else {
+                return false;
+            };
+            if cmp.op != CmpOp::Eq {
+                return false;
+            }
+            let left_caller = (cmp.left_tags & TAG_CALLER) != 0;
+            let right_caller = (cmp.right_tags & TAG_CALLER) != 0;
+            // Safe admin guard reverts when caller != owner, i.e. EQ negation is active.
+            left_caller != right_caller && g.negated
+        })
     }
 }
 
-fn pop_tag(stack: &mut Vec<u32>) -> u32 {
-    stack.pop().unwrap_or(0)
+fn pop_val(stack: &mut Vec<Val>) -> Val {
+    stack.pop().unwrap_or_default()
 }
 
-fn binary_tag(stack: &mut Vec<u32>, extra: u32) -> u32 {
-    let a = pop_tag(stack);
-    let b = pop_tag(stack);
-    a | b | extra
+fn combine_val(a: Val, b: Val, extra: u32) -> Val {
+    Val {
+        tags: a.tags | b.tags | extra,
+        ..Val::default()
+    }
 }
 
 fn lift_block(slice: &[Instruction]) -> BlockLift {
     let mut out = BlockLift::default();
-    let mut stack: Vec<u32> = Vec::with_capacity(32);
+    let mut stack: Vec<Val> = Vec::with_capacity(32);
     let mut last_compare_pc = 0usize;
 
     for insn in slice {
         let b = insn.opcode.byte;
         let pc = insn.pc;
         match b {
-            0x5f..=0x7f => stack.push(TAG_CONST),
+            0x5f..=0x7f => stack.push(Val {
+                tags: TAG_CONST,
+                const_val: insn.imm_as_u64(),
+                ..Val::default()
+            }),
             0x80..=0x8f => {
                 let depth = (b - 0x80) as usize;
                 let v = if stack.len() > depth {
                     stack[stack.len() - 1 - depth]
                 } else {
-                    0
+                    Val::default()
                 };
                 stack.push(v);
             }
@@ -365,113 +538,158 @@ fn lift_block(slice: &[Instruction]) -> BlockLift {
                 }
             }
             0x50 => {
-                let _ = pop_tag(&mut stack);
+                let _ = pop_val(&mut stack);
             }
             0x33 => {
                 out.caller_pcs.push(pc);
-                stack.push(TAG_CALLER);
+                stack.push(Val {
+                    tags: TAG_CALLER,
+                    ..Val::default()
+                });
             }
             0x35 => {
-                let _ = pop_tag(&mut stack);
-                stack.push(TAG_CALLDATA);
+                let offset = pop_val(&mut stack);
+                let slot = offset.const_val.and_then(|v| u8::try_from(v).ok());
+                stack.push(Val {
+                    tags: TAG_CALLDATA,
+                    calldata_slot: slot,
+                    ..Val::default()
+                });
             }
-            0x36 => stack.push(TAG_CALLDATA),
+            0x36 => stack.push(Val {
+                tags: TAG_CALLDATA,
+                ..Val::default()
+            }),
             0x42 => {
                 out.timestamp_pcs.push(pc);
-                stack.push(TAG_TIMESTAMP);
+                stack.push(Val {
+                    tags: TAG_TIMESTAMP,
+                    ..Val::default()
+                });
             }
             0x54 => {
-                let _ = pop_tag(&mut stack);
+                let _ = pop_val(&mut stack);
                 out.sload_pcs.push(pc);
-                stack.push(TAG_SLOAD);
+                stack.push(Val {
+                    tags: TAG_SLOAD,
+                    ..Val::default()
+                });
             }
             0x55 => {
-                let _ = pop_tag(&mut stack);
-                let _ = pop_tag(&mut stack);
+                let _ = pop_val(&mut stack);
+                let _ = pop_val(&mut stack);
                 out.sstore_pcs.push(pc);
             }
             0x51 => {
-                let _ = pop_tag(&mut stack);
-                stack.push(TAG_CALL_RESULT);
+                let _ = pop_val(&mut stack);
+                stack.push(Val {
+                    tags: TAG_CALL_RESULT,
+                    ..Val::default()
+                });
             }
             0x20 => {
-                let tags = binary_tag(&mut stack, TAG_ARITH);
-                stack.push(tags);
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                stack.push(combine_val(a, b, TAG_ARITH));
             }
             // MUL / MULMOD
             0x02 | 0x09 => {
-                let tags = binary_tag(&mut stack, TAG_ARITH | TAG_MUL);
-                stack.push(tags);
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                stack.push(combine_val(a, b, TAG_ARITH | TAG_MUL));
             }
             // DIV / SDIV
             0x04 | 0x05 => {
-                let tags = binary_tag(&mut stack, TAG_ARITH | TAG_DIV);
-                stack.push(tags);
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                stack.push(combine_val(a, b, TAG_ARITH | TAG_DIV));
             }
             // ADD, SUB, MOD, SMOD, EXP, SIGNEXTEND, AND..SAR
             0x01 | 0x03 | 0x06 | 0x07 | 0x0a | 0x0b | 0x16 | 0x17 | 0x18 | 0x1b | 0x1c | 0x1d => {
-                let tags = binary_tag(&mut stack, TAG_ARITH);
-                stack.push(tags);
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                stack.push(combine_val(a, b, TAG_ARITH));
             }
             // LT / SLT
             0x10 | 0x12 => {
                 last_compare_pc = pc;
-                let tags = binary_tag(&mut stack, TAG_CMP | TAG_CMP_ORDER);
-                stack.push(tags);
+                let left = pop_val(&mut stack);
+                let right = pop_val(&mut stack);
+                stack.push(compare_val(left, right, CmpOp::Lt, TAG_CMP | TAG_CMP_ORDER));
             }
             // GT / SGT
             0x11 | 0x13 => {
                 last_compare_pc = pc;
-                let tags = binary_tag(&mut stack, TAG_CMP | TAG_CMP_ORDER);
-                stack.push(tags);
+                let left = pop_val(&mut stack);
+                let right = pop_val(&mut stack);
+                stack.push(compare_val(left, right, CmpOp::Gt, TAG_CMP | TAG_CMP_ORDER));
             }
             // EQ
             0x14 => {
                 last_compare_pc = pc;
-                let tags = binary_tag(&mut stack, TAG_CMP | TAG_CMP_EQ);
-                stack.push(tags);
+                let left = pop_val(&mut stack);
+                let right = pop_val(&mut stack);
+                stack.push(compare_val(left, right, CmpOp::Eq, TAG_CMP | TAG_CMP_EQ));
             }
-            // ISZERO preserves provenance (e.g. `ISZERO(LT(a, b))`).
-            0x15 => {
-                let tags = pop_tag(&mut stack);
-                stack.push(tags);
+            // ISZERO / NOT preserve provenance and toggle comparison polarity.
+            0x15 | 0x19 => {
+                let mut v = pop_val(&mut stack);
+                v.inv = !v.inv;
+                v.const_val = None;
+                v.calldata_slot = None;
+                stack.push(v);
             }
-            // NOT
-            0x19 => {
-                let tags = pop_tag(&mut stack);
-                stack.push(tags);
-            }
-            // CALL
-            0xf1 => {
+            // External calls (CALL/CALLCODE/DELEGATECALL/STATICCALL).
+            0xf1 | 0xf2 | 0xf4 | 0xfa => {
                 for _ in 0..insn.opcode.inputs {
-                    let _ = pop_tag(&mut stack);
+                    let _ = pop_val(&mut stack);
                 }
                 out.call_pcs.push(pc);
-                stack.push(TAG_CALL_RESULT);
+                stack.push(Val {
+                    tags: TAG_CALL_RESULT,
+                    ..Val::default()
+                });
             }
             // JUMPI: stack is [..., condition, destination] with destination on top.
             0x57 => {
-                let _dest = pop_tag(&mut stack);
-                let cond = pop_tag(&mut stack);
+                let _dest = pop_val(&mut stack);
+                let cond = pop_val(&mut stack);
                 out.guard = Some(RawGuard {
                     jumpi_pc: pc,
                     compare_pc: last_compare_pc,
-                    cond_tags: cond,
+                    cond,
                 });
             }
             0x56 => {
-                let _ = pop_tag(&mut stack);
+                let _ = pop_val(&mut stack);
             }
             _ => {
                 for _ in 0..insn.opcode.inputs {
-                    let _ = pop_tag(&mut stack);
+                    let _ = pop_val(&mut stack);
                 }
-                stack.extend(std::iter::repeat_n(0, insn.opcode.outputs as usize));
+                stack.extend(std::iter::repeat_n(
+                    Val::default(),
+                    insn.opcode.outputs as usize,
+                ));
             }
         }
     }
 
     out
+}
+
+fn compare_val(left: Val, right: Val, op: CmpOp, extra: u32) -> Val {
+    Val {
+        tags: left.tags | right.tags | extra,
+        cmp: Some(CmpExpr {
+            op,
+            left_tags: left.tags,
+            right_tags: right.tags,
+            left_slot: left.calldata_slot,
+            right_slot: right.calldata_slot,
+        }),
+        ..Val::default()
+    }
 }
 
 /// Return true when `block_pc` is, or jumps/falls through in at most one hop to, a reverting block.
@@ -515,16 +733,23 @@ fn analyze_region(insns: &[Instruction], cfg: &ControlFlowGraph, entry_pc: usize
         facts.caller_pcs.extend(lift.caller_pcs);
 
         if let Some(raw) = lift.guard {
-            let reverts = blk.edges.iter().any(|edge| {
-                matches!(
-                    edge.kind,
-                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
-                ) && target_reverts(cfg, edge.target_pc)
+            let true_reverts = blk.edges.iter().any(|edge| {
+                edge.kind == EdgeKind::ConditionalJumpTrue && target_reverts(cfg, edge.target_pc)
             });
+            let false_reverts = blk.edges.iter().any(|edge| {
+                edge.kind == EdgeKind::ConditionalJumpFalse && target_reverts(cfg, edge.target_pc)
+            });
+            let (reverts, revert_negated) = match (true_reverts, false_reverts) {
+                (true, false) => (true, false),
+                (false, true) => (true, true),
+                _ => (false, false),
+            };
             facts.guards.push(GuardInfo {
                 jumpi_pc: raw.jumpi_pc,
                 compare_pc: raw.compare_pc,
-                cond_tags: raw.cond_tags,
+                cond_tags: raw.cond.tags,
+                cmp: raw.cond.cmp,
+                negated: raw.cond.inv ^ revert_negated,
                 reverts,
             });
         }
@@ -595,6 +820,9 @@ pub fn analyze_defi_security(raw_bytecode: &[u8]) -> DefiSecurityReport {
             || facts.has_solvency_check(),
             |call_pc| facts.has_solvency_check_before(*call_pc),
         );
+        let swap_kind = router_swap_kind(&entry.selector).unwrap_or(SwapKind::ExactIn);
+        let bound_slots = router_bound_slots(&entry.selector);
+        let is_v3_swap = entry.selector == "0x128acb08";
 
         let audit = FunctionAudit {
             selector: entry.selector.clone(),
@@ -609,7 +837,7 @@ pub fn analyze_defi_security(raw_bytecode: &[u8]) -> DefiSecurityReport {
             has_solvency_check: solvency_check,
             has_caller_guard: facts.has_caller_guard(),
             has_deadline_guard: facts.has_deadline_guard(),
-            has_slippage_guard: facts.has_slippage_guard(),
+            has_slippage_guard: facts.has_slippage_guard(swap_kind, bound_slots),
             has_k_invariant_check: facts.has_k_invariant_check(),
         };
 
@@ -657,7 +885,7 @@ pub fn analyze_defi_security(raw_bytecode: &[u8]) -> DefiSecurityReport {
                         name,
                         &entry.selector,
                         pc,
-                        "router swap lacks a calldata amountOutMin comparison guard",
+                        "router swap lacks a calldata slippage-bound comparison guard (amountOutMin / amountInMax)",
                         evidence.clone(),
                     ));
                 }
@@ -675,19 +903,35 @@ pub fn analyze_defi_security(raw_bytecode: &[u8]) -> DefiSecurityReport {
                 }
             }
             FunctionRole::PoolSwap => {
-                if !facts.call_pcs.is_empty() && !audit.has_k_invariant_check {
+                if !facts.call_pcs.is_empty() {
                     let call_pc = facts.call_pcs[0];
                     let mut evidence = vec![entry.entry_pc, call_pc];
                     evidence.extend(facts.sstore_pcs.iter().copied());
-                    findings.push(make_finding(
-                        "MissingAmmKInvariant",
-                        Severity::Critical,
-                        name,
-                        &entry.selector,
-                        call_pc,
-                        "pool swap transfers tokens without a post-swap k = x * y MUL comparison guard",
-                        evidence,
-                    ));
+                    if is_v3_swap {
+                        // Uniswap V3 uses concentrated liquidity + callback balance accounting,
+                        // not the V2 `k = reserve0 * reserve1` product invariant.
+                        if !facts.has_v3_callback_balance_check() && !audit.has_k_invariant_check {
+                            findings.push(make_finding(
+                                "MissingV3CallbackBalanceCheck",
+                                Severity::Critical,
+                                name,
+                                &entry.selector,
+                                call_pc,
+                                "V3 pool swap lacks a callback/balance check (balanceAfter >= balanceBefore + amountIn); V2 k = x * y is not applicable",
+                                evidence,
+                            ));
+                        }
+                    } else if !audit.has_k_invariant_check {
+                        findings.push(make_finding(
+                            "MissingAmmKInvariant",
+                            Severity::Critical,
+                            name,
+                            &entry.selector,
+                            call_pc,
+                            "pool swap transfers tokens without a post-swap k = x * y MUL comparison guard",
+                            evidence,
+                        ));
+                    }
                 }
             }
             FunctionRole::Repay | FunctionRole::Liquidate | FunctionRole::AccrueInterest => {}
@@ -957,22 +1201,64 @@ mod tests {
         asm.finish()
     }
 
+    fn emit_deadline_guard(asm: &mut Asm, deadline_slot: u8) {
+        asm.push1(deadline_slot);
+        asm.op(0x35); // deadline (right operand)
+        asm.op(0x42); // TIMESTAMP (left/top operand)
+        asm.op(0x11); // GT(TIMESTAMP, deadline)
+        asm.jumpi("revert");
+    }
+
+    fn emit_inverted_deadline_guard(asm: &mut Asm, deadline_slot: u8) {
+        asm.push1(deadline_slot);
+        asm.op(0x35); // deadline (right operand)
+        asm.op(0x42); // TIMESTAMP (left/top operand)
+        asm.op(0x10); // LT(TIMESTAMP, deadline): reverts before deadline (inverted)
+        asm.jumpi("revert");
+    }
+
+    fn emit_slippage_guard_exact_in(asm: &mut Asm, inverted: bool) {
+        asm.push1(0x24);
+        asm.op(0x35); // amountOutMin (right operand)
+        asm.push1(0x40);
+        asm.op(0x35); // amountOut (left/top operand, mock)
+        if inverted {
+            asm.op(0x11); // GT(amountOut, amountOutMin): allows insufficient output
+        } else {
+            asm.op(0x10); // LT(amountOut, amountOutMin)
+        }
+        asm.jumpi("revert");
+    }
+
+    fn emit_slippage_guard_exact_out(asm: &mut Asm, inverted: bool) {
+        asm.push1(0x24);
+        asm.op(0x35); // amountInMax (right operand)
+        asm.push1(0x40);
+        asm.op(0x35); // amountIn (left/top operand, mock)
+        if inverted {
+            asm.op(0x10); // LT(amountIn, amountInMax): allows excess input
+        } else {
+            asm.op(0x11); // GT(amountIn, amountInMax)
+        }
+        asm.jumpi("revert");
+    }
+
+    fn emit_call_raw(asm: &mut Asm) {
+        for _ in 0..5 {
+            asm.op(0x5f); // out_size, out_off, in_size, in_off, value
+        }
+        asm.push1(0xaa); // target address placeholder
+        asm.op(0x5a); // GAS
+        asm.op(0xf1); // CALL, leaves result tag on stack
+    }
+
     fn emit_router_swap_body(asm: &mut Asm, label: &str, has_deadline: bool, has_slippage: bool) {
         asm.label(label);
         if has_deadline {
-            asm.op(0x42); // TIMESTAMP
-            asm.push1(0x44);
-            asm.op(0x35); // deadline
-            asm.op(0x11); // GT(TIMESTAMP, deadline)
-            asm.jumpi("revert");
+            emit_deadline_guard(asm, 0x44);
         }
         if has_slippage {
-            asm.push1(0x24);
-            asm.op(0x35); // amountOutMin
-            asm.push1(0x40);
-            asm.op(0x35); // amountOut (mock)
-            asm.op(0x10); // LT(amountOut, amountOutMin)
-            asm.jumpi("revert");
+            emit_slippage_guard_exact_in(asm, false);
         }
         emit_outbound_call(asm);
         asm.op(0x00);
@@ -1030,6 +1316,49 @@ mod tests {
         asm.finish()
     }
 
+    fn build_v3_pool(with_balance_check: bool) -> Vec<u8> {
+        let mut asm = Asm::new();
+        let swap = sel4("swap(address,bool,int256,uint160,bytes)");
+        emit_dispatcher(&mut asm, &[("swap", swap)]);
+        emit_revert(&mut asm);
+        asm.label("swap");
+        // Callback CALL (uniswapV3SwapCallback) placeholder.
+        emit_outbound_call(&mut asm);
+        if with_balance_check {
+            // required = balanceBefore + amountIn (mock balanceOf/token balance via calls).
+            emit_call_raw(&mut asm);
+            asm.push1(0x24);
+            asm.op(0x35); // amountIn
+            asm.op(0x01); // ADD
+            emit_call_raw(&mut asm);
+            asm.op(0x10); // LT(balanceAfter, balanceBefore + amountIn)
+            asm.jumpi("revert");
+        }
+        asm.push1(0x02);
+        asm.push1(0x00);
+        asm.op(0x55);
+        asm.push1(0x03);
+        asm.push1(0x01);
+        asm.op(0x55);
+        asm.op(0x00);
+        asm.finish()
+    }
+
+    fn build_exact_out_router(with_slippage: bool, inverted_slippage: bool) -> Vec<u8> {
+        let mut asm = Asm::new();
+        let sel = sel4("swapTokensForExactTokens(uint256,uint256,address[],address,uint256)");
+        emit_dispatcher(&mut asm, &[("swap_exact_out", sel)]);
+        emit_revert(&mut asm);
+        asm.label("swap_exact_out");
+        emit_deadline_guard(&mut asm, 0x64);
+        if with_slippage {
+            emit_slippage_guard_exact_out(&mut asm, inverted_slippage);
+        }
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+        asm.finish()
+    }
+
     fn build_plain_erc20() -> Vec<u8> {
         let mut asm = Asm::new();
         emit_dispatcher(
@@ -1081,6 +1410,41 @@ mod tests {
         asm.finish()
     }
 
+    fn build_plain_erc721() -> Vec<u8> {
+        let mut asm = Asm::new();
+        emit_dispatcher(
+            &mut asm,
+            &[
+                ("owner_of", sel4("ownerOf(uint256)")),
+                (
+                    "transfer_from",
+                    sel4("transferFrom(address,address,uint256)"),
+                ),
+                ("set_approval", sel4("setApprovalForAll(address,bool)")),
+            ],
+        );
+        emit_revert(&mut asm);
+
+        asm.label("owner_of");
+        asm.push1(0x00);
+        asm.op(0x54);
+        asm.op(0x00);
+
+        asm.label("transfer_from");
+        asm.op(0x33);
+        asm.push1(0x00);
+        asm.op(0x55);
+        asm.op(0x00);
+
+        asm.label("set_approval");
+        asm.push1(0x01);
+        asm.push1(0x02);
+        asm.op(0x55);
+        asm.op(0x00);
+
+        asm.finish()
+    }
+
     fn append_vulnerable_data_section(mut base: Vec<u8>) -> Vec<u8> {
         // Unreachable data after STOP: selector-like pushes, a CALL, and an SSTORE.
         let mut data = Vec::new();
@@ -1118,6 +1482,22 @@ mod tests {
 
     #[test]
     fn exact_selectors_match_keccak256() {
+        assert_eq!(selector_hex("borrow(uint256)"), "0xc5ebeaec");
+        assert_eq!(selector_hex("repay(uint256)"), "0x371fd8e6");
+        assert_eq!(selector_hex("repayBorrow(uint256)"), "0x0e752702");
+        assert_eq!(selector_hex("accrueInterest()"), "0xa6afed95");
+        assert_eq!(
+            selector_hex("setCollateralFactor(address,uint256)"),
+            "0xc04f31ff"
+        );
+        assert_eq!(
+            selector_hex("_setCollateralFactor(address,uint256)"),
+            "0xe4028eee"
+        );
+        assert_eq!(
+            selector_hex("liquidateBorrow(address,uint256,address)"),
+            "0xf5e3c462"
+        );
         assert_eq!(
             selector_hex("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)"),
             "0x38ed1739"
@@ -1125,6 +1505,10 @@ mod tests {
         assert_eq!(
             selector_hex("swapExactETHForTokens(uint256,address[],address,uint256)"),
             "0x7ff36ab5"
+        );
+        assert_eq!(
+            selector_hex("swapTokensForExactTokens(uint256,uint256,address[],address,uint256)"),
+            "0x8803dbee"
         );
         assert_eq!(
             selector_hex("swap(uint256,uint256,address,bytes)"),
@@ -1135,14 +1519,59 @@ mod tests {
             "0x128acb08"
         );
 
+        let table = build_role_table();
+        assert_eq!(
+            table.get("0xc5ebeaec").map(|(_, role)| *role),
+            Some(FunctionRole::Borrow)
+        );
+        assert_eq!(
+            table.get("0x371fd8e6").map(|(_, role)| *role),
+            Some(FunctionRole::Repay)
+        );
+        assert_eq!(
+            table.get("0x0e752702").map(|(_, role)| *role),
+            Some(FunctionRole::Repay)
+        );
+        assert_eq!(
+            table.get("0xa6afed95").map(|(_, role)| *role),
+            Some(FunctionRole::AccrueInterest)
+        );
+        assert_eq!(
+            table.get("0xc04f31ff").map(|(_, role)| *role),
+            Some(FunctionRole::SetCollateralFactor)
+        );
+        assert_eq!(
+            table.get("0xe4028eee").map(|(_, role)| *role),
+            Some(FunctionRole::SetCollateralFactor)
+        );
+        assert_eq!(
+            table.get("0x8803dbee").map(|(_, role)| *role),
+            Some(FunctionRole::RouterSwap)
+        );
+        assert_eq!(
+            table.get("0x38ed1739").map(|(_, role)| *role),
+            Some(FunctionRole::RouterSwap)
+        );
+        assert_eq!(
+            table.get("0x022c0d9f").map(|(_, role)| *role),
+            Some(FunctionRole::PoolSwap)
+        );
+        assert_eq!(
+            table.get("0x128acb08").map(|(_, role)| *role),
+            Some(FunctionRole::PoolSwap)
+        );
+
         // Lending selectors are exact keccak256 4-byte values and distinct across roles.
         let lending = [
             "borrow(uint256)",
             "borrow(address,uint256)",
             "repay(uint256)",
+            "repayBorrow(uint256)",
             "liquidate(address,address,uint256,bool)",
+            "liquidateBorrow(address,uint256,address)",
             "accrueInterest()",
             "setCollateralFactor(address,uint256)",
+            "_setCollateralFactor(address,uint256)",
         ];
         let mut seen = BTreeSet::new();
         for sig in lending {
@@ -1393,19 +1822,226 @@ mod tests {
     }
 
     #[test]
-    fn v3_pool_selector_is_audited() {
-        let sound = build_amm_pool("swap(address,bool,int256,uint160,bytes)", true);
+    fn v3_pool_callback_balance_check_is_not_flagged_for_v2_k() {
+        let sound = build_v3_pool(true);
         let sound_report = analyze_defi_security(&sound);
         assert_eq!(sound_report.classification, ContractClass::AmmPool);
         assert!(sound_report.safe);
-        assert_eq!(sound_report.functions[0].selector, "0x128acb08");
+        assert!(sound_report.findings.is_empty());
+        let swap = &sound_report.functions[0];
+        assert_eq!(swap.selector, "0x128acb08");
+        assert!(swap.has_outbound_call);
+        // V3 uses callback balance accounting, not the V2 product invariant.
+        assert!(!swap.has_k_invariant_check);
+        assert!(
+            !sound_report
+                .findings
+                .iter()
+                .any(|f| f.id == "MissingAmmKInvariant")
+        );
 
-        let vulnerable = build_amm_pool("swap(address,bool,int256,uint160,bytes)", false);
+        // A legacy V3 fixture carrying an explicit MUL invariant also stays safe.
+        let legacy_k = build_amm_pool("swap(address,bool,int256,uint160,bytes)", true);
+        let legacy_report = analyze_defi_security(&legacy_k);
+        assert_eq!(legacy_report.classification, ContractClass::AmmPool);
+        assert!(legacy_report.safe);
+        assert_eq!(legacy_report.functions[0].selector, "0x128acb08");
+
+        // Missing callback balance check is reported with the V3-specific finding, never V2-k.
+        let vulnerable = build_v3_pool(false);
         let vuln_report = analyze_defi_security(&vulnerable);
         assert_eq!(vuln_report.classification, ContractClass::AmmPool);
+        assert_eq!(vuln_report.max_severity, Some(Severity::Critical));
         assert_eq!(vuln_report.findings.len(), 1);
-        assert_eq!(vuln_report.findings[0].id, "MissingAmmKInvariant");
+        assert_eq!(vuln_report.findings[0].id, "MissingV3CallbackBalanceCheck");
         assert_eq!(vuln_report.findings[0].selector, "0x128acb08");
+        assert!(
+            !vuln_report
+                .findings
+                .iter()
+                .any(|f| f.id == "MissingAmmKInvariant")
+        );
+    }
+
+    #[test]
+    fn inverted_deadline_guard_is_not_certified_safe() {
+        let mut asm = Asm::new();
+        let sel = sel4("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)");
+        emit_dispatcher(&mut asm, &[("swap_tokens", sel)]);
+        emit_revert(&mut asm);
+        asm.label("swap_tokens");
+        emit_inverted_deadline_guard(&mut asm, 0x44);
+        emit_slippage_guard_exact_in(&mut asm, false);
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+
+        let report = analyze_defi_security(&asm.finish());
+        assert_eq!(report.classification, ContractClass::AmmRouter);
+        assert!(!report.safe);
+        assert_eq!(report.max_severity, Some(Severity::Medium));
+        assert_eq!(report.functions.len(), 1);
+        assert!(!report.functions[0].has_deadline_guard);
+        assert!(report.functions[0].has_slippage_guard);
+        assert_eq!(finding_ids(&report), vec!["MissingSwapDeadline"]);
+    }
+
+    #[test]
+    fn inverted_slippage_guard_is_not_certified_safe() {
+        let mut asm = Asm::new();
+        let sel = sel4("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)");
+        emit_dispatcher(&mut asm, &[("swap_tokens", sel)]);
+        emit_revert(&mut asm);
+        asm.label("swap_tokens");
+        emit_deadline_guard(&mut asm, 0x84);
+        emit_slippage_guard_exact_in(&mut asm, true);
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+
+        let report = analyze_defi_security(&asm.finish());
+        assert_eq!(report.classification, ContractClass::AmmRouter);
+        assert!(!report.safe);
+        assert_eq!(report.max_severity, Some(Severity::High));
+        assert_eq!(report.functions.len(), 1);
+        assert!(report.functions[0].has_deadline_guard);
+        assert!(!report.functions[0].has_slippage_guard);
+        assert_eq!(finding_ids(&report), vec!["MissingSlippageProtection"]);
+    }
+
+    #[test]
+    fn event_only_timestamp_is_not_a_deadline_guard() {
+        let mut asm = Asm::new();
+        let sel = sel4("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)");
+        emit_dispatcher(&mut asm, &[("swap_tokens", sel)]);
+        emit_revert(&mut asm);
+        asm.label("swap_tokens");
+        // TIMESTAMP only emitted in a LOG1 event, with no JUMPI -> REVERT guard.
+        asm.op(0x42); // TIMESTAMP
+        asm.push1(0x00);
+        asm.op(0x52); // MSTORE
+        asm.push1(0x20);
+        asm.push1(0x00);
+        asm.push1(0x01);
+        asm.op(0xa1); // LOG1 consumes timestamp tag
+        emit_slippage_guard_exact_in(&mut asm, false);
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+
+        let report = analyze_defi_security(&asm.finish());
+        assert_eq!(report.classification, ContractClass::AmmRouter);
+        assert!(!report.safe);
+        assert!(!report.functions[0].has_deadline_guard);
+        assert!(report.functions[0].has_slippage_guard);
+        assert_eq!(finding_ids(&report), vec!["MissingSwapDeadline"]);
+    }
+
+    #[test]
+    fn inverted_caller_guard_on_set_collateral_factor_is_flagged() {
+        let mut asm = Asm::new();
+        let sel = sel4("setCollateralFactor(address,uint256)");
+        emit_dispatcher(&mut asm, &[("set_cf", sel)]);
+        emit_revert(&mut asm);
+        asm.label("set_cf");
+        asm.op(0x33); // CALLER
+        asm.push1(0x00);
+        asm.op(0x54); // SLOAD owner
+        asm.op(0x14); // EQ(CALLER, owner)
+        // Inverted polarity: missing ISZERO means owner reverts and non-owner passes.
+        asm.jumpi("revert");
+        asm.push1(0x05);
+        asm.push1(0x06);
+        asm.op(0x55);
+        asm.op(0x00);
+
+        let report = analyze_defi_security(&asm.finish());
+        assert_eq!(report.classification, ContractClass::LendingMarket);
+        assert!(!report.safe);
+        assert_eq!(report.max_severity, Some(Severity::Critical));
+        assert!(!report.functions[0].has_caller_guard);
+        assert_eq!(finding_ids(&report), vec!["UnprotectedRiskParamSetter"]);
+    }
+
+    #[test]
+    fn repay_and_repay_borrow_do_not_require_solvency_check() {
+        let mut asm = Asm::new();
+        let repay = sel4("repay(uint256)");
+        let repay_borrow = sel4("repayBorrow(uint256)");
+        emit_dispatcher(
+            &mut asm,
+            &[("repay", repay), ("repay_borrow", repay_borrow)],
+        );
+        emit_revert(&mut asm);
+
+        asm.label("repay");
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+
+        asm.label("repay_borrow");
+        asm.push1(0x01);
+        asm.push1(0x02);
+        asm.op(0x55);
+        emit_outbound_call(&mut asm);
+        asm.op(0x00);
+
+        let report = analyze_defi_security(&asm.finish());
+        assert_eq!(report.classification, ContractClass::LendingMarket);
+        assert!(report.safe);
+        assert!(report.findings.is_empty());
+        assert_eq!(report.functions.len(), 2);
+        let selectors: BTreeSet<&str> = report
+            .functions
+            .iter()
+            .map(|f| f.selector.as_str())
+            .collect();
+        assert_eq!(selectors, BTreeSet::from(["0x371fd8e6", "0x0e752702"]));
+        assert!(
+            report
+                .functions
+                .iter()
+                .all(|f| f.role == FunctionRole::Repay)
+        );
+        assert!(report.functions.iter().all(|f| f.has_outbound_call));
+        assert!(report.functions.iter().all(|f| !f.has_solvency_check));
+    }
+
+    #[test]
+    fn swap_tokens_for_exact_tokens_audits_max_input_slippage() {
+        let sound = build_exact_out_router(true, false);
+        let sound_report = analyze_defi_security(&sound);
+        assert_eq!(sound_report.classification, ContractClass::AmmRouter);
+        assert!(sound_report.safe);
+        assert!(sound_report.findings.is_empty());
+        assert_eq!(sound_report.functions.len(), 1);
+        assert_eq!(sound_report.functions[0].selector, "0x8803dbee");
+        assert!(sound_report.functions[0].has_deadline_guard);
+        assert!(sound_report.functions[0].has_slippage_guard);
+
+        let missing = build_exact_out_router(false, false);
+        let missing_report = analyze_defi_security(&missing);
+        assert_eq!(missing_report.max_severity, Some(Severity::High));
+        assert_eq!(
+            finding_ids(&missing_report),
+            vec!["MissingSlippageProtection"]
+        );
+        assert!(!missing_report.functions[0].has_slippage_guard);
+
+        let inverted = build_exact_out_router(true, true);
+        let inverted_report = analyze_defi_security(&inverted);
+        assert_eq!(inverted_report.max_severity, Some(Severity::High));
+        assert_eq!(
+            finding_ids(&inverted_report),
+            vec!["MissingSlippageProtection"]
+        );
+        assert!(!inverted_report.functions[0].has_slippage_guard);
+    }
+
+    #[test]
+    fn plain_erc721_negative_control_is_other_with_zero_findings() {
+        let code = build_plain_erc721();
+        let report = analyze_defi_security(&code);
+        assert_eq!(report.classification, ContractClass::Other);
+        assert!(report.safe);
+        assert!(report.findings.is_empty());
+        assert!(report.functions.is_empty());
     }
 
     #[test]
