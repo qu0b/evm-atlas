@@ -506,19 +506,7 @@ fn cbor_item_len(bytes: &[u8], pos: usize, depth: usize) -> Result<usize, ()> {
             Ok(cur)
         }
         6 => cbor_item_len(bytes, next, depth + 1),
-        7 => {
-            if value <= 23 || value == 24 {
-                Ok(next)
-            } else if value == 25 {
-                Ok(next + 2)
-            } else if value == 26 {
-                Ok(next + 4)
-            } else if value == 27 {
-                Ok(next + 8)
-            } else {
-                Err(())
-            }
-        }
+        7 => Ok(next),
         _ => Err(()),
     }
 }
@@ -640,8 +628,11 @@ enum CondKind {
     RetWordEqConst(usize, U256),
     SignerZero(usize),
     SignerEqOwner(usize),
+    SignerStorageZero(usize),
     StorageZero(Option<U256>),
     StorageEq(Option<U256>, U256),
+    TransientStorageZero(Option<U256>),
+    TransientStorageEq(Option<U256>, U256),
     ExtCodeSizeZero,
     SelectorEq(u32),
 }
@@ -691,7 +682,10 @@ enum Val {
     OwnerRetWord(usize),
     Signer(usize),
     OwnerCall(usize),
+    SignerStorage(usize),
+    MappingKey(usize),
     Storage(Option<U256>),
+    TransientStorage(Option<U256>),
     CalldataWord0,
     CalldataSelector,
     ExtCodeSize,
@@ -720,8 +714,16 @@ impl Val {
                 kind: CondKind::SignerZero(*id),
                 negated: true,
             }),
+            Val::SignerStorage(id) => Some(Cond {
+                kind: CondKind::SignerStorageZero(*id),
+                negated: true,
+            }),
             Val::Storage(slot) => Some(Cond {
                 kind: CondKind::StorageZero(*slot),
+                negated: true,
+            }),
+            Val::TransientStorage(slot) => Some(Cond {
+                kind: CondKind::TransientStorageZero(*slot),
                 negated: true,
             }),
             Val::ExtCodeSize => Some(Cond {
@@ -768,10 +770,85 @@ fn eval_iszero(a: Val) -> Val {
             negated: true,
         }),
         Val::Signer(id) => Val::Cond(Cond::new(CondKind::SignerZero(id))),
+        Val::SignerStorage(id) => Val::Cond(Cond::new(CondKind::SignerStorageZero(id))),
         Val::Storage(slot) => Val::Cond(Cond::new(CondKind::StorageZero(slot))),
+        Val::TransientStorage(slot) => Val::Cond(Cond::new(CondKind::TransientStorageZero(slot))),
         Val::ExtCodeSize => Val::Cond(Cond::new(CondKind::ExtCodeSizeZero)),
         _ => Val::Unknown,
     }
+}
+
+fn ret_eq_cond(id: usize, view: RetView, c: U256) -> Cond {
+    match view {
+        RetView::Word => {
+            if !c.is_zero() && magic_align_for_const(c, SEL_1271) != MagicAlign::Other {
+                Cond::new(CondKind::MagicEq {
+                    call: id,
+                    align: magic_align_for_const(c, SEL_1271),
+                    selector: SEL_1271,
+                })
+            } else if !c.is_zero() && magic_align_for_const(c, SEL_1271_LEGACY) != MagicAlign::Other
+            {
+                Cond::new(CondKind::MagicEq {
+                    call: id,
+                    align: magic_align_for_const(c, SEL_1271_LEGACY),
+                    selector: SEL_1271_LEGACY,
+                })
+            } else if c.is_zero() {
+                Cond::new(CondKind::RetWordTruthy(id)).negated()
+            } else {
+                Cond::new(CondKind::RetWordEqConst(id, c))
+            }
+        }
+        RetView::Header => {
+            if let Some(v) = c.as_u64()
+                && let Ok(sel) = u32::try_from(v)
+                && (sel == SEL_1271 || sel == SEL_1271_LEGACY)
+            {
+                Cond::new(CondKind::MagicEq {
+                    call: id,
+                    align: MagicAlign::Left,
+                    selector: sel,
+                })
+            } else {
+                Cond::new(CondKind::RetWordEqConst(id, c))
+            }
+        }
+        RetView::HighMasked => {
+            let align = magic_align_for_const(c, SEL_1271);
+            if align == MagicAlign::Left {
+                Cond::new(CondKind::MagicEq {
+                    call: id,
+                    align,
+                    selector: SEL_1271,
+                })
+            } else {
+                Cond::new(CondKind::RetWordEqConst(id, c))
+            }
+        }
+        RetView::Low4 => {
+            if let Some(v) = c.as_u64()
+                && let Ok(sel) = u32::try_from(v)
+                && (sel == SEL_1271 || sel == SEL_1271_LEGACY)
+            {
+                Cond::new(CondKind::MagicEq {
+                    call: id,
+                    align: MagicAlign::Right,
+                    selector: sel,
+                })
+            } else {
+                Cond::new(CondKind::RetWordEqConst(id, c))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RetView {
+    Word,
+    Header,
+    HighMasked,
+    Low4,
 }
 
 fn compare_vals(op: CmpOp, a: Val, b: Val) -> Val {
@@ -786,33 +863,70 @@ fn compare_vals(op: CmpOp, a: Val, b: Val) -> Val {
     if op == CmpOp::Eq {
         return eval_eq(a, b);
     }
-    // Normalise returndatasize comparisons relative to size.
-    let mut op = op;
-    let (a, b) = match (a, b) {
-        (Val::RetSize(call), Val::Const(c)) => (Val::RetSize(call), Val::Const(c)),
-        (Val::Const(c), Val::RetSize(call)) => {
-            op = match op {
-                CmpOp::Lt => CmpOp::Gt,
-                CmpOp::Gt => CmpOp::Lt,
-                CmpOp::Eq => CmpOp::Eq,
-            };
-            (Val::RetSize(call), Val::Const(c))
+    let a_zero = a.as_const().is_some_and(|v| v.is_zero());
+    let b_zero = b.as_const().is_some_and(|v| v.is_zero());
+    match op {
+        CmpOp::Gt => {
+            // `x > 0` is the same as truthiness of `x` for symbolic values.
+            if b_zero && let Some(cond) = a.as_condition() {
+                return Val::Cond(cond);
+            }
+            if a_zero {
+                return Val::Const(U256::ZERO);
+            }
+            match (&a, &b) {
+                (Val::RetSize(call), Val::Const(c)) => {
+                    if let Some(bound) = c.as_u64() {
+                        return Val::Cond(Cond::new(CondKind::RetSizeCmp {
+                            call: *call,
+                            op: SizeCmpOp::Gt,
+                            bound,
+                        }));
+                    }
+                }
+                (Val::Const(c), Val::RetSize(call)) => {
+                    if let Some(bound) = c.as_u64() {
+                        return Val::Cond(Cond::new(CondKind::RetSizeCmp {
+                            call: *call,
+                            op: SizeCmpOp::Lt,
+                            bound,
+                        }));
+                    }
+                }
+                _ => {}
+            }
         }
-        (other, _) => (other, Val::Unknown),
-    };
-    if let (Val::RetSize(call), Val::Const(bound_const)) = (a, b)
-        && let Some(bound) = bound_const.as_u64()
-    {
-        let size_op = match op {
-            CmpOp::Lt => SizeCmpOp::Lt,
-            CmpOp::Gt => SizeCmpOp::Gt,
-            CmpOp::Eq => SizeCmpOp::Eq,
-        };
-        return Val::Cond(Cond::new(CondKind::RetSizeCmp {
-            call,
-            op: size_op,
-            bound,
-        }));
+        CmpOp::Lt => {
+            // `0 < x` is the same as truthiness of `x`; `x < 0` is false.
+            if a_zero && let Some(cond) = b.as_condition() {
+                return Val::Cond(cond);
+            }
+            if b_zero {
+                return Val::Const(U256::ZERO);
+            }
+            match (&a, &b) {
+                (Val::RetSize(call), Val::Const(c)) => {
+                    if let Some(bound) = c.as_u64() {
+                        return Val::Cond(Cond::new(CondKind::RetSizeCmp {
+                            call: *call,
+                            op: SizeCmpOp::Lt,
+                            bound,
+                        }));
+                    }
+                }
+                (Val::Const(c), Val::RetSize(call)) => {
+                    if let Some(bound) = c.as_u64() {
+                        return Val::Cond(Cond::new(CondKind::RetSizeCmp {
+                            call: *call,
+                            op: SizeCmpOp::Gt,
+                            bound,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        CmpOp::Eq => unreachable!(),
     }
     Val::Unknown
 }
@@ -822,6 +936,15 @@ fn eval_eq(a: Val, b: Val) -> Val {
         return Val::Const(bool_word(x == y));
     }
     match (a, b) {
+        (Val::Cond(c), Val::Const(k)) | (Val::Const(k), Val::Cond(c)) => {
+            if k.is_zero() {
+                Val::Cond(c.negated())
+            } else if k.as_u64() == Some(1) {
+                Val::Cond(c)
+            } else {
+                Val::Unknown
+            }
+        }
         (Val::CallSuccess(id), Val::Const(c)) | (Val::Const(c), Val::CallSuccess(id)) => {
             if c.is_zero() {
                 Val::Cond(Cond::new(CondKind::CallSuccess(id)).negated())
@@ -838,73 +961,28 @@ fn eval_eq(a: Val, b: Val) -> Val {
                 Val::Cond(Cond::new(CondKind::SignerEqOwner(id)))
             }
         }
+        (Val::SignerStorage(id), Val::Const(c)) | (Val::Const(c), Val::SignerStorage(id)) => {
+            if c.is_zero() {
+                Val::Cond(Cond::new(CondKind::SignerStorageZero(id)))
+            } else {
+                Val::Cond(Cond::new(CondKind::SignerStorageZero(id)).negated())
+            }
+        }
         (Val::Signer(id), Val::Storage(_))
         | (Val::Storage(_), Val::Signer(id))
         | (Val::Signer(id), Val::OwnerCall(_))
         | (Val::OwnerCall(_), Val::Signer(id)) => Val::Cond(Cond::new(CondKind::SignerEqOwner(id))),
         (Val::RetWord(id), Val::Const(c)) | (Val::Const(c), Val::RetWord(id)) => {
-            if !c.is_zero() && magic_align_for_const(c, SEL_1271) != MagicAlign::Other {
-                Val::Cond(Cond::new(CondKind::MagicEq {
-                    call: id,
-                    align: magic_align_for_const(c, SEL_1271),
-                    selector: SEL_1271,
-                }))
-            } else if !c.is_zero() && magic_align_for_const(c, SEL_1271_LEGACY) != MagicAlign::Other
-            {
-                Val::Cond(Cond::new(CondKind::MagicEq {
-                    call: id,
-                    align: magic_align_for_const(c, SEL_1271_LEGACY),
-                    selector: SEL_1271_LEGACY,
-                }))
-            } else if c.is_zero() {
-                Val::Cond(Cond::new(CondKind::RetWordTruthy(id)).negated())
-            } else {
-                Val::Cond(Cond::new(CondKind::RetWordEqConst(id, c)))
-            }
+            Val::Cond(ret_eq_cond(id, RetView::Word, c))
         }
         (Val::RetHeader(id), Val::Const(c)) | (Val::Const(c), Val::RetHeader(id)) => {
-            if let Some(v) = c.as_u64() {
-                let sel = v as u32;
-                if sel == SEL_1271 || sel == SEL_1271_LEGACY {
-                    Val::Cond(Cond::new(CondKind::MagicEq {
-                        call: id,
-                        align: MagicAlign::Left,
-                        selector: sel,
-                    }))
-                } else {
-                    Val::Cond(Cond::new(CondKind::RetWordEqConst(id, c)))
-                }
-            } else {
-                Val::Unknown
-            }
+            Val::Cond(ret_eq_cond(id, RetView::Header, c))
         }
         (Val::RetHighMasked(id), Val::Const(c)) | (Val::Const(c), Val::RetHighMasked(id)) => {
-            let align = magic_align_for_const(c, SEL_1271);
-            if align == MagicAlign::Left {
-                Val::Cond(Cond::new(CondKind::MagicEq {
-                    call: id,
-                    align,
-                    selector: SEL_1271,
-                }))
-            } else {
-                Val::Cond(Cond::new(CondKind::RetWordEqConst(id, c)))
-            }
+            Val::Cond(ret_eq_cond(id, RetView::HighMasked, c))
         }
         (Val::RetLow4(id), Val::Const(c)) | (Val::Const(c), Val::RetLow4(id)) => {
-            if let Some(v) = c.as_u64() {
-                let sel = v as u32;
-                if sel == SEL_1271 || sel == SEL_1271_LEGACY {
-                    Val::Cond(Cond::new(CondKind::MagicEq {
-                        call: id,
-                        align: MagicAlign::Right,
-                        selector: sel,
-                    }))
-                } else {
-                    Val::Cond(Cond::new(CondKind::RetWordEqConst(id, c)))
-                }
-            } else {
-                Val::Unknown
-            }
+            Val::Cond(ret_eq_cond(id, RetView::Low4, c))
         }
         (Val::RetSize(call), Val::Const(c)) | (Val::Const(c), Val::RetSize(call)) => {
             if let Some(bound) = c.as_u64() {
@@ -931,15 +1009,62 @@ fn eval_eq(a: Val, b: Val) -> Val {
                 Val::Cond(Cond::new(CondKind::StorageEq(slot, c)))
             }
         }
+        (Val::TransientStorage(slot), Val::Const(c))
+        | (Val::Const(c), Val::TransientStorage(slot)) => {
+            if c.is_zero() {
+                Val::Cond(Cond::new(CondKind::TransientStorageZero(slot)))
+            } else {
+                Val::Cond(Cond::new(CondKind::TransientStorageEq(slot, c)))
+            }
+        }
         (Val::CalldataSelector, Val::Const(c)) | (Val::Const(c), Val::CalldataSelector) => {
-            if let Some(v) = c.as_u64() {
-                Val::Cond(Cond::new(CondKind::SelectorEq(v as u32)))
+            if let Some(v) = c.as_u64()
+                && let Ok(sel) = u32::try_from(v)
+            {
+                Val::Cond(Cond::new(CondKind::SelectorEq(sel)))
             } else {
                 Val::Unknown
             }
         }
         _ => Val::Unknown,
     }
+}
+
+fn xor_with_const(v: Val, c: U256) -> Option<Val> {
+    let eq = match v {
+        Val::RetWord(id) => Some(ret_eq_cond(id, RetView::Word, c)),
+        Val::RetHeader(id) => Some(ret_eq_cond(id, RetView::Header, c)),
+        Val::RetHighMasked(id) => Some(ret_eq_cond(id, RetView::HighMasked, c)),
+        Val::RetLow4(id) => Some(ret_eq_cond(id, RetView::Low4, c)),
+        Val::Signer(id) => Some(if c.is_zero() {
+            Cond::new(CondKind::SignerZero(id))
+        } else {
+            Cond::new(CondKind::SignerEqOwner(id))
+        }),
+        Val::SignerStorage(id) => Some(if c.is_zero() {
+            Cond::new(CondKind::SignerStorageZero(id))
+        } else {
+            Cond::new(CondKind::SignerStorageZero(id)).negated()
+        }),
+        Val::Storage(slot) => Some(if c.is_zero() {
+            Cond::new(CondKind::StorageZero(slot))
+        } else {
+            Cond::new(CondKind::StorageEq(slot, c))
+        }),
+        Val::TransientStorage(slot) => Some(if c.is_zero() {
+            Cond::new(CondKind::TransientStorageZero(slot))
+        } else {
+            Cond::new(CondKind::TransientStorageEq(slot, c))
+        }),
+        Val::CalldataSelector => c.as_u64().and_then(|v| {
+            u32::try_from(v)
+                .ok()
+                .map(|sel| Cond::new(CondKind::SelectorEq(sel)))
+        }),
+        _ => None,
+    }?;
+    // XOR(v, c) is nonzero exactly when v != c, i.e. the negation of equality.
+    Some(Val::Cond(eq.negated()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,7 +1242,7 @@ fn eval_shift(op: u8, a: Val, b: Val) -> Val {
         };
     }
     match op {
-        0x1c => {
+        0x1c | 0x1d => {
             let (shift, value) = (a.as_const(), b);
             if let Some(s) = shift.and_then(|v| v.as_u64()) {
                 match value {
@@ -1193,6 +1318,29 @@ fn process_call(
             state.mem_set(Some(off), mem_val);
         }
     }
+}
+
+fn memory_contains_signer(
+    mem: &BTreeMap<u64, Val>,
+    off: Option<u64>,
+    size: Option<u64>,
+) -> Option<usize> {
+    let off = off?;
+    let size = size?;
+    if size == 0 {
+        return None;
+    }
+    let end = off.checked_add(size)?;
+    for (&k, v) in mem {
+        if k < off || k >= end {
+            continue;
+        }
+        match v {
+            Val::Signer(id) | Val::EcrecoverRetWord(id) => return Some(*id),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn simulate_block(
@@ -1397,18 +1545,31 @@ fn simulate_block(
                             (Val::Const(m), Val::RetWord(id)) => (Some(*id), Some(*m)),
                             _ => (None, None),
                         };
-                        match (retword, mask) {
-                            (Some(id), Some(m)) if m == U256::from_u64(0xffff_ffff) => {
-                                Val::RetLow4(id)
+                        let signer_mask = match (&a, &b) {
+                            (Val::Signer(id), Val::Const(m)) | (Val::Const(m), Val::Signer(id)) => {
+                                let mut mask_bytes = [0u8; 32];
+                                mask_bytes[12..].fill(0xff);
+                                let addr_mask = U256::from_be_bytes(mask_bytes);
+                                (m.and(addr_mask) == addr_mask).then_some(*id)
                             }
-                            (Some(id), Some(m))
-                                if m == U256::from_be_bytes(left_aligned_bytes([
-                                    0xff, 0xff, 0xff, 0xff,
-                                ])) =>
-                            {
-                                Val::RetHighMasked(id)
+                            _ => None,
+                        };
+                        if let Some(id) = signer_mask {
+                            Val::Signer(id)
+                        } else {
+                            match (retword, mask) {
+                                (Some(id), Some(m)) if m == U256::from_u64(0xffff_ffff) => {
+                                    Val::RetLow4(id)
+                                }
+                                (Some(id), Some(m))
+                                    if m == U256::from_be_bytes(left_aligned_bytes([
+                                        0xff, 0xff, 0xff, 0xff,
+                                    ])) =>
+                                {
+                                    Val::RetHighMasked(id)
+                                }
+                                _ => Val::Unknown,
                             }
-                            _ => Val::Unknown,
                         }
                     }
                 };
@@ -1428,6 +1589,8 @@ fn simulate_block(
                 let b = state.pop();
                 let v = match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => Val::Const(x.xor(y)),
+                    (Some(x), None) => xor_with_const(b, x).unwrap_or(Val::Unknown),
+                    (None, Some(y)) => xor_with_const(a, y).unwrap_or(Val::Unknown),
                     _ => Val::Unknown,
                 };
                 state.push(v);
@@ -1455,9 +1618,17 @@ fn simulate_block(
                 state.push(Val::Unknown);
             }
             0x20 => {
-                let _ = state.pop();
-                let _ = state.pop();
-                state.push(Val::Unknown);
+                let off = state.pop();
+                let size = state.pop();
+                let hashed = memory_contains_signer(
+                    &state.mem,
+                    off.as_const().and_then(|v| v.as_u64()),
+                    size.as_const().and_then(|v| v.as_u64()),
+                );
+                state.push(match hashed {
+                    Some(id) => Val::MappingKey(id),
+                    None => Val::Unknown,
+                });
             }
             0x35 => {
                 let off = state.pop();
@@ -1527,7 +1698,11 @@ fn simulate_block(
             0x54 => {
                 let key = state.pop();
                 let slot = key.as_const();
-                state.push(Val::Storage(slot));
+                let v = match key {
+                    Val::MappingKey(id) => Val::SignerStorage(id),
+                    _ => Val::Storage(slot),
+                };
+                state.push(v);
             }
             0x55 | 0x5d => {
                 let key = state.pop();
@@ -1542,8 +1717,8 @@ fn simulate_block(
                 }
             }
             0x5c => {
-                let _ = state.pop();
-                state.push(Val::Unknown);
+                let key = state.pop();
+                state.push(Val::TransientStorage(key.as_const()));
             }
             0xf1 | 0xf2 => {
                 let _gas = state.pop();
@@ -2119,9 +2294,20 @@ fn detect_verifier_non_magic(a: &ProgramAnalysis) -> Vec<Finding> {
 // Detector 2: Eip1271MutableCallOrReentrancyRisk
 // ---------------------------------------------------------------------------
 
-fn has_storage_slot(cond: &Cond) -> Option<Option<U256>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageNs {
+    Persistent,
+    Transient,
+}
+
+fn storage_guard_predicate(cond: &Cond) -> Option<(StorageNs, Option<U256>, U256)> {
     match &cond.kind {
-        CondKind::StorageZero(slot) | CondKind::StorageEq(slot, _) => Some(*slot),
+        CondKind::StorageZero(slot) => Some((StorageNs::Persistent, *slot, U256::ZERO)),
+        CondKind::StorageEq(slot, expected) => Some((StorageNs::Persistent, *slot, *expected)),
+        CondKind::TransientStorageZero(slot) => Some((StorageNs::Transient, *slot, U256::ZERO)),
+        CondKind::TransientStorageEq(slot, expected) => {
+            Some((StorageNs::Transient, *slot, *expected))
+        }
         _ => None,
     }
 }
@@ -2135,6 +2321,11 @@ fn has_dominating_reentrancy_lock(a: &ProgramAnalysis, call: &CallInfo) -> bool 
         }
     }
     for &b in &dom_blocks {
+        // A guard in the call block itself executes at the end of the block,
+        // after the call, so it cannot protect the call entry.
+        if b == call.block {
+            continue;
+        }
         let Some(trace_b) = &a.traces[b] else {
             continue;
         };
@@ -2144,7 +2335,7 @@ fn has_dominating_reentrancy_lock(a: &ProgramAnalysis, call: &CallInfo) -> bool 
         let Some(cond) = &guard.cond else {
             continue;
         };
-        let Some(slot_opt) = has_storage_slot(cond) else {
+        let Some((ns, slot_opt, expected)) = storage_guard_predicate(cond) else {
             continue;
         };
         let Some(slot) = slot_opt else {
@@ -2155,14 +2346,37 @@ fn has_dominating_reentrancy_lock(a: &ProgramAnalysis, call: &CallInfo) -> bool 
             continue;
         }
         let mut branches_to_call = 0usize;
-        for &(t, _) in edges {
-            if can_reach(a, t, call.block) {
-                branches_to_call += 1;
+        let mut call_predicate: Option<bool> = None;
+        let mut inconsistent = false;
+        for &(t, kind) in edges {
+            if !can_reach(a, t, call.block) {
+                continue;
+            }
+            branches_to_call += 1;
+            let branch_value = match kind {
+                EdgeKind::CondTrue => Some(true),
+                EdgeKind::CondFalse => Some(false),
+                _ => None,
+            };
+            let Some(bv) = branch_value else {
+                inconsistent = true;
+                break;
+            };
+            let holds = cond.kind_holds(bv);
+            match call_predicate {
+                Some(prev) if prev != holds => {
+                    inconsistent = true;
+                    break;
+                }
+                _ => call_predicate = Some(holds),
             }
         }
-        if branches_to_call == 0 || branches_to_call == edges.len() {
+        if inconsistent || branches_to_call == 0 || branches_to_call == edges.len() {
             continue;
         }
+        let Some(unlocked_eq_expected) = call_predicate else {
+            continue;
+        };
         for &b2 in &dom_blocks {
             if b2 == b || !dominates(a, b, b2) {
                 continue;
@@ -2171,13 +2385,28 @@ fn has_dominating_reentrancy_lock(a: &ProgramAnalysis, call: &CallInfo) -> bool 
                 continue;
             };
             for ev in &trace_2.sstores {
-                if ev.slot != Some(slot) {
+                let event_ns = if ev.opcode == 0x5d {
+                    StorageNs::Transient
+                } else {
+                    StorageNs::Persistent
+                };
+                if event_ns != ns || ev.slot != Some(slot) {
                     continue;
                 }
-                if matches!(ev.value.as_const(), Some(v) if v.is_zero()) {
+                let Some(write_val) = ev.value.as_const() else {
+                    continue;
+                };
+                if b2 == call.block && ev.pc >= call.pc {
                     continue;
                 }
-                if b2 != call.block || ev.pc < call.pc {
+                let locks = if unlocked_eq_expected {
+                    // Unlocked when storage == expected: locked state must differ.
+                    write_val != expected
+                } else {
+                    // Unlocked when storage != expected: locked state must equal expected.
+                    write_val == expected
+                };
+                if locks {
                     return true;
                 }
             }
@@ -2226,6 +2455,13 @@ fn apply_wallet_cond(cond: &Cond, branch_value: bool, bits: u8) -> u8 {
         }
         CondKind::SignerEqOwner(_) => {
             if kind_holds {
+                bits | 4
+            } else {
+                bits
+            }
+        }
+        CondKind::SignerStorageZero(_) => {
+            if !kind_holds {
                 bits | 4
             } else {
                 bits
@@ -2424,15 +2660,8 @@ fn factory_success_checked(a: &ProgramAnalysis, factory: &CallInfo) -> bool {
 }
 
 fn post_deploy_staticcall_magic_valid(a: &ProgramAnalysis, factory: &CallInfo) -> bool {
-    let mut reachable = reachable_from_block(a, factory.block);
-    reachable.insert(factory.block);
-    for call in a.calls.values() {
-        if call.selector != Some(sel_bytes(SEL_1271)) || call.opcode != 0xfa {
-            continue;
-        }
-        if !reachable.contains(&call.block) {
-            continue;
-        }
+    let candidates = post_deploy_staticcall_candidates(a, factory);
+    for call in candidates {
         let (has_accept, missing_success, missing_size, missing_magic) =
             analyze_call_guards(a, call);
         if has_accept && !missing_success && !missing_size && !missing_magic {
@@ -2440,6 +2669,74 @@ fn post_deploy_staticcall_magic_valid(a: &ProgramAnalysis, factory: &CallInfo) -
         }
     }
     false
+}
+
+fn post_deploy_staticcall_candidates<'a>(
+    a: &'a ProgramAnalysis,
+    factory: &CallInfo,
+) -> Vec<&'a CallInfo> {
+    let reachable = reachable_from_block(a, factory.block);
+    let mut out = Vec::new();
+    for call in a.calls.values() {
+        if call.selector != Some(sel_bytes(SEL_1271)) || call.opcode != 0xfa {
+            continue;
+        }
+        if !reachable.contains(&call.block) {
+            continue;
+        }
+        if call.block == factory.block && call.pc < factory.pc {
+            continue;
+        }
+        out.push(call);
+    }
+    out
+}
+
+fn post_deploy_extcodesize_nonzero_checked(
+    a: &ProgramAnalysis,
+    factory: &CallInfo,
+    target_block: usize,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut q = VecDeque::new();
+    visited.insert((factory.block, false));
+    q.push_back((factory.block, false));
+    while let Some((b, known_nonzero)) = q.pop_front() {
+        if b == target_block {
+            if !known_nonzero {
+                return false;
+            }
+            continue;
+        }
+        let Some(trace) = &a.traces[b] else {
+            continue;
+        };
+        if trace.term.is_some() {
+            continue;
+        }
+        for &(t, kind) in &a.edges[b] {
+            let mut nknown = known_nonzero;
+            if let Some(guard) = &trace.guard
+                && let Some(cond) = &guard.cond
+                && let CondKind::ExtCodeSizeZero = cond.kind
+            {
+                let branch_value = match kind {
+                    EdgeKind::CondTrue => Some(true),
+                    EdgeKind::CondFalse => Some(false),
+                    _ => None,
+                };
+                if let Some(bv) = branch_value
+                    && !cond.kind_holds(bv)
+                {
+                    nknown = true;
+                }
+            }
+            if visited.insert((t, nknown)) {
+                q.push_back((t, nknown));
+            }
+        }
+    }
+    true
 }
 
 fn detect_erc6492_unsafe(a: &ProgramAnalysis) -> Vec<Finding> {
@@ -2450,6 +2747,7 @@ fn detect_erc6492_unsafe(a: &ProgramAnalysis) -> Vec<Finding> {
     for call in a.calls.values() {
         let factory_candidate = call.opcode == 0xf1
             && call.kind != CallKind::Ecrecover
+            && call.kind != CallKind::OwnerQuery
             && call.selector != Some(sel_bytes(SEL_1271));
         if !factory_candidate {
             continue;
@@ -2461,8 +2759,15 @@ fn detect_erc6492_unsafe(a: &ProgramAnalysis) -> Vec<Finding> {
         if !factory_success_checked(a, call) {
             reasons.insert("factory_call_success_unchecked".to_string());
         }
+        let candidates = post_deploy_staticcall_candidates(a, call);
         if !post_deploy_staticcall_magic_valid(a, call) {
             reasons.insert("missing_post_deploy_staticcall_magic_check".to_string());
+        }
+        let ext_nonzero = candidates
+            .iter()
+            .any(|target| post_deploy_extcodesize_nonzero_checked(a, call, target.block));
+        if !ext_nonzero {
+            reasons.insert("missing_post_deploy_extcodesize_positive_check".to_string());
         }
         if !reasons.is_empty() {
             findings.push(Finding {
@@ -2615,6 +2920,15 @@ fn emit_call(
     a.push_bytes(to);
     a.op(0x5a); // GAS
     a.op(opcode);
+}
+
+fn emit_success_size_guards(a: &mut Asm, fail_label: &str) {
+    a.op(0x15); // ISZERO (true on failure)
+    a.jumpi(fail_label);
+    a.push1(0x20);
+    a.op(0x3d); // RETURNDATASIZE
+    a.op(0x10); // LT: size < 32
+    a.jumpi(fail_label);
 }
 
 fn emit_clean_magic_guards(a: &mut Asm, fail_label: &str, out_off: u8) {
@@ -2856,6 +3170,17 @@ enum WalletBody {
     BypassOnOnePath,
 }
 
+fn emit_wallet_ecrecover_checked(a: &mut Asm, fail_label: &str) {
+    emit_wallet_ecrecover_call(a);
+    a.op(0x15); // ISZERO call failure
+    a.jumpi(fail_label);
+    a.push1(0x80);
+    a.op(0x51); // MLOAD recovered signer -> Signer
+    a.op(0x80); // DUP1 signer for nonzero check
+    a.op(0x15); // ISZERO
+    a.jumpi(fail_label);
+}
+
 fn emit_wallet_ecrecover_call(a: &mut Asm) {
     a.push1(0x20); // out_size
     a.push1(0x80); // out_off
@@ -2981,7 +3306,29 @@ enum ExtGuard {
     Inverted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostExtGuard {
+    Missing,
+    Proper,
+    Inverted,
+}
+
 fn erc6492_verifier_code(opts: Erc6492Opts) -> Vec<u8> {
+    erc6492_verifier_code_ext(opts, false)
+}
+
+fn erc6492_verifier_code_ext(opts: Erc6492Opts, post_deploy_extcodesize: bool) -> Vec<u8> {
+    erc6492_verifier_code_post(
+        opts,
+        if post_deploy_extcodesize {
+            PostExtGuard::Proper
+        } else {
+            PostExtGuard::Missing
+        },
+    )
+}
+
+fn erc6492_verifier_code_post(opts: Erc6492Opts, post_guard: PostExtGuard) -> Vec<u8> {
     let mut a = Asm::new();
     // Magic suffix constant in reachable code.
     a.push_u256(U256::from_be_bytes(erc6492_magic_bytes()));
@@ -3019,6 +3366,24 @@ fn erc6492_verifier_code(opts: Erc6492Opts) -> Vec<u8> {
     a.jumpdest("deploy_fail");
     emit_revert(&mut a);
     a.jumpdest("verify");
+    match post_guard {
+        PostExtGuard::Missing => {}
+        PostExtGuard::Proper => {
+            // Require EXTCODESIZE(signer) > 0 after counterfactual deployment.
+            a.op(0x33); // CALLER as signer placeholder
+            a.op(0x3b); // EXTCODESIZE
+            a.op(0x15); // ISZERO: size == 0
+            a.jumpi("verify_fail");
+        }
+        PostExtGuard::Inverted => {
+            // Broken guard: reject deployed wallets, accept zero-size signers.
+            a.op(0x33);
+            a.op(0x3b);
+            a.op(0x15); // ISZERO: size == 0
+            a.op(0x15); // ISZERO again: size != 0
+            a.jumpi("verify_fail");
+        }
+    }
     emit_magic_calldata(&mut a, SEL_1271);
     emit_call(
         &mut a,
@@ -3041,12 +3406,15 @@ fn erc6492_verifier_code(opts: Erc6492Opts) -> Vec<u8> {
 }
 
 fn clean_erc6492_code() -> Vec<u8> {
-    erc6492_verifier_code(Erc6492Opts {
-        extcodesize_guard: ExtGuard::Proper,
-        factory_success: true,
-        post_wallet_opcode: 0xfa,
-        post_wallet_guards: true,
-    })
+    erc6492_verifier_code_ext(
+        Erc6492Opts {
+            extcodesize_guard: ExtGuard::Proper,
+            factory_success: true,
+            post_wallet_opcode: 0xfa,
+            post_wallet_guards: true,
+        },
+        true,
+    )
 }
 
 fn with_cbor_metadata(code: &[u8], cbor: &[u8]) -> Vec<u8> {
@@ -3762,4 +4130,600 @@ fn analyzer_report_exposes_only_known_detector_names() {
     for det in report.detectors() {
         assert!(allowed.contains(det), "unexpected detector {det}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: red-team audit regressions
+// ---------------------------------------------------------------------------
+
+fn emit_verifier_call_prefix(a: &mut Asm, call_opcode: u8) {
+    emit_magic_calldata(a, SEL_1271);
+    emit_call(a, call_opcode, &selector_slot(), 0x00, 0x44, 0x40, 0x20);
+}
+
+fn emit_verifier_return_accept(a: &mut Asm, fail_label: &str) {
+    emit_return_word(a, U256::from_u64(1));
+    a.jumpdest(fail_label);
+    emit_revert(a);
+}
+
+#[test]
+fn verifier_shr224_magic_form_accepted() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push1(0xe0);
+    a.op(0x1c); // SHR 224
+    a.push4(SEL_1271);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn verifier_sar224_magic_form_accepted() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push1(0xe0);
+    a.op(0x1d); // SAR 224
+    a.push4(SEL_1271);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn verifier_high_byte_mask_magic_form_accepted() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push_bytes(&left_aligned_bytes([0xff; 4]));
+    a.op(0x16); // AND high 4 bytes
+    a.push_u256(U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn verifier_iszero_xor_magic_form_accepted() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push_u256(U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))));
+    a.op(0x18); // XOR
+    a.op(0x15); // ISZERO -> equality
+    a.jumpi("ok");
+    a.jump("fail");
+    a.jumpdest("ok");
+    emit_return_word(&mut a, U256::from_u64(1));
+    a.jumpdest("fail");
+    emit_revert(&mut a);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn verifier_returndatacopy_mload_magic_form_accepted() {
+    let mut a = Asm::new();
+    emit_magic_calldata(&mut a, SEL_1271);
+    emit_call(&mut a, 0xfa, &selector_slot(), 0x00, 0x44, 0x00, 0x00);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x20); // size
+    a.push0(); // offset
+    a.push1(0x40); // dest offset
+    a.op(0x3e); // RETURNDATACOPY
+    a.push1(0x40);
+    a.op(0x51); // MLOAD
+    a.push_u256(U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn verifier_gt_ret_zero_truthy_flagged() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push0();
+    a.push1(0x40);
+    a.op(0x51);
+    a.op(0x11); // GT ret > 0
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Eip1271NonMagicTruthyAccept");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, Severity::Critical);
+    assert!(f[0].reason.contains("truthy_nonzero_returndata_accept"));
+}
+
+#[test]
+fn verifier_xor_inverted_polarity_flagged() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push_u256(U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))));
+    a.op(0x18); // XOR
+    a.op(0x15); // ISZERO true on match
+    a.jumpi("fail"); // inverted: rejects valid signatures
+    emit_verifier_return_accept(&mut a, "fail");
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Eip1271NonMagicTruthyAccept");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reason.contains("inverted_magic_polarity"));
+}
+
+#[test]
+fn verifier_dead_block_magic_decoy_does_not_hide_truthy_accept() {
+    let mut a = Asm::new();
+    emit_verifier_call_prefix(&mut a, 0xfa);
+    emit_success_size_guards(&mut a, "fail");
+    a.push1(0x40);
+    a.op(0x51);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_verifier_return_accept(&mut a, "fail");
+    // Unreachable block after the terminal revert with a clean-looking guard.
+    a.jumpdest("dead_decoy");
+    a.push1(0x40);
+    a.op(0x51);
+    a.push_u256(U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("dead_decoy");
+    emit_return_word(&mut a, U256::from_u64(1));
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Eip1271NonMagicTruthyAccept");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reason.contains("truthy_nonzero_returndata_accept"));
+}
+
+fn verifier_with_lock_prefix(lock: impl FnOnce(&mut Asm)) -> Vec<u8> {
+    let mut a = Asm::new();
+    lock(&mut a);
+    emit_verifier_call_prefix(&mut a, 0xf1);
+    emit_clean_magic_guards(&mut a, "fail", 0x40);
+    emit_verifier_return_accept(&mut a, "fail");
+    a.finish()
+}
+
+#[test]
+fn mutable_call_inverted_lock_branch_flagged() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x54); // SLOAD slot 0
+        a.push_label("body");
+        a.op(0x57); // JUMPI body when lock != 0 (inverted)
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x01);
+        a.push1(0x00);
+        a.op(0x55); // SSTORE slot 0 = 1
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    let f = report.findings_for("Eip1271MutableCallOrReentrancyRisk");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, Severity::High);
+}
+
+#[test]
+fn mutable_call_write_zero_lock_flagged() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x54);
+        a.op(0x15); // ISZERO: lock == 0
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push0();
+        a.push0();
+        a.op(0x55); // SSTORE slot 0 = 0 (never locks)
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert_eq!(
+        report
+            .findings_for("Eip1271MutableCallOrReentrancyRisk")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn mutable_call_vyper_two_three_lock_no_finding() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x54);
+        a.push1(0x02);
+        a.op(0x14); // EQ: lock == 2
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x03);
+        a.push1(0x00);
+        a.op(0x55); // SSTORE slot 0 = 3
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn mutable_call_oz_not_entered_lock_no_finding() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x54);
+        a.push1(0x02);
+        a.op(0x14); // EQ: lock == 2
+        a.op(0x15); // ISZERO: lock != 2
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x02);
+        a.push1(0x00);
+        a.op(0x55); // SSTORE slot 0 = 2
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn mutable_call_transient_lock_no_finding() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x5c); // TLOAD slot 0
+        a.op(0x15);
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x01);
+        a.push1(0x00);
+        a.op(0x5d); // TSTORE slot 0 = 1
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn mutable_call_transient_guard_with_persistent_sstore_flagged() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x5c); // TLOAD slot 0
+        a.op(0x15);
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x01);
+        a.push1(0x00);
+        a.op(0x55); // SSTORE persistent slot 0 (wrong namespace)
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert_eq!(
+        report
+            .findings_for("Eip1271MutableCallOrReentrancyRisk")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn mutable_call_same_value_eq_lock_write_flagged() {
+    let code = verifier_with_lock_prefix(|a| {
+        a.push1(0x00);
+        a.op(0x54);
+        a.push1(0x02);
+        a.op(0x14); // EQ: lock == 2
+        a.jumpi("body");
+        emit_revert(a);
+        a.jumpdest("body");
+        a.push1(0x02);
+        a.push1(0x00);
+        a.op(0x55); // SSTORE slot 0 = 2 (no state transition)
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    assert_eq!(
+        report
+            .findings_for("Eip1271MutableCallOrReentrancyRisk")
+            .len(),
+        1
+    );
+}
+
+fn magic_and_invalid_words() -> (U256, U256) {
+    (
+        U256::from_be_bytes(left_aligned_bytes(sel_bytes(SEL_1271))),
+        U256::from_be_bytes(left_aligned_bytes([0xff, 0xff, 0xff, 0xff])),
+    )
+}
+
+fn emit_mapping_storage_load(a: &mut Asm) {
+    // Stack contains Signer. Compute isOwner[signer] at mapping slot 3.
+    a.push0();
+    a.op(0x52); // MSTORE(0, signer)
+    a.push1(0x03);
+    a.push1(0x20);
+    a.op(0x52); // MSTORE(0x20, slot 3)
+    a.push1(0x40); // size
+    a.push0(); // offset
+    a.op(0x20); // SHA3
+    a.op(0x54); // SLOAD(mapping key) -> SignerStorage
+}
+
+#[test]
+fn wallet_isowner_mapping_clean_no_findings() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    let mut a = Asm::new();
+    wallet_dispatcher(&mut a, "fn");
+    a.jumpdest("fn");
+    emit_wallet_ecrecover_checked(&mut a, "fail");
+    emit_mapping_storage_load(&mut a);
+    a.op(0x15); // ISZERO: mapping == 0
+    a.jumpi("fail");
+    emit_return_word(&mut a, magic_word);
+    a.jumpdest("fail");
+    emit_return_word(&mut a, invalid_word);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn wallet_immutable_owner_push_sizes_clean() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    for size in 15usize..=20usize {
+        let mut a = Asm::new();
+        wallet_dispatcher(&mut a, "fn");
+        a.jumpdest("fn");
+        emit_wallet_ecrecover_checked(&mut a, "fail");
+        a.push_bytes(&vec![0x11u8; size]);
+        a.op(0x14); // EQ signer == owner
+        a.op(0x15);
+        a.jumpi("fail");
+        emit_return_word(&mut a, magic_word);
+        a.jumpdest("fail");
+        emit_return_word(&mut a, invalid_word);
+        let report = analyze_erc1271_bytecode(&a.finish());
+        assert!(
+            report.findings.is_empty(),
+            "push{size}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn wallet_xor_owner_check_clean_no_findings() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    let mut a = Asm::new();
+    wallet_dispatcher(&mut a, "fn");
+    a.jumpdest("fn");
+    emit_wallet_ecrecover_checked(&mut a, "fail");
+    a.push_bytes(&[0x22; 20]);
+    a.op(0x18); // XOR signer ^ owner (nonzero on mismatch)
+    a.jumpi("fail");
+    emit_return_word(&mut a, magic_word);
+    a.jumpdest("fail");
+    emit_return_word(&mut a, invalid_word);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn wallet_tstore_inside_view_flagged() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    let mut a = Asm::new();
+    wallet_dispatcher(&mut a, "fn");
+    a.jumpdest("fn");
+    emit_wallet_ecrecover_checked(&mut a, "fail");
+    a.push0();
+    a.op(0x54); // owner slot 0
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fail");
+    a.push1(0x01);
+    a.push1(0x00);
+    a.op(0x5d); // TSTORE in view isValidSignature
+    emit_return_word(&mut a, magic_word);
+    a.jumpdest("fail");
+    emit_return_word(&mut a, invalid_word);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Eip1271WalletMissingDomainOrStateBypass");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reason.contains("tstore_in_isvalid_signature"));
+    assert!(!f[0].reason.contains("missing_signer_owner_check"));
+}
+
+#[test]
+fn wallet_inverted_mapping_polarity_flagged() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    let mut a = Asm::new();
+    wallet_dispatcher(&mut a, "fn");
+    a.jumpdest("fn");
+    emit_wallet_ecrecover_checked(&mut a, "fail");
+    emit_mapping_storage_load(&mut a);
+    a.op(0x15); // ISZERO true when not owner
+    a.jumpi("magic_ok"); // inverted: accepts zero mapping as valid
+    a.jump("fail");
+    a.jumpdest("magic_ok");
+    emit_return_word(&mut a, magic_word);
+    a.jumpdest("fail");
+    emit_return_word(&mut a, invalid_word);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Eip1271WalletMissingDomainOrStateBypass");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reason.contains("missing_signer_owner_check"));
+}
+
+#[test]
+fn erc6492_missing_post_deploy_extcodesize_check_flagged() {
+    let code = erc6492_verifier_code(Erc6492Opts {
+        extcodesize_guard: ExtGuard::Proper,
+        factory_success: true,
+        post_wallet_opcode: 0xfa,
+        post_wallet_guards: true,
+    });
+    let report = analyze_erc1271_bytecode(&code);
+    let f = report.findings_for("Erc6492CounterfactualDeployUnsafeOrUnchecked");
+    assert_eq!(f.len(), 1);
+    assert!(
+        f[0].reason
+            .contains("missing_post_deploy_extcodesize_positive_check")
+    );
+}
+
+#[test]
+fn erc6492_inverted_post_deploy_extcodesize_guard_flagged() {
+    let code = erc6492_verifier_code_post(
+        Erc6492Opts {
+            extcodesize_guard: ExtGuard::Proper,
+            factory_success: true,
+            post_wallet_opcode: 0xfa,
+            post_wallet_guards: true,
+        },
+        PostExtGuard::Inverted,
+    );
+    let report = analyze_erc1271_bytecode(&code);
+    let f = report.findings_for("Erc6492CounterfactualDeployUnsafeOrUnchecked");
+    assert_eq!(f.len(), 1);
+    assert!(
+        f[0].reason
+            .contains("missing_post_deploy_extcodesize_positive_check")
+    );
+    assert!(
+        !f[0]
+            .reason
+            .contains("missing_post_deploy_staticcall_magic_check")
+    );
+}
+
+#[test]
+fn erc6492_proper_post_deploy_extcodesize_guard_zero_findings() {
+    let code = erc6492_verifier_code_ext(
+        Erc6492Opts {
+            extcodesize_guard: ExtGuard::Proper,
+            factory_success: true,
+            post_wallet_opcode: 0xfa,
+            post_wallet_guards: true,
+        },
+        true,
+    );
+    let report = analyze_erc1271_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc6492_inverted_factory_success_check_flagged() {
+    let mut a = Asm::new();
+    a.push_u256(U256::from_be_bytes(erc6492_magic_bytes()));
+    a.op(0x50);
+    a.op(0x33);
+    a.op(0x3b);
+    a.op(0x15);
+    a.jumpi("deploy");
+    emit_revert(&mut a);
+    a.jumpdest("deploy");
+    emit_magic_calldata(&mut a, 0xdead_beef);
+    emit_call(&mut a, 0xf1, &selector_slot(), 0x00, 0x44, 0x40, 0x20);
+    a.op(0x15); // ISZERO true on failure
+    a.jumpi("verify"); // inverted: proceeds to verify on failure
+    a.jump("deploy_fail");
+    a.jumpdest("deploy_fail");
+    emit_revert(&mut a);
+    a.jumpdest("verify");
+    a.op(0x33);
+    a.op(0x3b);
+    a.op(0x15);
+    a.jumpi("verify_fail");
+    emit_magic_calldata(&mut a, SEL_1271);
+    emit_call(&mut a, 0xfa, &selector_slot(), 0x00, 0x44, 0x40, 0x20);
+    emit_clean_magic_guards(&mut a, "verify_fail", 0x40);
+    emit_return_word(&mut a, U256::from_u64(1));
+    a.jumpdest("verify_fail");
+    emit_revert(&mut a);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    let f = report.findings_for("Erc6492CounterfactualDeployUnsafeOrUnchecked");
+    assert_eq!(f.len(), 1);
+    assert!(f[0].reason.contains("factory_call_success_unchecked"));
+}
+
+#[test]
+fn erc6492_reachable_magic_with_owner_query_call_not_flagged() {
+    let mut a = Asm::new();
+    a.push_u256(U256::from_be_bytes(erc6492_magic_bytes()));
+    a.op(0x50);
+    emit_magic_calldata(&mut a, SEL_OWNER);
+    emit_call(&mut a, 0xf1, &[0xbb; 20], 0x00, 0x04, 0x40, 0x20);
+    a.op(0x50);
+    emit_return_word(&mut a, U256::from_u64(1));
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn metadata_strip_cbor_float_item() {
+    let mut cbor = vec![0xa2, 0x65];
+    cbor.extend_from_slice(b"bzzr0");
+    cbor.push(0x44);
+    cbor.extend_from_slice(&[1, 2, 3, 4]);
+    cbor.push(0x61);
+    cbor.push(b'x');
+    cbor.extend_from_slice(&[0xf9, 0x3c, 0x00]); // half-precision float 1.0
+    let code = with_cbor_metadata(&[0x60, 0x01, 0x50, 0x00], &cbor);
+    let (exec, stripped) = strip_cbor_metadata(&code);
+    assert!(stripped);
+    assert_eq!(exec, &[0x60, 0x01, 0x50, 0x00]);
+}
+
+#[test]
+fn metadata_invalid_cbor_suffix_not_stripped() {
+    let mut code = vec![0x60, 0x01, 0x50, 0x00];
+    code.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    code.extend_from_slice(&4u16.to_be_bytes());
+    let (exec, stripped) = strip_cbor_metadata(&code);
+    assert!(!stripped);
+    assert_eq!(exec, &code[..]);
+}
+
+#[test]
+fn wallet_masked_signer_isowner_mapping_clean() {
+    let (magic_word, invalid_word) = magic_and_invalid_words();
+    let mut a = Asm::new();
+    wallet_dispatcher(&mut a, "fn");
+    a.jumpdest("fn");
+    emit_wallet_ecrecover_checked(&mut a, "fail");
+    let mut mask_bytes = [0u8; 32];
+    mask_bytes[12..].fill(0xff);
+    a.push_u256(U256::from_be_bytes(mask_bytes));
+    a.op(0x16); // AND address mask
+    emit_mapping_storage_load(&mut a);
+    a.op(0x15);
+    a.jumpi("fail");
+    emit_return_word(&mut a, magic_word);
+    a.jumpdest("fail");
+    emit_return_word(&mut a, invalid_word);
+    let report = analyze_erc1271_bytecode(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
