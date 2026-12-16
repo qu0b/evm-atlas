@@ -180,6 +180,30 @@ impl Word {
         (Word(out), carry != 0)
     }
 
+    /// Wrapping 256-bit multiplication (EVM `MUL` semantics).
+    fn mul(self, rhs: Self) -> Self {
+        let a = [self.0[3], self.0[2], self.0[1], self.0[0]];
+        let b = [rhs.0[3], rhs.0[2], rhs.0[1], rhs.0[0]];
+        let mut product = [0u64; 8];
+        for (i, &a_limb) in a.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &b_limb) in b.iter().enumerate() {
+                let idx = i + j;
+                let acc = a_limb as u128 * b_limb as u128 + product[idx] as u128 + carry;
+                product[idx] = acc as u64;
+                carry = acc >> 64;
+            }
+            let mut idx = i + 4;
+            while carry != 0 && idx < 8 {
+                let acc = product[idx] as u128 + carry;
+                product[idx] = acc as u64;
+                carry = acc >> 64;
+                idx += 1;
+            }
+        }
+        Word([product[3], product[2], product[1], product[0]])
+    }
+
     fn and(self, rhs: Self) -> Self {
         Word([
             self.0[0] & rhs.0[0],
@@ -410,13 +434,7 @@ fn make_mul(a: Expr, b: Expr) -> Expr {
         return Expr::Top;
     }
     if let (Expr::Const(x), Expr::Const(y)) = (&a, &b) {
-        if let Some(y64) = y.to_u64() {
-            let (prod, overflow) = x.mul_u64(y64);
-            if !overflow {
-                return Expr::Const(prod);
-            }
-        }
-        return Expr::Const(Word::ZERO);
+        return Expr::Const(x.mul(*y));
     }
     if a == Expr::Const(Word::ZERO) || b == Expr::Const(Word::ZERO) {
         return Expr::Const(Word::ZERO);
@@ -551,16 +569,22 @@ fn make_xor(a: Expr, b: Expr) -> Expr {
     }
 }
 
+fn signed_lt(a: Word, b: Word) -> bool {
+    let a_neg = (a.0[0] >> 63) != 0;
+    let b_neg = (b.0[0] >> 63) != 0;
+    if a_neg != b_neg { a_neg } else { a < b }
+}
+
 fn make_cmp(kind: u8, a: Expr, b: Expr) -> Expr {
     if a == Expr::Top || b == Expr::Top {
         return Expr::Top;
     }
     if let (Expr::Const(x), Expr::Const(y)) = (&a, &b) {
         let value = match kind {
-            0 => x < y,  // LT
-            1 => x > y,  // GT
-            2 => x > y,  // SLT on non-negative constants (high bit clear for small constants)
-            3 => x == y, // EQ
+            0 => x < y,             // LT
+            1 => x > y,             // GT
+            2 => signed_lt(*x, *y), // SLT
+            3 => x == y,            // EQ
             _ => false,
         };
         return Expr::Const(if value { Word::ONE } else { Word::ZERO });
@@ -835,9 +859,47 @@ fn calldatasize_minus_constant(expr: &Expr) -> Option<Word> {
     k.to_u64().map(Word::from_u64)
 }
 
+/// Recognize the `solc 0.8+` signed-remaining-calldata idiom:
+/// `SLT(SUB(CALLDATASIZE, ptr), k) == 0` (the non-reverting branch) implies
+/// `CALLDATASIZE >= ptr + k`, provided both `ptr` and `k` are proven bounded below 2^255 so
+/// the modular subtraction cannot wrap into a passing negative/positive pair.
+fn signed_remaining_lower_bound(facts: &Facts, atom: &Atom) -> Option<Expr> {
+    if atom.op != CmpOp::Eq || atom.rhs != Expr::Const(Word::ZERO) {
+        return None;
+    }
+    let Expr::Slt(lhs, rhs) = &atom.lhs else {
+        return None;
+    };
+    let Expr::Sub(minuend, ptr) = &**lhs else {
+        return None;
+    };
+    if **minuend != Expr::CalldataSize {
+        return None;
+    }
+    let max_signed = Word::MAX.shr(1);
+    let ptr_bound = const_upper_bound(facts, ptr)?;
+    if ptr_bound > max_signed {
+        return None;
+    }
+    let rhs_bound = const_upper_bound(facts, rhs)?;
+    if rhs_bound > max_signed {
+        return None;
+    }
+    let sum = make_add((**ptr).clone(), (**rhs).clone());
+    let sum_bound = const_upper_bound(facts, &sum)?;
+    if sum_bound > max_signed {
+        return None;
+    }
+    Some(sum)
+}
+
 fn calldata_lower_bounds(facts: &Facts) -> Vec<Expr> {
     let mut bounds = Vec::new();
     for atom in &facts.atoms {
+        if let Some(bound) = signed_remaining_lower_bound(facts, atom) {
+            bounds.push(bound);
+            continue;
+        }
         let lhs_cds = atom.lhs == Expr::CalldataSize;
         let rhs_cds = atom.rhs == Expr::CalldataSize;
         if lhs_cds {
@@ -1758,19 +1820,14 @@ fn check_bool_sink(
     pc: usize,
     findings: &mut Vec<AbiDecoderFinding>,
 ) {
-    let raw_bool = match &cond.expr {
-        Expr::HeadLoad { .. } => Some(&cond.expr),
-        Expr::IsZero(inner) if matches!(**inner, Expr::HeadLoad { .. }) => Some(&cond.expr),
-        _ => None,
-    };
-    let Some(expr) = raw_bool else {
+    // An `ISZERO(raw_word)` condition is a valid zero test for any ABI scalar (`uint256`,
+    // `bytes32`, ...), not evidence of a dirty `bool` decode. Only a raw head word used directly
+    // as a JUMPI condition is treated as an unmasked boolean.
+    let Expr::HeadLoad { .. } = &cond.expr else {
         return;
     };
-    let inner = match expr {
-        Expr::IsZero(inner) => &**inner,
-        other => other,
-    };
-    if !facts_validate_bool(&state.facts, inner) {
+    let expr = &cond.expr;
+    if !facts_validate_bool(&state.facts, expr) {
         findings.push(make_finding(
             AbiDecoderFindingKind::DirtyAbiScalarDecode,
             Severity::Medium,
@@ -1817,11 +1874,15 @@ struct DynamicSlice {
 struct AbiLayoutReport {
     slices: Vec<DynamicSlice>,
     overlapping: bool,
+    head_aliasing: bool,
+    misaligned: bool,
     out_of_bounds: bool,
 }
 
 fn pad_to_word(len: usize) -> usize {
-    len.div_ceil(32) * 32
+    len.checked_add(31)
+        .map(|rounded| (rounded / 32) * 32)
+        .unwrap_or(len)
 }
 
 fn encode_u256_word(value: usize) -> [u8; 32] {
@@ -1829,6 +1890,20 @@ fn encode_u256_word(value: usize) -> [u8; 32] {
     let bytes = (value as u64).to_be_bytes();
     out[24..32].copy_from_slice(&bytes);
     out
+}
+
+/// Parse a full 32-byte ABI word into a host `usize`, rejecting any value that does not fit.
+fn word_to_usize(word: &[u8]) -> Option<usize> {
+    if word.len() != 32 {
+        return None;
+    }
+    // Never truncate high-order bytes into a small host offset/length.
+    if word[..24].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&word[24..32]);
+    usize::try_from(u64::from_be_bytes(raw)).ok()
 }
 
 fn encode_dynamic_tail(data: &[u8]) -> Vec<u8> {
@@ -1859,46 +1934,70 @@ fn build_two_bytes_calldata(selector: [u8; 4], a: &[u8], b: &[u8], alias_heads: 
     out
 }
 
+fn build_raw_two_bytes_calldata(
+    selector: [u8; 4],
+    head0: [u8; 32],
+    head1: [u8; 32],
+    extra: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&selector);
+    out.extend_from_slice(&head0);
+    out.extend_from_slice(&head1);
+    out.extend_from_slice(extra);
+    out
+}
+
 /// Offline verifier for two dynamic `bytes` parameters: checks tail bounds and detects
 /// overlapping slices caused by crafted duplicate/alias head pointers.
 fn validate_two_bytes_layout(calldata: &[u8]) -> AbiLayoutReport {
-    let mut slices = Vec::new();
-    let mut out_of_bounds = false;
-    if calldata.len() < 4 || (calldata.len() - 4) < 64 {
-        return AbiLayoutReport {
-            slices,
-            overlapping: false,
-            out_of_bounds: true,
-        };
+    const HEAD_BYTES: usize = 2 * 32;
+    let mut report = AbiLayoutReport {
+        slices: Vec::new(),
+        overlapping: false,
+        head_aliasing: false,
+        misaligned: false,
+        out_of_bounds: false,
+    };
+    if calldata.len() < 4 || (calldata.len() - 4) < HEAD_BYTES {
+        report.out_of_bounds = true;
+        return report;
     }
     let args = &calldata[4..];
     for head_index in 0..2usize {
         let word_start = head_index * 32;
-        let mut off_bytes = [0u8; 8];
-        off_bytes.copy_from_slice(&args[word_start + 24..word_start + 32]);
-        let tail_offset = usize::try_from(u64::from_be_bytes(off_bytes)).unwrap_or(usize::MAX);
-        let length_pos = tail_offset.saturating_add(32);
+        let Some(tail_offset) = word_to_usize(&args[word_start..word_start + 32]) else {
+            report.out_of_bounds = true;
+            continue;
+        };
+        if tail_offset < HEAD_BYTES {
+            report.head_aliasing = true;
+        }
+        if !tail_offset.is_multiple_of(32) {
+            report.misaligned = true;
+        }
+        let Some(length_pos) = tail_offset.checked_add(32) else {
+            report.out_of_bounds = true;
+            continue;
+        };
+        // Need the entire 32-byte length word plus the declared data to fit in calldata args.
         if length_pos > args.len() {
-            out_of_bounds = true;
+            report.out_of_bounds = true;
             continue;
         }
-        // Enforce the same overflow-safe upper-bound reasoning a checked decoder needs.
-        if tail_offset > usize::MAX / 2 || length_pos > args.len() {
-            out_of_bounds = true;
+        let Some(len) = word_to_usize(&args[tail_offset..length_pos]) else {
+            report.out_of_bounds = true;
             continue;
-        }
-        let mut len_bytes = [0u8; 8];
-        len_bytes.copy_from_slice(&args[tail_offset + 24..tail_offset + 32]);
-        let len = usize::try_from(u64::from_be_bytes(len_bytes)).unwrap_or(usize::MAX);
+        };
         let data_start = length_pos;
         let data_end = match data_start.checked_add(len) {
             Some(end) if end <= args.len() => end,
             _ => {
-                out_of_bounds = true;
+                report.out_of_bounds = true;
                 continue;
             }
         };
-        slices.push(DynamicSlice {
+        report.slices.push(DynamicSlice {
             head_index,
             tail_offset,
             data_start,
@@ -1907,24 +2006,20 @@ fn validate_two_bytes_layout(calldata: &[u8]) -> AbiLayoutReport {
         });
     }
 
-    let mut overlapping = false;
-    for i in 0..slices.len() {
-        for j in i + 1..slices.len() {
-            let a = &slices[i];
-            let b = &slices[j];
+    for i in 0..report.slices.len() {
+        for j in i + 1..report.slices.len() {
+            let a = &report.slices[i];
+            let b = &report.slices[j];
+            // A dynamic tail occupies `[tail_offset, data_end)` including its length word.
             if a.tail_offset == b.tail_offset
-                || (a.data_start < b.data_end && b.data_start < a.data_end)
+                || (a.tail_offset < b.data_end && b.tail_offset < a.data_end)
             {
-                overlapping = true;
+                report.overlapping = true;
             }
         }
     }
 
-    AbiLayoutReport {
-        slices,
-        overlapping,
-        out_of_bounds,
-    }
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,6 +2279,87 @@ fn emit_two_dynamic_bytes_decoder(distinctness: Option<bool>) -> Vec<u8> {
             .op(0x01)
             .push1(0x00)
             .op(0x37);
+    }
+    asm.op(0x00);
+    emit_revert_block(&mut asm);
+    asm.finish()
+}
+
+/// Emit `if SLT(SUB(CALLDATASIZE, ptr), min_remaining) revert`, where `ptr = mem[tail_mem] + 32`.
+fn emit_slt_remaining_guard(asm: &mut Asm, tail_mem: u8, min_remaining: u8, inverted: bool) {
+    asm.push1(min_remaining)
+        .push1(tail_mem)
+        .op(0x51)
+        .push1(0x20)
+        .op(0x01)
+        .op(0x36)
+        .op(0x03) // SUB(CALLDATASIZE, ptr)
+        .op(0x12); // SLT(diff, min_remaining)
+    if inverted {
+        asm.op(0x15);
+    }
+    asm.push_label("revert").op(0x57);
+}
+
+/// `solc 0.8+` style dynamic bytes decoder combining the `u64::MAX` head-offset cap,
+/// `SLT(SUB(CALLDATASIZE, ptr), 0x20)` remaining-calldata check, and `GT(end, CALLDATASIZE)`.
+fn emit_solidity_08_slt_checked_bytes_decoder() -> Vec<u8> {
+    let mut asm = Asm::default();
+    asm.push1(0x04).op(0x35);
+    emit_cap_guard(&mut asm, MAX_ABI_OFFSET_CAP, false);
+    asm.push1(0x04).op(0x01).push1(0x00).op(0x52); // tail
+    emit_slt_remaining_guard(&mut asm, 0x00, 0x20, false);
+
+    asm.push1(0x00).op(0x51).op(0x35); // len = calldataload(tail)
+    emit_cap_guard(&mut asm, MAX_ABI_OFFSET_CAP, false);
+    asm.push1(0x20).op(0x52); // mem[32] = len
+
+    // if GT(end, CALLDATASIZE) revert, with end = tail + 32 + len.
+    asm.op(0x36);
+    asm.push1(0x00)
+        .op(0x51)
+        .push1(0x20)
+        .op(0x01)
+        .push1(0x20)
+        .op(0x51)
+        .op(0x01)
+        .op(0x11)
+        .push_label("revert")
+        .op(0x57);
+
+    asm.push1(0x20)
+        .op(0x51)
+        .push1(0x00)
+        .op(0x51)
+        .push1(0x20)
+        .op(0x01)
+        .push1(0x00)
+        .op(0x37)
+        .op(0x00);
+    emit_revert_block(&mut asm);
+    asm.finish()
+}
+
+/// Dynamic-origin copy of a fixed 32-byte slice from `tail + 32`, guarded solely by the
+/// `SLT(SUB(CALLDATASIZE, ptr), 0x20)` remaining-calldata idiom when placed before the copy.
+fn emit_slt_fixed_slice_decoder(inverted: bool, guard_before_copy: bool) -> Vec<u8> {
+    let mut asm = Asm::default();
+    asm.push1(0x04).op(0x35);
+    emit_cap_guard(&mut asm, MAX_ABI_OFFSET_CAP, false);
+    asm.push1(0x04).op(0x01).push1(0x00).op(0x52); // tail
+
+    if guard_before_copy {
+        emit_slt_remaining_guard(&mut asm, 0x00, 0x20, inverted);
+    }
+    asm.push1(0x20) // size = 32
+        .push1(0x00)
+        .op(0x51)
+        .push1(0x20)
+        .op(0x01)
+        .push1(0x00)
+        .op(0x37);
+    if !guard_before_copy {
+        emit_slt_remaining_guard(&mut asm, 0x00, 0x20, inverted);
     }
     asm.op(0x00);
     emit_revert_block(&mut asm);
@@ -2942,4 +3118,383 @@ fn clean_dynamic_bytes_with_strict_address_scalar_has_zero_findings() {
     emit_revert_block(&mut asm);
     let report = report_for(&asm.finish());
     assert_no_findings(&report, "clean (address,bytes) decoder");
+}
+
+// ---------------------------------------------------------------------------
+// Red-team hardening regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clean_solidity_08_slt_sub_calldatasize_decoder_has_zero_findings() {
+    let code = emit_solidity_08_slt_checked_bytes_decoder();
+    let report = report_for(&code);
+    assert_no_findings(&report, "solc 0.8 SLT + GT checked bytes decoder");
+}
+
+#[test]
+fn slt_sub_calldatasize_guard_alone_proves_fixed_slice_bounds() {
+    let code = emit_slt_fixed_slice_decoder(false, true);
+    let report = report_for(&code);
+    assert_no_findings(&report, "SLT remaining-calldata guard");
+}
+
+#[test]
+fn inverted_slt_remaining_guard_still_flags_missing_bounds() {
+    let code = emit_slt_fixed_slice_decoder(true, true);
+    let report = report_for(&code);
+    assert!(
+        count_kind(
+            &report,
+            AbiDecoderFindingKind::MissingCalldataTailBoundsCheck
+        ) >= 1,
+        "inverted SLT guard must still flag missing bounds: {report:?}"
+    );
+}
+
+#[test]
+fn non_dominating_bounds_guard_after_calldatacopy_still_flags() {
+    let code = emit_slt_fixed_slice_decoder(false, false);
+    let report = report_for(&code);
+    assert!(
+        count_kind(
+            &report,
+            AbiDecoderFindingKind::MissingCalldataTailBoundsCheck
+        ) >= 1,
+        "bounds guard placed after CALLDATACOPY must not dominate it: {report:?}"
+    );
+}
+
+#[test]
+fn transparent_proxy_calldatacopy_all_calldata_has_zero_findings() {
+    let mut asm = Asm::default();
+    // CALLDATACOPY(dest=0, src=0, size=CALLDATASIZE)
+    asm.op(0x36).push1(0x00).push1(0x00).op(0x37);
+    // DELEGATECALL(gas, impl, 0, CALLDATASIZE, 0, 0)
+    asm.push1(0x00)
+        .push1(0x00)
+        .op(0x36)
+        .push1(0x00)
+        .push1(0x22)
+        .op(0x5a)
+        .op(0xf4)
+        .op(0x50)
+        .op(0x00);
+    let report = report_for(&asm.finish());
+    assert_no_findings(&report, "transparent proxy fallback forwarder");
+}
+
+#[test]
+fn single_dynamic_bytes_parameter_has_zero_aliasing_findings() {
+    let code = emit_dynamic_bytes_decoder(0, true, false, BoundsMode::Checked);
+    let report = report_for(&code);
+    assert_eq!(
+        count_kind(
+            &report,
+            AbiDecoderFindingKind::OverlappingDynamicSliceAliasing
+        ),
+        0,
+        "single dynamic parameter must not trigger aliasing: {report:?}"
+    );
+}
+
+#[test]
+fn uint256_and_bytes32_params_do_not_false_positive_dirty_scalar() {
+    let mut asm = Asm::default();
+    // uint256 zero test: ISZERO(calldataload(4)) is a valid value comparison, not a dirty bool.
+    asm.push1(0x04)
+        .op(0x35)
+        .op(0x15)
+        .push_label("cont")
+        .op(0x57);
+    asm.label("cont").op(0x5b);
+    // Return (uint256 x ^ bytes32 y).
+    asm.push1(0x24)
+        .op(0x35)
+        .push1(0x04)
+        .op(0x35)
+        .op(0x18)
+        .push1(0x00)
+        .op(0x52)
+        .push1(0x20)
+        .push1(0x00)
+        .op(0xf3);
+    let report = report_for(&asm.finish());
+    assert_eq!(
+        count_kind(&report, AbiDecoderFindingKind::DirtyAbiScalarDecode),
+        0,
+        "uint256/bytes32 parameters must not flag dirty scalar: {report:?}"
+    );
+}
+
+#[test]
+fn strict_address_eq_and_mask_guard_has_zero_dirty_scalar() {
+    let mut asm = Asm::default();
+    // if ISZERO(EQ(x, AND(x, (1<<160)-1))) revert
+    asm.push1(0x04)
+        .op(0x35)
+        .op(0x80)
+        .push_bytes(&[0xffu8; 20])
+        .op(0x16)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    emit_call_with_address_expr(&mut asm, |asm| {
+        asm.push1(0x04).op(0x35);
+    });
+    emit_revert_block(&mut asm);
+    let report = report_for(&asm.finish());
+    assert_eq!(
+        count_kind(&report, AbiDecoderFindingKind::DirtyAbiScalarDecode),
+        0,
+        "strict EQ(x, AND(x, mask)) address guard must be clean: {report:?}"
+    );
+}
+
+#[test]
+fn strict_bool_eq_boolize_guard_has_zero_dirty_scalar() {
+    let mut asm = Asm::default();
+    // if ISZERO(EQ(x, ISZERO(ISZERO(x)))) revert
+    asm.push1(0x04)
+        .op(0x35)
+        .op(0x80)
+        .op(0x15)
+        .op(0x15)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    asm.push1(0x04).op(0x35).push_label("ok").op(0x57).op(0x00);
+    asm.label("ok").op(0x5b).op(0x00);
+    emit_revert_block(&mut asm);
+    let report = report_for(&asm.finish());
+    assert_eq!(
+        count_kind(&report, AbiDecoderFindingKind::DirtyAbiScalarDecode),
+        0,
+        "strict EQ(x, ISZERO(ISZERO(x))) bool guard must be clean: {report:?}"
+    );
+}
+
+#[test]
+fn non_dominating_address_mask_after_call_still_flags_dirty_scalar() {
+    let mut asm = Asm::default();
+    emit_call_with_address_expr(&mut asm, |asm| {
+        asm.push1(0x04).op(0x35);
+    });
+    // Validation performed only after the sink.
+    asm.push1(0x04)
+        .op(0x35)
+        .op(0x80)
+        .push_bytes(&[0xffu8; 20])
+        .op(0x16)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57)
+        .op(0x00);
+    emit_revert_block(&mut asm);
+    let report = report_for(&asm.finish());
+    assert!(
+        count_kind(&report, AbiDecoderFindingKind::DirtyAbiScalarDecode) >= 1,
+        "mask after CALL must not clear earlier dirty address sink: {report:?}"
+    );
+}
+
+#[test]
+fn non_dominating_narrow_mask_after_sstore_still_flags_dirty_scalar() {
+    let mut asm = Asm::default();
+    asm.push1(0x04).op(0x35).push1(0x00).op(0x55);
+    // Validation performed only after SSTORE.
+    asm.push1(0x04)
+        .op(0x35)
+        .op(0x80)
+        .push_bytes(&[0xffu8])
+        .op(0x16)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57)
+        .op(0x00);
+    emit_revert_block(&mut asm);
+    let report = report_for(&asm.finish());
+    assert!(
+        count_kind(&report, AbiDecoderFindingKind::DirtyAbiScalarDecode) >= 1,
+        "mask after SSTORE must not clear earlier dirty narrow scalar store: {report:?}"
+    );
+}
+
+#[test]
+fn u256_max_minus_31_head_offset_is_rejected_without_wrapping() {
+    let mut huge = [0xffu8; 32];
+    huge[31] = 0xe0; // U256::MAX - 31
+    let payload = build_raw_two_bytes_calldata(
+        [0xaa, 0xbb, 0xcc, 0xdd],
+        huge,
+        encode_u256_word(64),
+        &[0u8; 32],
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.out_of_bounds);
+    assert!(!layout.head_aliasing);
+    assert!(!layout.misaligned);
+    assert_eq!(layout.slices.len(), 1);
+    assert_eq!(layout.slices[0].head_index, 1);
+}
+
+#[test]
+fn usize_max_minus_31_head_offset_is_out_of_bounds() {
+    let huge = encode_u256_word(usize::MAX - 31);
+    let payload = build_raw_two_bytes_calldata([0x01, 0x02, 0x03, 0x04], huge, huge, &[0u8; 64]);
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+}
+
+#[test]
+fn high_bytes_nonzero_head_offset_is_not_truncated() {
+    let mut bad_head = [0u8; 32];
+    bad_head[0] = 1;
+    bad_head[31] = 64; // low 64 bits look like a valid offset of 64
+    let payload = build_raw_two_bytes_calldata(
+        [0x10, 0x20, 0x30, 0x40],
+        bad_head,
+        encode_u256_word(64),
+        &[0u8; 32],
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.out_of_bounds);
+    assert_eq!(layout.slices.len(), 1);
+    assert_eq!(layout.slices[0].head_index, 1);
+}
+
+#[test]
+fn high_bytes_nonzero_length_word_is_rejected_without_truncation() {
+    let mut bad_len = [0u8; 32];
+    bad_len[0] = 1;
+    bad_len[31] = 1; // low 64 bits look like a valid length of 1
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&bad_len);
+    extra.extend_from_slice(&[0u8; 32]);
+    let payload = build_raw_two_bytes_calldata(
+        [0xaa, 0xbb, 0xcc, 0xdd],
+        encode_u256_word(64),
+        encode_u256_word(64),
+        &extra,
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+    assert!(!layout.overlapping);
+}
+
+#[test]
+fn u256_max_length_word_is_out_of_bounds() {
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&[0xffu8; 32]);
+    extra.extend_from_slice(&[0u8; 32]);
+    let payload = build_raw_two_bytes_calldata(
+        [0xaa, 0xbb, 0xcc, 0xdd],
+        encode_u256_word(64),
+        encode_u256_word(64),
+        &extra,
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+}
+
+#[test]
+fn head_aliasing_offset_inside_head_words_is_classified() {
+    // Head slot 0 points at offset 0 (inside the 64-byte head region); slot 1 is canonical.
+    let payload = build_raw_two_bytes_calldata(
+        [0xde, 0xad, 0xbe, 0xef],
+        encode_u256_word(0),
+        encode_u256_word(64),
+        &[0u8; 32],
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.head_aliasing);
+    assert!(!layout.misaligned);
+    assert!(!layout.out_of_bounds);
+    assert!(!layout.overlapping);
+    assert_eq!(layout.slices.len(), 2);
+}
+
+#[test]
+fn non_word_aligned_dynamic_offsets_are_classified() {
+    // 0x41 is outside the head region but not 32-byte aligned.
+    let payload = build_raw_two_bytes_calldata(
+        [0x01, 0x23, 0x45, 0x67],
+        encode_u256_word(0x41),
+        encode_u256_word(0x80),
+        &[0u8; 96],
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.misaligned);
+    assert!(!layout.head_aliasing);
+    assert!(!layout.out_of_bounds);
+    assert!(!layout.overlapping);
+    assert_eq!(layout.slices.len(), 2);
+
+    // 0x21 is both misaligned and inside the head region.
+    let payload = build_raw_two_bytes_calldata(
+        [0x01, 0x23, 0x45, 0x67],
+        encode_u256_word(0x21),
+        encode_u256_word(0x80),
+        &[0u8; 96],
+    );
+    let layout = validate_two_bytes_layout(&payload);
+    assert!(layout.misaligned);
+    assert!(layout.head_aliasing);
+}
+
+#[test]
+fn truncated_length_word_and_data_tail_are_out_of_bounds() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    payload.extend_from_slice(&encode_u256_word(64));
+    payload.extend_from_slice(&encode_u256_word(64));
+    payload.extend_from_slice(&encode_u256_word(5));
+    payload.extend_from_slice(b"abcde");
+
+    let full = validate_two_bytes_layout(&payload);
+    assert!(!full.out_of_bounds);
+    assert!(!full.head_aliasing);
+    assert!(!full.misaligned);
+    assert_eq!(full.slices.len(), 2);
+
+    let mut cut_length_word = payload.clone();
+    cut_length_word.truncate(4 + 64 + 31);
+    let layout = validate_two_bytes_layout(&cut_length_word);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+
+    let mut cut_data = payload.clone();
+    cut_data.truncate(payload.len() - 1);
+    let layout = validate_two_bytes_layout(&cut_data);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+
+    let mut cut_head = payload.clone();
+    cut_head.truncate(4 + 63);
+    let layout = validate_two_bytes_layout(&cut_head);
+    assert!(layout.out_of_bounds);
+    assert!(layout.slices.is_empty());
+}
+
+#[test]
+fn unreachable_data_bytes_with_dynamic_copy_are_not_analyzed() {
+    let mut asm = Asm::default();
+    asm.push1(0x00).push1(0x00).op(0xf3); // RETURN(0, 0)
+    // Data-section bytes that decode as a vulnerable dynamic copy.
+    asm.push1(0x04)
+        .op(0x35)
+        .push1(0x04)
+        .op(0x01)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x37)
+        .op(0x00);
+    let report = report_for(&asm.finish());
+    assert_no_findings(&report, "data after RETURN is unreachable");
 }
