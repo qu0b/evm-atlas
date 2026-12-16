@@ -206,7 +206,7 @@ impl InternalCallGraph {
             nodes.push((
                 GraphNode::PublicSelector(entry.selector.clone()),
                 format!(
-                    "PublicSelector({})\\nentry=0x{:04x}",
+                    "PublicSelector({})\nentry=0x{:04x}",
                     entry.selector, entry.entry_pc
                 ),
             ));
@@ -219,7 +219,7 @@ impl InternalCallGraph {
             nodes.push((
                 GraphNode::InternalFn(func.entry_pc),
                 format!(
-                    "InternalFn(0x{:04x})\\nrole={:?}\\nin={} out={}\\ndepth={}\\nfan_in={}",
+                    "InternalFn(0x{:04x})\nrole={:?}\nin={} out={}\ndepth={}\nfan_in={}",
                     func.entry_pc, func.role, func.in_args, func.out_vals, depth, func.fan_in
                 ),
             ));
@@ -228,7 +228,7 @@ impl InternalCallGraph {
         for (node, label) in &nodes {
             out.push_str(&format!(
                 "  \"{}\" [label=\"{}\"];\n",
-                node_id(node),
+                escape_dot(&node_id(node)),
                 escape_dot(label)
             ));
         }
@@ -245,8 +245,8 @@ impl InternalCallGraph {
             }
             out.push_str(&format!(
                 "  \"{}\" -> \"{}\" [label=\"{}\"];\n",
-                node_id(&edge.from),
-                node_id(&edge.to),
+                escape_dot(&node_id(&edge.from)),
+                escape_dot(&node_id(&edge.to)),
                 escape_dot(&label_parts.join(" "))
             ));
         }
@@ -268,9 +268,19 @@ fn node_id(node: &GraphNode) -> String {
 }
 
 fn escape_dot(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -297,6 +307,7 @@ enum BlockAction {
 #[derive(Debug, Clone)]
 struct Header {
     site_pc: usize,
+    ret_push_pc: usize,
     ret_pc: usize,
     callee_pc: usize,
     matched_return_pcs: Vec<usize>,
@@ -381,7 +392,7 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
             let Some(last) = b_insns.last() else {
                 continue;
             };
-            if last.opcode.byte == 0x56 && blk.has_dynamic_jump {
+            if last.opcode.byte == 0x56 {
                 returns.push((block_pc, last.pc));
             }
         }
@@ -408,28 +419,77 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         if return_sites.is_empty() {
             continue;
         }
+        let mut all_return_pcs: Vec<usize> =
+            return_sites.iter().map(|&(_, jump_pc)| jump_pc).collect();
+        all_return_pcs.sort_unstable();
+        all_return_pcs.dedup();
         let mut best: Option<(usize, Header)> = None;
+        let mut fallback: Option<(usize, Header)> = None;
         for &(push_pc, ret_pc) in &site.ret_candidates {
             let matched = match_returns(&return_sites, ret_pc, &cfa, &cfg);
-            if matched.is_empty() {
-                continue;
-            }
-            let replace = match &best {
-                None => true,
-                Some((best_push, _)) => push_pc < *best_push,
-            };
-            if replace {
-                best = Some((
-                    push_pc,
-                    Header {
-                        site_pc: site.site_pc,
-                        ret_pc,
-                        callee_pc: site.target_pc,
-                        matched_return_pcs: matched,
-                    },
-                ));
+            if !matched.confirmed.is_empty() {
+                let replace = match &best {
+                    None => true,
+                    Some((best_push, _)) => push_pc < *best_push,
+                };
+                if replace {
+                    best = Some((
+                        push_pc,
+                        Header {
+                            site_pc: site.site_pc,
+                            ret_push_pc: push_pc,
+                            ret_pc,
+                            callee_pc: site.target_pc,
+                            matched_return_pcs: matched.confirmed,
+                        },
+                    ));
+                }
+            } else if !matched.unresolved.is_empty() || matched.resolved_sites > 0 {
+                let replace = match &fallback {
+                    None => true,
+                    Some((best_push, _)) => push_pc < *best_push,
+                };
+                if replace {
+                    fallback = Some((
+                        push_pc,
+                        Header {
+                            site_pc: site.site_pc,
+                            ret_push_pc: push_pc,
+                            ret_pc,
+                            callee_pc: site.target_pc,
+                            matched_return_pcs: all_return_pcs.clone(),
+                        },
+                    ));
+                }
             }
         }
+        // RC-CFA aggregates dynamic targets per return block and bounds per-context visits, so a
+        // deep call graph can leave one caller's continuation unresolved even when other callers
+        // resolved. Structural fallback is therefore only trusted when the block has exactly one
+        // valid JUMPDEST PUSH candidate. With multiple candidates (e.g. an integer argument that
+        // happens to equal a JUMPDEST offset alongside a real continuation), an unconfirmed
+        // candidate must not be picked as the return continuation.
+        let best = if best.is_some() {
+            best
+        } else if site.ret_candidates.len() == 1 {
+            match fallback {
+                Some((push_pc, _))
+                    if candidate_returns_via_jump(
+                        site.block_pc,
+                        push_pc,
+                        site.target_pc,
+                        &tentative_actions,
+                        &insns,
+                        &cfg,
+                    ) == ReturnVerification::No =>
+                {
+                    None
+                }
+                other => other,
+            }
+        } else {
+            None
+        };
         let Some((_, mut header)) = best else {
             continue;
         };
@@ -446,9 +506,13 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         headers.push(header);
     }
 
-    // Pass 2: classify tail-calls to noreturn revert helpers and known internal functions.
+    // Pass 2: classify tail-calls to noreturn revert helpers, known internal functions, and
+    // previously undiscovered returning subroutines. A tail call is an unconditional static
+    // `PUSH <target>; JUMP` that forwards the caller's continuation frame to `target`.
     let mut tail_calls: Vec<TailCallSite> = Vec::new();
     let mut all_tail_actions: BTreeMap<usize, BlockAction> = BTreeMap::new();
+    let mut actions_for_discovery = call_block_actions.clone();
+    let continuations: BTreeSet<usize> = headers.iter().map(|h| h.ret_pc).collect();
     for site in &raw_sites {
         if call_block_actions.contains_key(&site.block_pc) {
             continue;
@@ -457,27 +521,36 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         if selector_entry_pcs.contains(&target) {
             continue;
         }
-        if target_is_noreturn_revert(target, &insns, &cfg) {
-            tail_calls.push(TailCallSite {
-                site_pc: site.site_pc,
-                caller_block_pc: site.block_pc,
-                target_pc: target,
-                kind: TailCallKind::RevertHelper,
-                noreturn: true,
-            });
-            all_tail_actions.insert(site.block_pc, BlockAction::Tail { target_pc: target });
-            internal_entries.insert(target);
+        let classified = if target_is_noreturn_revert(target, &insns, &cfg) {
+            Some((TailCallKind::RevertHelper, true))
         } else if internal_entries.contains(&target) {
             // A tail-call to an already recovered returning internal function shares the caller's
             // continuation implicitly; it never has a local `PUSH <ret_pc>` pair.
+            Some((TailCallKind::TailCall, false))
+        } else if looks_like_returning_subroutine(
+            target,
+            &insns,
+            &cfg,
+            &actions_for_discovery,
+            &selector_entry_pcs,
+            &continuations,
+        ) {
+            Some((TailCallKind::TailCall, false))
+        } else {
+            None
+        };
+        if let Some((kind, noreturn)) = classified {
             tail_calls.push(TailCallSite {
                 site_pc: site.site_pc,
                 caller_block_pc: site.block_pc,
                 target_pc: target,
-                kind: TailCallKind::TailCall,
-                noreturn: false,
+                kind,
+                noreturn,
             });
-            all_tail_actions.insert(site.block_pc, BlockAction::Tail { target_pc: target });
+            let action = BlockAction::Tail { target_pc: target };
+            all_tail_actions.insert(site.block_pc, action);
+            actions_for_discovery.insert(site.block_pc, action);
+            internal_entries.insert(target);
         }
     }
 
@@ -532,16 +605,7 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         };
         let b_insns = &insns[blk.insn_start..blk.insn_end];
         let callee_push_idx = b_insns.len().saturating_sub(2);
-        let ret_push_pc = b_insns
-            .iter()
-            .take(callee_push_idx)
-            .find(|i| {
-                i.opcode.is_push()
-                    && i.imm_as_u64().and_then(|v| usize::try_from(v).ok()) == Some(header.ret_pc)
-            })
-            .map(|i| i.pc)
-            .unwrap_or(usize::MAX);
-        let in_args = estimate_in_args(b_insns, ret_push_pc, callee_push_idx);
+        let in_args = estimate_in_args(b_insns, header.ret_push_pc, callee_push_idx);
         call_sites.push(InternalCallSite {
             site_pc: header.site_pc,
             caller_block_pc: blk.start_pc,
@@ -552,14 +616,55 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         });
     }
 
-    let mut fn_in_args: BTreeMap<usize, usize> = BTreeMap::new();
+    // Map each tail-call target to the internal functions whose body contains its call site, so
+    // frame arity/outputs can be forwarded across tail calls (A -> B -> A's caller).
+    let mut tail_callers: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for tail in &tail_calls {
+        for (&entry_pc, body) in &internal_bodies {
+            if entry_pc != tail.target_pc && body.contains(&tail.caller_block_pc) {
+                tail_callers
+                    .entry(tail.target_pc)
+                    .or_default()
+                    .insert(entry_pc);
+            }
+        }
+    }
+
+    let mut direct_in_args: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &entry_pc in &internal_entries_sorted {
         let vals: Vec<usize> = call_sites
             .iter()
             .filter(|c| c.callee_pc == entry_pc)
             .map(|c| c.in_args)
             .collect();
+        direct_in_args.insert(entry_pc, vals);
+    }
+    let mut fn_in_args: BTreeMap<usize, usize> = BTreeMap::new();
+    for &entry_pc in &internal_entries_sorted {
+        let vals = direct_in_args.get(&entry_pc).cloned().unwrap_or_default();
         fn_in_args.insert(entry_pc, mode_usize(&vals));
+    }
+    let propagate_rounds = internal_entries_sorted.len().clamp(1, 256);
+    for _ in 0..propagate_rounds {
+        let mut changed = false;
+        for &entry_pc in &internal_entries_sorted {
+            let mut vals = direct_in_args.get(&entry_pc).cloned().unwrap_or_default();
+            if let Some(callers) = tail_callers.get(&entry_pc) {
+                for &caller in callers {
+                    if let Some(&v) = fn_in_args.get(&caller) {
+                        vals.push(v);
+                    }
+                }
+            }
+            let new_in = mode_usize(&vals);
+            if fn_in_args.get(&entry_pc).copied() != Some(new_in) {
+                fn_in_args.insert(entry_pc, new_in);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     let mut arities: BTreeMap<usize, (usize, usize)> = internal_entries_sorted
@@ -594,13 +699,16 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
         }
     }
 
-    // Compute return JUMP PCs inside each recovered function body.
+    // Compute return JUMP PCs inside each recovered function body, then forward them through
+    // tail-call-only bodies (a forwarding helper returns wherever its tail target returns).
     let mut fn_return_pcs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut fn_noreturn: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut fn_has_terminal: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut fn_has_revert: BTreeMap<usize, bool> = BTreeMap::new();
     for &entry_pc in &internal_entries_sorted {
         let body = internal_bodies.get(&entry_pc).cloned().unwrap_or_default();
         let mut returns = Vec::new();
         let mut has_normal_terminal = false;
+        let mut has_revert = false;
         for &block_pc in &body {
             let Some(blk) = cfg.blocks.get(&block_pc) else {
                 continue;
@@ -618,18 +726,89 @@ pub fn analyze_internal_call_graph(raw_bytecode: &[u8]) -> InternalCallGraph {
             if matches!(last.opcode.byte, 0x00 | 0xf3 | 0xff) {
                 has_normal_terminal = true;
             }
+            if blk.ends_with_revert {
+                has_revert = true;
+            }
         }
         returns.sort_unstable();
         returns.dedup();
+        fn_has_terminal.insert(entry_pc, has_normal_terminal);
+        fn_has_revert.insert(entry_pc, has_revert);
+        fn_return_pcs.insert(entry_pc, returns);
+    }
+    // A tail-calling helper produces the same outputs as the returning tail target it forwards to.
+    for _ in 0..propagate_rounds {
+        let mut changed = false;
+        for &entry_pc in &internal_entries_sorted {
+            if fn_return_pcs.get(&entry_pc).is_some_and(|r| !r.is_empty()) {
+                continue;
+            }
+            let Some(body) = internal_bodies.get(&entry_pc) else {
+                continue;
+            };
+            let mut vals = Vec::new();
+            for tail in &tail_calls {
+                if body.contains(&tail.caller_block_pc)
+                    && let Some(&(_, target_out)) = arities.get(&tail.target_pc)
+                {
+                    vals.push(target_out);
+                }
+            }
+            if vals.is_empty() {
+                continue;
+            }
+            let new_out = mode_usize(&vals);
+            if let Some(slot) = arities.get_mut(&entry_pc)
+                && slot.1 != new_out
+            {
+                slot.1 = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for _ in 0..propagate_rounds {
+        let mut changed = false;
+        let snapshot = fn_return_pcs.clone();
+        for &entry_pc in &internal_entries_sorted {
+            if snapshot.get(&entry_pc).is_some_and(|r| !r.is_empty()) {
+                continue;
+            }
+            let Some(body) = internal_bodies.get(&entry_pc) else {
+                continue;
+            };
+            let mut inherited = BTreeSet::new();
+            for tail in &tail_calls {
+                if body.contains(&tail.caller_block_pc)
+                    && let Some(target_returns) = snapshot.get(&tail.target_pc)
+                {
+                    inherited.extend(target_returns.iter().copied());
+                }
+            }
+            if !inherited.is_empty() {
+                let next: Vec<usize> = inherited.into_iter().collect();
+                if fn_return_pcs.get(&entry_pc) != Some(&next) {
+                    fn_return_pcs.insert(entry_pc, next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut fn_noreturn: BTreeMap<usize, bool> = BTreeMap::new();
+    for &entry_pc in &internal_entries_sorted {
+        let returns_empty = fn_return_pcs.get(&entry_pc).is_none_or(Vec::is_empty);
+        let has_normal_terminal = fn_has_terminal.get(&entry_pc).copied().unwrap_or(false);
+        let has_revert = fn_has_revert.get(&entry_pc).copied().unwrap_or(false);
         fn_noreturn.insert(
             entry_pc,
-            returns.is_empty()
-                && !has_normal_terminal
-                && body
-                    .iter()
-                    .any(|block_pc| cfg.blocks.get(block_pc).is_some_and(|b| b.ends_with_revert)),
+            returns_empty && !has_normal_terminal && has_revert,
         );
-        fn_return_pcs.insert(entry_pc, returns);
     }
 
     // Build public entries.
@@ -1049,13 +1228,24 @@ fn insn_slice<'a>(
     insns.get(blk.insn_start..blk.insn_end)
 }
 
+struct ReturnMatch {
+    /// Return JUMP PCs that actually resolve to `ret_pc` (CFA or static edge).
+    confirmed: Vec<usize>,
+    /// Dynamic return JUMP PCs whose target could not be resolved by RC-CFA.
+    unresolved: Vec<usize>,
+    /// Number of callee return sites that produced a concrete target set/static target.
+    resolved_sites: usize,
+}
+
 fn match_returns(
     return_sites: &[(usize, usize)],
     ret_pc: usize,
     cfa: &CfaResult,
     cfg: &ControlFlowGraph,
-) -> Vec<usize> {
-    let mut matched = Vec::new();
+) -> ReturnMatch {
+    let mut confirmed = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut resolved_sites = 0usize;
     for &(block_pc, jump_pc) in return_sites {
         let Some(blk) = cfg.blocks.get(&block_pc) else {
             continue;
@@ -1063,24 +1253,229 @@ fn match_returns(
         if blk.has_dynamic_jump {
             match cfa.resolved_dynamic_edges.get(&block_pc) {
                 Some(targets) => {
+                    resolved_sites += 1;
                     if targets.contains(&ret_pc) {
-                        matched.push(jump_pc);
+                        confirmed.push(jump_pc);
                     }
                 }
-                // Unresolved dynamic return (e.g., capped exploration): allow structural match.
-                None => matched.push(jump_pc),
+                None => unresolved.push(jump_pc),
             }
-        } else if blk
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::Jump && e.target_pc == ret_pc)
-        {
-            matched.push(jump_pc);
+        } else {
+            resolved_sites += 1;
+            if blk
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Jump && e.target_pc == ret_pc)
+            {
+                confirmed.push(jump_pc);
+            }
         }
     }
-    matched.sort_unstable();
-    matched.dedup();
-    matched
+    confirmed.sort_unstable();
+    confirmed.dedup();
+    unresolved.sort_unstable();
+    unresolved.dedup();
+    ReturnMatch {
+        confirmed,
+        unresolved,
+        resolved_sites,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReturnVerification {
+    Yes,
+    No,
+    Unknown,
+}
+
+const MAX_LOCAL_VERIFY_STATES: usize = 4_096;
+
+/// Local abstract-stack verification that a specific candidate continuation value can survive to a
+/// dynamic return `JUMP` inside `callee_pc`. This is used only as a structural fallback when the
+/// global RC-CFA result is inconclusive/incomplete for a single-candidate call block; it prevents
+/// mistaking an integer constant that happens to be a `JUMPDEST` offset for the return continuation.
+fn candidate_returns_via_jump(
+    call_block_pc: usize,
+    ret_push_pc: usize,
+    callee_pc: usize,
+    actions: &BTreeMap<usize, BlockAction>,
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> ReturnVerification {
+    let Some(blk) = cfg.blocks.get(&call_block_pc) else {
+        return ReturnVerification::Unknown;
+    };
+    let Some(b_insns) = insn_slice(insns, blk) else {
+        return ReturnVerification::Unknown;
+    };
+    let callee_push_idx = b_insns.len().saturating_sub(2);
+    let mut stack: Vec<Marker> = Vec::new();
+    for insn in b_insns.iter().take(callee_push_idx) {
+        if insn.pc == ret_push_pc {
+            stack.push(Marker::Ret);
+            continue;
+        }
+        step_marker_stack(&mut stack, insn);
+    }
+    if !stack.iter().any(|m| matches!(m, Marker::Ret)) {
+        return ReturnVerification::No;
+    }
+
+    let body = compute_body_blocks(callee_pc, cfg, insns, actions);
+    if body.is_empty() {
+        return ReturnVerification::Unknown;
+    }
+
+    let mut queue: VecDeque<(usize, Vec<Marker>, bool)> = VecDeque::new();
+    let mut seen: BTreeSet<(usize, Vec<u8>, bool)> = BTreeSet::new();
+    queue.push_back((callee_pc, stack, false));
+    let mut any_yes = false;
+    let mut any_no = false;
+    let mut any_unknown = false;
+
+    while let Some((block_pc, stack_in, saw_nested_in)) = queue.pop_front() {
+        if !body.contains(&block_pc) {
+            continue;
+        }
+        if seen.len() > MAX_LOCAL_VERIFY_STATES {
+            any_unknown = true;
+            break;
+        }
+        let key_stack: Vec<u8> = stack_in
+            .iter()
+            .map(|m| u8::from(matches!(m, Marker::Ret)))
+            .collect();
+        if !seen.insert((block_pc, key_stack, saw_nested_in)) {
+            continue;
+        }
+        let mut saw_nested = saw_nested_in;
+        let Some(blk) = cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        let Some(b_insns) = insn_slice(insns, blk) else {
+            continue;
+        };
+        let Some(last) = b_insns.last() else {
+            continue;
+        };
+        let action = actions.get(&block_pc).copied();
+
+        let step_block = |insns_slice: &[Instruction], stack: &mut Vec<Marker>| {
+            for insn in insns_slice {
+                if insn.pc == ret_push_pc {
+                    stack.push(Marker::Ret);
+                } else {
+                    step_marker_stack(stack, insn);
+                }
+            }
+        };
+
+        match last.opcode.byte {
+            0x56 => {
+                if let Some(action) = action {
+                    match action {
+                        BlockAction::Call { ret_pc, .. } => {
+                            let mut stack = stack_in.clone();
+                            step_block(b_insns, &mut stack);
+                            let nested_ret_push_pc = b_insns
+                                .iter()
+                                .take(callee_push_idx)
+                                .find(|i| {
+                                    i.opcode.is_push()
+                                        && i.imm_as_u64().and_then(|v| usize::try_from(v).ok())
+                                            == Some(ret_pc)
+                                })
+                                .map(|i| i.pc)
+                                .unwrap_or(usize::MAX);
+                            let nested_in =
+                                estimate_in_args(b_insns, nested_ret_push_pc, callee_push_idx);
+                            for _ in 0..(1 + nested_in) {
+                                stack.pop();
+                            }
+                            if body.contains(&ret_pc) {
+                                saw_nested = true;
+                                queue.push_back((ret_pc, stack, saw_nested));
+                            } else {
+                                any_unknown = true;
+                            }
+                        }
+                        BlockAction::Tail { .. } => {
+                            any_unknown = true;
+                        }
+                    }
+                    continue;
+                }
+                if blk.has_dynamic_jump {
+                    let mut stack = stack_in.clone();
+                    step_block(&b_insns[..b_insns.len() - 1], &mut stack);
+                    let top_is_candidate = matches!(stack.last(), Some(Marker::Ret));
+                    let has_candidate = stack.iter().any(|m| matches!(m, Marker::Ret));
+                    if top_is_candidate {
+                        any_yes = true;
+                    } else if !has_candidate {
+                        any_no = true;
+                    } else if saw_nested {
+                        // Nested call output modeling is approximate; be conservative.
+                        any_unknown = true;
+                    } else {
+                        // Remaining candidate value is not on top of the return JUMP.
+                        any_no = true;
+                    }
+                } else {
+                    let mut stack = stack_in.clone();
+                    step_block(b_insns, &mut stack);
+                    let mut advanced = false;
+                    for edge in &blk.edges {
+                        if edge.kind == EdgeKind::Jump && body.contains(&edge.target_pc) {
+                            queue.push_back((edge.target_pc, stack.clone(), saw_nested));
+                            advanced = true;
+                        }
+                    }
+                    if !advanced {
+                        any_unknown = true;
+                    }
+                }
+            }
+            0x57 => {
+                let mut stack = stack_in.clone();
+                step_block(b_insns, &mut stack);
+                let mut advanced = false;
+                for edge in &blk.edges {
+                    if body.contains(&edge.target_pc) {
+                        queue.push_back((edge.target_pc, stack.clone(), saw_nested));
+                        advanced = true;
+                    }
+                }
+                if !advanced {
+                    any_unknown = true;
+                }
+            }
+            0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
+            _ => {
+                let mut stack = stack_in.clone();
+                step_block(b_insns, &mut stack);
+                let mut advanced = false;
+                for edge in &blk.edges {
+                    if body.contains(&edge.target_pc) {
+                        queue.push_back((edge.target_pc, stack.clone(), saw_nested));
+                        advanced = true;
+                    }
+                }
+                if !advanced {
+                    any_unknown = true;
+                }
+            }
+        }
+    }
+
+    if any_yes {
+        ReturnVerification::Yes
+    } else if any_no && !any_unknown {
+        ReturnVerification::No
+    } else {
+        ReturnVerification::Unknown
+    }
 }
 
 fn target_is_noreturn_revert(
@@ -1180,6 +1575,47 @@ fn last_opcode_byte_with_insns(
         .map(|i| i.opcode.byte)
 }
 
+fn looks_like_returning_subroutine(
+    target_pc: usize,
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    actions: &BTreeMap<usize, BlockAction>,
+    selector_entry_pcs: &BTreeSet<usize>,
+    continuations: &BTreeSet<usize>,
+) -> bool {
+    if target_pc == 0
+        || selector_entry_pcs.contains(&target_pc)
+        || continuations.contains(&target_pc)
+        || !cfg.valid_jumpdests.contains(&target_pc)
+        || !cfg.blocks.contains_key(&target_pc)
+    {
+        return false;
+    }
+    // A tail-call subroutine entry is entered only through unconditional static JUMPs; a merge
+    // block reached by a conditional branch or fallthrough is intra-function control flow.
+    let only_unconditional_entries = cfg.blocks.values().all(|blk| {
+        blk.edges
+            .iter()
+            .all(|e| e.target_pc != target_pc || e.kind == EdgeKind::Jump)
+    });
+    if !only_unconditional_entries {
+        return false;
+    }
+    let body = compute_body_blocks(target_pc, cfg, insns, actions);
+    if body.is_empty() || body.iter().any(|pc| selector_entry_pcs.contains(pc)) {
+        return false;
+    }
+    body.iter().any(|pc| {
+        let Some(blk) = cfg.blocks.get(pc) else {
+            return false;
+        };
+        let Some(last) = insn_slice(insns, blk).and_then(|s| s.last()) else {
+            return false;
+        };
+        last.opcode.byte == 0x56 && blk.has_dynamic_jump && !actions.contains_key(pc)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discover_orphan_entries(
     insns: &[Instruction],
@@ -1242,6 +1678,11 @@ enum Marker {
     Other,
 }
 
+/// Estimate the number of user arguments passed at a call site by tracking the local operand
+/// stack up to the callee `PUSH`. Both Solidity call conventions are supported: legacy pushes
+/// arguments before the continuation (`PUSH arg... PUSH ret PUSH callee JUMP`) while via-IR/Yul
+/// commonly pushes the continuation first (`PUSH ret PUSH arg... PUSH callee JUMP`). The return
+/// address marker itself is never counted as a user argument.
 fn estimate_in_args(b_insns: &[Instruction], ret_push_pc: usize, callee_push_idx: usize) -> usize {
     let mut stack: Vec<Marker> = Vec::new();
     for insn in b_insns.iter().take(callee_push_idx) {
@@ -1251,11 +1692,7 @@ fn estimate_in_args(b_insns: &[Instruction], ret_push_pc: usize, callee_push_idx
         }
         step_marker_stack(&mut stack, insn);
     }
-    if let Some(pos) = stack.iter().rposition(|m| matches!(m, Marker::Ret)) {
-        stack.len().saturating_sub(pos + 1)
-    } else {
-        0
-    }
+    stack.iter().filter(|m| matches!(m, Marker::Other)).count()
 }
 
 fn step_marker_stack(stack: &mut Vec<Marker>, insn: &Instruction) {
@@ -2565,4 +3002,434 @@ fn adversarial_24k_high_fan_in_is_bounded() {
         analyze_internal_call_graph(&built.code).to_dot()
     );
     assert!(!graph.to_json().is_empty());
+}
+
+#[test]
+fn self_recursion_scc_detects_singleton_self_loop() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000001"), "self_entry")]);
+    asm.label("self_entry");
+    emit_internal_call(&mut asm, "self_entry_ret", 0, "self_rec");
+    asm.label("self_entry_ret");
+    asm.op(0x00);
+
+    asm.label("self_rec");
+    asm.op(0x36); // CALLDATASIZE
+    asm.push_label("self_base");
+    asm.op(0x57); // JUMPI
+    asm.push_label("self_after");
+    asm.push_label("self_rec");
+    asm.op(0x56); // recursive call back to self
+    asm.label("self_after");
+    asm.op(0x56); // dynamic return
+    asm.label("self_base");
+    asm.op(0x56); // dynamic return
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    let rec_pc = built.labels["self_rec"];
+
+    // f -> f is a size-1 SCC with a self-loop, not an acyclic singleton.
+    assert!(has_edge(&graph, &GraphNode::InternalFn(rec_pc), rec_pc));
+    let scc = graph
+        .sccs
+        .iter()
+        .find(|s| s.members == vec![rec_pc])
+        .expect("self-recursive SCC");
+    assert_eq!(scc.kind, RecursionKind::DirectRecursion);
+    assert_eq!(graph.direct_recursion, vec![rec_pc]);
+    assert!(graph.mutual_recursion.is_empty());
+    assert_eq!(fn_by_entry(&graph, rec_pc).fan_in, 2);
+    assert_eq!(fn_by_entry(&graph, rec_pc).call_depth, Some(1));
+}
+
+#[test]
+fn via_ir_ret_pc_before_args_recovers_user_arity() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000002"), "via_main")]);
+    asm.label("via_main");
+    // via-IR/Yul convention: PUSH ret_pc, then push arg1, arg2, then callee.
+    emit_internal_call(&mut asm, "via_ret", 2, "via_callee");
+    asm.label("via_ret");
+    asm.op(0x50); // POP returned value
+    asm.op(0x00);
+
+    asm.label("via_callee");
+    asm.op(0x50); // POP arg2
+    asm.op(0x50); // POP arg1
+    asm.push_u64(0x42);
+    asm.op(0x90); // SWAP1 (return PC to top)
+    asm.op(0x56);
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    let callee_pc = built.labels["via_callee"];
+    let ret_pc = built.labels["via_ret"];
+
+    assert_eq!(graph.call_sites.len(), 1);
+    let site = &graph.call_sites[0];
+    assert_eq!(site.ret_pc, ret_pc);
+    assert_eq!(site.callee_pc, callee_pc);
+    // The return address itself must never be counted as an argument.
+    assert_eq!(site.in_args, 2);
+
+    let func = fn_by_entry(&graph, callee_pc);
+    assert_eq!(func.in_args, 2);
+    assert_eq!(func.out_vals, 1);
+    assert_eq!(func.return_pcs.len(), 1);
+    assert_eq!(site.matched_return_pcs, func.return_pcs);
+}
+
+#[test]
+fn legacy_args_before_ret_pc_recovers_user_arity() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000003"), "legacy_main")]);
+    asm.label("legacy_main");
+    // Legacy Solidity convention: push arguments first, then the continuation, then callee.
+    asm.push_u64(0xfeed);
+    asm.push_u64(0xfeed);
+    asm.push_label("legacy_ret");
+    asm.push_label("legacy_callee");
+    asm.op(0x56);
+    asm.label("legacy_ret");
+    asm.op(0x50); // POP returned value
+    asm.op(0x00);
+
+    asm.label("legacy_callee");
+    // Entry stack: [arg1, arg2, ret] (ret on top).
+    asm.op(0x90); // SWAP1 -> [arg1, ret, arg2]
+    asm.op(0x50); // POP arg2
+    asm.op(0x90); // SWAP1 -> [ret, arg1]
+    asm.op(0x50); // POP arg1
+    asm.push_u64(0x42);
+    asm.op(0x90); // SWAP1 -> [out, ret]
+    asm.op(0x56);
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    let callee_pc = built.labels["legacy_callee"];
+    let ret_pc = built.labels["legacy_ret"];
+
+    assert_eq!(graph.call_sites.len(), 1);
+    let site = &graph.call_sites[0];
+    assert_eq!(site.ret_pc, ret_pc);
+    assert_eq!(site.callee_pc, callee_pc);
+    assert_eq!(site.in_args, 2);
+
+    let func = fn_by_entry(&graph, callee_pc);
+    assert_eq!(func.in_args, 2);
+    assert_eq!(func.out_vals, 1);
+    assert_eq!(site.matched_return_pcs, func.return_pcs);
+}
+
+#[test]
+fn push_int_coinciding_with_jumpdest_is_not_a_false_return_pc() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000004"), "decoy_main")]);
+    asm.label("decoy_main");
+    // First PUSH is an integer argument whose value happens to be a valid JUMPDEST offset.
+    asm.push_label("decoy_dest");
+    asm.push_label("decoy_true_ret");
+    asm.push_label("decoy_callee");
+    asm.op(0x56);
+
+    asm.label("decoy_true_ret");
+    asm.op(0x50); // POP returned value
+    asm.op(0x00);
+
+    asm.label("decoy_callee");
+    // Two return paths: one resolves through RC-CFA to decoy_true_ret, the other is an
+    // intentionally unresolved dynamic JUMP (empty stack underflow).
+    asm.op(0x36); // CALLDATASIZE
+    asm.push_label("decoy_resolved_path");
+    asm.op(0x57); // JUMPI
+    asm.op(0x5f);
+    asm.op(0x50);
+    asm.op(0x50);
+    asm.op(0x50); // pop both incoming values
+    asm.op(0x56); // unresolved dynamic return jump
+    asm.label("decoy_resolved_path");
+    asm.op(0x90); // SWAP1 -> [ret, arg]
+    asm.op(0x50); // POP arg
+    asm.push_u64(0x42);
+    asm.op(0x90); // SWAP1 -> [out, ret]
+    asm.op(0x56); // resolved return to decoy_true_ret
+
+    asm.label("decoy_dest");
+    asm.op(0x00); // unreachable JUMPDEST that merely shares the argument's numeric value
+
+    let built = asm.build();
+    let decoy_pc = built.labels["decoy_dest"];
+    assert!(decoy_pc > 0);
+    let graph = analyze_internal_call_graph(&built.code);
+    let true_ret = built.labels["decoy_true_ret"];
+    let callee_pc = built.labels["decoy_callee"];
+
+    assert_eq!(graph.call_sites.len(), 1);
+    let site = &graph.call_sites[0];
+    assert_ne!(site.ret_pc, decoy_pc);
+    assert_eq!(site.ret_pc, true_ret);
+    assert_eq!(site.callee_pc, callee_pc);
+    assert_eq!(site.in_args, 1);
+    assert_eq!(fn_by_entry(&graph, callee_pc).in_args, 1);
+    assert_eq!(fn_by_entry(&graph, callee_pc).out_vals, 1);
+    assert!(graph.tail_calls.is_empty());
+}
+
+#[test]
+fn tail_call_forwarder_shares_callers_continuation() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000005"), "tail_main")]);
+    asm.label("tail_main");
+    emit_internal_call(&mut asm, "tail_main_ret", 2, "tail_forwarder");
+    asm.label("tail_main_ret");
+    asm.op(0x50);
+    asm.op(0x00);
+
+    asm.label("tail_forwarder");
+    asm.push_label("tail_target");
+    asm.op(0x56); // tail call: no new return address pushed
+
+    asm.label("tail_target");
+    asm.op(0x50); // POP arg2
+    asm.op(0x50); // POP arg1
+    asm.push_u64(0x42);
+    asm.op(0x90); // SWAP1: return PC to top (belongs to tail_main's caller)
+    asm.op(0x56);
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    let forwarder_pc = built.labels["tail_forwarder"];
+    let target_pc = built.labels["tail_target"];
+    let main_ret = built.labels["tail_main_ret"];
+    let main_node = GraphNode::PublicSelector("0xca000005".to_string());
+
+    assert_eq!(graph.internal_functions.len(), 2);
+    assert!(has_edge(&graph, &main_node, forwarder_pc));
+    let tail_edge = graph
+        .edges
+        .iter()
+        .find(|e| {
+            e.from == GraphNode::InternalFn(forwarder_pc)
+                && e.to == GraphNode::InternalFn(target_pc)
+        })
+        .expect("tail-call edge A -> B");
+    assert_eq!(tail_edge.direct_call_count, 0);
+    assert_eq!(tail_edge.tail_call_count, 1);
+    assert_eq!(graph.tail_calls.len(), 1);
+    let tail = &graph.tail_calls[0];
+    assert_eq!(tail.kind, TailCallKind::TailCall);
+    assert!(!tail.noreturn);
+    assert_eq!(tail.target_pc, target_pc);
+    assert_eq!(tail.caller_block_pc, forwarder_pc);
+
+    let forwarder = fn_by_entry(&graph, forwarder_pc);
+    let target = fn_by_entry(&graph, target_pc);
+    assert_eq!(forwarder.call_depth, Some(1));
+    assert_eq!(target.call_depth, Some(2));
+    assert_eq!(forwarder.in_args, 2);
+    assert_eq!(target.in_args, 2);
+    assert_eq!(forwarder.out_vals, 1);
+    assert_eq!(target.out_vals, 1);
+    assert_eq!(forwarder.return_pcs, target.return_pcs);
+    assert_eq!(graph.call_sites.len(), 1);
+    assert_eq!(graph.call_sites[0].ret_pc, main_ret);
+    assert_eq!(graph.call_sites[0].matched_return_pcs, target.return_pcs);
+    assert!(!forwarder.dead);
+    assert!(!target.dead);
+}
+
+#[test]
+fn deep_40_level_diamond_call_depth_is_exact() {
+    const LEVELS: usize = 40;
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000006"), "diamond_main")]);
+    asm.label("diamond_main");
+    emit_internal_call(&mut asm, "diamond_main_ret_a", 0, "d_a_0");
+    asm.label("diamond_main_ret_a");
+    emit_internal_call(&mut asm, "diamond_main_ret_b", 0, "d_b_0");
+    asm.label("diamond_main_ret_b");
+    asm.op(0x00);
+
+    for level in 0..LEVELS {
+        for side in ["a", "b"] {
+            let name = format!("d_{side}_{level}");
+            asm.label(&name);
+            if level + 1 < LEVELS {
+                let ret_a = format!("{name}_ra");
+                let ret_b = format!("{name}_rb");
+                let next_a = format!("d_a_{}", level + 1);
+                let next_b = format!("d_b_{}", level + 1);
+                emit_internal_call(&mut asm, &ret_a, 0, &next_a);
+                asm.label(&ret_a);
+                emit_internal_call(&mut asm, &ret_b, 0, &next_b);
+                asm.label(&ret_b);
+                asm.op(0x56); // dynamic return
+            } else {
+                asm.op(0x56); // leaf dynamic return
+            }
+        }
+    }
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    assert_eq!(graph.internal_functions.len(), LEVELS * 2);
+    for level in 0..LEVELS {
+        for side in ["a", "b"] {
+            let name = format!("d_{side}_{level}");
+            let func = fn_by_entry(&graph, built.labels[&name]);
+            assert_eq!(func.call_depth, Some(level + 1), "{name}");
+            assert!(!func.dead, "{name} should be live");
+        }
+    }
+    assert_eq!(graph.max_call_depth, LEVELS);
+    assert!(has_edge(
+        &graph,
+        &GraphNode::InternalFn(built.labels["d_a_0"]),
+        built.labels["d_a_1"]
+    ));
+    assert!(has_edge(
+        &graph,
+        &GraphNode::InternalFn(built.labels["d_a_0"]),
+        built.labels["d_b_1"]
+    ));
+
+    // Canonical ordering keeps the 80-node export deterministic too.
+    let dot = graph.to_dot();
+    assert_eq!(dot, analyze_internal_call_graph(&built.code).to_dot());
+}
+
+#[test]
+fn multi_return_paths_and_stack_underflow_arity_are_safe() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000007"), "underflow_main")]);
+    asm.label("underflow_main");
+    asm.op(0x90); // SWAP1 with an empty marker stack
+    asm.op(0x8f); // DUP16 with an empty marker stack
+    asm.op(0x50); // POP placeholder
+    emit_internal_call(&mut asm, "underflow_ret", 1, "branchy");
+    asm.label("underflow_ret");
+    asm.op(0x50);
+    asm.op(0x00);
+
+    asm.label("branchy");
+    asm.op(0x36); // CALLDATASIZE
+    asm.push_label("branchy_alt");
+    asm.op(0x57); // JUMPI
+    asm.op(0x50); // POP arg
+    asm.push_u64(0x42);
+    asm.op(0x90);
+    asm.op(0x56); // return path 1
+    asm.label("branchy_alt");
+    asm.op(0x50); // POP arg
+    asm.push_u64(0x43);
+    asm.op(0x90);
+    asm.op(0x56); // return path 2
+
+    let built = asm.build();
+    let graph = analyze_internal_call_graph(&built.code);
+    let branchy = fn_by_entry(&graph, built.labels["branchy"]);
+    assert_eq!(branchy.in_args, 1);
+    assert_eq!(branchy.out_vals, 1);
+    assert_eq!(branchy.return_pcs.len(), 2);
+    assert_eq!(graph.call_sites.len(), 1);
+    assert_eq!(graph.call_sites[0].in_args, 1);
+
+    // Pathological stack ops with no calls must not panic.
+    let junk = analyze_internal_call_graph(&[0x90, 0x8f, 0x50, 0x56]);
+    assert!(junk.call_sites.is_empty());
+    assert!(!junk.to_dot().is_empty());
+}
+
+#[test]
+fn dot_json_canonical_order_and_escaping_are_deterministic() {
+    let mut asm = Assembler::new();
+    // Deliberately list the larger selector first; export must sort canonically.
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (selector("0xbbbb0001"), "sel_b"),
+            (selector("0xaaaa0001"), "sel_a"),
+        ],
+    );
+    asm.label("sel_a");
+    emit_internal_call(&mut asm, "sel_a_ret", 1, "shared_det");
+    asm.label("sel_a_ret");
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("sel_b");
+    emit_internal_call(&mut asm, "sel_b_ret", 1, "shared_det");
+    asm.label("sel_b_ret");
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("shared_det");
+    asm.op(0x50); // POP arg
+    asm.push_u64(0x00);
+    asm.push_u64(0x01);
+    asm.op(0x55); // SSTORE
+    asm.op(0x56);
+
+    let built = asm.build();
+    let g1 = analyze_internal_call_graph(&built.code);
+    let g2 = analyze_internal_call_graph(&built.code);
+    let g3 = analyze_internal_call_graph(&built.code);
+    let dot = g1.to_dot();
+    assert_eq!(dot, g2.to_dot());
+    assert_eq!(dot, g3.to_dot());
+    assert_eq!(g1.to_json(), g2.to_json());
+    assert_eq!(g2.to_json(), g3.to_json());
+
+    // Node order: public selectors sorted, then internal functions sorted by entry PC.
+    let shared_pc = built.labels["shared_det"];
+    let fn_id = format!("fn_{shared_pc:04x}");
+    let pos_a = dot.find("pub_aaaa0001").expect("selector a node");
+    let pos_b = dot.find("pub_bbbb0001").expect("selector b node");
+    let pos_fn = dot.find(&fn_id).expect("shared helper node");
+    assert!(pos_a < pos_b);
+    assert!(pos_b < pos_fn);
+
+    // Edge order matches node sort order (public selector edges before internal ones).
+    let edge_a = dot.find("\"pub_aaaa0001\" ->").expect("edge a");
+    let edge_b = dot.find("\"pub_bbbb0001\" ->").expect("edge b");
+    assert!(edge_a < edge_b);
+
+    // Labels use real DOT newline escapes, not doubled backslashes.
+    assert!(dot.contains("PublicSelector(0xaaaa0001)\\nentry="));
+    assert!(!dot.contains("\\\\nentry="));
+
+    assert_eq!(escape_dot("q\"b\\n\nt\tc\u{1}"), "q\\\"b\\\\n\\nt\\tc\\x01");
+}
+
+#[test]
+fn single_push_const_jumpdest_arg_is_not_return_pc() {
+    let mut asm = Assembler::new();
+    emit_dispatcher(&mut asm, &[(selector("0xca000008"), "const_main")]);
+    asm.label("const_main");
+    // Only one PUSH before the callee, and it is an integer argument that happens to equal a
+    // valid JUMPDEST offset. The callee consumes it with POP before its return JUMP, so it is not
+    // a return continuation.
+    asm.push_label("const_decoy_dest");
+    asm.push_label("const_arg_callee");
+    asm.op(0x56);
+
+    asm.label("const_arg_callee");
+    asm.op(0x50); // POP the integer argument (not a return address)
+    asm.op(0x56); // dynamic JUMP with no continuation on the stack
+
+    asm.label("const_decoy_dest");
+    asm.op(0x00);
+
+    let built = asm.build();
+    let decoy_pc = built.labels["const_decoy_dest"];
+    let callee_pc = built.labels["const_arg_callee"];
+    let graph = analyze_internal_call_graph(&built.code);
+
+    assert!(graph.call_sites.is_empty());
+    assert!(
+        graph.call_sites.iter().all(|site| site.ret_pc != decoy_pc),
+        "integer argument equal to a JUMPDEST offset must not be reported as a return PC"
+    );
+    assert_eq!(graph.tail_calls.len(), 1);
+    assert_eq!(graph.tail_calls[0].kind, TailCallKind::TailCall);
+    assert_eq!(graph.tail_calls[0].target_pc, callee_pc);
 }
