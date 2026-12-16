@@ -8,20 +8,22 @@
 //!
 //! - Compact / non-ABI command dispatchers extracting a 1-byte command via
 //!   `BYTE(0, CALLDATALOAD(0))`, `SHR(248, CALLDATALOAD(0))`, or
-//!   `CALLDATALOAD(0) & 0xff`, recovering the `command -> target_pc` table.
+//!   `CALLDATALOAD(0) & 0xff`, or a 2-byte command via `SHR(240, CALLDATALOAD(0))`,
+//!   recovering the sorted, deduplicated `command -> target_pc` table.
 //! - MEV searchers / PBS builder-bribe bots: `CALL(COINBASE, value)`,
 //!   `BASEFEE`/`GASPRICE`/`GAS`/`NUMBER`/`BLOCKHASH` awareness, outbound
-//!   Uniswap V2/V3 and WETH selectors, and atomic balance profit assertions.
+//!   Uniswap V2/V3 and WETH selectors, and atomic `BALANCE`/`SELFBALANCE`
+//!   profit assertions.
 //! - Multicall / batch loops with `CALL`/`DELEGATECALL`/`STATICCALL` inside a
 //!   `CALLDATALOAD`-bounded loop, flagging payable `DELEGATECALL` loops without
-//!   a `CALLVALUE == 0` guard as Critical and certifying guarded delegatecall or
-//!   staticcall-only Multicall3 loops as Safe.
+//!   a `CALLVALUE == 0` guard as Critical and certifying guarded delegatecall,
+//!   `CALL`-based, or staticcall-only Multicall3 loops as Safe.
 //!
-//! The report is deterministic JSON. Empty, truncated, and adversarial 24 KiB
-//! bytecode are handled with bounded work and zero panics.
+//! The report is deterministic JSON. Empty, truncated, unreachable data sections,
+//! and adversarial 24 KiB bytecode are handled with bounded work and zero panics.
 
 use evm_re::analyze_bytecode;
-use evm_re::cfg::ControlFlowGraph;
+use evm_re::cfg::{ControlFlowGraph, EdgeKind};
 use evm_re::decode_hex_bytecode;
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::keccak256_hex;
@@ -34,9 +36,11 @@ const SELECTOR_UNISWAP_V2_SWAP: u32 = 0x022c_0d9f;
 const SELECTOR_UNISWAP_V3_SWAP: u32 = 0x128a_cb08;
 const SELECTOR_WETH_DEPOSIT: u32 = 0xd0e3_0db0;
 const SELECTOR_WETH_WITHDRAW: u32 = 0x2e1a_7d4d;
-const SELECTOR_BALANCE_OF: u32 = 0x70a8_2231;
+const SELECTOR_BALANCE_OF: u32 = 0x70a0_8231;
 const SELECTOR_MULTICALL_BYTES: u32 = 0xac96_50d8;
+const SELECTOR_MULTICALL_BYTES_VALUE: u32 = 0x5ae4_01dc;
 const SELECTOR_AGGREGATE3: u32 = 0x82ad_56cb;
+const SELECTOR_AGGREGATE3_VALUE: u32 = 0x174d_ea71;
 
 const MAX_TAGS: usize = 128;
 const MAX_BLOCK_VISITS: usize = 4096;
@@ -57,12 +61,14 @@ pub enum ContractClass {
 pub enum CompactDispatchKind {
     Byte0,
     Shr248,
+    Shr240,
     And0xff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CompactCommand {
-    pub command: u8,
+    /// 1-byte or 2-byte command id, depending on [`CompactDispatchKind`].
+    pub command: u16,
     pub target_pc: usize,
 }
 
@@ -161,8 +167,10 @@ enum StackTag {
     Const(u64),
     CalldataLoad0,
     CommandByte,
+    CommandWord,
     Coinbase,
     CallValue,
+    CallValueIsZero,
     Other,
 }
 
@@ -239,10 +247,28 @@ fn merge_stacks(existing: &mut Vec<StackTag>, incoming: &[StackTag]) -> bool {
     }
 }
 
+fn reachable_blocks(cfg: &ControlFlowGraph) -> BTreeSet<usize> {
+    cfg.reachable_from(0, cfg.blocks.len().max(1))
+}
+
+fn reachable_instructions<'a>(
+    insns: &'a [Instruction],
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+) -> Vec<&'a Instruction> {
+    let mut out = Vec::new();
+    for blk in cfg.blocks.values() {
+        if reachable.contains(&blk.start_pc) {
+            out.extend(insns[blk.insn_start..blk.insn_end].iter());
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct AbstractFacts {
     compact_kinds: BTreeSet<CompactDispatchKind>,
-    compact_commands: BTreeSet<(u8, usize)>,
+    compact_commands: BTreeSet<(u16, usize)>,
     builder_bribes: BTreeMap<usize, Option<u64>>,
 }
 
@@ -322,12 +348,17 @@ fn collect_abstract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> Abst
                     }
                 }
                 0x1c => {
-                    // SHR(shift, value)
+                    // SHR(shift, value): 248 extracts a 1-byte command, 240 a
+                    // 2-byte command. Standard 4-byte Solidity dispatchers use
+                    // shift 224 and must never be classified as compact.
                     let shift = pop_tag(&mut stack);
                     let value = pop_tag(&mut stack);
-                    if shift == StackTag::Const(248) && value == StackTag::CalldataLoad0 {
+                    if value == StackTag::CalldataLoad0 && shift == StackTag::Const(248) {
                         facts.compact_kinds.insert(CompactDispatchKind::Shr248);
                         push_tag(&mut stack, StackTag::CommandByte);
+                    } else if value == StackTag::CalldataLoad0 && shift == StackTag::Const(240) {
+                        facts.compact_kinds.insert(CompactDispatchKind::Shr240);
+                        push_tag(&mut stack, StackTag::CommandWord);
                     } else {
                         push_tag(&mut stack, StackTag::Other);
                     }
@@ -344,7 +375,7 @@ fn collect_abstract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> Abst
                     }
                 }
                 0x14 => {
-                    // EQ: detect `CommandByte == constant` comparisons.
+                    // EQ: detect `CommandByte/CommandWord == constant` comparisons.
                     let lhs = pop_tag(&mut stack);
                     let rhs = pop_tag(&mut stack);
                     let command = match (lhs, rhs) {
@@ -352,7 +383,13 @@ fn collect_abstract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> Abst
                         | (StackTag::Const(c), StackTag::CommandByte)
                             if c <= 0xff =>
                         {
-                            Some(c as u8)
+                            Some(c as u16)
+                        }
+                        (StackTag::CommandWord, StackTag::Const(c))
+                        | (StackTag::Const(c), StackTag::CommandWord)
+                            if c <= 0xffff =>
+                        {
+                            Some(c as u16)
                         }
                         _ => None,
                     };
@@ -365,9 +402,9 @@ fn collect_abstract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> Abst
                     push_tag(&mut stack, StackTag::Other);
                 }
                 0x15 => {
-                    // ISZERO(CommandByte) is a `command == 0` test.
+                    // ISZERO(CommandByte/CommandWord) is a `command == 0` test.
                     let value = pop_tag(&mut stack);
-                    if value == StackTag::CommandByte
+                    if matches!(value, StackTag::CommandByte | StackTag::CommandWord)
                         && let Some(target) = branch_target_after_compare(slice, idx)
                         && cfg.valid_jumpdests.contains(&target)
                     {
@@ -440,7 +477,7 @@ fn push_selector(insn: &Instruction) -> Option<u32> {
     Some(u32::from_be_bytes([lower[0], lower[1], lower[2], lower[3]]))
 }
 
-fn detect_dex_calls(insns: &[Instruction]) -> Vec<DexCall> {
+fn detect_dex_calls(insns: &[&Instruction]) -> Vec<DexCall> {
     let has_external_call = insns.iter().any(|i| {
         matches!(
             i.opcode.byte,
@@ -451,7 +488,7 @@ fn detect_dex_calls(insns: &[Instruction]) -> Vec<DexCall> {
         return Vec::new();
     }
     let mut calls = Vec::new();
-    for insn in insns {
+    for &insn in insns {
         let Some(selector) = push_selector(insn) else {
             continue;
         };
@@ -490,12 +527,34 @@ fn edge_reaches_revert(cfg: &ControlFlowGraph, pc: usize, depth: u8) -> bool {
         .any(|edge| edge_reaches_revert(cfg, edge.target_pc, depth + 1))
 }
 
-fn detect_profit_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+fn block_always_reverts(cfg: &ControlFlowGraph, pc: usize, depth: u8) -> bool {
+    let Some(blk) = cfg.blocks.get(&pc) else {
+        return false;
+    };
+    if blk.ends_with_revert {
+        return true;
+    }
+    if blk.ends_with_return || blk.ends_with_stop || depth >= 4 || blk.edges.is_empty() {
+        return false;
+    }
+    blk.edges
+        .iter()
+        .all(|edge| block_always_reverts(cfg, edge.target_pc, depth + 1))
+}
+
+fn detect_profit_guard(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+) -> bool {
     let mut saw_balance_source = false;
     for blk in cfg.blocks.values() {
+        if !reachable.contains(&blk.start_pc) {
+            continue;
+        }
         let slice = &insns[blk.insn_start..blk.insn_end];
-        if slice.iter().any(|i| i.opcode.byte == 0x31) {
-            // BALANCE(ADDRESS)
+        if slice.iter().any(|i| matches!(i.opcode.byte, 0x31 | 0x47)) {
+            // BALANCE(ADDRESS) or SELFBALANCE
             saw_balance_source = true;
         }
         for (idx, insn) in slice.iter().enumerate() {
@@ -514,6 +573,9 @@ fn detect_profit_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
     }
 
     for blk in cfg.blocks.values() {
+        if !reachable.contains(&blk.start_pc) {
+            continue;
+        }
         let slice = &insns[blk.insn_start..blk.insn_end];
         let has_comparison = slice.iter().any(|i| matches!(i.opcode.byte, 0x10..=0x14));
         let ends_with_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
@@ -536,11 +598,17 @@ struct LoopRegion {
     blocks: BTreeSet<usize>,
 }
 
-fn find_loops(cfg: &ControlFlowGraph) -> Vec<LoopRegion> {
+fn find_loops(cfg: &ControlFlowGraph, reachable: &BTreeSet<usize>) -> Vec<LoopRegion> {
     let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut scanned = 0usize;
     for (&src, blk) in &cfg.blocks {
+        if !reachable.contains(&src) {
+            continue;
+        }
         for edge in &blk.edges {
+            if !reachable.contains(&edge.target_pc) {
+                continue;
+            }
             if scanned >= MAX_EDGE_SCAN {
                 break;
             }
@@ -556,9 +624,15 @@ fn find_loops(cfg: &ControlFlowGraph) -> Vec<LoopRegion> {
     let mut back_edges = 0usize;
     let mut budget = MAX_LOOP_BUDGET;
     for (&src, blk) in &cfg.blocks {
+        if !reachable.contains(&src) {
+            continue;
+        }
         for edge in &blk.edges {
             if back_edges >= MAX_BACK_EDGES || budget == 0 {
                 break;
+            }
+            if !reachable.contains(&edge.target_pc) {
+                continue;
             }
             if edge.target_pc > src || !cfg.blocks.contains_key(&edge.target_pc) {
                 continue;
@@ -598,8 +672,15 @@ fn find_loops(cfg: &ControlFlowGraph) -> Vec<LoopRegion> {
         .collect()
 }
 
-fn detect_callvalue_zero_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+fn detect_callvalue_zero_guard(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+) -> bool {
     for blk in cfg.blocks.values() {
+        if !reachable.contains(&blk.start_pc) {
+            continue;
+        }
         let slice = &insns[blk.insn_start..blk.insn_end];
         if !slice.iter().any(|i| i.opcode.byte == 0x34) {
             continue;
@@ -607,17 +688,9 @@ fn detect_callvalue_zero_guard(insns: &[Instruction], cfg: &ControlFlowGraph) ->
         if slice.last().is_none_or(|i| i.opcode.byte != 0x57) {
             continue;
         }
-        if !blk
-            .edges
-            .iter()
-            .any(|edge| edge_reaches_revert(cfg, edge.target_pc, 0))
-        {
-            continue;
-        }
 
         let mut stack: Vec<StackTag> = Vec::new();
-        let mut zero_test = false;
-        let mut condition_is_callvalue = false;
+        let mut jumpi_condition = StackTag::Other;
         for insn in slice {
             let byte = insn.opcode.byte;
             match byte {
@@ -631,53 +704,79 @@ fn detect_callvalue_zero_guard(insns: &[Instruction], cfg: &ControlFlowGraph) ->
                 0x15 => {
                     // ISZERO(CALLVALUE)
                     let value = pop_tag(&mut stack);
-                    if value == StackTag::CallValue {
-                        zero_test = true;
-                    }
-                    push_tag(&mut stack, StackTag::Other);
+                    let out = match value {
+                        StackTag::CallValue => StackTag::CallValueIsZero,
+                        StackTag::CallValueIsZero => StackTag::CallValue,
+                        _ => StackTag::Other,
+                    };
+                    push_tag(&mut stack, out);
                 }
                 0x14 => {
-                    // EQ(CALLVALUE, 0)
+                    // EQ(CALLVALUE, 0) is true when callvalue == 0, same as ISZERO.
                     let lhs = pop_tag(&mut stack);
                     let rhs = pop_tag(&mut stack);
-                    if matches!(
-                        (lhs, rhs),
+                    let out = match (lhs, rhs) {
                         (StackTag::CallValue, StackTag::Const(0))
-                            | (StackTag::Const(0), StackTag::CallValue)
-                    ) {
-                        zero_test = true;
-                    }
-                    push_tag(&mut stack, StackTag::Other);
+                        | (StackTag::Const(0), StackTag::CallValue) => StackTag::CallValueIsZero,
+                        _ => StackTag::Other,
+                    };
+                    push_tag(&mut stack, out);
                 }
                 0x57 => {
                     // JUMPI pops destination then condition.
                     let _dest = pop_tag(&mut stack);
-                    let condition = pop_tag(&mut stack);
-                    if condition == StackTag::CallValue {
-                        condition_is_callvalue = true;
-                    }
+                    jumpi_condition = pop_tag(&mut stack);
                 }
                 _ => apply_generic_stack(&mut stack, insn),
             }
         }
-        if zero_test || condition_is_callvalue {
+
+        // Polarity must actually revert on nonzero CALLVALUE:
+        // - `CALLVALUE -> JUMPI(revert)`: true branch must reach revert.
+        // - `CALLVALUE -> ISZERO -> JUMPI(allow); REVERT`: false/fallthrough
+        //   branch must reach revert.
+        let guard_taken = match jumpi_condition {
+            StackTag::CallValue => blk
+                .edges
+                .iter()
+                .find(|edge| edge.kind == EdgeKind::ConditionalJumpTrue)
+                .is_some_and(|edge| block_always_reverts(cfg, edge.target_pc, 0)),
+            StackTag::CallValueIsZero => blk
+                .edges
+                .iter()
+                .find(|edge| edge.kind == EdgeKind::ConditionalJumpFalse)
+                .is_some_and(|edge| block_always_reverts(cfg, edge.target_pc, 0)),
+            _ => false,
+        };
+        if guard_taken {
             return true;
         }
     }
     false
 }
 
-fn detect_multicall(insns: &[Instruction], cfg: &ControlFlowGraph) -> MulticallAnalysis {
+fn detect_multicall(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+    reachable_insns: &[&Instruction],
+) -> MulticallAnalysis {
     let mut selectors: BTreeSet<String> = BTreeSet::new();
-    for insn in insns {
+    for &insn in reachable_insns {
         if let Some(selector) = push_selector(insn)
-            && matches!(selector, SELECTOR_MULTICALL_BYTES | SELECTOR_AGGREGATE3)
+            && matches!(
+                selector,
+                SELECTOR_MULTICALL_BYTES
+                    | SELECTOR_MULTICALL_BYTES_VALUE
+                    | SELECTOR_AGGREGATE3
+                    | SELECTOR_AGGREGATE3_VALUE
+            )
         {
             selectors.insert(format!("0x{selector:08x}"));
         }
     }
 
-    let loops = find_loops(cfg);
+    let loops = find_loops(cfg, reachable);
     let mut loop_pcs: BTreeSet<usize> = BTreeSet::new();
     let mut delegatecall_pcs: BTreeSet<usize> = BTreeSet::new();
     let mut has_delegatecall_in_loop = false;
@@ -690,6 +789,9 @@ fn detect_multicall(insns: &[Instruction], cfg: &ControlFlowGraph) -> MulticallA
         let mut has_call = false;
         let mut has_staticcall = false;
         for &pc in &lp.blocks {
+            if !reachable.contains(&pc) {
+                continue;
+            }
             let Some(blk) = cfg.blocks.get(&pc) else {
                 continue;
             };
@@ -718,7 +820,7 @@ fn detect_multicall(insns: &[Instruction], cfg: &ControlFlowGraph) -> MulticallA
         }
     }
 
-    let has_callvalue_zero_guard = detect_callvalue_zero_guard(insns, cfg);
+    let has_callvalue_zero_guard = detect_callvalue_zero_guard(insns, cfg, reachable);
     let is_multicall_router = !selectors.is_empty()
         || has_delegatecall_in_loop
         || has_call_in_loop
@@ -804,17 +906,23 @@ pub fn analyze_mev_router(raw: &[u8]) -> MevRouterReport {
         })
         .collect();
 
+    // Ignore unreachable code and data sections appended after halting
+    // instructions when scanning for MEV opcode signals, DEX selectors, profit
+    // guards, and loops.
+    let reachable = reachable_blocks(&cfg);
+    let reachable_insns = reachable_instructions(&insns, &cfg, &reachable);
+
     let signals = MevSignals {
-        uses_coinbase: insns.iter().any(|i| i.opcode.byte == 0x41),
-        checks_basefee: insns.iter().any(|i| i.opcode.byte == 0x48),
-        checks_gasprice: insns.iter().any(|i| i.opcode.byte == 0x3a),
-        checks_gas: insns.iter().any(|i| i.opcode.byte == 0x5a),
-        checks_blockhash: insns.iter().any(|i| i.opcode.byte == 0x40),
-        checks_number: insns.iter().any(|i| i.opcode.byte == 0x43),
-        has_profit_assertion_guard: detect_profit_guard(&insns, &cfg),
+        uses_coinbase: reachable_insns.iter().any(|i| i.opcode.byte == 0x41),
+        checks_basefee: reachable_insns.iter().any(|i| i.opcode.byte == 0x48),
+        checks_gasprice: reachable_insns.iter().any(|i| i.opcode.byte == 0x3a),
+        checks_gas: reachable_insns.iter().any(|i| i.opcode.byte == 0x5a),
+        checks_blockhash: reachable_insns.iter().any(|i| i.opcode.byte == 0x40),
+        checks_number: reachable_insns.iter().any(|i| i.opcode.byte == 0x43),
+        has_profit_assertion_guard: detect_profit_guard(&insns, &cfg, &reachable),
     };
-    let dex_calls = detect_dex_calls(&insns);
-    let multicall = detect_multicall(&insns, &cfg);
+    let dex_calls = detect_dex_calls(&reachable_insns);
+    let multicall = detect_multicall(&insns, &cfg, &reachable, &reachable_insns);
 
     let mut findings = Vec::new();
     if multicall.safety == MulticallSafety::Critical {
@@ -928,7 +1036,7 @@ impl Asm {
 
 fn compact_dispatch_fixture(
     mode: CompactDispatchKind,
-    order: [u8; 3],
+    order: [u16; 3],
 ) -> (Vec<u8>, BTreeMap<String, usize>) {
     let mut a = Asm::default();
     a.push0();
@@ -942,6 +1050,10 @@ fn compact_dispatch_fixture(
             a.push1(0xf8);
             a.op(0x1c);
         }
+        CompactDispatchKind::Shr240 => {
+            a.push1(0xf0);
+            a.op(0x1c);
+        }
         CompactDispatchKind::And0xff => {
             a.push1(0xff);
             a.op(0x16);
@@ -952,7 +1064,11 @@ fn compact_dispatch_fixture(
         if cmd == 0 {
             a.op(0x15); // ISZERO fast-path for command 0
         } else {
-            a.push1(cmd);
+            if mode == CompactDispatchKind::Shr240 {
+                a.push(&cmd.to_be_bytes());
+            } else {
+                a.push1(u8::try_from(cmd).expect("1-byte fixture command"));
+            }
             a.op(0x14);
         }
         a.jumpi(&format!("cmd{cmd}"));
@@ -960,7 +1076,7 @@ fn compact_dispatch_fixture(
     a.push0();
     a.push0();
     a.op(0xfd);
-    for cmd in [0u8, 1, 2] {
+    for cmd in order.into_iter().collect::<BTreeSet<_>>() {
         a.label(&format!("cmd{cmd}"));
         a.push0();
         a.push0();
@@ -1197,6 +1313,200 @@ fn calldatasize_only_fixture() -> Vec<u8> {
     a.finish().0
 }
 
+fn div224_dispatcher_fixture() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.push0();
+    a.op(0x35);
+    let mut divisor = [0u8; 29];
+    divisor[0] = 0x01; // 2^224
+    a.push(&divisor);
+    a.op(0x04); // DIV
+    a.op(0x80);
+    a.push4(SELECTOR_BALANCE_OF);
+    a.op(0x14);
+    a.jumpi("balance_of");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    a.label("balance_of");
+    a.push0();
+    a.push0();
+    a.op(0xf3);
+    a.finish().0
+}
+
+fn eip1967_payable_proxy_fixture() -> Vec<u8> {
+    let mut a = Asm::default();
+    let slot =
+        decode_hex_bytecode("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc")
+            .expect("valid EIP-1967 slot hex");
+    a.push(&slot);
+    a.op(0x54); // SLOAD
+    a.op(0x50); // POP
+    // Payable fallback forwards with a single DELEGATECALL, no loop.
+    a.push0(); // out_size
+    a.push0(); // out_offset
+    a.push0(); // in_size
+    a.push0(); // in_offset
+    a.push1(0x01); // implementation target placeholder
+    a.push1(0xff); // gas
+    a.op(0xf4); // DELEGATECALL
+    a.op(0x50); // POP success
+    a.push0();
+    a.push0();
+    a.op(0xf3); // RETURN
+    a.finish().0
+}
+
+fn selfbalance_profit_fixture() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.op(0x47); // SELFBALANCE
+    a.op(0x47); // SELFBALANCE
+    a.op(0x10); // LT
+    a.jumpi("revert");
+    a.push0();
+    a.push0();
+    a.op(0xf3);
+    a.label("revert");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    a.finish().0
+}
+
+fn mixed_coinbase_calls_fixture() -> Vec<u8> {
+    let mut a = Asm::default();
+    // CALL(gas, COINBASE, 0, ...): zero value, NOT a builder bribe.
+    for _ in 0..4 {
+        a.push0();
+    }
+    a.push0(); // value = 0
+    a.op(0x41); // COINBASE
+    a.push1(0x20); // gas
+    a.op(0xf1); // CALL
+    a.op(0x50);
+
+    // CALL(gas, COINBASE, 0x10, ...): nonzero builder bribe.
+    for _ in 0..4 {
+        a.push0();
+    }
+    a.push1(0x10); // value
+    a.op(0x41);
+    a.push1(0x20);
+    a.op(0xf1);
+    a.op(0x50);
+
+    // CALL(gas, COINBASE, CALLVALUE, ...): symbolic builder bribe.
+    for _ in 0..4 {
+        a.push0();
+    }
+    a.op(0x34); // CALLVALUE as value
+    a.op(0x41);
+    a.push1(0x20);
+    a.op(0xf1);
+    a.op(0x50);
+    a.op(0x00);
+    a.finish().0
+}
+
+fn emit_multicall_body(a: &mut Asm, selector: u32, call_op: u8) {
+    // Standard 4-byte selector extraction followed by selector compare.
+    a.push0();
+    a.op(0x35);
+    a.push1(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push4(selector);
+    a.op(0x14);
+    a.jumpi("multicall");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+
+    a.label("loop");
+    a.push0();
+    a.op(0x35); // CALLDATALOAD(0)
+    a.op(0x50);
+    a.push0(); // out_size
+    a.push0(); // out_offset
+    a.push0(); // in_size
+    a.push0(); // in_offset
+    if call_op == 0xf1 {
+        a.push0(); // explicit value per CALL
+    }
+    a.push1(0x01); // to
+    a.push1(0xff); // gas
+    a.op(call_op);
+    a.op(0x50);
+    a.op(0x36); // CALLDATASIZE
+    a.push0();
+    a.op(0x11); // GT
+    a.jumpi("loop");
+    a.push0();
+    a.push0();
+    a.op(0xf3);
+
+    a.label("multicall");
+    a.jump("loop");
+}
+
+fn multicall_call_loop_fixture(selector: u32) -> Vec<u8> {
+    let mut a = Asm::default();
+    emit_multicall_body(&mut a, selector, 0xf1);
+    a.finish().0
+}
+
+fn multicall_iszero_guard_fixture(selector: u32) -> Vec<u8> {
+    let mut a = Asm::default();
+    a.op(0x34); // CALLVALUE
+    a.op(0x15); // ISZERO(CALLVALUE)
+    a.jumpi("allow");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    a.label("allow");
+    emit_multicall_body(&mut a, selector, 0xf4);
+    a.finish().0
+}
+
+fn multicall_inverted_callvalue_guard_fixture(selector: u32) -> Vec<u8> {
+    let mut a = Asm::default();
+    a.op(0x34); // CALLVALUE
+    a.jumpi("allow"); // wrong polarity: nonzero jumps to the allowed path
+    a.push0();
+    a.push0();
+    a.op(0xfd); // zero reverts here
+    a.label("allow");
+    emit_multicall_body(&mut a, selector, 0xf4);
+    a.finish().0
+}
+
+fn only_owner_payable_multicall_fixture(selector: u32) -> Vec<u8> {
+    let mut a = Asm::default();
+    a.push1(0x01); // owner constant
+    a.op(0x33); // CALLER
+    a.op(0x14); // EQ
+    a.jumpi("allow");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    a.label("allow");
+    emit_multicall_body(&mut a, selector, 0xf4);
+    a.finish().0
+}
+
+fn data_section_non_fp_fixture() -> Vec<u8> {
+    let mut a = Asm::default();
+    a.push0();
+    a.push0();
+    a.op(0xf3); // RETURN
+    let (mut code, _) = a.finish();
+    // Unreachable appended data section containing COINBASE (0x41) and
+    // BASEFEE (0x48) bytes that must not be treated as executable signals.
+    code.extend_from_slice(&[0x41, 0x48, 0x41, 0x48, 0x41, 0x48]);
+    code
+}
+
 fn adversarial_code(len: usize) -> Vec<u8> {
     const POOL: [u8; 16] = [
         0x5b, 0x5b, 0x57, 0x56, 0x35, 0x36, 0x1a, 0x1c, 0x16, 0xf1, 0xf4, 0xfa, 0x34, 0x41, 0x31,
@@ -1213,7 +1523,7 @@ fn adversarial_code(len: usize) -> Vec<u8> {
     out
 }
 
-fn command_tuples(report: &MevRouterReport) -> Vec<(u8, usize)> {
+fn command_tuples(report: &MevRouterReport) -> Vec<(u16, usize)> {
     report
         .compact_commands
         .iter()
@@ -1507,6 +1817,202 @@ fn twenty_four_kib_adversarial_bytecode_is_bounded_and_deterministic() {
     assert_eq!(first, second);
     assert_eq!(first.raw_len, 24 * 1024);
     assert_eq!(first.codehash, keccak256_hex(&code));
+}
+
+fn selector_of(signature: &str) -> u32 {
+    let hash = keccak256_hex(signature.as_bytes());
+    let bytes = decode_hex_bytecode(&hash[..10]).expect("selector hex");
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[test]
+fn selectors_match_keccak256_signatures() {
+    assert_eq!(
+        SELECTOR_UNISWAP_V2_SWAP,
+        selector_of("swap(uint256,uint256,address,bytes)")
+    );
+    assert_eq!(
+        SELECTOR_UNISWAP_V3_SWAP,
+        selector_of("swap(address,bool,int256,uint160,bytes)")
+    );
+    assert_eq!(SELECTOR_WETH_DEPOSIT, selector_of("deposit()"));
+    assert_eq!(SELECTOR_WETH_WITHDRAW, selector_of("withdraw(uint256)"));
+    assert_eq!(SELECTOR_BALANCE_OF, selector_of("balanceOf(address)"));
+    assert_eq!(SELECTOR_MULTICALL_BYTES, selector_of("multicall(bytes[])"));
+    assert_eq!(
+        SELECTOR_MULTICALL_BYTES_VALUE,
+        selector_of("multicall(uint256,bytes[])")
+    );
+    assert_eq!(
+        SELECTOR_AGGREGATE3,
+        selector_of("aggregate3((address,bool,bytes)[])")
+    );
+    assert_eq!(
+        SELECTOR_AGGREGATE3_VALUE,
+        selector_of("aggregate3Value((address,bool,uint256,bytes)[])")
+    );
+}
+
+#[test]
+fn compact_shr240_dispatcher_recovers_sorted_two_byte_commands() {
+    let (code, labels) =
+        compact_dispatch_fixture(CompactDispatchKind::Shr240, [0x0102, 0x0000, 0x00ff]);
+    let report = analyze_mev_router(&code);
+    assert_eq!(report.class, ContractClass::CompactCommandRouter);
+    assert_eq!(
+        report.compact_dispatch_kinds,
+        vec![CompactDispatchKind::Shr240]
+    );
+    assert_eq!(
+        command_tuples(&report),
+        vec![
+            (0x0000, labels["cmd0"]),
+            (0x00ff, labels["cmd255"]),
+            (0x0102, labels["cmd258"]),
+        ]
+    );
+    assert!(report.compact_commands.windows(2).all(|w| w[0] < w[1]));
+    let insns = disassemble(&code);
+    for cmd in &report.compact_commands {
+        assert!(
+            insns
+                .iter()
+                .any(|i| i.pc == cmd.target_pc && i.opcode.byte == 0x5b),
+            "target pc must be a JUMPDEST"
+        );
+    }
+}
+
+#[test]
+fn standard_shr224_and_div224_dispatchers_are_not_compact() {
+    for code in [erc20_fixture(), div224_dispatcher_fixture()] {
+        let report = analyze_mev_router(&code);
+        assert!(report.compact_dispatch_kinds.is_empty());
+        assert!(report.compact_commands.is_empty());
+        assert_eq!(report.class, ContractClass::StandardContract);
+    }
+}
+
+#[test]
+fn eip1967_payable_fallback_proxy_single_delegatecall_is_not_flagged() {
+    let code = eip1967_payable_proxy_fixture();
+    let report = analyze_mev_router(&code);
+    assert!(!report.multicall.has_delegatecall_in_loop);
+    assert!(!report.multicall.is_multicall_router);
+    assert!(report.multicall.loop_pcs.is_empty());
+    assert!(report.multicall.delegatecall_loop_pcs.is_empty());
+    assert_eq!(report.multicall.safety, MulticallSafety::NotApplicable);
+    assert!(report.findings.is_empty());
+    assert_eq!(report.class, ContractClass::StandardContract);
+    let (analysis, _insns, _cfg) = analyze_bytecode(&code);
+    assert!(analysis.proxy.has_delegatecall);
+}
+
+#[test]
+fn coinbase_zero_value_call_is_not_bribe_but_nonzero_and_symbolic_are() {
+    let report = analyze_mev_router(&mixed_coinbase_calls_fixture());
+    let bribes: Vec<Option<u64>> = report
+        .builder_bribes
+        .iter()
+        .map(|bribe| bribe.static_value)
+        .collect();
+    assert_eq!(bribes, vec![Some(0x10), None]);
+    assert_eq!(report.builder_bribes.len(), 2);
+    assert_eq!(report.class, ContractClass::MevSearcherBot);
+}
+
+#[test]
+fn selfbalance_profit_assertion_guard_is_detected() {
+    let report = analyze_mev_router(&selfbalance_profit_fixture());
+    assert!(report.mev_signals.has_profit_assertion_guard);
+    assert!(!report.mev_signals.uses_coinbase);
+}
+
+#[test]
+fn callvalue_iszero_guard_with_revert_fallthrough_certifies_safe() {
+    let report = analyze_mev_router(&multicall_iszero_guard_fixture(SELECTOR_MULTICALL_BYTES));
+    assert_eq!(report.class, ContractClass::MulticallRouter);
+    assert!(report.multicall.has_delegatecall_in_loop);
+    assert!(report.multicall.has_callvalue_zero_guard);
+    assert_eq!(report.multicall.safety, MulticallSafety::Safe);
+    assert_eq!(
+        report.multicall.safety_reason.as_deref(),
+        Some("callvalue_guarded_delegatecall_loop")
+    );
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn callvalue_inverted_polarity_guard_is_still_critical() {
+    let report = analyze_mev_router(&multicall_inverted_callvalue_guard_fixture(
+        SELECTOR_MULTICALL_BYTES,
+    ));
+    assert_eq!(report.class, ContractClass::MulticallRouter);
+    assert!(report.multicall.has_delegatecall_in_loop);
+    assert!(!report.multicall.has_callvalue_zero_guard);
+    assert_eq!(report.multicall.safety, MulticallSafety::Critical);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].code,
+        FindingCode::PayableDelegatecallLoop
+    );
+}
+
+#[test]
+fn only_owner_guarded_payable_delegatecall_loop_remains_critical() {
+    let report = analyze_mev_router(&only_owner_payable_multicall_fixture(
+        SELECTOR_MULTICALL_BYTES,
+    ));
+    assert_eq!(report.class, ContractClass::MulticallRouter);
+    assert!(report.multicall.has_delegatecall_in_loop);
+    assert!(!report.multicall.has_callvalue_zero_guard);
+    assert_eq!(report.multicall.safety, MulticallSafety::Critical);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].code,
+        FindingCode::PayableDelegatecallLoop
+    );
+}
+
+#[test]
+fn call_only_multicall_loop_is_certified_safe() {
+    let report = analyze_mev_router(&multicall_call_loop_fixture(SELECTOR_MULTICALL_BYTES));
+    assert_eq!(report.class, ContractClass::MulticallRouter);
+    assert!(report.multicall.has_call_in_loop);
+    assert!(!report.multicall.has_delegatecall_in_loop);
+    assert!(!report.multicall.has_staticcall_in_loop);
+    assert_eq!(report.multicall.safety, MulticallSafety::Safe);
+    assert_eq!(
+        report.multicall.safety_reason.as_deref(),
+        Some("call_only_batch_loop_or_selector")
+    );
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn multicall_deadline_and_aggregate3value_selectors_are_recognized() {
+    for selector in [SELECTOR_MULTICALL_BYTES_VALUE, SELECTOR_AGGREGATE3_VALUE] {
+        let report = analyze_mev_router(&multicall_call_loop_fixture(selector));
+        assert_eq!(report.class, ContractClass::MulticallRouter);
+        assert_eq!(
+            report.multicall.selectors,
+            vec![format!("0x{selector:08x}")]
+        );
+    }
+}
+
+#[test]
+fn unreachable_data_section_coinbase_and_basefee_bytes_are_not_false_positives() {
+    let code = data_section_non_fp_fixture();
+    let report = analyze_mev_router(&code);
+    assert_eq!(report.raw_len, code.len());
+    assert_eq!(report.mev_signals, MevSignals::default());
+    assert!(!report.mev_signals.uses_coinbase);
+    assert!(!report.mev_signals.checks_basefee);
+    assert!(report.builder_bribes.is_empty());
+    assert!(report.dex_calls.is_empty());
+    assert!(report.findings.is_empty());
+    assert_eq!(report.class, ContractClass::StandardContract);
 }
 
 #[test]
