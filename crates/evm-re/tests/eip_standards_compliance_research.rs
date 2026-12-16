@@ -387,7 +387,7 @@ static STANDARDS: &[StandardSpec] = &[
         ],
         bool_functions: &[],
         interface_id: Some("0x80ac58cd"),
-        invalid_interface_id: None,
+        invalid_interface_id: Some("0xffffffff"),
         anchor_selectors: &["0x6352211e", "0x42842e0e", "0xb88d4fde", "0x081812fc"],
         anchor_events: &[],
         slots: &[],
@@ -403,7 +403,7 @@ static STANDARDS: &[StandardSpec] = &[
         ],
         bool_functions: &[],
         interface_id: Some("0xd9b67a26"),
-        invalid_interface_id: None,
+        invalid_interface_id: Some("0xffffffff"),
         anchor_selectors: &["0x00fdd58e", "0x4e1273f4", "0xf242432a", "0x2eb2c2d6"],
         anchor_events: &[
             "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62",
@@ -501,6 +501,7 @@ enum DeviationKind {
     ViewFunctionMutatesState,
     MissingBoolReturn,
     MissingErc165Declaration,
+    InvalidErc165WildcardReturn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -567,6 +568,9 @@ fn function_mutates_state(
     cfg: &ControlFlowGraph,
     entry: &FunctionEntry,
 ) -> bool {
+    // `is_state_modifying` covers SSTORE, TSTORE (EIP-1153), LOG0..LOG4,
+    // CREATE/CREATE2, CALL-family mutations, and SELFDESTRUCT -- every opcode
+    // forbidden by a STATICCALL context (the EVM mutability guarantee for `view`).
     let (reachable, _) =
         CfaResult::reachable_from_context_sensitive(insns, cfg, entry.entry_pc, 1024);
     for pc in reachable {
@@ -609,11 +613,65 @@ fn function_returns_bool(
     false
 }
 
+/// Detect a `supportsInterface(bytes4)` body that ignores its argument and
+/// blindly returns `true`, which violates EIP-165's mandatory rejection of
+/// `0xffffffff` (and every unsupported interface id).
+fn supports_interface_is_wildcard_true(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry: &FunctionEntry,
+) -> bool {
+    let (reachable, _) =
+        CfaResult::reachable_from_context_sensitive(insns, cfg, entry.entry_pc, 1024);
+    let mut reads_calldata = false;
+    let mut has_argument_dependent_op = false;
+    let mut returns_bool_word = false;
+    let mut stores_constant_true = false;
+
+    for pc in reachable {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        let slice = &insns[block.insn_start..block.insn_end];
+        for (idx, insn) in slice.iter().enumerate() {
+            match insn.opcode.byte {
+                0x35 => reads_calldata = true,
+                0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x18 | 0x57 => {
+                    has_argument_dependent_op = true;
+                }
+                0x52 => {
+                    // MSTORE with a literal `1` value in the preceding window.
+                    let start = idx.saturating_sub(4);
+                    if slice[start..idx]
+                        .iter()
+                        .any(|prev| prev.opcode.is_push() && prev.imm_as_u64() == Some(1))
+                    {
+                        stores_constant_true = true;
+                    }
+                }
+                0xf3 => {
+                    let start = idx.saturating_sub(10);
+                    if slice[start..idx]
+                        .iter()
+                        .any(|prev| prev.opcode.is_push() && prev.imm_as_u64() == Some(0x20))
+                    {
+                        returns_bool_word = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    returns_bool_word && stores_constant_true && (!reads_calldata || !has_argument_dependent_op)
+}
+
 fn compute_score(passed: usize, total: usize) -> f64 {
     if total == 0 {
         return 0.0;
     }
-    ((passed as f64 / total as f64) * 10_000.0).round() / 10_000.0
+    let passed = passed.min(total);
+    (((passed as f64 / total as f64) * 10_000.0).round() / 10_000.0).clamp(0.0, 1.0)
 }
 
 fn audit_standard(
@@ -642,18 +700,27 @@ fn audit_standard(
         }
     }
 
-    let applicable = spec
-        .anchor_selectors
-        .iter()
-        .any(|selector| matched_selectors.contains(selector))
-        || spec
-            .anchor_events
+    // ERC-721 shares `balanceOf`, `transferFrom`, `approve`, and the
+    // `Transfer`/`Approval` events with ERC-20. Never classify an ERC-721-only
+    // shape as ERC-20, even if it also exposes an Enumerable `totalSupply`.
+    let erc721_only_shape = matched_selectors.contains("0x6352211e")
+        && (matched_selectors.contains("0x42842e0e") || matched_selectors.contains("0xb88d4fde"))
+        && !matched_selectors.contains("0xa9059cbb")
+        && !matched_selectors.contains("0xdd62ed3e");
+
+    let applicable = !(spec.id == "ERC-20" && erc721_only_shape)
+        && (spec
+            .anchor_selectors
             .iter()
-            .any(|topic| matched_events.contains(topic))
-        || spec
-            .slots
-            .iter()
-            .any(|slot| word_in_code(slot.value, code_words));
+            .any(|selector| matched_selectors.contains(selector))
+            || spec
+                .anchor_events
+                .iter()
+                .any(|topic| matched_events.contains(topic))
+            || spec
+                .slots
+                .iter()
+                .any(|slot| word_in_code(slot.value, code_words)));
 
     if !applicable {
         return StandardReport {
@@ -768,16 +835,21 @@ fn audit_standard(
         }
     }
 
-    if let Some(invalid_id) = spec.invalid_interface_id {
+    if let Some(invalid_id) = spec.invalid_interface_id
+        && matched_selectors.contains("0x01ffc9a7")
+    {
         total += 1;
-        if word_in_code(invalid_id, code_words) {
-            passed += 1;
-        } else {
+        let wildcard_true = function_map
+            .get("0x01ffc9a7")
+            .is_some_and(|entry| supports_interface_is_wildcard_true(insns, cfg, entry));
+        if wildcard_true {
             deviations.push(Deviation {
-                kind: DeviationKind::MissingErc165Declaration,
-                target: format!("{} rejects {}", spec.id, invalid_id),
+                kind: DeviationKind::InvalidErc165WildcardReturn,
+                target: format!("{} supportsInterface({})", spec.id, invalid_id),
                 hex_id: Some(invalid_id.to_string()),
             });
+        } else {
+            passed += 1;
         }
     }
 
@@ -913,22 +985,47 @@ fn body_void_mutating() -> Vec<u8> {
     vec![0x5b, 0x60, 0x00, 0x60, 0x00, 0x55, 0x00]
 }
 
-fn body_supports_interface(interface_id: Option<&str>, include_invalid: bool) -> Vec<u8> {
+/// Build a genuinely calldata-driven ERC-165 `supportsInterface(bytes4)` body.
+/// It returns `true` iff the argument equals one of `supported`, so it returns
+/// `false` for `0xffffffff` without needing a literal `0xffffffff` constant.
+fn body_supports_interface(supported: &[&str]) -> Vec<u8> {
     let mut out = vec![0x5b];
-    if let Some(id) = interface_id {
-        let bytes = selector_bytes(id);
-        out.push(0x63);
-        out.extend_from_slice(&bytes);
-        out.push(0x50);
+    if supported.is_empty() {
+        out.push(0x5f);
+    } else {
+        for (idx, interface_id) in supported.iter().enumerate() {
+            // CALLDATALOAD(0x04) >> 0xe0 == interface_id
+            out.extend_from_slice(&[0x60, 0x04, 0x35, 0x60, 0xe0, 0x1c, 0x63]);
+            out.extend_from_slice(&selector_bytes(interface_id));
+            out.push(0x14);
+            if idx > 0 {
+                out.push(0x17);
+            }
+        }
     }
-    if include_invalid {
-        out.extend_from_slice(&[0x63, 0xff, 0xff, 0xff, 0xff, 0x50]);
-    }
-    out.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    out.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
     out
 }
 
-fn build_contract(functions: &[(&str, Vec<u8>)], events: &[&str]) -> Vec<u8> {
+/// A broken `supportsInterface` that ignores calldata and always returns true.
+fn body_supports_interface_wildcard_true() -> Vec<u8> {
+    body_bool_true()
+}
+
+fn body_log_view() -> Vec<u8> {
+    // JUMPDEST; LOG1(0, 0, 0); return a word. LOG is forbidden under STATICCALL.
+    vec![0x5b, 0x5f, 0x5f, 0x5f, 0xa1, 0x60, 0x20, 0x5f, 0xf3]
+}
+
+fn body_tstore_view() -> Vec<u8> {
+    // JUMPDEST; TSTORE(0, 0); return a word. TSTORE is forbidden under STATICCALL.
+    vec![0x5b, 0x5f, 0x5f, 0x5d, 0x60, 0x20, 0x5f, 0xf3]
+}
+
+fn build_contract_with_offsets(
+    functions: &[(&str, Vec<u8>)],
+    events: &[&str],
+) -> (Vec<u8>, Vec<usize>) {
     let n = functions.len();
     let preamble_len = 8usize;
     let extract_len = 5usize;
@@ -989,7 +1086,11 @@ fn build_contract(functions: &[(&str, Vec<u8>)], events: &[&str]) -> Vec<u8> {
         out.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xa1, 0x00]);
     }
 
-    out
+    (out, body_pcs)
+}
+
+fn build_contract(functions: &[(&str, Vec<u8>)], events: &[&str]) -> Vec<u8> {
+    build_contract_with_offsets(functions, events).0
 }
 
 fn build_erc1967_contract(slots: &[&str], events: &[&str]) -> Vec<u8> {
@@ -1045,6 +1146,14 @@ fn erc20_events() -> Vec<&'static str> {
         evt("Transfer(address,address,uint256)"),
         evt("Approval(address,address,uint256)"),
     ]
+}
+
+fn erc721_supports_body() -> Vec<u8> {
+    body_supports_interface(&["0x01ffc9a7", "0x80ac58cd"])
+}
+
+fn erc1155_supports_body() -> Vec<u8> {
+    body_supports_interface(&["0x01ffc9a7", "0xd9b67a26"])
 }
 
 fn erc721_functions(supports_body: Vec<u8>) -> Vec<(&'static str, Vec<u8>)> {
@@ -1298,10 +1407,7 @@ fn usdt_style_void_transfer_and_approve_are_both_flagged() {
 
 #[test]
 fn compliant_erc721_with_erc165_scores_one() {
-    let code = build_contract(
-        &erc721_functions(body_supports_interface(Some("0x80ac58cd"), true)),
-        &erc721_events(),
-    );
+    let code = build_contract(&erc721_functions(erc721_supports_body()), &erc721_events());
     let report = audit_bytecode(&code);
     let erc721 = standard_report(&report, "ERC-721");
     let erc165 = standard_report(&report, "ERC-165");
@@ -1319,7 +1425,7 @@ fn compliant_erc721_with_erc165_scores_one() {
 #[test]
 fn erc721_missing_approval_for_all_event_is_reported() {
     let code = build_contract(
-        &erc721_functions(body_supports_interface(Some("0x80ac58cd"), true)),
+        &erc721_functions(erc721_supports_body()),
         &[
             evt("Transfer(address,address,uint256)"),
             evt("Approval(address,address,uint256)"),
@@ -1339,7 +1445,7 @@ fn erc721_missing_approval_for_all_event_is_reported() {
 #[test]
 fn erc721_missing_erc165_declaration_is_reported() {
     let code = build_contract(
-        &erc721_functions(body_supports_interface(None, true)),
+        &erc721_functions(body_supports_interface(&["0x01ffc9a7"])),
         &erc721_events(),
     );
     let report = audit_bytecode(&code);
@@ -1359,7 +1465,7 @@ fn erc165_rejection_of_invalid_interface_is_checked() {
     let compliant = build_contract(
         &[fn_entry(
             "supportsInterface(bytes4)",
-            body_supports_interface(Some("0x01ffc9a7"), true),
+            body_supports_interface(&["0x01ffc9a7"]),
         )],
         &[],
     );
@@ -1368,18 +1474,18 @@ fn erc165_rejection_of_invalid_interface_is_checked() {
     assert_eq!(erc165.status, ComplianceStatus::FullyCompliant);
     assert_eq!(erc165.score, 1.0);
 
-    let missing_rejection = build_contract(
+    let wildcard_true = build_contract(
         &[fn_entry(
             "supportsInterface(bytes4)",
-            body_supports_interface(Some("0x01ffc9a7"), false),
+            body_supports_interface_wildcard_true(),
         )],
         &[],
     );
-    let report = audit_bytecode(&missing_rejection);
+    let report = audit_bytecode(&wildcard_true);
     let erc165 = standard_report(&report, "ERC-165");
     assert_eq!(erc165.status, ComplianceStatus::PartiallyCompliant);
     assert!(erc165.deviations.iter().any(|deviation| {
-        deviation.kind == DeviationKind::MissingErc165Declaration
+        deviation.kind == DeviationKind::InvalidErc165WildcardReturn
             && deviation.hex_id.as_deref() == Some("0xffffffff")
     }));
 }
@@ -1389,7 +1495,7 @@ fn erc165_rejection_of_invalid_interface_is_checked() {
 #[test]
 fn compliant_erc1155_with_erc165_scores_one() {
     let code = build_contract(
-        &erc1155_functions(body_supports_interface(Some("0xd9b67a26"), true)),
+        &erc1155_functions(erc1155_supports_body()),
         &erc1155_events(),
     );
     let report = audit_bytecode(&code);
@@ -1540,6 +1646,211 @@ fn erc3156_partial_lender_reports_missing_flash_loan_selector() {
         "flashLoan(address,address,uint256,bytes)"
     ));
     assert_eq!(erc3156.deviations.len(), 1);
+}
+
+// --- Red-team regression hardening -----------------------------------------
+
+#[test]
+fn pure_erc721_is_not_penalized_as_erc20() {
+    let code = build_contract(&erc721_functions(erc721_supports_body()), &erc721_events());
+    let report = audit_bytecode(&code);
+    let erc20 = standard_report(&report, "ERC-20");
+    assert_eq!(erc20.status, ComplianceStatus::NotApplicable);
+    assert_eq!(erc20.score, 0.0);
+    assert!(erc20.deviations.is_empty());
+    assert_eq!(
+        standard_report(&report, "ERC-721").status,
+        ComplianceStatus::FullyCompliant
+    );
+
+    // Even an ERC-721 Enumerable shape (extra totalSupply) must stay N/A for
+    // ERC-20 when the ERC-20-only transfer/allowance surface is absent.
+    let mut functions = erc721_functions(erc721_supports_body());
+    functions.push(fn_entry("totalSupply()", body_view_uint()));
+    let code = build_contract(&functions, &erc721_events());
+    let report = audit_bytecode(&code);
+    let erc20 = standard_report(&report, "ERC-20");
+    assert_eq!(erc20.status, ComplianceStatus::NotApplicable);
+    assert_eq!(erc20.score, 0.0);
+    assert!(erc20.deviations.is_empty());
+    assert_eq!(
+        standard_report(&report, "ERC-721").status,
+        ComplianceStatus::FullyCompliant
+    );
+}
+
+#[test]
+fn wildcard_supports_interface_is_flagged_even_with_dead_invalid_constant() {
+    // Old heuristic only checked whether the literal 0xffffffff appeared in a
+    // PUSH immediate. A buggy implementation that discards it and returns true
+    // for every id must still be flagged.
+    let mut body = vec![0x5b];
+    body.extend_from_slice(&[0x63, 0x01, 0xff, 0xc9, 0xa7, 0x50]);
+    body.extend_from_slice(&[0x63, 0xff, 0xff, 0xff, 0xff, 0x50]);
+    body.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+    let code = build_contract(&[fn_entry("supportsInterface(bytes4)", body)], &[]);
+    let report = audit_bytecode(&code);
+    let erc165 = standard_report(&report, "ERC-165");
+    assert_eq!(erc165.status, ComplianceStatus::PartiallyCompliant);
+    assert!(erc165.deviations.iter().any(|deviation| {
+        deviation.kind == DeviationKind::InvalidErc165WildcardReturn
+            && deviation.hex_id.as_deref() == Some("0xffffffff")
+    }));
+}
+
+#[test]
+fn log_inside_view_balance_of_is_flagged_as_state_mutating() {
+    let balance_selector = sel("balanceOf(address)");
+    let mut functions = erc20_functions();
+    for (selector, body) in &mut functions {
+        if *selector == balance_selector {
+            *body = body_log_view();
+        }
+    }
+    let code = build_contract(&functions, &erc20_events());
+    let report = audit_bytecode(&code);
+    let erc20 = standard_report(&report, "ERC-20");
+    assert!(has_deviation(
+        erc20,
+        DeviationKind::ViewFunctionMutatesState,
+        "balanceOf(address)"
+    ));
+    assert_eq!(erc20.score, compute_score(13, 14));
+}
+
+#[test]
+fn tstore_inside_view_balance_of_is_flagged_as_state_mutating() {
+    let balance_selector = sel("balanceOf(address)");
+    let mut functions = erc20_functions();
+    for (selector, body) in &mut functions {
+        if *selector == balance_selector {
+            *body = body_tstore_view();
+        }
+    }
+    let code = build_contract(&functions, &erc20_events());
+    let report = audit_bytecode(&code);
+    let erc20 = standard_report(&report, "ERC-20");
+    assert!(has_deviation(
+        erc20,
+        DeviationKind::ViewFunctionMutatesState,
+        "balanceOf(address)"
+    ));
+    assert_eq!(erc20.score, compute_score(13, 14));
+}
+
+#[test]
+fn revert_branch_does_not_false_positive_missing_bool_return() {
+    // JUMPDEST; CALLDATASIZE; PUSH2 <success>; JUMPI; REVERT(0,0);
+    // success: JUMPDEST; MSTORE(0, 1); RETURN(0, 0x20)
+    let placeholder = vec![
+        0x5b, 0x36, 0x61, 0x00, 0x00, 0x57, 0x60, 0x00, 0x60, 0x00, 0xfd, 0x5b, 0x60, 0x01, 0x60,
+        0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    ];
+    let transfer_selector = sel("transfer(address,uint256)");
+    let approve_selector = sel("approve(address,uint256)");
+    let mut functions = erc20_functions();
+    for (selector, body) in &mut functions {
+        if *selector == transfer_selector || *selector == approve_selector {
+            *body = placeholder.clone();
+        }
+    }
+    let (_, offsets) = build_contract_with_offsets(&functions, &erc20_events());
+    for (idx, (selector, body)) in functions.iter_mut().enumerate() {
+        if *selector == transfer_selector || *selector == approve_selector {
+            let success_pc = (offsets[idx] + 11) as u16;
+            body[3] = (success_pc >> 8) as u8;
+            body[4] = (success_pc & 0xff) as u8;
+        }
+    }
+    let code = build_contract(&functions, &erc20_events());
+    let report = audit_bytecode(&code);
+    let erc20 = standard_report(&report, "ERC-20");
+    assert!(!has_deviation(
+        erc20,
+        DeviationKind::MissingBoolReturn,
+        "transfer(address,uint256)"
+    ));
+    assert!(!has_deviation(
+        erc20,
+        DeviationKind::MissingBoolReturn,
+        "approve(address,uint256)"
+    ));
+    assert_eq!(erc20.status, ComplianceStatus::FullyCompliant);
+}
+
+#[test]
+fn erc1967_upgraded_event_presence_is_distinguished() {
+    let with_upgraded = build_erc1967_contract(
+        &[slot("implementation")],
+        &[
+            evt("Upgraded(address)"),
+            evt("AdminChanged(address,address)"),
+            evt("BeaconUpgraded(address)"),
+        ],
+    );
+    let report = audit_bytecode(&with_upgraded);
+    let erc1967 = standard_report(&report, "ERC-1967");
+    assert_eq!(erc1967.status, ComplianceStatus::FullyCompliant);
+    assert!(
+        erc1967
+            .matched_events
+            .iter()
+            .any(|event| event == "Upgraded(address)")
+    );
+
+    let without_upgraded = build_erc1967_contract(
+        &[slot("implementation")],
+        &[
+            evt("AdminChanged(address,address)"),
+            evt("BeaconUpgraded(address)"),
+        ],
+    );
+    let report = audit_bytecode(&without_upgraded);
+    let erc1967 = standard_report(&report, "ERC-1967");
+    assert_eq!(erc1967.status, ComplianceStatus::PartiallyCompliant);
+    assert!(has_deviation(
+        erc1967,
+        DeviationKind::MissingRequiredEvent,
+        "Upgraded(address)"
+    ));
+}
+
+#[test]
+fn erc3156_flash_lender_and_borrower_shapes_are_distinct() {
+    let lender = build_contract(
+        &[
+            fn_entry("maxFlashLoan(address)", body_view_uint()),
+            fn_entry("flashFee(address,uint256)", body_view_uint()),
+            fn_entry("flashLoan(address,address,uint256,bytes)", body_bool_true()),
+        ],
+        &[],
+    );
+    let report = audit_bytecode(&lender);
+    let erc3156 = standard_report(&report, "ERC-3156");
+    assert_eq!(erc3156.status, ComplianceStatus::FullyCompliant);
+    assert_eq!(erc3156.matched_selectors.len(), 3);
+    assert!(
+        !erc3156
+            .deviations
+            .iter()
+            .any(|deviation| deviation.kind == DeviationKind::MissingRequiredSelector)
+    );
+
+    let borrower = build_contract(
+        &[fn_entry(
+            "onFlashLoan(address,address,uint256,uint256,bytes)",
+            body_bool_true_mutating(),
+        )],
+        &[],
+    );
+    let report = audit_bytecode(&borrower);
+    let erc3156 = standard_report(&report, "ERC-3156");
+    assert_eq!(erc3156.status, ComplianceStatus::FullyCompliant);
+    assert_eq!(
+        erc3156.matched_selectors,
+        vec!["onFlashLoan(address,address,uint256,uint256,bytes)".to_string()]
+    );
+    assert!(erc3156.deviations.is_empty());
 }
 
 // --- Negative controls, adversarial input, determinism ----------------------
