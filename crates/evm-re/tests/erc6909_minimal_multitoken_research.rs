@@ -36,6 +36,7 @@ const DETECTOR_TRANSFER_FROM_GUARD: &str = "Erc6909TransferFromMissingAllowanceO
 const DETECTOR_SELF_TRANSFER: &str = "Erc6909SelfTransferBalanceInflation";
 const DETECTOR_MISSING_RETURN: &str = "Erc6909MissingReturnTrueBool";
 const DETECTOR_UNPROTECTED_MINT_BURN: &str = "Erc6909UnprotectedMintOrBurn";
+const DETECTOR_APPROVAL_CALLER_BINDING: &str = "Erc6909ApprovalCallerBinding";
 
 // ---------------------------------------------------------------------------
 // 256-bit word helpers (big-endian, wrapping arithmetic as on the EVM)
@@ -377,6 +378,35 @@ fn has_contradiction(assumps: &[Formula]) -> bool {
         if atoms.iter().skip(i + 1).any(|b| **b == na) {
             return true;
         }
+        // Same symbolic value constrained to two distinct constants is unsatisfiable.
+        if let Formula::Eq(x, y) = a {
+            let pair = x
+                .is_const()
+                .map(|w| (*w, y))
+                .or_else(|| y.is_const().map(|w| (*w, x)));
+            if let Some((w, v)) = pair {
+                for b in atoms.iter().skip(i + 1) {
+                    if let Formula::Eq(c, d) = b {
+                        let pair2 = c
+                            .is_const()
+                            .map(|w2| (*w2, d))
+                            .or_else(|| d.is_const().map(|w2| (*w2, c)));
+                        if let Some((w2, v2)) = pair2
+                            && v2 == v
+                            && w != w2
+                        {
+                            return true;
+                        }
+                    }
+                }
+                if word_is_zero(&w) && atoms.iter().any(|b| *b == &Formula::NonZero(v.clone())) {
+                    return true;
+                }
+                if !word_is_zero(&w) && atoms.iter().any(|b| *b == &Formula::Zero(v.clone())) {
+                    return true;
+                }
+            }
+        }
     }
     false
 }
@@ -438,6 +468,17 @@ fn atom_entails(atom: &Formula, goal: &Formula) -> bool {
             let other = if a == v { b } else { a };
             other.is_const().map(word_is_zero).unwrap_or(false)
         }
+        // x != 0 and 0 < x (or x >= nonzero constant) both imply x != 0.
+        (Formula::Ne(a, b), Formula::NonZero(v)) if a == v || b == v => {
+            let other = if a == v { b } else { a };
+            other.is_const().map(word_is_zero).unwrap_or(false)
+        }
+        (Formula::Lt(a, b), Formula::NonZero(v)) if a.is_const() == Some(&ZERO_WORD) && b == v => {
+            true
+        }
+        (Formula::Ge(a, b), Formula::NonZero(v)) if a == v => {
+            b.is_const().map(|w| !word_is_zero(w)).unwrap_or(false)
+        }
         (Formula::NonZero(v), Formula::Zero(gv)) if v == gv => false,
         (Formula::Eq(a, b), Formula::Eq(c, d)) => (a == c && b == d) || (a == d && b == c),
         (Formula::Lt(a, b), Formula::Lt(c, d)) => a == c && b == d,
@@ -483,14 +524,13 @@ fn implies(assumps: &[Formula], goal: &Formula) -> bool {
                 return true;
             }
         }
-        // Or(disjuncts) in the assumptions entails goal if every disjunct matches/entails
-        // one of the goal's disjuncts.
+        // Or(disjuncts) in the assumptions entails goal if every disjunct entails
+        // one of the goal's disjuncts.  Do NOT accept `goal => assumption` here.
         for a in assumps {
             if let Formula::Or(parts) = a {
-                let all_covered = parts.iter().all(|p| {
-                    gs.iter()
-                        .any(|g| p == g || atom_entails(p, g) || atom_entails(g, p))
-                });
+                let all_covered = parts
+                    .iter()
+                    .all(|p| gs.iter().any(|g| p == g || atom_entails(p, g)));
                 if all_covered {
                     return true;
                 }
@@ -518,6 +558,21 @@ fn implies_ge(atoms: &[&Formula], a: &Val, b: &Val) -> bool {
     }
     if let (Some(wa), Some(wb)) = (a.is_const(), b.is_const())
         && wa >= wb
+    {
+        return true;
+    }
+    // Strictly greater implies greater-or-equal: `b < a` => `a >= b`.
+    if atoms
+        .iter()
+        .any(|f| matches!(f, Formula::Lt(x, y) if x == b && y == a))
+    {
+        return true;
+    }
+    // Every nonzero uint256 is >= 0.
+    if b.is_const() == Some(&ZERO_WORD)
+        && atoms
+            .iter()
+            .any(|f| atom_entails(f, &Formula::NonZero(a.clone())))
     {
         return true;
     }
@@ -842,6 +897,10 @@ fn eval_iszero(a: Val) -> Val {
         Val::Unary(UnOp::IsZero, inner) => {
             // Truthiness of ISZERO(ISZERO(x)) matches truthiness of x.
             *inner
+        }
+        Val::Bin(BinOp::Xor, a, b) | Val::Bin(BinOp::Sub, a, b) => {
+            // ISZERO(a ^ b) and ISZERO(a - b) (wrapping) are exactly a == b.
+            mk_bin(BinOp::Eq, *a, *b)
         }
         other => Val::Unary(UnOp::IsZero, Box::new(other)),
     }
@@ -1528,6 +1587,30 @@ fn value_is_add_balance_amount(value: &Val, addr: &Val, id: &Val, amount: &Val) 
     }
 }
 
+fn is_allowance_slot(slot: &Val, sender: &Val, id: &Val) -> bool {
+    // Canonical ERC-6909 allowance[owner][spender][id] layout: the owner key must be
+    // the sender argument and the spender key must be CALLER (not another calldata key).
+    let keys = slot_keys(slot);
+    keys.len() == 3 && keys[0] == *sender && keys[1] == Val::Caller && keys[2] == *id
+}
+
+fn is_operator_slot(slot: &Val, sender: &Val) -> bool {
+    // Canonical ERC-6909 isOperator[owner][operator] layout.
+    let keys = slot_keys(slot);
+    keys.len() == 2 && keys[0] == *sender && keys[1] == Val::Caller
+}
+
+fn value_is_allowance_decrement(value: &Val, allow_load: &Val, amount: &Val) -> bool {
+    match value {
+        Val::Bin(BinOp::Sub, a, b) => a.as_ref() == allow_load && b.as_ref() == amount,
+        _ => false,
+    }
+}
+
+fn same_assumptions(a: &[Formula], b: &[Formula]) -> bool {
+    a.len() == b.len() && a.iter().all(|f| b.contains(f)) && b.iter().all(|f| a.contains(f))
+}
+
 fn auth_disjuncts_transfer_from(
     sloads: &BTreeSet<Val>,
     sender: &Val,
@@ -1541,14 +1624,10 @@ fn auth_disjuncts_transfer_from(
         let Some(slot) = s.s_load_slot() else {
             continue;
         };
-        let keys = slot_keys(slot);
-        let has_sender = keys.iter().any(|k| k == sender);
-        let has_caller = keys.contains(&Val::Caller);
-        let has_id = keys.iter().any(|k| k == id);
-        if has_sender && has_caller && has_id {
+        if is_allowance_slot(slot, sender, id) {
             disjuncts.push(f_ge(s.clone(), amount.clone()));
             allowances.push((slot.clone(), s.clone()));
-        } else if has_sender && has_caller {
+        } else if is_operator_slot(slot, sender) {
             disjuncts.push(Formula::NonZero(s.clone()));
         }
     }
@@ -1563,14 +1642,10 @@ fn find_first_transfer_from_guard_issue(trace: &FunctionTrace) -> Option<(usize,
     let auth = make_or(disjuncts.clone());
     let mut non_allowance_disjuncts = vec![f_eq(Val::Caller, sender.clone())];
     for s in &trace.sloads {
-        if let Some(slot) = s.s_load_slot() {
-            let keys = slot_keys(slot);
-            let has_sender = keys.contains(&sender);
-            let has_caller = keys.contains(&Val::Caller);
-            let has_id = keys.contains(&id);
-            if has_sender && has_caller && !has_id {
-                non_allowance_disjuncts.push(Formula::NonZero(s.clone()));
-            }
+        if let Some(slot) = s.s_load_slot()
+            && is_operator_slot(slot, &sender)
+        {
+            non_allowance_disjuncts.push(Formula::NonZero(s.clone()));
         }
     }
     let non_allowance_auth = make_or(non_allowance_disjuncts);
@@ -1582,10 +1657,7 @@ fn find_first_transfer_from_guard_issue(trace: &FunctionTrace) -> Option<(usize,
             continue;
         }
         // Only inspect balance writes (exclude allowance mapping writes).
-        let keys = slot_keys(&ev.slot);
-        let is_allowance_slot =
-            keys.contains(&sender) && keys.contains(&Val::Caller) && keys.contains(&id);
-        if is_allowance_slot {
+        if is_allowance_slot(&ev.slot, &sender, &id) {
             continue;
         }
         if !refine_ge_implication(&ev.assumptions, &auth) {
@@ -1616,18 +1688,18 @@ fn find_first_transfer_from_guard_issue(trace: &FunctionTrace) -> Option<(usize,
         if infinite {
             continue;
         }
-        let has_finite_decrement = ev.history.iter().any(|op| match op {
-            TraceOp::Write { slot, value } => {
-                slot == allow_slot
-                    && match value {
-                        Val::Bin(BinOp::Sub, a, b) => {
-                            a.as_ref() == allow_load && b.as_ref() == &amount
-                        }
-                        _ => false,
-                    }
-            }
-            _ => false,
-        });
+        // A finite allowance decrement may appear before OR after the balance SSTOREs on the
+        // same path (both are valid CEI/non-CEI orders).  Match path assumptions so a decrement
+        // on the opposite (infinite/other-branch) path cannot hide a missing decrement.
+        let has_finite_decrement = ev
+            .history
+            .iter()
+            .any(|op| matches!(op, TraceOp::Write { slot, value } if slot == allow_slot && value_is_allowance_decrement(value, allow_load, &amount)))
+            || trace.writes.iter().any(|w| {
+                w.slot == *allow_slot
+                    && value_is_allowance_decrement(&w.value, allow_load, &amount)
+                    && same_assumptions(&w.assumptions, &ev.assumptions)
+            });
         if !has_finite_decrement {
             return Some((
                 ev.pc,
@@ -1735,6 +1807,65 @@ fn return_is_true_value(trace: &FunctionTrace) -> bool {
     false
 }
 
+fn find_approval_caller_binding_issue(
+    trace: &FunctionTrace,
+    kind: FnKind,
+) -> Option<(usize, String)> {
+    for ev in &trace.writes {
+        let keys = slot_keys(&ev.slot);
+        if keys.is_empty() {
+            // Ignore scalar bookkeeping writes; approvals live in nested mappings.
+            continue;
+        }
+        let shape_ok = match kind {
+            FnKind::Approve => {
+                keys.len() == 3
+                    && keys[0] == Val::Caller
+                    && keys[1..].contains(&Val::CallData(4))
+                    && keys[1..].contains(&Val::CallData(36))
+            }
+            FnKind::SetOperator => {
+                keys.len() == 2 && keys[0] == Val::Caller && keys[1] == Val::CallData(4)
+            }
+            _ => continue,
+        };
+        if !shape_ok {
+            let detail = if keys.first() != Some(&Val::Caller) {
+                "approve/setOperator write is not keyed by CALLER as the approval owner (calldata-controlled owner or swapped mapping order enables unauthorized approvals)".to_string()
+            } else {
+                "approve/setOperator write is missing the canonical spender/operator or token id key".to_string()
+            };
+            return Some((ev.pc, detail));
+        }
+    }
+    None
+}
+
+fn assumption_restricts_caller_to_nonzero_constant(f: &Formula) -> bool {
+    match f {
+        Formula::Eq(a, b) => match (a, b) {
+            (Val::Caller, Val::Const(w)) | (Val::Const(w), Val::Caller) => !word_is_zero(w),
+            _ => false,
+        },
+        Formula::And(ps) => ps
+            .iter()
+            .any(assumption_restricts_caller_to_nonzero_constant),
+        Formula::Or(ps) => {
+            !ps.is_empty()
+                && ps
+                    .iter()
+                    .all(assumption_restricts_caller_to_nonzero_constant)
+        }
+        _ => false,
+    }
+}
+
+fn assumptions_have_constant_caller_auth(assumps: &[Formula]) -> bool {
+    assumps
+        .iter()
+        .any(assumption_restricts_caller_to_nonzero_constant)
+}
+
 fn find_unprotected_mint_burn(trace: &FunctionTrace, kind: FnKind) -> Option<(usize, String)> {
     let (addr, _to_alias, id, amount) = args_mint_or_burn();
     let mut disjuncts: Vec<Formula> = Vec::new();
@@ -1753,7 +1884,7 @@ fn find_unprotected_mint_burn(trace: &FunctionTrace, kind: FnKind) -> Option<(us
         if info.keys.is_empty() {
             // onlyOwner scalar storage slot.
             disjuncts.push(f_eq(Val::Caller, s.clone()));
-        } else if kind == FnKind::Mint {
+        } else {
             // minters[msg.sender] / roles[msg.sender] mapping: keyed only by caller/constants.
             let has_caller = info.keys.contains(&Val::Caller);
             let only_caller_or_const = info
@@ -1774,16 +1905,18 @@ fn find_unprotected_mint_burn(trace: &FunctionTrace, kind: FnKind) -> Option<(us
         if !(has_addr && has_id) {
             continue;
         }
-        // Do not mistake allowance/isOperator mapping writes for balance mutations.
-        let has_caller = keys.contains(&Val::Caller);
-        if has_caller && keys.contains(&id) && kind == FnKind::Burn {
+        // Do not mistake allowance mapping writes for balance mutations.
+        if kind == FnKind::Burn && is_allowance_slot(&ev.slot, &addr, &id) {
             continue;
         }
-        if !refine_ge_implication(&ev.assumptions, &auth) {
+        let sload_authorized = refine_ge_implication(&ev.assumptions, &auth);
+        // Hardcoded owner / PoolManager authority: CALLER == PUSH15..20 nonzero constant.
+        let const_authorized = assumptions_have_constant_caller_auth(&ev.assumptions);
+        if !sload_authorized && !const_authorized {
             return Some((
                 ev.pc,
                 if kind == FnKind::Mint {
-                    "mint mutates balances without dominating onlyOwner/minters[msg.sender] authorization".to_string()
+                    "mint mutates balances without dominating onlyOwner/minters[msg.sender]/constant-authority authorization".to_string()
                 } else {
                     "burn mutates balances without dominating CALLER==from/isOperator/allowance/onlyOwner authorization".to_string()
                 },
@@ -1921,6 +2054,16 @@ fn analyze_erc6909(raw: &[u8]) -> Erc6909Report {
                 if let Some((pc, detail)) = find_unprotected_mint_burn(&trace, *kind) {
                     push_finding(
                         DETECTOR_UNPROTECTED_MINT_BURN,
+                        Severity::Critical,
+                        pc,
+                        detail,
+                    );
+                }
+            }
+            FnKind::Approve | FnKind::SetOperator => {
+                if let Some((pc, detail)) = find_approval_caller_binding_issue(&trace, *kind) {
+                    push_finding(
+                        DETECTOR_APPROVAL_CALLER_BINDING,
                         Severity::Critical,
                         pc,
                         detail,
@@ -2705,9 +2848,23 @@ enum MintBurnGuard {
     None,
     OwnerScalar,
     MinterMapping,
+    MinterMappingNeZero,
     OriginOwner,
     InvertedOwner,
     NonDominatingAfter,
+    ConstantPoolManager,
+    ConstantPoolManagerInverted,
+    ConstantPoolManagerNonDominatingAfter,
+}
+
+// Uniswap v4 PoolManager-like address: 5 leading zero bytes, encoded as PUSH15.
+const POOL_MANAGER_ADDR: [u8; 20] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x44, 0x4c, 0x5d, 0xc7, 0x5c, 0xb3, 0x58, 0x38, 0x0d, 0x2e,
+    0x3d, 0xe0, 0x8a, 0x90,
+];
+
+fn emit_pool_manager_constant(asm: &mut Asm) {
+    asm.push_bytes(&POOL_MANAGER_ADDR[5..]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2741,6 +2898,33 @@ fn emit_mint_or_burn_body(
             emit_jumpi(asm, &allowed_lbl);
             emit_revert(asm);
         }
+        MintBurnGuard::MinterMappingNeZero => {
+            // require(minters[caller] != 0): branch carries Ne(sload, 0), not NonZero(sload).
+            let revert_lbl = asm.fresh("minter_zero");
+            emit_sload(asm, minter_base, &[Key::Caller], hash_order, mask_addrs);
+            asm.push_u64(0);
+            emit_eq(asm);
+            emit_jumpi(asm, &revert_lbl);
+            emit_jump(asm, &allowed_lbl);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        }
+        MintBurnGuard::ConstantPoolManager => {
+            // require(caller == POOL_MANAGER) with a leading-zero PUSH15 constant.
+            emit_caller(asm);
+            emit_pool_manager_constant(asm);
+            emit_eq(asm);
+            emit_jumpi(asm, &allowed_lbl);
+            emit_revert(asm);
+        }
+        MintBurnGuard::ConstantPoolManagerInverted => {
+            // Inverted/degenerate polarity: both caller==poolManager and != reach the write.
+            emit_caller(asm);
+            emit_pool_manager_constant(asm);
+            emit_eq(asm);
+            emit_jumpi(asm, &allowed_lbl);
+            emit_jump(asm, &allowed_lbl);
+        }
         MintBurnGuard::OriginOwner => {
             emit_origin(asm);
             emit_sload(asm, owner_base, &[], hash_order, mask_addrs);
@@ -2756,7 +2940,8 @@ fn emit_mint_or_burn_body(
             emit_jumpi(asm, &allowed_lbl);
             emit_jump(asm, &allowed_lbl);
         }
-        MintBurnGuard::NonDominatingAfter => {
+        MintBurnGuard::NonDominatingAfter
+        | MintBurnGuard::ConstantPoolManagerNonDominatingAfter => {
             // Guard is emitted AFTER the balance mutation below.
         }
     }
@@ -2809,6 +2994,14 @@ fn emit_mint_or_burn_body(
         let ok_lbl = asm.fresh("late_ok");
         emit_caller(asm);
         emit_sload(asm, owner_base, &[], hash_order, mask_addrs);
+        emit_eq(asm);
+        emit_jumpi(asm, &ok_lbl);
+        emit_revert(asm);
+        asm.label(&ok_lbl);
+    } else if guard == MintBurnGuard::ConstantPoolManagerNonDominatingAfter {
+        let ok_lbl = asm.fresh("late_const_ok");
+        emit_caller(asm);
+        emit_pool_manager_constant(asm);
         emit_eq(asm);
         emit_jumpi(asm, &ok_lbl);
         emit_revert(asm);
@@ -3039,6 +3232,141 @@ mod tests {
 
     fn build_single(sel: [u8; 4], body: impl FnOnce(&mut Asm) + 'static) -> Vec<u8> {
         build_contract(vec![(sel, Box::new(body))])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sequential_balance_update(
+        asm: &mut Asm,
+        from: Key,
+        to: Key,
+        id_off: u64,
+        amount_off: u64,
+        balance_base: u64,
+        mask_addrs: bool,
+        order: HashOrder,
+    ) {
+        emit_sload(
+            asm,
+            balance_base,
+            &[from, Key::Arg(id_off)],
+            order,
+            mask_addrs,
+        );
+        store_mem(asm, 0x80);
+        emit_cd(asm, amount_off);
+        load_mem(asm, 0x80);
+        emit_math_sub(asm);
+        emit_sstore(
+            asm,
+            balance_base,
+            &[from, Key::Arg(id_off)],
+            order,
+            mask_addrs,
+        );
+        emit_sload(
+            asm,
+            balance_base,
+            &[to, Key::Arg(id_off)],
+            order,
+            mask_addrs,
+        );
+        store_mem(asm, 0xa0);
+        emit_cd(asm, amount_off);
+        load_mem(asm, 0xa0);
+        emit_math_add(asm);
+        emit_sstore(
+            asm,
+            balance_base,
+            &[to, Key::Arg(id_off)],
+            order,
+            mask_addrs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_transfer_from_allowance_branch(
+        asm: &mut Asm,
+        balance_base: u64,
+        allowance_base: u64,
+        operator_base: u64,
+        mask_addrs: bool,
+        order: HashOrder,
+        decrement_keys: &[Key],
+        decrement_after_balances: bool,
+    ) {
+        let balances_lbl = asm.fresh("tf_balances");
+        let infinite_lbl = asm.fresh("tf_infinite");
+        let revert_lbl = asm.fresh("tf_revert");
+        let (sender, receiver) = (Key::ArgAddr(4), Key::ArgAddr(36));
+        let id_off = 68u64;
+        let amount_off = 100u64;
+        emit_caller(asm);
+        sender.emit(asm, mask_addrs);
+        emit_eq(asm);
+        emit_jumpi(asm, &balances_lbl);
+        emit_sload(
+            asm,
+            operator_base,
+            &[sender, Key::Caller],
+            order,
+            mask_addrs,
+        );
+        emit_jumpi(asm, &balances_lbl);
+        emit_sload(
+            asm,
+            allowance_base,
+            &[sender, Key::Caller, Key::Arg(id_off)],
+            order,
+            mask_addrs,
+        );
+        store_mem(asm, 0xc0);
+        load_mem(asm, 0xc0);
+        asm.push_word(MAX_WORD);
+        emit_eq(asm);
+        emit_jumpi(asm, &infinite_lbl);
+        emit_cd(asm, amount_off);
+        load_mem(asm, 0xc0);
+        emit_lt(asm);
+        emit_jumpi(asm, &revert_lbl);
+        if !decrement_after_balances {
+            emit_cd(asm, amount_off);
+            load_mem(asm, 0xc0);
+            emit_math_sub(asm);
+            emit_sstore(asm, allowance_base, decrement_keys, order, mask_addrs);
+        }
+        emit_sequential_balance_update(
+            asm,
+            sender,
+            receiver,
+            id_off,
+            amount_off,
+            balance_base,
+            mask_addrs,
+            order,
+        );
+        if decrement_after_balances {
+            emit_cd(asm, amount_off);
+            load_mem(asm, 0xc0);
+            emit_math_sub(asm);
+            emit_sstore(asm, allowance_base, decrement_keys, order, mask_addrs);
+        }
+        emit_return_bool_true(asm);
+        asm.label(&balances_lbl);
+        emit_sequential_balance_update(
+            asm,
+            sender,
+            receiver,
+            id_off,
+            amount_off,
+            balance_base,
+            mask_addrs,
+            order,
+        );
+        emit_return_bool_true(asm);
+        asm.label(&infinite_lbl);
+        emit_jump(asm, &balances_lbl);
+        asm.label(&revert_lbl);
+        emit_revert(asm);
     }
 
     // ---- Keccak-verified selectors and interface id ----
@@ -4104,6 +4432,691 @@ mod tests {
             elapsed
         );
         assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    // ---- Red-team regressions: approval caller binding & mapping order ----
+
+    #[test]
+    fn approve_keyed_on_calldata_owner_flags_caller_binding() {
+        let code = build_single(SEL_APPROVE, |asm| {
+            // Bug: allowance[spender][spender][id] = amount, owner key from calldata.
+            emit_cd(asm, 68);
+            emit_sstore(
+                asm,
+                1,
+                &[Key::ArgAddr(4), Key::ArgAddr(4), Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_APPROVE, DETECTOR_APPROVAL_CALLER_BINDING);
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_APPROVAL_CALLER_BINDING)
+            .unwrap();
+        assert_eq!(f.severity, Severity::Critical);
+    }
+
+    #[test]
+    fn approve_swapped_owner_spender_order_flags() {
+        let code = build_single(SEL_APPROVE, |asm| {
+            // Owner/spender swapped: attacker can approve a victim's tokens to itself.
+            emit_cd(asm, 68);
+            emit_sstore(
+                asm,
+                1,
+                &[Key::ArgAddr(4), Key::Caller, Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_APPROVE, DETECTOR_APPROVAL_CALLER_BINDING);
+    }
+
+    #[test]
+    fn approve_missing_id_key_flags() {
+        let code = build_single(SEL_APPROVE, |asm| {
+            emit_cd(asm, 68);
+            emit_sstore(
+                asm,
+                1,
+                &[Key::Caller, Key::ArgAddr(4)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_APPROVE, DETECTOR_APPROVAL_CALLER_BINDING);
+    }
+
+    #[test]
+    fn set_operator_keyed_on_calldata_owner_flags() {
+        let code = build_single(SEL_SET_OPERATOR, |asm| {
+            // Bug: isOperator[operator][operator] = approved (owner from calldata).
+            emit_cd(asm, 36);
+            emit_sstore(
+                asm,
+                2,
+                &[Key::ArgAddr(4), Key::ArgAddr(4)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_SET_OPERATOR, DETECTOR_APPROVAL_CALLER_BINDING);
+    }
+
+    #[test]
+    fn set_operator_swapped_owner_operator_order_flags() {
+        let code = build_single(SEL_SET_OPERATOR, |asm| {
+            // isOperator[operator][caller]: caller can make itself operator for arbitrary victims.
+            emit_cd(asm, 36);
+            emit_sstore(
+                asm,
+                2,
+                &[Key::ArgAddr(4), Key::Caller],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_SET_OPERATOR, DETECTOR_APPROVAL_CALLER_BINDING);
+    }
+
+    // ---- Red-team regressions: transferFrom guards, mapping order, decrement timing ----
+
+    #[test]
+    fn transfer_from_swapped_allowance_owner_spender_order_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let revert_lbl = asm.fresh("revert");
+            let swapped = [Key::Caller, Key::ArgAddr(4), Key::Arg(68)];
+            emit_sload(asm, 1, &swapped, HashOrder::KeyThenSlot, false);
+            store_mem(asm, 0x80);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_lt(asm);
+            emit_jumpi(asm, &revert_lbl);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_math_sub(asm);
+            emit_sstore(asm, 1, &swapped, HashOrder::KeyThenSlot, false);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn transfer_from_receiver_keyed_operator_guard_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let revert_lbl = asm.fresh("revert");
+            // Wrong key: isOperator[sender][receiver] instead of isOperator[sender][CALLER].
+            emit_sload(
+                asm,
+                2,
+                &[Key::ArgAddr(4), Key::ArgAddr(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_iszero(asm);
+            emit_jumpi(asm, &revert_lbl);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn transfer_from_receiver_keyed_allowance_guard_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let revert_lbl = asm.fresh("revert");
+            let wrong = [Key::ArgAddr(4), Key::ArgAddr(36), Key::Arg(68)];
+            emit_sload(asm, 1, &wrong, HashOrder::KeyThenSlot, false);
+            store_mem(asm, 0x80);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_lt(asm);
+            emit_jumpi(asm, &revert_lbl);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_math_sub(asm);
+            emit_sstore(asm, 1, &wrong, HashOrder::KeyThenSlot, false);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn transfer_from_missing_allowance_id_key_with_amount_check_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let revert_lbl = asm.fresh("revert");
+            // 2D slot [sender][CALLER] used with an amount comparison (missing token id).
+            let missing_id = [Key::ArgAddr(4), Key::Caller];
+            emit_sload(asm, 1, &missing_id, HashOrder::KeyThenSlot, false);
+            store_mem(asm, 0x80);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_lt(asm);
+            emit_jumpi(asm, &revert_lbl);
+            emit_cd(asm, 100);
+            load_mem(asm, 0x80);
+            emit_math_sub(asm);
+            emit_sstore(asm, 1, &missing_id, HashOrder::KeyThenSlot, false);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn transfer_from_inverted_is_operator_polarity_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let revert_lbl = asm.fresh("revert");
+            // Inverted: proceeds only when isOperator[sender][CALLER] == 0.
+            emit_sload(
+                asm,
+                2,
+                &[Key::ArgAddr(4), Key::Caller],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_jumpi(asm, &revert_lbl);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+            asm.label(&revert_lbl);
+            emit_revert(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn transfer_from_inverted_caller_guard_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            let balances_lbl = asm.fresh("balances");
+            // Proceeds only when CALLER != sender (true inverted polarity).
+            emit_caller(asm);
+            Key::ArgAddr(4).emit(asm, false);
+            emit_eq(asm);
+            emit_iszero(asm);
+            emit_jumpi(asm, &balances_lbl);
+            emit_revert(asm);
+            asm.label(&balances_lbl);
+            emit_sequential_balance_update(
+                asm,
+                Key::ArgAddr(4),
+                Key::ArgAddr(36),
+                68,
+                100,
+                0,
+                false,
+                HashOrder::KeyThenSlot,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    #[test]
+    fn clean_allowance_decrement_after_balance_updates_no_fp() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            emit_transfer_from_allowance_branch(
+                asm,
+                0,
+                1,
+                2,
+                false,
+                HashOrder::KeyThenSlot,
+                &[Key::ArgAddr(4), Key::Caller, Key::Arg(68)],
+                true,
+            );
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[test]
+    fn allowance_decrement_wrong_missing_id_slot_still_flags() {
+        let code = build_single(SEL_TRANSFER_FROM, |asm| {
+            emit_transfer_from_allowance_branch(
+                asm,
+                0,
+                1,
+                2,
+                false,
+                HashOrder::KeyThenSlot,
+                &[Key::ArgAddr(4), Key::Caller],
+                true,
+            );
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER_FROM, DETECTOR_TRANSFER_FROM_GUARD);
+    }
+
+    // ---- Red-team regressions: mint/burn authority, constant PUSH15, role mappings ----
+
+    #[test]
+    fn mint_clean_leading_zero_push15_pool_manager_authority() {
+        assert!(POOL_MANAGER_ADDR[..5].iter().all(|&b| b == 0));
+        assert_ne!(POOL_MANAGER_ADDR[5], 0);
+        let mint_sel = sel_from_sig("mint(address,uint256,uint256)");
+        let code = build_single(mint_sel, |asm| {
+            emit_mint_or_burn_body(
+                asm,
+                true,
+                MintBurnGuard::ConstantPoolManager,
+                0,
+                3,
+                4,
+                false,
+                HashOrder::KeyThenSlot,
+            )
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[test]
+    fn mint_inverted_constant_pool_manager_polarity_flags() {
+        let mint_sel = sel_from_sig("mint(address,uint256,uint256)");
+        let code = build_single(mint_sel, |asm| {
+            emit_mint_or_burn_body(
+                asm,
+                true,
+                MintBurnGuard::ConstantPoolManagerInverted,
+                0,
+                3,
+                4,
+                false,
+                HashOrder::KeyThenSlot,
+            )
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, mint_sel, DETECTOR_UNPROTECTED_MINT_BURN);
+    }
+
+    #[test]
+    fn mint_non_dominating_late_constant_guard_flags() {
+        let mint_sel = sel_from_sig("mint(address,uint256,uint256)");
+        let code = build_single(mint_sel, |asm| {
+            emit_mint_or_burn_body(
+                asm,
+                true,
+                MintBurnGuard::ConstantPoolManagerNonDominatingAfter,
+                0,
+                3,
+                4,
+                false,
+                HashOrder::KeyThenSlot,
+            )
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, mint_sel, DETECTOR_UNPROTECTED_MINT_BURN);
+    }
+
+    #[test]
+    fn mint_role_mapping_ne_zero_vyper_hash_order_clean() {
+        let mint_sel = sel_from_sig("mint(address,uint256,uint256)");
+        let code = build_single(mint_sel, |asm| {
+            emit_mint_or_burn_body(
+                asm,
+                true,
+                MintBurnGuard::MinterMappingNeZero,
+                0,
+                3,
+                4,
+                true,
+                HashOrder::SlotThenKey,
+            )
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[test]
+    fn burn_role_mapping_clean() {
+        let burn_sel = sel_from_sig("burn(address,uint256,uint256)");
+        let code = build_single(burn_sel, |asm| {
+            emit_mint_or_burn_body(
+                asm,
+                false,
+                MintBurnGuard::MinterMappingNeZero,
+                0,
+                3,
+                4,
+                true,
+                HashOrder::SlotThenKey,
+            )
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[test]
+    fn mint_minter_mapping_keyed_on_calldata_flags() {
+        let mint_sel = sel_from_sig("mint(address,uint256,uint256)");
+        let code = build_single(mint_sel, |asm| {
+            let allowed_lbl = asm.fresh("allowed");
+            // Wrong: minters[to] where `to` is attacker-controlled calldata.
+            emit_sload(asm, 4, &[Key::ArgAddr(4)], HashOrder::KeyThenSlot, false);
+            emit_jumpi(asm, &allowed_lbl);
+            emit_revert(asm);
+            asm.label(&allowed_lbl);
+            emit_sload(
+                asm,
+                0,
+                &[Key::ArgAddr(4), Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            store_mem(asm, 0x80);
+            emit_cd(asm, 68);
+            load_mem(asm, 0x80);
+            emit_math_add(asm);
+            emit_sstore(
+                asm,
+                0,
+                &[Key::ArgAddr(4), Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, mint_sel, DETECTOR_UNPROTECTED_MINT_BURN);
+    }
+
+    // ---- Red-team regressions: self-transfer dominance, view functions, ERC-165/CBOR ----
+
+    #[test]
+    fn self_transfer_late_guard_after_writes_still_flags() {
+        let code = build_single(SEL_TRANSFER, |asm| {
+            emit_sload(
+                asm,
+                0,
+                &[Key::Caller, Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            store_mem(asm, 0x80);
+            emit_sload(
+                asm,
+                0,
+                &[Key::ArgAddr(4), Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            store_mem(asm, 0xa0);
+            emit_cd(asm, 68);
+            load_mem(asm, 0x80);
+            emit_math_sub(asm);
+            emit_sstore(
+                asm,
+                0,
+                &[Key::Caller, Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            emit_cd(asm, 68);
+            load_mem(asm, 0xa0);
+            emit_math_add(asm);
+            emit_sstore(
+                asm,
+                0,
+                &[Key::ArgAddr(4), Key::Arg(36)],
+                HashOrder::KeyThenSlot,
+                false,
+            );
+            // Non-dominating guard emitted only after the balance SSTOREs.
+            let ok_lbl = asm.fresh("late_ok");
+            emit_caller(asm);
+            Key::ArgAddr(4).emit(asm, false);
+            emit_eq(asm);
+            emit_iszero(asm);
+            emit_jumpi(asm, &ok_lbl);
+            emit_revert(asm);
+            asm.label(&ok_lbl);
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert_detector(&report, SEL_TRANSFER, DETECTOR_SELF_TRANSFER);
+    }
+
+    #[test]
+    fn view_functions_with_unprotected_reads_have_no_findings() {
+        let code = build_contract(vec![
+            (
+                SEL_BALANCE_OF,
+                Box::new(|asm| {
+                    emit_sload(
+                        asm,
+                        0,
+                        &[Key::ArgAddr(4), Key::Arg(36)],
+                        HashOrder::KeyThenSlot,
+                        false,
+                    );
+                    store_mem(asm, 0);
+                    asm.push_u64(0x20);
+                    asm.push_u64(0);
+                    asm.op(0xf3);
+                    // Unreachable after RETURN must not become a finding.
+                    emit_cd(asm, 68);
+                    emit_sstore(
+                        asm,
+                        0,
+                        &[Key::Caller, Key::Arg(36)],
+                        HashOrder::KeyThenSlot,
+                        false,
+                    );
+                }),
+            ),
+            (
+                SEL_ALLOWANCE,
+                Box::new(|asm| {
+                    emit_sload(
+                        asm,
+                        1,
+                        &[Key::ArgAddr(4), Key::ArgAddr(36), Key::Arg(68)],
+                        HashOrder::SlotThenKey,
+                        true,
+                    );
+                    store_mem(asm, 0);
+                    asm.push_u64(0x20);
+                    asm.push_u64(0);
+                    asm.op(0xf3);
+                }),
+            ),
+            (
+                SEL_IS_OPERATOR,
+                Box::new(|asm| {
+                    emit_sload(
+                        asm,
+                        2,
+                        &[Key::ArgAddr(4), Key::ArgAddr(36)],
+                        HashOrder::KeyThenSlot,
+                        false,
+                    );
+                    store_mem(asm, 0);
+                    asm.push_u64(0x20);
+                    asm.push_u64(0);
+                    asm.op(0xf3);
+                }),
+            ),
+        ]);
+        let report = analyze_erc6909(&code);
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+        assert_eq!(report.functions_present.len(), 3);
+    }
+
+    #[test]
+    fn erc165_wildcard_always_true_does_not_reject_invalid() {
+        let code = build_single(SEL_SUPPORTS_INTERFACE, |asm| {
+            emit_return_bool_true(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.erc165.present);
+        assert!(report.erc165.declares_erc6909);
+        assert!(!report.erc165.rejects_invalid);
+    }
+
+    #[test]
+    fn unreachable_dead_erc165_true_does_not_spoof_declaration() {
+        let code = build_single(SEL_SUPPORTS_INTERFACE, |asm| {
+            emit_return_bool_false(asm);
+            let dead = asm.fresh("dead");
+            let true_lbl = asm.fresh("dead_true");
+            let false_lbl = asm.fresh("dead_false");
+            asm.label(&dead);
+            emit_cd(asm, 4);
+            asm.push_u64(0xe0);
+            asm.op(0x1c);
+            asm.op(0x80);
+            asm.push_selector(ERC6909_INTERFACE_ID);
+            emit_eq(asm);
+            emit_jumpi(asm, &true_lbl);
+            emit_jump(asm, &false_lbl);
+            asm.label(&true_lbl);
+            emit_return_bool_true(asm);
+            asm.label(&false_lbl);
+            emit_return_bool_false(asm);
+        });
+        let report = analyze_erc6909(&code);
+        assert!(report.erc165.present);
+        assert!(!report.erc165.declares_erc6909);
+        assert!(report.erc165.rejects_invalid);
+    }
+
+    #[test]
+    fn cbor_metadata_fake_dispatcher_creates_no_functions_or_findings() {
+        let mut code = vec![0x00]; // STOP-only contract
+        let mut payload = vec![0u8; 32];
+        payload[0..4].copy_from_slice(&SEL_TRANSFER_FROM);
+        payload[4..12].copy_from_slice(&[0x33, 0x54, 0x15, 0x5b, 0x60, 0x01, 0x56, 0x00]);
+        code.extend_from_slice(&[0xa1, 0x64, b'i', b'p', b'f', b's', 0x58, 0x20]);
+        code.extend_from_slice(&payload);
+        let cbor_len = (code.len() - 1) as u16;
+        code.extend_from_slice(&cbor_len.to_be_bytes());
+        let report = analyze_erc6909(&code);
+        assert_eq!(report.exec_len, 1);
+        assert!(report.functions_present.is_empty());
+        assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    }
+
+    #[test]
+    fn json_report_with_new_detectors_is_deterministic_and_clean() {
+        let code = build_contract(vec![
+            (
+                SEL_APPROVE,
+                Box::new(|asm| {
+                    emit_cd(asm, 68);
+                    emit_sstore(
+                        asm,
+                        1,
+                        &[Key::ArgAddr(4), Key::ArgAddr(4), Key::Arg(36)],
+                        HashOrder::KeyThenSlot,
+                        false,
+                    );
+                    emit_return_bool_true(asm);
+                }),
+            ),
+            (
+                SEL_TRANSFER_FROM,
+                Box::new(|asm| {
+                    emit_transfer_from_full(
+                        asm,
+                        GuardMode::MissingGuard,
+                        true,
+                        ReturnMode::TrueWord,
+                        0,
+                        1,
+                        2,
+                        false,
+                        HashOrder::KeyThenSlot,
+                    )
+                }),
+            ),
+        ]);
+        let r1 = analyze_erc6909(&code);
+        let r2 = analyze_erc6909(&code);
+        let j1 = serde_json::to_string(&r1).unwrap();
+        let j2 = serde_json::to_string(&r2).unwrap();
+        assert_eq!(j1, j2);
+        let decoded: Erc6909Report = serde_json::from_str(&j1).unwrap();
+        assert_eq!(decoded, r1);
+        assert!(r1.findings.len() >= 2);
+        assert!(r1.findings.windows(2).all(|w| w[0] <= w[1]));
+        for f in &r1.findings {
+            assert!(!f.detail.contains('\n'));
+            assert!(!f.detail.contains('\r'));
+            assert!(!f.detail.contains('"'));
+        }
     }
 
     #[test]
