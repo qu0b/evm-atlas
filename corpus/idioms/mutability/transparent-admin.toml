@@ -1,0 +1,5 @@
+id = "mutability/transparent-admin"
+kind = "failure"
+status = "observed"
+description = "An ifAdmin getter only reads storage for the admin. The transparent proxy delegates other callers, so combined reachability reports nonpayable instead of isolating the view branch."
+bytecode = "0x5f3560e01c80631122334414601057005b34156019575f5ffd5b335f5414602b575f5f5f5f6001545af4005b6001545f5260205ff3"

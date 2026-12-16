@@ -1,0 +1,5 @@
+id = "events/jumpdest-barrier"
+kind = "failure"
+status = "observed"
+description = "With calldata word zero set to 36, a dynamic jump carries a topic to LOG1. The target is unresolved statically and the local fallback stops at JUMPDEST, missing the topic."
+bytecode = "0x7f12121212121212121212121212121212121212121212121212121212121212125f35565b5f5fa100"

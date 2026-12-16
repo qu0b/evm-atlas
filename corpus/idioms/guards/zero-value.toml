@@ -1,0 +1,5 @@
+id = "guards/zero-value"
+kind = "idiom"
+status = "handled"
+description = "CALLVALUE ISZERO guards a storage read. Nonzero value falls through to REVERT. The function is view."
+bytecode = "0x5f3560e01c80631122334414601057005b34156019575f5ffd5b5f5400"

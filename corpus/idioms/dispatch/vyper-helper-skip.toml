@@ -1,0 +1,5 @@
+id = "dispatch/vyper-helper-skip"
+kind = "idiom"
+status = "handled"
+description = "Vyper-style constant true JUMPI skips a helper and reaches a selector comparison with entry PC 23."
+bytecode = "0x5f15600657005b5f3560e01c80631122334414601757005b00"

@@ -1,0 +1,5 @@
+id = "dispatch/inverted-equality"
+kind = "idiom"
+status = "handled"
+description = "EQ followed by ISZERO jumps on mismatch. The matching selector enters at PC 16 by fallthrough."
+bytecode = "0x5f3560e01c806311223344141560125700005b00"

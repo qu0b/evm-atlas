@@ -1,0 +1,5 @@
+id = "proxy/delegation"
+kind = "idiom"
+status = "handled"
+description = "The EIP-7702 delegation designation consists of EF0100 and a twenty-byte target."
+bytecode = "0xef01001122334455667788990011223344556677889900"

@@ -1,0 +1,5 @@
+id = "guards/revert-on-value"
+kind = "idiom"
+status = "handled"
+description = "CALLVALUE jumps directly to REVERT for nonzero value. The fallthrough storage read is view."
+bytecode = "0x5f3560e01c80631122334414601057005b346018575f54005b5f5ffd"
