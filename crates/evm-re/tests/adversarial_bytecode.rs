@@ -629,13 +629,18 @@ fn adversarial_cbor_metadata_tails_never_panic() {
                 code.resize(code.len() + trailer_len, fill);
 
                 let analysis = assert_invariants(&code);
-                let metadata = analysis
-                    .metadata
-                    .expect("Vyper CBOR tail before 32-byte trailer should parse");
-                assert_eq!(metadata.compiler.as_deref(), Some("vyper"));
-                assert_eq!(metadata.offset, 3);
-                assert_eq!(metadata.tail_len, tail.len() + 2 + trailer_len);
-                assert_eq!(analysis.exec_len, 3);
+                if fill == 0x00 {
+                    // Hardened metadata parser (#41) rejects all-zero trailing padding.
+                    assert!(analysis.metadata.is_none());
+                } else {
+                    let metadata = analysis
+                        .metadata
+                        .expect("Vyper CBOR tail before non-zero immutable trailer should parse");
+                    assert_eq!(metadata.compiler.as_deref(), Some("vyper"));
+                    assert_eq!(metadata.offset, 3);
+                    assert_eq!(metadata.tail_len, tail.len() + 2 + trailer_len);
+                    assert_eq!(analysis.exec_len, 3);
+                }
             }
         }
     }
