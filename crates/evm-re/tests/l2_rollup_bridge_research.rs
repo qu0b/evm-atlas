@@ -43,10 +43,17 @@ const ARB_GAS_INFO: [u8; 20] = [
     0x00, 0x00, 0x00, 0x6c,
 ];
 
+// Arbitrum L1-to-L2 address aliasing offset (`applyL1ToL2Alias` / `undoL1ToL2Alias`).
+const ARB_L1_TO_L2_ALIAS_OFFSET: [u8; 20] = [
+    0x11, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x11, 0x11,
+];
+
 // Verified 4-byte keccak256 selectors.
 const SELECTOR_XDOMAIN_SENDER: [u8; 4] = [0x6e, 0x29, 0x6e, 0x45];
 const SELECTOR_LATEST_ROUND_DATA: [u8; 4] = [0xfe, 0xaf, 0x96, 0x8c];
 const SELECTOR_ARB_BLOCK_NUMBER: [u8; 4] = [0xa3, 0xb1, 0xb3, 0x1d];
+const SELECTOR_SEND_MESSAGE: [u8; 4] = [0x3d, 0xbb, 0x20, 0x2b];
 
 const TRUSTED_L1_SENDER: [u8; 20] = [
     0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
@@ -140,7 +147,7 @@ pub struct PredeployUse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FindingCode {
     MissingXDomainSenderCheck,
-    MissingCallerCheck,
+    MissingMessengerCallerCheck,
     MissingL2SequencerCheck,
     MissingSequencerGracePeriod,
     Push0Compatibility,
@@ -177,6 +184,8 @@ pub struct CrossDomainAuthAudit {
     pub caller_check_messenger: bool,
     pub xdomain_sender_selector_call: bool,
     pub xdomain_sender_compared: bool,
+    pub outbound_send_message_selector_call: bool,
+    pub arbitrum_l1_alias_offset_recognized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +194,7 @@ pub struct SequencerAudit {
     pub l2_context: bool,
     pub checked_answer_zero: bool,
     pub checked_grace_period: bool,
+    pub checked_started_at_zero: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +214,37 @@ pub struct L2SecurityReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CondAtom {
+    CallerIsMessenger,
+    XDomainTrusted,
+    AnswerUp,
+    StartedAtZero,
+    GraceElapsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cond {
+    atom: CondAtom,
+    negated: bool,
+}
+
+impl Cond {
+    fn new(atom: CondAtom) -> Self {
+        Self {
+            atom,
+            negated: false,
+        }
+    }
+
+    fn negate(self) -> Self {
+        Self {
+            atom: self.atom,
+            negated: !self.negated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Val {
     Const([u8; 32]),
     Caller,
@@ -211,6 +252,8 @@ enum Val {
     Timestamp,
     CallResult([u8; 4]),
     ChainlinkField { selector: [u8; 4], index: u8 },
+    Cond(Cond),
+    GraceElapsed,
     Unknown(&'static str),
 }
 
@@ -245,6 +288,8 @@ struct Analyzer {
     xdomain_call_pc: Option<usize>,
     has_xdomain_sender_compare: bool,
     xdomain_compare_pc: Option<usize>,
+    has_outbound_send_message: bool,
+    arbitrum_alias_recognized: bool,
     has_arb_block_number_call: bool,
     arb_block_number_calls: usize,
     latest_round_data_pcs: Vec<usize>,
@@ -252,6 +297,8 @@ struct Analyzer {
     answer_zero_pc: Option<usize>,
     has_grace_period: bool,
     grace_pc: Option<usize>,
+    has_started_at_zero_check: bool,
+    revert_blocks: BTreeSet<usize>,
 }
 
 fn word_to_u64(word: &[u8; 32]) -> Option<u64> {
@@ -346,6 +393,19 @@ fn is_known_selector(selector: [u8; 4]) -> bool {
     selector == SELECTOR_XDOMAIN_SENDER
         || selector == SELECTOR_LATEST_ROUND_DATA
         || selector == SELECTOR_ARB_BLOCK_NUMBER
+        || selector == SELECTOR_SEND_MESSAGE
+}
+
+fn is_alias_offset_word(word: &[u8; 32]) -> bool {
+    word_as_address(word) == Some(ARB_L1_TO_L2_ALIAS_OFFSET)
+}
+
+fn is_alias_offset(value: Val) -> bool {
+    matches!(value, Val::Const(word) if is_alias_offset_word(&word))
+}
+
+fn is_sender_provenance(value: Val) -> bool {
+    matches!(value, Val::Caller | Val::Origin | Val::Unknown(_))
 }
 
 fn pushed_known_selector(insn: &Instruction) -> Option<[u8; 4]> {
@@ -394,6 +454,46 @@ impl Analyzer {
     fn note_grace_period(&mut self, pc: usize) {
         self.has_grace_period = true;
         self.grace_pc.get_or_insert(pc);
+    }
+
+    fn note_alias_use(&mut self, a: Val, b: Val) {
+        let alias_and_sender = (is_alias_offset(a) && is_sender_provenance(b))
+            || (is_alias_offset(b) && is_sender_provenance(a));
+        if alias_and_sender {
+            self.arbitrum_alias_recognized = true;
+        }
+    }
+
+    fn handle_guard_jump(&mut self, cond: Cond, pc: usize) {
+        // JUMPI targets a revert block, so the condition being true means failure.
+        match cond.atom {
+            CondAtom::CallerIsMessenger if cond.negated => {
+                self.has_caller_check_messenger = true;
+                self.caller_check_pc.get_or_insert(pc);
+                self.note_predeploy(
+                    Predeploy::L2CrossDomainMessenger,
+                    PredeployUseKind::CallerCheck,
+                    pc,
+                );
+            }
+            CondAtom::XDomainTrusted if cond.negated => {
+                self.has_xdomain_sender_compare = true;
+                self.xdomain_compare_pc.get_or_insert(pc);
+            }
+            CondAtom::AnswerUp if cond.negated => {
+                // True when answer != 0 (sequencer DOWN) -> revert on DOWN is safe.
+                self.note_answer_zero_check(pc);
+            }
+            CondAtom::StartedAtZero if !cond.negated => {
+                // True when startedAt == 0 (sequencer restarting) -> revert is safe.
+                self.has_started_at_zero_check = true;
+            }
+            CondAtom::GraceElapsed if cond.negated => {
+                // True when elapsed <= grace period -> revert is safe.
+                self.note_grace_period(pc);
+            }
+            _ => {}
+        }
     }
 
     fn step(&mut self, insn: &Instruction, bs: &mut BlockState) {
@@ -453,59 +553,111 @@ impl Analyzer {
 
         match byte {
             0x00 | 0x5b => {}
-            0x01 | 0x02 => {
-                let _ = bs.pop();
-                let _ = bs.pop();
-                bs.push(Val::Unknown(insn.opcode.name));
-            }
-            0x03 => {
+            0x01..=0x03 => {
                 let a = bs.pop();
                 let b = bs.pop();
-                let timestamp = matches!(a, Val::Timestamp) || matches!(b, Val::Timestamp);
-                let started_at = is_chainlink_field(a, 2) || is_chainlink_field(b, 2);
-                if timestamp && started_at {
-                    self.note_grace_period(pc);
+                self.note_alias_use(a, b);
+                if byte == 0x03 {
+                    let timestamp = matches!(a, Val::Timestamp) || matches!(b, Val::Timestamp);
+                    let started_at = is_chainlink_field(a, 2) || is_chainlink_field(b, 2);
+                    if timestamp && started_at {
+                        bs.push(Val::GraceElapsed);
+                    } else {
+                        bs.push(Val::Unknown("SUB"));
+                    }
+                } else {
+                    bs.push(Val::Unknown(insn.opcode.name));
                 }
-                bs.push(Val::Unknown("SUB"));
+            }
+            0x10..=0x13 => {
+                let a = bs.pop();
+                let b = bs.pop();
+                self.note_alias_use(a, b);
+                let cond = match byte {
+                    0x11 => match (a, b) {
+                        (Val::GraceElapsed, Val::Const(_)) => {
+                            Some(Cond::new(CondAtom::GraceElapsed))
+                        }
+                        (Val::Const(_), Val::GraceElapsed) => {
+                            Some(Cond::new(CondAtom::GraceElapsed).negate())
+                        }
+                        _ => None,
+                    },
+                    0x10 => match (a, b) {
+                        (Val::GraceElapsed, Val::Const(_)) => {
+                            Some(Cond::new(CondAtom::GraceElapsed).negate())
+                        }
+                        (Val::Const(_), Val::GraceElapsed) => {
+                            Some(Cond::new(CondAtom::GraceElapsed))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                bs.push(match cond {
+                    Some(cond) => Val::Cond(cond),
+                    None => Val::Unknown(insn.opcode.name),
+                });
             }
             0x14 => {
                 let a = bs.pop();
                 let b = bs.pop();
+                self.note_alias_use(a, b);
+                let mut cond: Option<Cond> = None;
                 for (x, y) in [(a, b), (b, a)] {
                     if matches!(x, Val::Caller)
-                        && let Some(predeploy) = value_predeploy(y)
+                        && value_predeploy(y) == Some(Predeploy::L2CrossDomainMessenger)
                     {
-                        self.note_predeploy(predeploy, PredeployUseKind::CallerCheck, pc);
-                        if predeploy == Predeploy::L2CrossDomainMessenger {
-                            self.has_caller_check_messenger = true;
-                            self.caller_check_pc.get_or_insert(pc);
-                        }
+                        cond.get_or_insert(Cond::new(CondAtom::CallerIsMessenger));
                     }
-                    if x == Val::CallResult(SELECTOR_XDOMAIN_SENDER) {
-                        self.has_xdomain_sender_compare = true;
-                        self.xdomain_compare_pc.get_or_insert(pc);
+                    if x == Val::CallResult(SELECTOR_XDOMAIN_SENDER)
+                        && let Val::Const(word) = y
+                        && let Some(address) = word_as_address(&word)
+                        && address.iter().any(|&byte| byte != 0)
+                    {
+                        cond.get_or_insert(Cond::new(CondAtom::XDomainTrusted));
                     }
                     if is_chainlink_field(x, 1)
-                        && matches!(y, Val::Const(word) if word_is_zero(&word))
-                        && matches!(
-                            x,
-                            Val::ChainlinkField {
-                                selector,
-                                ..
-                            } if selector == SELECTOR_LATEST_ROUND_DATA
-                        )
+                        && let Val::Const(word) = y
                     {
-                        self.note_answer_zero_check(pc);
+                        if word_is_zero(&word) {
+                            cond.get_or_insert(Cond::new(CondAtom::AnswerUp));
+                        } else if word_to_u64(&word).is_some() {
+                            cond.get_or_insert(Cond::new(CondAtom::AnswerUp).negate());
+                        }
+                    }
+                    if is_chainlink_field(x, 2)
+                        && let Val::Const(word) = y
+                    {
+                        if word_is_zero(&word) {
+                            cond.get_or_insert(Cond::new(CondAtom::StartedAtZero));
+                        } else if word_to_u64(&word).is_some() {
+                            cond.get_or_insert(Cond::new(CondAtom::StartedAtZero).negate());
+                        }
                     }
                 }
-                bs.push(Val::Unknown("EQ"));
+                bs.push(match cond {
+                    Some(cond) => Val::Cond(cond),
+                    None => Val::Unknown("EQ"),
+                });
             }
             0x15 => {
                 let arg = bs.pop();
-                if is_chainlink_field(arg, 1) {
-                    self.note_answer_zero_check(pc);
-                }
-                bs.push(Val::Unknown("ISZERO"));
+                let cond = if is_chainlink_field(arg, 1) {
+                    Some(Cond::new(CondAtom::AnswerUp))
+                } else if is_chainlink_field(arg, 2) {
+                    Some(Cond::new(CondAtom::StartedAtZero))
+                } else if let Val::Cond(cond) = arg {
+                    Some(cond.negate())
+                } else if matches!(arg, Val::GraceElapsed) {
+                    Some(Cond::new(CondAtom::GraceElapsed).negate())
+                } else {
+                    None
+                };
+                bs.push(match cond {
+                    Some(cond) => Val::Cond(cond),
+                    None => Val::Unknown("ISZERO"),
+                });
             }
             0x16..=0x18 => {
                 let a = bs.pop();
@@ -574,10 +726,14 @@ impl Analyzer {
                 let _ = bs.pop();
             }
             0x57 => {
-                let _destination = bs.pop();
+                let destination = bs.pop();
                 let condition = bs.pop();
-                if is_chainlink_field(condition, 1) {
-                    self.note_answer_zero_check(pc);
+                if let Some(destination) = value_u64(destination)
+                    && let Ok(destination) = usize::try_from(destination)
+                    && self.revert_blocks.contains(&destination)
+                    && let Val::Cond(cond) = condition
+                {
+                    self.handle_guard_jump(cond, pc);
                 }
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => self.handle_call(insn, bs),
@@ -614,7 +770,7 @@ impl Analyzer {
             self.note_predeploy(predeploy, kind, pc);
         }
 
-        let selector = if value_u64(args_size_value) == Some(4) {
+        let selector = if value_u64(args_size_value).is_some_and(|size| size >= 4) {
             let memory_selector =
                 value_u64(args_offset_value).and_then(|offset| match bs.mem.get(&offset) {
                     Some(Val::Const(word)) => Some([word[0], word[1], word[2], word[3]]),
@@ -635,6 +791,11 @@ impl Analyzer {
             {
                 self.has_xdomain_sender_call = true;
                 self.xdomain_call_pc.get_or_insert(pc);
+            }
+            if selector == SELECTOR_SEND_MESSAGE
+                && target_predeploy == Some(Predeploy::L2CrossDomainMessenger)
+            {
+                self.has_outbound_send_message = true;
             }
             if selector == SELECTOR_ARB_BLOCK_NUMBER && target_predeploy == Some(Predeploy::ArbSys)
             {
@@ -678,6 +839,12 @@ impl Analyzer {
         let insns = disassemble(exec_slice);
         let cfg = ControlFlowGraph::build(&insns);
         let reachable = cfg.reachable_from(0, MAX_REACHABLE_BLOCKS);
+        self.revert_blocks = cfg
+            .blocks
+            .values()
+            .filter(|block| block.ends_with_revert)
+            .map(|block| block.start_pc)
+            .collect();
 
         for (start_pc, block) in &cfg.blocks {
             if !reachable.contains(start_pc) {
@@ -693,27 +860,22 @@ impl Analyzer {
             .predeploy_uses
             .iter()
             .any(|usage| usage.predeploy.is_op_stack());
-        let arbitrum_present = self
-            .predeploy_uses
-            .iter()
-            .any(|usage| !usage.predeploy.is_op_stack());
-        let sequencer_evidence = !self.latest_round_data_pcs.is_empty()
-            && (self.has_answer_zero_check || self.has_grace_period);
+        let arbitrum_present = self.arbitrum_alias_recognized
+            || self
+                .predeploy_uses
+                .iter()
+                .any(|usage| !usage.predeploy.is_op_stack());
         let ecosystem = match (op_stack_present, arbitrum_present) {
             (true, false) => L2Ecosystem::OpStack,
             (false, true) => L2Ecosystem::Arbitrum,
             (true, true) => L2Ecosystem::GenericL2,
-            (false, false) => {
-                if sequencer_evidence || self.latest_round_data_pcs.len() >= 2 {
-                    L2Ecosystem::GenericL2
-                } else {
-                    L2Ecosystem::L1OrGeneric
-                }
-            }
+            (false, false) => L2Ecosystem::L1OrGeneric,
         };
 
-        let l2_context =
-            ecosystem != L2Ecosystem::L1OrGeneric || self.latest_round_data_pcs.len() >= 2;
+        // Sequencer-uptime auditing only applies when there is concrete L2 context
+        // (an L2 predeploy or Arbitrum alias/auth evidence). A pure L1 Chainlink
+        // consumer is not an L2 sequencer-uptime consumer.
+        let l2_context = ecosystem != L2Ecosystem::L1OrGeneric;
         let mut findings = Vec::new();
 
         let is_receiver = self.has_caller_check_messenger || self.has_xdomain_sender_call;
@@ -726,22 +888,20 @@ impl Analyzer {
                           xDomainMessageSender() (0x6e296e45) is never verified"
                     .to_string(),
             });
-        } else if self.has_caller_check_messenger
-            && self.has_xdomain_sender_call
-            && !self.has_xdomain_sender_compare
-        {
+        }
+        if self.has_xdomain_sender_call && !self.has_xdomain_sender_compare {
             findings.push(Finding {
                 code: FindingCode::MissingXDomainSenderCheck,
                 severity: Severity::Critical,
                 pc: self.xdomain_call_pc,
                 message: "xDomainMessageSender() (0x6e296e45) is called but its result is not \
-                          compared against the trusted L1 sender"
+                          compared against the trusted L1 sender and reverted on mismatch"
                     .to_string(),
             });
         }
         if self.has_xdomain_sender_call && !self.has_caller_check_messenger {
             findings.push(Finding {
-                code: FindingCode::MissingCallerCheck,
+                code: FindingCode::MissingMessengerCallerCheck,
                 severity: Severity::Critical,
                 pc: self.xdomain_call_pc,
                 message: "xDomainMessageSender() is queried without checking \
@@ -858,12 +1018,15 @@ impl Analyzer {
                 caller_check_messenger: self.has_caller_check_messenger,
                 xdomain_sender_selector_call: self.has_xdomain_sender_call,
                 xdomain_sender_compared: self.has_xdomain_sender_compare,
+                outbound_send_message_selector_call: self.has_outbound_send_message,
+                arbitrum_l1_alias_offset_recognized: self.arbitrum_alias_recognized,
             },
             sequencer: SequencerAudit {
                 latest_round_data_calls: self.latest_round_data_pcs.len(),
                 l2_context,
                 checked_answer_zero: self.has_answer_zero_check,
                 checked_grace_period: self.has_grace_period,
+                checked_started_at_zero: self.has_started_at_zero_check,
             },
             opcode_hazards,
             findings,
@@ -983,6 +1146,25 @@ impl Asm {
         self.op(0xfa); // STATICCALL
     }
 
+    fn emit_call(
+        &mut self,
+        target: &[u8; 20],
+        selector: [u8; 4],
+        args_size: u8,
+        ret_offset: u8,
+        ret_size: u8,
+    ) {
+        self.emit_selector_to_memory(selector, 0);
+        self.push_u8(ret_size);
+        self.push_u8(ret_offset);
+        self.push_u8(args_size);
+        self.push_u8(0); // args offset
+        self.push_u8(0); // value
+        self.push_addr20(target);
+        self.push_bytes(&[0xff, 0xff]); // GAS
+        self.op(0xf1); // CALL
+    }
+
     fn append_revert_block(&mut self) -> usize {
         let pc = self.code.len();
         self.op(0x5b); // JUMPDEST
@@ -1088,6 +1270,75 @@ fn op_receiver_unchecked_sender_bytecode() -> Vec<u8> {
     asm.code
 }
 
+fn op_receiver_eq_discarded_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.op(0x33);
+    asm.push_addr20(&OP_L2_CROSS_DOMAIN_MESSENGER);
+    asm.op(0x14);
+    asm.op(0x15);
+    let jump_caller = asm.push_placeholder();
+    asm.op(0x57);
+    asm.emit_staticcall(
+        &OP_L2_CROSS_DOMAIN_MESSENGER,
+        SELECTOR_XDOMAIN_SENDER,
+        0,
+        32,
+        false,
+    );
+    asm.op(0x50);
+    asm.push_u8(0);
+    asm.op(0x51);
+    asm.push_addr20(&TRUSTED_L1_SENDER);
+    asm.op(0x14); // EQ is computed...
+    asm.op(0x50); // ...but discarded without reverting on mismatch
+    asm.op(0x00);
+    let revert_pc = asm.append_revert_block();
+    asm.patch_push1(jump_caller, revert_pc);
+    asm.code
+}
+
+fn op_receiver_missing_caller_unchecked_sender_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.emit_staticcall(
+        &OP_L2_CROSS_DOMAIN_MESSENGER,
+        SELECTOR_XDOMAIN_SENDER,
+        0,
+        32,
+        false,
+    );
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.code
+}
+
+fn op_outbound_send_message_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.emit_call(
+        &OP_L2_CROSS_DOMAIN_MESSENGER,
+        SELECTOR_SEND_MESSAGE,
+        0x64,
+        0,
+        0,
+    );
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.code
+}
+
+fn arbitrum_l1_alias_offset_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.emit_staticcall(&ARB_SYS, SELECTOR_ARB_BLOCK_NUMBER, 0, 32, true);
+    asm.op(0x50);
+    asm.op(0x33); // CALLER (L1 aliased sender)
+    asm.push_addr20(&ARB_L1_TO_L2_ALIAS_OFFSET);
+    asm.op(0x03); // SUB: undoL1ToL2Alias
+    asm.push_addr20(&TRUSTED_L1_SENDER);
+    asm.op(0x14); // EQ
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.code
+}
+
 fn arb_predeploys_bytecode() -> Vec<u8> {
     let mut asm = Asm::new();
     asm.emit_staticcall(&ARB_SYS, SELECTOR_ARB_BLOCK_NUMBER, 0, 32, true);
@@ -1177,6 +1428,12 @@ fn l2_chainlink_safe_bytecode() -> Vec<u8> {
     asm.op(0x15); // ISZERO -> revert when down
     let jump_answer = asm.push_placeholder();
     asm.op(0x57);
+    asm.push_u8(0x40);
+    asm.op(0x51); // MLOAD startedAt
+    asm.push_u8(0x00);
+    asm.op(0x14); // startedAt == 0 (sequencer restarting)
+    let jump_started = asm.push_placeholder();
+    asm.op(0x57); // JUMPI revert when startedAt == 0
     asm.op(0x42); // TIMESTAMP
     asm.push_u8(0x40);
     asm.op(0x51); // MLOAD startedAt
@@ -1198,7 +1455,62 @@ fn l2_chainlink_safe_bytecode() -> Vec<u8> {
     asm.op(0x00);
     let revert_pc = asm.append_revert_block();
     asm.patch_push1(jump_answer, revert_pc);
+    asm.patch_push1(jump_started, revert_pc);
     asm.patch_push1(jump_grace, revert_pc);
+    asm.code
+}
+
+fn l2_chainlink_inverted_answer_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.emit_staticcall(&ARB_SYS, SELECTOR_ARB_BLOCK_NUMBER, 0, 32, true);
+    asm.op(0x50);
+    asm.emit_staticcall(
+        &feed_address(0x11),
+        SELECTOR_LATEST_ROUND_DATA,
+        0x00,
+        0x60,
+        false,
+    );
+    asm.op(0x50);
+    asm.push_u8(0x20);
+    asm.op(0x51); // MLOAD answer
+    asm.op(0x15); // ISZERO -> true when answer == 0 (sequencer UP)
+    let jump_answer = asm.push_placeholder();
+    asm.op(0x57); // JUMPI revert: reverts when UP (inverted)
+    asm.op(0x00);
+    let revert_pc = asm.append_revert_block();
+    asm.patch_push1(jump_answer, revert_pc);
+    asm.code
+}
+
+fn plain_l1_chainlink_bytecode() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.emit_staticcall(
+        &feed_address(0x11),
+        SELECTOR_LATEST_ROUND_DATA,
+        0x00,
+        0x60,
+        false,
+    );
+    asm.op(0x50);
+    asm.push_u8(0x20);
+    asm.op(0x51); // answer
+    asm.push_u8(0x00);
+    asm.op(0x14); // answer == 0
+    asm.op(0x15);
+    let jump_answer = asm.push_placeholder();
+    asm.op(0x57);
+    asm.emit_staticcall(
+        &feed_address(0x22),
+        SELECTOR_LATEST_ROUND_DATA,
+        0x60,
+        0x60,
+        false,
+    );
+    asm.op(0x50);
+    asm.op(0x00);
+    let revert_pc = asm.append_revert_block();
+    asm.patch_push1(jump_answer, revert_pc);
     asm.code
 }
 
@@ -1304,9 +1616,14 @@ fn verifies_exact_four_byte_keccak_selectors() {
         selector_from_signature("arbBlockNumber()"),
         SELECTOR_ARB_BLOCK_NUMBER
     );
+    assert_eq!(
+        selector_from_signature("sendMessage(address,bytes,uint32)"),
+        SELECTOR_SEND_MESSAGE
+    );
     assert_eq!(SELECTOR_XDOMAIN_SENDER, [0x6e, 0x29, 0x6e, 0x45]);
     assert_eq!(SELECTOR_LATEST_ROUND_DATA, [0xfe, 0xaf, 0x96, 0x8c]);
     assert_eq!(SELECTOR_ARB_BLOCK_NUMBER, [0xa3, 0xb1, 0xb3, 0x1d]);
+    assert_eq!(SELECTOR_SEND_MESSAGE, [0x3d, 0xbb, 0x20, 0x2b]);
 }
 
 #[test]
@@ -1366,12 +1683,58 @@ fn op_stack_receiver_missing_caller_check_is_flagged() {
     assert_eq!(report.ecosystem, L2Ecosystem::OpStack);
     assert!(!report.cross_domain_auth.caller_check_messenger);
     assert!(report.cross_domain_auth.xdomain_sender_selector_call);
+    assert!(report.findings.iter().any(|finding| finding.code
+        == FindingCode::MissingMessengerCallerCheck
+        && finding.severity == Severity::Critical));
+}
+
+#[test]
+fn op_stack_receiver_missing_messenger_caller_check_is_critical() {
+    let report = analyze_l2_security(&op_receiver_missing_caller_unchecked_sender_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::OpStack);
+    assert!(!report.cross_domain_auth.caller_check_messenger);
+    assert!(report.cross_domain_auth.xdomain_sender_selector_call);
+    assert!(!report.cross_domain_auth.xdomain_sender_compared);
+    assert!(report.findings.iter().any(|finding| {
+        finding.code == FindingCode::MissingMessengerCallerCheck
+            && finding.severity == Severity::Critical
+    }));
+    assert!(report.findings.iter().any(|finding| {
+        finding.code == FindingCode::MissingXDomainSenderCheck
+            && finding.severity == Severity::Critical
+    }));
+    assert_eq!(report.max_severity, Some(Severity::Critical));
+}
+
+#[test]
+fn op_stack_xdomain_sender_eq_without_revert_is_not_safe() {
+    let report = analyze_l2_security(&op_receiver_eq_discarded_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::OpStack);
+    assert!(report.cross_domain_auth.caller_check_messenger);
+    assert!(report.cross_domain_auth.xdomain_sender_selector_call);
+    assert!(!report.cross_domain_auth.xdomain_sender_compared);
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(
+        report.findings[0].code,
+        FindingCode::MissingXDomainSenderCheck
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn op_stack_outbound_send_message_does_not_require_xdomain_sender_check() {
+    let report = analyze_l2_security(&op_outbound_send_message_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::OpStack);
     assert!(
         report
-            .findings
-            .iter()
-            .any(|finding| finding.code == FindingCode::MissingCallerCheck)
+            .predeploys
+            .contains(&Predeploy::L2CrossDomainMessenger)
     );
+    assert!(report.cross_domain_auth.outbound_send_message_selector_call);
+    assert!(!report.cross_domain_auth.is_receiver);
+    assert!(!report.cross_domain_auth.xdomain_sender_selector_call);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.max_severity, None);
 }
 
 #[test]
@@ -1428,6 +1791,27 @@ fn detects_leading_zero_push_width_encodings_for_arbitrum_predeploys() {
 }
 
 #[test]
+fn arbitrum_l1_to_l2_alias_offset_is_recognized() {
+    let report = analyze_l2_security(&arbitrum_l1_alias_offset_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::Arbitrum);
+    assert!(report.cross_domain_auth.arbitrum_l1_alias_offset_recognized);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn arbitrum_alias_offset_without_sender_is_not_recognized() {
+    let mut asm = Asm::new();
+    asm.push_addr20(&ARB_L1_TO_L2_ALIAS_OFFSET);
+    asm.push_u8(1);
+    asm.op(0x01); // ADD unrelated constants
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_l2_security(&asm.code);
+    assert!(!report.cross_domain_auth.arbitrum_l1_alias_offset_recognized);
+    assert_eq!(report.ecosystem, L2Ecosystem::L1OrGeneric);
+}
+
+#[test]
 fn push1_0x64_arithmetic_does_not_false_positive_arbitrum() {
     let report = analyze_l2_security(&push_arithmetic_bytecode());
     assert!(report.predeploys.is_empty());
@@ -1443,6 +1827,31 @@ fn l2_chainlink_safe_has_sequencer_and_grace_period() {
     assert_eq!(report.sequencer.latest_round_data_calls, 2);
     assert!(report.sequencer.checked_answer_zero);
     assert!(report.sequencer.checked_grace_period);
+    assert!(report.sequencer.checked_started_at_zero);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn l2_chainlink_inverted_answer_check_is_not_certified_safe() {
+    let report = analyze_l2_security(&l2_chainlink_inverted_answer_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::Arbitrum);
+    assert!(!report.sequencer.checked_answer_zero);
+    assert!(!report.sequencer.checked_grace_period);
+    assert!(report.findings.iter().any(|finding| {
+        finding.code == FindingCode::MissingL2SequencerCheck && finding.severity == Severity::Medium
+    }));
+}
+
+#[test]
+fn plain_l1_chainlink_consumer_is_not_flagged_for_sequencer() {
+    let report = analyze_l2_security(&plain_l1_chainlink_bytecode());
+    assert_eq!(report.ecosystem, L2Ecosystem::L1OrGeneric);
+    assert!(report.predeploys.is_empty());
+    assert!(!report.sequencer.l2_context);
+    assert_eq!(report.sequencer.latest_round_data_calls, 2);
+    assert!(report.findings.iter().all(|finding| finding.code
+        != FindingCode::MissingL2SequencerCheck
+        && finding.code != FindingCode::MissingSequencerGracePeriod));
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
