@@ -23,6 +23,8 @@ impl U256 {
     const ZERO: Self = Self([0; 4]);
     const ONE: Self = Self([1, 0, 0, 0]);
     const MAX: Self = Self([u64::MAX; 4]);
+    const MIN_SIGNED: Self = Self([0, 0, 0, 1u64 << 63]);
+    const MAX_SIGNED: Self = Self([u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1]);
 
     fn from_u64(v: u64) -> Self {
         Self([v, 0, 0, 0])
@@ -118,16 +120,33 @@ impl U256 {
         let mut q = Self::ZERO;
         let mut r = Self::ZERO;
         for bit in (0..256).rev() {
+            let overflow = r.get_bit(255);
             r = r.shl(1);
             if self.get_bit(bit) {
                 r.0[0] |= 1;
             }
-            if r >= divisor {
+            // A shift-out-of-bit-255 means the 257-bit intermediate is >= 2^256,
+            // which is always greater than any 256-bit divisor. Subtracting in
+            // wrapping arithmetic yields the correct low 256-bit remainder.
+            if overflow || r >= divisor {
                 r = r.wrapping_sub(divisor);
                 q.set_bit(bit, true);
             }
         }
         (q, r)
+    }
+
+    fn power_of_two_shift(self) -> Option<u32> {
+        let mut found = None;
+        for bit in 0..256 {
+            if self.get_bit(bit) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(bit as u32);
+            }
+        }
+        found
     }
 
     fn pow(self, mut exp: Self) -> Self {
@@ -312,6 +331,8 @@ enum BinKind {
     Eq,
     Lt,
     Gt,
+    Slt,
+    Sgt,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -333,6 +354,8 @@ enum SymKind {
     Eq(Box<SymWord>, Box<SymWord>),
     Lt(Box<SymWord>, Box<SymWord>),
     Gt(Box<SymWord>, Box<SymWord>),
+    Slt(Box<SymWord>, Box<SymWord>),
+    Sgt(Box<SymWord>, Box<SymWord>),
     IsZero(Box<SymWord>),
 }
 
@@ -393,6 +416,8 @@ impl SymWord {
             BinKind::Eq => SymKind::Eq(a, b),
             BinKind::Lt => SymKind::Lt(a, b),
             BinKind::Gt => SymKind::Gt(a, b),
+            BinKind::Slt => SymKind::Slt(a, b),
+            BinKind::Sgt => SymKind::Sgt(a, b),
         };
         Self {
             concrete,
@@ -555,6 +580,43 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SignedBounds {
+    min: U256,
+    max: U256,
+}
+
+impl SignedBounds {
+    fn any() -> Self {
+        Self {
+            min: U256::MIN_SIGNED,
+            max: U256::MAX_SIGNED,
+        }
+    }
+
+    fn add_lower(&mut self, value: U256) -> bool {
+        if signed_lt(self.min, value) {
+            self.min = value;
+        }
+        signed_le(self.min, self.max)
+    }
+
+    fn add_upper(&mut self, value: U256) -> bool {
+        if signed_lt(value, self.max) {
+            self.max = value;
+        }
+        signed_le(self.min, self.max)
+    }
+
+    fn is_any(&self) -> bool {
+        self.min == U256::MIN_SIGNED && self.max == U256::MAX_SIGNED
+    }
+
+    fn contains(&self, value: U256) -> bool {
+        signed_le(self.min, value) && signed_le(value, self.max)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
     Word(u64),
@@ -578,16 +640,21 @@ struct SolverModel {
     seed: WitnessInput,
     words: BTreeMap<u64, MaskConstraint>,
     word_bounds: BTreeMap<u64, Bounds>,
+    word_signed_bounds: BTreeMap<u64, SignedBounds>,
     callvalue: MaskConstraint,
     callvalue_bounds: Bounds,
+    callvalue_signed_bounds: SignedBounds,
     caller: MaskConstraint,
     caller_bounds: Bounds,
+    caller_signed_bounds: SignedBounds,
     calldata_bounds: Bounds,
+    calldata_signed_bounds: SignedBounds,
     forbidden_words: BTreeMap<u64, BTreeSet<U256>>,
     forbidden_callvalue: BTreeSet<U256>,
     forbidden_caller: BTreeSet<U256>,
     forbidden_sizes: BTreeSet<usize>,
     touched_words: BTreeSet<u64>,
+    incomplete: bool,
 }
 
 impl SolverModel {
@@ -596,27 +663,30 @@ impl SolverModel {
             seed,
             words: BTreeMap::new(),
             word_bounds: BTreeMap::new(),
+            word_signed_bounds: BTreeMap::new(),
             callvalue: MaskConstraint::none(),
             callvalue_bounds: Bounds::any(),
+            callvalue_signed_bounds: SignedBounds::any(),
             caller: MaskConstraint::none(),
             caller_bounds: Bounds::any(),
+            caller_signed_bounds: SignedBounds::any(),
             calldata_bounds: Bounds::any(),
+            calldata_signed_bounds: SignedBounds::any(),
             forbidden_words: BTreeMap::new(),
             forbidden_callvalue: BTreeSet::new(),
             forbidden_caller: BTreeSet::new(),
             forbidden_sizes: BTreeSet::new(),
             touched_words: BTreeSet::new(),
+            incomplete: false,
         }
     }
 
+    fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
     fn add_mask_word(&mut self, offset: u64, mask: U256, value: U256) -> bool {
-        let Some(end) = offset.checked_add(32) else {
-            return false;
-        };
-        if !usize::try_from(end)
-            .map(|e| e <= MAX_WITNESS_CALLDATA)
-            .unwrap_or(false)
-        {
+        if offset > MAX_WITNESS_CALLDATA as u64 {
             return false;
         }
         self.touched_words.insert(offset);
@@ -636,6 +706,7 @@ impl SolverModel {
                 if mask == U256::MAX {
                     self.set_size_exact(value)
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
@@ -644,9 +715,18 @@ impl SolverModel {
 
     fn set_size_exact(&mut self, value: U256) -> bool {
         let Some(len) = value.to_usize() else {
+            self.mark_incomplete();
             return false;
         };
         if len > MAX_WITNESS_CALLDATA {
+            self.mark_incomplete();
+            return false;
+        }
+        if value < self.calldata_bounds.min
+            || value > self.calldata_bounds.max
+            || self.forbidden_sizes.contains(&len)
+            || !self.calldata_signed_bounds.contains(value)
+        {
             return false;
         }
         self.calldata_bounds.min = value;
@@ -657,11 +737,7 @@ impl SolverModel {
     fn bounds_mut(&mut self, target: Target) -> Option<&mut Bounds> {
         match target {
             Target::Word(offset) => {
-                let end = offset.checked_add(32)?;
-                if !usize::try_from(end)
-                    .map(|e| e <= MAX_WITNESS_CALLDATA)
-                    .unwrap_or(false)
-                {
+                if offset > MAX_WITNESS_CALLDATA as u64 {
                     return None;
                 }
                 self.touched_words.insert(offset);
@@ -670,6 +746,25 @@ impl SolverModel {
             Target::CalldataSize => Some(&mut self.calldata_bounds),
             Target::CallValue => Some(&mut self.callvalue_bounds),
             Target::Caller => Some(&mut self.caller_bounds),
+        }
+    }
+
+    fn signed_bounds_mut(&mut self, target: Target) -> Option<&mut SignedBounds> {
+        match target {
+            Target::Word(offset) => {
+                if offset > MAX_WITNESS_CALLDATA as u64 {
+                    return None;
+                }
+                self.touched_words.insert(offset);
+                Some(
+                    self.word_signed_bounds
+                        .entry(offset)
+                        .or_insert_with(SignedBounds::any),
+                )
+            }
+            Target::CalldataSize => Some(&mut self.calldata_signed_bounds),
+            Target::CallValue => Some(&mut self.callvalue_signed_bounds),
+            Target::Caller => Some(&mut self.caller_signed_bounds),
         }
     }
 
@@ -687,9 +782,26 @@ impl SolverModel {
         }
     }
 
+    fn add_signed_lower(&mut self, target: Target, value: U256) -> bool {
+        match self.signed_bounds_mut(target) {
+            Some(b) => b.add_lower(value),
+            None => false,
+        }
+    }
+
+    fn add_signed_upper(&mut self, target: Target, value: U256) -> bool {
+        match self.signed_bounds_mut(target) {
+            Some(b) => b.add_upper(value),
+            None => false,
+        }
+    }
+
     fn forbid(&mut self, target: Target, value: U256) -> bool {
         match target {
             Target::Word(offset) => {
+                if offset > MAX_WITNESS_CALLDATA as u64 {
+                    return !value.is_zero();
+                }
                 self.touched_words.insert(offset);
                 if let Some(mc) = self.words.get(&offset)
                     && mc.mask == U256::MAX
@@ -729,7 +841,88 @@ impl SolverModel {
         }
     }
 
+    fn fixed_value(&self, sym: &SymWord) -> Option<U256> {
+        match &sym.kind {
+            SymKind::Concrete(v) => Some(*v),
+            SymKind::CalldataWord(offset) => self
+                .words
+                .get(offset)
+                .and_then(|mc| (mc.mask == U256::MAX).then_some(mc.value)),
+            SymKind::CalldataSize => {
+                if self.calldata_bounds.min == self.calldata_bounds.max {
+                    Some(self.calldata_bounds.min)
+                } else {
+                    None
+                }
+            }
+            SymKind::CallValue => {
+                (self.callvalue.mask == U256::MAX).then_some(self.callvalue.value)
+            }
+            SymKind::Caller => (self.caller.mask == U256::MAX).then_some(self.caller.value),
+            SymKind::Not(inner) => self.fixed_value(inner).map(U256::not),
+            SymKind::Add(a, b) => Some(self.fixed_value(a)?.wrapping_add(self.fixed_value(b)?)),
+            SymKind::Sub(a, b) => Some(self.fixed_value(a)?.wrapping_sub(self.fixed_value(b)?)),
+            SymKind::Xor(a, b) => Some(self.fixed_value(a)?.xor(self.fixed_value(b)?)),
+            SymKind::And(a, b) => Some(self.fixed_value(a)?.and(self.fixed_value(b)?)),
+            SymKind::Or(a, b) => Some(self.fixed_value(a)?.or(self.fixed_value(b)?)),
+            SymKind::Shr(a, b) => {
+                let value = self.fixed_value(a)?;
+                let shift = evm_shift_amount(self.fixed_value(b)?);
+                Some(value.shr(shift))
+            }
+            SymKind::Shl(a, b) => {
+                let value = self.fixed_value(a)?;
+                let shift = evm_shift_amount(self.fixed_value(b)?);
+                Some(value.shl(shift))
+            }
+            SymKind::Eq(a, b) => Some(if self.fixed_value(a)? == self.fixed_value(b)? {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+            SymKind::Lt(a, b) => Some(if self.fixed_value(a)? < self.fixed_value(b)? {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+            SymKind::Gt(a, b) => Some(if self.fixed_value(a)? > self.fixed_value(b)? {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+            SymKind::Slt(a, b) => Some(if signed_lt(self.fixed_value(a)?, self.fixed_value(b)?) {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+            SymKind::Sgt(a, b) => Some(if signed_lt(self.fixed_value(b)?, self.fixed_value(a)?) {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+            SymKind::IsZero(a) => Some(if self.fixed_value(a)?.is_zero() {
+                U256::ONE
+            } else {
+                U256::ZERO
+            }),
+        }
+    }
+
+    fn apply_boolean_assignment(&mut self, sym: &SymWord, value: U256) -> bool {
+        let want = if value == U256::ONE {
+            true
+        } else if value.is_zero() {
+            false
+        } else {
+            return false;
+        };
+        enforce_constraint(self, sym, want)
+    }
+
     fn assign_expr(&mut self, sym: &SymWord, value: U256) -> bool {
+        if let Some(fixed) = self.fixed_value(sym) {
+            return fixed == value;
+        }
         match &sym.kind {
             SymKind::Concrete(c) => *c == value,
             SymKind::CalldataWord(offset) => self.add_mask_word(*offset, U256::MAX, value),
@@ -738,58 +931,64 @@ impl SolverModel {
             SymKind::Caller => self.caller.merge(U256::MAX, value),
             SymKind::Not(inner) => self.assign_expr(inner, value.not()),
             SymKind::Add(a, b) => {
-                if let Some(c) = a.const_node() {
+                if let Some(c) = self.fixed_value(a) {
                     self.assign_expr(b, value.wrapping_sub(c))
-                } else if let Some(c) = b.const_node() {
+                } else if let Some(c) = self.fixed_value(b) {
                     self.assign_expr(a, value.wrapping_sub(c))
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::Sub(a, b) => {
-                if let Some(c) = b.const_node() {
+                if let Some(c) = self.fixed_value(b) {
                     self.assign_expr(a, value.wrapping_add(c))
-                } else if let Some(c) = a.const_node() {
+                } else if let Some(c) = self.fixed_value(a) {
                     self.assign_expr(b, c.wrapping_sub(value))
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::Xor(a, b) => {
-                if let Some(c) = a.const_node() {
+                if let Some(c) = self.fixed_value(a) {
                     self.assign_expr(b, value.xor(c))
-                } else if let Some(c) = b.const_node() {
+                } else if let Some(c) = self.fixed_value(b) {
                     self.assign_expr(a, value.xor(c))
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::And(a, b) => {
-                if let Some(mask) = a.const_node() {
+                if let Some(mask) = self.fixed_value(a) {
                     self.assign_mask(b, mask, value)
-                } else if let Some(mask) = b.const_node() {
+                } else if let Some(mask) = self.fixed_value(b) {
                     self.assign_mask(a, mask, value)
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::Or(a, b) => {
-                if let Some(c) = a.const_node() {
+                if let Some(c) = self.fixed_value(a) {
                     if value.and(c) != c {
                         return false;
                     }
                     self.assign_mask(b, c.not(), value.and(c.not()))
-                } else if let Some(c) = b.const_node() {
+                } else if let Some(c) = self.fixed_value(b) {
                     if value.and(c) != c {
                         return false;
                     }
                     self.assign_mask(a, c.not(), value.and(c.not()))
                 } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::Shr(inner, shift) => {
-                let Some(s) = shift.const_node() else {
+                let Some(s) = self.fixed_value(shift) else {
+                    self.mark_incomplete();
                     return false;
                 };
                 let Some(sh) = s.to_u64() else {
@@ -807,7 +1006,8 @@ impl SolverModel {
                 self.assign_mask(inner, mask, shifted)
             }
             SymKind::Shl(inner, shift) => {
-                let Some(s) = shift.const_node() else {
+                let Some(s) = self.fixed_value(shift) else {
+                    self.mark_incomplete();
                     return false;
                 };
                 let Some(sh) = s.to_u64() else {
@@ -823,7 +1023,12 @@ impl SolverModel {
                     self.assign_mask(inner, mask, inner_value)
                 }
             }
-            SymKind::Eq(_, _) | SymKind::Lt(_, _) | SymKind::Gt(_, _) | SymKind::IsZero(_) => false,
+            SymKind::Eq(_, _)
+            | SymKind::Lt(_, _)
+            | SymKind::Gt(_, _)
+            | SymKind::Slt(_, _)
+            | SymKind::Sgt(_, _)
+            | SymKind::IsZero(_) => self.apply_boolean_assignment(sym, value),
         }
     }
 
@@ -834,6 +1039,9 @@ impl SolverModel {
         if mask.is_zero() {
             return true;
         }
+        if let Some(fixed) = self.fixed_value(sym) {
+            return fixed.and(mask) == value;
+        }
         if let Some(target) = target_of(sym) {
             return self.add_mask_scalar(target, mask, value);
         }
@@ -841,25 +1049,48 @@ impl SolverModel {
             SymKind::Concrete(c) => c.and(mask) == value,
             SymKind::Not(inner) => self.assign_mask(inner, mask, value.not().and(mask)),
             SymKind::And(a, b) => {
-                if let Some(inner_mask) = a.const_node() {
+                if let Some(inner_mask) = self.fixed_value(a) {
                     let combined = mask.and(inner_mask);
                     if !value.and(mask.and(inner_mask.not())).is_zero() {
                         return false;
                     }
                     self.assign_mask(b, combined, value.and(combined))
-                } else if let Some(inner_mask) = b.const_node() {
+                } else if let Some(inner_mask) = self.fixed_value(b) {
                     let combined = mask.and(inner_mask);
                     if !value.and(mask.and(inner_mask.not())).is_zero() {
                         return false;
                     }
                     self.assign_mask(a, combined, value.and(combined))
                 } else {
+                    self.mark_incomplete();
+                    false
+                }
+            }
+            SymKind::Or(a, b) => {
+                if let Some(c) = self.fixed_value(a) {
+                    let forced = mask.and(c);
+                    if value.and(forced) != forced {
+                        return false;
+                    }
+                    self.assign_mask(b, mask.and(c.not()), value.and(mask).and(c.not()))
+                } else if let Some(c) = self.fixed_value(b) {
+                    let forced = mask.and(c);
+                    if value.and(forced) != forced {
+                        return false;
+                    }
+                    self.assign_mask(a, mask.and(c.not()), value.and(mask).and(c.not()))
+                } else {
+                    self.mark_incomplete();
                     false
                 }
             }
             SymKind::Shr(inner, shift) => {
-                let Some(s) = shift.const_node().and_then(|v| v.to_u64()) else {
+                let Some(shift_value) = self.fixed_value(shift) else {
+                    self.mark_incomplete();
                     return false;
+                };
+                let Some(s) = shift_value.to_u64() else {
+                    return value.is_zero();
                 };
                 if s >= 256 {
                     return value.is_zero();
@@ -872,8 +1103,12 @@ impl SolverModel {
                 self.assign_mask(inner, mask.shl(sh), value.shl(sh))
             }
             SymKind::Shl(inner, shift) => {
-                let Some(s) = shift.const_node().and_then(|v| v.to_u64()) else {
+                let Some(shift_value) = self.fixed_value(shift) else {
+                    self.mark_incomplete();
                     return false;
+                };
+                let Some(s) = shift_value.to_u64() else {
+                    return value.is_zero();
                 };
                 if s >= 256 {
                     return value.is_zero();
@@ -882,52 +1117,82 @@ impl SolverModel {
                 require_low_bits_zero(value.and(mask), sh)
                     && self.assign_mask(inner, mask.shr(sh), value.shr(sh))
             }
-            _ => false,
+            _ => {
+                self.mark_incomplete();
+                false
+            }
         }
     }
 
-    fn materialize(&self) -> Option<WitnessInput> {
-        let mut required_len = 0usize;
-        for &offset in &self.touched_words {
-            let end = offset.checked_add(32)?;
-            let end = usize::try_from(end).ok()?;
-            if end > MAX_WITNESS_CALLDATA {
+    fn materialize(&mut self) -> Option<WitnessInput> {
+        let min_len = match self.calldata_bounds.min.to_usize() {
+            Some(value) if value <= MAX_WITNESS_CALLDATA => value,
+            _ => {
+                self.mark_incomplete();
                 return None;
             }
-            required_len = required_len.max(end);
-        }
-
-        let min_len = self.calldata_bounds.min.to_usize()?;
-        if min_len > MAX_WITNESS_CALLDATA {
-            return None;
-        }
+        };
         let max_len = self
             .calldata_bounds
             .max
             .to_usize()
-            .map(|v| v.min(MAX_WITNESS_CALLDATA))
+            .map(|value| value.min(MAX_WITNESS_CALLDATA))
             .unwrap_or(MAX_WITNESS_CALLDATA);
         if min_len > max_len {
             return None;
         }
 
-        let mut chosen_len = required_len.max(min_len);
-        loop {
-            if chosen_len > max_len {
+        let mut required_len = 0usize;
+        for &offset in &self.touched_words {
+            let Some(end) = offset
+                .checked_add(32)
+                .and_then(|value| usize::try_from(value).ok())
+            else {
+                self.mark_incomplete();
                 return None;
-            }
-            if !self.forbidden_sizes.contains(&chosen_len) {
-                break;
-            }
-            chosen_len += 1;
+            };
+            required_len = required_len.max(end.min(MAX_WITNESS_CALLDATA));
         }
 
+        let preferred_raw = required_len.max(min_len);
+        let mut preferred = preferred_raw;
+        loop {
+            if preferred > max_len {
+                break;
+            }
+            if !self.forbidden_sizes.contains(&preferred) {
+                return self.materialize_with_len(preferred);
+            }
+            match preferred.checked_add(1) {
+                Some(next) => preferred = next,
+                None => break,
+            }
+        }
+
+        // Fall back to the largest allowed calldata length below the bound,
+        // relying on EVM zero-padding for any CALLDATALOAD bytes past the end.
+        let mut fallback = max_len;
+        loop {
+            if fallback < min_len {
+                return None;
+            }
+            if !self.forbidden_sizes.contains(&fallback) {
+                return self.materialize_with_len(fallback);
+            }
+            if fallback == 0 {
+                return None;
+            }
+            fallback -= 1;
+        }
+    }
+
+    fn materialize_with_len(&self, chosen_len: usize) -> Option<WitnessInput> {
         let mut fixed_mask = vec![0u8; chosen_len];
         let mut fixed_value = vec![0u8; chosen_len];
 
         for &offset in &self.touched_words {
             let offset_usize = usize::try_from(offset).ok()?;
-            if offset_usize + 32 > chosen_len {
+            if offset_usize > MAX_WITNESS_CALLDATA {
                 return None;
             }
 
@@ -940,10 +1205,15 @@ impl SolverModel {
             let mut extra_mask_bytes = [0u8; 32];
             let mut extra_value_bytes = [0u8; 32];
             for j in 0..32 {
-                let idx = offset_usize + j;
-                let fm = fixed_mask[idx];
-                extra_mask_bytes[j] = fm;
-                extra_value_bytes[j] = fixed_value[idx] & fm;
+                let abs = offset_usize.checked_add(j)?;
+                if abs < chosen_len {
+                    let fm = fixed_mask[abs];
+                    extra_mask_bytes[j] = fm;
+                    extra_value_bytes[j] = fixed_value[abs] & fm;
+                } else {
+                    extra_mask_bytes[j] = 0xff;
+                    extra_value_bytes[j] = 0;
+                }
             }
             let extra_mask = U256::from_be_bytes(extra_mask_bytes);
             let extra_value = U256::from_be_bytes(extra_value_bytes);
@@ -958,15 +1228,21 @@ impl SolverModel {
                 .get(&offset)
                 .copied()
                 .unwrap_or_else(Bounds::any);
+            let signed_bounds = self
+                .word_signed_bounds
+                .get(&offset)
+                .copied()
+                .unwrap_or_else(SignedBounds::any);
             let empty_forbidden = BTreeSet::new();
             let forbidden = self
                 .forbidden_words
                 .get(&offset)
                 .unwrap_or(&empty_forbidden);
             let seed_word = read_calldata_word(&self.seed.calldata, offset_usize);
-            let word = choose_value(merged, bounds, seed_word, forbidden)?;
+            let word = choose_value(merged, bounds, signed_bounds, seed_word, forbidden)?;
 
-            let numeric_constraint = !bounds.is_any() || !forbidden.is_empty();
+            let numeric_constraint =
+                !bounds.is_any() || !signed_bounds.is_any() || !forbidden.is_empty();
             let commit_mask = if numeric_constraint {
                 U256::MAX
             } else {
@@ -980,7 +1256,13 @@ impl SolverModel {
                     continue;
                 }
                 let bv = value_bytes[j];
-                let idx = offset_usize + j;
+                let idx = offset_usize.checked_add(j)?;
+                if idx >= chosen_len {
+                    if bv != 0 {
+                        return None;
+                    }
+                    continue;
+                }
                 if ((fixed_value[idx] ^ bv) & fixed_mask[idx] & bm) != 0 {
                     return None;
                 }
@@ -992,12 +1274,14 @@ impl SolverModel {
         let callvalue = choose_value(
             self.callvalue,
             self.callvalue_bounds,
+            self.callvalue_signed_bounds,
             self.seed.callvalue,
             &self.forbidden_callvalue,
         )?;
         let caller = choose_value(
             self.caller,
             self.caller_bounds,
+            self.caller_signed_bounds,
             self.seed.caller,
             &self.forbidden_caller,
         )?;
@@ -1054,6 +1338,20 @@ fn enforce_constraint(model: &mut SolverModel, sym: &SymWord, want_nonzero: bool
                 solve_le(model, a, b)
             }
         }
+        SymKind::Slt(a, b) => {
+            if want_nonzero {
+                solve_signed_lt(model, a, b)
+            } else {
+                solve_signed_le(model, b, a)
+            }
+        }
+        SymKind::Sgt(a, b) => {
+            if want_nonzero {
+                solve_signed_lt(model, b, a)
+            } else {
+                solve_signed_le(model, a, b)
+            }
+        }
         SymKind::Xor(a, b) => {
             if want_nonzero {
                 solve_neq(model, a, b)
@@ -1079,20 +1377,26 @@ fn enforce_constraint(model: &mut SolverModel, sym: &SymWord, want_nonzero: bool
 }
 
 fn solve_eq(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
-    match (a.const_node(), b.const_node()) {
+    match (model.fixed_value(a), model.fixed_value(b)) {
         (Some(x), Some(y)) => x == y,
         (Some(c), None) => model.assign_expr(b, c),
         (None, Some(c)) => model.assign_expr(a, c),
-        (None, None) => false,
+        (None, None) => {
+            model.mark_incomplete();
+            false
+        }
     }
 }
 
 fn solve_neq(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
-    match (a.const_node(), b.const_node()) {
+    match (model.fixed_value(a), model.fixed_value(b)) {
         (Some(x), Some(y)) => x != y,
         (Some(c), None) => solve_neq_const(model, b, c),
         (None, Some(c)) => solve_neq_const(model, a, c),
-        (None, None) => true,
+        (None, None) => {
+            model.mark_incomplete();
+            true
+        }
     }
 }
 
@@ -1100,14 +1404,50 @@ fn solve_neq_const(model: &mut SolverModel, sym: &SymWord, value: U256) -> bool 
     if let Some(target) = target_of(sym) {
         return model.forbid(target, value);
     }
-    // Unsupported disequality shapes are left unconstrained; every witness is
-    // still concretely re-executed and verified, so this cannot create false
-    // witnesses.
-    true
+    match &sym.kind {
+        SymKind::Not(inner) => solve_neq_const(model, inner, value.not()),
+        SymKind::Add(a, b) => {
+            if let Some(c) = model.fixed_value(a) {
+                solve_neq_const(model, b, value.wrapping_sub(c))
+            } else if let Some(c) = model.fixed_value(b) {
+                solve_neq_const(model, a, value.wrapping_sub(c))
+            } else {
+                model.mark_incomplete();
+                true
+            }
+        }
+        SymKind::Sub(a, b) => {
+            if let Some(c) = model.fixed_value(b) {
+                solve_neq_const(model, a, value.wrapping_add(c))
+            } else if let Some(c) = model.fixed_value(a) {
+                solve_neq_const(model, b, c.wrapping_sub(value))
+            } else {
+                model.mark_incomplete();
+                true
+            }
+        }
+        SymKind::Xor(a, b) => {
+            if let Some(c) = model.fixed_value(a) {
+                solve_neq_const(model, b, value.xor(c))
+            } else if let Some(c) = model.fixed_value(b) {
+                solve_neq_const(model, a, value.xor(c))
+            } else {
+                model.mark_incomplete();
+                true
+            }
+        }
+        _ => {
+            // Unsupported disequality shapes are left unconstrained; every
+            // witness is still concretely re-executed and verified, while the
+            // incomplete flag prevents a false "unreachable" verdict.
+            model.mark_incomplete();
+            true
+        }
+    }
 }
 
 fn solve_lt(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
-    match (a.const_node(), b.const_node()) {
+    match (model.fixed_value(a), model.fixed_value(b)) {
         (Some(x), Some(y)) => x < y,
         (None, Some(c)) => {
             if c.is_zero() {
@@ -1115,7 +1455,10 @@ fn solve_lt(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
             }
             match target_of(a) {
                 Some(target) => model.add_upper(target, c.wrapping_sub(U256::ONE)),
-                None => false,
+                None => {
+                    model.mark_incomplete();
+                    false
+                }
             }
         }
         (Some(c), None) => {
@@ -1124,54 +1467,159 @@ fn solve_lt(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
             }
             match target_of(b) {
                 Some(target) => model.add_lower(target, c.wrapping_add(U256::ONE)),
-                None => false,
+                None => {
+                    model.mark_incomplete();
+                    false
+                }
             }
         }
-        (None, None) => false,
+        (None, None) => {
+            model.mark_incomplete();
+            false
+        }
     }
 }
 
 fn solve_le(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
-    match (a.const_node(), b.const_node()) {
+    match (model.fixed_value(a), model.fixed_value(b)) {
         (Some(x), Some(y)) => x <= y,
         (None, Some(c)) => match target_of(a) {
             Some(target) => model.add_upper(target, c),
-            None => false,
+            None => {
+                model.mark_incomplete();
+                false
+            }
         },
         (Some(c), None) => match target_of(b) {
             Some(target) => model.add_lower(target, c),
-            None => false,
+            None => {
+                model.mark_incomplete();
+                false
+            }
         },
-        (None, None) => false,
+        (None, None) => {
+            model.mark_incomplete();
+            false
+        }
     }
 }
 
-fn value_satisfies(value: U256, mc: MaskConstraint, bounds: Bounds) -> bool {
-    value.and(mc.mask) == mc.value && value >= bounds.min && value <= bounds.max
+fn solve_signed_lt(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
+    match (model.fixed_value(a), model.fixed_value(b)) {
+        (Some(x), Some(y)) => signed_lt(x, y),
+        (None, Some(c)) => {
+            if c == U256::MIN_SIGNED {
+                return false;
+            }
+            match target_of(a) {
+                Some(target) => model.add_signed_upper(target, c.wrapping_sub(U256::ONE)),
+                None => {
+                    model.mark_incomplete();
+                    false
+                }
+            }
+        }
+        (Some(c), None) => {
+            if c == U256::MAX_SIGNED {
+                return false;
+            }
+            match target_of(b) {
+                Some(target) => model.add_signed_lower(target, c.wrapping_add(U256::ONE)),
+                None => {
+                    model.mark_incomplete();
+                    false
+                }
+            }
+        }
+        (None, None) => {
+            model.mark_incomplete();
+            false
+        }
+    }
+}
+
+fn solve_signed_le(model: &mut SolverModel, a: &SymWord, b: &SymWord) -> bool {
+    match (model.fixed_value(a), model.fixed_value(b)) {
+        (Some(x), Some(y)) => signed_le(x, y),
+        (None, Some(c)) => match target_of(a) {
+            Some(target) => model.add_signed_upper(target, c),
+            None => {
+                model.mark_incomplete();
+                false
+            }
+        },
+        (Some(c), None) => match target_of(b) {
+            Some(target) => model.add_signed_lower(target, c),
+            None => {
+                model.mark_incomplete();
+                false
+            }
+        },
+        (None, None) => {
+            model.mark_incomplete();
+            false
+        }
+    }
+}
+
+fn value_satisfies(
+    value: U256,
+    mc: MaskConstraint,
+    bounds: Bounds,
+    signed_bounds: SignedBounds,
+) -> bool {
+    value.and(mc.mask) == mc.value
+        && value >= bounds.min
+        && value <= bounds.max
+        && signed_bounds.contains(value)
 }
 
 fn choose_value(
     mc: MaskConstraint,
     bounds: Bounds,
+    signed_bounds: SignedBounds,
     seed: U256,
     forbidden: &BTreeSet<U256>,
 ) -> Option<U256> {
-    if value_satisfies(seed, mc, bounds) && !forbidden.contains(&seed) {
+    if value_satisfies(seed, mc, bounds, signed_bounds) && !forbidden.contains(&seed) {
         return Some(seed);
     }
-    let mut lower = bounds.min;
-    for _ in 0..=forbidden.len() {
-        let candidate = find_min_with_mask_ge(lower, mc.mask, mc.value)?;
-        if candidate > bounds.max {
-            return None;
+    let raw_intervals: Vec<(U256, U256)> = if signed_bounds.is_any() {
+        vec![(U256::ZERO, U256::MAX)]
+    } else if signed_bounds.min.is_negative() == signed_bounds.max.is_negative() {
+        vec![(signed_bounds.min, signed_bounds.max)]
+    } else if signed_bounds.min.is_negative() && !signed_bounds.max.is_negative() {
+        vec![
+            (U256::ZERO, signed_bounds.max),
+            (signed_bounds.min, U256::MAX),
+        ]
+    } else {
+        Vec::new()
+    };
+    let intervals: Vec<(U256, U256)> = raw_intervals
+        .into_iter()
+        .filter_map(|(lo, hi)| {
+            let lo = if lo > bounds.min { lo } else { bounds.min };
+            let hi = if hi < bounds.max { hi } else { bounds.max };
+            (lo <= hi).then_some((lo, hi))
+        })
+        .collect();
+    for (lo, hi) in intervals {
+        let mut lower = lo;
+        let mut attempts = 0usize;
+        while let Some(candidate) = find_min_with_mask_ge(lower, mc.mask, mc.value) {
+            if candidate > hi {
+                break;
+            }
+            if !forbidden.contains(&candidate) {
+                return Some(candidate);
+            }
+            if candidate == U256::MAX || attempts > forbidden.len() {
+                break;
+            }
+            attempts += 1;
+            lower = candidate.wrapping_add(U256::ONE);
         }
-        if !forbidden.contains(&candidate) {
-            return Some(candidate);
-        }
-        if candidate == U256::MAX {
-            return None;
-        }
-        lower = candidate.wrapping_add(U256::ONE);
     }
     None
 }
@@ -1316,10 +1764,32 @@ fn read_calldata_word(calldata: &[u8], offset: usize) -> U256 {
     U256::from_be_bytes(bytes)
 }
 
+fn is_zero_offset_calldata_selector_source(sym: &SymWord) -> bool {
+    match &sym.kind {
+        SymKind::CalldataWord(0) => true,
+        SymKind::And(a, b) => {
+            let top_selector_mask = U256::MAX.shl(224);
+            let holds_selector_mask = |mask: U256| mask.and(top_selector_mask) == top_selector_mask;
+            if let Some(mask) = a.const_node()
+                && holds_selector_mask(mask)
+            {
+                is_zero_offset_calldata_selector_source(b)
+            } else if let Some(mask) = b.const_node()
+                && holds_selector_mask(mask)
+            {
+                is_zero_offset_calldata_selector_source(a)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn is_selector_extraction(sym: &SymWord) -> bool {
     match &sym.kind {
         SymKind::Shr(value, shift) => {
-            matches!(value.kind, SymKind::CalldataWord(0))
+            is_zero_offset_calldata_selector_source(value)
                 && shift.const_node() == Some(U256::from_u64(224))
         }
         _ => false,
@@ -1349,7 +1819,9 @@ fn collect_selectors(sym: &SymWord, out: &mut BTreeSet<[u8; 4]>) {
         | SymKind::Shr(a, b)
         | SymKind::Shl(a, b)
         | SymKind::Lt(a, b)
-        | SymKind::Gt(a, b) => {
+        | SymKind::Gt(a, b)
+        | SymKind::Slt(a, b)
+        | SymKind::Sgt(a, b) => {
             collect_selectors(a, out);
             collect_selectors(b, out);
         }
@@ -1375,6 +1847,7 @@ struct ExecState<'a> {
     stack: Vec<SymWord>,
     mem_words: BTreeMap<usize, SymWord>,
     mem_bytes: BTreeMap<usize, u8>,
+    mem_calldata: BTreeMap<usize, u64>,
     storage: BTreeMap<U256, U256>,
     transient: BTreeMap<U256, U256>,
     branches: Vec<BranchRecord>,
@@ -1404,6 +1877,7 @@ impl<'a> ExecState<'a> {
             stack: Vec::new(),
             mem_words: BTreeMap::new(),
             mem_bytes: BTreeMap::new(),
+            mem_calldata: BTreeMap::new(),
             storage: initial_storage.clone(),
             transient: BTreeMap::new(),
             branches: Vec::new(),
@@ -1429,12 +1903,39 @@ impl<'a> ExecState<'a> {
     }
 
     fn write_memory_byte(&mut self, offset: usize, byte: u8) -> Result<(), Termination> {
-        if offset > MAX_MEM_OFFSET || self.mem_bytes.len() + self.mem_words.len() > MAX_MEM_ENTRIES
+        if offset > MAX_MEM_OFFSET {
+            return Err(Termination::MemoryLimit);
+        }
+        if !self.mem_bytes.contains_key(&offset)
+            && self.mem_bytes.len() + self.mem_words.len() >= MAX_MEM_ENTRIES
         {
             return Err(Termination::MemoryLimit);
         }
         self.mem_bytes.insert(offset, byte);
         Ok(())
+    }
+
+    fn invalidate_memory_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let word_keys: Vec<usize> = self
+            .mem_words
+            .keys()
+            .copied()
+            .filter(|&key| key < end && key.saturating_add(32) > start)
+            .collect();
+        for key in word_keys {
+            self.mem_words.remove(&key);
+        }
+        let provenance_keys: Vec<usize> = self
+            .mem_calldata
+            .range(start..end)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in provenance_keys {
+            self.mem_calldata.remove(&key);
+        }
     }
 
     fn memory_slice(&self, offset: usize, size: usize) -> Vec<u8> {
@@ -1446,6 +1947,76 @@ impl<'a> ExecState<'a> {
             *slot = self.mem_bytes.get(&(offset + i)).copied().unwrap_or(0);
         }
         out
+    }
+
+    fn load_memory_word(&self, offset: usize) -> SymWord {
+        if offset > MAX_MEM_OFFSET {
+            return SymWord::concrete(U256::ZERO);
+        }
+        if let Some(word) = self.mem_words.get(&offset) {
+            return word.clone();
+        }
+        let mut bytes = [0u8; 32];
+        let mut provenance = [None; 32];
+        for j in 0..32 {
+            let idx = offset.saturating_add(j);
+            if let Some(&byte) = self.mem_bytes.get(&idx) {
+                bytes[j] = byte;
+            }
+            if let Some(&source) = self.mem_calldata.get(&idx) {
+                provenance[j] = Some(source);
+            }
+        }
+        let concrete = U256::from_be_bytes(bytes);
+        let Some(first) = provenance.iter().position(|entry| entry.is_some()) else {
+            return SymWord::concrete(concrete);
+        };
+        let last = provenance
+            .iter()
+            .rposition(|entry| entry.is_some())
+            .unwrap_or(first);
+        if provenance[first..=last].iter().any(|entry| entry.is_none()) {
+            return SymWord::concrete(concrete);
+        }
+        let Some(first_source) = provenance[first] else {
+            return SymWord::concrete(concrete);
+        };
+        let Some(base) = first_source.checked_sub(first as u64) else {
+            return SymWord::concrete(concrete);
+        };
+        if base > MAX_WITNESS_CALLDATA as u64 {
+            return SymWord::concrete(concrete);
+        }
+        for (j, entry) in provenance[first..=last].iter().enumerate() {
+            if *entry != base.checked_add((first + j) as u64) {
+                return SymWord::concrete(concrete);
+            }
+        }
+        let mut range_mask = U256::ZERO;
+        for j in first..=last {
+            let byte_mask = U256::from_u64(0xff).shl((8 * (31 - j)) as u32);
+            range_mask = range_mask.or(byte_mask);
+        }
+        let calldata_concrete = read_calldata_word(&self.input.calldata, base as usize);
+        if calldata_concrete.and(range_mask) != concrete.and(range_mask) {
+            return SymWord::concrete(concrete);
+        }
+        let atom = SymWord::calldata_word(base, calldata_concrete);
+        if range_mask == U256::MAX {
+            return atom;
+        }
+        let masked = SymWord::bin(
+            atom,
+            SymWord::concrete(range_mask),
+            BinKind::And,
+            calldata_concrete.and(range_mask),
+        );
+        let outside = concrete.and(range_mask.not());
+        if outside.is_zero() {
+            masked
+        } else {
+            SymWord::bin(masked, SymWord::concrete(outside), BinKind::Or, concrete)
+        }
     }
 
     fn run(mut self) -> ExecutionTrace {
@@ -1472,23 +2043,40 @@ impl<'a> ExecState<'a> {
             self.gas += cost;
             self.steps += 1;
             self.covered_pcs.insert(pc);
-            if self.targets.contains(&pc) {
-                self.target_hits.insert(pc);
-            }
             match self.step(pc, &insn) {
-                Ok(StepAction::Continue(next)) => {
-                    pc = next.unwrap_or(pc + insn.byte_len());
-                }
-                Ok(StepAction::Halt(term)) => {
-                    termination = term;
-                    break;
+                Ok(action) => {
+                    let executed_cleanly = match &action {
+                        StepAction::Continue(_) => true,
+                        StepAction::Halt(termination) => !matches!(
+                            termination,
+                            Termination::Invalid
+                                | Termination::InvalidJump
+                                | Termination::StackUnderflow
+                                | Termination::StackOverflow
+                                | Termination::MemoryLimit
+                                | Termination::StepLimit
+                                | Termination::GasLimit
+                        ),
+                    };
+                    if executed_cleanly && self.targets.contains(&pc) {
+                        self.target_hits.insert(pc);
+                    }
+                    match action {
+                        StepAction::Continue(next) => {
+                            pc = next.unwrap_or(pc + insn.byte_len());
+                        }
+                        StepAction::Halt(term) => {
+                            termination = term;
+                            break;
+                        }
+                    }
                 }
                 Err(term) => {
                     termination = term;
                     break;
                 }
             }
-            if self.mem_bytes.len() + self.mem_words.len() > MAX_MEM_ENTRIES {
+            if self.mem_bytes.len() + self.mem_words.len() >= MAX_MEM_ENTRIES {
                 termination = Termination::MemoryLimit;
                 break;
             }
@@ -1529,7 +2117,14 @@ impl<'a> ExecState<'a> {
                 let a = self.pop()?;
                 let b = self.pop()?;
                 let (q, _) = a.concrete.div_mod(b.concrete);
-                self.push(SymWord::concrete(q))?;
+                if let Some(divisor) = b.const_node()
+                    && let Some(shift) = divisor.power_of_two_shift()
+                {
+                    let shift_word = SymWord::concrete(U256::from_u64(u64::from(shift)));
+                    self.push(SymWord::bin(a, shift_word, BinKind::Shr, q))?;
+                } else {
+                    self.push(SymWord::concrete(q))?;
+                }
             }
             0x05 => {
                 let a = self.pop()?;
@@ -1541,7 +2136,14 @@ impl<'a> ExecState<'a> {
                 let a = self.pop()?;
                 let b = self.pop()?;
                 let (_, r) = a.concrete.div_mod(b.concrete);
-                self.push(SymWord::concrete(r))?;
+                if let Some(divisor) = b.const_node()
+                    && let Some(shift) = divisor.power_of_two_shift()
+                {
+                    let mask = U256::ONE.shl(shift).wrapping_sub(U256::ONE);
+                    self.push(SymWord::bin(a, SymWord::concrete(mask), BinKind::And, r))?;
+                } else {
+                    self.push(SymWord::concrete(r))?;
+                }
             }
             0x07 => {
                 let a = self.pop()?;
@@ -1609,22 +2211,22 @@ impl<'a> ExecState<'a> {
             0x12 => {
                 let a = self.pop()?;
                 let b = self.pop()?;
-                let result = signed_lt(a.concrete, b.concrete);
-                self.push(SymWord::concrete(if result {
+                let concrete = if signed_lt(a.concrete, b.concrete) {
                     U256::ONE
                 } else {
                     U256::ZERO
-                }))?;
+                };
+                self.push(SymWord::bin(a, b, BinKind::Slt, concrete))?;
             }
             0x13 => {
                 let a = self.pop()?;
                 let b = self.pop()?;
-                let result = signed_lt(b.concrete, a.concrete);
-                self.push(SymWord::concrete(if result {
+                let concrete = if signed_lt(b.concrete, a.concrete) {
                     U256::ONE
                 } else {
                     U256::ZERO
-                }))?;
+                };
+                self.push(SymWord::bin(a, b, BinKind::Sgt, concrete))?;
             }
             0x14 => {
                 let a = self.pop()?;
@@ -1674,25 +2276,19 @@ impl<'a> ExecState<'a> {
             0x1b => {
                 let shift = self.pop()?;
                 let value = self.pop()?;
-                let concrete = value
-                    .concrete
-                    .shl(shift.concrete.to_u64().unwrap_or(256) as u32);
+                let concrete = value.concrete.shl(evm_shift_amount(shift.concrete));
                 self.push(SymWord::bin(value, shift, BinKind::Shl, concrete))?;
             }
             0x1c => {
                 let shift = self.pop()?;
                 let value = self.pop()?;
-                let concrete = value
-                    .concrete
-                    .shr(shift.concrete.to_u64().unwrap_or(256) as u32);
+                let concrete = value.concrete.shr(evm_shift_amount(shift.concrete));
                 self.push(SymWord::bin(value, shift, BinKind::Shr, concrete))?;
             }
             0x1d => {
                 let shift = self.pop()?;
                 let value = self.pop()?;
-                let concrete = value
-                    .concrete
-                    .sar(shift.concrete.to_u64().unwrap_or(256) as u32);
+                let concrete = value.concrete.sar(evm_shift_amount(shift.concrete));
                 self.push(SymWord::concrete(concrete))?;
             }
             0x1e => {
@@ -1708,10 +2304,16 @@ impl<'a> ExecState<'a> {
             0x20 => {
                 let offset = self.pop()?;
                 let size = self.pop()?;
-                let bytes = self.memory_slice(
-                    offset.concrete.to_usize().unwrap_or(MAX_MEM_OFFSET + 1),
-                    size.concrete.to_usize().unwrap_or(4096),
-                );
+                let Some(offset_usize) = offset.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                let Some(size_usize) = size.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                if offset_usize > MAX_MEM_OFFSET || size_usize > 4096 {
+                    return Err(Termination::MemoryLimit);
+                }
+                let bytes = self.memory_slice(offset_usize, size_usize);
                 let hex_hash = keccak256_hex(&bytes);
                 let decoded = hex::decode(&hex_hash[2..]).unwrap_or_else(|_| vec![0u8; 32]);
                 self.push(SymWord::concrete(U256::from_be_slice(&decoded)))?;
@@ -1743,21 +2345,29 @@ impl<'a> ExecState<'a> {
                 let dest = self.pop()?;
                 let offset = self.pop()?;
                 let size = self.pop()?;
-                let dest_off = dest.concrete.to_usize();
-                let src_off = offset.concrete.to_usize();
-                let len = size.concrete.to_usize();
-                if let (Some(d), Some(s), Some(n)) = (dest_off, src_off, len) {
-                    if n > 4096 || d > MAX_MEM_OFFSET || s > MAX_WITNESS_CALLDATA {
-                        return Err(Termination::MemoryLimit);
-                    }
-                    for i in 0..n {
-                        let b = self
-                            .input
-                            .calldata
-                            .get(s.saturating_add(i))
-                            .copied()
-                            .unwrap_or(0);
-                        self.write_memory_byte(d + i, b)?;
+                let Some(dest_off) = dest.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                let Some(len) = size.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                if len > 4096 || dest_off > MAX_MEM_OFFSET {
+                    return Err(Termination::MemoryLimit);
+                }
+                let src_base = offset.concrete.to_u64();
+                self.invalidate_memory_range(dest_off, dest_off.saturating_add(len));
+                for i in 0..len {
+                    let src_abs = src_base.and_then(|base| base.checked_add(i as u64));
+                    let byte = src_abs
+                        .and_then(|src| usize::try_from(src).ok())
+                        .and_then(|src| self.input.calldata.get(src).copied())
+                        .unwrap_or(0);
+                    let dst = dest_off.checked_add(i).ok_or(Termination::MemoryLimit)?;
+                    self.write_memory_byte(dst, byte)?;
+                    if let Some(src) = src_abs
+                        && src < MAX_WITNESS_CALLDATA as u64
+                    {
+                        self.mem_calldata.insert(dst, src);
                     }
                 }
             }
@@ -1768,22 +2378,25 @@ impl<'a> ExecState<'a> {
                 let dest = self.pop()?;
                 let offset = self.pop()?;
                 let size = self.pop()?;
-                let dest_off = dest.concrete.to_usize();
-                let src_off = offset.concrete.to_usize();
-                let len = size.concrete.to_usize();
-                if let (Some(d), Some(s), Some(n)) = (dest_off, src_off, len) {
-                    if n > 4096 || d > MAX_MEM_OFFSET || s > MAX_MEM_OFFSET {
-                        return Err(Termination::MemoryLimit);
-                    }
-                    for i in 0..n {
-                        let b = self
-                            .decoded
-                            .code
-                            .get(s.saturating_add(i))
-                            .copied()
-                            .unwrap_or(0);
-                        self.write_memory_byte(d + i, b)?;
-                    }
+                let Some(dest_off) = dest.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                let Some(len) = size.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                if len > 4096 || dest_off > MAX_MEM_OFFSET {
+                    return Err(Termination::MemoryLimit);
+                }
+                let src_base = offset.concrete.to_u64();
+                self.invalidate_memory_range(dest_off, dest_off.saturating_add(len));
+                for i in 0..len {
+                    let src_abs = src_base.and_then(|base| base.checked_add(i as u64));
+                    let byte = src_abs
+                        .and_then(|src| usize::try_from(src).ok())
+                        .and_then(|src| self.decoded.code.get(src).copied())
+                        .unwrap_or(0);
+                    let dst = dest_off.checked_add(i).ok_or(Termination::MemoryLimit)?;
+                    self.write_memory_byte(dst, byte)?;
                 }
             }
             0x3a => self.push(SymWord::concrete(U256::from_u64(3)))?,
@@ -1817,16 +2430,7 @@ impl<'a> ExecState<'a> {
             0x51 => {
                 let offset = self.pop()?;
                 let word = match offset.concrete.to_usize() {
-                    Some(off) if off <= MAX_MEM_OFFSET => {
-                        if let Some(w) = self.mem_words.get(&off) {
-                            w.clone()
-                        } else {
-                            let bytes = self.memory_slice(off, 32);
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&bytes[..32]);
-                            SymWord::concrete(U256::from_be_bytes(arr))
-                        }
-                    }
+                    Some(off) if off <= MAX_MEM_OFFSET => self.load_memory_word(off),
                     _ => SymWord::concrete(U256::ZERO),
                 };
                 self.push(word)?;
@@ -1840,14 +2444,19 @@ impl<'a> ExecState<'a> {
                 if off > MAX_MEM_OFFSET {
                     return Err(Termination::MemoryLimit);
                 }
-                if self.mem_words.len() + self.mem_bytes.len() > MAX_MEM_ENTRIES {
+                if !self.mem_words.contains_key(&off)
+                    && self.mem_words.len() + self.mem_bytes.len() >= MAX_MEM_ENTRIES
+                {
                     return Err(Termination::MemoryLimit);
                 }
-                self.mem_words.insert(off, value.clone());
+                self.invalidate_memory_range(off, off.saturating_add(32));
                 let bytes = value.concrete.to_be_bytes();
+                self.mem_words.insert(off, value);
                 for (i, b) in bytes.iter().enumerate() {
-                    if off + i <= MAX_MEM_OFFSET {
-                        self.mem_bytes.insert(off + i, *b);
+                    if let Some(idx) = off.checked_add(i)
+                        && idx <= MAX_MEM_OFFSET
+                    {
+                        self.mem_bytes.insert(idx, *b);
                     }
                 }
             }
@@ -1857,6 +2466,10 @@ impl<'a> ExecState<'a> {
                 let Some(off) = offset.concrete.to_usize() else {
                     return Err(Termination::MemoryLimit);
                 };
+                if off > MAX_MEM_OFFSET {
+                    return Err(Termination::MemoryLimit);
+                }
+                self.invalidate_memory_range(off, off.saturating_add(1));
                 self.write_memory_byte(off, value.concrete.to_be_bytes()[31])?;
             }
             0x54 => {
@@ -1905,12 +2518,16 @@ impl<'a> ExecState<'a> {
             0x59 => {
                 let mut max_used = 0usize;
                 if let Some((&last, _)) = self.mem_words.last_key_value() {
-                    max_used = max_used.max(last + 32);
+                    max_used = max_used.max(last.saturating_add(32));
                 }
                 if let Some((&last, _)) = self.mem_bytes.last_key_value() {
-                    max_used = max_used.max(last + 1);
+                    max_used = max_used.max(last.saturating_add(1));
                 }
-                self.push(SymWord::concrete(U256::from_u64(max_used as u64)))?;
+                if let Some((&last, _)) = self.mem_calldata.last_key_value() {
+                    max_used = max_used.max(last.saturating_add(1));
+                }
+                let msize = max_used.div_ceil(32).saturating_mul(32);
+                self.push(SymWord::concrete(U256::from_u64(msize as u64)))?;
             }
             0x5a => self.push(SymWord::concrete(U256::from_u64(
                 self.budgets.max_gas.saturating_sub(self.gas),
@@ -1934,17 +2551,31 @@ impl<'a> ExecState<'a> {
                 let dest = self.pop()?;
                 let src = self.pop()?;
                 let size = self.pop()?;
-                if let (Some(d), Some(s), Some(n)) = (
-                    dest.concrete.to_usize(),
-                    src.concrete.to_usize(),
-                    size.concrete.to_usize(),
-                ) {
-                    if n > 4096 || d > MAX_MEM_OFFSET || s > MAX_MEM_OFFSET {
-                        return Err(Termination::MemoryLimit);
-                    }
-                    let bytes = self.memory_slice(s, n);
-                    for (i, b) in bytes.into_iter().enumerate() {
-                        self.write_memory_byte(d + i, b)?;
+                let Some(d) = dest.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                let Some(s) = src.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                let Some(n) = size.concrete.to_usize() else {
+                    return Err(Termination::MemoryLimit);
+                };
+                if n > 4096 || d > MAX_MEM_OFFSET || s > MAX_MEM_OFFSET {
+                    return Err(Termination::MemoryLimit);
+                }
+                let mut bytes = Vec::with_capacity(n);
+                let mut provenance = Vec::with_capacity(n);
+                for i in 0..n {
+                    let idx = s.saturating_add(i);
+                    bytes.push(self.mem_bytes.get(&idx).copied().unwrap_or(0));
+                    provenance.push(self.mem_calldata.get(&idx).copied());
+                }
+                self.invalidate_memory_range(d, d.saturating_add(n));
+                for (i, byte) in bytes.into_iter().enumerate() {
+                    let dst = d.checked_add(i).ok_or(Termination::MemoryLimit)?;
+                    self.write_memory_byte(dst, byte)?;
+                    if let Some(source) = provenance[i] {
+                        self.mem_calldata.insert(dst, source);
                     }
                 }
             }
@@ -2055,6 +2686,17 @@ fn signed_lt(a: U256, b: U256) -> bool {
     }
 }
 
+fn signed_le(a: U256, b: U256) -> bool {
+    !signed_lt(b, a)
+}
+
+fn evm_shift_amount(value: U256) -> u32 {
+    match value.to_u64() {
+        Some(shift) if shift < 256 => shift as u32,
+        _ => 256,
+    }
+}
+
 fn signextend(index: U256, value: U256) -> U256 {
     let Some(i) = index.to_usize() else {
         return value;
@@ -2149,7 +2791,7 @@ fn default_target_pcs(decoded: &DecodedCode) -> BTreeSet<usize> {
     decoded
         .instructions
         .iter()
-        .filter(|insn| matches!(insn.opcode.byte, 0x55 | 0xf4 | 0xff))
+        .filter(|insn| matches!(insn.opcode.byte, 0x55 | 0xf1 | 0xf2 | 0xf4 | 0xfa | 0xff))
         .map(|insn| insn.pc)
         .collect()
 }
@@ -2176,6 +2818,7 @@ fn analyze_concolic(code: &[u8], config: &ConcolicConfig) -> ConcolicReport {
     let mut total_steps = 0usize;
     let mut total_gas = 0u64;
     let mut budget_exhausted = false;
+    let mut solver_incomplete = false;
 
     while let Some(seed) = queue.pop_front() {
         if paths_explored >= config.budgets.max_paths {
@@ -2248,9 +2891,16 @@ fn analyze_concolic(code: &[u8], config: &ConcolicConfig) -> ConcolicReport {
                 }
             }
             if !solvable {
+                if model.incomplete {
+                    solver_incomplete = true;
+                }
                 continue;
             }
-            if let Some(candidate) = model.materialize() {
+            let candidate = model.materialize();
+            if model.incomplete {
+                solver_incomplete = true;
+            }
+            if let Some(candidate) = candidate {
                 let key = candidate.key();
                 if seen_inputs.insert(key) {
                     if queue.len() < config.budgets.max_worklist {
@@ -2288,7 +2938,7 @@ fn analyze_concolic(code: &[u8], config: &ConcolicConfig) -> ConcolicReport {
             let witnessed = witnesses.iter().any(|w| w.target_pc == target_pc);
             let status = if witnessed {
                 "witnessed"
-            } else if budget_exhausted {
+            } else if budget_exhausted || solver_incomplete {
                 "not_found"
             } else {
                 "unreachable"
@@ -2363,6 +3013,22 @@ impl Asm {
         self.code.extend_from_slice(&v.to_be_bytes());
     }
 
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        assert!(!bytes.is_empty() && bytes.len() <= 32);
+        self.code.push(0x5f + bytes.len() as u8);
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn push_u256(&mut self, value: U256) {
+        if value.is_zero() {
+            self.op(0x5f);
+            return;
+        }
+        let bytes = value.to_be_bytes();
+        let first = bytes.iter().position(|byte| *byte != 0).unwrap_or(31);
+        self.push_bytes(&bytes[first..]);
+    }
+
     fn label(&mut self, name: &str) {
         self.labels.insert(name.to_string(), self.code.len());
     }
@@ -2426,6 +3092,22 @@ fn parse_hex_calldata(s: &str) -> Vec<u8> {
     } else {
         hex::decode(stripped).expect("valid hex calldata witness")
     }
+}
+
+fn input_from_witness(witness: &VerifiedWitness) -> WitnessInput {
+    WitnessInput {
+        calldata: parse_hex_calldata(&witness.calldata),
+        callvalue: parse_hex_u256(&witness.callvalue),
+        caller: parse_hex_u256(&witness.caller),
+    }
+}
+
+fn report_for_target(code: &[u8], target_pc: usize) -> ConcolicReport {
+    let config = ConcolicConfig {
+        target_pcs: BTreeSet::from([target_pc]),
+        ..ConcolicConfig::default()
+    };
+    analyze_concolic(code, &config)
 }
 
 // ---------------------------------------------------------------------------
@@ -3004,6 +3686,15 @@ fn adversarial_24kib_bytecode_is_bounded_and_panic_free() {
     assert_eq!(report.bytecode_len, 24 * 1024);
     assert!(report.total_steps <= 4 * 256);
     assert!(report.paths_explored <= 4);
+
+    let start = std::time::Instant::now();
+    let default_report = analyze_concolic(&code, &ConcolicConfig::default());
+    let elapsed = start.elapsed();
+    assert_eq!(default_report.bytecode_len, 24 * 1024);
+    assert!(default_report.budget_exhausted || default_report.paths_explored <= 192);
+    assert!(elapsed < std::time::Duration::from_secs(1));
+    let again = analyze_concolic(&code, &ConcolicConfig::default());
+    assert_eq!(default_report, again);
 }
 
 #[test]
@@ -3140,4 +3831,1004 @@ fn caller_and_storage_target_witness_is_verified() {
     );
     assert!(trace.target_hits.contains(&sink_pc));
     assert_eq!(trace.termination, Termination::Stop);
+}
+
+#[test]
+fn conjunction_bounds_and_equality_witness_is_verified() {
+    let mut a = Asm::new();
+    // arg0 > 10
+    a.push1(10);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x11);
+    a.jumpi("gt10");
+    a.revert();
+    a.label("gt10");
+    a.op(0x5b);
+    // arg0 < 20
+    a.push1(20);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x10);
+    a.jumpi("lt20");
+    a.revert();
+    a.label("lt20");
+    a.op(0x5b);
+    // arg0 == 15
+    a.push1(15);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x14);
+    a.jumpi("eq15");
+    a.revert();
+    a.label("eq15");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    assert_eq!(report.target_results[0].status, "witnessed");
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("conjunction witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert_eq!(parse_calldata_word(&calldata, 4), U256::from_u64(15));
+
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &input_from_witness(witness),
+        &BTreeMap::new(),
+        &BTreeSet::from([sink_pc]),
+        &Budgets::default(),
+    );
+    assert!(trace.target_hits.contains(&sink_pc));
+    assert_eq!(trace.termination, Termination::SelfDestruct);
+}
+
+fn linear_relation_contract(extra_zero_guard: bool) -> (Vec<u8>, usize) {
+    let mut a = Asm::new();
+    // selector == 0xdeadbeef
+    a.push1(0);
+    a.op(0x35);
+    a.push1(224);
+    a.op(0x1c);
+    a.push4(0xdead_beef);
+    a.op(0x14);
+    a.jumpi("ok_selector");
+    a.revert();
+    a.label("ok_selector");
+    a.op(0x5b);
+    // arg1 (offset 36) == 0x1337
+    a.push2(0x1337);
+    a.push1(36);
+    a.op(0x35);
+    a.op(0x14);
+    a.jumpi("ok_arg1");
+    a.revert();
+    a.label("ok_arg1");
+    a.op(0x5b);
+    // arg2 (offset 68) != 0
+    a.op(0x5f);
+    a.push1(68);
+    a.op(0x35);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("ok_arg2");
+    a.revert();
+    a.label("ok_arg2");
+    a.op(0x5b);
+    // arg1 + arg2 == 0x2000
+    a.push1(36);
+    a.op(0x35);
+    a.push1(68);
+    a.op(0x35);
+    a.op(0x01);
+    a.push2(0x2000);
+    a.op(0x14);
+    a.jumpi("ok_sum");
+    a.revert();
+    a.label("ok_sum");
+    a.op(0x5b);
+    if extra_zero_guard {
+        // arg2 == 0 (contradicts arg2 != 0 and the linear relation)
+        a.op(0x5f);
+        a.push1(68);
+        a.op(0x35);
+        a.op(0x14);
+        a.jumpi("ok_zero");
+        a.revert();
+        a.label("ok_zero");
+        a.op(0x5b);
+    }
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    (a.finish(), sink_pc)
+}
+
+#[test]
+fn conjunction_linear_relation_witness_is_verified() {
+    let (code, sink_pc) = linear_relation_contract(false);
+    let report = report_for_target(&code, sink_pc);
+    assert_eq!(report.target_results[0].status, "witnessed");
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("linear relation witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert!(calldata.len() >= 100);
+    let selector = u32::from_be_bytes([calldata[0], calldata[1], calldata[2], calldata[3]]);
+    assert_eq!(selector, 0xdead_beef);
+    let arg1 = parse_calldata_word(&calldata, 36);
+    let arg2 = parse_calldata_word(&calldata, 68);
+    assert_eq!(arg1, U256::from_u64(0x1337));
+    assert!(!arg2.is_zero());
+    assert_eq!(arg1.wrapping_add(arg2), U256::from_u64(0x2000));
+
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &input_from_witness(witness),
+        &BTreeMap::new(),
+        &BTreeSet::from([sink_pc]),
+        &Budgets::default(),
+    );
+    assert!(trace.target_hits.contains(&sink_pc));
+    assert_eq!(trace.termination, Termination::SelfDestruct);
+}
+
+#[test]
+fn conjunction_linear_contradiction_emits_no_witness() {
+    let (code, sink_pc) = linear_relation_contract(true);
+    let report = report_for_target(&code, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+}
+
+#[test]
+fn div_mod_large_divisor_and_zero_divisor_semantics() {
+    assert_eq!(
+        U256::from_u64(5).div_mod(U256::ZERO),
+        (U256::ZERO, U256::ZERO)
+    );
+    assert_eq!(U256::MAX.div_mod(U256::MAX), (U256::ONE, U256::ZERO));
+    let large_divisor = U256::MIN_SIGNED.wrapping_add(U256::ONE);
+    let (quotient, remainder) = U256::MAX.div_mod(large_divisor);
+    assert_eq!(quotient, U256::ONE);
+    assert_eq!(remainder, U256::MIN_SIGNED.wrapping_sub(U256::from_u64(2)));
+    let (quotient, remainder) = U256::MAX.div_mod(U256::MIN_SIGNED);
+    assert_eq!(quotient, U256::ONE);
+    assert_eq!(remainder, U256::MAX_SIGNED);
+    assert_eq!(
+        signed_div_mod(U256::MAX, U256::ZERO),
+        (U256::ZERO, U256::ZERO)
+    );
+    assert_eq!(
+        signed_div_mod(U256::ZERO, U256::MAX),
+        (U256::ZERO, U256::ZERO)
+    );
+
+    let mut a = Asm::new();
+    for opcode in [0x04u8, 0x05, 0x06, 0x07] {
+        a.op(0x5f);
+        a.push1(4);
+        a.op(0x35);
+        a.op(opcode);
+        a.op(0x15);
+        let label = format!("zero_ok_{opcode}");
+        a.jumpi(&label);
+        a.revert();
+        a.label(&label);
+        a.op(0x5b);
+    }
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("zero-divisor witness");
+    assert!(witness.verified);
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &input_from_witness(witness),
+        &BTreeMap::new(),
+        &BTreeSet::from([sink_pc]),
+        &Budgets::default(),
+    );
+    assert_eq!(trace.termination, Termination::SelfDestruct);
+}
+
+#[test]
+fn div_selector_extraction_witness_is_verified() {
+    let mut power = vec![0u8; 29];
+    power[0] = 1u8; // 2^224
+    let mut a = Asm::new();
+    a.push_bytes(&power);
+    a.push1(0);
+    a.op(0x35);
+    a.op(0x04); // CALLDATALOAD(0) / 2^224
+    a.push4(0xabcd_ef01);
+    a.op(0x14);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    assert!(
+        report
+            .discovered_selectors
+            .contains(&"0xabcdef01".to_string())
+    );
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("div selector witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert!(calldata.len() >= 4);
+    assert_eq!(
+        u32::from_be_bytes([calldata[0], calldata[1], calldata[2], calldata[3]]),
+        0xabcd_ef01
+    );
+}
+
+#[test]
+fn unaligned_calldata_loads_and_overlap_with_selector() {
+    let selector = 0x1122_3344u32;
+    let unaligned = U256::from_u64(0x3344).shl(240).or(U256::from_u64(0x5566));
+    let arg = U256::from_u64(0xdead_beef);
+    let mut a = Asm::new();
+    // CALLDATASIZE >= 68
+    a.push1(68);
+    a.op(0x36);
+    a.op(0x10);
+    a.op(0x15);
+    a.jumpi("big");
+    a.revert();
+    a.label("big");
+    a.op(0x5b);
+    // selector extraction
+    a.push1(0);
+    a.op(0x35);
+    a.push1(224);
+    a.op(0x1c);
+    a.push4(selector);
+    a.op(0x14);
+    a.jumpi("ok_selector");
+    a.revert();
+    a.label("ok_selector");
+    a.op(0x5b);
+    // unaligned CALLDATALOAD(2)
+    a.push1(2);
+    a.op(0x35);
+    a.push_u256(unaligned);
+    a.op(0x14);
+    a.jumpi("ok_unaligned");
+    a.revert();
+    a.label("ok_unaligned");
+    a.op(0x5b);
+    // CALLDATALOAD(0x24)
+    a.push1(0x24);
+    a.op(0x35);
+    a.push_u256(arg);
+    a.op(0x14);
+    a.jumpi("ok_arg");
+    a.revert();
+    a.label("ok_arg");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("unaligned calldata witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert!(calldata.len() >= 68);
+    assert_eq!(
+        u32::from_be_bytes([calldata[0], calldata[1], calldata[2], calldata[3]]),
+        selector
+    );
+    assert_eq!(parse_calldata_word(&calldata, 2), unaligned);
+    assert_eq!(parse_calldata_word(&calldata, 0x24), arg);
+}
+
+#[test]
+fn overlapping_calldata_contradiction_has_no_witness() {
+    let selector = 0x1122_3344u32;
+    let conflicting = U256::from_u64(0x5566).shl(240);
+    let mut a = Asm::new();
+    a.push1(0);
+    a.op(0x35);
+    a.push1(224);
+    a.op(0x1c);
+    a.push4(selector);
+    a.op(0x14);
+    a.jumpi("ok_selector");
+    a.revert();
+    a.label("ok_selector");
+    a.op(0x5b);
+    a.push1(2);
+    a.op(0x35);
+    a.push_u256(conflicting);
+    a.op(0x14);
+    a.jumpi("ok_conflict");
+    a.revert();
+    a.label("ok_conflict");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+}
+
+#[test]
+fn out_of_bounds_calldataload_zero_padding_short_witness() {
+    assert!(read_calldata_word(&[], 1000).is_zero());
+    let single = [0x12u8];
+    assert_eq!(
+        read_calldata_word(&single, 0),
+        U256::from_u64(0x12).shl(248)
+    );
+
+    let mut a = Asm::new();
+    // CALLDATASIZE < 2
+    a.push1(2);
+    a.op(0x36);
+    a.op(0x10);
+    a.jumpi("short");
+    a.revert();
+    a.label("short");
+    a.op(0x5b);
+    // (CALLDATALOAD(0) >> 248) == 0x12
+    a.push1(0);
+    a.op(0x35);
+    a.push1(248);
+    a.op(0x1c);
+    a.push1(0x12);
+    a.op(0x14);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("short calldata witness");
+    assert!(witness.verified);
+    assert_eq!(parse_hex_calldata(&witness.calldata), vec![0x12]);
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &input_from_witness(witness),
+        &BTreeMap::new(),
+        &BTreeSet::from([sink_pc]),
+        &Budgets::default(),
+    );
+    assert_eq!(trace.termination, Termination::SelfDestruct);
+}
+
+#[test]
+fn signed_comparison_witness_and_boundaries() {
+    assert!(signed_lt(U256::MAX, U256::ZERO)); // int256(-1) < 0
+    assert!(signed_lt(U256::MIN_SIGNED, U256::MAX_SIGNED));
+    assert!(!signed_lt(U256::MAX_SIGNED, U256::MIN_SIGNED));
+    assert!(!signed_lt(U256::MAX, U256::MAX.wrapping_sub(U256::ONE)));
+    assert!(signed_lt(U256::MAX.wrapping_sub(U256::ONE), U256::MAX));
+
+    let mut a = Asm::new();
+    // SLT(arg0, 0): arg0 (top) <s 0 (second)
+    a.op(0x5f);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x12);
+    a.jumpi("neg");
+    a.revert();
+    a.label("neg");
+    a.op(0x5b);
+    // SGT(arg0, MIN_SIGNED): arg0 (top) >s MIN (second)
+    a.push_u256(U256::MIN_SIGNED);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x13);
+    a.jumpi("above_min");
+    a.revert();
+    a.label("above_min");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("signed witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    let arg0 = parse_calldata_word(&calldata, 4);
+    assert!(arg0.is_negative());
+    assert!(signed_lt(U256::MIN_SIGNED, arg0));
+    assert!(signed_lt(arg0, U256::ZERO));
+}
+
+#[test]
+fn signed_extreme_comparison_has_no_witness() {
+    let mut a = Asm::new();
+    // SGT(arg0, MAX_SIGNED) is impossible.
+    a.push_u256(U256::MAX_SIGNED);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x13);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+
+    let mut model = SolverModel::new(WitnessInput::empty());
+    let arg = SymWord::calldata_word(4, U256::ZERO);
+    let impossible_slt = SymWord::bin(
+        arg,
+        SymWord::concrete(U256::MIN_SIGNED),
+        BinKind::Slt,
+        U256::ZERO,
+    );
+    assert!(!enforce_constraint(&mut model, &impossible_slt, true));
+}
+
+#[test]
+fn triple_iszero_polarity_and_bound_contradictions() {
+    let mut a = Asm::new();
+    a.op(0x5f);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x14); // arg0 == 0
+    a.op(0x15);
+    a.op(0x15);
+    a.op(0x15); // triple ISZERO -> arg0 != 0
+    a.jumpi("nonzero");
+    a.revert();
+    a.label("nonzero");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("triple iszero witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert!(!parse_calldata_word(&calldata, 4).is_zero());
+
+    let mut b = Asm::new();
+    // arg0 < 5 && arg0 > 10 -> contradiction
+    b.push1(5);
+    b.push1(4);
+    b.op(0x35);
+    b.op(0x10);
+    b.jumpi("lt5");
+    b.revert();
+    b.label("lt5");
+    b.op(0x5b);
+    b.push1(10);
+    b.push1(4);
+    b.op(0x35);
+    b.op(0x11);
+    b.jumpi("gt10");
+    b.revert();
+    b.label("gt10");
+    b.op(0x5b);
+    b.op(0x5f);
+    let sink_pc = b.code.len();
+    b.op(0xff);
+    let contradicting = b.finish();
+
+    let report = report_for_target(&contradicting, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+
+    // Boundary checks: unsigned < 0 and > MAX are impossible, < MAX and > 0 are solvable.
+    let arg = SymWord::calldata_word(4, U256::ZERO);
+    let mut model = SolverModel::new(WitnessInput::empty());
+    let lt_zero = SymWord::bin(
+        arg.clone(),
+        SymWord::concrete(U256::ZERO),
+        BinKind::Lt,
+        U256::ZERO,
+    );
+    assert!(!enforce_constraint(&mut model, &lt_zero, true));
+    let mut model = SolverModel::new(WitnessInput::empty());
+    let gt_max = SymWord::bin(
+        arg.clone(),
+        SymWord::concrete(U256::MAX),
+        BinKind::Gt,
+        U256::ZERO,
+    );
+    assert!(!enforce_constraint(&mut model, &gt_max, true));
+    let mut model = SolverModel::new(WitnessInput::empty());
+    let lt_max = SymWord::bin(
+        arg.clone(),
+        SymWord::concrete(U256::MAX),
+        BinKind::Lt,
+        U256::ZERO,
+    );
+    assert!(enforce_constraint(&mut model, &lt_max, true));
+    assert!(model.materialize().is_some());
+    let mut model = SolverModel::new(WitnessInput::empty());
+    let gt_zero = SymWord::bin(arg, SymWord::concrete(U256::ZERO), BinKind::Gt, U256::ZERO);
+    assert!(enforce_constraint(&mut model, &gt_zero, true));
+    let witness = model.materialize().expect("gt zero witness");
+    assert_eq!(parse_calldata_word(&witness.calldata, 4), U256::ONE);
+}
+
+#[test]
+fn arithmetic_wraparound_and_bitmask_constraints() {
+    // (arg0 + 1) == 0 -> arg0 == MAX
+    let mut a = Asm::new();
+    a.push1(4);
+    a.op(0x35);
+    a.push1(1);
+    a.op(0x01);
+    a.push1(0);
+    a.op(0x14);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("add wrap witness");
+    assert!(witness.verified);
+    assert_eq!(
+        parse_calldata_word(&parse_hex_calldata(&witness.calldata), 4),
+        U256::MAX
+    );
+
+    // (arg0 - 5) == MAX - 3 -> arg0 == 1
+    let target = U256::MAX.wrapping_sub(U256::from_u64(3));
+    let mut b = Asm::new();
+    b.push1(5);
+    b.push1(4);
+    b.op(0x35);
+    b.op(0x03);
+    b.push_u256(target);
+    b.op(0x14);
+    b.jumpi("sink");
+    b.revert();
+    b.label("sink");
+    b.op(0x5b);
+    b.op(0x5f);
+    let sink_pc = b.code.len();
+    b.op(0xff);
+    let code = b.finish();
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("sub wrap witness");
+    assert!(witness.verified);
+    assert_eq!(
+        parse_calldata_word(&parse_hex_calldata(&witness.calldata), 4),
+        U256::ONE
+    );
+
+    // (arg0 ^ MAX) == 0x1234 -> arg0 == !0x1234
+    let xor_target = U256::from_u64(0x1234);
+    let mut c = Asm::new();
+    c.push1(4);
+    c.op(0x35);
+    c.push_u256(U256::MAX);
+    c.op(0x18);
+    c.push_u256(xor_target);
+    c.op(0x14);
+    c.jumpi("sink");
+    c.revert();
+    c.label("sink");
+    c.op(0x5b);
+    c.op(0x5f);
+    let sink_pc = c.code.len();
+    c.op(0xff);
+    let code = c.finish();
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("xor large witness");
+    assert!(witness.verified);
+    assert_eq!(
+        parse_calldata_word(&parse_hex_calldata(&witness.calldata), 4),
+        xor_target.xor(U256::MAX)
+    );
+
+    // Non-contiguous AND mask equality.
+    let mask = U256::from_u64(0xffff_0000_00ff_00ff);
+    let expected = U256::from_u64(0x1234_0000_0056_0078);
+    let arg = SymWord::calldata_word(4, U256::ZERO);
+    let masked = SymWord::bin(arg, SymWord::concrete(mask), BinKind::And, U256::ZERO);
+    let mut model = SolverModel::new(WitnessInput::empty());
+    assert!(enforce_constraint(
+        &mut model,
+        &masked.eq(SymWord::concrete(expected)),
+        true
+    ));
+    let witness = model.materialize().expect("mask witness");
+    let word = parse_calldata_word(&witness.calldata, 4);
+    assert_eq!(word.and(mask), expected);
+}
+
+#[test]
+fn callvalue_and_caller_contradictions_emit_no_witness() {
+    // CALLVALUE > 0 && CALLVALUE == 0
+    let mut a = Asm::new();
+    a.op(0x5f);
+    a.op(0x34);
+    a.op(0x11);
+    a.jumpi("positive");
+    a.revert();
+    a.label("positive");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x34);
+    a.op(0x14);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+    let report = report_for_target(&code, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+
+    // CALLER == A && CALLER == B
+    let mut b = Asm::new();
+    b.push2(0x1111);
+    b.op(0x33);
+    b.op(0x14);
+    b.jumpi("first");
+    b.revert();
+    b.label("first");
+    b.op(0x5b);
+    b.push2(0x2222);
+    b.op(0x33);
+    b.op(0x14);
+    b.jumpi("sink");
+    b.revert();
+    b.label("sink");
+    b.op(0x5b);
+    b.op(0x5f);
+    let sink_pc = b.code.len();
+    b.op(0xff);
+    let code = b.finish();
+    let report = report_for_target(&code, sink_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+
+    // Non-payable guard CALLVALUE == 0 gets a verified zero-callvalue witness.
+    let mut c = Asm::new();
+    c.op(0x5f);
+    c.op(0x34);
+    c.op(0x14);
+    c.jumpi("free");
+    c.revert();
+    c.label("free");
+    c.op(0x5b);
+    c.op(0x5f);
+    let sink_pc = c.code.len();
+    c.op(0xff);
+    let code = c.finish();
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("nonpayable witness");
+    assert!(witness.verified);
+    assert!(parse_hex_u256(&witness.callvalue).is_zero());
+}
+
+#[test]
+fn calldatacopy_mload_symbolic_selector_propagation() {
+    let mut a = Asm::new();
+    // CALLDATACOPY(dest=0, offset=0, size=4)
+    a.push1(4);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0x37);
+    // MLOAD(0) >> 224 == 0xdeadbeef
+    a.op(0x5f);
+    a.op(0x51);
+    a.push1(224);
+    a.op(0x1c);
+    a.push4(0xdead_beef);
+    a.op(0x14);
+    a.jumpi("sink");
+    a.revert();
+    a.label("sink");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    assert!(
+        report
+            .discovered_selectors
+            .contains(&"0xdeadbeef".to_string())
+    );
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("calldatacopy witness");
+    assert!(witness.verified);
+    let calldata = parse_hex_calldata(&witness.calldata);
+    assert!(calldata.len() >= 4);
+    assert_eq!(
+        u32::from_be_bytes([calldata[0], calldata[1], calldata[2], calldata[3]]),
+        0xdead_beef
+    );
+}
+
+#[test]
+fn target_underflow_and_invalid_jump_are_not_witnessed() {
+    // JUMP to a JUMPDEST followed by SSTORE with an empty stack: the SSTORE
+    // instruction never executes cleanly and must not be reported as witnessed.
+    let mut a = Asm::new();
+    a.jump("underflow");
+    a.label("underflow");
+    a.op(0x5b);
+    let sstore_pc = a.code.len();
+    a.op(0x55);
+    a.op(0x00);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sstore_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    assert!(!report.budget_exhausted);
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &WitnessInput::empty(),
+        &BTreeMap::new(),
+        &BTreeSet::from([sstore_pc]),
+        &Budgets::default(),
+    );
+    assert_eq!(trace.termination, Termination::StackUnderflow);
+    assert!(!trace.target_hits.contains(&sstore_pc));
+
+    // A JUMP to an invalid destination is an exceptional halt at the JUMP pc.
+    let mut b = Asm::new();
+    b.push1(0xff);
+    let jump_pc = b.code.len();
+    b.op(0x56);
+    b.op(0x00);
+    let code = b.finish();
+    let report = report_for_target(&code, jump_pc);
+    assert!(report.witnesses.is_empty());
+    assert_eq!(report.target_results[0].status, "unreachable");
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &WitnessInput::empty(),
+        &BTreeMap::new(),
+        &BTreeSet::from([jump_pc]),
+        &Budgets::default(),
+    );
+    assert_eq!(trace.termination, Termination::InvalidJump);
+    assert!(!trace.target_hits.contains(&jump_pc));
+}
+
+#[test]
+fn default_discovery_finds_call_sink_witness() {
+    let mut a = Asm::new();
+    for _ in 0..7 {
+        a.op(0x5f);
+    }
+    let call_pc = a.code.len();
+    a.op(0xf1);
+    a.op(0x50);
+    a.op(0x00);
+    let code = a.finish();
+
+    let report = analyze_concolic(&code, &ConcolicConfig::default());
+    assert!(
+        report
+            .target_results
+            .iter()
+            .any(|result| result.target_pc == call_pc && result.status == "witnessed")
+    );
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == call_pc)
+        .expect("call sink witness");
+    assert!(witness.verified);
+}
+
+#[test]
+fn path_explosion_diamond_and_jumpi_loop_are_bounded() {
+    let mut a = Asm::new();
+    for stage in 0..20u16 {
+        let offset = stage * 32;
+        a.push2(offset);
+        a.op(0x35);
+        a.op(0x15);
+        a.jumpi(&format!("t{stage}"));
+        a.label(&format!("f{stage}"));
+        a.op(0x5b);
+        a.jump(&format!("n{stage}"));
+        a.label(&format!("t{stage}"));
+        a.op(0x5b);
+        a.jump(&format!("n{stage}"));
+        a.label(&format!("n{stage}"));
+        a.op(0x5b);
+    }
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let start = std::time::Instant::now();
+    let report = report_for_target(&code, sink_pc);
+    let elapsed = start.elapsed();
+    assert!(report.budget_exhausted);
+    assert_eq!(report.paths_explored, 192);
+    assert!(report.witnesses.iter().any(|w| w.target_pc == sink_pc));
+    assert!(elapsed < std::time::Duration::from_secs(1));
+
+    // Symbolic JUMPI back-edge loops terminate under the step budget.
+    let mut b = Asm::new();
+    b.label("loop");
+    b.op(0x5b);
+    b.push1(1);
+    b.jumpi("loop");
+    let mut code = b.finish();
+    let target_pc = code.len();
+    code.push(0x5b);
+    code.push(0x5f);
+    code.push(0xff);
+    let config = ConcolicConfig {
+        target_pcs: BTreeSet::from([target_pc]),
+        budgets: Budgets {
+            max_steps: 256,
+            max_gas: 100_000,
+            max_paths: 8,
+            max_worklist: 32,
+        },
+        ..ConcolicConfig::default()
+    };
+    let start = std::time::Instant::now();
+    let report = analyze_concolic(&code, &config);
+    let elapsed = start.elapsed();
+    assert!(report.budget_exhausted);
+    assert!(report.witnesses.is_empty());
+    assert!(report.total_steps <= 8 * 256);
+    assert_eq!(report.target_results[0].status, "not_found");
+    assert!(elapsed < std::time::Duration::from_secs(1));
+}
+
+#[test]
+fn huge_shift_amounts_do_not_wrap() {
+    let huge = U256::ONE.shl(32);
+    let mut a = Asm::new();
+    // (1 << 2^32) == 0
+    a.push1(1);
+    a.push_u256(huge);
+    a.op(0x1b);
+    a.op(0x15);
+    a.jumpi("shl_ok");
+    a.revert();
+    a.label("shl_ok");
+    a.op(0x5b);
+    // (MAX >> 2^32) == 0
+    a.push_u256(U256::MAX);
+    a.push_u256(huge);
+    a.op(0x1c);
+    a.op(0x15);
+    a.jumpi("shr_ok");
+    a.revert();
+    a.label("shr_ok");
+    a.op(0x5b);
+    // SAR(MIN_SIGNED, 2^32) == MAX
+    a.push_u256(U256::MIN_SIGNED);
+    a.push_u256(huge);
+    a.op(0x1d);
+    a.push_u256(U256::MAX);
+    a.op(0x14);
+    a.jumpi("sar_ok");
+    a.revert();
+    a.label("sar_ok");
+    a.op(0x5b);
+    a.op(0x5f);
+    let sink_pc = a.code.len();
+    a.op(0xff);
+    let code = a.finish();
+
+    let report = report_for_target(&code, sink_pc);
+    let witness = report
+        .witnesses
+        .iter()
+        .find(|w| w.target_pc == sink_pc)
+        .expect("huge shift witness");
+    assert!(witness.verified);
+    let decoded = DecodedCode::new(&code);
+    let trace = execute_trace(
+        &decoded,
+        &input_from_witness(witness),
+        &BTreeMap::new(),
+        &BTreeSet::from([sink_pc]),
+        &Budgets::default(),
+    );
+    assert_eq!(trace.termination, Termination::SelfDestruct);
 }
