@@ -152,9 +152,15 @@ struct ParsedSignature {
     inputs: Vec<AbiType>,
 }
 
+const MAX_SIGNATURE_LEN: usize = 4096;
+const MAX_TYPE_DEPTH: usize = 64;
+
 impl ParsedSignature {
     fn parse(input: &str) -> Result<Self, String> {
         let trimmed = input.trim();
+        if trimmed.len() > MAX_SIGNATURE_LEN {
+            return Err("signature too long".to_string());
+        }
         let bytes = trimmed.as_bytes();
         let open = bytes
             .iter()
@@ -163,7 +169,7 @@ impl ParsedSignature {
         if open == 0 {
             return Err("empty function name".to_string());
         }
-        let name = &trimmed[..open];
+        let name = trimmed[..open].trim_end();
         if !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
@@ -178,14 +184,19 @@ impl ParsedSignature {
         if parser.next() != Some(b'(') {
             return Err("missing '('".to_string());
         }
+        parser.skip_ws();
         let mut inputs = Vec::new();
         if parser.peek() == Some(b')') {
             parser.pos += 1;
         } else {
             loop {
-                inputs.push(parser.parse_type()?);
+                inputs.push(parser.parse_type(0)?);
+                parser.skip_ws();
                 match parser.next() {
-                    Some(b',') => continue,
+                    Some(b',') => {
+                        parser.skip_ws();
+                        continue;
+                    }
                     Some(b')') => break,
                     Some(other) => {
                         return Err(format!("unexpected byte 0x{other:02x} in signature"));
@@ -194,6 +205,7 @@ impl ParsedSignature {
                 }
             }
         }
+        parser.skip_ws();
         if parser.pos != bytes.len() {
             return Err("trailing bytes after signature".to_string());
         }
@@ -238,23 +250,37 @@ impl TypeParser<'_> {
         Some(b)
     }
 
-    fn parse_type(&mut self) -> Result<AbiType, String> {
+    fn skip_ws(&mut self) {
+        while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_type(&mut self, depth: usize) -> Result<AbiType, String> {
+        if depth > MAX_TYPE_DEPTH {
+            return Err("ABI type nesting too deep".to_string());
+        }
+        self.skip_ws();
         let mut ty = if self.peek() == Some(b'(') {
             self.pos += 1;
-            let mut parts = Vec::new();
+            self.skip_ws();
             if self.peek() == Some(b')') {
-                self.pos += 1;
-            } else {
-                loop {
-                    parts.push(self.parse_type()?);
-                    match self.next() {
-                        Some(b',') => continue,
-                        Some(b')') => break,
-                        Some(other) => {
-                            return Err(format!("unexpected byte 0x{other:02x} in tuple"));
-                        }
-                        None => return Err("unterminated tuple type".to_string()),
+                return Err("empty tuple type".to_string());
+            }
+            let mut parts = Vec::new();
+            loop {
+                parts.push(self.parse_type(depth + 1)?);
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => {
+                        self.skip_ws();
+                        continue;
                     }
+                    Some(b')') => break,
+                    Some(other) => {
+                        return Err(format!("unexpected byte 0x{other:02x} in tuple"));
+                    }
+                    None => return Err("unterminated tuple type".to_string()),
                 }
             }
             AbiType::Tuple(parts)
@@ -262,8 +288,13 @@ impl TypeParser<'_> {
             self.parse_primitive()?
         };
 
-        while self.peek() == Some(b'[') {
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'[') {
+                break;
+            }
             self.pos += 1;
+            self.skip_ws();
             let len = if self.peek() == Some(b']') {
                 self.pos += 1;
                 None
@@ -277,12 +308,16 @@ impl TypeParser<'_> {
                 }
                 let digits = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid array length".to_string())?;
+                if digits.len() > 1 && digits.starts_with('0') {
+                    return Err("invalid array length".to_string());
+                }
                 let n: usize = digits
                     .parse()
                     .map_err(|_| "invalid array length".to_string())?;
                 if n == 0 {
                     return Err("zero-length fixed array".to_string());
                 }
+                self.skip_ws();
                 if self.next() != Some(b']') {
                     return Err("missing ']' in array type".to_string());
                 }
@@ -297,6 +332,7 @@ impl TypeParser<'_> {
     }
 
     fn parse_primitive(&mut self) -> Result<AbiType, String> {
+        self.skip_ws();
         let start = self.pos;
         while self
             .peek()
@@ -652,9 +688,9 @@ fn name_quality(name: &str) -> f64 {
                 .filter(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
                 .count();
             let ratio = vowels as f64 / letters.len() as f64;
-            if ratio < 0.2 {
+            if ratio < 0.15 {
                 score -= 0.20;
-            } else if ratio < 0.3 {
+            } else if ratio < 0.25 {
                 score -= 0.08;
             }
         }
@@ -664,6 +700,15 @@ fn name_quality(name: &str) -> f64 {
             .any(|needle| lower.contains(needle))
         {
             score -= 0.20;
+        }
+        // Mined collision signatures commonly append a random hex token such as
+        // `_2f69f1` or `_deadbeef`; penalize long all-hex segments while leaving
+        // ordinary words (and short DeFi suffixes like `v2`/`erc20`) alone.
+        if lower.len() >= 6
+            && lower.bytes().all(|b| b.is_ascii_hexdigit())
+            && (lower.bytes().any(|b| b.is_ascii_digit()) || lower.len() >= 8)
+        {
+            score -= 0.40;
         }
     }
     if name.len() > 32 {
@@ -712,7 +757,16 @@ fn score_candidate(evidence: &FunctionEvidence, candidate: &SignatureCandidate) 
         + 0.10 * dynamic_score
         + 0.10 * mutability
         + 0.15 * name;
-    let score = raw.clamp(0.0, 1.0);
+    let expected_selector = evidence
+        .selector
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    let selector_matches = hex::encode(parsed.selector()) == expected_selector;
+    let score = if selector_matches && raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     ScoredCandidate {
         signature: parsed.canonical(),
         parsed,
@@ -742,7 +796,7 @@ fn disambiguate_collision(
             .total_cmp(&a.score)
             .then_with(|| a.signature.cmp(&b.signature))
     });
-    scored.into_iter().next()
+    scored.into_iter().next().filter(|best| best.score > 0.0)
 }
 
 /// Match only candidates whose keccak selector equals the recovered selector.
@@ -1642,7 +1696,12 @@ fn signature_parser_rejects_malformed_inputs_without_panic() {
         "foo(uint7)",
         "foo(bytes33)",
         "foo((uint256)",
+        "foo((()))",
+        "foo(uint256,)",
+        "foo(,uint256)",
         "foo(uint256[0])",
+        "foo(uint256[01])",
+        "foo(uint256[2)",
         "foo(uint256)extra",
         "1foo(uint256)",
     ] {
@@ -1683,7 +1742,7 @@ fn disambiguates_arity_collisions_for_transfer() {
 #[test]
 fn disambiguates_static_vs_dynamic_collisions() {
     let evidence = FunctionEvidence {
-        selector: "0x00000001".to_string(),
+        selector: parse_sig("setData(uint256,bytes)").selector_hex(),
         entry_pc: 0,
         mutability: Mutability::Nonpayable,
         has_nonpayable_guard: true,
@@ -1714,7 +1773,7 @@ fn disambiguates_static_vs_dynamic_collisions() {
 #[test]
 fn disambiguates_address_bool_uint256_mask_evidence() {
     let evidence = FunctionEvidence {
-        selector: "0x12345678".to_string(),
+        selector: parse_sig("mix(address,bool,uint256)").selector_hex(),
         entry_pc: 0,
         mutability: Mutability::View,
         has_nonpayable_guard: true,
@@ -1764,7 +1823,7 @@ fn penalizes_mined_gibberish_names() {
 #[test]
 fn mutability_hint_consistency_changes_score() {
     let evidence = FunctionEvidence {
-        selector: "0x0000abcd".to_string(),
+        selector: parse_sig("alpha(uint256)").selector_hex(),
         entry_pc: 0,
         mutability: Mutability::View,
         has_nonpayable_guard: true,
@@ -1785,39 +1844,41 @@ fn mutability_hint_consistency_changes_score() {
 
 #[test]
 fn tie_breaking_is_deterministic() {
+    // `figamocab(uint256)` and `fixegubab(uint256)` are a genuine 4-byte
+    // keccak collision (both hash to 0x49ee5ff5) with identical arity, types,
+    // and name quality, so only the deterministic tie-breaker decides.
+    let sig_a = "figamocab(uint256)";
+    let sig_b = "fixegubab(uint256)";
+    let parsed_a = parse_sig(sig_a);
+    let parsed_b = parse_sig(sig_b);
+    assert_eq!(parsed_a.selector(), parsed_b.selector());
+    assert_eq!(parsed_a.selector_hex(), "0x49ee5ff5");
+    assert_eq!(name_quality("figamocab"), name_quality("fixegubab"));
+
     let evidence = FunctionEvidence {
-        selector: "0x0000cafe".to_string(),
+        selector: parsed_a.selector_hex(),
         entry_pc: 0,
         mutability: Mutability::Nonpayable,
         has_nonpayable_guard: true,
         params: vec![AbiType::Uint(256)],
         outputs: vec![],
     };
-    let forward = disambiguate_collision(
-        &evidence,
-        &[candidate("alpha(uint256)"), candidate("beta(uint256)")],
-    )
-    .expect("winner");
-    let reversed = disambiguate_collision(
-        &evidence,
-        &[candidate("beta(uint256)"), candidate("alpha(uint256)")],
-    )
-    .expect("winner");
-    assert_eq!(forward.signature, "alpha(uint256)");
-    assert_eq!(reversed.signature, "alpha(uint256)");
+    let forward =
+        disambiguate_collision(&evidence, &[candidate(sig_a), candidate(sig_b)]).expect("winner");
+    let reversed =
+        disambiguate_collision(&evidence, &[candidate(sig_b), candidate(sig_a)]).expect("winner");
+    assert_eq!(forward.signature, "figamocab(uint256)");
+    assert_eq!(reversed.signature, "figamocab(uint256)");
+    assert!(forward.score > 0.0);
     assert!((forward.score - reversed.score).abs() < 1e-12);
 
     // Equal signature bucket order must also be deterministic.
     let repeated = disambiguate_collision(
         &evidence,
-        &[
-            candidate("beta(uint256)"),
-            candidate("alpha(uint256)"),
-            candidate("alpha(uint256)"),
-        ],
+        &[candidate(sig_b), candidate(sig_a), candidate(sig_a)],
     )
     .expect("winner");
-    assert_eq!(repeated.signature, "alpha(uint256)");
+    assert_eq!(repeated.signature, "figamocab(uint256)");
 }
 
 #[test]
@@ -2444,4 +2505,431 @@ fn adversarial_24kib_bytecode_is_bounded_and_panic_free() {
         "adversarial analysis exceeded bound: {elapsed:?}"
     );
     assert!(abi.is_array());
+}
+
+#[test]
+fn mismatched_keccak_candidate_is_rejected_with_zero_score() {
+    let evidence = FunctionEvidence {
+        selector: parse_sig("transfer(address,uint256)").selector_hex(),
+        entry_pc: 0,
+        mutability: Mutability::Nonpayable,
+        has_nonpayable_guard: true,
+        params: vec![AbiType::Address, AbiType::Uint(256)],
+        outputs: vec![AbiType::Bool],
+    };
+    let good = candidate("transfer(address,uint256)");
+    let bogus = candidate("perfect(address,uint256)");
+    assert_ne!(good.parsed.selector(), bogus.parsed.selector());
+
+    // Even though its shape fits perfectly, a candidate whose keccak selector
+    // does not match the recovered selector must be rejected with score 0.
+    let bogus_scored = score_candidate(&evidence, &bogus);
+    assert_eq!(bogus_scored.breakdown.arity, 1.0);
+    assert_eq!(bogus_scored.breakdown.types, 1.0);
+    assert_eq!(bogus_scored.score, 0.0);
+    assert!(best_database_match(&evidence, std::slice::from_ref(&bogus)).is_none());
+    assert!(disambiguate_collision(&evidence, std::slice::from_ref(&bogus)).is_none());
+
+    let best = disambiguate_collision(&evidence, &[bogus.clone(), good.clone()]).expect("winner");
+    assert_eq!(best.signature, "transfer(address,uint256)");
+    assert!(best.score > 0.9);
+    assert!(best.score.is_finite());
+    assert!((0.0..=1.0).contains(&best.score));
+
+    // A mismatched candidate must not leak its name into synthesized ABI JSON.
+    let contract = ContractEvidence {
+        functions: vec![evidence],
+        events: vec![],
+    };
+    let entries = synthesize_abi(&contract, &[bogus], &[]);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "func_a9059cbb");
+    assert_eq!(entries[0].inputs[0].ty, "address");
+    assert_eq!(entries[0].inputs[1].ty, "uint256");
+}
+
+#[test]
+fn synthesizes_nested_tuple_and_fixed_array_abi_json() {
+    let signature = "swap((address,uint256)[],(bytes32,(uint128,uint128)))";
+    let parsed = parse_sig(signature);
+    assert_eq!(parsed.canonical(), signature);
+    assert_eq!(parsed.inputs.len(), 2);
+    assert!(parsed.inputs[0].is_dynamic());
+    // `(bytes32,(uint128,uint128))` is a static tuple; only nested dynamic
+    // members make a tuple dynamic per the ABI spec.
+    assert!(!parsed.inputs[1].is_dynamic());
+
+    // Canonical aliases, whitespace trimming, and multi-dimensional arrays.
+    let normalized = parse_sig("  swap ( address , uint , bytes32[2][] )  ");
+    assert_eq!(normalized.name, "swap");
+    assert_eq!(normalized.canonical(), "swap(address,uint256,bytes32[2][])");
+    assert_eq!(
+        normalized.selector(),
+        parse_sig("swap(address,uint256,bytes32[2][])").selector()
+    );
+
+    let evidence = FunctionEvidence {
+        selector: parsed.selector_hex(),
+        entry_pc: 0,
+        mutability: Mutability::Nonpayable,
+        has_nonpayable_guard: true,
+        params: parsed.inputs.clone(),
+        outputs: vec![],
+    };
+    let contract = ContractEvidence {
+        functions: vec![evidence],
+        events: vec![],
+    };
+    let entries = synthesize_abi(&contract, &[candidate(signature)], &[]);
+    let json = serde_json::to_value(&entries).expect("serialize ABI");
+    let entry = &json[0];
+    assert_eq!(entry["name"], "swap");
+    assert_eq!(entry["type"], "function");
+
+    // Standard ABI JSON: tuple arrays use "tuple[]" + components, never
+    // "(address,uint256)[]"-style canonical type strings.
+    let in0 = &entry["inputs"][0];
+    assert_eq!(in0["type"], "tuple[]");
+    let comps0 = in0["components"].as_array().expect("tuple[] components");
+    assert_eq!(
+        comps0
+            .iter()
+            .map(|c| c["type"].as_str().expect("component type"))
+            .collect::<Vec<_>>(),
+        vec!["address", "uint256"]
+    );
+
+    let in1 = &entry["inputs"][1];
+    assert_eq!(in1["type"], "tuple");
+    let comps1 = in1["components"].as_array().expect("tuple components");
+    assert_eq!(comps1.len(), 2);
+    assert_eq!(comps1[0]["type"], "bytes32");
+    assert_eq!(comps1[1]["type"], "tuple");
+    let inner = comps1[1]["components"]
+        .as_array()
+        .expect("inner components");
+    assert_eq!(
+        inner
+            .iter()
+            .map(|c| c["type"].as_str().expect("inner type"))
+            .collect::<Vec<_>>(),
+        vec!["uint128", "uint128"]
+    );
+
+    fn assert_no_canonical_tuple_type(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(ty) = map.get("type").and_then(|v| v.as_str()) {
+                    assert!(
+                        !ty.contains('('),
+                        "canonical tuple type leaked into ABI JSON: {ty}"
+                    );
+                }
+                for child in map.values() {
+                    assert_no_canonical_tuple_type(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_canonical_tuple_type(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_no_canonical_tuple_type(&json);
+
+    // Fixed arrays keep their dimensions in canonical and ABI form.
+    let fixed = parse_sig("foo(uint256[3],bytes32[2][])");
+    assert_eq!(fixed.canonical(), "foo(uint256[3],bytes32[2][])");
+    assert!(!fixed.inputs[0].is_dynamic());
+    assert!(fixed.inputs[1].is_dynamic());
+    assert_eq!(abi_param(&fixed.inputs[0], None).ty, "uint256[3]");
+    assert_eq!(abi_param(&fixed.inputs[1], None).ty, "bytes32[2][]");
+}
+
+#[test]
+fn deeply_nested_signatures_are_rejected_without_stack_overflow() {
+    let deep = format!("foo({}uint256{})", "(".repeat(1000), ")".repeat(1000));
+    assert!(ParsedSignature::parse(&deep).is_err());
+    let deeper = format!("foo({}uint256{})", "(".repeat(10_000), ")".repeat(10_000));
+    assert!(ParsedSignature::parse(&deeper).is_err());
+    let unbalanced = format!("foo({}uint256", "(".repeat(500));
+    assert!(ParsedSignature::parse(&unbalanced).is_err());
+
+    // A reasonable nesting depth still parses and canonicalizes.
+    let ok_depth = format!("foo({}uint256{})", "(".repeat(16), ")".repeat(16));
+    let parsed = ParsedSignature::parse(&ok_depth).expect("moderately nested tuple");
+    assert_eq!(parsed.inputs.len(), 1);
+
+    // Oversized signatures are bounded and rejected cleanly.
+    let huge = format!("foo({})", vec!["uint256,"; 1000].join(""));
+    assert!(ParsedSignature::parse(&huge).is_err());
+}
+
+#[test]
+fn pure_rejects_environment_and_transient_reads_as_view() {
+    const CASES: &[(&str, &str, u8, usize)] = &[
+        ("timestampFn()", "timestamp_body", 0x42, 0),
+        ("callerFn()", "caller_body", 0x33, 0),
+        ("tloadFn()", "tload_body", 0x5c, 1),
+        ("originFn()", "origin_body", 0x32, 0),
+        ("gaspriceFn()", "gasprice_body", 0x3a, 0),
+        ("blockhashFn()", "blockhash_body", 0x40, 1),
+        ("coinbaseFn()", "coinbase_body", 0x41, 0),
+        ("numberFn()", "number_body", 0x43, 0),
+        ("prevrandaoFn()", "prevrandao_body", 0x44, 0),
+        ("gaslimitFn()", "gaslimit_body", 0x45, 0),
+        ("chainidFn()", "chainid_body", 0x46, 0),
+        ("selfbalanceFn()", "selfbalance_body", 0x47, 0),
+        ("basefeeFn()", "basefee_body", 0x48, 0),
+        ("blobhashFn()", "blobhash_body", 0x49, 1),
+        ("blobbasefeeFn()", "blobbasefee_body", 0x4a, 0),
+        ("balanceFn()", "balance_body", 0x31, 1),
+        ("extcodesizeFn()", "extcodesize_body", 0x3b, 1),
+        ("extcodecopyFn()", "extcodecopy_body", 0x3c, 4),
+        ("extcodehashFn()", "extcodehash_body", 0x3f, 1),
+        ("sloadFn()", "sload_body", 0x54, 1),
+        ("staticcallFn()", "staticcall_body", 0xfa, 6),
+    ];
+
+    let mut asm = Asm::new();
+    let selectors: Vec<([u8; 4], &str)> = CASES
+        .iter()
+        .map(|(sig, label, _, _)| (parse_sig(sig).selector(), *label))
+        .collect();
+    emit_dispatcher(&mut asm, &selectors);
+
+    for (_, label, opcode, inputs) in CASES {
+        asm.jumpdest(label);
+        emit_nonpayable_guard(&mut asm, &format!("{label}_work"));
+        for _ in 0..*inputs {
+            asm.op(0x5f);
+        }
+        asm.op(*opcode);
+        asm.op(0x00); // STOP
+    }
+
+    let evidence = extract_contract_evidence(&asm.finish());
+    assert_eq!(evidence.functions.len(), CASES.len());
+    let by_selector: BTreeMap<&str, &FunctionEvidence> = evidence
+        .functions
+        .iter()
+        .map(|f| (f.selector.as_str(), f))
+        .collect();
+    for (sig, _, _, _) in CASES {
+        let selector = parse_sig(sig).selector_hex();
+        let func = by_selector
+            .get(selector.as_str())
+            .copied()
+            .unwrap_or_else(|| panic!("missing function {sig}"));
+        assert_eq!(
+            func.mutability,
+            Mutability::View,
+            "{sig} must be at least view, not pure"
+        );
+        assert!(func.has_nonpayable_guard);
+    }
+}
+
+#[test]
+fn state_modifying_opcodes_are_nonpayable() {
+    const CASES: &[(&str, &str, u8, usize)] = &[
+        ("sstoreFn()", "sstore_body", 0x55, 2),
+        ("tstoreFn()", "tstore_body", 0x5d, 2),
+        ("log0Fn()", "log0_body", 0xa0, 2),
+        ("log1Fn()", "log1_body", 0xa1, 3),
+        ("log2Fn()", "log2_body", 0xa2, 4),
+        ("log3Fn()", "log3_body", 0xa3, 5),
+        ("log4Fn()", "log4_body", 0xa4, 6),
+        ("callFn()", "call_body", 0xf1, 7),
+        ("callcodeFn()", "callcode_body", 0xf2, 7),
+        ("delegatecallFn()", "delegatecall_body", 0xf4, 6),
+        ("createFn()", "create_body", 0xf0, 3),
+        ("create2Fn()", "create2_body", 0xf5, 4),
+        ("selfdestructFn()", "selfdestruct_body", 0xff, 1),
+    ];
+
+    let mut asm = Asm::new();
+    let selectors: Vec<([u8; 4], &str)> = CASES
+        .iter()
+        .map(|(sig, label, _, _)| (parse_sig(sig).selector(), *label))
+        .collect();
+    emit_dispatcher(&mut asm, &selectors);
+
+    for (_, label, opcode, inputs) in CASES {
+        asm.jumpdest(label);
+        emit_nonpayable_guard(&mut asm, &format!("{label}_work"));
+        for _ in 0..*inputs {
+            asm.op(0x5f);
+        }
+        asm.op(*opcode);
+        asm.op(0x00); // STOP (unreachable after SELFDESTRUCT)
+    }
+
+    let evidence = extract_contract_evidence(&asm.finish());
+    assert_eq!(evidence.functions.len(), CASES.len());
+    let by_selector: BTreeMap<&str, &FunctionEvidence> = evidence
+        .functions
+        .iter()
+        .map(|f| (f.selector.as_str(), f))
+        .collect();
+    for (sig, _, _, _) in CASES {
+        let selector = parse_sig(sig).selector_hex();
+        let func = by_selector
+            .get(selector.as_str())
+            .copied()
+            .unwrap_or_else(|| panic!("missing function {sig}"));
+        assert_eq!(
+            func.mutability,
+            Mutability::Nonpayable,
+            "{sig} must be nonpayable"
+        );
+        assert!(func.has_nonpayable_guard);
+    }
+}
+
+#[test]
+fn shared_dispatcher_and_vyper_callvalue_guards_are_nonpayable() {
+    // `--via-ir` style shared CALLVALUE guard placed once before the dispatcher.
+    let mut asm = Asm::new();
+    emit_nonpayable_guard(&mut asm, "shared_dispatch_ok");
+    let specs: &[(&str, &str)] = &[
+        ("sharedPure()", "shared_pure_body"),
+        ("sharedView()", "shared_view_body"),
+        ("sharedWrite()", "shared_write_body"),
+    ];
+    let selectors: Vec<([u8; 4], &str)> = specs
+        .iter()
+        .map(|(sig, body)| (parse_sig(sig).selector(), *body))
+        .collect();
+    emit_dispatcher(&mut asm, &selectors);
+
+    asm.jumpdest("shared_pure_body");
+    asm.push_u64(7);
+    emit_store_and_return_word(&mut asm);
+
+    asm.jumpdest("shared_view_body");
+    asm.op(0x5f);
+    asm.op(0x54); // SLOAD
+    emit_store_and_return_word(&mut asm);
+
+    asm.jumpdest("shared_write_body");
+    asm.push_u64(1);
+    asm.op(0x5f);
+    asm.op(0x55); // SSTORE
+    asm.op(0x00);
+
+    let evidence = extract_contract_evidence(&asm.finish());
+    assert_eq!(evidence.functions.len(), 3);
+    let by_selector: BTreeMap<&str, &FunctionEvidence> = evidence
+        .functions
+        .iter()
+        .map(|f| (f.selector.as_str(), f))
+        .collect();
+    let find = |sig: &str| -> &FunctionEvidence {
+        let selector = parse_sig(sig).selector_hex();
+        by_selector
+            .get(selector.as_str())
+            .copied()
+            .unwrap_or_else(|| panic!("missing function {sig}"))
+    };
+    for sig in ["sharedPure()", "sharedView()", "sharedWrite()"] {
+        let func = find(sig);
+        assert!(func.has_nonpayable_guard, "{sig} should see shared guard");
+        assert_ne!(
+            func.mutability,
+            Mutability::Payable,
+            "{sig} must not be misclassified as payable"
+        );
+    }
+    assert_eq!(find("sharedPure()").mutability, Mutability::Pure);
+    assert_eq!(find("sharedView()").mutability, Mutability::View);
+    assert_eq!(find("sharedWrite()").mutability, Mutability::Nonpayable);
+
+    // Vyper-style `CALLVALUE; PUSH revert; JUMPI` (fallthrough is msg.value == 0).
+    let mut asm = Asm::new();
+    let vyper_sel = parse_sig("vyperView()").selector();
+    emit_dispatcher(&mut asm, &[(vyper_sel, "vyper_body")]);
+    asm.jumpdest("vyper_body");
+    asm.op(0x34); // CALLVALUE
+    asm.push_label("vyper_revert");
+    asm.op(0x57); // JUMPI -> revert when msg.value != 0
+    asm.op(0x5f);
+    asm.op(0x54); // SLOAD (view)
+    emit_store_and_return_word(&mut asm);
+    asm.jumpdest("vyper_revert");
+    asm.op(0x5f);
+    asm.op(0x5f);
+    asm.op(0xfd);
+
+    let evidence = extract_contract_evidence(&asm.finish());
+    assert_eq!(evidence.functions.len(), 1);
+    assert!(evidence.functions[0].has_nonpayable_guard);
+    assert_eq!(evidence.functions[0].mutability, Mutability::View);
+}
+
+#[test]
+fn legitimate_defi_names_outscore_mined_gibberish() {
+    let legit = [
+        "swapExactTokensForETH",
+        "getAmountOut",
+        "erc20_transfer",
+        "v2Swap",
+        "permit2",
+    ];
+    let gibberish = [
+        "watch_tg_invmru_2f69f1",
+        "func_91827364_x",
+        "foo_1a2b3c4d",
+        "selector_deadbeef",
+    ];
+    for name in legit {
+        let q = name_quality(name);
+        assert!(q >= 0.60, "legitimate name `{name}` over-penalized: {q}");
+        assert!(q.is_finite());
+    }
+    for name in gibberish {
+        let q = name_quality(name);
+        assert!(q <= 0.50, "mined name `{name}` not penalized enough: {q}");
+        assert!(q.is_finite());
+    }
+    let min_legit = legit
+        .iter()
+        .map(|name| name_quality(name))
+        .fold(f64::INFINITY, f64::min);
+    let max_gibberish = gibberish
+        .iter()
+        .map(|name| name_quality(name))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(min_legit > max_gibberish);
+
+    // Full candidate scoring (with the selector matching each candidate) must
+    // preserve the same ordering with all confidence values in [0, 1].
+    let score_named = |name: &str| -> f64 {
+        let signature = format!("{name}(address,uint256)");
+        let cand = candidate(&signature).with_mutability(Mutability::Nonpayable);
+        let evidence = FunctionEvidence {
+            selector: cand.parsed.selector_hex(),
+            entry_pc: 0,
+            mutability: Mutability::Nonpayable,
+            has_nonpayable_guard: true,
+            params: vec![AbiType::Address, AbiType::Uint(256)],
+            outputs: vec![AbiType::Bool],
+        };
+        let scored = score_candidate(&evidence, &cand);
+        assert!(scored.score.is_finite());
+        assert!((0.0..=1.0).contains(&scored.score));
+        scored.score
+    };
+    for name in legit {
+        for spam in gibberish {
+            let legit_score = score_named(name);
+            let spam_score = score_named(spam);
+            assert!(
+                legit_score > spam_score,
+                "`{name}` ({legit_score}) should outscore `{spam}` ({spam_score})"
+            );
+        }
+    }
 }
