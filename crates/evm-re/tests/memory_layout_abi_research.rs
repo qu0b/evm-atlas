@@ -41,6 +41,8 @@ pub enum MemRegion {
         alloc_id: u64,
         offset: u64,
         symbolic_offset: bool,
+        /// Known allocation size in bytes, when provably bounded.
+        size: Option<u64>,
     },
     StaticOffset {
         offset: u64,
@@ -59,6 +61,7 @@ impl MemRegion {
                 alloc_id,
                 offset,
                 symbolic_offset,
+                ..
             } => {
                 if *symbolic_offset {
                     format!("heap_alloc_{alloc_id}+symbolic")
@@ -117,69 +120,99 @@ impl AliasOracle {
                     alloc_id: ia,
                     offset: oa,
                     symbolic_offset: sa,
+                    size: size_a,
                 },
                 HeapObject {
                     alloc_id: ib,
                     offset: ob,
                     symbolic_offset: sb,
+                    size: size_b,
                 },
             ) => {
-                if ia != ib {
-                    return AliasResult::NoAlias;
-                }
-                if oa == ob && !*sa && !*sb {
-                    return AliasResult::MustAlias;
-                }
-                if *sa || *sb {
-                    return AliasResult::MayAlias;
-                }
-                match (checked_range(*oa, a.width), checked_range(*ob, b.width)) {
-                    (Some(ra), Some(rb)) if ranges_disjoint(ra, rb) => AliasResult::NoAlias,
-                    (Some(_), Some(_)) => AliasResult::MayAlias,
-                    _ => AliasResult::MayAlias,
-                }
-            }
-            (HeapObject { .. }, _) => {
-                let Some(range) = fixed_range(&b.region, b.width) else {
-                    return AliasResult::MayAlias;
-                };
-                if range.1 <= 0x80 {
-                    AliasResult::NoAlias
+                if ia == ib {
+                    if *sa || *sb {
+                        return AliasResult::MayAlias;
+                    }
+                    let (Some(ra), Some(rb)) =
+                        (checked_range(*oa, a.width), checked_range(*ob, b.width))
+                    else {
+                        return AliasResult::MayAlias;
+                    };
+                    if *oa == *ob && a.width == b.width && a.width > 0 {
+                        return AliasResult::MustAlias;
+                    }
+                    if ranges_disjoint(ra, rb) {
+                        AliasResult::NoAlias
+                    } else {
+                        AliasResult::MayAlias
+                    }
                 } else {
-                    AliasResult::MayAlias
+                    if *sa || *sb {
+                        return AliasResult::MayAlias;
+                    }
+                    if a.width == 0 || b.width == 0 {
+                        return AliasResult::MayAlias;
+                    }
+                    let (Some(ra), Some(rb)) =
+                        (checked_range(*oa, a.width), checked_range(*ob, b.width))
+                    else {
+                        return AliasResult::MayAlias;
+                    };
+                    // Distinct heap allocations are only provably disjoint when
+                    // both accesses are provably contained within their own
+                    // known allocation bounds; an out-of-bounds access past an
+                    // allocation could reach a neighbouring allocation.
+                    let (Some(size_a), Some(size_b)) = (size_a, size_b) else {
+                        return AliasResult::MayAlias;
+                    };
+                    if ra.1 <= *size_a && rb.1 <= *size_b {
+                        AliasResult::NoAlias
+                    } else {
+                        AliasResult::MayAlias
+                    }
                 }
             }
-            (_, HeapObject { .. }) => {
-                let Some(range) = fixed_range(&a.region, a.width) else {
-                    return AliasResult::MayAlias;
-                };
-                if range.1 <= 0x80 {
-                    AliasResult::NoAlias
-                } else {
-                    AliasResult::MayAlias
-                }
-            }
+            (
+                HeapObject {
+                    symbolic_offset, ..
+                },
+                _,
+            ) => compare_heap_fixed(*symbolic_offset, &b.region, b.width),
+            (
+                _,
+                HeapObject {
+                    symbolic_offset, ..
+                },
+            ) => compare_heap_fixed(*symbolic_offset, &a.region, a.width),
             _ => compare_fixed(&a.region, a.width, &b.region, b.width),
         }
     }
 }
 
+fn compare_heap_fixed(symbolic_offset: bool, other: &MemRegion, other_width: u64) -> AliasResult {
+    if symbolic_offset {
+        return AliasResult::MayAlias;
+    }
+    let Some(range) = fixed_range(other, other_width) else {
+        return AliasResult::MayAlias;
+    };
+    // Heap allocations are only created after the Solidity allocator is
+    // initialized with a base >= 0x80, so fixed regions entirely below 0x80
+    // cannot overlap a heap access.
+    if range.1 <= 0x80 {
+        AliasResult::NoAlias
+    } else {
+        AliasResult::MayAlias
+    }
+}
+
 fn compare_fixed(ra: &MemRegion, wa: u64, rb: &MemRegion, wb: u64) -> AliasResult {
-    if same_region_offset(ra, rb) {
-        return AliasResult::MustAlias;
-    }
-
-    if matches!(
-        (ra, rb),
-        (MemRegion::FreeMemPtrSlot, MemRegion::FreeMemPtrSlot)
-    ) || matches!((ra, rb), (MemRegion::ZeroSlot, MemRegion::ZeroSlot))
-    {
-        return AliasResult::MustAlias;
-    }
-
     let (Some(a), Some(b)) = (fixed_range(ra, wa), fixed_range(rb, wb)) else {
         return AliasResult::MayAlias;
     };
+    if same_region_offset(ra, rb) && wa == wb && wa > 0 {
+        return AliasResult::MustAlias;
+    }
     if ranges_disjoint(a, b) {
         AliasResult::NoAlias
     } else {
@@ -193,16 +226,20 @@ fn same_region_offset(a: &MemRegion, b: &MemRegion) -> bool {
         (MemRegion::StaticOffset { offset: oa }, MemRegion::StaticOffset { offset: ob }) => {
             oa == ob
         }
+        (MemRegion::FreeMemPtrSlot, MemRegion::FreeMemPtrSlot) => true,
+        (MemRegion::ZeroSlot, MemRegion::ZeroSlot) => true,
         (
             MemRegion::HeapObject {
                 alloc_id: ia,
                 offset: oa,
                 symbolic_offset: sa,
+                ..
             },
             MemRegion::HeapObject {
                 alloc_id: ib,
                 offset: ob,
                 symbolic_offset: sb,
+                ..
             },
         ) => ia == ib && oa == ob && !*sa && !*sb,
         _ => false,
@@ -212,8 +249,8 @@ fn same_region_offset(a: &MemRegion, b: &MemRegion) -> bool {
 fn fixed_range(region: &MemRegion, width: u64) -> Option<(u64, u64)> {
     match region {
         MemRegion::Scratch { offset } => checked_range(*offset, width),
-        MemRegion::FreeMemPtrSlot => Some((0x40, 0x60)),
-        MemRegion::ZeroSlot => Some((0x60, 0x80)),
+        MemRegion::FreeMemPtrSlot => checked_range(0x40, width),
+        MemRegion::ZeroSlot => checked_range(0x60, width),
         MemRegion::StaticOffset { offset } => checked_range(*offset, width),
         MemRegion::HeapObject { .. } | MemRegion::Unknown => None,
     }
@@ -228,6 +265,16 @@ fn checked_range(start: u64, width: u64) -> Option<(u64, u64)> {
 
 fn ranges_disjoint(a: (u64, u64), b: (u64, u64)) -> bool {
     a.1 <= b.0 || b.1 <= a.0
+}
+
+fn overlaps_zero_slot(region: &MemRegion, width: u64) -> bool {
+    if matches!(region, MemRegion::ZeroSlot) {
+        return true;
+    }
+    let Some((start, end)) = fixed_range(region, width) else {
+        return false;
+    };
+    start < 0x80 && 0x60 < end
 }
 
 /// Buffer purpose recovered from how memory is consumed.
@@ -375,7 +422,7 @@ impl SymVal {
         }
     }
 
-    fn to_region(&self) -> MemRegion {
+    fn to_region(&self, heap_size: Option<u64>) -> MemRegion {
         match self {
             Self::HeapPtr {
                 alloc_id,
@@ -385,6 +432,7 @@ impl SymVal {
                 alloc_id: *alloc_id,
                 offset: *offset,
                 symbolic_offset: *symbolic_offset,
+                size: if *symbolic_offset { None } else { heap_size },
             },
             Self::Const(v) => {
                 let v = *v;
@@ -423,7 +471,10 @@ fn push_value(insn: &Instruction) -> SymVal {
 fn eval_arith(op: u8, a: SymVal, b: SymVal) -> SymVal {
     match op {
         0x01 => match (a, b) {
-            (SymVal::Const(x), SymVal::Const(y)) => SymVal::Const(x.wrapping_add(y)),
+            (SymVal::Const(x), SymVal::Const(y)) => match x.checked_add(y) {
+                Some(v) => SymVal::Const(v),
+                None => SymVal::Unknown("add_overflow".to_string()),
+            },
             (
                 SymVal::HeapPtr {
                     alloc_id,
@@ -479,7 +530,10 @@ fn eval_arith(op: u8, a: SymVal, b: SymVal) -> SymVal {
             _ => SymVal::Unknown("add".to_string()),
         },
         0x03 => match (a, b) {
-            (SymVal::Const(x), SymVal::Const(y)) => SymVal::Const(x.wrapping_sub(y)),
+            (SymVal::Const(x), SymVal::Const(y)) => match x.checked_sub(y) {
+                Some(v) => SymVal::Const(v),
+                None => SymVal::Unknown("sub_underflow".to_string()),
+            },
             (
                 SymVal::HeapPtr {
                     alloc_id,
@@ -512,7 +566,10 @@ fn eval_arith(op: u8, a: SymVal, b: SymVal) -> SymVal {
             _ => SymVal::Unknown("sub".to_string()),
         },
         0x02 => match (a, b) {
-            (SymVal::Const(x), SymVal::Const(y)) => SymVal::Const(x.wrapping_mul(y)),
+            (SymVal::Const(x), SymVal::Const(y)) => match x.checked_mul(y) {
+                Some(v) => SymVal::Const(v),
+                None => SymVal::Unknown("mul_overflow".to_string()),
+            },
             _ => SymVal::Unknown("mul".to_string()),
         },
         _ => SymVal::Unknown("arith".to_string()),
@@ -567,6 +624,11 @@ struct Analyzer {
     saw_free_ptr_init: bool,
     saw_free_ptr_read: bool,
     saw_free_ptr_bump: bool,
+    /// True only while the free-memory pointer is provably based at >= 0x80.
+    heap_base_safe: bool,
+    /// False once the bump allocator layout can no longer be trusted for
+    /// cross-allocation NoAlias proofs (e.g. stale/unknown free-ptr writes).
+    heap_sizes_exact: bool,
     static_accesses: usize,
     memory_access_count: usize,
     stores: Vec<StoredValue>,
@@ -588,6 +650,8 @@ impl Analyzer {
             saw_free_ptr_init: false,
             saw_free_ptr_read: false,
             saw_free_ptr_bump: false,
+            heap_base_safe: false,
+            heap_sizes_exact: true,
             static_accesses: 0,
             memory_access_count: 0,
             stores: Vec::new(),
@@ -597,6 +661,24 @@ impl Analyzer {
             pending_zeros: Vec::new(),
             pending_dirty: Vec::new(),
             pending_static_past_write: None,
+        }
+    }
+
+    fn region_of(&self, value: &SymVal) -> MemRegion {
+        match value {
+            SymVal::HeapPtr {
+                alloc_id,
+                symbolic_offset,
+                ..
+            } => {
+                let size = if self.heap_sizes_exact && !*symbolic_offset {
+                    self.allocations.get(alloc_id).and_then(|alloc| alloc.size)
+                } else {
+                    None
+                };
+                value.to_region(size)
+            }
+            _ => value.to_region(None),
         }
     }
 
@@ -731,26 +813,46 @@ impl Analyzer {
                 let offset = self.pop();
                 let size = self.pop();
                 let width = size.as_const().unwrap_or(0);
-                let region = offset.to_region();
+                let region = self.region_of(&offset);
                 self.record_access();
                 self.record_consumer(&region, "keccak256", width);
                 self.push(SymVal::Unknown("keccak256".to_string()));
             }
-            0x37 => {
-                // CALLDATACOPY(destOffset, offset, size)
+            0x37 | 0x39 | 0x3e => {
+                // CALLDATACOPY / CODECOPY / RETURNDATACOPY(destOffset, offset, size)
                 let dest = self.pop();
                 let _src = self.pop();
                 let size = self.pop();
-                let width = size.as_const().unwrap_or(0);
-                self.handle_bulk_write(insn.pc, &dest, width, "calldatacopy");
+                if size.as_const() != Some(0) {
+                    let label = match byte {
+                        0x37 => "calldatacopy",
+                        0x39 => "codecopy",
+                        _ => "returndatacopy",
+                    };
+                    let width = size.as_const().unwrap_or(0);
+                    self.handle_bulk_write(insn.pc, &dest, width, label);
+                }
+            }
+            0x3c => {
+                // EXTCODECOPY(address, destOffset, offset, size)
+                let _addr = self.pop();
+                let dest = self.pop();
+                let _src = self.pop();
+                let size = self.pop();
+                if size.as_const() != Some(0) {
+                    let width = size.as_const().unwrap_or(0);
+                    self.handle_bulk_write(insn.pc, &dest, width, "extcodecopy");
+                }
             }
             0x5e => {
                 // MCOPY(destOffset, offset, size)
                 let dest = self.pop();
                 let _src = self.pop();
                 let size = self.pop();
-                let width = size.as_const().unwrap_or(0);
-                self.handle_bulk_write(insn.pc, &dest, width, "mcopy");
+                if size.as_const() != Some(0) {
+                    let width = size.as_const().unwrap_or(0);
+                    self.handle_bulk_write(insn.pc, &dest, width, "mcopy");
+                }
             }
             0xa0..=0xa4 => {
                 // LOGn(offset, size, topics...)
@@ -760,7 +862,7 @@ impl Analyzer {
                 for _ in 0..topic_count {
                     let _ = self.pop();
                 }
-                let region = offset.to_region();
+                let region = self.region_of(&offset);
                 let width = size.as_const().unwrap_or(0);
                 self.record_access();
                 self.record_consumer(&region, &format!("log{topic_count}"), width);
@@ -805,7 +907,7 @@ impl Analyzer {
                 let offset = self.pop();
                 let size = self.pop();
                 let width = size.as_const().unwrap_or(0);
-                let region = offset.to_region();
+                let region = self.region_of(&offset);
                 self.record_access();
                 let consumer = if byte == 0xf3 { "return" } else { "revert" };
                 self.record_consumer(&region, consumer, width);
@@ -833,6 +935,10 @@ impl Analyzer {
                         "fixed-offset write past 0x40 at pc {write_pc} before allocation read of 0x40"
                     ),
                 );
+            }
+
+            if !self.heap_base_safe {
+                return SymVal::Unknown("uninitialized_free_ptr".to_string());
             }
 
             if let Some(current_id) = self.current_alloc_id {
@@ -891,7 +997,7 @@ impl Analyzer {
         }
 
         self.record_access();
-        let region = offset.to_region();
+        let region = self.region_of(offset);
         if let MemRegion::StaticOffset { .. } = region {
             self.static_accesses = self.static_accesses.saturating_add(1);
         }
@@ -958,22 +1064,29 @@ impl Analyzer {
         value: SymVal,
         direct: bool,
     ) {
-        let region = offset.to_region();
+        let region = self.region_of(offset);
         self.record_access();
 
         if matches!(region, MemRegion::FreeMemPtrSlot) {
-            self.handle_free_ptr_write(pc, &value);
+            if width == 32 {
+                self.handle_free_ptr_write(pc, &value);
+            } else {
+                self.heap_base_safe = false;
+                self.heap_sizes_exact = false;
+                self.current_alloc_id = None;
+            }
         }
-        if matches!(region, MemRegion::ZeroSlot) {
+        if overlaps_zero_slot(&region, width) {
             self.push_zero_event(pc, value.provably_zero());
         }
-        if let MemRegion::StaticOffset { offset } = region {
+        if let MemRegion::StaticOffset { offset } = &region {
             self.static_accesses = self.static_accesses.saturating_add(1);
-            if offset >= 0x80 && (self.saw_free_ptr_init || self.saw_free_ptr_read) {
+            if *offset >= 0x80 && (self.saw_free_ptr_init || self.saw_free_ptr_read) {
                 self.pending_static_past_write = Some(pc);
             }
         }
-        if let MemRegion::HeapObject { alloc_id, .. } = region {
+        if let MemRegion::HeapObject { alloc_id, .. } = &region {
+            let alloc_id = *alloc_id;
             let is_current = self.current_alloc_id == Some(alloc_id);
             if let Some(alloc) = self.allocations.get_mut(&alloc_id) {
                 alloc.access_count = alloc.access_count.saturating_add(1);
@@ -1007,8 +1120,17 @@ impl Analyzer {
 
     fn handle_free_ptr_write(&mut self, pc: usize, value: &SymVal) {
         match value {
-            SymVal::Const(0x80) => {
-                self.saw_free_ptr_init = true;
+            SymVal::Const(v) => {
+                if *v >= 0x80 {
+                    self.saw_free_ptr_init = true;
+                    self.heap_base_safe = true;
+                } else {
+                    self.heap_base_safe = false;
+                }
+                if !self.allocations.is_empty() {
+                    self.heap_sizes_exact = false;
+                }
+                self.current_alloc_id = None;
             }
             SymVal::HeapPtr {
                 alloc_id,
@@ -1016,26 +1138,56 @@ impl Analyzer {
                 symbolic_offset,
             } => {
                 self.saw_free_ptr_bump = true;
-                if let Some(alloc) = self.allocations.get_mut(alloc_id) {
-                    alloc.bumped = true;
-                    alloc.bump_pc = Some(pc);
-                    if !*symbolic_offset {
-                        alloc.size = Some(*offset);
+                if *symbolic_offset {
+                    // The advanced free pointer is no longer provably >= 0x80
+                    // and cannot be used to bound future allocations.
+                    self.heap_base_safe = false;
+                    self.heap_sizes_exact = false;
+                }
+                if self.current_alloc_id == Some(*alloc_id) {
+                    if let Some(alloc) = self.allocations.get_mut(alloc_id) {
+                        alloc.bumped = true;
+                        alloc.bump_pc = Some(pc);
+                        alloc.size = if *symbolic_offset {
+                            None
+                        } else {
+                            Some(*offset)
+                        };
                     }
+                } else {
+                    // Advancing the free pointer from a stale allocation can move
+                    // it back over live objects; stop trusting cross-allocation
+                    // bounds from here on.
+                    self.heap_sizes_exact = false;
                 }
                 self.pending_static_past_write = None;
             }
-            _ => {}
+            _ => {
+                self.heap_base_safe = false;
+                self.heap_sizes_exact = false;
+                self.current_alloc_id = None;
+            }
         }
     }
 
     fn handle_bulk_write(&mut self, pc: usize, dest: &SymVal, width: u64, label: &str) {
-        let region = dest.to_region();
+        let region = self.region_of(dest);
         self.record_access();
+        if matches!(region, MemRegion::FreeMemPtrSlot) {
+            // Bulk external data copied over the free-memory pointer makes the
+            // allocator base unknown.
+            self.heap_base_safe = false;
+            self.heap_sizes_exact = false;
+            self.current_alloc_id = None;
+        }
+        if overlaps_zero_slot(&region, width) {
+            self.push_zero_event(pc, false);
+        }
         if let MemRegion::StaticOffset { .. } = region {
             self.static_accesses = self.static_accesses.saturating_add(1);
         }
-        if let MemRegion::HeapObject { alloc_id, .. } = region {
+        if let MemRegion::HeapObject { alloc_id, .. } = &region {
+            let alloc_id = *alloc_id;
             let is_current = self.current_alloc_id == Some(alloc_id);
             if let Some(alloc) = self.allocations.get_mut(&alloc_id) {
                 alloc.access_count = alloc.access_count.saturating_add(1);
@@ -1074,14 +1226,17 @@ impl Analyzer {
         ret_offset: SymVal,
         ret_size: SymVal,
     ) {
-        let args_region = args_offset.to_region();
+        let args_region = self.region_of(&args_offset);
         self.record_access();
         self.record_consumer(&args_region, label, args_size.as_const().unwrap_or(0));
 
-        if let Some(size) = ret_size.as_const()
-            && size > 0
-        {
-            self.handle_bulk_write(pc, &ret_offset, size, "call_return");
+        match ret_size.as_const() {
+            Some(0) => {}
+            Some(size) => self.handle_bulk_write(pc, &ret_offset, size, "call_return"),
+            None => {
+                // An unknown return size may overwrite any cached memory range.
+                self.handle_bulk_write(pc, &ret_offset, 0, "call_return");
+            }
         }
     }
 
@@ -1338,6 +1493,7 @@ fn alias_oracle_distinct_heap_allocations_are_no_alias() {
             alloc_id: 0,
             offset: 0x20,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 32,
     };
@@ -1346,6 +1502,7 @@ fn alias_oracle_distinct_heap_allocations_are_no_alias() {
             alloc_id: 1,
             offset: 0,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 32,
     };
@@ -1364,6 +1521,7 @@ fn alias_oracle_scratch_vs_heap_and_fixed_slots_no_alias() {
             alloc_id: 3,
             offset: 0x00,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 0x40,
     };
@@ -1401,6 +1559,7 @@ fn alias_oracle_non_overlapping_fields_are_no_alias() {
             alloc_id: 2,
             offset: 0x00,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 0x20,
     };
@@ -1409,6 +1568,7 @@ fn alias_oracle_non_overlapping_fields_are_no_alias() {
             alloc_id: 2,
             offset: 0x20,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 0x20,
     };
@@ -1431,6 +1591,7 @@ fn alias_oracle_exact_region_offset_is_must_alias() {
         alloc_id: 7,
         offset: 0x20,
         symbolic_offset: false,
+        size: Some(0x40),
     };
     let a = MemAccess {
         region: region.clone(),
@@ -1456,6 +1617,7 @@ fn alias_oracle_partial_overlap_is_may_alias() {
             alloc_id: 0,
             offset: 0x00,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 0x20,
     };
@@ -1464,6 +1626,7 @@ fn alias_oracle_partial_overlap_is_may_alias() {
             alloc_id: 0,
             offset: 0x10,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 0x20,
     };
@@ -1490,6 +1653,7 @@ fn alias_oracle_symbolic_and_unknown_offsets_are_may_alias() {
             alloc_id: 0,
             offset: 0x20,
             symbolic_offset: true,
+            size: None,
         },
         width: 32,
     };
@@ -1498,6 +1662,7 @@ fn alias_oracle_symbolic_and_unknown_offsets_are_may_alias() {
             alloc_id: 0,
             offset: 0x20,
             symbolic_offset: false,
+            size: Some(0x40),
         },
         width: 32,
     };
@@ -1875,4 +2040,314 @@ fn rich_report_json_is_deterministic_and_roundtrips() {
     assert_eq!(parsed, report_a);
     assert_eq!(parsed.architecture, MemoryArchitecture::SolidityFreeMemPtr);
     assert_eq!(parsed.heap_allocations.len(), 2);
+}
+
+#[test]
+fn alias_oracle_heap_alloc_zero_vs_static_0x80_is_may_alias() {
+    let heap0 = MemAccess {
+        region: MemRegion::HeapObject {
+            alloc_id: 0,
+            offset: 0,
+            symbolic_offset: false,
+            size: Some(0x40),
+        },
+        width: 32,
+    };
+    let static_80 = MemAccess {
+        region: MemRegion::StaticOffset { offset: 0x80 },
+        width: 32,
+    };
+    assert_eq!(
+        AliasOracle::compare(&heap0, &static_80),
+        AliasResult::MayAlias
+    );
+    assert_eq!(
+        AliasOracle::compare(&static_80, &heap0),
+        AliasResult::MayAlias
+    );
+}
+
+#[test]
+fn alias_oracle_mstore8_vs_mload_same_offset_is_may_alias() {
+    let byte = MemAccess {
+        region: MemRegion::StaticOffset { offset: 0x80 },
+        width: 1,
+    };
+    let word = MemAccess {
+        region: MemRegion::StaticOffset { offset: 0x80 },
+        width: 32,
+    };
+    assert_eq!(AliasOracle::compare(&byte, &word), AliasResult::MayAlias);
+    assert_eq!(AliasOracle::compare(&word, &byte), AliasResult::MayAlias);
+
+    // One-byte tail overlap between two full-word accesses.
+    let low = MemAccess {
+        region: MemRegion::StaticOffset { offset: 0x80 },
+        width: 32,
+    };
+    let high = MemAccess {
+        region: MemRegion::StaticOffset { offset: 0x9f },
+        width: 32,
+    };
+    assert_eq!(AliasOracle::compare(&low, &high), AliasResult::MayAlias);
+}
+
+#[test]
+fn bytecode_mstore8_then_mload_same_offset_is_not_forwarded() {
+    let code = Asm::new()
+        .push_u64(0xaa)
+        .push_u64(0x80)
+        .op(0x53) // MSTORE8(0x80, 0xaa)
+        .push_u64(0x80)
+        .op(0x51) // MLOAD(0x80)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xaa"),
+        "MSTORE8 width 1 must not be forwarded to MLOAD width 32"
+    );
+    assert!(report.alias_stats.may_alias >= 1);
+}
+
+#[test]
+fn alias_oracle_offset_plus_width_overflow_is_may_alias() {
+    let max_static_a = MemAccess {
+        region: MemRegion::StaticOffset { offset: u64::MAX },
+        width: 32,
+    };
+    let max_static_b = max_static_a.clone();
+    assert_eq!(
+        AliasOracle::compare(&max_static_a, &max_static_b),
+        AliasResult::MayAlias
+    );
+
+    let max_heap = MemAccess {
+        region: MemRegion::HeapObject {
+            alloc_id: 0,
+            offset: u64::MAX,
+            symbolic_offset: false,
+            size: Some(0x40),
+        },
+        width: 32,
+    };
+    assert_eq!(
+        AliasOracle::compare(&max_heap, &max_heap.clone()),
+        AliasResult::MayAlias
+    );
+
+    // Bytecode path: an overflowing offset must not forward stale values.
+    let code = Asm::new()
+        .mstore_const(u64::MAX, 0xdead)
+        .push_u64(u64::MAX)
+        .op(0x51) // MLOAD(u64::MAX)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xdead"),
+        "overflowing offset access must not forward cached MSTORE"
+    );
+}
+
+#[test]
+fn vyper_static_frame_0x60_write_is_not_zero_slot_corruption() {
+    let code = Asm::new()
+        .mstore_const(0x80, 0x11)
+        .mstore_const(0x60, 0x01)
+        .push_u64(0x80)
+        .op(0x51)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert_eq!(report.architecture, MemoryArchitecture::VyperStaticFrame);
+    assert_eq!(report.zero_slot_severity, Severity::Safe);
+    assert!(
+        !report
+            .safety_findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::ZeroSlotCorruption)
+    );
+}
+
+#[test]
+fn solidity_zero_slot_zero_write_is_never_flagged() {
+    let code = solidity_init(Asm::new())
+        .mstore_const(0x60, 0x00)
+        .mstore_const(0x80, 0x11)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert_eq!(report.architecture, MemoryArchitecture::SolidityFreeMemPtr);
+    assert_eq!(report.zero_slot_severity, Severity::Safe);
+    assert!(
+        !report
+            .safety_findings
+            .iter()
+            .any(|finding| finding.kind == FindingKind::ZeroSlotCorruption)
+    );
+}
+
+#[test]
+fn solidity_unaligned_write_overlapping_zero_slot_is_flagged() {
+    let code = solidity_init(Asm::new())
+        .mstore_const(0x50, 0x01)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert_eq!(report.architecture, MemoryArchitecture::SolidityFreeMemPtr);
+    assert_eq!(report.zero_slot_severity, Severity::High);
+    assert!(report.safety_findings.iter().any(|finding| {
+        finding.kind == FindingKind::ZeroSlotCorruption && finding.severity == Severity::High
+    }));
+}
+
+#[test]
+fn call_return_buffer_invalidates_stale_load_forwarding() {
+    let code = Asm::new()
+        .mstore_const(0x80, 0xdead)
+        .push_u64(0x20) // retSize
+        .push_u64(0x80) // retOffset
+        .push_u64(0x00) // argsSize
+        .push_u64(0x00) // argsOffset
+        .push_u64(0x00) // value
+        .push_u64(0x00) // address
+        .push_u64(0x00) // gas
+        .op(0xf1) // CALL
+        .op(0x50) // POP success flag
+        .push_u64(0x80)
+        .op(0x51) // MLOAD(0x80)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xdead"),
+        "CALL return buffer [0x80..0xa0) must invalidate cached MSTORE(0x80)"
+    );
+    assert!(report.alias_stats.must_alias >= 1);
+}
+
+#[test]
+fn call_unknown_return_size_kills_stale_load_forwarding() {
+    let code = Asm::new()
+        .mstore_const(0x80, 0xdead)
+        .push_u64(0x00)
+        .op(0x35) // CALLDATALOAD(0): symbolic retSize
+        .push_u64(0x80) // retOffset
+        .push_u64(0x00) // argsSize
+        .push_u64(0x00) // argsOffset
+        .push_u64(0x00) // value
+        .push_u64(0x00) // address
+        .push_u64(0x00) // gas
+        .op(0xf1) // CALL
+        .op(0x50) // POP success flag
+        .push_u64(0x80)
+        .op(0x51) // MLOAD(0x80)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xdead"),
+        "unknown CALL retSize must conservatively invalidate cached stores"
+    );
+    assert!(report.alias_stats.may_alias >= 1);
+}
+
+#[test]
+fn oob_write_past_alloc_zero_size_is_may_alias_with_alloc_one() {
+    let alloc0_oob = MemAccess {
+        region: MemRegion::HeapObject {
+            alloc_id: 0,
+            offset: 0x10,
+            symbolic_offset: false,
+            size: Some(0x20),
+        },
+        width: 0x20,
+    };
+    let alloc1 = MemAccess {
+        region: MemRegion::HeapObject {
+            alloc_id: 1,
+            offset: 0,
+            symbolic_offset: false,
+            size: Some(0x20),
+        },
+        width: 0x20,
+    };
+    assert_eq!(
+        AliasOracle::compare(&alloc0_oob, &alloc1),
+        AliasResult::MayAlias
+    );
+    assert_eq!(
+        AliasOracle::compare(&alloc1, &alloc0_oob),
+        AliasResult::MayAlias
+    );
+
+    // Bytecode: an out-of-bounds write past alloc_0 must not be forwarded
+    // as if alloc_0 and alloc_1 were provably disjoint.
+    let code = solidity_init(Asm::new())
+        .allocate(0x20)
+        .store_at_ptr_offset(0x20, 0xaa)
+        .allocate(0x20)
+        .store_at_ptr_offset(0x00, 0xbb)
+        .op(0x50) // POP alloc_1 pointer, keep alloc_0 pointer
+        .load_at_ptr_offset(0x20)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert_eq!(report.heap_allocations.len(), 2);
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xaa"),
+        "out-of-bounds store past alloc_0 must not forward across alloc_1"
+    );
+    assert!(report.alias_stats.may_alias >= 1);
+}
+
+#[test]
+fn uninitialized_free_ptr_read_does_not_create_heap_object() {
+    let code = Asm::new()
+        .mstore_const(0x80, 0xdead)
+        .push_u64(0x40)
+        .op(0x51) // MLOAD(0x40) before any MSTORE(0x40, >=0x80)
+        .push_u64(0xaa)
+        .op(0x90)
+        .op(0x52) // MSTORE(Unknown offset, 0xaa)
+        .push_u64(0x80)
+        .op(0x51)
+        .stop()
+        .bytes();
+    let report = analyze_memory_layout(&code);
+
+    assert!(report.heap_allocations.is_empty());
+    assert!(
+        !report.load_forwardings.iter().any(|f| f.value == "0xdead"),
+        "uninitialized allocator pointer store must invalidate via Unknown region"
+    );
+}
+
+#[test]
+fn codecopy_and_returndatacopy_invalidate_prior_store() {
+    for opcode in [0x39u8, 0x3e] {
+        let code = Asm::new()
+            .mstore_const(0x80, 0xdead)
+            .push_u64(0x20) // size
+            .push_u64(0x00) // src offset
+            .push_u64(0x80) // dest offset
+            .op(opcode)
+            .push_u64(0x80)
+            .op(0x51) // MLOAD(0x80)
+            .stop()
+            .bytes();
+        let report = analyze_memory_layout(&code);
+        assert!(
+            !report.load_forwardings.iter().any(|f| f.value == "0xdead"),
+            "copy opcode 0x{opcode:02x} must invalidate cached MSTORE(0x80)"
+        );
+    }
 }
