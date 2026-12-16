@@ -193,6 +193,17 @@ impl Expr {
         }
     }
 
+    /// True when this expression is a bitfield extraction from an already-packed storage word,
+    /// e.g. `SHR(shift, SLOAD(slot))` (nested shifts also qualify).
+    fn is_packed_sload_extraction(&self) -> bool {
+        match self.bin_parts() {
+            Some((0x1c, _shift, value)) => {
+                value.is_sload().is_some() || value.is_packed_sload_extraction()
+            }
+            _ => false,
+        }
+    }
+
     /// Short, bounded human-readable rendering for report findings.
     fn render(&self) -> String {
         let mut out = String::new();
@@ -233,11 +244,20 @@ impl Expr {
             }
             ExprKind::Bin { op, lhs, rhs } => {
                 out.push('(');
-                lhs.render_into(out, depth + 1);
-                out.push(' ');
-                out.push_str(op_name(*op));
-                out.push(' ');
-                rhs.render_into(out, depth + 1);
+                if matches!(*op, 0x1b..=0x1d) {
+                    // Canonical operands are (shift, value); render as `value SHIFT shift`.
+                    rhs.render_into(out, depth + 1);
+                    out.push(' ');
+                    out.push_str(op_name(*op));
+                    out.push(' ');
+                    lhs.render_into(out, depth + 1);
+                } else {
+                    lhs.render_into(out, depth + 1);
+                    out.push(' ');
+                    out.push_str(op_name(*op));
+                    out.push(' ');
+                    rhs.render_into(out, depth + 1);
+                }
                 out.push(')');
             }
             ExprKind::Unary { op, arg } => {
@@ -451,6 +471,10 @@ fn word_add_one(w: &Word) -> Option<Word> {
     None
 }
 
+fn word_is_bit_subset(a: &Word, b: &Word) -> bool {
+    a.iter().zip(b.iter()).all(|(&x, &y)| (x & !y) == 0)
+}
+
 fn word_as_usize(w: &Word) -> Option<usize> {
     if w[..24].iter().any(|&b| b != 0) {
         return None;
@@ -490,6 +514,11 @@ enum GuardFact {
         value_fp: u64,
         shift: Word,
     },
+    /// `AND(value, mask) == value` observed on the safe path (cast-and-compare guard).
+    AndMaskEq {
+        value_fp: u64,
+        mask: Word,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -504,12 +533,24 @@ struct GuardRecord {
 // Analyzer
 // ---------------------------------------------------------------------------
 
+struct DowncastCandidate {
+    idx: usize,
+    pc: usize,
+    value_fp: u64,
+    result_fp: u64,
+    mask: Word,
+    width: u16,
+    expression: String,
+    suppressed: bool,
+}
+
 struct Analyzer<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     tracker: ExprTracker,
     stack: Vec<Expr>,
     guards: Vec<GuardRecord>,
+    downcast_candidates: Vec<DowncastCandidate>,
     findings: Vec<ArithmeticRiskFinding>,
     insn_block_start: Vec<usize>,
 }
@@ -535,10 +576,12 @@ fn analyze_arithmetic_risks(bytecode: &[u8]) -> ArithmeticRiskReport {
         tracker: ExprTracker::new(),
         stack: Vec::with_capacity(64),
         guards: Vec::new(),
+        downcast_candidates: Vec::new(),
         findings: Vec::new(),
         insn_block_start,
     };
     analyzer.run();
+    analyzer.finalize_downcast_findings();
 
     // Attach selectors deterministically: a finding belongs to the lexicographically first
     // selector whose reachable blocks contain the finding's basic block.
@@ -553,12 +596,12 @@ fn analyze_arithmetic_risks(bytecode: &[u8]) -> ArithmeticRiskReport {
         })
         .collect();
 
+    let mut pc_to_block_start = BTreeMap::new();
+    for (idx, insn) in insns.iter().enumerate() {
+        pc_to_block_start.insert(insn.pc, analyzer.insn_block_start[idx]);
+    }
     for finding in &mut analyzer.findings {
-        let block_start = insns
-            .iter()
-            .position(|i| i.pc == finding.pc)
-            .map(|idx| analyzer.insn_block_start[idx])
-            .unwrap_or(0);
+        let block_start = pc_to_block_start.get(&finding.pc).copied().unwrap_or(0);
         for (selector, reach) in &function_reachability {
             if reach.contains(&block_start) {
                 finding.selector = Some(selector.clone());
@@ -631,16 +674,18 @@ impl<'a> Analyzer<'a> {
                 // Binary arithmetic / bitwise / comparison ops (may contain detections)
                 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0a | 0x0b | 0x10 | 0x11
                 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c | 0x1d => {
-                    // EVM operand order: top of stack is the right-hand operand.
-                    let rhs = self.pop();
+                    // EVM operand order: top of stack is the first/left operand (arg0),
+                    // second-from-top is arg1. SUB(a, b) = a - b, DIV(a, b) = a / b.
                     let lhs = self.pop();
+                    let rhs = self.pop();
+                    let result = self.tracker.bin(byte, lhs.clone(), rhs.clone());
                     match byte {
                         0x02 => self.check_divide_before_multiply(idx, &lhs, &rhs),
-                        0x16 => self.check_unsafe_downcast(idx, &lhs, &rhs),
-                        0x04 | 0x06 => self.check_div_by_zero(idx, &lhs, &rhs),
+                        0x16 => self.check_unsafe_downcast(idx, &lhs, &rhs, &result),
+                        0x14 => self.note_cast_compare(&lhs, &rhs),
+                        0x04..=0x07 => self.check_div_by_zero(idx, &lhs, &rhs),
                         _ => {}
                     }
-                    let result = self.tracker.bin(byte, lhs, rhs);
                     self.push(result);
                 }
                 // Ternary modular arithmetic
@@ -854,7 +899,7 @@ impl<'a> Analyzer<'a> {
         });
     }
 
-    fn check_unsafe_downcast(&mut self, idx: usize, lhs: &Expr, rhs: &Expr) {
+    fn check_unsafe_downcast(&mut self, idx: usize, lhs: &Expr, rhs: &Expr, result: &Expr) {
         let (value, mask_word) = if let Some(w) = rhs.const_word() {
             (lhs, w)
         } else if let Some(w) = lhs.const_word() {
@@ -873,10 +918,82 @@ impl<'a> Analyzer<'a> {
         if !value.is_symbolic() {
             return;
         }
-        let value_fp = value.fp();
-        let mask_word_copy = mask_word;
-        let mask_plus_one = word_add_one(&mask_word);
-        let guarded = self.has_guards(idx, |fact| match fact {
+        // Benign bitfield extraction from an already-packed storage word:
+        // `SHR(shift, SLOAD(slot)) & mask` is decoding a packed field, not downcasting a
+        // full-width uint256.
+        if value.is_packed_sload_extraction() {
+            return;
+        }
+        self.downcast_candidates.push(DowncastCandidate {
+            idx,
+            pc: self.insns[idx].pc,
+            value_fp: value.fp(),
+            result_fp: result.fp(),
+            mask: mask_word,
+            width,
+            expression: format!(
+                "AND({}, 0x{:x} /* {width}-bit mask */)",
+                value.render(),
+                word_bit_len(&mask_word)
+            ),
+            suppressed: false,
+        });
+    }
+
+    /// An `AND(x, mask)` computed solely as the operand of `EQ(AND(x, mask), x)` is part of a
+    /// cast-and-compare guard check rather than a standalone truncation.
+    fn note_cast_compare(&mut self, lhs: &Expr, rhs: &Expr) {
+        self.note_cast_compare_side(lhs, rhs);
+        self.note_cast_compare_side(rhs, lhs);
+    }
+
+    fn note_cast_compare_side(&mut self, masked: &Expr, value: &Expr) {
+        let Some((inner, _mask)) = and_mask_parts(masked) else {
+            return;
+        };
+        if inner.fp() != value.fp() {
+            return;
+        }
+        let target_fp = masked.fp();
+        if let Some(candidate) = self
+            .downcast_candidates
+            .iter_mut()
+            .rev()
+            .find(|c| !c.suppressed && c.result_fp == target_fp)
+        {
+            candidate.suppressed = true;
+        }
+    }
+
+    fn finalize_downcast_findings(&mut self) {
+        let candidates = std::mem::take(&mut self.downcast_candidates);
+        for candidate in candidates {
+            if candidate.suppressed {
+                continue;
+            }
+            let guarded = self.downcast_guarded(
+                candidate.idx,
+                candidate.value_fp,
+                &candidate.mask,
+                candidate.width,
+            );
+            if guarded {
+                continue;
+            }
+            self.findings.push(ArithmeticRiskFinding {
+                kind: ArithmeticRiskKind::UnsafeDowncast,
+                severity: Severity::High,
+                pc: candidate.pc,
+                selector: None,
+                expression: candidate.expression,
+            });
+        }
+    }
+
+    fn downcast_guarded(&self, idx: usize, value_fp: u64, mask_word: &Word, width: u16) -> bool {
+        let mask_word_copy = *mask_word;
+        let mask_plus_one = word_add_one(&mask_word_copy);
+        self.has_guards(idx, |fact| match fact {
             GuardFact::Relation {
                 rel,
                 lhs_fp,
@@ -922,23 +1039,12 @@ impl<'a> Analyzer<'a> {
                 value_fp: gfp,
                 shift,
             } => *gfp == value_fp && word_bit_len(shift) <= 16 && shift_fits_mask(shift, width),
+            GuardFact::AndMaskEq {
+                value_fp: gfp,
+                mask,
+            } => *gfp == value_fp && word_is_bit_subset(mask, &mask_word_copy),
             _ => false,
-        });
-        if guarded {
-            return;
-        }
-        let pc = self.insns[idx].pc;
-        self.findings.push(ArithmeticRiskFinding {
-            kind: ArithmeticRiskKind::UnsafeDowncast,
-            severity: Severity::High,
-            pc,
-            selector: None,
-            expression: format!(
-                "AND({}, 0x{:x} /* {width}-bit mask */)",
-                value.render(),
-                word_bit_len(&mask_word)
-            ),
-        });
+        })
     }
 
     fn check_unchecked_sub_underflow(&mut self, idx: usize, slot: &Expr, value: &Expr) {
@@ -954,7 +1060,11 @@ impl<'a> Analyzer<'a> {
         if rhs.const_word().is_some_and(|w| word_is_zero(&w)) {
             return;
         }
-        if !lhs.is_symbolic() || !rhs.is_symbolic() {
+        // `x - x == 0` never underflows.
+        if lhs.fp() == rhs.fp() {
+            return;
+        }
+        if !lhs.is_symbolic() || rhs.is_opaque() {
             return;
         }
         // Require the SSTORE target slot to structurally match the loaded balance slot.
@@ -996,14 +1106,18 @@ impl<'a> Analyzer<'a> {
     }
 
     fn check_div_by_zero(&mut self, idx: usize, lhs: &Expr, rhs: &Expr) {
-        let _ = lhs;
-        // Top operand (rhs) is the divisor in EVM DIV/MOD.
+        // EVM DIV/SDIV/MOD/SMOD: top of stack is the dividend (lhs), second is divisor (rhs).
         let divisor = rhs;
-        if divisor.is_const() || !divisor.is_symbolic() {
-            // Exclude non-zero constant divisors (and pure constant / truncated expressions).
+        if let Some(w) = divisor.const_word() {
+            if !word_is_zero(&w) {
+                // Non-zero constant divisors are always safe.
+                return;
+            }
+            // Constant zero divisor: definitely unchecked division by zero.
+        } else if !divisor.is_symbolic() {
+            // Opaque / non-folded constant expression: cannot decide soundly.
             return;
-        }
-        if self.has_guards(idx, |fact| fact_is_nonzero(fact, divisor.fp())) {
+        } else if self.has_guards(idx, |fact| fact_is_nonzero(fact, divisor.fp())) {
             return;
         }
         let pc = self.insns[idx].pc;
@@ -1084,12 +1198,11 @@ fn derive_guard_facts(cond: &Expr, cond_true_on_safe_path: bool, out: &mut Vec<G
     }
     if let Some((op, lhs, rhs)) = cond.bin_parts() {
         match op {
-            0x10..=0x14 => {
+            // Only unsigned comparisons (LT/GT/EQ) produce sound unsigned guard facts.
+            0x10 | 0x11 | 0x14 => {
                 let base_rel = match op {
                     0x10 => Rel::Lt,
                     0x11 => Rel::Gt,
-                    0x12 => Rel::Lt,
-                    0x13 => Rel::Gt,
                     _ => Rel::Eq,
                 };
                 let rel = if cond_true_on_safe_path {
@@ -1097,6 +1210,24 @@ fn derive_guard_facts(cond: &Expr, cond_true_on_safe_path: bool, out: &mut Vec<G
                 } else {
                     negate_rel(base_rel)
                 };
+                if rel == Rel::Eq {
+                    if let Some((value, mask)) = and_mask_parts(lhs)
+                        && rhs.fp() == value.fp()
+                    {
+                        out.push(GuardFact::AndMaskEq {
+                            value_fp: value.fp(),
+                            mask,
+                        });
+                    }
+                    if let Some((value, mask)) = and_mask_parts(rhs)
+                        && lhs.fp() == value.fp()
+                    {
+                        out.push(GuardFact::AndMaskEq {
+                            value_fp: value.fp(),
+                            mask,
+                        });
+                    }
+                }
                 out.push(GuardFact::Relation {
                     rel,
                     lhs_fp: lhs.fp(),
@@ -1106,10 +1237,11 @@ fn derive_guard_facts(cond: &Expr, cond_true_on_safe_path: bool, out: &mut Vec<G
                 });
             }
             0x1c if !cond_true_on_safe_path => {
-                // SHR(value, shift); safe path requires it to be zero for an overflow guard.
-                if let Some(shift) = rhs.const_word() {
+                // EVM SHR: lhs is shift amount (top), rhs is value (second).
+                // Safe path requires `value >> shift == 0` for an overflow guard.
+                if let Some(shift) = lhs.const_word() {
                     out.push(GuardFact::ShiftedZero {
-                        value_fp: lhs.fp(),
+                        value_fp: rhs.fp(),
                         shift,
                     });
                 }
@@ -1123,6 +1255,20 @@ fn derive_guard_facts(cond: &Expr, cond_true_on_safe_path: bool, out: &mut Vec<G
             value_fp: cond.fp(),
         });
     }
+}
+
+fn and_mask_parts(expr: &Expr) -> Option<(&Expr, Word)> {
+    let (op, lhs, rhs) = expr.bin_parts()?;
+    if op != 0x16 {
+        return None;
+    }
+    if let Some(mask) = rhs.const_word() {
+        return Some((lhs, mask));
+    }
+    if let Some(mask) = lhs.const_word() {
+        return Some((rhs, mask));
+    }
+    None
 }
 
 fn negate_rel(rel: Rel) -> Rel {
@@ -1319,8 +1465,9 @@ fn empty_bytecode_is_safe_and_deterministic() {
 #[test]
 fn detects_divide_before_multiply() {
     let mut a = Asm::new();
-    a.push_u64(4).op(0x35); // calldataload(4) -> amount
-    a.push_u64(1000).op(0x04); // amount / 1000
+    a.push_u64(1000); // divisor (second from top for DIV)
+    a.push_u64(4).op(0x35); // calldataload(4) -> amount (top of stack)
+    a.op(0x04); // amount / 1000
     a.push_u64(10_000).op(0x02); // * 10000 (scale)
     a.op(0x00); // STOP
     let code = a.build();
@@ -1329,8 +1476,8 @@ fn detects_divide_before_multiply() {
     let hits = findings_of(&report, ArithmeticRiskKind::DivideBeforeMultiply);
     assert_eq!(hits.len(), 1, "report: {}", report.to_json());
     assert_eq!(hits[0].severity, Severity::High);
-    // PUSH1 4 (2) + CALLDATALOAD (1) + PUSH2 1000 (3) + DIV (1) + PUSH2 10000 (3) + MUL
-    assert_eq!(hits[0].pc, 2 + 1 + 3 + 1 + 3);
+    // PUSH2 1000 (3) + PUSH1 4 (2) + CALLDATALOAD (1) + DIV (1) + PUSH2 10000 (3) + MUL
+    assert_eq!(hits[0].pc, 3 + 2 + 1 + 1 + 3);
     assert!(hits[0].expression.contains("MUL(DIV("));
     assert!(hits[0].selector.is_none());
 }
@@ -1338,9 +1485,10 @@ fn detects_divide_before_multiply() {
 #[test]
 fn safe_multiply_before_divide_not_flagged() {
     let mut a = Asm::new();
+    a.push_u64(1000); // divisor (second from top for DIV)
     a.push_u64(4).op(0x35); // amount
     a.push_u64(10_000).op(0x02); // amount * scale
-    a.push_u64(1000).op(0x04); // / price
+    a.op(0x04); // (amount * scale) / 1000
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
     assert!(
@@ -1355,9 +1503,10 @@ fn safe_multiply_before_divide_not_flagged() {
 fn alignment_padding_divide_before_multiply_not_flagged() {
     // Solidity memory word alignment: ((len + 31) / 32) * 32
     let mut a = Asm::new();
+    a.push_u64(32); // divisor (second from top for DIV)
     a.op(0x36); // CALLDATASIZE (len)
     a.push_u64(31).op(0x01); // len + 31
-    a.push_u64(32).op(0x04); // / 32
+    a.op(0x04); // (len + 31) / 32
     a.push_u64(32).op(0x02); // * 32
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
@@ -1371,8 +1520,9 @@ fn alignment_padding_divide_before_multiply_not_flagged() {
 #[test]
 fn alignment_power_of_two_other_than_32_not_flagged() {
     let mut a = Asm::new();
+    a.push_u64(64); // divisor (second from top for DIV)
     a.push_u64(4).op(0x35);
-    a.push_u64(64).op(0x04); // / 64
+    a.op(0x04); // / 64
     a.push_u64(64).op(0x02); // * 64
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
@@ -1399,7 +1549,9 @@ fn safe_downcast_with_gt_revert_guard_not_flagged() {
     let mut a = Asm::new();
     a.push_u64(4).op(0x35); // x
     a.op(0x80); // DUP1
-    a.push_word(&Asm::mask(96)).op(0x11); // GT: x > max(uint96)
+    a.push_word(&Asm::mask(96)); // max(uint96)
+    a.op(0x90); // SWAP1: [x, max, x] so GT compares x > max
+    a.op(0x11); // GT: x > max(uint96)
     a.push_label("revert").op(0x57); // JUMPI revert
     a.push_word(&Asm::mask(96)).op(0x16); // AND mask (downcast)
     a.op(0x00); // STOP
@@ -1421,7 +1573,9 @@ fn downcast_with_insufficient_guard_still_flagged() {
     let mut a = Asm::new();
     a.push_u64(4).op(0x35); // x
     a.op(0x80); // DUP1
-    a.push_word(&Asm::mask(128)).op(0x11); // x > max(uint128)
+    a.push_word(&Asm::mask(128)); // max(uint128)
+    a.op(0x90); // SWAP1: so GT compares x > max(uint128)
+    a.op(0x11); // x > max(uint128)
     a.push_label("revert").op(0x57);
     a.push_word(&Asm::mask(96)).op(0x16); // still truncates to uint96
     a.op(0x00);
@@ -1480,8 +1634,8 @@ fn bool_one_bit_mask_not_flagged() {
 #[test]
 fn detects_unchecked_sub_underflow() {
     let mut a = Asm::new();
-    a.push_u64(0).op(0x54); // SLOAD(0) -> balance
-    a.push_u64(4).op(0x35); // amount
+    a.push_u64(4).op(0x35); // amount (second from top for SUB)
+    a.push_u64(0).op(0x54); // SLOAD(0) -> balance (top)
     a.op(0x03); // SUB(balance, amount)
     a.push_u64(0).op(0x55); // SSTORE(0, balance - amount)
     a.op(0x00);
@@ -1500,9 +1654,11 @@ fn checked_sub_with_lt_revert_guard_not_flagged() {
     a.push_u64(0).op(0x54); // bal = SLOAD(0)
     a.op(0x80); // DUP1 -> [bal, bal]
     a.push_u64(4).op(0x35); // amount -> [bal, bal, amount]
+    a.op(0x90); // SWAP1 -> [bal, amount, bal]
     a.op(0x10); // LT(bal, amount): bal < amount
-    a.push_label("revert").op(0x57); // revert on underflow
+    a.push_label("revert").op(0x57); // revert on underflow, leaves [bal]
     a.push_u64(4).op(0x35); // reload amount -> [bal, amount]
+    a.op(0x90); // SWAP1 -> [amount, bal]
     a.op(0x03); // SUB(bal, amount)
     a.push_u64(0).op(0x55); // SSTORE(0, ...)
     a.op(0x00);
@@ -1522,8 +1678,8 @@ fn checked_sub_with_lt_revert_guard_not_flagged() {
 #[test]
 fn detects_unchecked_assembly_div_by_zero() {
     let mut a = Asm::new();
-    a.push_u64(4).op(0x35); // dividend
-    a.push_u64(36).op(0x35); // symbolic divisor
+    a.push_u64(36).op(0x35); // symbolic divisor (second from top)
+    a.push_u64(4).op(0x35); // dividend (top)
     a.op(0x04); // DIV
     a.op(0x00);
     let code = a.build();
@@ -1537,8 +1693,8 @@ fn detects_unchecked_assembly_div_by_zero() {
 #[test]
 fn detects_unchecked_assembly_mod_by_zero() {
     let mut a = Asm::new();
-    a.push_u64(4).op(0x35);
-    a.push_u64(36).op(0x35);
+    a.push_u64(36).op(0x35); // symbolic divisor (second from top)
+    a.push_u64(4).op(0x35); // dividend (top)
     a.op(0x06); // MOD
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
@@ -1550,11 +1706,11 @@ fn detects_unchecked_assembly_mod_by_zero() {
 #[test]
 fn safe_assembly_div_with_iszero_guard_not_flagged() {
     let mut a = Asm::new();
-    a.push_u64(4).op(0x35); // dividend
-    a.push_u64(36).op(0x35); // divisor
+    a.push_u64(36).op(0x35); // divisor (second from top)
     a.op(0x80); // DUP1 divisor
     a.op(0x15); // ISZERO(divisor)
-    a.push_label("revert").op(0x57); // revert if zero
+    a.push_label("revert").op(0x57); // revert if zero, leaves [divisor]
+    a.push_u64(4).op(0x35); // dividend (top)
     a.op(0x04); // DIV
     a.op(0x00);
     a.label("revert");
@@ -1572,10 +1728,12 @@ fn safe_assembly_div_with_iszero_guard_not_flagged() {
 #[test]
 fn constant_nonzero_divisor_not_flagged() {
     let mut a = Asm::new();
-    a.push_u64(4).op(0x35);
-    a.push_u64(10_000).op(0x04);
-    a.push_u64(4).op(0x35);
-    a.push_u64(7).op(0x06);
+    a.push_u64(10_000); // constant divisor
+    a.push_u64(4).op(0x35); // dividend
+    a.op(0x04);
+    a.push_u64(7); // constant divisor
+    a.push_u64(4).op(0x35); // dividend
+    a.op(0x06);
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
     assert!(report.findings.is_empty(), "report: {}", report.to_json());
@@ -1584,9 +1742,9 @@ fn constant_nonzero_divisor_not_flagged() {
 #[test]
 fn pure_constant_math_not_flagged() {
     let mut a = Asm::new();
-    a.push_u64(10).push_u64(3).op(0x04); // 10 / 3
+    a.push_u64(3).push_u64(10).op(0x04); // 10 / 3
     a.push_u64(5).op(0x02); // * 5
-    a.push_u64(0x1234).push_word(&Asm::mask(96)).op(0x16); // constant AND mask
+    a.push_word(&Asm::mask(96)).push_u64(0x1234).op(0x16); // constant AND mask
     a.op(0x00);
     let report = analyze_arithmetic_risks(&a.build());
     assert!(report.findings.is_empty(), "report: {}", report.to_json());
@@ -1634,14 +1792,15 @@ fn report_json_is_deterministic_and_structured() {
     let mut a = Asm::new();
     a.push_u64(4).op(0x35);
     a.push_word(&Asm::mask(96)).op(0x16); // UnsafeDowncast
+    a.push_u64(1000); // divisor
     a.push_u64(4).op(0x35);
-    a.push_u64(1000).op(0x04);
+    a.op(0x04);
     a.push_u64(10_000).op(0x02); // DivideBeforeMultiply
-    a.push_u64(4).op(0x35);
-    a.push_u64(36).op(0x35);
+    a.push_u64(36).op(0x35); // divisor
+    a.push_u64(4).op(0x35); // dividend
     a.op(0x04); // UncheckedAssemblyDivByZero
-    a.push_u64(0).op(0x54);
-    a.push_u64(4).op(0x35);
+    a.push_u64(4).op(0x35); // amount
+    a.push_u64(0).op(0x54); // balance
     a.op(0x03);
     a.push_u64(0).op(0x55); // UncheckedSubUnderflow
     a.op(0x00);
@@ -1707,4 +1866,350 @@ fn selector_attribution_records_dispatcher_selector() {
     let hits = findings_of(&report, ArithmeticRiskKind::UnsafeDowncast);
     assert_eq!(hits.len(), 1, "report: {}", report.to_json());
     assert_eq!(hits[0].selector.as_deref(), Some("0xdeadbeef"));
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests (operand order, precision, idioms, DoS)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn commutative_mul_with_divide_flagged() {
+    // MUL(c, DIV(a, b)) must be caught just like MUL(DIV(a, b), c).
+    let mut a = Asm::new();
+    a.push_u64(1000); // divisor
+    a.push_u64(4).op(0x35); // amount
+    a.op(0x04); // amount / 1000
+    a.push_u64(10_000).op(0x02); // 10000 * (amount / 1000)
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    let hits = findings_of(&report, ArithmeticRiskKind::DivideBeforeMultiply);
+    assert_eq!(hits.len(), 1, "report: {}", report.to_json());
+    assert!(hits[0].expression.contains("MUL(DIV("));
+}
+
+#[test]
+fn divide_kept_in_temp_then_multiplied_later_flagged() {
+    // DIV result duplicated and multiplied a few instructions later in the same block.
+    let mut a = Asm::new();
+    a.push_u64(1000);
+    a.push_u64(4).op(0x35);
+    a.op(0x04); // q = amount / 1000
+    a.op(0x80); // DUP1 keeps q as a temp
+    a.push_u64(7).op(0x01); // q + 7 (intervening work)
+    a.op(0x50); // POP
+    a.push_u64(10_000).op(0x02); // multiply original q later
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    let hits = findings_of(&report, ArithmeticRiskKind::DivideBeforeMultiply);
+    assert_eq!(hits.len(), 1, "report: {}", report.to_json());
+    assert!(hits[0].expression.contains("MUL(DIV("));
+}
+
+#[test]
+fn packed_sload_shifted_bitfield_not_unsafe_downcast() {
+    // Reading a packed 64-bit field from storage: SHR(160, SLOAD(slot)) & 0xffffffffffffffff.
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x54); // SLOAD(0)
+    a.push_u64(160); // shift amount (top of stack for SHR)
+    a.op(0x1c); // SLOAD(0) >> 160
+    a.push_word(&Asm::mask(64)); // 0xffffffffffffffff
+    a.op(0x16); // AND packed field mask
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UnsafeDowncast).is_empty(),
+        "packed SLOAD bitfield extraction is not a uint256 downcast: {}",
+        report.to_json()
+    );
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+}
+
+#[test]
+fn safe_cast_eq_and_mask_iszero_guard_not_flagged() {
+    // Solidity/Vyper cast-and-compare guard: ISZERO(EQ(AND(x, mask), x)) -> JUMPI(revert).
+    let mut a = Asm::new();
+    a.push_u64(4).op(0x35); // x
+    a.op(0x80); // DUP1
+    a.op(0x80); // DUP1 keeps x for the actual cast
+    a.push_word(&Asm::mask(96));
+    a.op(0x16); // AND(x, mask)
+    a.op(0x14); // EQ(AND(x, mask), x)
+    a.op(0x15); // ISZERO
+    a.push_label("revert").op(0x57); // revert when cast changed the value
+    a.push_word(&Asm::mask(96)).op(0x16); // actual downcast
+    a.op(0x00);
+    a.label("revert");
+    a.push_u64(0x11).push_u64(0).op(0x52);
+    a.push_u64(0x24).push_u64(0).op(0xfd);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UnsafeDowncast).is_empty(),
+        "cast-and-compare guard should suppress finding: {}",
+        report.to_json()
+    );
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+}
+
+#[test]
+fn safe_downcast_with_lt_max_guard_not_flagged() {
+    // SafeCast/assembly guard LT(max, x) -> JUMPI(revert), i.e. mask < x.
+    let mut a = Asm::new();
+    a.push_u64(4).op(0x35); // x
+    a.op(0x80); // DUP1 -> [x, x]
+    a.push_word(&Asm::mask(96)); // max(uint96) (top)
+    a.op(0x10); // LT(max, x): max < x
+    a.push_label("revert").op(0x57); // revert if x exceeds uint96
+    a.push_word(&Asm::mask(96)).op(0x16); // actual downcast
+    a.op(0x00);
+    a.label("revert");
+    a.push_u64(0x11).push_u64(0).op(0x52);
+    a.push_u64(0x24).push_u64(0).op(0xfd);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UnsafeDowncast).is_empty(),
+        "LT(max, x) guard should suppress finding: {}",
+        report.to_json()
+    );
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+}
+
+#[test]
+fn inverted_eq_and_mask_guard_still_flags_downcast() {
+    // Without ISZERO, EQ(...) -> JUMPI(revert) accepts values whose cast changed: inverted guard.
+    let mut a = Asm::new();
+    a.push_u64(4).op(0x35); // x
+    a.op(0x80); // DUP1
+    a.op(0x80); // DUP1 keeps x for the actual cast
+    a.push_word(&Asm::mask(96));
+    a.op(0x16); // AND(x, mask)
+    a.op(0x14); // EQ(AND(x, mask), x)
+    a.push_label("revert").op(0x57); // inverted: reverts only when the cast was lossless
+    a.push_word(&Asm::mask(96)).op(0x16); // downcast still unsafe
+    a.op(0x00);
+    a.label("revert");
+    a.push_u64(0x11).push_u64(0).op(0x52);
+    a.push_u64(0x24).push_u64(0).op(0xfd);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert_eq!(
+        findings_of(&report, ArithmeticRiskKind::UnsafeDowncast).len(),
+        1,
+        "inverted cast-and-compare guard must not suppress: {}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn div_by_zero_guard_on_dividend_does_not_suppress() {
+    // ISZERO(dividend) -> JUMPI(revert) does NOT guard the divisor (second operand).
+    let mut a = Asm::new();
+    a.push_u64(4).op(0x35); // dividend a
+    a.op(0x80); // DUP1
+    a.op(0x15); // ISZERO(a)
+    a.push_label("revert").op(0x57); // revert if dividend == 0, leaves [a]
+    a.push_u64(36).op(0x35); // divisor b
+    a.op(0x90); // SWAP1 -> [b, a]
+    a.op(0x04); // DIV(a, b)
+    a.op(0x00);
+    a.label("revert");
+    a.push_u64(0x12).push_u64(0).op(0x52);
+    a.push_u64(0x24).push_u64(0).op(0xfd);
+    let report = analyze_arithmetic_risks(&a.build());
+    let hits = findings_of(&report, ArithmeticRiskKind::UncheckedAssemblyDivByZero);
+    assert_eq!(hits.len(), 1, "report: {}", report.to_json());
+    assert!(hits[0].expression.starts_with("DIV("));
+}
+
+#[test]
+fn sdiv_and_smod_unchecked_zero_divisor_flagged() {
+    let mut a = Asm::new();
+    a.push_u64(36).op(0x35); // divisor b
+    a.push_u64(4).op(0x35); // dividend a
+    a.op(0x05); // SDIV(a, b)
+    a.push_u64(36).op(0x35); // divisor b
+    a.push_u64(4).op(0x35); // dividend a
+    a.op(0x07); // SMOD(a, b)
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    let hits = findings_of(&report, ArithmeticRiskKind::UncheckedAssemblyDivByZero);
+    assert_eq!(hits.len(), 2, "report: {}", report.to_json());
+    assert!(hits.iter().any(|h| h.expression.starts_with("SDIV(")));
+    assert!(hits.iter().any(|h| h.expression.starts_with("SMOD(")));
+}
+
+#[test]
+fn constant_zero_divisor_flagged_but_nonzero_is_safe() {
+    let mut a = Asm::new();
+    a.push_u64(0); // constant zero divisor
+    a.push_u64(4).op(0x35); // dividend
+    a.op(0x04); // DIV(dividend, 0)
+    a.push_u64(9); // constant non-zero divisor
+    a.push_u64(4).op(0x35);
+    a.op(0x06); // MOD(dividend, 9)
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    let hits = findings_of(&report, ArithmeticRiskKind::UncheckedAssemblyDivByZero);
+    assert_eq!(hits.len(), 1, "report: {}", report.to_json());
+    assert!(hits[0].expression.starts_with("DIV("));
+    assert!(hits[0].expression.ends_with(", 0x0)"));
+}
+
+#[test]
+fn sub_self_and_constant_max_difference_not_flagged() {
+    // SSTORE(0, SUB(bal, bal)) cannot underflow.
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x54);
+    a.op(0x80); // DUP1
+    a.op(0x03); // SUB(bal, bal)
+    a.push_u64(0).op(0x55);
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+
+    // SSTORE(0, SUB(type(uint256).max, x)) cannot underflow with constant minuend.
+    let mut b = Asm::new();
+    b.push_u64(4).op(0x35); // x
+    b.push_word(&[0xffu8; 32]); // max uint256 (top / minuend)
+    b.op(0x03); // max - x
+    b.push_u64(0).op(0x55);
+    b.op(0x00);
+    let report = analyze_arithmetic_risks(&b.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UncheckedSubUnderflow).is_empty(),
+        "report: {}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn checked_sub_with_iszero_lt_and_panic_0x11_not_flagged() {
+    // Solidity 0.8 style: ISZERO(LT(bal, amount)) -> JUMPI(continue); fallthrough Panic(0x11).
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x54); // bal
+    a.op(0x80); // DUP1
+    a.push_u64(4).op(0x35); // amount
+    a.op(0x90); // SWAP1 -> [bal, amount, bal]
+    a.op(0x10); // LT(bal, amount)
+    a.op(0x15); // ISZERO
+    a.push_label("ok").op(0x57); // continue when bal >= amount
+    a.push_u64(0x11).push_u64(0).op(0x52); // Panic(0x11)
+    a.push_u64(0x24).push_u64(0).op(0xfd);
+    a.label("ok");
+    a.push_u64(4).op(0x35); // amount
+    a.op(0x90); // SWAP1 -> [amount, bal]
+    a.op(0x03); // SUB(bal, amount)
+    a.push_u64(0).op(0x55);
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UncheckedSubUnderflow).is_empty(),
+        "ISZERO(LT) guard should suppress finding: {}",
+        report.to_json()
+    );
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+}
+
+#[test]
+fn sub_checked_with_lt_x_max_guard_not_flagged() {
+    // SUB(max, x) where LT(x, max) is asserted on the safe path.
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x54); // max = SLOAD(0)
+    a.push_u64(4).op(0x35); // x
+    a.op(0x10); // LT(x, max)
+    a.push_label("ok").op(0x57); // jump to ok when x < max
+    a.op(0x5f).op(0x5f).op(0xfd); // revert otherwise (does not clobber saved max)
+    a.label("ok");
+    a.push_u64(4).op(0x35); // x
+    a.op(0x90); // SWAP1 -> [x, max]
+    a.op(0x03); // SUB(max, x)
+    a.push_u64(0).op(0x55); // SSTORE(0, max - x)
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UncheckedSubUnderflow).is_empty(),
+        "LT(x, max) guard should suppress finding: {}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn div_guarded_by_gt_zero_jump_ok_not_flagged() {
+    // GT(divisor, 0) -> JUMPI(ok); fallthrough REVERT.
+    let mut a = Asm::new();
+    a.push_u64(36).op(0x35); // divisor b
+    a.op(0x80); // DUP1
+    a.push_u64(0);
+    a.op(0x90); // SWAP1 -> [b, 0, b] so GT compares b > 0
+    a.op(0x11); // GT(b, 0)
+    a.push_label("ok").op(0x57);
+    a.op(0x5f).op(0x5f).op(0xfd); // revert when divisor == 0
+    a.label("ok");
+    a.push_u64(4).op(0x35); // dividend a
+    a.op(0x04); // DIV(a, b)
+    a.op(0x00);
+    let report = analyze_arithmetic_risks(&a.build());
+    assert!(
+        findings_of(&report, ArithmeticRiskKind::UncheckedAssemblyDivByZero).is_empty(),
+        "GT(divisor, 0) guard should suppress finding: {}",
+        report.to_json()
+    );
+}
+
+#[test]
+fn callvalue_dup_add_expression_bomb_is_bounded() {
+    // 52-byte exponential-looking expression bomb: CALLVALUE (DUP1 ADD) x 25 STOP.
+    let mut a = Asm::new();
+    a.op(0x34); // CALLVALUE
+    for _ in 0..25 {
+        a.op(0x80).op(0x01); // DUP1 ADD
+    }
+    a.op(0x00);
+    assert_eq!(a.code.len(), 52);
+    let code = a.build();
+    let mut best = std::time::Duration::MAX;
+    let mut last_report = None;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let report = analyze_arithmetic_risks(&code);
+        best = best.min(start.elapsed());
+        last_report = Some(report);
+    }
+    let report = last_report.expect("timing loop runs at least once");
+    assert!(report.findings.is_empty(), "report: {}", report.to_json());
+    assert!(report.stats.max_expression_depth <= MAX_EXPR_DEPTH);
+    assert!(report.stats.expressions_allocated <= MAX_EXPR_NODES);
+    assert!(report.stats.truncated_expressions > 0);
+    assert!(
+        best < std::time::Duration::from_millis(5),
+        "52-byte expression bomb best debug run took too long: {best:?}"
+    );
+    assert_eq!(report.to_json(), analyze_arithmetic_risks(&code).to_json());
+
+    // Same bomb shape with 64 DUP1/ADD pairs (130 bytes).
+    let mut b = Asm::new();
+    b.op(0x34);
+    for _ in 0..64 {
+        b.op(0x80).op(0x01);
+    }
+    b.op(0x00);
+    let report64 = analyze_arithmetic_risks(&b.build());
+    assert!(report64.findings.is_empty());
+    assert!(report64.stats.max_expression_depth <= MAX_EXPR_DEPTH);
+    assert!(report64.stats.expressions_allocated <= MAX_EXPR_NODES);
+    assert!(report64.stats.truncated_expressions > 0);
+}
+
+#[test]
+fn stack_underflow_and_truncated_push_do_not_panic() {
+    let code = [
+        0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x16, 0x10, 0x57, 0x55, 0x54, 0x00,
+    ];
+    let report = analyze_arithmetic_risks(&code);
+    assert_eq!(report.to_json(), analyze_arithmetic_risks(&code).to_json());
+
+    let truncated_push = [0x7f, 0xaa, 0xbb];
+    let report = analyze_arithmetic_risks(&truncated_push);
+    assert_eq!(
+        report.to_json(),
+        analyze_arithmetic_risks(&truncated_push).to_json()
+    );
 }
