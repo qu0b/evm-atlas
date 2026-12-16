@@ -155,13 +155,6 @@ fn mk_unary_iszero(a: AVal) -> AVal {
         AVal::Const(w) => val_bool(w_is_zero(&w)),
         // ISZERO(ISZERO(x)) == x when x is guaranteed to be 0/1.
         AVal::IsZero(inner) if is_boolean_expr(&inner) => *inner,
-        AVal::IsZero(inner) => {
-            if 1 + expr_depth(&inner) > MAX_EXPR_DEPTH {
-                AVal::Other
-            } else {
-                AVal::IsZero(inner)
-            }
-        }
         other => {
             if expr_depth(&other) + 1 > MAX_EXPR_DEPTH {
                 AVal::Other
@@ -238,6 +231,20 @@ fn is_callvalue_refund_expr(v: &AVal) -> bool {
     matches!(v, AVal::Sub(a, _) if contains_callvalue(a))
 }
 
+/// True when an SSTORE value credits the full incoming `CALLVALUE` to a ledger
+/// entry (e.g. `balances[msg.sender] += msg.value`) instead of paying out a
+/// refund of `CALLVALUE - price`.
+fn is_callvalue_credit_expr(v: &AVal) -> bool {
+    match v {
+        AVal::CallValue => true,
+        AVal::Add(a, b) => {
+            (contains_callvalue(a) && !is_callvalue_refund_expr(a))
+                || (contains_callvalue(b) && !is_callvalue_refund_expr(b))
+        }
+        _ => false,
+    }
+}
+
 impl AVal {
     fn as_u64(&self) -> Option<u64> {
         match self {
@@ -295,6 +302,10 @@ fn decompose_cond(v: &AVal) -> (Atom, bool) {
                         (Atom::BalanceEq((**b).clone()), false)
                     } else if matches!(b.as_ref(), AVal::SelfBalance) {
                         (Atom::BalanceEq((**a).clone()), false)
+                    } else if matches!(a.as_ref(), AVal::CallValue) {
+                        (Atom::CallValueEq((**b).clone()), false)
+                    } else if matches!(b.as_ref(), AVal::CallValue) {
+                        (Atom::CallValueEq((**a).clone()), false)
                     } else {
                         (Atom::Other, false)
                     }
@@ -424,6 +435,7 @@ impl Finding {
 struct SimState {
     stack: Vec<AVal>,
     cv_zero: bool,
+    floor_guard_passed: bool,
     pending_eth_calls: BTreeSet<u64>,
 }
 
@@ -432,6 +444,7 @@ impl SimState {
         Self {
             stack: Vec::new(),
             cv_zero: false,
+            floor_guard_passed: false,
             pending_eth_calls: BTreeSet::new(),
         }
     }
@@ -462,6 +475,7 @@ struct RunResult {
     refund_call_pcs: BTreeSet<u64>,
     floor_guard_pcs: BTreeSet<usize>,
     exact_callvalue_guard_pcs: BTreeSet<usize>,
+    callvalue_credited: bool,
     payable_terminal_pcs: BTreeSet<usize>,
     visited_blocks: BTreeSet<usize>,
 }
@@ -670,6 +684,14 @@ fn apply_instruction(insn: &Instruction, state: &mut SimState, result: &mut RunR
             let a = pop_val(&mut state.stack);
             let bb = pop_val(&mut state.stack);
             apply_binary_instruction(b, a, bb, result, state, insn.pc);
+        }
+        // SSTORE: pops key (top) then value.
+        0x55 => {
+            let _key = pop_val(&mut state.stack);
+            let value = pop_val(&mut state.stack);
+            if state.floor_guard_passed && is_callvalue_credit_expr(&value) {
+                result.callvalue_credited = true;
+            }
         }
         // KECCAK256
         0x20 => {
@@ -916,6 +938,11 @@ fn explore_from(
                         {
                             result.floor_guard_pcs.insert(last_insn.pc);
                         }
+                        Atom::CallValueGt(_)
+                            if enforced_atom_truth == Some(true) && !state.cv_zero =>
+                        {
+                            result.floor_guard_pcs.insert(last_insn.pc);
+                        }
                         Atom::CallValueEq(rhs)
                             if enforced_atom_truth == Some(true)
                                 && !rhs.is_const_zero()
@@ -946,6 +973,12 @@ fn explore_from(
                     {
                         next_state.cv_zero = true;
                     }
+                    if !true_reverts
+                        && ((matches!(&atom, Atom::CallValueLt(_)) && !branch_atom_truth)
+                            || (matches!(&atom, Atom::CallValueGt(_)) && branch_atom_truth))
+                    {
+                        next_state.floor_guard_passed = true;
+                    }
                     queue.push_back((target, next_state));
                 }
                 if take_false && let Some(target) = false_target {
@@ -962,6 +995,12 @@ fn explore_from(
                         && branch_atom_truth
                     {
                         next_state.cv_zero = true;
+                    }
+                    if !false_reverts
+                        && ((matches!(&atom, Atom::CallValueLt(_)) && !branch_atom_truth)
+                            || (matches!(&atom, Atom::CallValueGt(_)) && branch_atom_truth))
+                    {
+                        next_state.floor_guard_passed = true;
                     }
                     queue.push_back((target, next_state));
                 }
@@ -1034,6 +1073,7 @@ fn explore_from(
         && !result.floor_guard_pcs.is_empty()
         && result.exact_callvalue_guard_pcs.is_empty()
         && result.refund_call_pcs.is_empty()
+        && !result.callvalue_credited
         && let Some(&pc) = result.floor_guard_pcs.iter().next()
     {
         result.findings.insert(Finding::new(
@@ -1315,6 +1355,11 @@ impl Asm {
     fn push4(&mut self, sel: [u8; 4]) {
         self.op(0x63);
         self.code.extend_from_slice(&sel);
+    }
+
+    fn push20(&mut self, addr: [u8; 20]) {
+        self.op(0x73);
+        self.code.extend_from_slice(&addr);
     }
 
     fn label(&mut self, name: &str) {
@@ -2235,4 +2280,303 @@ fn adversarial_24kib_loop_and_many_functions_bounded() {
     );
     assert_eq!(report.function_count, 64);
     assert!(!findings_for(&report, Detector::CallvalueReusedInsideLoop).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Red-team audit regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_balance_caller_eq_clean() {
+    let code = build_contract(&[(SEL_A, "f")], |a| {
+        body_prologue(a, "f");
+        emit_nonpayable_guard(a, "np_ok");
+        a.op(0x33); // CALLER
+        a.op(0x31); // BALANCE(CALLER), not balance(address(this))
+        a.push_u64(100);
+        a.op(0x14); // EQ
+        a.op(0x15); // ISZERO
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(findings_for(&report, Detector::StrictSelfbalanceForcedEthDos).is_empty());
+    assert_no_findings(&report);
+}
+
+#[test]
+fn strict_balance_other_account_eq_clean() {
+    let code = build_contract(&[(SEL_A, "f")], |a| {
+        body_prologue(a, "f");
+        emit_nonpayable_guard(a, "np_ok");
+        a.push20([0x42; 20]); // some external account
+        a.op(0x31); // BALANCE(other)
+        a.push_u64(100);
+        a.op(0x14); // EQ
+        a.op(0x15); // ISZERO
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(findings_for(&report, Detector::StrictSelfbalanceForcedEthDos).is_empty());
+    assert_no_findings(&report);
+}
+
+#[test]
+fn strict_iszero_selfbalance_revert_clean() {
+    let code = build_contract(&[(SEL_A, "f")], |a| {
+        body_prologue(a, "f");
+        emit_nonpayable_guard(a, "np_ok");
+        a.op(0x47); // SELFBALANCE
+        a.op(0x15); // ISZERO => balance == 0
+        a.jumpi("revert"); // requires balance > 0, inequality not strict equality
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(findings_for(&report, Detector::StrictSelfbalanceForcedEthDos).is_empty());
+    assert_no_findings(&report);
+}
+
+#[test]
+fn payable_with_push1_zero_value_call_still_stuck_detected() {
+    let code = build_contract(&[(SEL_A, "deposit")], |a| {
+        body_prologue(a, "deposit");
+        emit_call_with_value(a, 0xee, |a| a.push1(0)); // value == 0 via PUSH1 0
+        a.op(0x50);
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, Detector::PayableWithoutEthWithdrawalPath).len(),
+        1
+    );
+    assert!(findings_for(&report, Detector::UncheckedEthTransferReturnOrExcessRefund).is_empty());
+}
+
+#[test]
+fn nonpayable_multicall_delegatecall_loop_clean() {
+    let code = build_contract(&[(SEL_A, "multicall")], |a| {
+        body_prologue(a, "multicall");
+        emit_nonpayable_guard(a, "np_ok");
+        a.label("loop");
+        emit_delegatecall(a, 0xbb);
+        a.op(0x50);
+        a.op(0x36);
+        a.jumpi("loop");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn nonpayable_multicall_jumpi_revert_guard_loop_clean() {
+    let code = build_contract(&[(SEL_A, "multicall")], |a| {
+        body_prologue(a, "multicall");
+        a.op(0x34); // CALLVALUE
+        a.jumpi("revert"); // revert when msg.value != 0
+        a.label("loop");
+        emit_delegatecall(a, 0xbb);
+        a.op(0x50);
+        a.op(0x36);
+        a.jumpi("loop");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn payable_batch_loop_callvalue_once_before_loop_clean() {
+    let code = build_contract(&[(SEL_A, "batch")], |a| {
+        body_prologue(a, "batch");
+        a.op(0x34); // CALLVALUE read once before the loop
+        a.op(0x50);
+        a.label("loop");
+        a.push1(1);
+        a.op(0x01); // ADD
+        a.op(0x36); // CALLDATASIZE symbolic loop condition
+        a.jumpi("loop");
+        emit_call_with_value(a, 0xdd, |a| {
+            a.push0();
+            a.op(0x54);
+        });
+        emit_check_call_status_valid(a, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn deposit_full_callvalue_credited_with_min_guard_clean() {
+    let code = build_contract(&[(SEL_A, "deposit"), (SEL_B, "withdraw")], |a| {
+        body_prologue(a, "deposit");
+        emit_callvalue_lt_price(a, 1_000); // require(msg.value >= MIN_DEPOSIT)
+        a.jumpi("revert");
+        // balances[msg.sender] += msg.value
+        a.push0();
+        a.op(0x54); // SLOAD old balance
+        a.op(0x34); // CALLVALUE
+        a.op(0x01); // ADD
+        a.push0(); // storage key
+        a.op(0x55); // SSTORE full CALLVALUE into ledger
+        a.op(0x00);
+
+        body_prologue(a, "withdraw");
+        emit_nonpayable_guard(a, "np_ok_w");
+        emit_call_with_value(a, 0xdd, |a| {
+            a.push0();
+            a.op(0x54);
+        });
+        emit_check_call_status_valid(a, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn fixed_price_buy_without_callvalue_credit_flagged() {
+    let code = build_contract(&[(SEL_A, "buy")], |a| {
+        body_prologue(a, "buy");
+        emit_callvalue_lt_price(a, 100);
+        a.jumpi("revert");
+        // SSTORE(counter, counter + 1) does not credit CALLVALUE to the buyer.
+        a.push0();
+        a.op(0x54);
+        a.push1(1);
+        a.op(0x01);
+        a.push0();
+        a.op(0x55);
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    let hits = findings_for(&report, Detector::UncheckedEthTransferReturnOrExcessRefund);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].detail.contains("above price"));
+}
+
+#[test]
+fn callvalue_exact_payment_via_iszero_sub_clean() {
+    let code = build_contract(&[(SEL_A, "mint"), (SEL_B, "withdraw")], |a| {
+        body_prologue(a, "mint");
+        emit_callvalue_lt_price(a, 100);
+        a.jumpi("revert");
+        emit_refund_value(a, 100); // SUB(CALLVALUE, price)
+        a.op(0x15); // ISZERO => CALLVALUE == price
+        a.jumpi("ok");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("ok");
+        a.op(0x00);
+
+        body_prologue(a, "withdraw");
+        emit_nonpayable_guard(a, "np_ok_w");
+        emit_call_with_value(a, 0xdd, |a| {
+            a.push0();
+            a.op(0x54);
+        });
+        emit_check_call_status_valid(a, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn double_iszero_nonpayable_guard_clean() {
+    let code = build_contract(&[(SEL_A, "f")], |a| {
+        body_prologue(a, "f");
+        a.op(0x34); // CALLVALUE
+        a.op(0x15); // ISZERO
+        a.op(0x15); // ISZERO(ISZERO(CALLVALUE)) => CALLVALUE != 0
+        a.jumpi("revert"); // revert unless msg.value == 0
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn mixed_nonpayable_guards_with_reverting_fallback_clean() {
+    let code = build_contract(&[(SEL_A, "f"), (SEL_B, "g")], |a| {
+        body_prologue(a, "f");
+        emit_nonpayable_guard(a, "np_ok_f");
+        a.op(0x00);
+
+        body_prologue(a, "g");
+        a.op(0x34);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn excess_refund_gt_floor_guard_detected() {
+    let code = build_contract(&[(SEL_A, "buy")], |a| {
+        body_prologue(a, "buy");
+        a.push_u64(100);
+        a.op(0x34); // CALLVALUE
+        a.op(0x11); // GT => CALLVALUE > 100
+        a.op(0x15); // ISZERO => CALLVALUE <= 100
+        a.jumpi("revert"); // requires strict > 100 with no exact check/refund
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    let hits = findings_for(&report, Detector::UncheckedEthTransferReturnOrExcessRefund);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].detail.contains("above price"));
+}
+
+#[test]
+fn unchecked_call_inverted_iszero_jumpi_ok_detected() {
+    let code = build_contract(&[(SEL_A, "send")], |a| {
+        body_prologue(a, "send");
+        emit_call_with_value(a, 0xbb, |a| {
+            a.push1(1);
+        });
+        a.op(0x15); // ISZERO => failure flag
+        a.jumpi("ok"); // jump to success path on failure (inverted polarity)
+        a.push0();
+        a.push0();
+        a.op(0xfd); // reverts on success
+        a.label("ok");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, Detector::UncheckedEthTransferReturnOrExcessRefund).len(),
+        1
+    );
+}
+
+#[test]
+fn cbor_metadata_with_pattern_bytes_and_unreachable_data_clean() {
+    let mut code = build_contract(&[(SEL_A, "safe")], |a| {
+        body_prologue(a, "safe");
+        emit_nonpayable_guard(a, "np_ok");
+        a.op(0x00);
+    });
+    // Unreachable code bytes that resemble vulnerable guards/calls.
+    code.extend_from_slice(&[
+        0x60, 0x01, 0x47, 0x14, 0x15, 0x61, 0x00, 0x00, 0x57, 0x5f, 0x5f, 0xfd, 0x34, 0xf1,
+    ]);
+    // Valid solc CBOR metadata whose ipfs digest embeds 0x47, 0x34 and 0xf1.
+    let mut cbor = Vec::new();
+    cbor.push(0xa2);
+    cbor.extend_from_slice(&[0x64, b'i', b'p', b'f', b's']);
+    cbor.extend_from_slice(&[0x43, 0x47, 0x34, 0xf1]);
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c']);
+    cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x1a]);
+    let len = cbor.len() as u16;
+    code.extend_from_slice(&cbor);
+    code.extend_from_slice(&len.to_be_bytes());
+    let report = analyze_contract(&code);
+    assert_eq!(report.raw_len, code.len());
+    assert!(report.exec_len < report.raw_len);
+    assert_no_findings(&report);
 }
