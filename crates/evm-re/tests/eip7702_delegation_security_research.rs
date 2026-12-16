@@ -34,6 +34,25 @@ const EIP1967_ADMIN_SLOT: &str = "b53127684a568b3173ae13b9f8a6016e243e63b6e8ee11
 const EIP1822_PROXIABLE_SLOT: &str =
     "c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
 
+// Canonical ERC-4337 EntryPoint versions. v0.7 has four leading zero bytes, so solc
+// emits it as a 16-byte PUSH16 rather than PUSH20.
+const ENTRYPOINT_V06: [u8; 20] = [
+    0x5f, 0xf1, 0x37, 0xd4, 0xb0, 0xfd, 0xcd, 0x49, 0xdc, 0xa3, 0x0c, 0x7c, 0xf5, 0x7e, 0x57, 0x8a,
+    0x02, 0x6d, 0x27, 0x89,
+];
+const ENTRYPOINT_V07: [u8; 20] = [
+    0x00, 0x00, 0x00, 0x00, 0x71, 0x72, 0x7d, 0xe2, 0x2e, 0x5e, 0x9d, 0x8b, 0xaf, 0x0e, 0xda, 0xc6,
+    0xf3, 0x7d, 0xa0, 0x32,
+];
+const ENTRYPOINT_V08: [u8; 20] = [
+    0x43, 0x37, 0x08, 0x4d, 0x9e, 0x25, 0x5f, 0xf0, 0x70, 0x24, 0x61, 0xcf, 0x88, 0x95, 0xce, 0x9e,
+    0x3b, 0x5f, 0xf1, 0x08,
+];
+
+fn is_entrypoint_address(addr: &[u8; 20]) -> bool {
+    *addr == ENTRYPOINT_V06 || *addr == ENTRYPOINT_V07 || *addr == ENTRYPOINT_V08
+}
+
 // ---------------------------------------------------------------------------
 // EIP-7702 designation parser
 // ---------------------------------------------------------------------------
@@ -493,7 +512,10 @@ fn classify_slot(sym: &Sym) -> SlotClass {
         },
         Sym::BinOp { op, a, b } => {
             // ERC-7201 formula: `(keccak256(...) - 1) & ~0xff`.
-            if *op == "AND" && contains_keccak(a) && b.as_word().is_some_and(|w| w[31] == 0) {
+            let mask_like = |sym: &Sym| sym.as_word().is_some_and(|w| w[31] == 0);
+            if *op == "AND"
+                && ((contains_keccak(a) && mask_like(b)) || (contains_keccak(b) && mask_like(a)))
+            {
                 return SlotClass::Namespaced {
                     kind: "erc7201_namespaced",
                     slot: "computed_keccak_minus_one_masked".to_string(),
@@ -502,17 +524,22 @@ fn classify_slot(sym: &Sym) -> SlotClass {
             let left = classify_slot(a);
             let right = classify_slot(b);
             match (left, right) {
+                // Adding an offset to a namespaced base (e.g. ERC-7201 struct fields
+                // `base + 1`, `base + 2`) stays inside that namespace. Namespaced must win
+                // over a small constant offset to avoid false positives.
+                (SlotClass::Namespaced { kind, slot }, _)
+                | (_, SlotClass::Namespaced { kind, slot }) => SlotClass::Namespaced { kind, slot },
                 (SlotClass::LowSequential { slot }, _) | (_, SlotClass::LowSequential { slot }) => {
                     SlotClass::LowSequential { slot }
                 }
-                (SlotClass::Namespaced { kind, slot }, _)
-                | (_, SlotClass::Namespaced { kind, slot }) => SlotClass::Namespaced { kind, slot },
                 _ => SlotClass::Neutral,
             }
         }
         _ => SlotClass::Neutral,
     }
 }
+
+const MAX_TRACKED_SLOTS: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct AbsState {
@@ -522,9 +549,31 @@ struct AbsState {
     has_chainid: bool,
     saw_sload: bool,
     saw_sstore: bool,
+    loaded_slots: Vec<Sym>,
+    saw_same_slot_sload_sstore: bool,
 }
 
 impl AbsState {
+    fn note_sload_slot(&mut self, slot: &Sym) {
+        if self.loaded_slots.contains(slot) || self.loaded_slots.len() >= MAX_TRACKED_SLOTS {
+            return;
+        }
+        self.loaded_slots.push(slot.clone());
+    }
+
+    fn replay_protected(&self) -> bool {
+        self.has_chainid && self.saw_sload && self.saw_sstore && self.saw_same_slot_sload_sstore
+    }
+
+    fn replay_gap_reason(&self) -> String {
+        match (self.has_chainid, self.saw_same_slot_sload_sstore) {
+            (false, false) => "lacks CHAINID cross-chain replay protection and same-slot nonce SLOAD+SSTORE same-chain replay protection".to_string(),
+            (false, true) => "lacks CHAINID cross-chain replay protection".to_string(),
+            (true, false) => "lacks same-slot nonce SLOAD+SSTORE same-chain replay protection".to_string(),
+            (true, true) => "has replay protection".to_string(),
+        }
+    }
+
     fn mem_get(&self, key: u64) -> Option<&Sym> {
         self.mem
             .binary_search_by_key(&key, |(k, _)| *k)
@@ -676,7 +725,9 @@ fn apply_eq_facts(a: &Sym, b: &Sym, equal: bool, facts: &mut u16) {
             }
             true
         }
-        (Sym::Caller, other) | (other, Sym::Caller) if const_address(other).is_some() => {
+        (Sym::Caller, other) | (other, Sym::Caller)
+            if const_address(other).is_some_and(|addr| is_entrypoint_address(&addr)) =>
+        {
             if equal {
                 *facts |= FACT_ENTRYPOINT;
                 *facts &= !FACT_ENTRYPOINT_NEG;
@@ -921,11 +972,13 @@ impl<'a> Explorer<'a> {
             0x20 => {
                 let off = pop(st);
                 let size = pop(st);
-                if off.as_u64() == Some(0)
-                    && size.as_u64() == Some(0x40)
-                    && let (Some(key), Some(base)) =
-                        (st.mem_get(0).cloned(), st.mem_get(0x20).cloned())
-                {
+                if off.as_u64() == Some(0) && size.as_u64() == Some(0x40) {
+                    // EVM memory is zero-initialized: an unwritten key/base word is 0.
+                    let key = st.mem_get(0).cloned().unwrap_or_else(|| Sym::const_u64(0));
+                    let base = st
+                        .mem_get(0x20)
+                        .cloned()
+                        .unwrap_or_else(|| Sym::const_u64(0));
                     push(
                         st,
                         Sym::MapSlot {
@@ -946,12 +999,16 @@ impl<'a> Explorer<'a> {
             0x54 => {
                 let slot = pop(st);
                 st.saw_sload = true;
+                st.note_sload_slot(&slot);
                 push(st, Sym::SLoad(Box::new(slot)));
             }
             0x55 => {
                 let slot = pop(st);
                 let _value = pop(st);
                 st.saw_sstore = true;
+                if st.loaded_slots.contains(&slot) {
+                    st.saw_same_slot_sload_sstore = true;
+                }
                 self.record_storage_findings(insn.pc, &slot, st);
             }
             // Binary arithmetic / comparisons
@@ -1127,6 +1184,16 @@ impl<'a> Explorer<'a> {
                     pc,
                     detail.to_string(),
                 );
+            } else if !self_call && sig_auth && !st.replay_protected() {
+                self.record(
+                    "FrontrunnableEoaInitialize",
+                    Severity::Critical,
+                    pc,
+                    format!(
+                        "signature-authenticated initialize {}",
+                        st.replay_gap_reason()
+                    ),
+                );
             }
         }
     }
@@ -1137,26 +1204,25 @@ impl<'a> Explorer<'a> {
         }
         let self_call = st.facts & FACT_SELF_CALL != 0;
         let entrypoint = st.facts & FACT_ENTRYPOINT != 0;
-        let sig_auth =
-            st.facts & FACT_SIG_AUTH != 0 && st.has_chainid && st.saw_sstore && st.saw_sload;
+        let sig_auth = st.facts & FACT_SIG_AUTH != 0 && st.replay_protected();
         if !(self_call || entrypoint || sig_auth) {
             let detail = if st.facts & FACT_TX_ORIGIN_GUARD != 0 {
                 "execution forwards call guarded by tx.origin instead of msg.sender/EntryPoint/signature"
+                    .to_string()
             } else if st.facts & FACT_SELF_CALL_NEG != 0 {
-                "execution forwards call behind inverted CALLER==ADDRESS guard polarity"
-            } else if st.facts & FACT_SIG_AUTH != 0
-                && !(st.has_chainid && st.saw_sstore && st.saw_sload)
-            {
-                "signature-authenticated execution lacks nonce storage update and/or CHAINID replay protection"
+                "execution forwards call behind inverted CALLER==ADDRESS guard polarity".to_string()
+            } else if st.facts & FACT_ENTRYPOINT_NEG != 0 {
+                "execution forwards call behind inverted EntryPoint caller guard polarity"
+                    .to_string()
+            } else if st.facts & FACT_SIG_AUTH != 0 && !st.replay_protected() {
+                format!(
+                    "signature-authenticated execution {}",
+                    st.replay_gap_reason()
+                )
             } else {
-                "execution forwards CALL/DELEGATECALL without CALLER==ADDRESS, EntryPoint, or nonce+CHAINID ecrecover==ADDRESS auth"
+                "execution forwards CALL/DELEGATECALL without CALLER==ADDRESS, EntryPoint, or nonce+CHAINID ecrecover==ADDRESS auth".to_string()
             };
-            self.record(
-                "MissingSelfCallOrSigAuth",
-                Severity::Critical,
-                pc,
-                detail.to_string(),
-            );
+            self.record("MissingSelfCallOrSigAuth", Severity::Critical, pc, detail);
         }
     }
 }
@@ -1210,6 +1276,13 @@ impl Asm {
         self.raw(&address);
     }
 
+    fn push_entrypoint_v07(&mut self) {
+        // Four leading zero bytes are omitted by solc: PUSH16 of the trailing 16 bytes.
+        assert_eq!(&ENTRYPOINT_V07[..4], &[0, 0, 0, 0]);
+        self.op(0x6f); // PUSH16
+        self.raw(&ENTRYPOINT_V07[4..]);
+    }
+
     fn push_word(&mut self, word: [u8; 32]) {
         self.op(0x7f);
         self.raw(&word);
@@ -1248,6 +1321,27 @@ impl Asm {
         self.op(0x57); // JUMPI
     }
 
+    fn emit_self_call_guard_reversed(&mut self, revert_label: &str) {
+        self.op(0x30); // ADDRESS
+        self.op(0x33); // CALLER
+        self.op(0x14); // EQ
+        self.op(0x15); // ISZERO
+        self.push_label(revert_label);
+        self.op(0x57); // JUMPI
+    }
+
+    fn emit_self_call_guard_jump_if_ok(&mut self, ok_label: &str) {
+        self.op(0x33); // CALLER
+        self.op(0x30); // ADDRESS
+        self.op(0x14); // EQ
+        self.push_label(ok_label);
+        self.op(0x57); // JUMPI(ok)
+        self.op(0x5f);
+        self.op(0x5f);
+        self.op(0xfd); // REVERT
+        self.label(ok_label);
+    }
+
     fn emit_inverted_self_call_guard(&mut self, revert_label: &str) {
         self.op(0x33);
         self.op(0x30);
@@ -1274,6 +1368,44 @@ impl Asm {
         self.op(0x57);
     }
 
+    fn emit_entrypoint_guard_reversed(&mut self, entrypoint: [u8; 20], revert_label: &str) {
+        self.push_address(entrypoint);
+        self.op(0x33); // CALLER
+        self.op(0x14);
+        self.op(0x15);
+        self.push_label(revert_label);
+        self.op(0x57);
+    }
+
+    fn emit_entrypoint_guard_v07_push16(&mut self, revert_label: &str) {
+        self.op(0x33); // CALLER
+        self.push_entrypoint_v07();
+        self.op(0x14);
+        self.op(0x15);
+        self.push_label(revert_label);
+        self.op(0x57);
+    }
+
+    fn emit_entrypoint_guard_jump_if_ok(&mut self, entrypoint: [u8; 20], ok_label: &str) {
+        self.op(0x33); // CALLER
+        self.push_address(entrypoint);
+        self.op(0x14); // EQ
+        self.push_label(ok_label);
+        self.op(0x57); // JUMPI(ok)
+        self.op(0x5f);
+        self.op(0x5f);
+        self.op(0xfd); // REVERT
+        self.label(ok_label);
+    }
+
+    fn emit_inverted_entrypoint_guard(&mut self, entrypoint: [u8; 20], revert_label: &str) {
+        self.op(0x33); // CALLER
+        self.push_address(entrypoint);
+        self.op(0x14); // EQ
+        self.push_label(revert_label);
+        self.op(0x57); // JUMPI(revert)
+    }
+
     fn emit_ecrecover_guard(&mut self, revert_label: &str) {
         // staticcall(gas, 0x01, 0, 0x80, 0, 0x20); require(ecrecover(...) == address(this))
         self.push_u8(0x20);
@@ -1291,6 +1423,37 @@ impl Asm {
         self.op(0x15); // ISZERO
         self.push_label(revert_label);
         self.op(0x57); // JUMPI
+    }
+
+    fn emit_ecrecover_guard_inverted(&mut self, revert_label: &str) {
+        self.push_u8(0x20);
+        self.push_u8(0x00);
+        self.push_u8(0x80);
+        self.push_u8(0x00);
+        self.push_u8(0x01);
+        self.push_u16(0xffff);
+        self.op(0xfa);
+        self.op(0x50);
+        self.push_u8(0x00);
+        self.op(0x51);
+        self.op(0x30);
+        self.op(0x14);
+        self.push_label(revert_label);
+        self.op(0x57);
+    }
+
+    fn emit_chainid_and_nonce_sload(&mut self, nonce_slot: [u8; 32]) {
+        self.op(0x46); // CHAINID
+        self.op(0x50); // POP
+        self.push_word(nonce_slot);
+        self.op(0x54); // SLOAD nonce
+        self.op(0x50); // POP
+    }
+
+    fn emit_nonce_sstore(&mut self, nonce_slot: [u8; 32]) {
+        self.push_u8(0x01);
+        self.push_word(nonce_slot);
+        self.op(0x55); // SSTORE nonce
     }
 
     fn emit_nonpayable_guard(&mut self, ok_label: &str, revert_label: &str) {
@@ -1312,6 +1475,17 @@ impl Asm {
         self.push_address(target);
         self.push_u16(0xffff);
         self.op(0xf1); // CALL
+        self.op(0x50);
+    }
+
+    fn emit_staticcall_to_constant(&mut self, target: [u8; 20]) {
+        self.push_u8(0x20); // retSize
+        self.push_u8(0x00); // retOffset
+        self.push_u8(0x00); // argsSize
+        self.push_u8(0x00); // argsOffset
+        self.push_address(target);
+        self.push_u16(0xffff);
+        self.op(0xfa); // STATICCALL
         self.op(0x50);
     }
 
@@ -1377,7 +1551,7 @@ fn has_detector(report: &SecurityReport, detector: &str) -> bool {
 }
 
 fn sample_entrypoint() -> [u8; 20] {
-    [0x42; 20]
+    ENTRYPOINT_V06
 }
 
 fn sample_target() -> [u8; 20] {
@@ -1410,15 +1584,20 @@ fn entrypoint_ecrecover_smart_eoa() -> Vec<u8> {
     asm.label("execute");
     asm.emit_nonpayable_guard("body", "revert");
     asm.label("body");
-    asm.op(0x46); // CHAINID
-    asm.op(0x50); // POP
-    asm.push_word(nonce_slot);
-    asm.op(0x54); // SLOAD nonce
-    asm.op(0x50); // POP
+    asm.emit_chainid_and_nonce_sload(nonce_slot);
     asm.emit_ecrecover_guard("revert");
-    asm.push_u8(0x01);
-    asm.push_word(nonce_slot);
-    asm.op(0x55); // SSTORE nonce++ (namespaced)
+    asm.emit_nonce_sstore(nonce_slot);
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    asm.finish()
+}
+
+fn execute_with_guard(guard: impl FnOnce(&mut Asm)) -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    guard(&mut asm);
     asm.emit_call_to_constant(sample_target());
     asm.op(0x00);
     asm.emit_revert_block("revert");
@@ -1805,11 +1984,14 @@ fn initialize_guarded_by_self_call_is_clean() {
 
 #[test]
 fn initialize_guarded_by_ecrecover_address_is_clean() {
+    let nonce_slot = erc7201_slot("evm-atlas.research.init_nonce");
     let namespaced = erc7201_slot("evm-atlas.research.owner");
     let mut asm = Asm::new();
     asm.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
     asm.label("initialize");
+    asm.emit_chainid_and_nonce_sload(nonce_slot);
     asm.emit_ecrecover_guard("revert");
+    asm.emit_nonce_sstore(nonce_slot);
     asm.push_u8(0x01);
     asm.push_word(namespaced);
     asm.op(0x55);
@@ -2198,4 +2380,483 @@ fn adversarial_24kib_branch_bomb_is_bounded() {
         "24 KiB branch bomb took too long: {elapsed:?}"
     );
     assert!(report.exploration_truncated || report.states_explored > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: red-team precision hardening regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tstore_low_transient_slot_does_not_flag_storage_collision() {
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.emit_self_call_guard("revert");
+    asm.push_u8(0x2a);
+    asm.op(0x5f);
+    asm.op(0x5d); // TSTORE(0, 0x2a): ERC-1153 guard, transient storage
+    asm.op(0x5f);
+    asm.op(0x5c); // TLOAD(0)
+    asm.op(0x50);
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.classification.smart_eoa_delegate);
+    assert!(
+        report.findings.is_empty(),
+        "TSTORE(0) must not be treated as persistent delegation storage: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn struct_field_add_erc7201_base_plus_offset_is_namespaced() {
+    let base = erc7201_slot("evm-atlas.research.struct_fields");
+    let symbolic_add = Sym::BinOp {
+        op: "ADD",
+        a: Box::new(Sym::Const(base)),
+        b: Box::new(Sym::const_u64(1)),
+    };
+    assert!(matches!(
+        classify_slot(&symbolic_add),
+        SlotClass::Namespaced { .. }
+    ));
+
+    for calldata_offset in [false, true] {
+        let mut asm = Asm::new();
+        asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+        asm.label("execute");
+        asm.emit_self_call_guard("revert");
+        asm.push_u8(0x2a);
+        asm.push_word(base);
+        if calldata_offset {
+            asm.op(0x5f);
+            asm.op(0x35); // calldataload(0)
+        } else {
+            asm.push_u8(0x02);
+        }
+        asm.op(0x01); // ADD
+        asm.op(0x55); // SSTORE(base + offset)
+        asm.emit_call_to_constant(sample_target());
+        asm.op(0x00);
+        asm.emit_revert_block("revert");
+        let report = analyze_security(&asm.finish());
+        assert!(
+            report.findings.is_empty(),
+            "unexpected (calldata_offset={calldata_offset}): {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn mapping_with_zero_base_slot_flags_storage_collision() {
+    for explicit_zero_base in [false, true] {
+        let mut asm = Asm::new();
+        asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+        asm.label("execute");
+        asm.emit_self_call_guard("revert");
+        asm.push_u8(0x01); // value
+        asm.op(0x5f);
+        asm.op(0x35); // key = calldataload(0)
+        asm.op(0x5f);
+        asm.op(0x52); // mstore(0, key)
+        if explicit_zero_base {
+            asm.op(0x5f); // value 0
+            asm.push_u8(0x20);
+            asm.op(0x52); // mstore(0x20, 0)
+        }
+        asm.push_u8(0x40);
+        asm.op(0x5f);
+        asm.op(0x20); // keccak256(0, 0x40) == mapping(key, base=0)
+        asm.op(0x55);
+        asm.op(0x00);
+        asm.emit_revert_block("revert");
+        let report = analyze_security(&asm.finish());
+        assert_eq!(
+            detector_names(&report),
+            vec!["UnnamespacedDelegationStorageCollision"],
+            "explicit_zero_base={explicit_zero_base}"
+        );
+        assert!(
+            report.findings[0].detail.contains("mapping(base=0x0)"),
+            "unexpected detail: {}",
+            report.findings[0].detail
+        );
+    }
+}
+
+#[test]
+fn entrypoint_v07_push16_guard_is_recognized() {
+    let raw = execute_with_guard(|asm| asm.emit_entrypoint_guard_v07_push16("revert"));
+    let report = analyze_security(&raw);
+    assert!(
+        report.findings.is_empty(),
+        "PUSH16 EntryPoint v0.7 guard must be recognized: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn entrypoint_v06_v08_and_operand_symmetry_are_recognized() {
+    let raw_v06 = execute_with_guard(|asm| asm.emit_entrypoint_guard(ENTRYPOINT_V06, "revert"));
+    assert!(
+        analyze_security(&raw_v06).findings.is_empty(),
+        "v0.6 EntryPoint guard should be accepted"
+    );
+    let raw_v08_reversed =
+        execute_with_guard(|asm| asm.emit_entrypoint_guard_reversed(ENTRYPOINT_V08, "revert"));
+    assert!(
+        analyze_security(&raw_v08_reversed).findings.is_empty(),
+        "v0.8 reversed operand guard should be accepted"
+    );
+    let raw_jump_ok =
+        execute_with_guard(|asm| asm.emit_entrypoint_guard_jump_if_ok(ENTRYPOINT_V06, "ok"));
+    assert!(
+        analyze_security(&raw_jump_ok).findings.is_empty(),
+        "EntryPoint equality jump-if-ok polarity should be accepted"
+    );
+}
+
+#[test]
+fn non_entrypoint_constant_caller_guard_is_flagged() {
+    let raw = execute_with_guard(|asm| asm.emit_entrypoint_guard([0x42; 20], "revert"));
+    let report = analyze_security(&raw);
+    assert!(
+        has_detector(&report, "MissingSelfCallOrSigAuth"),
+        "arbitrary constant caller must not be treated as ERC-4337 EntryPoint: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn inverted_entrypoint_polarity_is_flagged() {
+    let raw =
+        execute_with_guard(|asm| asm.emit_inverted_entrypoint_guard(ENTRYPOINT_V06, "revert"));
+    let report = analyze_security(&raw);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "MissingSelfCallOrSigAuth")
+        .expect("missing auth finding");
+    assert!(finding.detail.contains("EntryPoint"));
+}
+
+#[test]
+fn self_call_guard_operand_order_and_jump_if_ok_polarity_are_clean() {
+    let raw_reversed = execute_with_guard(|asm| asm.emit_self_call_guard_reversed("revert"));
+    assert!(
+        analyze_security(&raw_reversed).findings.is_empty(),
+        "ADDRESS; CALLER; EQ guard should be accepted"
+    );
+    let raw_jump_ok = execute_with_guard(|asm| asm.emit_self_call_guard_jump_if_ok("ok"));
+    assert!(
+        analyze_security(&raw_jump_ok).findings.is_empty(),
+        "CALLER==ADDRESS jump-if-ok polarity should be accepted"
+    );
+}
+
+#[test]
+fn initialize_guard_after_sstore_is_flagged() {
+    let namespaced = erc7201_slot("evm-atlas.research.late_guard");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
+    asm.label("initialize");
+    asm.push_u8(0x01);
+    asm.push_word(namespaced);
+    asm.op(0x55); // SSTORE happens before the guard
+    asm.emit_self_call_guard("revert");
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    assert!(
+        has_detector(&report, "FrontrunnableEoaInitialize"),
+        "non-dominating guard after SSTORE must not count: {:?}",
+        report.findings
+    );
+    assert!(!has_detector(
+        &report,
+        "UnnamespacedDelegationStorageCollision"
+    ));
+}
+
+#[test]
+fn execute_guard_after_call_is_flagged() {
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.emit_call_to_constant(sample_target()); // CALL happens before the guard
+    asm.emit_self_call_guard("revert");
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    assert!(
+        has_detector(&report, "MissingSelfCallOrSigAuth"),
+        "non-dominating guard after CALL must not count: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn origin_address_guard_reversed_operands_is_flagged() {
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.op(0x30); // ADDRESS
+    asm.op(0x32); // ORIGIN
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "MissingSelfCallOrSigAuth")
+        .expect("missing auth finding");
+    assert!(finding.detail.contains("tx.origin"));
+}
+
+#[test]
+fn initialize_ecrecover_without_chainid_is_flagged() {
+    let nonce_slot = erc7201_slot("evm-atlas.research.init_nonce_no_chain");
+    let namespaced = erc7201_slot("evm-atlas.research.owner_no_chain");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
+    asm.label("initialize");
+    asm.push_word(nonce_slot);
+    asm.op(0x54); // SLOAD nonce (no CHAINID)
+    asm.op(0x50);
+    asm.emit_ecrecover_guard("revert");
+    asm.emit_nonce_sstore(nonce_slot);
+    asm.push_u8(0x01);
+    asm.push_word(namespaced);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "FrontrunnableEoaInitialize" && f.detail.contains("CHAINID"))
+        .expect("initialize missing CHAINID finding");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn initialize_ecrecover_without_nonce_update_is_flagged() {
+    let namespaced = erc7201_slot("evm-atlas.research.owner_no_nonce");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
+    asm.label("initialize");
+    asm.op(0x46); // CHAINID
+    asm.op(0x50);
+    asm.emit_ecrecover_guard("revert");
+    asm.push_u8(0x01);
+    asm.push_word(namespaced);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "FrontrunnableEoaInitialize" && f.detail.contains("nonce"))
+        .expect("initialize missing nonce finding");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn initialize_ecrecover_inverted_polarity_is_flagged() {
+    let nonce_slot = erc7201_slot("evm-atlas.research.init_nonce_inverted");
+    let namespaced = erc7201_slot("evm-atlas.research.owner_inverted");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
+    asm.label("initialize");
+    asm.emit_chainid_and_nonce_sload(nonce_slot);
+    asm.emit_ecrecover_guard_inverted("revert");
+    asm.emit_nonce_sstore(nonce_slot);
+    asm.push_u8(0x01);
+    asm.push_word(namespaced);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    assert!(has_detector(&report, "FrontrunnableEoaInitialize"));
+}
+
+#[test]
+fn execute_ecrecover_with_different_slot_nonce_store_is_flagged() {
+    let read_slot = erc7201_slot("evm-atlas.research.nonce_read");
+    let write_slot = erc7201_slot("evm-atlas.research.nonce_write");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.op(0x46); // CHAINID
+    asm.op(0x50);
+    asm.push_word(read_slot);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.emit_ecrecover_guard("revert");
+    asm.push_u8(0x01);
+    asm.push_word(write_slot);
+    asm.op(0x55);
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "MissingSelfCallOrSigAuth")
+        .expect("missing auth finding");
+    assert!(finding.detail.contains("nonce"));
+}
+
+#[test]
+fn execute_ecrecover_with_transient_nonce_is_flagged() {
+    let nonce_slot = erc7201_slot("evm-atlas.research.transient_nonce");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.op(0x46); // CHAINID
+    asm.op(0x50);
+    asm.push_word(nonce_slot);
+    asm.op(0x5c); // TLOAD nonce
+    asm.op(0x50);
+    asm.emit_ecrecover_guard("revert");
+    asm.push_u8(0x01);
+    asm.push_word(nonce_slot);
+    asm.op(0x5d); // TSTORE nonce
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "MissingSelfCallOrSigAuth")
+        .expect("missing auth finding");
+    assert!(finding.detail.contains("nonce"));
+}
+
+#[test]
+fn execute_ecrecover_inverted_polarity_is_flagged() {
+    let nonce_slot = erc7201_slot("evm-atlas.research.nonce_exec_inverted");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.emit_chainid_and_nonce_sload(nonce_slot);
+    asm.emit_ecrecover_guard_inverted("revert");
+    asm.emit_nonce_sstore(nonce_slot);
+    asm.emit_call_to_constant(sample_target());
+    asm.op(0x00);
+    asm.emit_revert_block("revert");
+    let report = analyze_security(&asm.finish());
+    assert!(has_detector(&report, "MissingSelfCallOrSigAuth"));
+}
+
+#[test]
+fn is_valid_signature_staticcall_to_immutable_helper_is_clean() {
+    let helper = [0x77; 20];
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_IS_VALID_SIGNATURE, "isValidSignature")]);
+    asm.label("isValidSignature");
+    asm.emit_staticcall_to_constant(helper);
+    asm.op(0x00);
+    let report = analyze_security(&asm.finish());
+    assert!(report.classification.erc1271_signature);
+    assert!(
+        report.findings.is_empty(),
+        "STATICCALL in isValidSignature must not be flagged: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn designation_rejects_ef0101_and_ef0001_eofv1() {
+    let mut ef0101 = vec![0xef, 0x01, 0x01];
+    ef0101.extend_from_slice(&[0x11; 20]);
+    assert_eq!(parse_designation(&ef0101).kind, DesignationKind::None);
+    let mut ef0001 = vec![0xef, 0x00, 0x01];
+    ef0001.extend_from_slice(&[0x11; 20]);
+    assert_eq!(parse_designation(&ef0001).kind, DesignationKind::None);
+    let mut active = vec![0xef, 0x01, 0x00];
+    active.extend_from_slice(&[0x22; 20]);
+    let report = parse_designation(&active);
+    assert_eq!(report.kind, DesignationKind::Active);
+    assert_eq!(report.byte_len, 23);
+}
+
+#[test]
+fn unreachable_data_section_with_vulnerable_bytes_does_not_flag() {
+    let namespaced = erc7201_slot("evm-atlas.research.unreachable_data");
+    let mut asm = Asm::new();
+    asm.dispatcher(&[(SEL_EXECUTE, "execute")]);
+    asm.label("execute");
+    asm.emit_self_call_guard("revert");
+    asm.push_u8(0x2a);
+    asm.push_word(namespaced);
+    asm.op(0x55);
+    asm.op(0x00); // STOP: all following bytes are unreachable data
+    asm.emit_revert_block("revert");
+    let mut raw = asm.finish();
+
+    let mut fake = Asm::new();
+    fake.dispatcher(&[(SEL_INITIALIZE_ADDRESS, "initialize")]);
+    fake.label("initialize");
+    fake.push_u8(0x01);
+    fake.push_u8(0x00);
+    fake.op(0x55);
+    fake.op(0x00);
+    raw.extend_from_slice(&fake.finish());
+
+    let report = analyze_security(&raw);
+    assert!(report.classification.smart_eoa_delegate);
+    assert!(report.classification.batch_executor);
+    assert!(!report.classification.has_initialize);
+    assert!(
+        report.findings.is_empty(),
+        "unreachable data section bytes must not trigger findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn cbor_metadata_with_fake_vulnerable_bytes_does_not_flag() {
+    let mut raw = erc7201_self_call_smart_eoa();
+    let fake = {
+        let mut bytes = vec![0x63];
+        bytes.extend_from_slice(&SEL_INITIALIZE_ADDRESS);
+        bytes.extend_from_slice(&[
+            0x14, 0x61, 0x00, 0x20, 0x57, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+        ]);
+        bytes
+    };
+    let mut payload = [0u8; 34];
+    payload[..fake.len()].copy_from_slice(&fake);
+
+    let mut cbor = Vec::new();
+    cbor.push(0xa2); // map(2)
+    cbor.extend_from_slice(&[0x64, b'i', b'p', b'f', b's']);
+    cbor.extend_from_slice(&[0x58, 0x22]); // byte string(34)
+    cbor.extend_from_slice(&payload);
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c']);
+    cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x14]);
+    let len = u16::try_from(cbor.len()).expect("metadata fits u16");
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&len.to_be_bytes());
+
+    let (analysis, _, _) = evm_re::analyze_bytecode(&raw);
+    assert!(analysis.metadata.is_some(), "metadata should be stripped");
+    let report = analyze_security(&raw);
+    assert!(
+        report.findings.is_empty(),
+        "CBOR metadata bytes must not trigger findings: {:?}",
+        report.findings
+    );
 }
