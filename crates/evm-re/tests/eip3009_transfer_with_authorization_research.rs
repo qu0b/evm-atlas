@@ -144,6 +144,7 @@ const SELECTOR_CANCEL: [u8; 4] = [0x5a, 0x04, 0x9a, 0x70];
 const SELECTOR_AUTH_STATE: [u8; 4] = [0xe9, 0x4a, 0x01, 0x02];
 const SELECTOR_TRANSFER_BYTES: [u8; 4] = [0xcf, 0x09, 0x29, 0x95];
 const SELECTOR_RECEIVE_BYTES: [u8; 4] = [0x88, 0xb7, 0xab, 0x63];
+const MAGIC_1271_SELECTOR: [u8; 4] = [0x16, 0x26, 0xba, 0x7e];
 
 // 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 const SECP256K1_HALF_ORDER: Word = [
@@ -181,6 +182,7 @@ fn protocol_constants() -> &'static ProtocolConstants {
             event_used,
             event_canceled,
             SECP256K1_HALF_ORDER,
+            magic_1271_word(),
             [0u8; 32],
             [0xffu8; 32],
             addr_mask_word(),
@@ -226,6 +228,16 @@ fn word_from_hex(hex_str: &str) -> Word {
     let mut w = [0u8; 32];
     w.copy_from_slice(&decoded);
     w
+}
+
+fn magic_1271_word() -> Word {
+    let mut w = [0u8; 32];
+    w[..4].copy_from_slice(&MAGIC_1271_SELECTOR);
+    w
+}
+
+fn word_has_magic_1271(w: &Word) -> bool {
+    w[..4] == MAGIC_1271_SELECTOR || w[28..] == MAGIC_1271_SELECTOR
 }
 
 fn word_to_u64(w: &Word) -> Option<u64> {
@@ -395,6 +407,7 @@ enum Expr {
     TLoad(Box<Expr>),
     MLoad(Box<Expr>),
     Recovered,
+    Eip1271Return,
     CallSuccess,
     Keccak(Vec<Expr>),
     KeccakRaw {
@@ -707,6 +720,10 @@ fn is_recovered(expr: &Expr) -> bool {
     matches!(expr, Expr::Recovered)
 }
 
+fn is_eip1271_return(expr: &Expr) -> bool {
+    matches!(expr, Expr::Eip1271Return)
+}
+
 fn is_zero_expr(expr: &Expr) -> bool {
     expr_is_zero(expr)
 }
@@ -750,6 +767,9 @@ fn facts_have_recovered_nonzero(facts: &BTreeSet<Atom>) -> bool {
                 || (is_recovered(&a.rhs) && is_zero_expr(&a.lhs))
         }
         AtomKind::Gt => is_recovered(&a.lhs) && is_zero_expr(&a.rhs),
+        AtomKind::Ge => {
+            is_recovered(&a.lhs) && matches!(as_const(&a.rhs), Some(w) if !word_is_zero(w))
+        }
         AtomKind::Lt => is_zero_expr(&a.lhs) && is_recovered(&a.rhs),
         _ => false,
     })
@@ -771,23 +791,35 @@ fn is_half_plus_one_word(w: &Word) -> bool {
     *w == word_add(&SECP256K1_HALF_ORDER, &word_from_u64(1))
 }
 
-fn facts_have_low_s_bound(facts: &BTreeSet<Atom>) -> bool {
-    facts.iter().any(|a| match a.kind {
-        AtomKind::Le => {
-            matches!(as_const(&a.rhs), Some(w) if is_half_order_word(w))
+fn facts_have_low_s_bound(facts: &BTreeSet<Atom>, s_offset: u64) -> bool {
+    facts.iter().any(|a| {
+        let lhs_is_s = is_calldata_offset(&a.lhs, s_offset);
+        let rhs_is_s = is_calldata_offset(&a.rhs, s_offset);
+        let rhs_half = matches!(as_const(&a.rhs), Some(w) if is_half_order_word(w));
+        let rhs_half_plus_one = matches!(as_const(&a.rhs), Some(w) if is_half_plus_one_word(w));
+        let lhs_half = matches!(as_const(&a.lhs), Some(w) if is_half_order_word(w));
+        let lhs_half_plus_one = matches!(as_const(&a.lhs), Some(w) if is_half_plus_one_word(w));
+        match a.kind {
+            // s <= HALF
+            AtomKind::Le => lhs_is_s && rhs_half,
+            // s < HALF or s < HALF + 1
+            AtomKind::Lt => lhs_is_s && (rhs_half || rhs_half_plus_one),
+            // HALF >= s
+            AtomKind::Ge => rhs_is_s && lhs_half,
+            // HALF > s or HALF + 1 > s
+            AtomKind::Gt => rhs_is_s && (lhs_half || lhs_half_plus_one),
+            AtomKind::Eq | AtomKind::Neq => false,
         }
-        AtomKind::Lt => {
-            matches!(as_const(&a.rhs), Some(w) if is_half_order_word(w))
-                || matches!(as_const(&a.rhs), Some(w) if is_half_plus_one_word(w))
-        }
-        AtomKind::Ge => {
-            matches!(as_const(&a.lhs), Some(w) if is_half_order_word(w))
-        }
-        AtomKind::Gt => {
-            matches!(as_const(&a.lhs), Some(w) if is_half_order_word(w))
-                || matches!(as_const(&a.lhs), Some(w) if is_half_plus_one_word(w))
-        }
-        AtomKind::Eq | AtomKind::Neq => false,
+    })
+}
+
+fn facts_have_1271_magic(facts: &BTreeSet<Atom>) -> bool {
+    facts.iter().any(|a| {
+        a.kind == AtomKind::Eq
+            && ((is_eip1271_return(&a.lhs)
+                && matches!(as_const(&a.rhs), Some(w) if word_has_magic_1271(w)))
+                || (is_eip1271_return(&a.rhs)
+                    && matches!(as_const(&a.lhs), Some(w) if word_has_magic_1271(w))))
     })
 }
 
@@ -810,11 +842,36 @@ fn expr_mentions_calldata(expr: &Expr, off: u64) -> bool {
     }
 }
 
+fn contains_inner_keccak_mentioning(expr: &Expr, off: u64) -> bool {
+    match expr {
+        Expr::Keccak(words) => words.iter().any(|w| expr_mentions_calldata(w, off)),
+        Expr::Unary { arg, .. } => contains_inner_keccak_mentioning(arg, off),
+        Expr::Bin { lhs, rhs, .. } => {
+            contains_inner_keccak_mentioning(lhs, off) || contains_inner_keccak_mentioning(rhs, off)
+        }
+        _ => false,
+    }
+}
+
 fn is_nonce_mapping_slot(slot: &Expr, authorizer_off: u64, nonce_off: u64) -> bool {
-    if !matches!(slot, Expr::Keccak(_)) {
+    let Expr::Keccak(outer_words) = slot else {
+        return false;
+    };
+    if outer_words.len() != 2 {
         return false;
     }
-    expr_mentions_calldata(slot, authorizer_off) && expr_mentions_calldata(slot, nonce_off)
+    // Outer mapping hash key word must mention the nonce directly (not only inside
+    // the nested mapping hash), and one outer word must be a nested Keccak whose
+    // key words mention the authorizer. Both Solidity's
+    // keccak(nonce || keccak(authorizer || slot)) and Vyper's
+    // keccak(keccak(slot || authorizer) || nonce) satisfy this shape.
+    let has_outer_nonce = outer_words
+        .iter()
+        .any(|w| !matches!(w, Expr::Keccak(_)) && expr_mentions_calldata(w, nonce_off));
+    let has_inner_authorizer = outer_words
+        .iter()
+        .any(|w| contains_inner_keccak_mentioning(w, authorizer_off));
+    has_outer_nonce && has_inner_authorizer
 }
 
 fn is_provably_nonzero(expr: &Expr) -> bool {
@@ -979,6 +1036,65 @@ impl FunctionCtx {
     }
 }
 
+fn expr_contains_chainid(expr: &Expr) -> bool {
+    match expr {
+        Expr::ChainId => true,
+        Expr::CallDataLoadDyn(inner)
+        | Expr::SLoad(inner)
+        | Expr::TLoad(inner)
+        | Expr::MLoad(inner)
+        | Expr::Unary { arg: inner, .. } => expr_contains_chainid(inner),
+        Expr::Keccak(words) => words.iter().any(expr_contains_chainid),
+        Expr::KeccakRaw { offset, size } => {
+            expr_contains_chainid(offset) || expr_contains_chainid(size)
+        }
+        Expr::Bin { lhs, rhs, .. } => expr_contains_chainid(lhs) || expr_contains_chainid(rhs),
+        _ => false,
+    }
+}
+
+fn expr_contains_address(expr: &Expr) -> bool {
+    match expr {
+        Expr::Address => true,
+        Expr::CallDataLoadDyn(inner)
+        | Expr::SLoad(inner)
+        | Expr::TLoad(inner)
+        | Expr::MLoad(inner)
+        | Expr::Unary { arg: inner, .. } => expr_contains_address(inner),
+        Expr::Keccak(words) => words.iter().any(expr_contains_address),
+        Expr::KeccakRaw { offset, size } => {
+            expr_contains_address(offset) || expr_contains_address(size)
+        }
+        Expr::Bin { lhs, rhs, .. } => expr_contains_address(lhs) || expr_contains_address(rhs),
+        _ => false,
+    }
+}
+
+fn expr_is_domain_candidate(expr: &Expr, ctx: FunctionCtx) -> bool {
+    match expr {
+        Expr::Const(w) => {
+            !ctx.is_excluded_push32(w) && !word_is_zero(w) && word_to_u64(w).is_none()
+        }
+        Expr::SLoad(inner) => as_const(inner).is_some(),
+        Expr::CallDataLoadDyn(inner)
+        | Expr::TLoad(inner)
+        | Expr::MLoad(inner)
+        | Expr::Unary { arg: inner, .. } => expr_is_domain_candidate(inner, ctx),
+        Expr::Keccak(words) => words.iter().any(|w| expr_is_domain_candidate(w, ctx)),
+        Expr::Bin { lhs, rhs, .. } => {
+            expr_is_domain_candidate(lhs, ctx) || expr_is_domain_candidate(rhs, ctx)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallKind {
+    Call,
+    StaticCall,
+    Other,
+}
+
 #[derive(Clone, Debug)]
 struct PathState {
     block_pc: usize,
@@ -986,14 +1102,20 @@ struct PathState {
     mem: BTreeMap<u64, Expr>,
     mem_cleared: bool,
     facts: BTreeSet<Atom>,
-    sstore_seen: bool,
     protected_slots: BTreeSet<Expr>,
     ecrecover_seen: bool,
+    eip1271_call_seen: bool,
     last_return: Option<Expr>,
-    dynamic_recovered_offset: Option<Expr>,
+    dynamic_return: Option<(Expr, Expr)>,
     saw_chainid: bool,
     saw_address: bool,
     saw_cached_domain: bool,
+    effect_facts: Option<BTreeSet<Atom>>,
+    effect_protected_nonce: bool,
+    unprotected_nonce_write: bool,
+    effect_ecrecover_seen: bool,
+    effect_eip1271_seen: bool,
+    effect_domain_ok: bool,
     insn_steps: usize,
 }
 
@@ -1005,14 +1127,20 @@ impl PathState {
             mem: BTreeMap::new(),
             mem_cleared: false,
             facts: BTreeSet::new(),
-            sstore_seen: false,
             protected_slots: BTreeSet::new(),
             ecrecover_seen: false,
+            eip1271_call_seen: false,
             last_return: None,
-            dynamic_recovered_offset: None,
+            dynamic_return: None,
             saw_chainid: false,
             saw_address: false,
             saw_cached_domain: false,
+            effect_facts: None,
+            effect_protected_nonce: false,
+            unprotected_nonce_write: false,
+            effect_ecrecover_seen: false,
+            effect_eip1271_seen: false,
+            effect_domain_ok: false,
             insn_steps: 0,
         }
     }
@@ -1037,17 +1165,17 @@ impl PathState {
             if !self.mem_cleared {
                 return const_zero();
             }
-            if let Some(dyn_off) = &self.dynamic_recovered_offset
+            if let Some((dyn_off, dyn_val)) = &self.dynamic_return
                 && *dyn_off == offset
             {
-                return Expr::Recovered;
+                return dyn_val.clone();
             }
             return Expr::MLoad(Box::new(offset));
         }
-        if let Some(dyn_off) = &self.dynamic_recovered_offset
+        if let Some((dyn_off, dyn_val)) = &self.dynamic_return
             && *dyn_off == offset
         {
-            return Expr::Recovered;
+            return dyn_val.clone();
         }
         Expr::MLoad(Box::new(offset))
     }
@@ -1063,6 +1191,18 @@ impl PathState {
         } else {
             self.mem.clear();
             self.mem_cleared = true;
+        }
+    }
+
+    fn record_digest_domain(&mut self, words: &[Expr], ctx: FunctionCtx) {
+        if words.iter().any(expr_contains_chainid) {
+            self.saw_chainid = true;
+        }
+        if words.iter().any(expr_contains_address) {
+            self.saw_address = true;
+        }
+        if words.iter().any(|w| expr_is_domain_candidate(w, ctx)) {
+            self.saw_cached_domain = true;
         }
     }
 
@@ -1167,6 +1307,7 @@ impl PathState {
                         words.push(word);
                         i += 32;
                     }
+                    self.record_digest_domain(&words, ctx);
                     self.push(Expr::Keccak(words));
                 } else {
                     self.push(Expr::KeccakRaw {
@@ -1177,7 +1318,6 @@ impl PathState {
                 StepOutcome::Continue
             }
             0x30 => {
-                self.saw_address = true;
                 self.push(Expr::Address);
                 StepOutcome::Continue
             }
@@ -1225,7 +1365,6 @@ impl PathState {
                 StepOutcome::Continue
             }
             0x46 => {
-                self.saw_chainid = true;
                 self.push(Expr::ChainId);
                 StepOutcome::Continue
             }
@@ -1264,22 +1403,29 @@ impl PathState {
             }
             0x54 => {
                 let slot = self.pop();
-                if matches!(slot, Expr::Const(_)) {
-                    self.saw_cached_domain = true;
-                }
                 self.push(Expr::SLoad(Box::new(slot)));
                 StepOutcome::Continue
             }
             0x55 => {
                 let slot = self.pop();
                 let value = self.pop();
-                self.sstore_seen = true;
-                if is_provably_nonzero(&value)
-                    && ctx.is_nonce_slot(&slot)
-                    && facts_have_slot_zero_guard(&self.facts, &slot)
-                {
+                let is_nonce_slot = ctx.is_nonce_slot(&slot);
+                let guarded =
+                    facts_have_slot_zero_guard(&self.facts, &slot) && is_provably_nonzero(&value);
+                if guarded && is_nonce_slot {
                     self.protected_slots.insert(slot);
+                } else if is_nonce_slot {
+                    self.unprotected_nonce_write = true;
                 }
+                // Snapshot at the latest storage write so checks must dominate the
+                // final state mutation while a leading reentrancy-lock SSTORE does
+                // not by itself invalidate later dominating checks.
+                self.effect_facts = Some(self.facts.clone());
+                self.effect_protected_nonce =
+                    !self.protected_slots.is_empty() && !self.unprotected_nonce_write;
+                self.effect_ecrecover_seen = self.ecrecover_seen;
+                self.effect_eip1271_seen = self.eip1271_call_seen;
+                self.effect_domain_ok = self.domain_ok();
                 StepOutcome::Continue
             }
             0x5c => {
@@ -1312,9 +1458,6 @@ impl PathState {
             }
             0x60..=0x7f => {
                 let word = insn.imm_as_word32().unwrap_or([0u8; 32]);
-                if b == 0x7f && !ctx.is_excluded_push32(&word) {
-                    self.saw_cached_domain = true;
-                }
                 self.push(Expr::Const(word));
                 StepOutcome::Continue
             }
@@ -1349,8 +1492,8 @@ impl PathState {
                     let dest = self.pop();
                     let _data_off = self.pop();
                     let _size = self.pop();
-                    if self.last_return.is_some() {
-                        self.mem_store(dest, Expr::Recovered);
+                    if let Some(ret) = self.last_return.clone() {
+                        self.mem_store(dest, ret);
                     }
                 } else {
                     for _ in 0..insn.opcode.inputs {
@@ -1391,23 +1534,33 @@ impl PathState {
                 let gas = self.pop();
                 let addr = self.pop();
                 let _value = self.pop();
-                let _in_off = self.pop();
-                let _in_sz = self.pop();
+                let in_off = self.pop();
+                let in_sz = self.pop();
                 let out_off = self.pop();
-                let _out_sz = self.pop();
+                let out_sz = self.pop();
                 let _ = gas;
-                self.handle_call(addr, out_off);
+                let kind = if b == 0xf1 {
+                    CallKind::Call
+                } else {
+                    CallKind::Other
+                };
+                self.handle_call(addr, in_off, in_sz, out_off, out_sz, kind);
                 StepOutcome::Continue
             }
             0xf4 | 0xfa => {
                 let gas = self.pop();
                 let addr = self.pop();
-                let _in_off = self.pop();
-                let _in_sz = self.pop();
+                let in_off = self.pop();
+                let in_sz = self.pop();
                 let out_off = self.pop();
-                let _out_sz = self.pop();
+                let out_sz = self.pop();
                 let _ = gas;
-                self.handle_call(addr, out_off);
+                let kind = if b == 0xfa {
+                    CallKind::StaticCall
+                } else {
+                    CallKind::Other
+                };
+                self.handle_call(addr, in_off, in_sz, out_off, out_sz, kind);
                 StepOutcome::Continue
             }
             0xf0 | 0xf5 => {
@@ -1445,20 +1598,67 @@ impl PathState {
         }
     }
 
-    fn handle_call(&mut self, addr: Expr, out_off: Expr) {
-        let is_ecrecover = matches!(as_const(&addr), Some(w) if word_to_u64(w) == Some(1));
-        if is_ecrecover {
+    fn mem_contains_1271_selector(&self, in_off: &Expr, in_sz: &Expr) -> bool {
+        let (Some(off), Some(sz)) = (as_u64(in_off), as_u64(in_sz)) else {
+            return false;
+        };
+        if sz == 0 || sz > 0x200 {
+            return false;
+        }
+        let mut i = 0u64;
+        while i < sz {
+            if let Some(Expr::Const(w)) = self.mem.get(&(off + i))
+                && word_has_magic_1271(w)
+            {
+                return true;
+            }
+            i += 32;
+        }
+        false
+    }
+
+    fn handle_call(
+        &mut self,
+        addr: Expr,
+        in_off: Expr,
+        in_sz: Expr,
+        out_off: Expr,
+        out_sz: Expr,
+        kind: CallKind,
+    ) {
+        let is_static = kind == CallKind::StaticCall;
+        let is_normal_call = kind == CallKind::Call;
+        let is_ecrecover = matches!(as_const(&addr), Some(w) if word_to_u64(w) == Some(1))
+            && (is_static || is_normal_call);
+        let is_1271 = !is_ecrecover
+            && is_static
+            && is_calldata_offset(&addr, 4)
+            && self.mem_contains_1271_selector(&in_off, &in_sz);
+        let returned = if is_ecrecover {
             self.ecrecover_seen = true;
-            self.last_return = Some(Expr::Recovered);
+            Some(Expr::Recovered)
+        } else if is_1271 {
+            self.eip1271_call_seen = true;
+            Some(Expr::Eip1271Return)
+        } else {
+            None
+        };
+        if let Some(ret) = returned {
+            self.last_return = Some(ret.clone());
             if let Some(o) = as_u64(&out_off) {
-                self.mem.insert(o, Expr::Recovered);
-                self.dynamic_recovered_offset = None;
+                self.mem.insert(o, ret);
+                self.dynamic_return = None;
             } else {
-                self.dynamic_recovered_offset = Some(out_off);
+                self.dynamic_return = Some((out_off, ret));
             }
         } else {
+            if let Some(o) = as_u64(&out_off)
+                && as_u64(&out_sz).map(|sz| sz > 0).unwrap_or(true)
+            {
+                self.mem.insert(o, Expr::Unknown("call_return"));
+            }
             self.last_return = None;
-            self.dynamic_recovered_offset = None;
+            self.dynamic_return = None;
         }
         self.push(Expr::CallSuccess);
     }
@@ -1476,20 +1676,30 @@ enum StepOutcome {
 #[derive(Clone, Debug)]
 struct CommitObs {
     facts: BTreeSet<Atom>,
-    sstore_seen: bool,
     protected_nonce: bool,
     ecrecover_seen: bool,
+    eip1271_call_seen: bool,
     domain_ok: bool,
 }
 
 impl CommitObs {
     fn from_state(state: &PathState) -> Self {
-        Self {
-            facts: state.facts.clone(),
-            sstore_seen: state.sstore_seen,
-            protected_nonce: !state.protected_slots.is_empty(),
-            ecrecover_seen: state.ecrecover_seen,
-            domain_ok: state.domain_ok(),
+        if let Some(effect_facts) = &state.effect_facts {
+            Self {
+                facts: effect_facts.clone(),
+                protected_nonce: state.effect_protected_nonce,
+                ecrecover_seen: state.effect_ecrecover_seen,
+                eip1271_call_seen: state.effect_eip1271_seen,
+                domain_ok: state.effect_domain_ok,
+            }
+        } else {
+            Self {
+                facts: state.facts.clone(),
+                protected_nonce: !state.protected_slots.is_empty(),
+                ecrecover_seen: state.ecrecover_seen,
+                eip1271_call_seen: state.eip1271_call_seen,
+                domain_ok: state.domain_ok(),
+            }
         }
     }
 }
@@ -1647,16 +1857,12 @@ fn analyze_eip3009(raw_bytecode: &[u8]) -> Eip3009Report {
         let ctx = FunctionCtx::new(kind);
         let commits = explore_function(&insns, &cfg, entry_pc, ctx);
 
-        if kind.is_receive_like()
-            && commits
-                .iter()
-                .any(|c| c.sstore_seen && !facts_have_caller_eq_to(&c.facts))
-        {
+        if kind.is_receive_like() && commits.iter().any(|c| !facts_have_caller_eq_to(&c.facts)) {
             findings.insert(make_finding(
                 kind,
                 "ReceiveWithAuthorizationMissingCallerPayeeCheck",
                 "Critical",
-                "receiveWithAuthorization mutates balances without a dominating CALLER == calldata[36] (to) check",
+                "receiveWithAuthorization executes without a dominating CALLER == calldata[36] (to) check",
             ));
         }
 
@@ -1683,21 +1889,22 @@ fn analyze_eip3009(raw_bytecode: &[u8]) -> Eip3009Report {
         }
 
         if kind.is_signature_function() {
-            let any_ecrecover = commits.iter().any(|c| c.ecrecover_seen);
-            if any_ecrecover
-                && commits.iter().any(|c| {
-                    !c.ecrecover_seen
-                        || !facts_have_recovered_nonzero(&c.facts)
-                        || !facts_have_recovered_eq_from(&c.facts)
-                        || !facts_have_low_s_bound(&c.facts)
-                        || !c.domain_ok
-                })
-            {
+            let s_offset = kind.s_offset();
+            if commits.iter().any(|c| {
+                let ecrecover_ok = c.ecrecover_seen
+                    && facts_have_recovered_nonzero(&c.facts)
+                    && facts_have_recovered_eq_from(&c.facts)
+                    && facts_have_low_s_bound(&c.facts, s_offset)
+                    && c.domain_ok;
+                let eip1271_ok =
+                    c.eip1271_call_seen && facts_have_1271_magic(&c.facts) && c.domain_ok;
+                !(ecrecover_ok || eip1271_ok)
+            }) {
                 findings.insert(make_finding(
                     kind,
                     "Eip3009SignatureMalleabilityOrMissingDomain",
                     "High",
-                    "ecrecover verification lacks zero/authorizer recovery binding, EIP-2 low-s bound, or EIP-712 domain binding",
+                    "signature verification lacks ecrecover/1271 binding, zero/authorizer recovery check, EIP-2 low-s bound, or EIP-712 domain binding",
                 ));
             }
         }
@@ -1841,6 +2048,15 @@ impl Asm {
         }
     }
 
+    fn emit_flat_nonce_slot(&mut self, kind: Eip3009Kind) {
+        // Deliberately non-2D hash: keccak(nonce || authorizer) without nested mapping slot.
+        self.calldataload(kind.nonce_offset());
+        self.mstore(0);
+        self.calldataload(4);
+        self.mstore(0x20);
+        self.keccak_scratch(0, 0x40);
+    }
+
     fn emit_balance_mutation(&mut self) {
         // balances[from] at mapping base 2 (persistent SSTORE)
         self.calldataload(4);
@@ -1858,6 +2074,10 @@ enum DomainMode {
     CachedPush32,
     CachedSload,
     MissingTypehashOnly,
+    DeadChainIdAddress,
+    DeadCachedPush32,
+    ChainIdOnly,
+    AddressOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1868,6 +2088,10 @@ enum SigMode {
     WrongTarget,
     MissingLowS,
     InvertedLowS,
+    LowSWrongArg,
+    Eip1271,
+    Eip1271MissingMagic,
+    Eip1271WrongTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1877,6 +2101,8 @@ enum TimeMode {
     Missing,
     Inverted,
     NonDominating,
+    PostSstore,
+    DuplicateAfter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1886,9 +2112,11 @@ enum CallerMode {
     CorrectSwapped,
     Origin,
     From,
+    FromSwapped,
     Inverted,
     Missing,
     NonDominating,
+    PostSstore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1901,6 +2129,8 @@ enum NonceMode {
     Transient,
     Inverted,
     MissingAll,
+    Flat,
+    KeyOrderMismatch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1998,8 +2228,16 @@ fn build_contract(specs: &[([u8; 4], Body)]) -> Vec<u8> {
                 emit_eip3009_body(&mut a, "revert", &prefix, kind, cfg);
             }
             Body::AuthState => {
-                let kind = Eip3009Kind::AuthorizationState;
-                a.emit_nonce_slot(kind, 9, false);
+                // authorizationState(address account, bytes32 nonce): args at 4 and 36.
+                a.calldataload(4);
+                a.mstore(0);
+                a.push_u64(9);
+                a.mstore(0x20);
+                a.keccak_scratch(0, 0x40);
+                a.mstore(0x20);
+                a.calldataload(36);
+                a.mstore(0);
+                a.keccak_scratch(0, 0x40);
                 a.byte(0x54); // SLOAD
                 a.byte(0x50); // POP
                 a.byte(0x00); // STOP
@@ -2059,12 +2297,22 @@ fn emit_time_after_check(a: &mut Asm, revert_label: &str, mode: TimeMode) {
             a.byte(0x10); // LT: timestamp < validAfter (wrong)
             a.guard_cond(revert_label);
         }
-        TimeMode::Missing | TimeMode::NonDominating => {}
+        TimeMode::Missing
+        | TimeMode::NonDominating
+        | TimeMode::PostSstore
+        | TimeMode::DuplicateAfter => {}
     }
 }
 
 fn emit_time_before_check(a: &mut Asm, revert_label: &str, mode: TimeMode) {
     match mode {
+        TimeMode::DuplicateAfter => {
+            // Checks validAfter again instead of validBefore.
+            a.calldataload(100);
+            a.byte(0x42);
+            a.byte(0x11); // timestamp > validAfter
+            a.guard_cond(revert_label);
+        }
         TimeMode::CorrectGt => {
             a.calldataload(132);
             a.byte(0x42); // TIMESTAMP
@@ -2083,7 +2331,7 @@ fn emit_time_before_check(a: &mut Asm, revert_label: &str, mode: TimeMode) {
             a.byte(0x11); // GT: timestamp > validBefore (wrong)
             a.guard_cond(revert_label);
         }
-        TimeMode::Missing | TimeMode::NonDominating => {}
+        TimeMode::Missing | TimeMode::NonDominating | TimeMode::PostSstore => {}
     }
 }
 
@@ -2113,6 +2361,12 @@ fn emit_caller_check(a: &mut Asm, revert_label: &str, mode: CallerMode) {
             a.byte(0x14);
             a.guard_cond(revert_label);
         }
+        CallerMode::FromSwapped => {
+            a.calldataload(4);
+            a.byte(0x33);
+            a.byte(0x14);
+            a.guard_cond(revert_label);
+        }
         CallerMode::Inverted => {
             a.byte(0x33);
             a.calldataload(36);
@@ -2120,7 +2374,10 @@ fn emit_caller_check(a: &mut Asm, revert_label: &str, mode: CallerMode) {
             a.byte(0x15); // ISZERO -> require caller != to
             a.guard_cond(revert_label);
         }
-        CallerMode::Missing | CallerMode::NotApplicable | CallerMode::NonDominating => {}
+        CallerMode::Missing
+        | CallerMode::NotApplicable
+        | CallerMode::NonDominating
+        | CallerMode::PostSstore => {}
     }
 }
 
@@ -2134,40 +2391,90 @@ fn emit_eip3009_body(
     // Domain binding
     match cfg.domain {
         DomainMode::ChainIdAddress => {
-            a.byte(0x46); // CHAINID
-            a.byte(0x50); // POP
-            a.byte(0x30); // ADDRESS
-            a.byte(0x50); // POP
+            // EIP-712 domain separator derived from CHAINID + ADDRESS.
+            a.byte(0x46);
+            a.mstore(0);
+            a.byte(0x30);
+            a.mstore(0x20);
+            a.keccak_scratch(0, 0x40);
+            a.byte(0x50);
         }
         DomainMode::CachedPush32 => {
             a.push_word(&[0x11; 32]);
-            a.byte(0x50); // POP
+            a.mstore(0);
+            a.keccak_scratch(0, 0x20);
+            a.byte(0x50);
         }
         DomainMode::CachedSload => {
             a.push_u64(7);
-            a.byte(0x54); // SLOAD
-            a.byte(0x50); // POP
+            a.byte(0x54); // SLOAD cached domain separator
+            a.mstore(0);
+            a.keccak_scratch(0, 0x20);
+            a.byte(0x50);
         }
         DomainMode::MissingTypehashOnly => {}
+        DomainMode::DeadChainIdAddress => {
+            // Dead reads that never enter any digest: must not satisfy domain binding.
+            a.byte(0x46);
+            a.byte(0x50);
+            a.byte(0x30);
+            a.byte(0x50);
+        }
+        DomainMode::DeadCachedPush32 => {
+            a.push_word(&[0x11; 32]);
+            a.byte(0x50);
+        }
+        DomainMode::ChainIdOnly => {
+            a.byte(0x46);
+            a.mstore(0);
+            a.keccak_scratch(0, 0x20);
+            a.byte(0x50);
+        }
+        DomainMode::AddressOnly => {
+            a.byte(0x30);
+            a.mstore(0);
+            a.keccak_scratch(0, 0x20);
+            a.byte(0x50);
+        }
     }
     if cfg.push_typehash {
         a.push_word(&kind.typehash());
         a.byte(0x50);
     }
 
-    // EIP-712 domain separator derived from chainid+address (seed includes both)
-    if matches!(cfg.domain, DomainMode::ChainIdAddress) {
-        // Add a tiny deterministic keccak mix so CHAINID/ADDRESS are not just dead reads.
-        a.byte(0x46);
-        a.mstore(0);
-        a.byte(0x30);
-        a.mstore(0x20);
-        a.keccak_scratch(0, 0x40);
-        a.byte(0x50);
-    }
-
     // Signature verification
-    if cfg.ecrecover {
+    let is_1271 = matches!(
+        cfg.sig,
+        SigMode::Eip1271 | SigMode::Eip1271MissingMagic | SigMode::Eip1271WrongTarget
+    );
+    if is_1271 {
+        // EIP-1271: mem[0] = isValidSignature selector word, STATICCALL(authorizer).
+        a.push_word(&magic_1271_word());
+        a.mstore(0);
+        a.push_u64(0x20); // out size
+        a.push_u64(0x80); // out offset
+        a.push_u64(0x20); // in size
+        a.push_u64(0); // in offset
+        if matches!(cfg.sig, SigMode::Eip1271WrongTarget) {
+            a.calldataload(36); // wrong target
+        } else {
+            a.calldataload(4); // authorizer
+        }
+        a.push_u64(0xffff);
+        a.byte(0xfa); // STATICCALL
+        a.byte(0x15); // success == 0 -> revert
+        a.push_label(revert_label);
+        a.byte(0x57);
+        a.push_u64(0x80);
+        a.byte(0x51); // MLOAD magic return
+        if matches!(cfg.sig, SigMode::Eip1271MissingMagic) {
+            a.byte(0x50); // POP without checking magic
+        } else {
+            a.push_word(&magic_1271_word());
+            a.byte(0x14); // EQ returned == magic
+            a.guard_cond(revert_label);
+        }
+    } else if cfg.ecrecover {
         // STATICCALL(gas, 0x01, inOff=0, inSize=0x80, outOff=0x80, outSize=0x20)
         a.push_u64(0x20);
         a.push_u64(0x80);
@@ -2212,6 +2519,14 @@ fn emit_eip3009_body(
                 a.calldataload(kind.s_offset());
                 a.byte(0x11); // GT: s > half
                 a.guard_cond(revert_label);
+            }
+            SigMode::LowSWrongArg => {
+                // Bounds the wrong signature word (r instead of s).
+                a.push_word(&SECP256K1_HALF_ORDER);
+                a.calldataload(kind.s_offset() - 32);
+                a.byte(0x11);
+                a.push_label(revert_label);
+                a.byte(0x57);
             }
             _ => {
                 // require(s <= HALF): reject when s > HALF
@@ -2315,10 +2630,42 @@ fn emit_eip3009_body(
             a.byte(0x90);
             a.byte(0x5d); // TSTORE(slot, 1)
         }
+        NonceMode::Flat => {
+            a.emit_flat_nonce_slot(kind);
+            a.byte(0x80);
+            a.byte(0x54);
+            a.byte(0x15);
+            a.guard_cond(revert_label);
+            a.store_nonzero_current_slot();
+        }
+        NonceMode::KeyOrderMismatch => {
+            // Check Solidity nested slot, then write a different Vyper-order slot.
+            a.emit_nonce_slot(kind, 9, false);
+            a.byte(0x80);
+            a.byte(0x54);
+            a.byte(0x15);
+            a.guard_cond(revert_label);
+            a.byte(0x50);
+            a.emit_nonce_slot(kind, 9, true);
+            a.store_nonzero_current_slot();
+        }
     }
 
     if cfg.balance_mutation {
         a.emit_balance_mutation();
+    }
+
+    // Deliberately post-mutation checks (must be treated as non-dominating).
+    if kind.is_receive_like() && matches!(cfg.caller, CallerMode::PostSstore) {
+        emit_caller_check(a, revert_label, CallerMode::CorrectCaller);
+    }
+    if kind.is_transfer_like() || kind.is_receive_like() {
+        if matches!(cfg.time_after, TimeMode::PostSstore) {
+            emit_time_after_check(a, revert_label, TimeMode::CorrectGt);
+        }
+        if matches!(cfg.time_before, TimeMode::PostSstore) {
+            emit_time_before_check(a, revert_label, TimeMode::CorrectGt);
+        }
     }
     a.byte(0x00); // STOP
 }
@@ -3099,5 +3446,397 @@ fn branch_heavy_adversarial_latency_bound() {
     assert!(
         elapsed.as_millis() < 1000,
         "branch-heavy analysis took {elapsed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn receive_post_sstore_caller_check_is_nondominating() {
+    let cfg = Eip3009Config {
+        caller: CallerMode::PostSstore,
+        ..Eip3009Config::clean_receive()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_RECEIVE, cfg));
+    assert!(has_finding(
+        &report,
+        "ReceiveWithAuthorizationMissingCallerPayeeCheck",
+        SELECTOR_RECEIVE
+    ));
+}
+
+#[test]
+fn receive_bytes_overload_post_sstore_caller_check_is_nondominating() {
+    let cfg = Eip3009Config {
+        caller: CallerMode::PostSstore,
+        ..Eip3009Config::clean_receive()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_RECEIVE_BYTES, cfg));
+    assert!(has_finding(
+        &report,
+        "ReceiveWithAuthorizationMissingCallerPayeeCheck",
+        SELECTOR_RECEIVE_BYTES
+    ));
+}
+
+#[test]
+fn receive_from_check_with_swapped_operands_is_rejected() {
+    let cfg = Eip3009Config {
+        caller: CallerMode::FromSwapped,
+        ..Eip3009Config::clean_receive()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_RECEIVE, cfg));
+    assert!(has_finding(
+        &report,
+        "ReceiveWithAuthorizationMissingCallerPayeeCheck",
+        SELECTOR_RECEIVE
+    ));
+}
+
+#[test]
+fn post_sstore_time_after_check_is_nondominating() {
+    let cfg = Eip3009Config {
+        time_after: TimeMode::PostSstore,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009MissingValidityTimeWindow",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn post_sstore_time_before_check_is_nondominating() {
+    let cfg = Eip3009Config {
+        time_before: TimeMode::PostSstore,
+        ..Eip3009Config::clean_receive()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_RECEIVE, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009MissingValidityTimeWindow",
+        SELECTOR_RECEIVE
+    ));
+}
+
+#[test]
+fn time_window_checking_valid_after_twice_flags() {
+    let cfg = Eip3009Config {
+        time_before: TimeMode::DuplicateAfter,
+        ..Eip3009Config::clean_receive()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_RECEIVE, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009MissingValidityTimeWindow",
+        SELECTOR_RECEIVE
+    ));
+}
+
+#[test]
+fn transfer_bytes_overload_missing_valid_before_flags() {
+    let cfg = Eip3009Config {
+        time_before: TimeMode::Missing,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER_BYTES, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009MissingValidityTimeWindow",
+        SELECTOR_TRANSFER_BYTES
+    ));
+}
+
+#[test]
+fn nonce_flat_single_level_hash_is_rejected() {
+    let cfg = Eip3009Config {
+        nonce: NonceMode::Flat,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009AuthorizationNonceReplay",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn nonce_key_order_mismatch_between_check_and_write_flags() {
+    let cfg = Eip3009Config {
+        nonce: NonceMode::KeyOrderMismatch,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009AuthorizationNonceReplay",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn nonce_transient_only_cancel_without_storage_flags_replay() {
+    let cfg = Eip3009Config {
+        nonce: NonceMode::Transient,
+        ..Eip3009Config::clean_cancel()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_CANCEL, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009AuthorizationNonceReplay",
+        SELECTOR_CANCEL
+    ));
+}
+
+#[test]
+fn authorization_state_read_only_has_no_findings() {
+    let report = detector_names_report(&build_contract(&[(SELECTOR_AUTH_STATE, Body::AuthState)]));
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+    assert_eq!(report.detected_functions.len(), 1);
+    assert_eq!(report.detected_functions[0].selector, "0xe94a0102");
+}
+
+#[test]
+fn missing_ecrecover_call_flags_signature_finding() {
+    let cfg = Eip3009Config {
+        ecrecover: false,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "Eip3009SignatureMalleabilityOrMissingDomain")
+        .expect("missing ecrecover finding");
+    assert_eq!(finding.severity, "High");
+}
+
+#[test]
+fn cancel_authorization_missing_signature_verification_flags() {
+    let cfg = Eip3009Config {
+        ecrecover: false,
+        ..Eip3009Config::clean_cancel()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_CANCEL, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_CANCEL
+    ));
+    assert!(!has_finding(
+        &report,
+        "Eip3009AuthorizationNonceReplay",
+        SELECTOR_CANCEL
+    ));
+}
+
+#[test]
+fn low_s_bound_on_wrong_calldata_argument_flags() {
+    let cfg = Eip3009Config {
+        sig: SigMode::LowSWrongArg,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn cancel_low_s_bound_on_wrong_calldata_argument_flags() {
+    let cfg = Eip3009Config {
+        sig: SigMode::LowSWrongArg,
+        ..Eip3009Config::clean_cancel()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_CANCEL, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_CANCEL
+    ));
+}
+
+#[test]
+fn dead_chainid_address_reads_do_not_satisfy_domain_binding() {
+    let cfg = Eip3009Config {
+        domain: DomainMode::DeadChainIdAddress,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn unused_cached_domain_push32_does_not_satisfy_domain_binding() {
+    let cfg = Eip3009Config {
+        domain: DomainMode::DeadCachedPush32,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn domain_binding_requires_both_chainid_and_address() {
+    for domain in [DomainMode::ChainIdOnly, DomainMode::AddressOnly] {
+        let cfg = Eip3009Config {
+            domain,
+            ..Eip3009Config::clean_transfer()
+        };
+        let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+        assert!(
+            has_finding(
+                &report,
+                "Eip3009SignatureMalleabilityOrMissingDomain",
+                SELECTOR_TRANSFER
+            ),
+            "domain mode {domain:?} unexpectedly accepted"
+        );
+    }
+}
+
+#[test]
+fn clean_eip1271_signature_verification_is_accepted() {
+    let transfer_cfg = Eip3009Config {
+        sig: SigMode::Eip1271,
+        ecrecover: false,
+        ..Eip3009Config::clean_transfer()
+    };
+    let transfer_report =
+        detector_names_report(&token_with_single(SELECTOR_TRANSFER, transfer_cfg));
+    assert!(
+        transfer_report.findings.is_empty(),
+        "unexpected transfer findings: {:?}",
+        transfer_report.findings
+    );
+
+    let receive_cfg = Eip3009Config {
+        sig: SigMode::Eip1271,
+        ecrecover: false,
+        ..Eip3009Config::clean_receive()
+    };
+    let receive_report = detector_names_report(&token_with_single(SELECTOR_RECEIVE, receive_cfg));
+    assert!(
+        receive_report.findings.is_empty(),
+        "unexpected receive findings: {:?}",
+        receive_report.findings
+    );
+}
+
+#[test]
+fn eip1271_missing_magic_return_check_flags() {
+    let cfg = Eip3009Config {
+        sig: SigMode::Eip1271MissingMagic,
+        ecrecover: false,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn eip1271_call_to_wrong_target_flags() {
+    let cfg = Eip3009Config {
+        sig: SigMode::Eip1271WrongTarget,
+        ecrecover: false,
+        ..Eip3009Config::clean_transfer()
+    };
+    let report = detector_names_report(&token_with_single(SELECTOR_TRANSFER, cfg));
+    assert!(has_finding(
+        &report,
+        "Eip3009SignatureMalleabilityOrMissingDomain",
+        SELECTOR_TRANSFER
+    ));
+}
+
+#[test]
+fn json_escaping_roundtrip_with_hostile_dead_bytes() {
+    let cfg = Eip3009Config {
+        caller: CallerMode::Missing,
+        ..Eip3009Config::clean_receive()
+    };
+    let mut bytecode = token_with_single(SELECTOR_RECEIVE, cfg);
+    // Dead tail with quotes, backslashes, newlines, and invalid UTF-8.
+    bytecode.extend_from_slice(&[0x22, 0x5c, 0x0a, 0x22, 0x5c, 0xff, 0x00]);
+    let report = analyze_eip3009(&bytecode);
+    assert!(has_finding(
+        &report,
+        "ReceiveWithAuthorizationMissingCallerPayeeCheck",
+        SELECTOR_RECEIVE
+    ));
+    let json = serde_json::to_string(&report).expect("serialize report");
+    let parsed: Eip3009Report = serde_json::from_str(&json).expect("valid escaped JSON");
+    assert_eq!(parsed, report);
+    assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
+}
+
+#[test]
+fn dead_vulnerable_block_after_stop_does_not_create_findings() {
+    let mut bytecode = clean_token_bytecode();
+    // Append an unreachable block that looks like a vulnerable receive body plus
+    // a fake dispatcher selector comparison; it cannot be reached from entry.
+    bytecode.extend_from_slice(&[
+        0x00, // STOP terminator for reachable code
+        0x5b, // JUMPDEST dead block
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, // load selector
+        0x63, 0xef, 0x55, 0xbe, 0xc6, // PUSH4 receiveWithAuthorization
+        0x14, // EQ
+        0x60, 0x00, 0x57, // JUMPI (dead)
+        0x60, 0x00, 0x55, // SSTORE without caller/time/nonce guard
+        0x00, // STOP
+    ]);
+    let report = analyze_eip3009(&bytecode);
+    assert!(
+        report.findings.is_empty(),
+        "dead block created findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn adversarial_24k_with_hostile_strings_and_fake_selectors_is_fast() {
+    let mut bytecode = clean_token_bytecode();
+    let target_len = 24 * 1024;
+    let chunk = [
+        0x7f, b'"', b'\\', 0x0a, 0xff, 0xef, 0x55, 0xbe, 0xc6, 0xe3, 0xee, 0x16, 0x0e, 0x5b, 0x00,
+    ];
+    while bytecode.len() + chunk.len() < target_len {
+        bytecode.extend_from_slice(&chunk);
+    }
+    assert!(bytecode.len() >= target_len - chunk.len());
+    let start = std::time::Instant::now();
+    let report = analyze_eip3009(&bytecode);
+    let elapsed = start.elapsed();
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+    assert!(
+        elapsed.as_millis() < 1000,
+        "24 KiB hostile analysis took {elapsed:?}"
     );
 }
