@@ -141,6 +141,8 @@ const OP_JUMPI: u8 = 0x57;
 const OP_JUMPDEST: u8 = 0x5b;
 const OP_CALL: u8 = 0xf1;
 const OP_REVERT: u8 = 0xfd;
+const OP_SLT: u8 = 0x12;
+const OP_DELEGATECALL: u8 = 0xf4;
 
 #[derive(Default)]
 struct Asm {
@@ -358,11 +360,29 @@ fn expr_add(a: Expr, b: Expr) -> Expr {
     {
         return expr_add((**x).clone(), Expr::Const(k.wrapping_add(*c2)));
     }
+    // Exact modular cancellation: y + (x - y) == x.
+    if let Expr::Sub(x, y) = &a
+        && **y == b
+    {
+        return (**x).clone();
+    }
+    if let Expr::Sub(x, y) = &b
+        && **y == a
+    {
+        return (**x).clone();
+    }
     if !depth_ok_bin(&a, &b) {
         return Expr::Unknown;
     }
     let (a, b) = ordered_pair(a, b);
     Expr::Add(Box::new(a), Box::new(b))
+}
+
+fn inc_expr(e: Expr) -> Expr {
+    match e {
+        Expr::Const(c) => Expr::Const(c.saturating_add(1)),
+        other => expr_add(other, Expr::Const(1)),
+    }
 }
 
 fn expr_sub(a: Expr, b: Expr) -> Expr {
@@ -564,6 +584,30 @@ fn contains_calldataload(e: &Expr) -> bool {
     }
 }
 
+fn expr_contains_node(e: &Expr, needle: &Expr) -> bool {
+    e == needle || expr_contains_proper(e, needle)
+}
+
+fn expr_contains_proper(haystack: &Expr, needle: &Expr) -> bool {
+    use Expr::*;
+    match haystack {
+        CalldataLoad(a) | Mload(a) | IsZero(a) => expr_contains_node(a, needle),
+        Add(a, b)
+        | Sub(a, b)
+        | Mul(a, b)
+        | Lt(a, b)
+        | Gt(a, b)
+        | Eq(a, b)
+        | And(a, b)
+        | Or(a, b)
+        | Xor(a, b)
+        | Shr(a, b)
+        | Shl(a, b)
+        | Byte(a, b) => expr_contains_node(a, needle) || expr_contains_node(b, needle),
+        _ => false,
+    }
+}
+
 fn expr_min_u64(e: &Expr) -> u64 {
     match e {
         Expr::Const(c) => *c,
@@ -641,12 +685,41 @@ fn expr_ge(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn calldatasize_ge(facts: &BTreeSet<Fact>, required: &Expr) -> bool {
+fn proves_le_calldatasize(facts: &BTreeSet<Fact>, e: &Expr) -> bool {
+    if matches!(e, Expr::Const(0)) {
+        return true;
+    }
     for fact in facts {
         match fact {
-            Fact::Le(lhs, rhs) | Fact::Lt(lhs, rhs) => {
+            Fact::Le(lhs, rhs) | Fact::Lt(lhs, rhs) if rhs == &Expr::CalldataSize => {
+                if expr_ge(lhs, e) {
+                    return true;
+                }
+            }
+            Fact::Eq(lhs, rhs) => {
+                if rhs == &Expr::CalldataSize && expr_ge(lhs, e) {
+                    return true;
+                }
+                if lhs == &Expr::CalldataSize && expr_ge(rhs, e) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn calldatasize_ge(facts: &BTreeSet<Fact>, required: &Expr) -> bool {
+    if required == &Expr::CalldataSize || matches!(required, Expr::Const(0)) {
+        return true;
+    }
+    for fact in facts {
+        match fact {
+            Fact::Le(lhs, rhs) => {
                 if let Expr::Sub(a, b) = rhs
                     && **a == Expr::CalldataSize
+                    && proves_le_calldatasize(facts, b)
                 {
                     let bound_end = expr_add(lhs.clone(), (**b).clone());
                     if expr_ge(&bound_end, required) {
@@ -654,6 +727,20 @@ fn calldatasize_ge(facts: &BTreeSet<Fact>, required: &Expr) -> bool {
                     }
                 }
                 if rhs == &Expr::CalldataSize && expr_ge(lhs, required) {
+                    return true;
+                }
+            }
+            Fact::Lt(lhs, rhs) => {
+                if let Expr::Sub(a, b) = rhs
+                    && **a == Expr::CalldataSize
+                    && proves_le_calldatasize(facts, b)
+                {
+                    let bound_end = inc_expr(expr_add(lhs.clone(), (**b).clone()));
+                    if expr_ge(&bound_end, required) {
+                        return true;
+                    }
+                }
+                if rhs == &Expr::CalldataSize && expr_ge(&inc_expr(lhs.clone()), required) {
                     return true;
                 }
             }
@@ -671,10 +758,25 @@ fn calldatasize_ge(facts: &BTreeSet<Fact>, required: &Expr) -> bool {
 fn next_le_calldatasize(facts: &BTreeSet<Fact>, next: &Expr) -> bool {
     for fact in facts {
         match fact {
-            Fact::Le(lhs, Expr::CalldataSize) if lhs == next => return true,
-            Fact::Lt(lhs, Expr::CalldataSize) if lhs == next => return true,
-            Fact::Eq(lhs, Expr::CalldataSize) if lhs == next => return true,
-            Fact::Eq(Expr::CalldataSize, lhs) if lhs == next => return true,
+            Fact::Le(lhs, rhs) | Fact::Lt(lhs, rhs) if lhs == next => {
+                if rhs == &Expr::CalldataSize {
+                    return true;
+                }
+                if let Expr::Sub(a, b) = rhs
+                    && **a == Expr::CalldataSize
+                    && proves_le_calldatasize(facts, b)
+                {
+                    return true;
+                }
+            }
+            Fact::Eq(lhs, rhs)
+                if (lhs == next
+                    && (rhs == &Expr::CalldataSize
+                        || matches!(rhs, Expr::Sub(a, _) if **a == Expr::CalldataSize)))
+                    || (rhs == next && lhs == &Expr::CalldataSize) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -685,6 +787,9 @@ fn progress_positive(facts: &BTreeSet<Fact>, field_len: &Expr) -> bool {
     for fact in facts {
         match fact {
             Fact::NonZero(x) if x == field_len => return true,
+            Fact::Ne(Expr::Const(0), x) | Fact::Ne(x, Expr::Const(0)) if x == field_len => {
+                return true;
+            }
             Fact::Lt(Expr::Const(0), x) | Fact::Le(Expr::Const(1), x) if x == field_len => {
                 return true;
             }
@@ -716,7 +821,26 @@ fn cursor_non_decreasing(facts: &BTreeSet<Fact>, cursor: &Expr, next: &Expr) -> 
     false
 }
 
+fn expr_tlv_small_bound(e: &Expr) -> bool {
+    match e {
+        Expr::Byte(_, _) => true,
+        Expr::Const(c) => *c <= u16::MAX as u64,
+        Expr::And(a, b) => {
+            let mask = match (&**a, &**b) {
+                (Expr::Const(m), _) | (_, Expr::Const(m)) => Some(*m),
+                _ => None,
+            };
+            matches!(mask, Some(m) if m <= u16::MAX as u64)
+        }
+        Expr::Shr(_, shift) => matches!(&**shift, Expr::Const(s) if *s >= 240),
+        _ => false,
+    }
+}
+
 fn field_len_upper_bounded(facts: &BTreeSet<Fact>, field_len: &Expr) -> bool {
+    if expr_tlv_small_bound(field_len) {
+        return true;
+    }
     for fact in facts {
         match fact {
             Fact::Le(lhs, Expr::Const(_)) | Fact::Lt(lhs, Expr::Const(_)) if lhs == field_len => {
@@ -735,9 +859,11 @@ fn len_bounded(facts: &BTreeSet<Fact>, len: &Expr, src: Option<&Expr>) -> bool {
                 return true;
             }
             Fact::Le(lhs, rhs) | Fact::Lt(lhs, rhs) if lhs == len => {
-                if let Some(src_expr) = src
-                    && rhs == &Expr::Sub(Box::new(Expr::CalldataSize), Box::new(src_expr.clone()))
+                if let Expr::Sub(a, b) = rhs
+                    && **a == Expr::CalldataSize
+                    && proves_le_calldatasize(facts, b)
                 {
+                    // len <= CALLDATASIZE - b bounds memory expansion by CALLDATASIZE.
                     return true;
                 }
                 if matches!(rhs, Expr::CalldataSize) {
@@ -756,19 +882,32 @@ fn len_bounded(facts: &BTreeSet<Fact>, len: &Expr, src: Option<&Expr>) -> bool {
     false
 }
 
-fn total_bounded_by_callvalue(facts: &BTreeSet<Fact>, accum_exprs: &BTreeSet<Expr>) -> bool {
+fn total_bounded_by_callvalue(
+    facts: &BTreeSet<Fact>,
+    accum_exprs: &BTreeSet<Expr>,
+    call_value: &Expr,
+) -> bool {
     for fact in facts {
         match fact {
             Fact::Le(lhs, Expr::CallValue) | Fact::Lt(lhs, Expr::CallValue) => {
-                if accum_exprs.contains(lhs) {
+                if accum_exprs.contains(lhs) && expr_contains_proper(lhs, call_value) {
                     return true;
                 }
             }
-            Fact::Eq(lhs, rhs)
-                if (rhs == &Expr::CallValue && accum_exprs.contains(lhs))
-                    || (lhs == &Expr::CallValue && accum_exprs.contains(rhs)) =>
-            {
-                return true;
+            Fact::Eq(lhs, rhs) => {
+                let bounded = if rhs == &Expr::CallValue {
+                    Some(lhs)
+                } else if lhs == &Expr::CallValue {
+                    Some(rhs)
+                } else {
+                    None
+                };
+                if let Some(other) = bounded
+                    && accum_exprs.contains(other)
+                    && expr_contains_proper(other, call_value)
+                {
+                    return true;
+                }
             }
             _ => {}
         }
@@ -934,13 +1073,16 @@ fn step(state: &mut State, op: u8, imm: &[u8]) -> Trace {
             };
             stack_push(&mut state.stack, res);
         }
-        0x10 => {
+        0x10 | 0x12 => {
+            // LT / SLT. For calldata-derived sizes/offsets in [0, 2^255)
+            // signed and unsigned comparison coincide.
             let a = stack_pop(&mut state.stack);
             let b = stack_pop(&mut state.stack);
             tr.cmp = Some((op, a.clone(), b.clone()));
             stack_push(&mut state.stack, expr_lt(a, b));
         }
-        0x11 => {
+        0x11 | 0x13 => {
+            // GT / SGT.
             let a = stack_pop(&mut state.stack);
             let b = stack_pop(&mut state.stack);
             tr.cmp = Some((op, a.clone(), b.clone()));
@@ -1736,7 +1878,7 @@ impl Analyzer {
                 }
                 other => other.clone(),
             };
-            if !len_bounded(&ctx.facts, &len_expr, None) {
+            if !len_bounded(&ctx.facts, &len_expr, None) && !len_bounded(&ctx.facts, value, None) {
                 self.add_finding(
                     "UnboundedCalldataMemoryExpansionBomb",
                     "high",
@@ -1751,7 +1893,7 @@ impl Analyzer {
         if in_loop
             && let Some(value) = &ctx.trace.call
             && contains_calldataload(value)
-            && !total_bounded_by_callvalue(&ctx.facts, accum_exprs)
+            && !total_bounded_by_callvalue(&ctx.facts, accum_exprs, value)
         {
             self.add_finding(
                 "PackedBatchEthSumMismatchOrOverpay",
@@ -2272,6 +2414,16 @@ fn build_memory_bomb_copy(
             emit_revert(&mut asm);
             asm.label("ok");
         }
+        "cd" => {
+            // require(len <= CALLDATASIZE)
+            asm.op(OP_CALLDATASIZE);
+            asm.dup(2);
+            asm.op(OP_GT); // len > cd
+            asm.op(OP_ISZERO);
+            asm.jumpi("ok");
+            emit_revert(&mut asm);
+            asm.label("ok");
+        }
         "inverted" => {
             // jump to safe exit when len > max; fallthrough (bomb) when <=? invert:
             // branch to "after" when NOT(len > max) leaves bomb on len > max path.
@@ -2438,6 +2590,14 @@ fn build_batch_eth_loop(sel: [u8; 4], guard_mode: &str) -> Vec<u8> {
     // Stack convention inside loop body: [cursor, totalSent]
     let mut asm = Asm::new();
     emit_dispatcher(&mut asm, sel, "body", "fallback");
+    if guard_mode == "nonpayable_zero" {
+        // require(CALLVALUE == 0)
+        asm.op(OP_CALLVALUE);
+        asm.op(OP_ISZERO);
+        asm.jumpi("ok_nonpayable");
+        emit_revert(&mut asm);
+        asm.label("ok_nonpayable");
+    }
     asm.push_u8(4); // cursor
     asm.push_u8(0); // totalSent
     asm.jump("loop");
@@ -2457,7 +2617,12 @@ fn build_batch_eth_loop(sel: [u8; 4], guard_mode: &str) -> Vec<u8> {
 
     let accumulates = matches!(
         guard_mode,
-        "accounted_le" | "accounted_eq" | "guard_after" | "inverted" | "non_dominating"
+        "accounted_le"
+            | "accounted_eq"
+            | "guard_after"
+            | "inverted"
+            | "inverted_lt"
+            | "non_dominating"
     );
     if accumulates {
         // [c,total,amount] -> [c,newTotal,amount]
@@ -2492,6 +2657,15 @@ fn build_batch_eth_loop(sel: [u8; 4], guard_mode: &str) -> Vec<u8> {
             asm.op(OP_CALLVALUE);
             asm.dup(3);
             asm.op(OP_GT);
+            asm.jumpi("ok");
+            emit_revert(&mut asm);
+            asm.label("ok");
+        }
+        "inverted_lt" => {
+            // Inverted LT polarity: branch to ok when CALLVALUE < newTotal.
+            asm.dup(2);
+            asm.op(OP_CALLVALUE);
+            asm.op(OP_LT);
             asm.jumpi("ok");
             emit_revert(&mut asm);
             asm.label("ok");
@@ -2545,7 +2719,7 @@ fn emit_batch_call(asm: &mut Asm, guard_mode: &str) {
     asm.push_u8(0);
     asm.push_u8(0);
     asm.push_u8(0);
-    if guard_mode == "value_zero" {
+    if guard_mode == "value_zero" || guard_mode == "nonpayable_zero" {
         asm.push_u8(0);
     } else if guard_mode == "value_const" {
         asm.push_u8(0x2a);
@@ -2805,4 +2979,749 @@ fn adversarial_24k_pseudo_random_latency_under_one_second() {
         "24 KiB pseudo-random code took {elapsed:?}"
     );
     assert_eq!(report.raw_len, 24 * 1024);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: adversarial FP/FN/soundness edge cases
+// ---------------------------------------------------------------------------
+
+fn build_progress_variant_loop(sel: [u8; 4], progress: &str) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, sel, "body", "fallback");
+    asm.push_u8(4);
+    asm.jump("loop");
+    asm.label("loop");
+    // require(cursor + 32 <= CALLDATASIZE) else exit
+    asm.dup(1);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.jumpi("exit");
+    // field_len = CALLDATALOAD(cursor) >> 224
+    asm.dup(1);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [cursor, field_len]
+    match progress {
+        "inverted_iszero" => {
+            // Buggy: allow field_len == 0. DUP keeps field_len staged for the advance.
+            asm.dup(1);
+            asm.op(OP_ISZERO);
+            asm.jumpi("ok_progress");
+            emit_revert(&mut asm);
+            asm.label("ok_progress");
+        }
+        "eq_zero" => {
+            // Buggy: allow field_len == 0 via EQ.
+            asm.push_u8(0);
+            asm.dup(2);
+            asm.op(OP_EQ);
+            asm.jumpi("ok_progress");
+            emit_revert(&mut asm);
+            asm.label("ok_progress");
+        }
+        "ne_zero" => {
+            // require(field_len != 0) encoded as ISZERO(EQ(field_len, 0)).
+            asm.push_u8(0);
+            asm.dup(2);
+            asm.op(OP_EQ);
+            asm.op(OP_ISZERO);
+            asm.jumpi("ok_progress");
+            emit_revert(&mut asm);
+            asm.label("ok_progress");
+        }
+        "double_iszero" => {
+            // require(field_len != 0) encoded as ISZERO(ISZERO(field_len)).
+            asm.dup(1);
+            asm.op(OP_ISZERO);
+            asm.op(OP_ISZERO);
+            asm.jumpi("ok_progress");
+            emit_revert(&mut asm);
+            asm.label("ok_progress");
+        }
+        _ => panic!("unknown progress variant"),
+    }
+    // next = cursor + field_len
+    asm.dup(2);
+    asm.op(OP_ADD);
+    // require(next >= cursor)
+    asm.dup(2);
+    asm.dup(2);
+    asm.op(OP_LT); // next < cursor
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok_over");
+    emit_revert(&mut asm);
+    asm.label("ok_over");
+    // require(next <= CALLDATASIZE)
+    asm.dup(1);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT); // cd < next
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok_bound");
+    emit_revert(&mut asm);
+    asm.label("ok_bound");
+    asm.swap(1);
+    asm.op(OP_POP);
+    asm.jump("loop");
+    asm.label("exit");
+    asm.op(OP_STOP);
+    asm.finish()
+}
+
+fn build_bounded_tlv_loop(field_bits: u8) -> Vec<u8> {
+    assert!(field_bits == 8 || field_bits == 16);
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TLV, "body", "fallback");
+    asm.push_u8(4);
+    asm.jump("loop");
+    asm.label("loop");
+    // require(cursor + 32 <= CALLDATASIZE) else exit (keeps word load in bounds)
+    asm.dup(1);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.jumpi("exit");
+    // field_len = top 1 or 2 bytes of calldata word at cursor.
+    asm.dup(1);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8((256u16 - field_bits as u16) as u8);
+    asm.op(OP_SHR);
+    // require(field_len != 0)
+    asm.push_u8(0);
+    asm.dup(2);
+    asm.op(OP_EQ);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok_progress");
+    emit_revert(&mut asm);
+    asm.label("ok_progress");
+    // next = cursor + field_len
+    asm.dup(2);
+    asm.op(OP_ADD);
+    // require(next <= CALLDATASIZE) (implicit small field bound covers wrap)
+    asm.dup(1);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok_bound");
+    emit_revert(&mut asm);
+    asm.label("ok_bound");
+    asm.swap(1);
+    asm.op(OP_POP);
+    asm.jump("loop");
+    asm.label("exit");
+    asm.op(OP_STOP);
+    asm.finish()
+}
+
+fn build_fixed_stride_copy_loop(stride: u8) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_PACKED, "body", "fallback");
+    asm.push_u8(4);
+    asm.jump("loop");
+    asm.label("loop");
+    // require(cursor + stride <= CALLDATASIZE) else exit
+    asm.dup(1);
+    asm.push_u8(stride);
+    asm.op(OP_ADD);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.jumpi("exit");
+    // CALLDATACOPY(dest=0, src=cursor, len=stride)
+    asm.push_u8(stride);
+    asm.dup(2);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    // cursor += stride
+    asm.push_u8(stride);
+    asm.op(OP_ADD);
+    asm.jump("loop");
+    asm.label("exit");
+    asm.op(OP_STOP);
+    asm.finish()
+}
+
+#[test]
+fn truncated_guard_gt_end_calldatasize_form_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    // require(!(36 > CALLDATASIZE)) i.e. CALLDATASIZE >= 36.
+    asm.op(OP_CALLDATASIZE);
+    asm.push_u8(36);
+    asm.op(OP_GT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "TruncatedCalldataZeroPadOverread"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn truncated_guard_slt_sub_calldatasize_off_form_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    // solc 0.8 style: require((CALLDATASIZE - 4) >= 32) via SLT.
+    asm.push_u8(32);
+    asm.push_u8(4);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB);
+    asm.op(OP_SLT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "TruncatedCalldataZeroPadOverread"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn truncated_guard_slt_inverted_polarity_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    // Inverted: jump to the load when SLT says truncated.
+    asm.push_u8(32);
+    asm.push_u8(4);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB);
+    asm.op(OP_SLT);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(has_detector(&report, "TruncatedCalldataZeroPadOverread"));
+}
+
+#[test]
+fn truncated_guard_lt_sub_calldatasize_bodylen_form_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    // require((CALLDATASIZE - 4) >= 32) via unsigned LT on SUB.
+    asm.push_u8(32);
+    asm.push_u8(4);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB);
+    asm.op(OP_LT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "TruncatedCalldataZeroPadOverread"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn truncated_guard_gt_strict_threshold_form_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    // require(CALLDATASIZE > 35) implies CALLDATASIZE >= 36.
+    asm.push_u8(35);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_GT);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "TruncatedCalldataZeroPadOverread"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn truncated_insufficient_under_bound_24_for_offset_56_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_DECODE_PACKED, "body", "fallback");
+    emit_require_calldatasize_ge(&mut asm, 24, "ok24");
+    asm.push_u8(56);
+    asm.op(OP_CALLDATALOAD);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(has_detector(&report, "TruncatedCalldataZeroPadOverread"));
+    let f = find_detector(&report, "TruncatedCalldataZeroPadOverread").unwrap();
+    assert!(f.detail.contains("offset 56"), "{}", f.detail);
+}
+
+#[test]
+fn truncated_proxy_forward_calldatacopy_delegatecall_is_clean() {
+    let mut asm = Asm::new();
+    // Standard fallback forwarding: CALLDATACOPY(0, 0, CALLDATASIZE) + DELEGATECALL.
+    asm.op(OP_CALLDATASIZE);
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    // DELEGATECALL(gas, addr, in_offset, in_size, out_offset, out_size)
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATASIZE);
+    asm.push_u8(0);
+    asm.op(OP_CALLER);
+    asm.op(OP_GAS);
+    asm.op(OP_DELEGATECALL);
+    asm.op(OP_POP);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn truncated_calldatacopy_direct_calldatasize_minus_src_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TRANSFER, "body", "fallback");
+    // len = CALLDATASIZE - 4, src = 4.
+    asm.push_u8(4);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB);
+    asm.push_u8(4);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn truncated_post_copy_guard_does_not_dominate_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TRANSFER, "body", "fallback");
+    // Copy body word without body-length guard.
+    asm.push_u8(0x20);
+    asm.push_u8(4);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    // Guard only afterwards.
+    emit_require_calldatasize_ge(&mut asm, 36, "late_ok");
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(has_detector(&report, "TruncatedCalldataZeroPadOverread"));
+}
+
+#[test]
+fn loop_cursor_inverted_iszero_field_len_polarity_flags() {
+    let code = build_progress_variant_loop(SEL_BATCH_TLV, "inverted_iszero");
+    let report = analyze(&code);
+    assert!(
+        has_detector(&report, "PackedLoopCursorWrapOrNoProgress"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn loop_cursor_eq_zero_progress_guard_flags() {
+    let code = build_progress_variant_loop(SEL_BATCH_TLV, "eq_zero");
+    let report = analyze(&code);
+    assert!(has_detector(&report, "PackedLoopCursorWrapOrNoProgress"));
+}
+
+#[test]
+fn loop_cursor_eq_iszero_ne_zero_progress_is_clean() {
+    let code = build_progress_variant_loop(SEL_BATCH_TLV, "ne_zero");
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn loop_cursor_double_iszero_progress_is_clean() {
+    let code = build_progress_variant_loop(SEL_BATCH_TLV, "double_iszero");
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn loop_cursor_tlv_1byte_bounded_is_clean() {
+    let code = build_bounded_tlv_loop(8);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn loop_cursor_tlv_2byte_bounded_is_clean() {
+    let code = build_bounded_tlv_loop(16);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn loop_cursor_fixed_strides_20_and_52_are_clean() {
+    for stride in [20u8, 52u8] {
+        let code = build_fixed_stride_copy_loop(stride);
+        let report = analyze(&code);
+        assert!(
+            report.findings.is_empty(),
+            "stride={stride}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn memory_bomb_mstore_cd_minus_4_bound_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_PACKED, "body", "fallback");
+    emit_require_calldatasize_ge(&mut asm, 36, "ok_read");
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [len]
+    // require(len <= CALLDATASIZE - 4)
+    asm.push_u8(4);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB);
+    asm.dup(2);
+    asm.op(OP_GT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    here_and_add_mstore(&mut asm);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn memory_bomb_calldatacopy_calldatasize_bounded_is_clean() {
+    let code = build_memory_bomb_copy(SEL_BATCH_TRANSFER, "cd");
+    let report = analyze(&code);
+    assert!(
+        !has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+    assert!(!has_detector(&report, "TruncatedCalldataZeroPadOverread"));
+}
+
+#[test]
+fn memory_bomb_calldatacopy_dynamic_src_sub_underflow_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TRANSFER, "body", "fallback");
+    // len = CALLDATALOAD(4) >> 224
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [len]
+    // src = CALLDATALOAD(0) >> 224 (caller-controlled, may exceed CALLDATASIZE)
+    asm.push_u8(0);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [len, src]
+    // Keep src for the copy while computing CALLDATASIZE - src.
+    asm.dup(1); // [len, src, src]
+    // require(len <= CALLDATASIZE - src); UNDERFLOWS when src > CALLDATASIZE.
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_SUB); // [len, src, cd - src]
+    asm.dup(3);
+    asm.op(OP_GT); // len > (cd - src)
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    // stack [len, src] -> dest 0 + CALLDATACOPY
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn memory_bomb_post_copy_guard_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TRANSFER, "body", "fallback");
+    emit_require_calldatasize_ge(&mut asm, 36, "ok_read");
+    // len = CALLDATALOAD(4) >> 224
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR);
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    // Post-copy guard only.
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR);
+    asm.push_u64(0x100);
+    asm.dup(2);
+    asm.op(OP_GT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("late_ok");
+    emit_revert(&mut asm);
+    asm.label("late_ok");
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn memory_bomb_inverted_lt_polarity_guard_flags() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_TRANSFER, "body", "fallback");
+    emit_require_calldatasize_ge(&mut asm, 36, "ok_read");
+    // len = CALLDATALOAD(4) >> 224
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [len]
+    // Inverted LT: jump to copy when !(len < 0x100), i.e. len >= MAX.
+    asm.push_u64(0x100);
+    asm.dup(2);
+    asm.op(OP_LT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.op(OP_CALLDATACOPY);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn memory_bomb_mstore_value_cd_bound_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_PACKED, "body", "fallback");
+    emit_require_calldatasize_ge(&mut asm, 36, "ok_read");
+    // len = CALLDATALOAD(4) >> 224
+    asm.push_u8(4);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [len]
+    // value = ptr + len = 0x80 + len
+    asm.push_u8(0x80);
+    asm.op(OP_ADD); // [value]
+    // require(value <= CALLDATASIZE)
+    asm.dup(1);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT); // cd < value
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    // MSTORE(0x40, value)
+    asm.push_u8(0x40);
+    asm.op(OP_MSTORE);
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        !has_detector(&report, "UnboundedCalldataMemoryExpansionBomb"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn batch_eth_per_item_guard_with_accumulation_still_flags() {
+    // Loop accumulates totalSent += ethAmount but only checks ethAmount <= CALLVALUE.
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_ETH, "body", "fallback");
+    asm.push_u8(4); // cursor
+    asm.push_u8(0); // totalSent
+    asm.jump("loop");
+    asm.label("loop");
+    asm.dup(2);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.jumpi("exit");
+    // amount = CALLDATALOAD(cursor) >> 224
+    asm.dup(2);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [c,total,amount]
+    // newTotal = total + amount, preserving amount on top: [c,newTotal,amount]
+    asm.dup(1); // [c,t,a,a]
+    asm.swap(2); // [c,a,a,t]
+    asm.op(OP_ADD); // [c,a,newTotal]
+    asm.swap(1); // [c,newTotal,a]
+    // PER-ITEM ONLY: require(amount <= CALLVALUE)
+    asm.op(OP_CALLVALUE);
+    asm.dup(2); // copies amount -> [c,nt,a,cv,a]
+    asm.op(OP_GT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    emit_batch_call(&mut asm, "accounted_le");
+    asm.swap(1);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.swap(1);
+    asm.jump("loop");
+    asm.label("exit");
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        has_detector(&report, "PackedBatchEthSumMismatchOrOverpay"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn batch_eth_cross_field_accumulation_does_not_cover_sent_value_flags() {
+    // Loop accumulates fieldB into totalSent but CALL sends fieldA with guard totalSent <= CALLVALUE.
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_ETH, "body", "fallback");
+    asm.push_u8(4);
+    asm.push_u8(0);
+    asm.jump("loop");
+    asm.label("loop");
+    asm.dup(2);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_LT);
+    asm.jumpi("exit");
+    // amountA = CALLDATALOAD(cursor) >> 224 (value sent by CALL)
+    asm.dup(2);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR); // [c,total,A]
+    // amountB = CALLDATALOAD(cursor) >> 216 (different calldata field)
+    asm.dup(3);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xd8);
+    asm.op(OP_SHR); // [c,total,A,B]
+    // newTotal = total + B preserving A on top: [c,newTotal,A]
+    asm.swap(1); // [c,total,B,A]
+    asm.swap(2); // [c,A,B,total]
+    asm.op(OP_ADD); // [c,A,newTotal]
+    asm.swap(1); // [c,newTotal,A]
+    // require(newTotal <= CALLVALUE)
+    asm.op(OP_CALLVALUE);
+    asm.dup(3);
+    asm.op(OP_GT);
+    asm.op(OP_ISZERO);
+    asm.jumpi("ok");
+    emit_revert(&mut asm);
+    asm.label("ok");
+    emit_batch_call(&mut asm, "accounted_le");
+    asm.swap(1);
+    asm.push_u8(0x20);
+    asm.op(OP_ADD);
+    asm.swap(1);
+    asm.jump("loop");
+    asm.label("exit");
+    asm.op(OP_STOP);
+    let report = analyze(&asm.finish());
+    assert!(
+        has_detector(&report, "PackedBatchEthSumMismatchOrOverpay"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn batch_eth_inverted_lt_callvalue_polarity_flags() {
+    let code = build_batch_eth_loop(SEL_BATCH_ETH, "inverted_lt");
+    let report = analyze(&code);
+    assert!(
+        has_detector(&report, "PackedBatchEthSumMismatchOrOverpay"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn batch_eth_post_call_guard_does_not_dominate_flags() {
+    let code = build_batch_eth_loop(SEL_BATCH_ETH, "guard_after");
+    let report = analyze(&code);
+    assert!(
+        has_detector(&report, "PackedBatchEthSumMismatchOrOverpay"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn batch_eth_nonpayable_callvalue_revert_value_zero_is_clean() {
+    let code = build_batch_eth_loop(SEL_BATCH_TRANSFER, "nonpayable_zero");
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn dead_block_loop_call_spoof_is_ignored() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, SEL_BATCH_ETH, "body", "fallback");
+    asm.op(OP_STOP);
+    // Unreachable loop with cursor advance and calldata-derived CALL value.
+    asm.label("dead_loop");
+    asm.dup(1);
+    asm.op(OP_CALLDATALOAD);
+    asm.push_u8(0xe0);
+    asm.op(OP_SHR);
+    // CALL value = popped amount.
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.push_u8(0);
+    asm.dup(5);
+    asm.op(OP_CALLER);
+    asm.op(OP_GAS);
+    asm.op(OP_CALL);
+    asm.op(OP_POP);
+    asm.op(OP_POP);
+    asm.op(OP_CALLDATASIZE);
+    asm.op(OP_ADD);
+    asm.jump("dead_loop");
+    let report = analyze(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
