@@ -1908,6 +1908,14 @@ fn build_contract_bytecode(spec: &ContractSpec) -> Vec<u8> {
 // Reachable-only Stage-3 event-topic and custom-error extraction
 // ---------------------------------------------------------------------------
 
+const BUILTIN_ERROR_STRING_SELECTOR: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
+const BUILTIN_PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+const MAX_TRACKED_MEM_ADDR: usize = 0x10_000;
+
+fn is_builtin_revert_selector(selector: [u8; 4]) -> bool {
+    selector == BUILTIN_ERROR_STRING_SELECTOR || selector == BUILTIN_PANIC_SELECTOR
+}
+
 fn is_bitmask(word: &[u8; 32]) -> bool {
     let special = word.iter().filter(|&&b| b == 0x00 || b == 0xff).count();
     special >= 28
@@ -1917,64 +1925,402 @@ fn reachable_blocks(cfg: &ControlFlowGraph) -> BTreeSet<usize> {
     cfg.reachable_from(0, 100_000)
 }
 
-fn extract_reachable_event_topics(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StackValue {
+    Const([u8; 32]),
+    Unknown,
+}
+
+#[derive(Debug, Default)]
+struct BlockState {
+    stack: Vec<StackValue>,
+    memory: BTreeMap<usize, u8>,
+}
+
+impl BlockState {
+    fn pop(&mut self) -> StackValue {
+        self.stack.pop().unwrap_or(StackValue::Unknown)
+    }
+
+    fn push(&mut self, value: StackValue) {
+        self.stack.push(value);
+    }
+
+    fn push_const(&mut self, word: [u8; 32]) {
+        self.stack.push(StackValue::Const(word));
+    }
+
+    fn write_word(&mut self, offset: usize, word: &[u8; 32]) {
+        if offset > MAX_TRACKED_MEM_ADDR {
+            return;
+        }
+        for (i, &byte) in word.iter().enumerate() {
+            self.memory.insert(offset + i, byte);
+        }
+    }
+
+    fn invalidate_word(&mut self, offset: usize) {
+        if offset > MAX_TRACKED_MEM_ADDR {
+            return;
+        }
+        for i in 0..32 {
+            self.memory.remove(&(offset + i));
+        }
+    }
+
+    fn write_byte(&mut self, offset: usize, byte: u8) {
+        if offset <= MAX_TRACKED_MEM_ADDR {
+            self.memory.insert(offset, byte);
+        }
+    }
+
+    fn invalidate_byte(&mut self, offset: usize) {
+        if offset <= MAX_TRACKED_MEM_ADDR {
+            self.memory.remove(&offset);
+        }
+    }
+
+    fn read_word(&self, offset: usize) -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = *self.memory.get(&offset.checked_add(i)?)?;
+        }
+        Some(out)
+    }
+
+    fn read_selector4(&self, offset: usize) -> Option<[u8; 4]> {
+        let mut out = [0u8; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = *self.memory.get(&offset.checked_add(i)?)?;
+        }
+        Some(out)
+    }
+}
+
+fn word_from_usize(value: usize) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&(value as u64).to_be_bytes());
+    word
+}
+
+fn word_as_usize(word: &[u8; 32]) -> Option<usize> {
+    if word[..24].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut tail = [0u8; 8];
+    tail.copy_from_slice(&word[24..]);
+    usize::try_from(u64::from_be_bytes(tail)).ok()
+}
+
+fn add_words(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut carry = 0u16;
+    for i in (0..32).rev() {
+        let sum = u16::from(a[i]) + u16::from(b[i]) + carry;
+        out[i] = sum as u8;
+        carry = sum >> 8;
+    }
+    out
+}
+
+fn sub_words(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let diff = i16::from(a[i]) - i16::from(b[i]) - borrow;
+        if diff < 0 {
+            out[i] = (diff + 256) as u8;
+            borrow = 1;
+        } else {
+            out[i] = diff as u8;
+            borrow = 0;
+        }
+    }
+    out
+}
+
+fn bitwise_words(a: &[u8; 32], b: &[u8; 32], op: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = match op {
+            0x16 => a[i] & b[i],
+            0x17 => a[i] | b[i],
+            _ => a[i] ^ b[i],
+        };
+    }
+    out
+}
+
+fn shl_word(value: &[u8; 32], shift: usize) -> [u8; 32] {
+    if shift >= 256 {
+        return [0u8; 32];
+    }
+    let byte_shift = shift / 8;
+    let bit_shift = shift % 8;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(src) = i.checked_add(byte_shift).filter(|&s| s < 32) else {
+            continue;
+        };
+        let mut byte = value[src] << bit_shift;
+        if bit_shift != 0
+            && let Some(&next) = value.get(src + 1)
+        {
+            byte |= next >> (8 - bit_shift);
+        }
+        *slot = byte;
+    }
+    out
+}
+
+fn shr_word(value: &[u8; 32], shift: usize) -> [u8; 32] {
+    if shift >= 256 {
+        return [0u8; 32];
+    }
+    let byte_shift = shift / 8;
+    let bit_shift = shift % 8;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(src) = i.checked_sub(byte_shift) else {
+            continue;
+        };
+        let mut byte = value[src] >> bit_shift;
+        if bit_shift != 0 && src > 0 {
+            byte |= value[src - 1] << (8 - bit_shift);
+        }
+        *slot = byte;
+    }
+    out
+}
+
+fn is_zero_word(word: &[u8; 32]) -> bool {
+    word.iter().all(|&b| b == 0)
+}
+
+fn simulate_block_for_sinks(
+    slice: &[Instruction],
+    topics: &mut BTreeSet<String>,
+    revert_selectors: &mut BTreeSet<[u8; 4]>,
+) {
+    let mut state = BlockState::default();
+    for insn in slice {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f => state.push_const(word_from_usize(0)),
+            0x60..=0x7f => {
+                let word = insn.imm_as_word32().unwrap_or([0u8; 32]);
+                state.push_const(word);
+            }
+            0x80..=0x8f => {
+                let depth = usize::from(byte - 0x80);
+                let value = if state.stack.len() > depth {
+                    state.stack[state.stack.len() - 1 - depth].clone()
+                } else {
+                    StackValue::Unknown
+                };
+                state.push(value);
+            }
+            0x90..=0x9f => {
+                let depth = usize::from(byte - 0x90 + 1);
+                if state.stack.len() > depth {
+                    let top = state.stack.len() - 1;
+                    state.stack.swap(top, top - depth);
+                }
+            }
+            0x50 => {
+                state.pop();
+            }
+            0x01 | 0x03 | 0x16 | 0x17 | 0x18 | 0x1b | 0x1c => {
+                let a = state.pop();
+                let b = state.pop();
+                let result = match (a, b) {
+                    (StackValue::Const(a), StackValue::Const(b)) => {
+                        let word = match byte {
+                            0x01 => add_words(&a, &b),
+                            0x03 => sub_words(&a, &b),
+                            0x16..=0x18 => bitwise_words(&a, &b, byte),
+                            0x1b => word_as_usize(&a)
+                                .map(|shift| shl_word(&b, shift))
+                                .unwrap_or([0u8; 32]),
+                            0x1c => word_as_usize(&a)
+                                .map(|shift| shr_word(&b, shift))
+                                .unwrap_or([0u8; 32]),
+                            _ => [0u8; 32],
+                        };
+                        StackValue::Const(word)
+                    }
+                    _ => StackValue::Unknown,
+                };
+                state.push(result);
+            }
+            0x15 => {
+                let value = state.pop();
+                let result = match value {
+                    StackValue::Const(word) => {
+                        StackValue::Const(word_from_usize(usize::from(is_zero_word(&word))))
+                    }
+                    StackValue::Unknown => StackValue::Unknown,
+                };
+                state.push(result);
+            }
+            0x14 => {
+                let a = state.pop();
+                let b = state.pop();
+                let result = match (a, b) {
+                    (StackValue::Const(a), StackValue::Const(b)) => {
+                        StackValue::Const(word_from_usize(usize::from(a == b)))
+                    }
+                    _ => StackValue::Unknown,
+                };
+                state.push(result);
+            }
+            0x52 => {
+                let offset = state.pop();
+                let value = state.pop();
+                match offset {
+                    StackValue::Const(word) => {
+                        if let Some(offset) = word_as_usize(&word) {
+                            if offset <= MAX_TRACKED_MEM_ADDR {
+                                match value {
+                                    StackValue::Const(value) => {
+                                        state.write_word(offset, &value);
+                                    }
+                                    StackValue::Unknown => state.invalidate_word(offset),
+                                }
+                            }
+                        } else {
+                            state.memory.clear();
+                        }
+                    }
+                    StackValue::Unknown => state.memory.clear(),
+                }
+            }
+            0x53 => {
+                let offset = state.pop();
+                let value = state.pop();
+                match offset {
+                    StackValue::Const(word) => {
+                        if let Some(offset) = word_as_usize(&word) {
+                            match value {
+                                StackValue::Const(value) => {
+                                    state.write_byte(offset, value[31]);
+                                }
+                                StackValue::Unknown => state.invalidate_byte(offset),
+                            }
+                        } else {
+                            state.memory.clear();
+                        }
+                    }
+                    StackValue::Unknown => state.memory.clear(),
+                }
+            }
+            0x51 => {
+                let offset = state.pop();
+                let result = match offset {
+                    StackValue::Const(word) => word_as_usize(&word)
+                        .and_then(|offset| state.read_word(offset))
+                        .map(StackValue::Const)
+                        .unwrap_or(StackValue::Unknown),
+                    StackValue::Unknown => StackValue::Unknown,
+                };
+                state.push(result);
+            }
+            0xa0 => {
+                // LOG0 consumes only offset and size; it has zero topics.
+                state.pop();
+                state.pop();
+            }
+            0xa1..=0xa4 => {
+                // LOG1..LOG4(offset, size, topic0, [topic1..])
+                let arity = usize::from(byte - 0xa0);
+                state.pop(); // offset
+                state.pop(); // size
+                let topic0 = state.pop();
+                for _ in 1..arity {
+                    state.pop();
+                }
+                if let StackValue::Const(word) = topic0
+                    && !is_bitmask(&word)
+                {
+                    topics.insert(hex32(word));
+                }
+            }
+            0xfd => {
+                // REVERT(offset, size): only a non-empty buffer (>= 4 bytes) that was
+                // actually populated with memory writes in this block can encode an error.
+                let offset = state.pop();
+                let size = state.pop();
+                if let (StackValue::Const(off_word), StackValue::Const(size_word)) = (offset, size)
+                    && let (Some(offset), Some(size)) =
+                        (word_as_usize(&off_word), word_as_usize(&size_word))
+                    && size >= 4
+                    && offset <= MAX_TRACKED_MEM_ADDR
+                    && let Some(selector) = state.read_selector4(offset)
+                {
+                    revert_selectors.insert(selector);
+                }
+            }
+            0x37 | 0x39 | 0x3e | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                // Memory-overwriting copies/calls invalidate tracked bytes conservatively.
+                for _ in 0..insn.opcode.inputs {
+                    state.pop();
+                }
+                state.memory.clear();
+                for _ in 0..insn.opcode.outputs {
+                    state.push(StackValue::Unknown);
+                }
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    state.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    state.push(StackValue::Unknown);
+                }
+            }
+        }
+    }
+}
+
+fn extract_reachable_sinks(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, BTreeSet<[u8; 4]>) {
     let mut topics = BTreeSet::new();
+    let mut revert_selectors = BTreeSet::new();
     for block_pc in reachable_blocks(cfg) {
         let Some(block) = cfg.blocks.get(&block_pc) else {
             continue;
         };
         let slice = &insns[block.insn_start..block.insn_end];
-        for (idx, insn) in slice.iter().enumerate() {
-            if !(0xa1..=0xa4).contains(&insn.opcode.byte) {
-                continue;
-            }
-            for prev in slice[..idx].iter().rev().take(24) {
-                if prev.opcode.byte == 0x5b || prev.opcode.is_terminator {
-                    break;
-                }
-                if prev.opcode.byte == 0x7f && prev.immediate.len() == 32 {
-                    let mut word = [0u8; 32];
-                    word.copy_from_slice(&prev.immediate);
-                    if !is_bitmask(&word) {
-                        topics.insert(hex32(word));
-                    }
-                    break;
-                }
-            }
-        }
+        simulate_block_for_sinks(slice, &mut topics, &mut revert_selectors);
     }
-    topics
+    (topics, revert_selectors)
+}
+
+fn extract_reachable_event_topics(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> BTreeSet<String> {
+    extract_reachable_sinks(insns, cfg).0
+}
+
+fn extract_reachable_revert_selectors(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> BTreeSet<[u8; 4]> {
+    extract_reachable_sinks(insns, cfg).1
 }
 
 fn extract_reachable_custom_errors(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> BTreeSet<String> {
-    let mut errors = BTreeSet::new();
-    for block_pc in reachable_blocks(cfg) {
-        let Some(block) = cfg.blocks.get(&block_pc) else {
-            continue;
-        };
-        let slice = &insns[block.insn_start..block.insn_end];
-        for (idx, insn) in slice.iter().enumerate() {
-            if insn.opcode.byte != 0xfd {
-                continue;
-            }
-            let start = idx.saturating_sub(16);
-            for candidate in &slice[start..idx] {
-                if candidate.opcode.byte == 0x63
-                    && candidate.immediate.len() == 4
-                    && let Some(sel) = candidate.imm_as_selector4()
-                {
-                    errors.insert(hex4(sel));
-                }
-            }
-        }
-    }
-    errors
+    extract_reachable_revert_selectors(insns, cfg)
+        .into_iter()
+        .filter(|selector| !is_builtin_revert_selector(*selector))
+        .map(hex4)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,14 +2505,22 @@ fn evaluate_contract(spec: &ContractSpec, measure_latency: bool) -> ContractRepo
 }
 
 fn mean_of_i64(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f64>() / values.len() as f64
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for &value in values {
+        if value.is_finite() {
+            sum += value;
+            count += 1;
+        }
     }
+    if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
 fn summarize_group(reports: &[&ContractReport]) -> (f64, f64, f64, f64, f64, f64, f64, bool) {
+    if reports.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+    }
+
     let selector_macro_f1 = mean_of_i64(&reports.iter().map(|r| r.selector.f1).collect::<Vec<_>>());
     let event_topic_macro_f1 =
         mean_of_i64(&reports.iter().map(|r| r.event_topic.f1).collect::<Vec<_>>());
@@ -2217,11 +2571,11 @@ fn summarize_group(reports: &[&ContractReport]) -> (f64, f64, f64, f64, f64, f64
 }
 
 fn p95(values: &[f64]) -> f64 {
-    if values.is_empty() {
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
         return 0.0;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted.sort_by(f64::total_cmp);
     let idx = ((sorted.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);
     sorted[idx.min(sorted.len() - 1)]
 }
@@ -2364,10 +2718,10 @@ fn keccak256_matches_known_vectors() {
         hex32(event_topic_for("Transfer(address,address,uint256)")),
         "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
     );
-    assert_eq!(
-        hex4(selector_for("Error(uint256)")),
-        hex4(selector_for("Error(uint256)"))
-    );
+    assert_eq!(hex4(selector_for("Error(string)")), "0x08c379a0");
+    assert_eq!(selector_for("Error(string)"), BUILTIN_ERROR_STRING_SELECTOR);
+    assert_eq!(hex4(selector_for("Panic(uint256)")), "0x4e487b71");
+    assert_eq!(selector_for("Panic(uint256)"), BUILTIN_PANIC_SELECTOR);
 }
 
 #[test]
@@ -2448,6 +2802,10 @@ fn corpus_has_forty_contracts_across_ten_families() {
             assert!(
                 !truth.selectors.contains(err),
                 "error/selector collision in fixture"
+            );
+            assert!(
+                err != &hex4(BUILTIN_ERROR_STRING_SELECTOR) && err != &hex4(BUILTIN_PANIC_SELECTOR),
+                "built-in revert selectors must not be listed as custom errors"
             );
         }
     }
@@ -2877,4 +3235,395 @@ fn full_forty_contract_benchmark_regression_gate() {
     assert!(latency.max_ms < 2000.0, "max_ms={}", latency.max_ms);
     assert!(latency.p95_ms <= latency.max_ms);
     assert!(latency.mean_ms > 0.0);
+}
+
+#[test]
+fn push32_eip1967_slot_is_not_leaked_as_log_topic() {
+    let slot = eip1967_slot("eip1967.proxy.implementation");
+    let real_topic = event_topic_for("ProxyUpgraded(address)");
+    let mut a = Assembler::new();
+    // SLOAD of the EIP-1967 implementation slot followed by a LOG1 whose stack is
+    // intentionally missing its topic0 operand: the slot must not be borrowed from below.
+    a.push32(slot);
+    a.op(0x54); // SLOAD
+    a.op(0x50); // POP
+    a.push1(0x20);
+    a.push0();
+    a.op(0xa1); // LOG1(offset=0, size=0x20, topic0=<missing/unknown>)
+    // Then a valid LOG1 to prove the extractor still finds real consumed topics.
+    a.push32(real_topic);
+    a.push1(0x20);
+    a.push0();
+    a.op(0xa1);
+    a.op(0x00);
+    let code = a.finish();
+    let (_, insns, cfg) = analyze(&code);
+    let topics = extract_reachable_event_topics(&insns, &cfg);
+    assert!(
+        !topics.contains(&hex32(slot)),
+        "EIP-1967 slot leaked: {topics:?}"
+    );
+    assert!(topics.contains(&hex32(real_topic)));
+    assert_eq!(topics.len(), 1);
+}
+
+#[test]
+fn log0_zero_topics_is_not_an_event_topic_false_positive() {
+    let decoy = event_topic_for("ZeroTopicDecoy(uint256)");
+    let mut a = Assembler::new();
+    a.push32(decoy);
+    a.push1(0x20);
+    a.push0();
+    a.op(0xa0); // LOG0 consumes offset and size only; it emits zero topics.
+    a.op(0x00);
+    let code = a.finish();
+    let (_, insns, cfg) = analyze(&code);
+    let topics = extract_reachable_event_topics(&insns, &cfg);
+    assert!(topics.is_empty(), "LOG0 leaked a topic: {topics:?}");
+    assert!(!topics.contains(&hex32(decoy)));
+}
+
+#[test]
+fn bare_revert_zero_size_does_not_extract_stale_memory_error() {
+    let stale = selector_for("StaleCustomError(uint256)");
+    let mut a = Assembler::new();
+    a.push4(stale);
+    a.push1(0xe0);
+    a.op(0x1b); // SHL(224, stale)
+    a.push0();
+    a.op(0x52); // MSTORE(0, stale << 224) -> stale selector sits in memory[0..4]
+    a.push0(); // size = 0
+    a.push0(); // offset = 0
+    a.op(0xfd); // bare REVERT(0, 0)
+    let code = a.finish();
+    let (_, insns, cfg) = analyze(&code);
+    let reverts = extract_reachable_revert_selectors(&insns, &cfg);
+    assert!(
+        reverts.is_empty(),
+        "stale memory leaked on REVERT(0, 0): {reverts:?}"
+    );
+    let custom = extract_reachable_custom_errors(&insns, &cfg);
+    assert!(custom.is_empty());
+}
+
+#[test]
+fn custom_error_from_mstore_offset_minus_28_push4_is_extracted() {
+    let error = selector_for("OffsetAdjustedError(uint256)");
+    let revert_offset = 0x24usize;
+    let expected: BTreeSet<String> = [hex4(error)].into_iter().collect();
+
+    // Literal MSTORE(off - 28, PUSH4 sel): selector lands at off.
+    let mut a = Assembler::new();
+    a.push4(error);
+    a.push1((revert_offset - 28) as u8);
+    a.op(0x52); // MSTORE(0x08, PUSH4 sel)
+    a.push1(0x04);
+    a.push1(revert_offset as u8);
+    a.op(0xfd); // REVERT(0x24, 4)
+    let code = a.finish();
+    let (_, insns, cfg) = analyze(&code);
+    assert!(extract_reachable_revert_selectors(&insns, &cfg).contains(&error));
+    assert_eq!(extract_reachable_custom_errors(&insns, &cfg), expected);
+
+    // Computed off - 28 via PUSH1 28; PUSH1 off; SUB.
+    let mut b = Assembler::new();
+    b.push4(error);
+    b.push1(28);
+    b.push1(revert_offset as u8);
+    b.op(0x03); // SUB: off - 28
+    b.op(0x52);
+    b.push1(0x04);
+    b.push1(revert_offset as u8);
+    b.op(0xfd);
+    let code = b.finish();
+    let (_, insns, cfg) = analyze(&code);
+    assert!(extract_reachable_revert_selectors(&insns, &cfg).contains(&error));
+}
+
+#[test]
+fn custom_error_from_push32_and_shl_encodings_is_extracted() {
+    let error = selector_for("EncodedError(address,uint256)");
+    let expected: BTreeSet<String> = [hex4(error)].into_iter().collect();
+
+    // MSTORE(offset, PUSH32 sel || 28 zero bytes).
+    let mut word = [0u8; 32];
+    word[..4].copy_from_slice(&error);
+    let mut a = Assembler::new();
+    a.push32(word);
+    a.push1(0x40);
+    a.op(0x52); // MSTORE(0x40, word)
+    a.push1(0x04);
+    a.push1(0x40);
+    a.op(0xfd); // REVERT(0x40, 4)
+    let code = a.finish();
+    let (_, insns, cfg) = analyze(&code);
+    assert_eq!(extract_reachable_custom_errors(&insns, &cfg), expected);
+
+    // MSTORE(offset, SHL(224, sel)) with a larger revert size.
+    let mut b = Assembler::new();
+    b.push4(error);
+    b.push1(0xe0);
+    b.op(0x1b); // SHL(224, sel)
+    b.push1(0x20);
+    b.op(0x52); // MSTORE(0x20, sel << 224)
+    b.push1(0x24);
+    b.push1(0x20);
+    b.op(0xfd); // REVERT(0x20, 0x24)
+    let code = b.finish();
+    let (_, insns, cfg) = analyze(&code);
+    assert_eq!(extract_reachable_custom_errors(&insns, &cfg), expected);
+}
+
+#[test]
+fn builtin_error_string_and_panic_are_distinguished_from_custom_errors() {
+    assert_eq!(hex4(BUILTIN_ERROR_STRING_SELECTOR), "0x08c379a0");
+    assert_eq!(hex4(BUILTIN_PANIC_SELECTOR), "0x4e487b71");
+    assert_eq!(selector_for("Error(string)"), BUILTIN_ERROR_STRING_SELECTOR);
+    assert_eq!(selector_for("Panic(uint256)"), BUILTIN_PANIC_SELECTOR);
+
+    for (signature, builtin) in [
+        ("Error(string)", true),
+        ("Panic(uint256)", true),
+        ("CustomFailure(uint256)", false),
+    ] {
+        let selector = selector_for(signature);
+        let mut a = Assembler::new();
+        emit_error_revert(&mut a, selector);
+        let code = a.finish();
+        let (_, insns, cfg) = analyze(&code);
+        let all_reverts = extract_reachable_revert_selectors(&insns, &cfg);
+        let custom_errors = extract_reachable_custom_errors(&insns, &cfg);
+        assert!(
+            all_reverts.contains(&selector),
+            "{signature} revert selector was not extracted"
+        );
+        assert_eq!(is_builtin_revert_selector(selector), builtin, "{signature}");
+        if builtin {
+            assert!(
+                !custom_errors.contains(&hex4(selector)),
+                "{signature} leaked into custom errors"
+            );
+            assert!(custom_errors.is_empty());
+        } else {
+            assert_eq!(custom_errors.len(), 1);
+            assert!(custom_errors.contains(&hex4(selector)));
+        }
+    }
+}
+
+#[test]
+fn p95_handles_empty_single_and_forty_values() {
+    assert_eq!(p95(&[]), 0.0);
+    assert!(p95(&[]).is_finite());
+    assert_eq!(p95(&[12.5]), 12.5);
+
+    let values: Vec<f64> = (1..=40).map(|n| n as f64).collect();
+    assert_eq!(p95(&values), 38.0);
+    let mut reversed = values.clone();
+    reversed.reverse();
+    assert_eq!(p95(&reversed), 38.0);
+    assert!(p95(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY]).is_finite());
+}
+
+#[test]
+fn scorer_handles_empty_single_and_forty_element_slices_without_nan() {
+    let check_aggregate = |agg: &AggregateReport| {
+        for (name, value) in [
+            ("selector_macro_f1", agg.selector_macro_f1),
+            ("selector_precision_macro", agg.selector_precision_macro),
+            ("selector_recall_macro", agg.selector_recall_macro),
+            ("event_topic_macro_f1", agg.event_topic_macro_f1),
+            ("event_topic_recall", agg.event_topic_recall),
+            ("event_topic_precision", agg.event_topic_precision),
+            ("custom_error_recovery_rate", agg.custom_error_recovery_rate),
+            ("custom_error_macro_f1", agg.custom_error_macro_f1),
+            (
+                "proxy_classification_accuracy",
+                agg.proxy_classification_accuracy,
+            ),
+            (
+                "fallback_classification_accuracy",
+                agg.fallback_classification_accuracy,
+            ),
+        ] {
+            assert!(value.is_finite(), "{name} must be finite, got {value}");
+        }
+    };
+    let check_latency = |latency: &LatencyReport| {
+        for (name, value) in [
+            ("total_ms", latency.total_ms),
+            ("mean_ms", latency.mean_ms),
+            ("p95_ms", latency.p95_ms),
+            ("max_ms", latency.max_ms),
+            ("budget_ms", latency.budget_ms),
+        ] {
+            assert!(value.is_finite(), "{name} must be finite, got {value}");
+        }
+        assert!(latency.p95_ms <= latency.max_ms || latency.max_ms == 0.0);
+    };
+
+    let empty = run_benchmark(&[], false);
+    assert_eq!(empty.contract_count, 0);
+    assert_eq!(empty.family_count, 0);
+    assert!(empty.contracts.is_empty());
+    assert!(empty.families.is_empty());
+    assert!(empty.latency.is_none());
+    check_aggregate(&empty.aggregate);
+
+    let empty_timed = run_benchmark(&[], true);
+    check_aggregate(&empty_timed.aggregate);
+    let empty_latency = empty_timed.latency.as_ref().expect("empty latency report");
+    check_latency(empty_latency);
+    assert_eq!(empty_latency.total_ms, 0.0);
+    assert_eq!(empty_latency.mean_ms, 0.0);
+    assert_eq!(empty_latency.p95_ms, 0.0);
+    assert_eq!(empty_latency.max_ms, 0.0);
+
+    let specs = contract_specs();
+    let single = run_benchmark(&specs[..1], false);
+    assert_eq!(single.contract_count, 1);
+    check_aggregate(&single.aggregate);
+    assert!(single.families.iter().all(|f| f.contract_count == 1));
+    let single_timed = run_benchmark(&specs[..1], true);
+    check_aggregate(&single_timed.aggregate);
+    check_latency(
+        single_timed
+            .latency
+            .as_ref()
+            .expect("single latency report"),
+    );
+
+    let full = run_benchmark(&specs, false);
+    assert_eq!(full.contract_count, 40);
+    assert_eq!(full.family_count, 10);
+    check_aggregate(&full.aggregate);
+    for family in &full.families {
+        for (name, value) in [
+            ("selector_macro_f1", family.selector_macro_f1),
+            ("event_topic_macro_f1", family.event_topic_macro_f1),
+            ("event_topic_recall", family.event_topic_recall),
+            (
+                "custom_error_recovery_rate",
+                family.custom_error_recovery_rate,
+            ),
+            ("custom_error_macro_f1", family.custom_error_macro_f1),
+            (
+                "proxy_classification_accuracy",
+                family.proxy_classification_accuracy,
+            ),
+            (
+                "fallback_classification_accuracy",
+                family.fallback_classification_accuracy,
+            ),
+        ] {
+            assert!(
+                value.is_finite(),
+                "{} {name} must be finite, got {value}",
+                family.family
+            );
+        }
+    }
+    let full_timed = run_benchmark(&specs, true);
+    check_aggregate(&full_timed.aggregate);
+    check_latency(full_timed.latency.as_ref().expect("full latency report"));
+}
+
+#[test]
+fn corpus_names_titles_bytecodes_unique_and_all_analyzable() {
+    let specs = contract_specs();
+    let mut names = BTreeSet::new();
+    let mut titles = BTreeSet::new();
+    let mut codehashes = BTreeSet::new();
+    for spec in &specs {
+        assert!(names.insert(spec.id), "duplicate contract name {}", spec.id);
+        assert!(
+            titles.insert(spec.title),
+            "duplicate contract title {}",
+            spec.title
+        );
+        let code = build_contract_bytecode(spec);
+        let (analysis, insns, cfg) = analyze(&code);
+        assert_eq!(analysis.codehash, hex32(keccak256(&code)));
+        assert_eq!(analysis.raw_len, code.len());
+        assert_eq!(analysis.instruction_count, insns.len());
+        assert_eq!(analysis.block_count, cfg.blocks.len());
+        assert!(
+            codehashes.insert(analysis.codehash),
+            "duplicate bytecode for {}",
+            spec.id
+        );
+    }
+    assert_eq!(specs.len(), 40);
+    assert_eq!(names.len(), 40);
+    assert_eq!(titles.len(), 40);
+    assert_eq!(codehashes.len(), 40);
+}
+
+#[test]
+fn json_escapes_special_characters_in_contract_and_family_names() {
+    let spec = ContractSpec {
+        id: "id\"quote\\backslash\nnewline\ttab",
+        family: "family\"quote\\slash\nline\u{00e9}",
+        title: "title \"quoted\" \\ path\nnext",
+        functions: &[],
+        events: &[],
+        errors: &[],
+        shape: FixtureShape::MinimalClone,
+        expected_proxy: ExpectedProxy::Eip1167MinimalProxy,
+        expected_fallback: false,
+        expected_metadata_compiler: None,
+    };
+    let scorecard = run_benchmark(std::slice::from_ref(&spec), false);
+    let json = canonical_json(&scorecard);
+    assert!(!json.contains('\n'));
+    assert!(!json.contains('\t'));
+    assert!(json.contains("\\\""));
+    assert!(json.contains("\\\\"));
+    assert!(json.contains("\\n"));
+    assert!(json.contains("\\t"));
+    let parsed: BenchmarkScorecard = serde_json::from_str(&json).expect("escaped json parses");
+    assert_eq!(parsed, scorecard);
+    assert_eq!(parsed.contracts[0].id, spec.id);
+    assert_eq!(parsed.contracts[0].family, spec.family);
+    assert_eq!(parsed.contracts[0].title, spec.title);
+    assert_eq!(parsed.families[0].family, spec.family);
+}
+
+#[test]
+fn adversarial_24kib_bytecode_analysis_stays_under_one_second() {
+    let slot = eip1967_slot("eip1967.proxy.implementation");
+    let topic = event_topic_for("AdversarialHotPathEvent(uint256)");
+    let mut code = Vec::with_capacity(24 * 1024);
+    // Repeated reachable SLOAD-of-slot followed by a genuine LOG1 whose topic0 is
+    // pushed separately; the storage slot must never be reported as a topic.
+    while code.len() + 72 <= 24 * 1024 {
+        code.push(0x7f);
+        code.extend_from_slice(&slot);
+        code.push(0x54); // SLOAD
+        code.push(0x50); // POP
+        code.push(0x7f);
+        code.extend_from_slice(&topic);
+        code.push(0x60);
+        code.push(0x20);
+        code.push(0x5f); // PUSH0 offset
+        code.push(0xa1); // LOG1
+    }
+    code.extend_from_slice(&[0x5b, 0x00, 0xff, 0xff]);
+    assert!(code.len() >= 24 * 1024 - 80);
+    assert!(code.len() <= 24 * 1024);
+
+    let start = Instant::now();
+    let (analysis, insns, cfg) = analyze(&code);
+    let topics = extract_reachable_event_topics(&insns, &cfg);
+    let errors = extract_reachable_custom_errors(&insns, &cfg);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "24 KiB adversarial analysis took {elapsed:?}"
+    );
+    let expected: BTreeSet<String> = [hex32(topic)].into_iter().collect();
+    assert_eq!(topics, expected);
+    assert!(!topics.contains(&hex32(slot)));
+    assert!(errors.is_empty());
+    assert!(!analysis.codehash.is_empty());
 }
