@@ -324,6 +324,7 @@ struct BlockSummary {
     s_stores: Vec<StorageOp>,
     t_stores: Vec<StorageOp>,
     nonstatic_call_pcs: Vec<usize>,
+    returns: Vec<(usize, Option<Expr>)>,
     cond: Option<Expr>,
     cond_pc: Option<usize>,
     sub_terms: Vec<Expr>,
@@ -602,7 +603,15 @@ fn simulate_block(
                     state.push(Expr::unknown("call-ret"));
                 }
             }
-            0xf3 | 0xfd | 0xfe => break,
+            0xf3 => {
+                // RETURN pops offset then size; capture the returned word when static.
+                let off = state.pop();
+                let _size = state.pop();
+                let value = const_u64(&off).and_then(|o| state.mem.get(&o).cloned());
+                summary.returns.push((insn.pc, value));
+                break;
+            }
+            0xfd | 0xfe => break,
             _ => {
                 let inputs = insn.opcode.inputs as usize;
                 let outputs = insn.opcode.outputs as usize;
@@ -815,7 +824,8 @@ fn const_is_zero(expr: &Expr) -> bool {
 
 fn const_is_nonzero_addr(expr: &Expr) -> bool {
     match expr {
-        Expr::ConstBytes(bytes) => bytes.len() >= 8 && bytes.iter().any(|&b| b != 0),
+        Expr::ConstU64(v) => *v != 0,
+        Expr::ConstBytes(bytes) => bytes.iter().any(|&b| b != 0),
         _ => false,
     }
 }
@@ -1247,6 +1257,119 @@ fn detect_double_claim(
     None
 }
 
+fn is_calldata_word4(expr: &Expr) -> bool {
+    match expr {
+        Expr::CalldataLoad(inner) => const_u64(inner) == Some(4),
+        _ => false,
+    }
+}
+
+/// Bounded evaluator for supportInterface control flow under a concrete
+/// `bytes4` argument value. Unknown operations conservatively return `None`.
+fn eval_expr_with_arg4(expr: &Expr, arg4: u64) -> Option<u64> {
+    match expr {
+        Expr::ConstU64(v) => Some(*v),
+        Expr::ConstBytes(bytes) if bytes.len() <= 8 => {
+            let mut v = 0u64;
+            for b in bytes {
+                v = (v << 8) | u64::from(*b);
+            }
+            Some(v)
+        }
+        Expr::CalldataLoad(inner) if const_u64(inner) == Some(4) => Some(arg4),
+        Expr::UnaryOp { op: "ISZERO", arg } => {
+            Some(u64::from(eval_expr_with_arg4(arg, arg4)? == 0))
+        }
+        Expr::UnaryOp { op: "NOT", arg } => Some(!eval_expr_with_arg4(arg, arg4)?),
+        Expr::BinOp { op, lhs, rhs } => {
+            // Real Solidity ABI decoders right-shift the left-aligned bytes4
+            // word. Model that shape without requiring 256-bit constants.
+            if *op == "SHR" && is_calldata_word4(lhs) && const_u64(rhs).is_some_and(|s| s >= 192) {
+                return Some(arg4);
+            }
+            if *op == "SHR" && is_calldata_word4(rhs) && const_u64(lhs).is_some_and(|s| s >= 192) {
+                return Some(arg4);
+            }
+            let a = eval_expr_with_arg4(lhs, arg4)?;
+            let b = eval_expr_with_arg4(rhs, arg4)?;
+            match *op {
+                "ADD" => Some(a.wrapping_add(b)),
+                "SUB" => Some(a.wrapping_sub(b)),
+                "MUL" => Some(a.wrapping_mul(b)),
+                "DIV" if b != 0 => Some(a / b),
+                "MOD" if b != 0 => Some(a % b),
+                "EQ" => Some(u64::from(a == b)),
+                "LT" => Some(u64::from(a < b)),
+                "GT" => Some(u64::from(a > b)),
+                "AND" => Some(a & b),
+                "OR" => Some(a | b),
+                "XOR" => Some(a ^ b),
+                "SHL" if b < 64 => Some(a.wrapping_shl(b as u32)),
+                "SHR" if b < 64 => Some(a.wrapping_shr(b as u32)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// ERC-165 requires `supportsInterface(0xffffffff) == false`. A function that
+/// returns true for the wildcard ID (including unconditional `return true`)
+/// spoofs interface support.
+fn supports_interface_wildcard_true(
+    entry_pc: usize,
+    summaries: &BTreeMap<usize, BlockSummary>,
+    cfg: &ControlFlowGraph,
+) -> Option<usize> {
+    if !summaries.contains_key(&entry_pc) || !cfg.blocks.contains_key(&entry_pc) {
+        return None;
+    }
+    for arg4 in [0xffff_ffffu64] {
+        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        visited.insert(entry_pc);
+        queue.push_back(entry_pc);
+        while let Some(pc) = queue.pop_front() {
+            let Some(summary) = summaries.get(&pc) else {
+                continue;
+            };
+            for (return_pc, value) in &summary.returns {
+                if let Some(expr) = value
+                    && eval_expr_with_arg4(expr, arg4).is_some_and(|v| v != 0)
+                {
+                    return Some(*return_pc);
+                }
+            }
+            let Some(blk) = cfg.blocks.get(&pc) else {
+                continue;
+            };
+            for edge in &blk.edges {
+                let feasible = match edge.kind {
+                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse => match summary
+                        .cond
+                        .as_ref()
+                        .and_then(|c| eval_expr_with_arg4(c, arg4))
+                    {
+                        Some(v) => {
+                            if matches!(edge.kind, EdgeKind::ConditionalJumpTrue) {
+                                v != 0
+                            } else {
+                                v == 0
+                            }
+                        }
+                        None => true,
+                    },
+                    _ => true,
+                };
+                if feasible && visited.insert(edge.target_pc) {
+                    queue.push_back(edge.target_pc);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn detect_contract(raw_bytecode: &[u8]) -> ResearchReport {
     let (analysis, insns, cfg) = analyze_bytecode(raw_bytecode);
     let fulfillment = official_fulfillment_selectors();
@@ -1276,12 +1399,9 @@ fn detect_contract(raw_bytecode: &[u8]) -> ResearchReport {
         if [SEL_REQUEST_DEPOSIT, SEL_REQUEST_REDEEM].contains(&selector)
             || (async_context && [SEL_DEPOSIT_3, SEL_REDEEM_3].contains(&selector))
         {
-            let offsets: &[u64] =
-                if selector == SEL_REQUEST_DEPOSIT || selector == SEL_REQUEST_REDEEM {
-                    &[0x24, 0x44]
-                } else {
-                    &[0x44]
-                };
+            // All four entrypoints authorize the owner/controller in arg2
+            // (CALLDATALOAD(68) == 0x44), never the receiver/controller in arg1 (36).
+            let offsets: &[u64] = &[0x44];
             let effects = |summary: &BlockSummary| {
                 let mut pcs = summary
                     .s_stores
@@ -1335,6 +1455,23 @@ fn detect_contract(raw_bytecode: &[u8]) -> ResearchReport {
                     message: "fulfillment/settlement mutates request or rate state without a dominating polarity-checked curator/owner/keeper CALLER guard".to_string(),
                 });
             }
+        }
+
+        // Detector 5: ERC-165 wildcard-true supportsInterface spoof.
+        if selector == SEL_SUPPORTS_INTERFACE
+            && let Some(pc) = supports_interface_wildcard_true(entry_pc, &summaries, &cfg)
+        {
+            findings.push(Finding {
+                detector: "WildcardSupportsInterfaceSpoof".to_string(),
+                severity: "Medium".to_string(),
+                function: name.clone(),
+                selector: hex4(selector),
+                entry_pc,
+                evidence_pc: pc,
+                message:
+                    "supportsInterface returns true for wildcard 0xffffffff instead of rejecting it"
+                        .to_string(),
+            });
         }
 
         // Detector 4a: setOperator missing self-operator revert.
@@ -1601,6 +1738,49 @@ fn emit_operator_mapping_slot(asm: &mut Asm, key_offset: u64, base_slot: u64) {
     asm.push_u64(0x40);
     asm.push_u64(0);
     asm.op(0x20); // inner mapping slot
+}
+
+/// Vyper-style nested mapping slot `keccak256(keccak256(slot || key) || CALLER)`.
+fn emit_vyper_operator_mapping_slot(asm: &mut Asm, key_offset: u64, base_slot: u64) {
+    // inner = keccak256(slot || key)
+    asm.push_u64(base_slot);
+    emit_mstore_const(asm, 0);
+    asm.push_u64(key_offset);
+    asm.op(0x35); // CALLDATALOAD (owner/controller)
+    emit_mstore_const(asm, 0x20);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(0x20); // KECCAK256 -> inner
+    // outer = keccak256(inner || CALLER)
+    asm.push_u64(0);
+    asm.op(0x52); // MSTORE mem[0] = inner
+    asm.op(0x33); // CALLER
+    emit_mstore_const(asm, 0x20);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(0x20); // KECCAK256 -> outer
+}
+
+/// `keccak256(CALLER || slot)` mapping slot (`curators[CALLER]`, Solidity order).
+fn emit_caller_mapping_slot_solidity(asm: &mut Asm, base_slot: u64) {
+    asm.op(0x33); // CALLER
+    emit_mstore_const(asm, 0);
+    asm.push_u64(base_slot);
+    emit_mstore_const(asm, 0x20);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(0x20); // KECCAK256
+}
+
+/// `keccak256(slot || CALLER)` mapping slot (`curators[CALLER]`, Vyper order).
+fn emit_caller_mapping_slot_vyper(asm: &mut Asm, base_slot: u64) {
+    asm.push_u64(base_slot);
+    emit_mstore_const(asm, 0);
+    asm.op(0x33); // CALLER
+    emit_mstore_const(asm, 0x20);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(0x20); // KECCAK256
 }
 
 fn emit_require_nonzero_arg(asm: &mut Asm, arg_offset: u64, revert: &str) {
@@ -2712,4 +2892,451 @@ fn adversarial_data_section_spoof_with_24kib_tail_is_bounded() {
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_secs(1));
     assert!(report.findings.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: arg offsets, Vyper layouts, partial claims,
+// self-operator polarity, ERC-165 wildcard spoofing and decoy guards.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn request_deposit_and_redeem_receiver_arg1_guard_is_still_flagged() {
+    for selector in [SEL_REQUEST_DEPOSIT, SEL_REQUEST_REDEEM] {
+        let bytecode = build_single_function_contract(selector, |asm| {
+            emit_require_nonzero_arg(asm, 4, "revert");
+            asm.op(0x33); // CALLER
+            asm.push_u64(0x24); // arg1 (controller/receiver), NOT the authorized arg2
+            asm.op(0x35);
+            asm.op(0x14);
+            asm.push_label("pass");
+            asm.op(0x57);
+            asm.jump_to("revert");
+            asm.label("pass");
+            emit_store_const(asm, 3, 1);
+            asm.op(0x00);
+        });
+        let report = detect_contract(&bytecode);
+        assert!(
+            report.findings.iter().any(|f| f.detector
+                == "UnprotectedAsyncControllerOrOperatorSpoof"
+                && f.selector == hex4(selector)),
+            "arg1 receiver guard must not authorize {selector:#x}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn request_deposit_operator_mapping_on_arg1_is_still_flagged() {
+    let bytecode = build_single_function_contract(SEL_REQUEST_DEPOSIT, |asm| {
+        emit_require_nonzero_arg(asm, 4, "revert");
+        emit_operator_mapping_slot(asm, 0x24, OPERATOR_SLOT);
+        asm.op(0x54);
+        asm.op(0x15);
+        asm.push_label("revert");
+        asm.op(0x57);
+        emit_store_const(asm, 3, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(report.findings.iter().any(|f| f.detector
+        == "UnprotectedAsyncControllerOrOperatorSpoof"
+        && f.selector == hex4(SEL_REQUEST_DEPOSIT)));
+}
+
+#[test]
+fn request_deposit_vyper_operator_mapping_compound_or_guard_is_accepted() {
+    let bytecode = build_single_function_contract(SEL_REQUEST_DEPOSIT, |asm| {
+        emit_require_nonzero_arg(asm, 4, "revert");
+        asm.op(0x33); // CALLER
+        asm.push_u64(0x44);
+        asm.op(0x35); // owner
+        asm.op(0x14); // EQ
+        emit_vyper_operator_mapping_slot(asm, 0x44, OPERATOR_SLOT);
+        asm.op(0x54); // SLOAD isOperator mapping
+        asm.op(0x17); // OR
+        asm.op(0x15); // ISZERO
+        asm.push_label("revert");
+        asm.op(0x57);
+        emit_store_const(asm, 3, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == "UnprotectedAsyncControllerOrOperatorSpoof"),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn request_deposit_decoy_guard_in_unrelated_function_is_still_flagged() {
+    let mut asm = Asm::default();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (SEL_REQUEST_DEPOSIT, "requestDeposit"),
+            (SEL_REQUEST_REDEEM, "decoy"),
+        ],
+    );
+    asm.label("requestDeposit");
+    emit_store_const(&mut asm, 3, 1);
+    asm.op(0x00);
+    asm.label("decoy");
+    emit_require_controller_or_operator(&mut asm, 0x44, "ok", "revert", OPERATOR_SLOT);
+    asm.label("ok");
+    emit_store_const(&mut asm, 4, 1);
+    asm.op(0x00);
+    let report = detect_contract(&asm.assemble());
+    assert!(report.findings.iter().any(|f| f.detector
+        == "UnprotectedAsyncControllerOrOperatorSpoof"
+        && f.selector == hex4(SEL_REQUEST_DEPOSIT)));
+    assert!(!report.findings.iter().any(|f| f.detector
+        == "UnprotectedAsyncControllerOrOperatorSpoof"
+        && f.selector == hex4(SEL_REQUEST_REDEEM)));
+}
+
+#[test]
+fn double_claim_push1_zero_full_clear_is_accepted() {
+    let bytecode = build_async_context_with_claim(SEL_DEPOSIT_3, |asm| {
+        emit_require_nonzero_arg(asm, 4, "revert");
+        emit_require_controller_or_operator(asm, 0x44, "ok", "revert", OPERATOR_SLOT);
+        asm.label("ok");
+        emit_mapping_slot_for_calldata_key(asm, 0x44, CLAIMABLE_SLOT);
+        asm.op(0x80);
+        asm.op(0x54);
+        asm.op(0x50);
+        asm.push_bytes(&[0x00]); // explicit PUSH1 0x00
+        asm.op(0x90);
+        asm.op(0x55); // SSTORE same slot = 0
+        emit_store_const(asm, SHARE_BALANCE_SLOT, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == "AsyncVaultRequestDoubleClaim"),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn transient_tstore_double_claim_is_still_flagged_critical() {
+    let bytecode = build_async_context_with_claim(SEL_DEPOSIT_3, |asm| {
+        emit_require_nonzero_arg(asm, 4, "revert");
+        emit_require_controller_or_operator(asm, 0x44, "ok", "revert", OPERATOR_SLOT);
+        asm.label("ok");
+        emit_mapping_slot_for_calldata_key(asm, 0x44, CLAIMABLE_SLOT);
+        asm.op(0x80);
+        asm.op(0x54);
+        asm.op(0x50);
+        asm.op(0x5f);
+        asm.op(0x90);
+        asm.op(0x5d); // TSTORE transient only, persistent claim slot intact
+        emit_store_const(asm, SHARE_BALANCE_SLOT, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == "AsyncVaultRequestDoubleClaim" && f.severity == "Critical")
+    );
+}
+
+#[test]
+fn plain_synchronous_erc4626_full_interface_never_false_positives() {
+    assert_eq!(selector_u32("deposit(uint256,address)"), 0x6e55_3f65);
+    let labels = [
+        "asset",
+        "totalAssets",
+        "convertToShares",
+        "convertToAssets",
+        "maxDeposit",
+        "previewDeposit",
+        "deposit2",
+        "maxMint",
+        "previewMint",
+        "mint2",
+        "maxWithdraw",
+        "previewWithdraw",
+        "withdraw3",
+        "maxRedeem",
+        "previewRedeem",
+        "redeem3",
+    ];
+    let mut asm = Asm::default();
+    let funcs: Vec<(u32, &str)> = ERC4626_SIGNATURES
+        .iter()
+        .zip(labels)
+        .map(|(sig, label)| (selector_u32(sig), label))
+        .collect();
+    emit_dispatcher(&mut asm, &funcs);
+
+    asm.label("deposit2");
+    asm.push_u64(4);
+    asm.op(0x35); // assets
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    emit_store_const(&mut asm, SHARE_BALANCE_SLOT, 1);
+    asm.op(0x00);
+
+    asm.label("redeem3");
+    asm.push_u64(1);
+    asm.op(0x54); // totalSupply-like read
+    asm.op(0x50);
+    emit_store_const(&mut asm, SHARE_BALANCE_SLOT, 0);
+    asm.op(0x00);
+
+    for label in labels {
+        if label != "deposit2" && label != "redeem3" {
+            asm.label(label);
+            asm.op(0x00);
+        }
+    }
+    let bytecode = asm.assemble();
+    let report = detect_contract(&bytecode);
+    assert!(
+        report.findings.is_empty(),
+        "sync ERC-4626 false positive: {:?}",
+        report.findings
+    );
+    assert!(!report.interfaces.has_erc7540_async_deposit);
+    assert!(!report.interfaces.has_erc7540_async_redeem);
+}
+
+#[test]
+fn fulfillment_accepts_push15_through_push20_curator_constants() {
+    let sel = selector_u32("fulfillDeposit(uint256,uint256)");
+    for width in 15..=20usize {
+        let bytes = vec![0x11u8; width];
+        let bytecode = build_single_function_contract(sel, |asm| {
+            asm.op(0x33); // CALLER
+            asm.push_bytes(&bytes);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label("revert");
+            asm.op(0x57);
+            emit_store_const(asm, CLAIMABLE_SLOT, 1);
+            asm.op(0x00);
+        });
+        let report = detect_contract(&bytecode);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.detector == "UnprotectedAsyncRequestFulfillment"),
+            "PUSH{width} curator wrongly flagged: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn fulfillment_accepts_push16_leading_zero_curator() {
+    let sel = selector_u32("fulfillRedeem(uint256,uint256)");
+    let mut bytes = vec![0u8; 14];
+    bytes.extend_from_slice(&[0x12, 0x34]);
+    let bytecode = build_single_function_contract(sel, |asm| {
+        asm.op(0x33); // CALLER
+        asm.push_bytes(&bytes);
+        asm.op(0x14);
+        asm.op(0x15);
+        asm.push_label("revert");
+        asm.op(0x57);
+        emit_store_const(asm, CLAIMABLE_SLOT, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == "UnprotectedAsyncRequestFulfillment"),
+        "PUSH16 leading-zero curator wrongly flagged: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn fulfillment_accepts_curator_mapping_solidity_and_vyper_orders() {
+    let sel = selector_u32("settleEpoch(uint256)");
+    for vyper in [false, true] {
+        let bytecode = build_single_function_contract(sel, |asm| {
+            if vyper {
+                emit_caller_mapping_slot_vyper(asm, CURATOR_SLOT);
+            } else {
+                emit_caller_mapping_slot_solidity(asm, CURATOR_SLOT);
+            }
+            asm.op(0x54);
+            asm.op(0x15);
+            asm.push_label("revert");
+            asm.op(0x57);
+            emit_store_const(asm, 9, 1);
+            asm.op(0x00);
+        });
+        let report = detect_contract(&bytecode);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.detector == "UnprotectedAsyncRequestFulfillment"),
+            "curator mapping (vyper={vyper}) wrongly flagged: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn fulfillment_decoy_guard_in_another_function_is_still_flagged() {
+    let fulfill_sel = selector_u32("fulfillRedeem(uint256,uint256)");
+    let mut asm = Asm::default();
+    emit_dispatcher(
+        &mut asm,
+        &[(fulfill_sel, "fulfill"), (SEL_REQUEST_DEPOSIT, "decoy")],
+    );
+    asm.label("fulfill");
+    emit_store_const(&mut asm, CLAIMABLE_SLOT, 1);
+    asm.op(0x00);
+    asm.label("decoy");
+    emit_require_storage_caller(&mut asm, CURATOR_SLOT, "revert");
+    emit_store_const(&mut asm, 3, 1);
+    asm.op(0x00);
+    let report = detect_contract(&asm.assemble());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == "UnprotectedAsyncRequestFulfillment")
+        .expect("fulfillment finding despite decoy guard elsewhere");
+    assert_eq!(finding.function, "fulfillRedeem");
+}
+
+#[test]
+fn set_operator_reversed_operand_order_self_guard_is_accepted() {
+    let bytecode = build_single_function_contract(SEL_SET_OPERATOR, |asm| {
+        asm.push_u64(4);
+        asm.op(0x35); // operator
+        asm.op(0x33); // CALLER
+        asm.op(0x14); // operator == CALLER
+        asm.push_label("revert");
+        asm.op(0x57);
+        emit_store_const(asm, OPERATOR_SLOT, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == "MissingAsyncVaultZeroShareOrSelfOperatorCheck"),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn set_operator_inverted_eq_accepts_self_is_flagged() {
+    let bytecode = build_single_function_contract(SEL_SET_OPERATOR, |asm| {
+        asm.op(0x33); // CALLER
+        asm.push_u64(4);
+        asm.op(0x35); // operator
+        asm.op(0x14); // CALLER == operator
+        asm.push_label("ok");
+        asm.op(0x57); // if operator == caller jump ok (allows self-operator)
+        asm.jump_to("revert");
+        asm.label("ok");
+        emit_store_const(asm, OPERATOR_SLOT, 1);
+        asm.op(0x00);
+    });
+    let report = detect_contract(&bytecode);
+    assert!(report.findings.iter().any(|f| f.detector
+        == "MissingAsyncVaultZeroShareOrSelfOperatorCheck"
+        && f.selector == hex4(SEL_SET_OPERATOR)));
+}
+
+#[test]
+fn supports_interface_wildcard_true_is_rejected() {
+    let bytecode = build_single_function_contract(SEL_SUPPORTS_INTERFACE, |asm| {
+        asm.push_u64(4);
+        asm.op(0x35); // interfaceId
+        asm.push_selector(0xffff_ffff);
+        asm.op(0x14); // EQ
+        asm.push_label("wild");
+        asm.op(0x57);
+        asm.push_u64(0x20);
+        asm.op(0x5f);
+        asm.op(0xf3); // RETURN false
+        asm.label("wild");
+        asm.push_u64(1);
+        asm.op(0x5f);
+        asm.op(0x52); // MSTORE 0 = 1
+        asm.push_u64(0x20);
+        asm.op(0x5f);
+        asm.op(0xf3); // RETURN true
+    });
+    let report = detect_contract(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == "WildcardSupportsInterfaceSpoof"
+                && f.selector == hex4(SEL_SUPPORTS_INTERFACE)),
+        "wildcard supportsInterface not rejected: {:?}",
+        report.findings
+    );
+    assert!(report.interfaces.detected_interface_ids.is_empty());
+}
+
+#[test]
+fn supports_interface_unconditional_true_and_wildcard_false_rejection() {
+    let unconditional = build_single_function_contract(SEL_SUPPORTS_INTERFACE, |asm| {
+        asm.push_u64(1);
+        asm.op(0x5f);
+        asm.op(0x52);
+        asm.push_u64(0x20);
+        asm.op(0x5f);
+        asm.op(0xf3); // unconditional return true
+    });
+    assert!(
+        detect_contract(&unconditional)
+            .findings
+            .iter()
+            .any(|f| f.detector == "WildcardSupportsInterfaceSpoof")
+    );
+
+    let rejects_wildcard = build_single_function_contract(SEL_SUPPORTS_INTERFACE, |asm| {
+        asm.push_u64(4);
+        asm.op(0x35);
+        asm.push_selector(0xffff_ffff);
+        asm.op(0x14);
+        asm.push_label("reject");
+        asm.op(0x57);
+        asm.push_u64(1);
+        asm.op(0x5f);
+        asm.op(0x52);
+        asm.push_u64(0x20);
+        asm.op(0x5f);
+        asm.op(0xf3); // returns true for non-wildcard IDs
+        asm.label("reject");
+        asm.push_u64(0x20);
+        asm.op(0x5f);
+        asm.op(0xf3); // returns false for 0xffffffff
+    });
+    let report = detect_contract(&rejects_wildcard);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == "WildcardSupportsInterfaceSpoof"),
+        "valid ERC-165 rejection flagged: {:?}",
+        report.findings
+    );
 }
