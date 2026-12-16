@@ -58,8 +58,10 @@ pub struct PromotionSummary {
     pub staged_bundles_checked: u64,
     pub bundles_accepted: u64,
     pub bundles_rejected: u64,
+    pub bundles_skipped_duplicate: u64,
     pub rejected_details: Vec<RejectedBundle>,
     pub segments_promoted: u64,
+    pub segments_rejected: u64,
     pub manifest_path: String,
     pub progress_path: String,
     pub progress: ProgressReport,
@@ -450,8 +452,11 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     fs::create_dir_all(&opts.index_dir)?;
 
     let mut segments_promoted = 0u64;
+    let mut segments_rejected = 0u64;
+    let mut rejected_details = Vec::new();
 
-    // 1. Promote verified staged indexed & sourcify-refs segments
+    // 1. Promote verified staged indexed, sourcify-refs, and submissions segments.
+    //    Invalid staged segments are rejected individually so one bad upload cannot DoS promotion.
     for (sub_dir, kind, dest_dir) in [
         ("indexed", SegmentKind::Indexed, &indexed_dest),
         ("sourcify-refs", SegmentKind::SourcifyRefs, &sourcify_dest),
@@ -468,11 +473,26 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             {
                 continue;
             }
-            verify_segment_file(&file, kind)?;
-            copy_content_addressed_zst(&file, dest_dir)?;
-            segments_promoted += 1;
+            match verify_segment_file(&file, kind) {
+                Ok(_) => {
+                    copy_content_addressed_zst(&file, dest_dir)?;
+                    segments_promoted += 1;
+                }
+                Err(err) => {
+                    segments_rejected += 1;
+                    rejected_details.push(RejectedBundle {
+                        path: file.to_string_lossy().into_owned(),
+                        reason: format!("invalid staged segment: {err}"),
+                    });
+                }
+            }
         }
     }
+
+    // Load already-covered codehash tiers from promoted segments so we skip writing redundant
+    // submission segments for already-Sourcify-verified or equal/higher-tier codehashes.
+    let existing_tiers =
+        load_existing_best_tiers(&sourcify_dest, &submissions_dest, opts.chain_id)?;
 
     // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
     let mut bundle_files = Vec::new();
@@ -490,8 +510,9 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     let mut staged_bundles_checked = 0u64;
     let mut bundles_accepted = 0u64;
     let mut bundles_rejected = 0u64;
-    let mut rejected_details = Vec::new();
+    let mut bundles_skipped_duplicate = 0u64;
     let mut promoted_records = Vec::new();
+    let mut best_tier_seen = existing_tiers;
 
     for bundle_path in bundle_files {
         staged_bundles_checked += 1;
@@ -555,6 +576,16 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
         ) {
             Ok(report) if report.accepted => {
                 if let Some(tier) = report.tier {
+                    let prev_rank = best_tier_seen
+                        .get(&report.target_codehash)
+                        .copied()
+                        .unwrap_or(VerificationTier::Unresolved)
+                        .rank();
+                    if tier.rank() <= prev_rank {
+                        bundles_skipped_duplicate += 1;
+                        continue;
+                    }
+                    best_tier_seen.insert(report.target_codehash.clone(), tier);
                     bundles_accepted += 1;
                     promoted_records.push(VerifiedSubmissionRecord {
                         codehash: report.target_codehash,
@@ -610,12 +641,26 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     }
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json
-    let (progress, manifest): (ProgressReport, SegmentManifest) = rollup_segments(
+    let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
         &[indexed_dest],
         &[sourcify_dest],
         &[submissions_dest],
         opts.chain_id,
     )?;
+
+    // Normalize manifest segment paths to portable bucket-relative keys (`segments/<kind>/<file>`)
+    // so published index/manifest.json never leaks local runner filesystem paths.
+    for entry in &mut manifest.segments {
+        let p = Path::new(&entry.path);
+        if let Ok(rel) = p.strip_prefix(&opts.segments_dir) {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            entry.path = format!("segments/{rel_posix}");
+        }
+    }
 
     let manifest_path = opts.index_dir.join("manifest.json");
     let progress_path = opts.index_dir.join("progress.json");
@@ -626,12 +671,94 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
         staged_bundles_checked,
         bundles_accepted,
         bundles_rejected,
+        bundles_skipped_duplicate,
         rejected_details,
         segments_promoted,
+        segments_rejected,
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         progress_path: progress_path.to_string_lossy().into_owned(),
         progress,
     })
+}
+
+fn load_existing_best_tiers(
+    sourcify_dir: &Path,
+    submissions_dir: &Path,
+    chain_id: u64,
+) -> Result<std::collections::BTreeMap<String, VerificationTier>> {
+    let mut tiers = std::collections::BTreeMap::new();
+
+    let mut sourcify_files = Vec::new();
+    collect_files_recursive(sourcify_dir, &mut sourcify_files)?;
+    for path in sourcify_files {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.ends_with(".ndjson")
+            || name.ends_with(".jsonl")
+            || name.ends_with(".ndjson.zst")
+            || name.ends_with(".jsonl.zst"))
+        {
+            continue;
+        }
+        let raw = fs::read(&path)?;
+        let bytes = if name.ends_with(".zst") {
+            zstd::stream::decode_all(raw.as_slice())?
+        } else {
+            raw
+        };
+        let text = std::str::from_utf8(&bytes)?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<SourcifyRef>(trimmed)
+                && row.chain_id == chain_id
+            {
+                tiers.insert(
+                    normalize_hex_lower(&row.codehash),
+                    VerificationTier::SourcifyRef,
+                );
+            }
+        }
+    }
+
+    let mut sub_files = Vec::new();
+    collect_files_recursive(submissions_dir, &mut sub_files)?;
+    for path in sub_files {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.ends_with(".ndjson")
+            || name.ends_with(".jsonl")
+            || name.ends_with(".ndjson.zst")
+            || name.ends_with(".jsonl.zst"))
+        {
+            continue;
+        }
+        let raw = fs::read(&path)?;
+        let bytes = if name.ends_with(".zst") {
+            zstd::stream::decode_all(raw.as_slice())?
+        } else {
+            raw
+        };
+        let text = std::str::from_utf8(&bytes)?;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<VerifiedSubmissionRecord>(trimmed) {
+                let ch = normalize_hex_lower(&row.codehash);
+                let prev = tiers
+                    .get(&ch)
+                    .copied()
+                    .unwrap_or(VerificationTier::Unresolved);
+                if row.tier.rank() > prev.rank() {
+                    tiers.insert(ch, row.tier);
+                }
+            }
+        }
+    }
+
+    Ok(tiers)
 }
 
 #[cfg(test)]
@@ -776,6 +903,131 @@ mod tests {
         assert_eq!(summary.progress.tiers.bytecode_exact.unique_codehashes, 1);
         assert!(root.join("index/progress.json").is_file());
         assert!(root.join("index/manifest.json").is_file());
+
+        // Verify published manifest uses portable bucket-relative keys (no local runner paths!)
+        let manifest: SegmentManifest =
+            serde_json::from_str(&fs::read_to_string(root.join("index/manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.segments.len(), 3);
+        for seg in &manifest.segments {
+            assert!(
+                seg.path.starts_with("segments/"),
+                "manifest path leaked local filesystem prefix: {}",
+                seg.path
+            );
+            assert!(!seg.path.contains("/tmp/"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn promoter_isolates_corrupt_staged_segments_and_skips_sourcify_duplicates() {
+        let root = temp_dir("promote_hardening");
+        let db_path = root.join("atlas.db");
+        let code_sourcify = [0x60, 0x0a, 0x00];
+        let code_new = [0x60, 0x0b, 0x00];
+
+        {
+            let mut store = AtlasStore::open(&db_path).unwrap();
+            let a = store
+                .upsert_bytecode(
+                    &code_sourcify,
+                    Some("0x1111111111111111111111111111111111111111"),
+                    Some(500),
+                    "xatu",
+                    None,
+                )
+                .unwrap();
+            store
+                .upsert_bytecode(
+                    &code_new,
+                    Some("0x2222222222222222222222222222222222222222"),
+                    Some(501),
+                    "xatu",
+                    None,
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO verified_ground_truth (codehash, source_provider, abi_json, match_type) VALUES (?1, 'sourcify', '[]', 'exact_match')",
+                    [&a.codehash],
+                )
+                .unwrap();
+
+            export_indexed_segment(
+                &store,
+                &root.join("staging/indexed/good.ndjson.zst"),
+                &ExportIndexedOptions::default(),
+            )
+            .unwrap();
+            export_sourcify_refs_segment(
+                &store,
+                &root.join("staging/sourcify-refs/s.ndjson.zst"),
+                1,
+            )
+            .unwrap();
+        }
+
+        // Plant a poisoned/corrupt staged segment alongside the valid one!
+        fs::write(
+            root.join("staging/indexed/poisoned.ndjson"),
+            "{not valid json\n",
+        )
+        .unwrap();
+
+        // Stage a duplicate bundle for the ALREADY Sourcify-verified codehash
+        let bundles_dir = root.join("staging/bundles");
+        fs::create_dir_all(&bundles_dir).unwrap();
+        let dup_bundle = SubmissionBundle {
+            schema_version: 1,
+            codehash: keccak256_hex(&code_sourcify),
+            submitter: "bob".into(),
+            license: "MIT".into(),
+            language: "solidity".into(),
+            compiler: "solc".into(),
+            compiler_version: "0.8.26".into(),
+            evm_version: None,
+            optimizer_runs: None,
+            via_ir: false,
+            sources: BTreeMap::from([("A.sol".into(), "contract A {}".into())]),
+            contract_name: Some("A".into()),
+            immutable_ranges: vec![],
+            compiled_runtime_hex: format!("0x{}", hex::encode(code_sourcify)),
+            pass_name: None,
+            model: None,
+        };
+        fs::write(
+            bundles_dir.join("dup_sourcify.json"),
+            serde_json::to_vec_pretty(&dup_bundle).unwrap(),
+        )
+        .unwrap();
+
+        let summary = promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: Some(db_path),
+            solc_bin: None,
+            chain_id: 1,
+        })
+        .unwrap();
+
+        // Poisoned staged segment was rejected without blocking valid segments!
+        assert_eq!(summary.segments_promoted, 2);
+        assert_eq!(summary.segments_rejected, 1);
+        // Sourcify-superseded bundle was skipped before writing any redundant submission segment!
+        assert_eq!(summary.bundles_accepted, 0);
+        assert_eq!(summary.bundles_skipped_duplicate, 1);
+        assert_eq!(
+            fs::read_dir(root.join("segments/submissions"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(summary.progress.totals.unique_codehashes, 2);
+        assert_eq!(summary.progress.tiers.sourcify_ref.unique_codehashes, 1);
 
         let _ = fs::remove_dir_all(&root);
     }

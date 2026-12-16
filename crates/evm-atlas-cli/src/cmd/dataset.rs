@@ -181,11 +181,13 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} rejected={}\n  segments_promoted: {}\n  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={}\n  segments: promoted={} rejected={}\n  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
+                    summary.bundles_skipped_duplicate,
                     summary.bundles_rejected,
                     summary.segments_promoted,
+                    summary.segments_rejected,
                     summary.manifest_path,
                     summary.progress_path,
                     render_progress_summary(&summary.progress)
