@@ -23,10 +23,14 @@ By normalizing the library around **`codehash = keccak256(runtime_bytecode)`**:
 ┌───────────────────────────────▼───────────────────────────────────────────┐
 │ Rust Core Workspace (crates/)                                             │
 │  • evm-re:         opcode table, CBOR metadata parser, disassembler,      │
-│                    CFG builder, inter-block CFA, proxy detector,          │
-│                    selector/event extractor, symbolic IR, emitter         │
-│  • evm-store:      SQLite + zstd codehash library + optional sigs.redb    │
-│  • evm-atlas-cli:  disasm / analyze / emit / fetch / ingest-jsonl / stats │
+│                    CFG + domtree/loops, inter-block CFA, proxy registry,  │
+│                    selector/event extractor, symbolic IR, Solidity emit   │
+│  • evm-eval:       offline golden-corpus ABI scorer & CI regression gate  │
+│  • evm-store:      SQLite + zstd codehash library, sigs.redb, T0-T3       │
+│                    submission verifier, dataset promoter & progress math  │
+│  • evm-atlas-cli:  disasm / analyze / emit / fetch / ingest-jsonl /       │
+│                    reanalyze / stats / query-selector / verify-submission │
+│                    / dataset / progress                                   │
 └───────────────────────────────┬───────────────────────────────────────────┘
                                 │ HTTP JSON-RPC (ETH_RPC_URL)
 ┌───────────────────────────────▼───────────────────────────────────────────┐
@@ -115,22 +119,35 @@ This compares `evm-re` against Sourcify verified ground truth across all stored 
   job (`EVM_ATLAS_REQUIRE_ENGINE=1`). Once Python migrates to `engine.py`, `sqlite3` and direct
   `subprocess` imports are banned in `py/evm_atlas/` (except `engine.py`) via ruff `TID251`.
 
-## Data Boundary & Datasets
+## Data Boundary, External References & Verifiable Progress
+
+See [`docs/verifiable-submissions-and-progress.md`](docs/verifiable-submissions-and-progress.md) for the full bucket layout, schemas, and verification rules.
 
 - **In git (small, human-reviewable):** Source code, `crates/evm-re/tests/fixtures/*.toml`,
   `corpus/idioms/<category>/<slug>.toml` (compiler idioms & failure patterns), the offline golden
   eval corpus (`corpus/golden/`), generated wire schemas (`schemas/`), and dataset **manifests**
   (`datasets/manifests/<dataset>/<release>.json`).
-- **Off git (bulk chain data):** Content-addressed, append-only `.ndjson.zst` segments (`bytecodes`,
-  `addresses`, `ground-truth` ABI/compiler metadata — never verified source code) hosted on GitHub
-  Releases or HTTPS mirrors. Manifests pin both compressed `sha256` (transport integrity) and
-  decompressed `content_sha256` (reproducibility across zstd versions); `dataset verify` checks both
-  hashes plus per-row `keccak256(code) == codehash`.
+- **Off git (zero-duplication references & content-addressed segments):**
+  - Canonical on-chain contract indexes (`segments/indexed/`) reference **Xatu** / **Sourcify** /
+    RPC provenance by `codehash` instead of duplicating raw bytecode blobs already stored upstream.
+  - Upstream verified contracts (`segments/sourcify-refs/`) store **Sourcify reference records
+    only** — never copying verified third-party source code into git or published buckets.
+  - Decompiled/reconstructed source submissions (`staging/` -> `segments/submissions/`) carry an
+    explicit permissive SPDX license and are only promoted after deterministic verification
+    (`evm-atlas verify-submission`, optionally invoking `solc --standard-json` with automatic
+    `immutableReferences` extraction) assigns an objective tier (`T0 bytecode_exact`,
+    `T1 bytecode_exec_match`, `T2 revm_equivalent`, `T3 candidate_compiled`).
+  - Contributor upload authentication is outsourced to an external bucket CLI (such as a scoped
+    `panda bucket` subcommand writing only to `staging/<contributor>/`), while `segments/` and
+    `index/{manifest,progress}.json` are public read-only HTTPS/S3/IPFS artifacts with portable
+    bucket-relative paths and dual `sha256` / `content_sha256` digests.
+  - Overarching coverage (`evm-atlas progress rollup` / `show`) deduplicates strictly by `codehash`
+    so each contract counts at its single highest tier (`S > T0 > T1 > T2 > T3 > unresolved`),
+    tracking both unique `codehash` coverage and address-weighted coverage across indexed blocks.
 - **In-git bytecode licensing policy:** Only (a) synthetic/hand-assembled bytecode, (b) bytecode
   compiled from repo-owned MIT/Apache-2.0 source, or (c) mainnet bytecode whose verified source has
   a permissive SPDX license (`MIT`, `Apache-2.0`, `BSD-*`, `CC0-1.0`, `Unlicense`) may be committed
   to git. All other contracts are cited by `codehash` and live off-git.
-- **Local store scaling (`crates/evm-store`):** Batched `BEGIN IMMEDIATE` transactions
-  (`upsert_batch` with `prepare_cached`), in-batch and store-checked `codehash` deduplication
-  before analysis, blob-only keyset-paginated `reanalyze` (never parsing old `analysis_json`),
-  `PRAGMA user_version` migrations, and laptop-friendly defaults (`cache_size = -65536` / 64 MiB).
+- **Local store scaling (`crates/evm-store`):** SQLite WAL + zstd deduplication by `codehash`
+  (`AtlasStore::stats` and `AtlasStore::progress_report`), batched ingestion, `sigs.redb` lookup,
+  and deterministic `dataset export-indexed | export-sourcify-refs | verify-segment | promote`.
