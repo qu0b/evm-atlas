@@ -5,7 +5,7 @@
 //! research prototype does not touch `crates/evm-re/src/`. It uses only the
 //! public `evm_re` disassembly, CFG, dispatch, and hashing APIs.
 
-use evm_re::cfg::ControlFlowGraph;
+use evm_re::cfg::{ControlFlowGraph, EdgeKind};
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::keccak256_hex;
 use evm_re::metadata::strip_metadata;
@@ -23,6 +23,8 @@ const PERMIT2_ADDRESS: [u8; 20] = [
 
 /// Verified Permit2 `AllowanceTransfer.transferFrom(address,address,uint160,address)`.
 const SEL_TRANSFER_FROM: [u8; 4] = [0x36, 0xc7, 0x85, 0x16];
+/// Verified Permit2 `AllowanceTransfer.transferFrom((address,address,uint160,address)[])`.
+const SEL_TRANSFER_FROM_BATCH: [u8; 4] = [0x0d, 0x58, 0xb1, 0xdb];
 /// Verified Permit2 `SignatureTransfer.permitTransferFrom(...)`.
 const SEL_PERMIT_TRANSFER_FROM: [u8; 4] = [0x30, 0xf2, 0x8b, 0x7a];
 /// Verified Permit2 `SignatureTransfer.permitWitnessTransferFrom(...)`.
@@ -32,6 +34,8 @@ const SEL_PERMIT_WITNESS_TRANSFER_FROM: [u8; 4] = [0x13, 0x7c, 0x29, 0xfe];
 const SEL_FULFILL_BASIC_ORDER: [u8; 4] = [0xfb, 0x0f, 0x3e, 0xe1];
 /// Seaport `fulfillOrder(...)`.
 const SEL_FULFILL_ORDER: [u8; 4] = [0xb3, 0xa3, 0x4c, 0x4c];
+/// Seaport `fulfillBasicOrder_efficient_6GL6yc(...)` selector.
+const SEL_FULFILL_BASIC_ORDER_EFFICIENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// `isValidSignature(bytes32,bytes)` (ERC-1271 / EIP-1271).
 const SEL_IS_VALID_SIGNATURE: [u8; 4] = [0x16, 0x26, 0xba, 0x7e];
@@ -87,6 +91,8 @@ pub struct Permit2CallSite {
     pub kind: String,
     pub from_source: String,
     pub safe: bool,
+    #[serde(default)]
+    pub privileged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,8 +161,11 @@ pub fn analyze_permit2_intent(bytecode: &[u8]) -> SecurityReport {
 
     for audit in &audits {
         let sel_bytes = parse_selector4(&audit.selector);
-        let is_seaport =
-            sel_bytes.is_some_and(|s| s == SEL_FULFILL_BASIC_ORDER || s == SEL_FULFILL_ORDER);
+        let is_seaport = sel_bytes.is_some_and(|s| {
+            s == SEL_FULFILL_BASIC_ORDER
+                || s == SEL_FULFILL_ORDER
+                || s == SEL_FULFILL_BASIC_ORDER_EFFICIENT
+        });
         let is_reactor_callback =
             sel_bytes.is_some_and(|s| REACTOR_CALLBACK_SELECTORS.contains(&s));
         let has_signature_check = audit.has_ecrecover || audit.has_is_valid_signature;
@@ -170,17 +179,32 @@ pub fn analyze_permit2_intent(bytecode: &[u8]) -> SecurityReport {
         for call in &audit.calls {
             has_any_permit2_call = true;
             permit2_calls.push(call.clone());
-            if call.selector == "0x36c78516" && call.from_source == "calldata" {
-                findings.push(Finding {
-                    code: "ArbitraryPermit2FromDrain".to_string(),
-                    severity: Severity::Critical,
-                    function_selector: audit.selector.clone(),
-                    pc: Some(call.pc),
-                    detail: format!(
-                        "public function {} forwards calldata-controlled `from` to Permit2 transferFrom at PC {}",
-                        audit.selector, call.pc
-                    ),
-                });
+            let is_permit2_transfer_from =
+                call.selector == "0x36c78516" || call.selector == "0x0d58b1db";
+            if is_permit2_transfer_from && call.from_source == "calldata" && !call.safe {
+                if call.privileged {
+                    findings.push(Finding {
+                        code: "PrivilegedPermit2FromDrain".to_string(),
+                        severity: Severity::Medium,
+                        function_selector: audit.selector.clone(),
+                        pc: Some(call.pc),
+                        detail: format!(
+                            "privileged function {} forwards calldata-controlled `from` to Permit2 {} at PC {}",
+                            audit.selector, call.kind, call.pc
+                        ),
+                    });
+                } else {
+                    findings.push(Finding {
+                        code: "ArbitraryPermit2FromDrain".to_string(),
+                        severity: Severity::Critical,
+                        function_selector: audit.selector.clone(),
+                        pc: Some(call.pc),
+                        detail: format!(
+                            "public function {} forwards calldata-controlled `from` to Permit2 {} at PC {}",
+                            audit.selector, call.kind, call.pc
+                        ),
+                    });
+                }
             }
         }
 
@@ -245,6 +269,7 @@ pub fn analyze_permit2_intent(bytecode: &[u8]) -> SecurityReport {
             .then(a.pc.cmp(&b.pc))
             .then(a.selector.cmp(&b.selector))
             .then(a.from_source.cmp(&b.from_source))
+            .then(a.privileged.cmp(&b.privileged))
     });
     permit2_calls.dedup();
 
@@ -332,7 +357,7 @@ fn audit_function(
     let (mut reachable, _) =
         evm_re::cfa::CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 256);
     let mut visited_blocks: BTreeSet<usize> = BTreeSet::new();
-    let mut call_sites: BTreeSet<(usize, String, String, String, bool)> = BTreeSet::new();
+    let mut call_sites: BTreeSet<(usize, String, String, String, bool, bool)> = BTreeSet::new();
     let mut has_ecrecover = false;
 
     let mut queue: VecDeque<(usize, ExecState)> = VecDeque::new();
@@ -372,6 +397,7 @@ fn audit_function(
                     call.2.clone(),
                     call.3.clone(),
                     call.4,
+                    call.5,
                 ));
             }
             if state.stack.len() > MAX_STACK {
@@ -389,14 +415,86 @@ fn audit_function(
         {
             continue;
         }
-        for edge in &block.edges {
-            if cfg.blocks.contains_key(&edge.target_pc) {
-                queue.push_back((edge.target_pc, state.clone()));
+
+        let branch_cond = state.last_branch.clone();
+        let edge_reverts: Vec<bool> = block
+            .edges
+            .iter()
+            .map(|edge| leads_to_revert(cfg, edge.target_pc, 4, &mut BTreeSet::new()))
+            .collect();
+        let any_continue_edge = edge_reverts.iter().any(|reverts| !*reverts);
+
+        if let Some(cond) = &branch_cond
+            && let AVal::Pred(pred, neg) = cond
+        {
+            for (idx, edge) in block.edges.iter().enumerate() {
+                if !matches!(
+                    edge.kind,
+                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+                ) {
+                    continue;
+                }
+                let edge_is_true = matches!(edge.kind, EdgeKind::ConditionalJumpTrue);
+                let pred_holds = edge_is_true != *neg;
+                // A safe deadline guard reverts specifically on the expired
+                // condition `TIMESTAMP > deadline` (or timestamp >= deadline+1).
+                if edge_reverts[idx]
+                    && pred_holds
+                    && any_continue_edge
+                    && matches!(pred, Pred::TimestampGtConst(_))
+                {
+                    audit.has_deadline_guard = true;
+                }
             }
+        }
+
+        for (idx, edge) in block.edges.iter().enumerate() {
+            if !cfg.blocks.contains_key(&edge.target_pc) {
+                continue;
+            }
+            let mut next_state = state.clone();
+            if let Some(cond) = &branch_cond
+                && matches!(
+                    edge.kind,
+                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+                )
+                && !edge_reverts[idx]
+                && let AVal::Pred(pred, neg) = cond
+            {
+                let other_reverts = block.edges.iter().enumerate().any(|(j, other)| {
+                    j != idx
+                        && matches!(
+                            other.kind,
+                            EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+                        )
+                        && edge_reverts[j]
+                });
+                if other_reverts {
+                    let edge_is_true = matches!(edge.kind, EdgeKind::ConditionalJumpTrue);
+                    let pred_holds = edge_is_true != *neg;
+                    if pred_holds {
+                        match pred {
+                            Pred::CallerEqCalldataFrom(off) if *off >= 4 => {
+                                next_state.guards.insert(GuardFact::FromCalldata(*off));
+                            }
+                            Pred::CallerEqConst(word) if word.iter().any(|&b| b != 0) => {
+                                next_state.guards.insert(GuardFact::ConstAddress(*word));
+                                audit.has_caller_guard = true;
+                            }
+                            Pred::CallerEqStorage(_) => {
+                                next_state.guards.insert(GuardFact::StorageAddress);
+                                audit.has_caller_guard = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            queue.push_back((edge.target_pc, next_state));
         }
     }
 
-    for (pc, sel_hex, kind, from_source, safe) in call_sites {
+    for (pc, sel_hex, kind, from_source, safe, privileged) in call_sites {
         audit.calls.push(Permit2CallSite {
             function_selector: selector.to_string(),
             pc,
@@ -404,12 +502,14 @@ fn audit_function(
             kind,
             from_source,
             safe,
+            privileged,
         });
     }
     audit.calls.sort_by(|a, b| {
         a.pc.cmp(&b.pc)
             .then(a.selector.cmp(&b.selector))
             .then(a.from_source.cmp(&b.from_source))
+            .then(a.privileged.cmp(&b.privileged))
     });
 
     reachable.extend(visited_blocks.iter().copied());
@@ -425,10 +525,6 @@ fn audit_function(
         let mut has_keccak = false;
         let mut has_sload = false;
         let mut has_sstore = false;
-        let mut has_timestamp = false;
-        let mut has_caller = false;
-        let mut has_addr_const = false;
-        let mut has_compare = false;
         let mut has_jumpi = false;
         let mut has_valid_sig_selector = false;
         let mut slot_has_sload = false;
@@ -445,18 +541,12 @@ fn audit_function(
                     has_sstore = true;
                     max_sstore_pc = Some(max_sstore_pc.map_or(insn.pc, |v| v.max(insn.pc)));
                 }
-                0x42 => has_timestamp = true,
-                0x33 => has_caller = true,
-                0x14 | 0x03 | 0x18 => has_compare = true,
                 0x57 => has_jumpi = true,
                 0x60..=0x63 => {
                     has_valid_sig_selector |=
                         insn.imm_as_selector4() == Some(SEL_IS_VALID_SIGNATURE);
                 }
                 _ => {}
-            }
-            if push_immediate_as_address(insn).is_some() {
-                has_addr_const = true;
             }
         }
 
@@ -482,12 +572,6 @@ fn audit_function(
         if slot_has_sload && branch_leads_to_revert {
             audit.has_replay_branch = true;
         }
-        if has_timestamp && branch_leads_to_revert {
-            audit.has_deadline_guard = true;
-        }
-        if has_caller && has_addr_const && has_compare && branch_leads_to_revert {
-            audit.has_caller_guard = true;
-        }
     }
 
     audit.has_ecrecover = has_ecrecover;
@@ -498,6 +582,9 @@ fn audit_function(
     audit
 }
 
+/// True when control from `pc` unconditionally reaches a REVERT without
+/// passing through another conditional branch. This keeps a later, unrelated
+/// guard branch from making every predecessor look like a revert path.
 fn leads_to_revert(
     cfg: &ControlFlowGraph,
     pc: usize,
@@ -513,13 +600,23 @@ fn leads_to_revert(
     if block.ends_with_revert {
         return true;
     }
-    if depth == 0 {
+    if block.ends_with_return
+        || block.ends_with_stop
+        || block.edges.is_empty()
+        || depth == 0
+        || block.edges.iter().any(|edge| {
+            matches!(
+                edge.kind,
+                EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+            )
+        })
+    {
         return false;
     }
-    block
-        .edges
-        .iter()
-        .any(|edge| leads_to_revert(cfg, edge.target_pc, depth - 1, visited))
+    block.edges.iter().all(|edge| {
+        let mut branch_visited = visited.clone();
+        leads_to_revert(cfg, edge.target_pc, depth - 1, &mut branch_visited)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,6 +629,22 @@ enum MemByte {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum Pred {
+    CallerEqCalldataFrom(u64),
+    CallerEqConst([u8; 32]),
+    CallerEqStorage(Option<u64>),
+    TimestampGtConst([u8; 32]),
+    TimestampLtConst([u8; 32]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GuardFact {
+    FromCalldata(u64),
+    ConstAddress([u8; 32]),
+    StorageAddress,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AVal {
     Unknown,
     Const([u8; 32]),
@@ -539,6 +652,9 @@ enum AVal {
     Address,
     CalldataLoad(Option<u64>),
     CalldataSize,
+    Timestamp,
+    Sload(Option<u64>),
+    Pred(Pred, bool),
 }
 
 impl AVal {
@@ -574,7 +690,10 @@ impl AVal {
 struct ExecState {
     stack: Vec<AVal>,
     mem: BTreeMap<usize, MemByte>,
-    last_call: Option<(usize, String, String, String, bool)>,
+    storage_const: BTreeMap<u64, [u8; 32]>,
+    guards: BTreeSet<GuardFact>,
+    last_call: Option<(usize, String, String, String, bool, bool)>,
+    last_branch: Option<AVal>,
 }
 
 impl ExecState {
@@ -591,6 +710,7 @@ impl ExecState {
 
 fn exec_insn(insn: &Instruction, state: &mut ExecState, has_ecrecover: &mut bool) {
     state.last_call = None;
+    state.last_branch = None;
     let b = insn.opcode.byte;
     match b {
         0x5f => state.push(AVal::from_u64(0)),
@@ -688,20 +808,36 @@ fn exec_insn(insn: &Instruction, state: &mut ExecState, has_ecrecover: &mut bool
             let _size = state.pop();
             state.push(AVal::Unknown);
         }
+        0x42 => state.push(AVal::Timestamp),
         0x54 => {
-            let _slot = state.pop();
-            state.push(AVal::Unknown);
+            let slot = state.pop();
+            let slot_u = slot.as_u64();
+            let val = slot_u
+                .and_then(|s| state.storage_const.get(&s).copied())
+                .map_or(AVal::Sload(slot_u), AVal::Const);
+            state.push(val);
         }
         0x55 => {
-            let _slot = state.pop();
-            let _val = state.pop();
+            let slot = state.pop();
+            let val = state.pop();
+            if let Some(s) = slot.as_u64() {
+                match val {
+                    AVal::Const(word) => {
+                        state.storage_const.insert(s, word);
+                    }
+                    _ => {
+                        state.storage_const.remove(&s);
+                    }
+                }
+            }
         }
         0x56 => {
             let _dest = state.pop();
         }
         0x57 => {
             let _dest = state.pop();
-            let _cond = state.pop();
+            let cond = state.pop();
+            state.last_branch = Some(cond);
         }
         0xf1 => {
             let _gas = state.pop();
@@ -764,6 +900,35 @@ fn exec_insn(insn: &Instruction, state: &mut ExecState, has_ecrecover: &mut bool
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FromInfo {
+    source: &'static str,
+    calldata_offsets: Vec<Option<u64>>,
+}
+
+impl FromInfo {
+    fn caller() -> Self {
+        Self {
+            source: "caller",
+            calldata_offsets: Vec::new(),
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            source: "unknown",
+            calldata_offsets: Vec::new(),
+        }
+    }
+
+    fn not_applicable() -> Self {
+        Self {
+            source: "not_applicable",
+            calldata_offsets: Vec::new(),
+        }
+    }
+}
+
 fn inspect_call(
     insn: &Instruction,
     state: &mut ExecState,
@@ -772,40 +937,73 @@ fn inspect_call(
     is_call: bool,
     has_ecrecover: &mut bool,
 ) {
-    let Some(word) = to.as_word() else {
-        return;
-    };
-    let low20: [u8; 20] = word[12..32].try_into().unwrap_or([0u8; 20]);
-    if low20[..19].iter().all(|&x| x == 0) && low20[19] == 1 {
-        *has_ecrecover = true;
-    }
-    if is_call && low20 == PERMIT2_ADDRESS {
-        let offset = in_off.as_usize();
-        let selector = offset.and_then(|o| read_mem_selector(state, o));
-        if let Some(sel) = selector {
-            let (kind, from_source, safe) = if sel == SEL_TRANSFER_FROM {
-                let source = offset
-                    .map(|o| classify_mem_source(state, o.saturating_add(4)))
-                    .unwrap_or("unknown");
-                ("transferFrom", source, source == "caller")
-            } else if sel == SEL_PERMIT_TRANSFER_FROM {
-                ("permitTransferFrom", "not_applicable", true)
-            } else if sel == SEL_PERMIT_WITNESS_TRANSFER_FROM {
-                ("permitWitnessTransferFrom", "not_applicable", true)
-            } else {
-                ("unknown", "unknown", false)
-            };
-            if kind != "unknown" {
-                state.last_call = Some((
-                    insn.pc,
-                    format!("0x{}", hex::encode(sel)),
-                    kind.to_string(),
-                    from_source.to_string(),
-                    safe,
-                ));
+    let mut target_is_permit2 = false;
+    match to {
+        AVal::Const(word) => {
+            let low20: [u8; 20] = word[12..32].try_into().unwrap_or([0u8; 20]);
+            if low20[..19].iter().all(|&x| x == 0) && low20[19] == 1 {
+                *has_ecrecover = true;
+            }
+            if low20 == PERMIT2_ADDRESS {
+                target_is_permit2 = true;
             }
         }
+        // A storage-loaded address (e.g. an immutable/storage Permit2 config
+        // slot) cannot be resolved from bytecode alone; de-anonymize it when
+        // the callee payload is a known Permit2 selector.
+        AVal::Sload(_) => target_is_permit2 = true,
+        _ => {}
     }
+    if !is_call || !target_is_permit2 {
+        return;
+    }
+    let Some(offset) = in_off.as_usize() else {
+        return;
+    };
+    let Some(sel) = read_mem_selector(state, offset) else {
+        return;
+    };
+    let (kind, from, auto_safe) = match sel {
+        SEL_TRANSFER_FROM => {
+            let from = classify_mem_source(state, offset.saturating_add(4));
+            ("transferFrom", from, false)
+        }
+        SEL_TRANSFER_FROM_BATCH => {
+            let from = classify_batch_from(state, offset);
+            ("transferFromBatch", from, false)
+        }
+        SEL_PERMIT_TRANSFER_FROM => ("permitTransferFrom", FromInfo::not_applicable(), true),
+        SEL_PERMIT_WITNESS_TRANSFER_FROM => (
+            "permitWitnessTransferFrom",
+            FromInfo::not_applicable(),
+            true,
+        ),
+        _ => return,
+    };
+    let (safe, privileged) = if auto_safe || from.source == "caller" {
+        (true, false)
+    } else if from.source == "calldata" {
+        let verified = !from.calldata_offsets.is_empty()
+            && from.calldata_offsets.iter().all(|maybe_offset| {
+                maybe_offset.is_some_and(|o| state.guards.contains(&GuardFact::FromCalldata(o)))
+            });
+        let privileged = !verified
+            && state
+                .guards
+                .iter()
+                .any(|g| matches!(g, GuardFact::ConstAddress(_) | GuardFact::StorageAddress));
+        (verified, privileged)
+    } else {
+        (false, false)
+    };
+    state.last_call = Some((
+        insn.pc,
+        format!("0x{}", hex::encode(sel)),
+        kind.to_string(),
+        from.source.to_string(),
+        safe,
+        privileged,
+    ));
 }
 
 fn read_mem_byte(state: &ExecState, offset: usize) -> MemByte {
@@ -823,7 +1021,7 @@ fn read_mem_selector(state: &ExecState, offset: usize) -> Option<[u8; 4]> {
     Some(out)
 }
 
-fn classify_mem_source(state: &ExecState, offset: usize) -> &'static str {
+fn classify_mem_source(state: &ExecState, offset: usize) -> FromInfo {
     let mut all_caller = true;
     let mut all_calldata = true;
     let mut calldata_offset: Option<u64> = None;
@@ -854,16 +1052,68 @@ fn classify_mem_source(state: &ExecState, offset: usize) -> &'static str {
     }
 
     if all_caller {
-        return "caller";
+        return FromInfo::caller();
     }
     if all_calldata && calldata_offset.is_some_and(|o| o >= 4) {
-        return "calldata";
+        return FromInfo {
+            source: "calldata",
+            calldata_offsets: vec![calldata_offset],
+        };
     }
     // Offset 0..32 is the function selector; argument slots start at byte 4.
     if all_slice && slice_start.is_some_and(|start| start >= 4) {
-        return "calldata";
+        return FromInfo {
+            source: "calldata",
+            calldata_offsets: vec![slice_start],
+        };
     }
-    "unknown"
+    FromInfo::unknown()
+}
+
+/// Classify the `from` fields of Permit2 batch
+/// `transferFrom((address,address,uint160,address)[])`.
+///
+/// ABI layout relative to `base` (where the 4-byte selector lives):
+///   base+4   : offset to the dynamic array (normally 0x20)
+///   base+4+offset : array length
+///   ...      : N static 128-byte transfer structs, `from` first in each.
+fn classify_batch_from(state: &ExecState, base: usize) -> FromInfo {
+    let args_start = base.saturating_add(4);
+    let array_rel = load_word(state, args_start)
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0x20);
+    let array_start = args_start.saturating_add(array_rel);
+    let len = load_word(state, array_start).as_u64().unwrap_or(1);
+    if len == 0 {
+        return FromInfo::not_applicable();
+    }
+    let elem_base = array_start.saturating_add(32);
+    let count = usize::try_from(len).unwrap_or(1).min(64);
+
+    let mut all_caller = true;
+    let mut calldata_offsets = Vec::new();
+    for i in 0..count {
+        let elem = elem_base.saturating_add(i.saturating_mul(128));
+        let from = classify_mem_source(state, elem);
+        if from.source != "caller" {
+            all_caller = false;
+        }
+        if from.source == "calldata" {
+            calldata_offsets.extend(from.calldata_offsets);
+        }
+    }
+
+    if all_caller {
+        FromInfo::caller()
+    } else if !calldata_offsets.is_empty() {
+        FromInfo {
+            source: "calldata",
+            calldata_offsets,
+        }
+    } else {
+        FromInfo::unknown()
+    }
 }
 
 fn load_word(state: &ExecState, off: usize) -> AVal {
@@ -927,7 +1177,11 @@ fn store_word(state: &mut ExecState, offset: usize, val: &AVal) {
             AVal::Unknown => MemByte::Unknown,
             AVal::Const(word) => MemByte::Const(word[i]),
             AVal::Caller => MemByte::CallerWord(i),
-            AVal::Address | AVal::CalldataSize => MemByte::Unknown,
+            AVal::Address
+            | AVal::CalldataSize
+            | AVal::Timestamp
+            | AVal::Sload(_)
+            | AVal::Pred(_, _) => MemByte::Unknown,
             AVal::CalldataLoad(Some(load_offset)) => MemByte::CalldataWord {
                 load_offset: *load_offset,
                 byte: i,
@@ -962,16 +1216,26 @@ fn binop(op: u8, top: &AVal, next: &AVal) -> AVal {
         }
     }
 
+    let symbolic = match op {
+        0x14 => symbolic_eq(top, next),
+        0x10 => symbolic_lt(top, next),
+        0x11 => symbolic_gt(top, next),
+        _ => None,
+    };
+    if let Some(pred) = symbolic {
+        return AVal::Pred(pred, false);
+    }
+
     match op {
         0x16 => {
             if let Some(mask) = const_word(top).or_else(|| const_word(next)) {
                 if mask.iter().all(|&x| x == 0) {
                     return AVal::from_u64(0);
                 }
-                if matches!(top, AVal::Caller | AVal::CalldataLoad(_)) {
+                if matches!(top, AVal::Caller | AVal::CalldataLoad(_) | AVal::Sload(_)) {
                     return top.clone();
                 }
-                if matches!(next, AVal::Caller | AVal::CalldataLoad(_)) {
+                if matches!(next, AVal::Caller | AVal::CalldataLoad(_) | AVal::Sload(_)) {
                     return next.clone();
                 }
             }
@@ -1009,7 +1273,44 @@ fn binop(op: u8, top: &AVal, next: &AVal) -> AVal {
     }
 }
 
+fn symbolic_eq(top: &AVal, next: &AVal) -> Option<Pred> {
+    match (top, next) {
+        (AVal::Caller, AVal::CalldataLoad(Some(off)))
+        | (AVal::CalldataLoad(Some(off)), AVal::Caller) => Some(Pred::CallerEqCalldataFrom(*off)),
+        (AVal::Caller, AVal::Const(word)) | (AVal::Const(word), AVal::Caller) => {
+            Some(Pred::CallerEqConst(*word))
+        }
+        (AVal::Caller, AVal::Sload(slot)) | (AVal::Sload(slot), AVal::Caller) => {
+            Some(Pred::CallerEqStorage(*slot))
+        }
+        _ => None,
+    }
+}
+
+/// EVM LT: top < next.
+fn symbolic_lt(top: &AVal, next: &AVal) -> Option<Pred> {
+    match (top, next) {
+        (AVal::Timestamp, AVal::Const(c)) => Some(Pred::TimestampLtConst(*c)),
+        (AVal::Const(c), AVal::Timestamp) => Some(Pred::TimestampGtConst(*c)),
+        _ => None,
+    }
+}
+
+/// EVM GT: top > next.
+fn symbolic_gt(top: &AVal, next: &AVal) -> Option<Pred> {
+    match (top, next) {
+        (AVal::Timestamp, AVal::Const(c)) => Some(Pred::TimestampGtConst(*c)),
+        (AVal::Const(c), AVal::Timestamp) => Some(Pred::TimestampLtConst(*c)),
+        _ => None,
+    }
+}
+
 fn unop(op: u8, val: &AVal) -> AVal {
+    if op == 0x15
+        && let AVal::Pred(pred, neg) = val
+    {
+        return AVal::Pred(pred.clone(), !*neg);
+    }
     if let Some(word) = val.as_word() {
         match op {
             0x15 => {
@@ -1188,29 +1489,6 @@ fn u256_to_usize(word: &[u8; 32]) -> Option<usize> {
     let mut tail = [0u8; 8];
     tail.copy_from_slice(&word[24..32]);
     usize::try_from(u64::from_be_bytes(tail)).ok()
-}
-
-/// Recognize canonical Permit2 pushed via PUSH15..PUSH32 with leading-zero padding.
-fn push_immediate_as_address(insn: &Instruction) -> Option<[u8; 20]> {
-    let b = insn.opcode.byte;
-    if !(0x6e..=0x7f).contains(&b) {
-        return None;
-    }
-    if insn.immediate.len() < 15 || insn.immediate.len() > 32 {
-        return None;
-    }
-    if insn.immediate.len() > 20
-        && insn.immediate[..insn.immediate.len() - 20]
-            .iter()
-            .any(|&x| x != 0)
-    {
-        return None;
-    }
-    let tail = &insn.immediate[insn.immediate.len().saturating_sub(20)..];
-    let mut addr = [0u8; 20];
-    let start = 20 - tail.len();
-    addr[start..].copy_from_slice(tail);
-    Some(addr)
 }
 
 fn keccak_selector(signature: &str) -> [u8; 4] {
@@ -1571,6 +1849,398 @@ fn adversarial_24k_bytecode() -> Vec<u8> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum ArgMode {
+    Caller,
+    Calldata(u8),
+}
+
+fn emit_arg(a: &mut Asm, mode: ArgMode) {
+    match mode {
+        ArgMode::Caller => a.emit(0x33),
+        ArgMode::Calldata(off) => {
+            a.push(&[off]);
+            a.emit(0x35);
+        }
+    }
+}
+
+fn build_permit2_contract_args(
+    router_sel: [u8; 4],
+    permit_sel: [u8; 4],
+    from: ArgMode,
+    to: ArgMode,
+    address: &[u8; 20],
+    width: usize,
+) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    emit_selector_word(&mut a, &permit_sel);
+
+    emit_arg(&mut a, from);
+    a.push(&[0x04]);
+    a.emit(0x52); // mstore(4, from)
+
+    emit_arg(&mut a, to);
+    a.push(&[0x24]);
+    a.emit(0x52); // mstore(0x24, to)
+
+    a.push(&[0x01]);
+    a.push(&[0x44]);
+    a.emit(0x52); // mstore(0x44, amount)
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52); // mstore(0x64, token)
+
+    emit_permit2_call_tail(&mut a, address, width, 0x84);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn emit_caller_eq_calldata_guard(a: &mut Asm, calldata_offset: u8) {
+    a.emit(0x33); // CALLER
+    a.push(&[calldata_offset]);
+    a.emit(0x35); // CALLDATALOAD
+    a.emit(0x14); // EQ
+    a.emit(0x15); // ISZERO
+    a.push_label("revert");
+    a.emit(0x57); // JUMPI revert when caller != argument
+}
+
+fn build_permit2_caller_guard_contract(router_sel: [u8; 4], guard_offset: u8) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    emit_caller_eq_calldata_guard(&mut a, guard_offset);
+    emit_selector_word(&mut a, &SEL_TRANSFER_FROM);
+
+    a.push(&[0x04]);
+    a.emit(0x35);
+    a.push(&[0x04]);
+    a.emit(0x52); // mstore(4, calldata from)
+
+    a.emit(0x33);
+    a.push(&[0x24]);
+    a.emit(0x52); // mstore(0x24, caller)
+
+    a.push(&[0x01]);
+    a.push(&[0x44]);
+    a.emit(0x52); // mstore(0x44, amount)
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52); // mstore(0x64, token)
+
+    emit_permit2_call_tail(&mut a, &PERMIT2_ADDRESS, 20, 0x84);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_permit2_owner_guard_contract(router_sel: [u8; 4]) -> Vec<u8> {
+    let owner = [0x44u8; 20];
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    a.emit(0x33); // CALLER
+    a.push_address(&owner, 20);
+    a.emit(0x14); // EQ
+    a.emit(0x15); // ISZERO
+    a.push_label("revert");
+    a.emit(0x57); // JUMPI revert when caller != owner
+    emit_selector_word(&mut a, &SEL_TRANSFER_FROM);
+
+    a.push(&[0x04]);
+    a.emit(0x35);
+    a.push(&[0x04]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x24]);
+    a.emit(0x52);
+
+    a.push(&[0x01]);
+    a.push(&[0x44]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52);
+
+    emit_permit2_call_tail(&mut a, &PERMIT2_ADDRESS, 20, 0x84);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_permit2_storage_owner_guard_contract(router_sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    a.emit(0x33); // CALLER
+    a.push(&[0x09]);
+    a.emit(0x54); // SLOAD owner
+    a.emit(0x14); // EQ
+    a.emit(0x15); // ISZERO
+    a.push_label("revert");
+    a.emit(0x57);
+    emit_selector_word(&mut a, &SEL_TRANSFER_FROM);
+
+    a.push(&[0x04]);
+    a.emit(0x35);
+    a.push(&[0x04]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x24]);
+    a.emit(0x52);
+
+    a.push(&[0x01]);
+    a.push(&[0x44]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52);
+
+    emit_permit2_call_tail(&mut a, &PERMIT2_ADDRESS, 20, 0x84);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_batch_permit2_contract(
+    router_sel: [u8; 4],
+    from: ArgMode,
+    address: &[u8; 20],
+    width: usize,
+) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    emit_selector_word(&mut a, &SEL_TRANSFER_FROM_BATCH);
+
+    a.push(&[0x20]);
+    a.push(&[0x04]);
+    a.emit(0x52); // mstore(4, array offset 0x20)
+    a.push(&[0x01]);
+    a.push(&[0x24]);
+    a.emit(0x52); // mstore(0x24, array length 1)
+
+    emit_arg(&mut a, from);
+    a.push(&[0x44]);
+    a.emit(0x52); // element[0].from
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52); // element[0].to
+
+    a.push(&[0x01]);
+    a.push(&[0x84]);
+    a.emit(0x52); // element[0].amount
+
+    a.emit(0x33);
+    a.push(&[0xa4]);
+    a.emit(0x52); // element[0].token
+
+    emit_permit2_call_tail(&mut a, address, width, 0xc4);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn emit_permit2_call_tail_sload(a: &mut Asm, slot: u8, in_size: u8) {
+    a.push0(); // outSize
+    a.push0(); // outOffset
+    a.push(&[in_size]); // inSize
+    a.push0(); // inOffset
+    a.push0(); // value
+    a.push(&[slot]);
+    a.emit(0x54); // SLOAD -> Permit2 address from storage
+    a.emit(0x5a); // GAS
+    a.emit(0xf1); // CALL
+    a.emit(0x50); // POP success
+    a.emit(0x00); // STOP
+}
+
+fn build_sload_permit2_contract(router_sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(router_sel, "entry")]);
+    a.label("entry");
+    a.emit(0x5b);
+    emit_selector_word(&mut a, &SEL_TRANSFER_FROM);
+
+    a.push(&[0x04]);
+    a.emit(0x35);
+    a.push(&[0x04]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x24]);
+    a.emit(0x52);
+
+    a.push(&[0x01]);
+    a.push(&[0x44]);
+    a.emit(0x52);
+
+    a.emit(0x33);
+    a.push(&[0x64]);
+    a.emit(0x52);
+
+    emit_permit2_call_tail_sload(&mut a, 0x02, 0x84);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn emit_inverted_deadline_guard(a: &mut Asm) {
+    a.push(&[0x20]); // deadline
+    a.emit(0x42); // TIMESTAMP
+    a.emit(0x10); // LT: timestamp < deadline
+    a.push_label("revert");
+    a.emit(0x57); // JUMPI revert when NOT expired (inverted)
+}
+
+fn emit_event_timestamp(a: &mut Asm) {
+    a.emit(0x42); // TIMESTAMP only used in an event payload
+    a.push0();
+    a.push0();
+    a.emit(0xa1); // LOG1
+}
+
+fn emit_replay_check_only(a: &mut Asm) {
+    a.push(&[0x20]);
+    a.push0();
+    a.emit(0x20); // order hash
+    a.push0();
+    a.emit(0x52);
+
+    a.push(&[0x05]);
+    a.push(&[0x20]);
+    a.emit(0x52);
+
+    a.push(&[0x40]);
+    a.push0();
+    a.emit(0x20);
+    a.emit(0x80); // DUP1
+    a.emit(0x54); // SLOAD
+    a.push_label("revert");
+    a.emit(0x57); // JUMPI revert if already filled
+}
+
+fn emit_replay_write_only(a: &mut Asm) {
+    a.push(&[0x20]);
+    a.push0();
+    a.emit(0x20); // order hash
+    a.push0();
+    a.emit(0x52);
+
+    a.push(&[0x05]);
+    a.push(&[0x20]);
+    a.emit(0x52);
+
+    a.push(&[0x40]);
+    a.push0();
+    a.emit(0x20);
+    a.push(&[0x01]);
+    a.emit(0x90); // SWAP1
+    a.emit(0x55); // SSTORE filled = true without any SLOAD check
+}
+
+fn build_settlement_check_only_replay(sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(sel, "settle")]);
+    a.label("settle");
+    a.emit(0x5b);
+    emit_deadline_guard(&mut a);
+    emit_order_hash_and_ecrecover(&mut a);
+    emit_replay_check_only(&mut a);
+    a.emit(0x00);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_settlement_write_only_replay(sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(sel, "settle")]);
+    a.label("settle");
+    a.emit(0x5b);
+    emit_deadline_guard(&mut a);
+    emit_order_hash_and_ecrecover(&mut a);
+    emit_replay_write_only(&mut a);
+    a.emit(0x00);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_settlement_inverted_deadline(sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(sel, "settle")]);
+    a.label("settle");
+    a.emit(0x5b);
+    emit_inverted_deadline_guard(&mut a);
+    emit_order_hash_and_ecrecover(&mut a);
+    emit_replay_guard(&mut a);
+    a.emit(0x00);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_settlement_event_only_timestamp(sel: [u8; 4]) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(sel, "settle")]);
+    a.label("settle");
+    a.emit(0x5b);
+    emit_event_timestamp(&mut a);
+    emit_order_hash_and_ecrecover(&mut a);
+    emit_replay_guard(&mut a);
+    a.emit(0x00);
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_reactor_callback_contract_inverted(sel: [u8; 4]) -> Vec<u8> {
+    let reactor_address = [0x11u8; 20];
+    let mut a = Asm::new();
+    emit_dispatch(&mut a, &[(sel, "callback")]);
+    a.label("callback");
+    a.emit(0x5b);
+    a.emit(0x33); // CALLER
+    a.push_address(&reactor_address, 20);
+    a.emit(0x14); // EQ
+    a.push_label("revert");
+    a.emit(0x57); // JUMPI revert when CALLER == reactor (inverted!)
+    a.emit(0x00); // STOP
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
+fn build_uniswap_router_like() -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatch(
+        &mut a,
+        &[
+            ([0x38, 0xed, 0x17, 0x39], "swap_exact_tokens"),
+            ([0x7a, 0x25, 0x0d, 0x96], "swap_exact_eth"),
+        ],
+    );
+    a.label("swap_exact_tokens");
+    a.emit(0x5b);
+    a.push(&[0x04]);
+    a.emit(0x35);
+    a.emit(0x50);
+    a.emit(0x00);
+
+    a.label("swap_exact_eth");
+    a.emit(0x5b);
+    a.emit(0x00);
+
+    emit_revert_block(&mut a);
+    a.finish()
+}
+
 // ---------------------------------------------------------------------------
 // Offline tests
 // ---------------------------------------------------------------------------
@@ -1580,6 +2250,10 @@ fn selectors_match_verified_keccak4() {
     assert_eq!(
         keccak_selector("transferFrom(address,address,uint160,address)"),
         SEL_TRANSFER_FROM
+    );
+    assert_eq!(
+        keccak_selector("transferFrom((address,address,uint160,address)[])"),
+        SEL_TRANSFER_FROM_BATCH
     );
     assert_eq!(
         keccak_selector(
@@ -1593,8 +2267,25 @@ fn selectors_match_verified_keccak4() {
         ),
         SEL_PERMIT_WITNESS_TRANSFER_FROM
     );
+    assert_eq!(
+        keccak_selector(
+            "fulfillBasicOrder((address,uint256,uint256,address,address,address,uint256,uint256,uint8,uint256,uint256,bytes32,uint256,bytes32,bytes32,uint256,(uint256,address)[],bytes))"
+        ),
+        SEL_FULFILL_BASIC_ORDER
+    );
+    assert_eq!(
+        keccak_selector(
+            "fulfillOrder(((address,address,(uint8,address,uint256,uint256,uint256)[],(uint8,address,uint256,uint256,uint256,address)[],uint8,uint256,uint256,bytes32,uint256,bytes32,uint256),bytes),bytes32)"
+        ),
+        SEL_FULFILL_ORDER
+    );
+    assert_eq!(
+        keccak_selector(
+            "fulfillBasicOrder_efficient_6GL6yc((address,uint256,uint256,address,address,address,uint256,uint256,uint8,uint256,uint256,bytes32,uint256,bytes32,bytes32,uint256,(uint256,address)[],bytes))"
+        ),
+        SEL_FULFILL_BASIC_ORDER_EFFICIENT
+    );
 }
-
 #[test]
 fn vulnerable_permit2_transfer_from_calldata_from_critical() {
     let code = build_permit2_contract(
@@ -1920,4 +2611,248 @@ fn deterministic_json_report() {
     assert_eq!(first, second);
     assert!(first.contains("\"classification\": \"Permit2Consumer\""));
     assert!(first.contains("\"code\": \"ArbitraryPermit2FromDrain\""));
+}
+
+#[test]
+fn safe_permit2_transfer_from_caller_from_calldata_to() {
+    // `from == CALLER` with a calldata-controlled `to` must not be treated as
+    // a drain: the first ABI argument at argsOffset + 4 is `from`.
+    let code = build_permit2_contract_args(
+        [0x41, 0x41, 0x41, 0x41],
+        SEL_TRANSFER_FROM,
+        ArgMode::Caller,
+        ArgMode::Calldata(0x24),
+        &PERMIT2_ADDRESS,
+        20,
+    );
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "Permit2Consumer");
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].from_source, "caller");
+    assert!(report.permit2_calls[0].safe);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn safe_permit2_transfer_from_calldata_guarded_eq_caller() {
+    let code = build_permit2_caller_guard_contract([0x42, 0x42, 0x42, 0x42], 4);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "Permit2Consumer");
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].from_source, "calldata");
+    assert!(report.permit2_calls[0].safe);
+    assert!(!report.permit2_calls[0].privileged);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn critical_permit2_guard_checks_to_instead_of_from() {
+    // A guard that verifies CALLER == calldata `to` (offset 0x24) does NOT
+    // authenticate the calldata `from` at offset 4.
+    let code = build_permit2_caller_guard_contract([0x43, 0x43, 0x43, 0x43], 0x24);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].from_source, "calldata");
+    assert!(!report.permit2_calls[0].safe);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "ArbitraryPermit2FromDrain")
+        .expect("from-vs-to guard confusion must be critical");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn privileged_permit2_transfer_from_owner_guard_medium() {
+    let code = build_permit2_owner_guard_contract([0x44, 0x44, 0x44, 0x44]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].from_source, "calldata");
+    assert!(!report.permit2_calls[0].safe);
+    assert!(report.permit2_calls[0].privileged);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "PrivilegedPermit2FromDrain")
+        .expect("privileged drain finding");
+    assert_eq!(finding.severity, Severity::Medium);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code != "ArbitraryPermit2FromDrain" && f.severity != Severity::Critical)
+    );
+}
+
+#[test]
+fn critical_batch_permit2_transfer_from_calldata_from() {
+    let code = build_batch_permit2_contract(
+        [0x45, 0x45, 0x45, 0x45],
+        ArgMode::Calldata(4),
+        &PERMIT2_ADDRESS,
+        20,
+    );
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "Permit2Consumer");
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].selector, "0x0d58b1db");
+    assert_eq!(report.permit2_calls[0].kind, "transferFromBatch");
+    assert_eq!(report.permit2_calls[0].from_source, "calldata");
+    assert!(!report.permit2_calls[0].safe);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "ArbitraryPermit2FromDrain")
+        .expect("batch arbitrary-from drain finding");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn safe_batch_permit2_transfer_from_caller() {
+    let code = build_batch_permit2_contract(
+        [0x46, 0x46, 0x46, 0x46],
+        ArgMode::Caller,
+        &PERMIT2_ADDRESS,
+        20,
+    );
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].kind, "transferFromBatch");
+    assert_eq!(report.permit2_calls[0].from_source, "caller");
+    assert!(report.permit2_calls[0].safe);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn sload_loaded_permit2_transfer_from_detected() {
+    let code = build_sload_permit2_contract([0x47, 0x47, 0x47, 0x47]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].selector, "0x36c78516");
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "ArbitraryPermit2FromDrain")
+        .expect("SLOAD-loaded Permit2 drain finding");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn check_only_replay_without_sstore_still_missing_replay_guard() {
+    let code = build_settlement_check_only_replay([0x51, 0x51, 0x51, 0x51]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "IntentSettlement");
+    assert_eq!(report.order_replay_checks.len(), 1);
+    assert!(report.order_replay_checks[0].has_sload);
+    assert!(!report.order_replay_checks[0].has_sstore);
+    assert!(!report.order_replay_checks[0].passed);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "MissingOrderReplayGuard" && f.severity == Severity::Critical)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code != "MissingOrderDeadline")
+    );
+}
+
+#[test]
+fn write_only_replay_without_sload_still_missing_replay_guard() {
+    let code = build_settlement_write_only_replay([0x52, 0x52, 0x52, 0x52]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "IntentSettlement");
+    assert_eq!(report.order_replay_checks.len(), 1);
+    assert!(!report.order_replay_checks[0].has_sload);
+    assert!(report.order_replay_checks[0].has_sstore);
+    assert!(!report.order_replay_checks[0].passed);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "MissingOrderReplayGuard" && f.severity == Severity::Critical)
+    );
+}
+
+#[test]
+fn inverted_deadline_guard_still_missing_order_deadline() {
+    let code = build_settlement_inverted_deadline([0x53, 0x53, 0x53, 0x53]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "IntentSettlement");
+    assert!(!report.order_replay_checks[0].has_deadline);
+    assert!(!report.order_replay_checks[0].passed);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "MissingOrderDeadline" && f.severity == Severity::Medium)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code != "MissingOrderReplayGuard")
+    );
+}
+
+#[test]
+fn event_only_timestamp_still_missing_order_deadline() {
+    let code = build_settlement_event_only_timestamp([0x54, 0x54, 0x54, 0x54]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "IntentSettlement");
+    assert!(!report.order_replay_checks[0].has_deadline);
+    assert!(!report.order_replay_checks[0].passed);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == "MissingOrderDeadline" && f.severity == Severity::Medium)
+    );
+}
+
+#[test]
+fn inverted_reactor_callback_caller_guard_flagged() {
+    let code = build_reactor_callback_contract_inverted(REACTOR_CALLBACK_SELECTORS[2]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "IntentSettlement");
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "MissingReactorCallbackCallerGuard")
+        .expect("inverted callback caller guard must be flagged");
+    assert_eq!(finding.severity, Severity::High);
+}
+
+#[test]
+fn privileged_permit2_storage_owner_guard_medium() {
+    let code = build_permit2_storage_owner_guard_contract([0x48, 0x48, 0x48, 0x48]);
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.permit2_calls.len(), 1);
+    assert_eq!(report.permit2_calls[0].from_source, "calldata");
+    assert!(report.permit2_calls[0].privileged);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.code == "PrivilegedPermit2FromDrain")
+        .expect("storage owner privileged drain finding");
+    assert_eq!(finding.severity, Severity::Medium);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code != "ArbitraryPermit2FromDrain" && f.severity != Severity::Critical)
+    );
+}
+
+#[test]
+fn uniswap_router_like_negative_control() {
+    let code = build_uniswap_router_like();
+    let report = analyze_permit2_intent(&code);
+    assert_eq!(report.classification, "Other");
+    assert!(report.permit2_calls.is_empty());
+    assert!(report.order_replay_checks.is_empty());
+    assert!(report.findings.is_empty());
 }
