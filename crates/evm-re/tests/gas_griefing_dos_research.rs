@@ -68,15 +68,36 @@ struct FindingCounts {
     total: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpKind {
+    Lt,
+    Gt,
+    Eq,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompareInfo {
+    kind: CmpKind,
+    involves_gas: bool,
+    /// `(value, const_is_first)` when exactly one operand is a constant. The first operand is
+    /// the top-of-stack / left-hand side of the comparison.
+    const_operand: Option<(u64, bool)>,
+    /// Toggled by `ISZERO` around the comparison.
+    negated: bool,
+}
+
+impl CompareInfo {
+    fn dynamic_const_operand(&self) -> Option<u64> {
+        self.const_operand.map(|(value, _)| value)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TrackedVal {
     Const(u64),
     Gas,
-    Compare {
-        involves_gas: bool,
-        /// Set when one side is a constant and the other side is dynamic.
-        dynamic_const_operand: Option<u64>,
-    },
+    Compare(CompareInfo),
     CallResult(usize),
     CallFailure(usize),
     CalldataLoad,
@@ -84,6 +105,10 @@ enum TrackedVal {
     CallValue,
     Caller,
     Other,
+    /// `ISZERO` of an otherwise untracked dynamic value. Kept shallow to bound memory/time.
+    IsZero(Box<TrackedVal>),
+    /// Solc `.transfer()` / `.send()` gas idiom `MUL(ISZERO(value), 0x08fc)`.
+    Hardcoded2300,
 }
 
 impl TrackedVal {
@@ -94,8 +119,16 @@ impl TrackedVal {
         }
     }
 
-    fn is_gas(&self) -> bool {
-        matches!(self, TrackedVal::Gas)
+    fn involves_gas(&self) -> bool {
+        match self {
+            TrackedVal::Gas => true,
+            TrackedVal::Compare(info) => info.involves_gas,
+            _ => false,
+        }
+    }
+
+    fn is_iszero(&self) -> bool {
+        matches!(self, TrackedVal::IsZero(_))
     }
 }
 
@@ -132,7 +165,16 @@ fn stack_pop(stack: &mut Vec<TrackedVal>) -> TrackedVal {
 }
 
 fn apply_binary_op(op: u8, a: TrackedVal, b: TrackedVal) -> TrackedVal {
-    if a.is_gas() || b.is_gas() {
+    // Solc emits `DUP1 ISZERO PUSH2 0x08fc MUL` for `.transfer()` / `.send()`, i.e.
+    // `gas = (value == 0) ? 2300 : 0`. Recognize both operand orders.
+    if op == 0x02 {
+        let a_2300 = matches!(a, TrackedVal::Hardcoded2300) || a.as_const() == Some(2300);
+        let b_2300 = matches!(b, TrackedVal::Hardcoded2300) || b.as_const() == Some(2300);
+        if (a_2300 && b.is_iszero()) || (b_2300 && a.is_iszero()) {
+            return TrackedVal::Hardcoded2300;
+        }
+    }
+    if a.involves_gas() || b.involves_gas() {
         return TrackedVal::Gas;
     }
     if let (Some(x), Some(y)) = (a.as_const(), b.as_const()) {
@@ -154,17 +196,25 @@ fn apply_binary_op(op: u8, a: TrackedVal, b: TrackedVal) -> TrackedVal {
     TrackedVal::Other
 }
 
-fn apply_compare(a: TrackedVal, b: TrackedVal) -> TrackedVal {
-    let involves_gas = a.is_gas() || b.is_gas();
-    let dynamic_const_operand = match (a.as_const(), b.as_const()) {
-        (Some(v), None) => Some(v),
-        (None, Some(v)) => Some(v),
+fn apply_compare(op: u8, a: TrackedVal, b: TrackedVal) -> TrackedVal {
+    let kind = match op {
+        0x10 => CmpKind::Lt,
+        0x11 => CmpKind::Gt,
+        0x14 => CmpKind::Eq,
+        _ => CmpKind::Other,
+    };
+    let involves_gas = a.involves_gas() || b.involves_gas();
+    let const_operand = match (a.as_const(), b.as_const()) {
+        (Some(v), None) => Some((v, true)),
+        (None, Some(v)) => Some((v, false)),
         _ => None,
     };
-    TrackedVal::Compare {
+    TrackedVal::Compare(CompareInfo {
+        kind,
         involves_gas,
-        dynamic_const_operand,
-    }
+        const_operand,
+        negated: false,
+    })
 }
 
 fn apply_iszero(arg: TrackedVal) -> TrackedVal {
@@ -173,38 +223,141 @@ fn apply_iszero(arg: TrackedVal) -> TrackedVal {
         TrackedVal::Gas => TrackedVal::Gas,
         TrackedVal::CallResult(id) => TrackedVal::CallFailure(id),
         TrackedVal::CallFailure(id) => TrackedVal::CallResult(id),
-        TrackedVal::Compare {
-            involves_gas,
-            dynamic_const_operand,
-        } => TrackedVal::Compare {
-            involves_gas,
-            dynamic_const_operand,
-        },
-        _ => TrackedVal::Other,
+        TrackedVal::Compare(mut info) => {
+            info.negated = !info.negated;
+            TrackedVal::Compare(info)
+        }
+        TrackedVal::IsZero(_) => TrackedVal::Other,
+        other => TrackedVal::IsZero(Box::new(other)),
     }
 }
 
-fn block_leads_to_revert(cfg: &ControlFlowGraph, start_pc: usize, max_hops: usize) -> bool {
-    let mut queue = VecDeque::from([(start_pc, 0usize)]);
-    let mut seen = BTreeSet::new();
-    while let Some((pc, depth)) = queue.pop_front() {
-        if !seen.insert(pc) {
-            continue;
-        }
+/// True only when `start_pc` follows an unconditional (single non-conditional edge) chain to a
+/// `REVERT` block within `max_hops`. This avoids mistaking a normal control-flow path that
+/// happens to contain an unrelated later revert branch (e.g. a dispatcher selector mismatch)
+/// for a guard that reverts.
+fn block_reverts_unconditionally(cfg: &ControlFlowGraph, start_pc: usize, max_hops: usize) -> bool {
+    let mut pc = start_pc;
+    for _ in 0..=max_hops {
         let Some(blk) = cfg.blocks.get(&pc) else {
-            continue;
+            return false;
         };
         if blk.ends_with_revert {
             return true;
         }
-        if depth >= max_hops {
-            continue;
+        if blk.edges.len() != 1 {
+            return false;
         }
-        for edge in &blk.edges {
-            queue.push_back((edge.target_pc, depth + 1));
+        let edge = &blk.edges[0];
+        if matches!(
+            edge.kind,
+            EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+        ) {
+            return false;
         }
+        pc = edge.target_pc;
     }
     false
+}
+
+fn build_predecessors(
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+) -> BTreeMap<usize, Vec<usize>> {
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &block_pc in reachable {
+        if let Some(blk) = cfg.blocks.get(&block_pc) {
+            for edge in &blk.edges {
+                if reachable.contains(&edge.target_pc) {
+                    preds.entry(edge.target_pc).or_default().push(block_pc);
+                }
+            }
+        }
+    }
+    preds
+}
+
+/// Bounded dominance check: true when every path from `entry_pc` to `target_pc` in the
+/// reachable subgraph passes through `guard_pc`. Uses a reverse BFS that avoids `guard_pc`;
+/// `budget` bounds total work so adversarial bytecode keeps deterministic, bounded latency.
+fn block_dominates(
+    preds: &BTreeMap<usize, Vec<usize>>,
+    entry_pc: usize,
+    guard_pc: usize,
+    target_pc: usize,
+    budget: &mut usize,
+) -> bool {
+    if guard_pc == target_pc || guard_pc == entry_pc {
+        return true;
+    }
+    let mut queue = VecDeque::from([target_pc]);
+    let mut seen = BTreeSet::from([target_pc]);
+    while let Some(node) = queue.pop_front() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let Some(ps) = preds.get(&node) else {
+            continue;
+        };
+        for &pred in ps {
+            if pred == guard_pc {
+                continue;
+            }
+            if pred == entry_pc {
+                // Found an entry->target path that bypasses the guard block.
+                return false;
+            }
+            if seen.insert(pred) {
+                queue.push_back(pred);
+            }
+        }
+    }
+    // Entry was not reachable without crossing the guard.
+    true
+}
+
+/// Detect a branch whose non-reverting path enforces an upper bound on a dynamic value, e.g.
+/// `GT(len, 50) -> REVERT` or `GT(len, 50) -> ISZERO -> JUMPI(continue); REVERT`.
+/// Returns the constant cap when such a guard is found.
+fn branch_caps_dynamic_value(
+    cond: &TrackedVal,
+    true_reverts: bool,
+    false_reverts: bool,
+) -> Option<u64> {
+    let TrackedVal::Compare(info) = cond else {
+        return None;
+    };
+    let (cap, const_is_first) = info.const_operand?;
+    if cap > LOOP_CONST_CAP_MAX {
+        return None;
+    }
+    // `negated` is toggled by ISZERO around the comparison, so recover which CFG branch
+    // corresponds to the unnegated comparison being true.
+    let (orig_true_reverts, orig_false_reverts) = if info.negated {
+        (false_reverts, true_reverts)
+    } else {
+        (true_reverts, false_reverts)
+    };
+    // EVM compares the first (top-of-stack) operand against the second operand.
+    let within_cap_on_true = match info.kind {
+        // dyn > const: true means the cap is exceeded.
+        CmpKind::Gt if !const_is_first => false,
+        // const < dyn: true means the cap is exceeded.
+        CmpKind::Lt if const_is_first => false,
+        // dyn < const: true means within the cap.
+        CmpKind::Lt if !const_is_first => true,
+        // const > dyn: true means within the cap.
+        CmpKind::Gt if const_is_first => true,
+        // Equality predicates are not range caps (e.g. `require(status == 1)`).
+        _ => return None,
+    };
+    let capped = if within_cap_on_true {
+        orig_false_reverts
+    } else {
+        orig_true_reverts
+    };
+    if capped { Some(cap) } else { None }
 }
 
 fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBlock) -> BlockSim {
@@ -261,7 +414,7 @@ fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBloc
             0x10..=0x14 => {
                 let a = stack_pop(&mut stack);
                 let b = stack_pop(&mut stack);
-                stack.push(apply_compare(a, b));
+                stack.push(apply_compare(byte, a, b));
             }
             0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x16
             | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c | 0x1d => {
@@ -307,6 +460,7 @@ fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBloc
                 let _ = stack_pop(&mut stack);
             }
             0xf1 => {
+                // CALL stack order: gas, addr, value, argsOffset, argsSize, retOffset, retSize.
                 let gas = stack_pop(&mut stack);
                 let _to = stack_pop(&mut stack);
                 let value = stack_pop(&mut stack);
@@ -323,6 +477,15 @@ fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBloc
                     erc20_transfer_selector_seen: out.transfer_selector_seen,
                 });
                 stack.push(TrackedVal::CallResult(id));
+            }
+            0xf4 | 0xfa => {
+                // DELEGATECALL / STATICCALL: gas, addr, argsOffset, argsSize, retOffset, retSize.
+                // Neither carries a value operand nor the 2300 gas stipend, and neither is an
+                // ETH/token push-payment, so never record them as a value-bearing CALL.
+                for _ in 0..6 {
+                    let _ = stack_pop(&mut stack);
+                }
+                stack.push(TrackedVal::Other);
             }
             0x57 => {
                 let _dest = stack_pop(&mut stack);
@@ -360,7 +523,7 @@ fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBloc
                 if let Some(call) = out.calls.get_mut(*id)
                     && out
                         .branch_false_pc
-                        .is_some_and(|pc| block_leads_to_revert(cfg, pc, 2))
+                        .is_some_and(|pc| block_reverts_unconditionally(cfg, pc, 4))
                 {
                     call.failure_reverts = true;
                 }
@@ -369,20 +532,18 @@ fn simulate_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBloc
                 if let Some(call) = out.calls.get_mut(*id)
                     && out
                         .branch_true_pc
-                        .is_some_and(|pc| block_leads_to_revert(cfg, pc, 2))
+                        .is_some_and(|pc| block_reverts_unconditionally(cfg, pc, 4))
                 {
                     call.failure_reverts = true;
                 }
             }
-            TrackedVal::Compare {
-                involves_gas: true, ..
-            } => {
+            cond if cond.involves_gas() => {
                 let true_reverts = out
                     .branch_true_pc
-                    .is_some_and(|pc| block_leads_to_revert(cfg, pc, 2));
+                    .is_some_and(|pc| block_reverts_unconditionally(cfg, pc, 4));
                 let false_reverts = out
                     .branch_false_pc
-                    .is_some_and(|pc| block_leads_to_revert(cfg, pc, 2));
+                    .is_some_and(|pc| block_reverts_unconditionally(cfg, pc, 4));
                 out.gas_check_reverts = true_reverts || false_reverts;
             }
             _ => {}
@@ -539,8 +700,26 @@ fn analyze_gas_griefing(raw_bytecode: &[u8]) -> GasGriefingReport {
         func_reach.insert(func.selector.clone(), blocks);
     }
 
+    let preds = build_predecessors(&cfg, &reachable);
+    let mut cap_guards: Vec<usize> = Vec::new();
+    for (&block_pc, sim) in &sims {
+        let Some(cond) = &sim.branch_cond else {
+            continue;
+        };
+        let true_reverts = sim
+            .branch_true_pc
+            .is_some_and(|pc| block_reverts_unconditionally(&cfg, pc, 4));
+        let false_reverts = sim
+            .branch_false_pc
+            .is_some_and(|pc| block_reverts_unconditionally(&cfg, pc, 4));
+        if branch_caps_dynamic_value(cond, true_reverts, false_reverts).is_some() {
+            cap_guards.push(block_pc);
+        }
+    }
+
     let mut findings: Vec<GasFinding> = Vec::new();
     let loops = find_natural_loops(&cfg, &reachable);
+    let mut dominance_budget: usize = 500_000;
 
     // Detector 1 and 4: natural-loop patterns.
     for lp in &loops {
@@ -576,13 +755,27 @@ fn analyze_gas_griefing(raw_bytecode: &[u8]) -> GasGriefingReport {
             if !sim.calldataload_pcs.is_empty() {
                 has_calldataload = true;
             }
-            if let Some(TrackedVal::Compare {
-                dynamic_const_operand: Some(v),
-                ..
-            }) = &sim.branch_cond
-                && *v <= LOOP_CONST_CAP_MAX
+            if let Some(TrackedVal::Compare(info)) = &sim.branch_cond
+                && matches!(info.kind, CmpKind::Lt | CmpKind::Gt)
+                && let Some(v) = info.dynamic_const_operand()
+                && v > 0
+                && v <= LOOP_CONST_CAP_MAX
             {
                 capped = true;
+            }
+        }
+
+        // A constant upper-bound guard outside the loop (e.g. `GT(len, 50) -> REVERT`)
+        // still bounds the loop when it dominates the loop header.
+        if !capped {
+            for &guard_pc in &cap_guards {
+                if lp.blocks.contains(&guard_pc) {
+                    continue;
+                }
+                if block_dominates(&preds, 0, guard_pc, lp.header_pc, &mut dominance_budget) {
+                    capped = true;
+                    break;
+                }
             }
         }
 
@@ -644,16 +837,21 @@ fn analyze_gas_griefing(raw_bytecode: &[u8]) -> GasGriefingReport {
     // Detector 2: hardcoded / implicit 2300-gas stipend CALLs.
     for (&block_pc, sim) in &sims {
         for call in &sim.calls {
-            let hardcoded_2300 = matches!(call.gas, TrackedVal::Const(2300));
+            let explicit_2300 = matches!(call.gas, TrackedVal::Const(2300));
+            let solc_transfer_2300 = matches!(call.gas, TrackedVal::Hardcoded2300);
+            let hardcoded_2300 = explicit_2300 || solc_transfer_2300;
             let implicit_2300 = matches!(call.gas, TrackedVal::Const(0))
-                && call.value.as_const().is_some_and(|v| v > 0);
+                && (matches!(call.value, TrackedVal::CallValue)
+                    || call.value.as_const().is_some_and(|v| v > 0));
             if hardcoded_2300 || implicit_2300 {
                 let (selector, function_entry_pc) =
                     match selector_for_block(&analysis.dispatch.functions, &func_reach, block_pc) {
                         Some((sel, entry)) => (Some(sel), Some(entry)),
                         None => (None, None),
                     };
-                let detail = if hardcoded_2300 {
+                let detail = if solc_transfer_2300 {
+                    "CALL forwards Solidity .transfer()/.send() 2300-gas stipend computed as MUL(ISZERO(value), 0x08fc)"
+                } else if explicit_2300 {
                     "CALL forwards hardcoded 2300 gas (0x08fc) stipend to callee"
                 } else {
                     "CALL with gas=0 and non-zero value relies on implicit 2300 gas stipend"
@@ -687,16 +885,29 @@ fn analyze_gas_griefing(raw_bytecode: &[u8]) -> GasGriefingReport {
         if !has_sstore {
             continue;
         }
-        let has_gas_check = freach
+        let gas_check_blocks: Vec<usize> = freach
             .iter()
-            .any(|pc| sims.get(pc).is_some_and(|sim| sim.gas_check_reverts));
-        if has_gas_check {
-            continue;
-        }
+            .copied()
+            .filter(|pc| sims.get(pc).is_some_and(|sim| sim.gas_check_reverts))
+            .collect();
         for &block_pc in freach {
             let Some(sim) = sims.get(&block_pc) else {
                 continue;
             };
+            // A reverting gas-min / EIP-150 63/64 guard only protects calls dominated by it.
+            let gas_guarded = gas_check_blocks.iter().any(|&guard_pc| {
+                guard_pc != block_pc
+                    && block_dominates(
+                        &preds,
+                        func.entry_pc,
+                        guard_pc,
+                        block_pc,
+                        &mut dominance_budget,
+                    )
+            });
+            if gas_guarded {
+                continue;
+            }
             for call in &sim.calls {
                 if call.failure_reverts {
                     continue;
@@ -1363,4 +1574,330 @@ fn deterministic_json_report_orders_findings_stably() {
         parsed["findings"][1]["anti_pattern"],
         "Hardcoded2300GasStipend"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests for real solc idioms and precision boundaries.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn solc_transfer_mul_iszero_2300_idiom_is_medium() {
+    // Real solc `.transfer()` / `.send()` gas idiom:
+    // `DUP1 ISZERO PUSH2 0x08fc MUL` => gas = (value == 0) ? 2300 : 0.
+    // Here DUP2 fetches the dynamic `value` argument sitting below `addr`.
+    let code = Asm::new()
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x24)
+        .op(0x35) // value = CALLDATALOAD(0x24)
+        .push_u8(0xaa) // callee address
+        .op(0x81) // DUP2 -> duplicate value
+        .op(0x15) // ISZERO(value)
+        .push_u16(0x08fc) // 2300
+        .op(0x02) // MUL
+        .op(0xf1) // CALL
+        .op(0x50)
+        .op(0x00)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    let hits = findings_of(&report, "Hardcoded2300GasStipend");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, "Medium");
+    assert_eq!(report.counts.medium, 1);
+}
+
+#[test]
+fn staticcall_loop_reading_balanceof_is_not_push_payment_dos() {
+    let balance_selector = selector_bytes("balanceOf(address)");
+    let code = Asm::new()
+        .label("static_loop")
+        .op(0x5b)
+        .selector(balance_selector)
+        .op(0x50)
+        .push_u8(0x00) // retSize
+        .push_u8(0x00) // retOffset
+        .push_u8(0x24) // argsSize
+        .push_u8(0x00) // argsOffset
+        .push_u8(0xaa) // address
+        .op(0x5a) // gas = GAS
+        .op(0xfa) // STATICCALL
+        .op(0x15) // ISZERO(ok)
+        .jumpi("static_revert")
+        .jump("static_loop")
+        .label("static_revert")
+        .op(0x5b)
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    assert!(findings_of(&report, "PushPaymentLoopDos").is_empty());
+    assert!(findings_of(&report, "Hardcoded2300GasStipend").is_empty());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn staticcall_and_delegatecall_with_2300_gas_are_not_stipend_findings() {
+    let code = Asm::new()
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0xaa)
+        .push_u16(2300)
+        .op(0xfa) // STATICCALL
+        .op(0x50)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0xaa)
+        .push_u16(2300)
+        .op(0xf4) // DELEGATECALL
+        .op(0x50)
+        .op(0x00)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    assert!(findings_of(&report, "Hardcoded2300GasStipend").is_empty());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn call_with_sub_gas_minus_5000_is_safe() {
+    let gas = Asm::new().push_u16(5000).op(0x5a).op(0x03); // SUB(GAS, 5000)
+    let code = push_call_args_with_gas(0x01, gas)
+        .op(0xf1)
+        .op(0x50)
+        .op(0x00)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    assert!(findings_of(&report, "Hardcoded2300GasStipend").is_empty());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn push_payment_loop_reversed_ok_jumpi_then_revert_is_high() {
+    // `CALL; JUMPI(next); REVERT` -> ok == true jumps to next iteration, failure falls through
+    // into REVERT, so the whole push-payment loop reverts on any failed payment.
+    let code = Asm::new()
+        .label("rev_loop")
+        .op(0x5b)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x01) // value
+        .push_u8(0xaa) // callee
+        .op(0x5a) // GAS
+        .op(0xf1) // CALL -> ok
+        .jumpi("rev_next")
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd) // fallthrough REVERT on failure
+        .label("rev_next")
+        .op(0x5b)
+        .jump("rev_loop")
+        .build();
+    let report = analyze_gas_griefing(&code);
+    let hits = findings_of(&report, "PushPaymentLoopDos");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, "High");
+}
+
+#[test]
+fn calldataload_loop_with_dominating_gt_50_revert_cap_is_safe() {
+    // Guard: `if (CALLDATALOAD(0) > 50) revert;` dominates a dynamic array loop.
+    let code = Asm::new()
+        .push_u8(0x32) // second operand: 50
+        .push_u8(0x00)
+        .op(0x35) // first operand: CALLDATALOAD(0)
+        .op(0x11) // GT(len, 50)
+        .jumpi("cap_revert")
+        .label("cd_loop")
+        .op(0x5b)
+        .push_u8(0x00)
+        .op(0x35)
+        .push_u8(0x20)
+        .op(0x35)
+        .op(0x10) // dynamic < dynamic
+        .op(0x15)
+        .jumpi("cd_done")
+        .push_u8(0x01)
+        .push_u8(0x02)
+        .op(0x55) // SSTORE
+        .jump("cd_loop")
+        .label("cd_done")
+        .op(0x5b)
+        .op(0x00)
+        .label("cap_revert")
+        .op(0x5b)
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    assert!(
+        findings_of(&report, "UnboundedStorageWriteLoop").is_empty(),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn eip150_div_gas_63_guarded_relayer_is_safe() {
+    let code = wrap_function("execute(address,bytes)", |asm| {
+        asm.push_u8(0x24)
+            .op(0x35) // required gas
+            .push_u8(63)
+            .op(0x5a)
+            .op(0x04) // GAS / 63
+            .op(0x10) // LT(GAS / 63, required)
+            .jumpi("eip150_revert")
+            .push_u8(0x00)
+            .push_u8(0x00)
+            .push_u8(0x00)
+            .push_u8(0x00)
+            .push_u8(0x00)
+            .push_u8(0xbb)
+            .push_u8(0x44)
+            .op(0x35)
+            .op(0xf1) // CALL
+            .op(0x50) // swallow inner failure
+            .push_u8(0x01)
+            .push_u8(0x00)
+            .op(0x55) // SSTORE nonce
+            .op(0x00)
+            .label("eip150_revert")
+            .op(0x5b)
+            .op(0x5f)
+            .op(0x5f)
+            .op(0xfd)
+    });
+    let report = analyze_gas_griefing(&code);
+    assert!(
+        findings_of(&report, "RelayerGasGriefing").is_empty(),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn dispatcher_calldatasize_lower_bound_does_not_cap_uncapped_loop() {
+    let code = wrap_function("sweep()", |asm| {
+        asm.label("sweep_loop")
+            .op(0x5b)
+            .push_u8(0x00)
+            .op(0x35)
+            .push_u8(0x20)
+            .op(0x35)
+            .op(0x10)
+            .op(0x15)
+            .jumpi("sweep_done")
+            .push_u8(0x01)
+            .push_u8(0x02)
+            .op(0x55)
+            .jump("sweep_loop")
+            .label("sweep_done")
+            .op(0x5b)
+            .op(0x00)
+    });
+    let report = analyze_gas_griefing(&code);
+    let hits = findings_of(&report, "UnboundedStorageWriteLoop");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, "Medium");
+}
+
+#[test]
+fn best_effort_loop_recording_failure_flag_is_safe() {
+    // `if (!ok) { failed[i] = true; }` then continue looping, no REVERT.
+    let code = Asm::new()
+        .label("flag_loop")
+        .op(0x5b)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x01)
+        .push_u8(0xaa)
+        .op(0x5a)
+        .op(0xf1)
+        .op(0x15) // ISZERO(ok)
+        .jumpi("mark_failed")
+        .jump("flag_loop")
+        .label("mark_failed")
+        .op(0x5b)
+        .push_u8(0x01)
+        .push_u8(0x03)
+        .op(0x55) // SSTORE failed flag
+        .jump("flag_loop")
+        .build();
+    let report = analyze_gas_griefing(&code);
+    assert!(
+        findings_of(&report, "PushPaymentLoopDos").is_empty(),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        findings_of(&report, "UnboundedStorageWriteLoop").is_empty(),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn dominating_equality_guard_does_not_cap_uncapped_loop() {
+    // `require(SLOAD(0) == 1)` before a loop is an equality predicate, not a range cap.
+    let code = Asm::new()
+        .push_u8(0x00)
+        .op(0x54) // SLOAD(0)
+        .push_u8(0x01)
+        .op(0x14) // EQ
+        .jumpi("eq_loop")
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd) // fallthrough REVERT
+        .label("eq_loop")
+        .op(0x5b)
+        .push_u8(0x00)
+        .op(0x35)
+        .push_u8(0x20)
+        .op(0x35)
+        .op(0x10)
+        .op(0x15)
+        .jumpi("eq_done")
+        .push_u8(0x01)
+        .push_u8(0x02)
+        .op(0x55) // SSTORE
+        .jump("eq_loop")
+        .label("eq_done")
+        .op(0x5b)
+        .op(0x00)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    let hits = findings_of(&report, "UnboundedStorageWriteLoop");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, "Medium");
+}
+
+#[test]
+fn implicit_2300_stipend_with_callvalue_is_medium() {
+    let code = Asm::new()
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .push_u8(0x00)
+        .op(0x34) // CALLVALUE as value
+        .push_u8(0xaa)
+        .op(0x5f) // gas = 0
+        .op(0xf1)
+        .op(0x50)
+        .op(0x00)
+        .build();
+    let report = analyze_gas_griefing(&code);
+    let hits = findings_of(&report, "Hardcoded2300GasStipend");
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, "Medium");
 }
