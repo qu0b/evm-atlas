@@ -62,6 +62,7 @@ const SIG_MINT_DEBT: &str = "mintDebt(uint256)";
 const SIG_WITHDRAW_COLLATERAL: &str = "withdrawCollateral(uint256)";
 const SIG_OPEN_TROVE: &str = "openTrove(uint256)";
 const SIG_REPAY: &str = "repay(uint256)";
+const SIG_DEPOSIT_COLLATERAL: &str = "depositCollateral(uint256)";
 const SIG_LIQUIDATE_ADDRESS: &str = "liquidate(address)";
 const SIG_LIQUIDATE_UINT: &str = "liquidate(uint256)";
 const SIG_SELL_GEM: &str = "sellGem(address,uint256)";
@@ -88,6 +89,7 @@ const ALL_SIGNATURES: &[&str] = &[
     SIG_WITHDRAW_COLLATERAL,
     SIG_OPEN_TROVE,
     SIG_REPAY,
+    SIG_DEPOSIT_COLLATERAL,
     SIG_LIQUIDATE_ADDRESS,
     SIG_LIQUIDATE_UINT,
     SIG_SELL_GEM,
@@ -207,8 +209,13 @@ const ALL_FACTS: u32 =
     F_CALLER | F_CAP | F_MCR | F_HEALTH | F_PSM_BOUND | F_ORACLE | F_DECIMALS | F_ADD;
 
 const ONE_E12: u64 = 1_000_000_000_000;
+const ONE_E10: u64 = 10_000_000_000;
 const MAX_REACHABLE_BLOCKS: usize = 4096;
 const MAX_STACK_DEPTH: usize = 256;
+
+fn is_decimal_scale_const(value: Option<u64>) -> bool {
+    matches!(value, Some(v) if v == ONE_E12 || v == ONE_E10)
+}
 
 #[derive(Clone, Debug, Default)]
 struct Flags {
@@ -219,6 +226,8 @@ struct Flags {
     oracle: bool,
     add: bool,
     mul: bool,
+    caller_hashed: bool,
+    caller_mapping: bool,
 }
 
 impl Flags {
@@ -231,6 +240,8 @@ impl Flags {
             oracle: self.oracle || other.oracle,
             add: self.add || other.add,
             mul: self.mul || other.mul,
+            caller_hashed: self.caller_hashed || other.caller_hashed,
+            caller_mapping: self.caller_mapping || other.caller_mapping,
         }
     }
 }
@@ -246,6 +257,7 @@ enum CmpOp {
 struct ValSummary {
     flags: Flags,
     is_const: bool,
+    const_val: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +297,7 @@ impl Val {
         ValSummary {
             flags: self.flags.clone(),
             is_const: self.is_const,
+            const_val: self.const_val,
         }
     }
 }
@@ -435,17 +448,40 @@ fn caller_guard_violation(cmp: &Cmp) -> Option<bool> {
     }
     let l = &cmp.left;
     let r = &cmp.right;
-    let pair = (l.flags.caller && !l.is_const && r.is_const && !r.flags.caller)
-        || (r.flags.caller && !r.is_const && l.is_const && !l.flags.caller);
-    if !pair {
+    // Direct caller authorization: CALLER == immutable role constant or CALLER == role SLOAD.
+    let caller_pair = (l.flags.caller
+        && !l.is_const
+        && !r.flags.caller
+        && (r.is_const || r.flags.storage))
+        || (r.flags.caller && !r.is_const && !l.flags.caller && (l.is_const || l.flags.storage));
+    if caller_pair {
+        let other = if l.flags.caller { r } else { l };
+        // A zero-address sanity check is not minter/role authorization.
+        if other.is_const && other.const_val == Some(0) {
+            return None;
+        }
+        // Positive Eq(caller, role) is true when authorized, so truth is not a violation.
+        return Some(false);
+    }
+    // Mapping-based role authorization: SLOAD(keccak256(CALLER, slot)) != 0.
+    let mapping_pair =
+        (l.flags.caller_mapping && !l.is_const && r.is_const && !r.flags.caller_mapping)
+            || (r.flags.caller_mapping && !r.is_const && l.is_const && !l.flags.caller_mapping);
+    if !mapping_pair {
         return None;
     }
-    // Positive Eq(caller, role) is true when authorized, so truth is not a violation.
-    Some(false)
+    let other = if l.flags.caller_mapping { r } else { l };
+    // Eq(authValue, 0) being true means unauthorized (violation); Eq(authValue, roleConstant)
+    // being true means authorized when the constant is non-zero.
+    Some(other.const_val == Some(0))
 }
 
 fn threshold_like(s: &ValSummary) -> bool {
     s.is_const || s.flags.constant || s.flags.storage || s.flags.mul
+}
+
+fn cumulative_supply_like(s: &ValSummary) -> bool {
+    !s.is_const && s.flags.add && s.flags.storage
 }
 
 fn cap_guard_violation(cmp: &Cmp) -> Option<bool> {
@@ -453,18 +489,18 @@ fn cap_guard_violation(cmp: &Cmp) -> Option<bool> {
     let r = &cmp.right;
     match cmp.op {
         CmpOp::Gt => {
-            if l.flags.add && !r.flags.add && threshold_like(r) {
+            if cumulative_supply_like(l) && !r.flags.add && threshold_like(r) {
                 Some(true)
-            } else if !l.flags.add && r.flags.add && threshold_like(l) {
+            } else if cumulative_supply_like(r) && !l.flags.add && threshold_like(l) {
                 Some(false)
             } else {
                 None
             }
         }
         CmpOp::Lt => {
-            if l.flags.add && !r.flags.add && threshold_like(r) {
+            if cumulative_supply_like(l) && !r.flags.add && threshold_like(r) {
                 Some(false)
-            } else if !l.flags.add && r.flags.add && threshold_like(l) {
+            } else if cumulative_supply_like(r) && !l.flags.add && threshold_like(l) {
                 Some(true)
             } else {
                 None
@@ -630,6 +666,7 @@ fn analyze_block(
     let mut sinks = Vec::new();
     let mut pending_selector: Option<[u8; 4]> = None;
     let mut oracle_returned = false;
+    let mut memory_caller = false;
     let mut guard = None;
 
     for insn in &insns[block.insn_start..block.insn_end] {
@@ -683,7 +720,8 @@ fn analyze_block(
             0x02 => {
                 let a = pop_stack(&mut stack);
                 let b = pop_stack(&mut stack);
-                let decimal_scale = a.const_val == Some(ONE_E12) || b.const_val == Some(ONE_E12);
+                let decimal_scale =
+                    is_decimal_scale_const(a.const_val) || is_decimal_scale_const(b.const_val);
                 if decimal_scale {
                     local_facts |= F_DECIMALS;
                 }
@@ -703,7 +741,14 @@ fn analyze_block(
                 let rhs = pop_stack(&mut stack);
                 if opcode == 0x0a
                     && ((a.const_val == Some(10) && rhs.const_val == Some(12))
-                        || (a.const_val == Some(12) && rhs.const_val == Some(10)))
+                        || (a.const_val == Some(12) && rhs.const_val == Some(10))
+                        || (a.const_val == Some(10) && rhs.const_val == Some(10)))
+                {
+                    local_facts |= F_DECIMALS;
+                }
+                if matches!(opcode, 0x04 | 0x05)
+                    && (is_decimal_scale_const(a.const_val)
+                        || is_decimal_scale_const(rhs.const_val))
                 {
                     local_facts |= F_DECIMALS;
                 }
@@ -726,15 +771,36 @@ fn analyze_block(
                 if a.cmp.is_some() {
                     a.negated = !a.negated;
                     push_stack(&mut stack, a);
+                } else if a.flags.caller_mapping {
+                    // ISZERO(roleMapping[caller]) is true when the account is unauthorized.
+                    let zero = Val::constant(0);
+                    push_stack(&mut stack, make_cmp(CmpOp::Eq, &a, &zero));
                 } else {
                     push_stack(&mut stack, Val::unknown());
                 }
             }
             0x20 => {
-                let _a = pop_stack(&mut stack);
-                let _b = pop_stack(&mut stack);
-                push_stack(&mut stack, Val::unknown());
+                let a = pop_stack(&mut stack);
+                let b = pop_stack(&mut stack);
+                let mut flags = Flags::default();
+                if memory_caller
+                    || a.flags.caller
+                    || b.flags.caller
+                    || a.flags.caller_mapping
+                    || b.flags.caller_mapping
+                {
+                    flags.caller_hashed = true;
+                }
+                push_stack(
+                    &mut stack,
+                    Val {
+                        flags,
+                        ..Val::default()
+                    },
+                );
             }
+            // ORIGIN (tx.origin) must never satisfy CALLER-based authorization.
+            0x32 => push_stack(&mut stack, Val::unknown()),
             0x33 => push_stack(
                 &mut stack,
                 Val {
@@ -766,15 +832,27 @@ fn analyze_block(
                 }
                 push_stack(&mut stack, val);
             }
+            0x52 => {
+                // MSTORE pops offset (top) then value.
+                let _off = pop_stack(&mut stack);
+                let value = pop_stack(&mut stack);
+                if value.flags.caller || value.flags.caller_mapping {
+                    memory_caller = true;
+                }
+            }
             0x54 => {
-                let _slot = pop_stack(&mut stack);
+                let slot = pop_stack(&mut stack);
+                let mut flags = Flags {
+                    storage: true,
+                    ..Flags::default()
+                };
+                if slot.flags.caller_hashed || slot.flags.caller {
+                    flags.caller_mapping = true;
+                }
                 push_stack(
                     &mut stack,
                     Val {
-                        flags: Flags {
-                            storage: true,
-                            ..Flags::default()
-                        },
+                        flags,
                         ..Val::default()
                     },
                 );
@@ -894,41 +972,45 @@ fn analyze_function(
         in_masks.insert(pc, if pc == entry_block { 0 } else { ALL_FACTS });
     }
 
-    let max_iter = reachable.len().saturating_mul(32).max(32);
-    for _ in 0..max_iter {
-        let mut changed = false;
-        for &pc in &reachable {
-            let new_in = if pc == entry_block {
-                0
-            } else {
-                let mut mask = ALL_FACTS;
-                if let Some(ps) = preds.get(&pc) {
-                    for (pred_pc, edge_kind) in ps {
-                        let pred_info = infos.get(pred_pc)?;
-                        let mut out = in_masks.get(pred_pc).copied().unwrap_or(ALL_FACTS)
-                            | pred_info.seq_facts;
-                        if let Some((fact, pass_true)) = pred_info.guard {
-                            let passes = match edge_kind {
-                                EdgeKind::ConditionalJumpTrue => pass_true,
-                                EdgeKind::ConditionalJumpFalse => !pass_true,
-                                _ => false,
-                            };
-                            if passes {
-                                out |= fact;
-                            }
+    // Worklist intersection dataflow: monotone fact masks shrink toward the meet, so each
+    // block is re-queued only when its inbound facts change (bounded by |facts| * |edges|).
+    let mut worklist: VecDeque<usize> = reachable.iter().copied().collect();
+    let mut queued: BTreeSet<usize> = reachable.iter().copied().collect();
+    while let Some(pc) = worklist.pop_front() {
+        queued.remove(&pc);
+        let new_in = if pc == entry_block {
+            0
+        } else {
+            let mut mask = ALL_FACTS;
+            if let Some(ps) = preds.get(&pc) {
+                for (pred_pc, edge_kind) in ps {
+                    let pred_info = infos.get(pred_pc)?;
+                    let mut out =
+                        in_masks.get(pred_pc).copied().unwrap_or(ALL_FACTS) | pred_info.seq_facts;
+                    if let Some((fact, pass_true)) = pred_info.guard {
+                        let passes = match edge_kind {
+                            EdgeKind::ConditionalJumpTrue => pass_true,
+                            EdgeKind::ConditionalJumpFalse => !pass_true,
+                            _ => false,
+                        };
+                        if passes {
+                            out |= fact;
                         }
-                        mask &= out;
+                    }
+                    mask &= out;
+                }
+            }
+            mask
+        };
+        if in_masks.get(&pc).copied() != Some(new_in) {
+            in_masks.insert(pc, new_in);
+            if let Some(block) = cfg.blocks.get(&pc) {
+                for edge in &block.edges {
+                    if reachable.contains(&edge.target_pc) && queued.insert(edge.target_pc) {
+                        worklist.push_back(edge.target_pc);
                     }
                 }
-                mask
-            };
-            if in_masks.get(&pc).copied() != Some(new_in) {
-                in_masks.insert(pc, new_in);
-                changed = true;
             }
-        }
-        if !changed {
-            break;
         }
     }
 
@@ -1249,6 +1331,40 @@ fn emit_caller_guard(asm: &mut Asm, revert_label: &str) {
     asm.raw(&[0x57]); // JUMPI -> revert
 }
 
+fn emit_storage_role_guard(asm: &mut Asm, slot: u64, revert_label: &str) {
+    asm.raw(&[0x33]); // CALLER
+    asm.push_u64(slot);
+    asm.raw(&[0x54]); // SLOAD role
+    asm.raw(&[0x14, 0x15]); // EQ; ISZERO -> caller != role
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_mapping_role_guard(asm: &mut Asm, slot: u64, revert_label: &str) {
+    // minters[msg.sender]: keccak256(msg.sender, mintersSlot)
+    asm.raw(&[0x33]); // CALLER
+    asm.push_u64(0);
+    asm.raw(&[0x52]); // MSTORE(0, caller)
+    asm.push_u64(slot);
+    asm.push_u64(0x20);
+    asm.raw(&[0x52]); // MSTORE(32, slot)
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.raw(&[0x20]); // KECCAK256(0, 64)
+    asm.raw(&[0x54]); // SLOAD mapping
+    asm.raw(&[0x15]); // ISZERO -> mapping == 0 (unauthorized)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_origin_guard(asm: &mut Asm, revert_label: &str) {
+    asm.raw(&[0x32]); // ORIGIN (tx.origin)
+    asm.push20([0x11; 20]);
+    asm.raw(&[0x14, 0x15]); // EQ; ISZERO -> origin != role
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
 fn emit_new_supply(asm: &mut Asm) {
     asm.push_u64(0);
     asm.raw(&[0x54]); // SLOAD totalSupply slot 0
@@ -1281,6 +1397,20 @@ fn emit_cap_guard(asm: &mut Asm, mode: CapMode, revert_label: &str) {
             emit_new_supply(asm);
             asm.raw(&[0x10]); // LT(newSupply, cap) -- inverted
         }
+        CapMode::PerTx => {
+            asm.push_u64(MINT_CAP);
+            asm.push_u64(4);
+            asm.raw(&[0x35]); // CALLDATALOAD amount
+            asm.raw(&[0x11]); // GT(amount, cap) -- per-tx only, bypassable across calls
+        }
+        CapMode::PerTxPlusOne => {
+            asm.push_u64(MINT_CAP);
+            asm.push_u64(4);
+            asm.raw(&[0x35]); // CALLDATALOAD amount
+            asm.push_u64(1);
+            asm.raw(&[0x01]); // ADD amount + 1 (no supply read)
+            asm.raw(&[0x11]); // GT(amount + 1, cap)
+        }
         CapMode::None | CapMode::AfterSstore => {}
     }
     asm.push_label2(revert_label);
@@ -1294,16 +1424,40 @@ enum CapMode {
     CorrectLt,
     InvertedGt,
     InvertedLt,
+    PerTx,
+    PerTxPlusOne,
     AfterSstore,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MintRoleGate {
+    None,
+    Immutable,
+    Storage,
+    Mapping,
+    Origin,
+}
+
 fn build_mint(role_gate: bool, cap: CapMode) -> Vec<u8> {
+    let gate = if role_gate {
+        MintRoleGate::Immutable
+    } else {
+        MintRoleGate::None
+    };
+    build_mint_with_gate(gate, cap)
+}
+
+fn build_mint_with_gate(gate: MintRoleGate, cap: CapMode) -> Vec<u8> {
     let mut asm = Asm::new();
     let mint_sel = keccak4(SIG_MINT);
     emit_dispatcher(&mut asm, &[(mint_sel, "fn_mint".to_string())]);
     asm.label("fn_mint");
-    if role_gate {
-        emit_caller_guard(&mut asm, "mint_revert");
+    match gate {
+        MintRoleGate::None => {}
+        MintRoleGate::Immutable => emit_caller_guard(&mut asm, "mint_revert"),
+        MintRoleGate::Storage => emit_storage_role_guard(&mut asm, 9, "mint_revert"),
+        MintRoleGate::Mapping => emit_mapping_role_guard(&mut asm, 9, "mint_revert"),
+        MintRoleGate::Origin => emit_origin_guard(&mut asm, "mint_revert"),
     }
     if !matches!(cap, CapMode::None | CapMode::AfterSstore) {
         emit_cap_guard(&mut asm, cap, "mint_revert");
@@ -1535,22 +1689,34 @@ enum LiquidateVariant {
     Safe,
     NoHealthCheck,
     InvertedPolarity,
+    InvertedGtPolarity,
     HealthAfterSeizure,
 }
 
 fn emit_health_guard(asm: &mut Asm, variant: LiquidateVariant, revert_label: &str) {
-    emit_required(asm);
-    emit_collateral_value_oracle(asm);
-    asm.raw(&[0x10]); // LT(collateralValue, required) == undercollateralized
     match variant {
         LiquidateVariant::Safe => {
+            emit_required(asm);
+            emit_collateral_value_oracle(asm);
+            asm.raw(&[0x10]); // LT(collateralValue, required) == undercollateralized
             // Continue when undercollateralized, revert when healthy.
             asm.raw(&[0x15]); // ISZERO -> healthy
             asm.push_label2(revert_label);
             asm.raw(&[0x57]); // healthy -> revert
         }
         LiquidateVariant::InvertedPolarity => {
+            emit_required(asm);
+            emit_collateral_value_oracle(asm);
+            asm.raw(&[0x10]); // LT(collateralValue, required) == undercollateralized
             // Revert when undercollateralized, continue on healthy vaults (unsafe polarity).
+            asm.push_label2(revert_label);
+            asm.raw(&[0x57]);
+        }
+        LiquidateVariant::InvertedGtPolarity => {
+            emit_collateral_value_oracle(asm);
+            emit_required(asm);
+            asm.raw(&[0x11]); // GT(required, collateralValue) == undercollateralized
+            // Reverts undercollateralized vaults and liquidates healthy ones (unsafe polarity).
             asm.push_label2(revert_label);
             asm.raw(&[0x57]);
         }
@@ -1577,7 +1743,7 @@ fn build_liquidation(use_call: bool, variant: LiquidateVariant) -> Vec<u8> {
             emit_seizure(&mut asm, use_call, &sel);
             asm.raw(&[0x00]);
         }
-        LiquidateVariant::InvertedPolarity => {
+        LiquidateVariant::InvertedPolarity | LiquidateVariant::InvertedGtPolarity => {
             emit_oracle_call(&mut asm, sel.latest_round_data);
             emit_health_guard(&mut asm, variant, rev);
             emit_seizure(&mut asm, use_call, &sel);
@@ -1595,14 +1761,14 @@ fn build_liquidation(use_call: bool, variant: LiquidateVariant) -> Vec<u8> {
     asm.finalize()
 }
 
-fn emit_psm_mutation(asm: &mut Asm, use_explicit_1e12: bool, sel: &Selectors) {
+fn emit_psm_mutation(asm: &mut Asm, scale: Option<u64>, sel: &Selectors) {
     // reserve[slot 3] += scaled amount
     asm.push_u64(3);
     asm.raw(&[0x54]);
     asm.push_u64(4);
     asm.raw(&[0x35]);
-    if use_explicit_1e12 {
-        asm.push_u64(ONE_E12);
+    if let Some(scale) = scale {
+        asm.push_u64(scale);
         asm.raw(&[0x02]); // MUL
     }
     asm.raw(&[0x01]); // ADD
@@ -1629,11 +1795,27 @@ fn emit_psm_inverted_bound_guard(asm: &mut Asm, revert_label: &str) {
     asm.raw(&[0x57]);
 }
 
+fn emit_psm_debt_ceiling_guard(asm: &mut Asm, revert_label: &str) {
+    // newDebt = debt[slot 3] + amount; revert when newDebt > line.
+    asm.push_u64(10_000_000_000); // line (debt ceiling)
+    asm.push_u64(3);
+    asm.raw(&[0x54]); // SLOAD debt
+    asm.push_u64(4);
+    asm.raw(&[0x35]); // CALLDATALOAD amount
+    asm.raw(&[0x01]); // ADD newDebt
+    asm.raw(&[0x11]); // GT(newDebt, line)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PsmVariant {
     SafeDecimals,
     SafeExplicit1e12,
+    SafeMakerDao1e12,
+    SafeMakerDao1e10,
     MissingCap,
+    MissingCap1e10,
     MissingDecimals,
     MissingBoth,
     InvertedCap,
@@ -1647,7 +1829,11 @@ fn build_psm(signature: &str, variant: PsmVariant) -> Vec<u8> {
     emit_dispatcher(&mut asm, &[(psm_sel, "fn_psm".to_string())]);
     asm.label("fn_psm");
     let rev = "psm_revert";
-    let explicit_1e12 = matches!(variant, PsmVariant::SafeExplicit1e12);
+    let scale = match variant {
+        PsmVariant::SafeExplicit1e12 | PsmVariant::SafeMakerDao1e12 => Some(ONE_E12),
+        PsmVariant::SafeMakerDao1e10 | PsmVariant::MissingCap1e10 => Some(ONE_E10),
+        _ => None,
+    };
     let use_decimals_call = matches!(
         variant,
         PsmVariant::SafeDecimals
@@ -1664,10 +1850,15 @@ fn build_psm(signature: &str, variant: PsmVariant) -> Vec<u8> {
     );
     if guard_before {
         emit_psm_bound_guard(&mut asm, rev);
+    } else if matches!(
+        variant,
+        PsmVariant::SafeMakerDao1e12 | PsmVariant::SafeMakerDao1e10
+    ) {
+        emit_psm_debt_ceiling_guard(&mut asm, rev);
     } else if matches!(variant, PsmVariant::InvertedCap) {
         emit_psm_inverted_bound_guard(&mut asm, rev);
     }
-    emit_psm_mutation(&mut asm, explicit_1e12, &sel);
+    emit_psm_mutation(&mut asm, scale, &sel);
     if matches!(variant, PsmVariant::CapAfterState) {
         emit_psm_bound_guard(&mut asm, rev);
     }
@@ -1676,6 +1867,8 @@ fn build_psm(signature: &str, variant: PsmVariant) -> Vec<u8> {
         variant,
         PsmVariant::SafeDecimals
             | PsmVariant::SafeExplicit1e12
+            | PsmVariant::SafeMakerDao1e12
+            | PsmVariant::SafeMakerDao1e10
             | PsmVariant::MissingCap
             | PsmVariant::MissingDecimals
             | PsmVariant::InvertedCap
@@ -1738,7 +1931,7 @@ fn build_mixed_vulnerable() -> Vec<u8> {
     asm.raw(&[0x00]);
 
     asm.label("mix_psm");
-    emit_psm_mutation(&mut asm, false, &sel);
+    emit_psm_mutation(&mut asm, None, &sel);
     asm.raw(&[0x00]);
     asm.finalize()
 }
@@ -1815,6 +2008,36 @@ fn build_adversarial_24kib(seed: &[u8]) -> Vec<u8> {
     code
 }
 
+fn build_reachable_chain_24kib(blocks: usize) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[(keccak4(SIG_MINT), "chain_0".to_string())]);
+    // Emit blocks in reverse label order so traversal jumps toward lower PCs.
+    for idx in (1..blocks).rev() {
+        asm.label(&format!("chain_{idx}"));
+        asm.raw(&[0x60, 0x01, 0x50]); // PUSH1 1; POP
+        let next = if idx + 1 == blocks {
+            "fn_mint".to_string()
+        } else {
+            format!("chain_{}", idx + 1)
+        };
+        asm.push_label2(&next);
+        asm.raw(&[0x56]); // JUMP
+    }
+    asm.label("chain_0");
+    asm.raw(&[0x60, 0x01, 0x50]);
+    asm.push_label2("chain_1");
+    asm.raw(&[0x56]);
+    asm.label("fn_mint");
+    emit_caller_guard(&mut asm, "chain_mint_revert");
+    emit_cap_guard(&mut asm, CapMode::CorrectGt, "chain_mint_revert");
+    emit_new_supply(&mut asm);
+    asm.push_u64(0);
+    asm.raw(&[0x55]); // SSTORE totalSupply
+    asm.raw(&[0x00]);
+    emit_revert_block(&mut asm, "chain_mint_revert");
+    asm.finalize()
+}
+
 #[test]
 fn all_selectors_match_self_contained_keccak256() {
     let expected: &[(&str, [u8; 4])] = &[
@@ -1828,6 +2051,7 @@ fn all_selectors_match_self_contained_keccak256() {
         ("withdrawCollateral(uint256)", [0x61, 0x12, 0xfe, 0x2e]),
         ("openTrove(uint256)", [0xbe, 0xcc, 0xbe, 0xa3]),
         ("repay(uint256)", [0x37, 0x1f, 0xd8, 0xe6]),
+        ("depositCollateral(uint256)", [0xba, 0xd4, 0xa0, 0x1f]),
         ("liquidate(address)", [0x2f, 0x86, 0x55, 0x68]),
         ("liquidate(uint256)", [0x41, 0x5f, 0x12, 0x40]),
         ("sellGem(address,uint256)", [0x95, 0x99, 0x12, 0x76]),
@@ -2223,5 +2447,230 @@ fn adversarial_24kib_latency_bounded_under_one_second() {
         elapsed
     );
     // Safe seed findings remain clean; unreachable adversarial bytes must not fabricate findings.
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn mapping_role_gated_mint_without_cap_is_high() {
+    let report = selector_report(&build_mint_with_gate(MintRoleGate::Mapping, CapMode::None));
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.detector, "UnboundedStablecoinMint");
+    assert_eq!(f.severity, "High");
+    assert_eq!(f.function_selector, selector_hex(SIG_MINT));
+}
+
+#[test]
+fn mapping_role_gated_mint_with_cumulative_cap_is_safe() {
+    for mode in [CapMode::CorrectGt, CapMode::CorrectLt] {
+        let report = selector_report(&build_mint_with_gate(MintRoleGate::Mapping, mode));
+        assert!(
+            report.findings.is_empty(),
+            "mode {mode:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn storage_role_gated_mint_uncapped_high_and_capped_safe() {
+    let uncapped = selector_report(&build_mint_with_gate(MintRoleGate::Storage, CapMode::None));
+    assert_eq!(uncapped.findings.len(), 1, "{:?}", uncapped.findings);
+    assert_eq!(uncapped.findings[0].detector, "UnboundedStablecoinMint");
+    assert_eq!(uncapped.findings[0].severity, "High");
+
+    let capped = selector_report(&build_mint_with_gate(
+        MintRoleGate::Storage,
+        CapMode::CorrectGt,
+    ));
+    assert!(capped.findings.is_empty(), "{:?}", capped.findings);
+}
+
+#[test]
+fn per_tx_only_cap_bypass_still_flags_uncapped_mint_high() {
+    for mode in [CapMode::PerTx, CapMode::PerTxPlusOne] {
+        for gate in [MintRoleGate::Immutable, MintRoleGate::Mapping] {
+            let report = selector_report(&build_mint_with_gate(gate, mode));
+            assert_eq!(report.findings.len(), 1, "gate {gate:?} mode {mode:?}");
+            let f = &report.findings[0];
+            assert_eq!(f.detector, "UnboundedStablecoinMint");
+            assert_eq!(f.severity, "High");
+            assert!(f.reason.contains("mint-cap") || f.reason.contains("debt-ceiling"));
+        }
+    }
+}
+
+#[test]
+fn origin_minter_guard_is_not_caller_auth_and_flags_critical() {
+    let report = selector_report(&build_mint_with_gate(
+        MintRoleGate::Origin,
+        CapMode::CorrectGt,
+    ));
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.detector, "UnboundedStablecoinMint");
+    assert_eq!(f.severity, "Critical");
+    assert!(f.reason.contains("CALLER"));
+}
+
+#[test]
+fn repay_and_deposit_collateral_never_flag_as_borrow() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (keccak4(SIG_REPAY), "fn_repay".to_string()),
+            (keccak4(SIG_DEPOSIT_COLLATERAL), "fn_deposit".to_string()),
+        ],
+    );
+    asm.label("fn_repay");
+    emit_borrow_mutations(&mut asm);
+    asm.raw(&[0x00]);
+    asm.label("fn_deposit");
+    // collateral[slot 2] += amount (increases safety, no oracle/MCR required)
+    asm.push_u64(2);
+    asm.raw(&[0x54]);
+    asm.push_u64(4);
+    asm.raw(&[0x35]);
+    asm.raw(&[0x01]);
+    asm.push_u64(2);
+    asm.raw(&[0x55]);
+    asm.raw(&[0x00]);
+    let report = selector_report(&asm.finalize());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn inverted_liquidation_polarity_caught_for_both_forms_and_paths() {
+    for use_call in [true, false] {
+        for variant in [
+            LiquidateVariant::InvertedPolarity,
+            LiquidateVariant::InvertedGtPolarity,
+        ] {
+            let report = selector_report(&build_liquidation(use_call, variant));
+            assert_eq!(
+                report.findings.len(),
+                1,
+                "use_call {use_call} variant {variant:?}: {:?}",
+                report.findings
+            );
+            let f = &report.findings[0];
+            assert_eq!(f.detector, "UnsafeLiquidationWithoutHealthCheck");
+            assert_eq!(f.severity, "Critical");
+        }
+    }
+}
+
+#[test]
+fn safe_makerdao_1e12_and_1e10_psm_with_debt_ceiling_no_finding() {
+    for variant in [PsmVariant::SafeMakerDao1e12, PsmVariant::SafeMakerDao1e10] {
+        let report = selector_report(&build_psm(SIG_SELL_GEM, variant));
+        assert!(
+            report.findings.is_empty(),
+            "variant {variant:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn unscaled_1to1_sell_gem_psm_is_flagged() {
+    let report = selector_report(&build_psm(SIG_SELL_GEM, PsmVariant::MissingDecimals));
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.detector, "UncheckedPsmFeeOrReserveDrain");
+    assert_eq!(f.severity, "High");
+    assert!(f.reason.contains("decimals") || f.reason.contains("1e12"));
+}
+
+#[test]
+fn psm_1e10_scaling_without_cap_is_flagged() {
+    let report = selector_report(&build_psm(SIG_SELL_GEM, PsmVariant::MissingCap1e10));
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    let f = &report.findings[0];
+    assert_eq!(f.detector, "UncheckedPsmFeeOrReserveDrain");
+    assert_eq!(f.severity, "High");
+    assert!(f.reason.contains("cap") || f.reason.contains("fee"));
+}
+
+#[test]
+fn cbor_spoof_selectors_do_not_satisfy_oracle_or_decimals_guards() {
+    let mut oracle_payload = Vec::new();
+    oracle_payload.push(0x63);
+    oracle_payload.extend_from_slice(&keccak4(SIG_LATEST_ROUND_DATA));
+    oracle_payload.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x61, 0xff, 0xff, 0xfa]);
+
+    let borrow = build_borrow(SIG_BORROW, BorrowVariant::MissingOracle);
+    let borrow_report = selector_report(&borrow);
+    assert_eq!(
+        borrow_report.findings.len(),
+        1,
+        "{:?}",
+        borrow_report.findings
+    );
+    assert_eq!(
+        borrow_report.findings[0].detector,
+        "MissingCollateralRatioCheckOnBorrow"
+    );
+    let borrow_spoofed = append_cbor_metadata(&borrow, &oracle_payload);
+    let borrow_spoofed_report = selector_report(&borrow_spoofed);
+    assert_eq!(borrow_spoofed_report.findings, borrow_report.findings);
+    assert_eq!(borrow_spoofed_report.exec_len, borrow_report.exec_len);
+
+    let mut decimals_payload = Vec::new();
+    decimals_payload.push(0x63);
+    decimals_payload.extend_from_slice(&keccak4(SIG_DECIMALS));
+    decimals_payload.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x61, 0xff, 0xff, 0xfa]);
+
+    let psm = build_psm(SIG_SELL_GEM, PsmVariant::MissingDecimals);
+    let psm_report = selector_report(&psm);
+    assert_eq!(psm_report.findings.len(), 1, "{:?}", psm_report.findings);
+    assert_eq!(
+        psm_report.findings[0].detector,
+        "UncheckedPsmFeeOrReserveDrain"
+    );
+    let psm_spoofed = append_cbor_metadata(&psm, &decimals_payload);
+    let psm_spoofed_report = selector_report(&psm_spoofed);
+    assert_eq!(psm_spoofed_report.findings, psm_report.findings);
+    assert_eq!(psm_spoofed_report.exec_len, psm_report.exec_len);
+}
+
+#[test]
+fn unreachable_data_section_selectors_do_not_clear_findings() {
+    let mut dead = vec![0x5b, 0x63];
+    dead.extend_from_slice(&keccak4(SIG_LATEST_ROUND_DATA));
+    dead.extend_from_slice(&[0x50, 0x63]);
+    dead.extend_from_slice(&keccak4(SIG_DECIMALS));
+    dead.extend_from_slice(&[0x50, 0x00]);
+
+    let borrow = build_borrow(SIG_BORROW, BorrowVariant::MissingOracle);
+    let borrow_report = selector_report(&borrow);
+    let mut borrow_with_dead = borrow;
+    borrow_with_dead.extend_from_slice(&dead);
+    let borrow_dead_report = selector_report(&borrow_with_dead);
+    assert_eq!(borrow_dead_report.findings, borrow_report.findings);
+    assert_eq!(borrow_dead_report.findings.len(), 1);
+
+    let psm = build_psm(SIG_SELL_GEM, PsmVariant::MissingDecimals);
+    let psm_report = selector_report(&psm);
+    let mut psm_with_dead = psm;
+    psm_with_dead.extend_from_slice(&dead);
+    let psm_dead_report = selector_report(&psm_with_dead);
+    assert_eq!(psm_dead_report.findings, psm_report.findings);
+    assert_eq!(psm_dead_report.findings.len(), 1);
+}
+
+#[test]
+fn adversarial_24kib_reachable_chain_bounded_under_one_second() {
+    let raw = build_reachable_chain_24kib(3100);
+    assert!(raw.len() >= 24 * 1024, "len {}", raw.len());
+    let started = Instant::now();
+    let report = selector_report(&raw);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "24 KiB reachable adversarial analysis took {:?}",
+        elapsed
+    );
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
