@@ -33,6 +33,7 @@ const CANONICAL_ADDRESSES: &[&str] = &[
     "68b3465833fb72a70ecdf485e0e4c7bd8665fc45", // Uniswap V3 SwapRouter02
     "5ff137d4b0fdcd49dca30c7cf57e578a026d2789", // ERC-4337 EntryPoint v0.6
     "0000000071727de22e5e9d8baf0edac6f37da032", // ERC-4337 EntryPoint v0.7
+    "000000000022d473030f116ddee9f6b43ac78ba3", // Uniswap Permit2
     "000000000000000000000000000000000000dead", // conventional burn address
 ];
 
@@ -56,6 +57,7 @@ pub enum FindingKind {
     TemporalTransferLock,
     UnconditionalTransferRevert,
     TransferSilentDrop,
+    TransferSilentZeroCredit,
     HiddenSelfdestruct,
     HiddenEthDrain,
     DisguisedDelegatecall,
@@ -85,6 +87,7 @@ impl FindingKind {
                 | FindingKind::TemporalTransferLock
                 | FindingKind::UnconditionalTransferRevert
                 | FindingKind::TransferSilentDrop
+                | FindingKind::TransferSilentZeroCredit
         )
     }
 
@@ -101,6 +104,7 @@ impl FindingKind {
             FindingKind::TemporalTransferLock => 0.72,
             FindingKind::UnconditionalTransferRevert => 0.76,
             FindingKind::TransferSilentDrop => 0.74,
+            FindingKind::TransferSilentZeroCredit => 0.79,
             FindingKind::OriginUsage => 0.38,
             FindingKind::UnexpectedDelegatecall => 0.42,
             FindingKind::SelfdestructPresent => 0.5,
@@ -256,6 +260,23 @@ fn finalize_report(
                     .false_target
                     .is_some_and(|t| leads_to_silent_success(&cfg, &summaries, t, 3));
 
+            // `require(tx.origin == msg.sender)` is an EOA-only guard, not an attacker gate.
+            let benign_origin_only = facts.origin_eq_caller
+                && facts.caller_pc.is_some()
+                && facts.origin_pc.is_some()
+                && facts.interesting_addrs.is_empty()
+                && facts.static_sload_pcs.is_empty()
+                && facts.timestamp_pc.is_none()
+                && facts.number_pc.is_none();
+            let has_security_condition = !benign_origin_only
+                && (facts.caller_pc.is_some()
+                    || facts.origin_pc.is_some()
+                    || !facts.interesting_addrs.is_empty()
+                    || !facts.static_sload_pcs.is_empty());
+            if benign_origin_only && let Some(origin_pc) = facts.origin_pc {
+                reported_origin_pcs.insert(origin_pc);
+            }
+
             // Hardcoded non-canonical address compared with caller/origin.
             if facts.has_comparison && (facts.caller_pc.is_some() || facts.origin_pc.is_some()) {
                 for (addr, addr_pc) in &facts.interesting_addrs {
@@ -277,6 +298,7 @@ fn finalize_report(
             // tx.origin used in an access-control comparison.
             if let Some(origin_pc) = facts.origin_pc
                 && facts.has_comparison
+                && !benign_origin_only
                 && (in_privileged || is_fallback || deny_revert)
             {
                 reported_origin_pcs.insert(origin_pc);
@@ -294,10 +316,6 @@ fn finalize_report(
             }
 
             if in_transfer {
-                let has_security_condition = facts.caller_pc.is_some()
-                    || facts.origin_pc.is_some()
-                    || !facts.interesting_addrs.is_empty()
-                    || !facts.static_sload_pcs.is_empty();
                 if deny_revert && has_security_condition {
                     let pc = facts
                         .caller_pc
@@ -351,6 +369,7 @@ fn finalize_report(
                 }
 
                 if silent_drop
+                    && !benign_origin_only
                     && (facts.caller_pc.is_some()
                         || facts.origin_pc.is_some()
                         || !facts.interesting_addrs.is_empty())
@@ -368,6 +387,38 @@ fn finalize_report(
                         address: None,
                         detail: format!(
                             "non-owner transfer branch silently succeeds without state change at PC {}",
+                            branch.pc
+                        ),
+                    });
+                }
+
+                // Silent zero-credit honeypot: a security-gated branch reaches success without
+                // ever crediting the recipient balance slot on that path.
+                let selector_str = selector.as_deref().unwrap_or_default();
+                let has_credit_store =
+                    recipient_calldata_offset(selector_str).is_some_and(|offset| {
+                        func_reach.get(selector_str).is_some_and(|blocks| {
+                            function_has_recipient_credit(&summaries, blocks, offset)
+                        })
+                    });
+                if has_security_condition
+                    && has_credit_store
+                    && losses_recipient_credit_on_success(&cfg, &summaries, branch, selector_str)
+                {
+                    let pc = facts
+                        .caller_pc
+                        .or(facts.origin_pc)
+                        .or_else(|| facts.static_sload_pcs.first().copied())
+                        .or_else(|| facts.interesting_addrs.first().map(|(_, p)| *p))
+                        .unwrap_or(branch.pc);
+                    evidence.insert(RiskEvidence {
+                        kind: FindingKind::TransferSilentZeroCredit,
+                        pc,
+                        selector: selector.clone(),
+                        related_pc: Some(branch.pc),
+                        address: None,
+                        detail: format!(
+                            "security-gated transfer path succeeds without crediting recipient at PC {}",
                             branch.pc
                         ),
                     });
@@ -442,6 +493,19 @@ fn finalize_report(
             let target_addr = target_facts.interesting_addrs.first().copied();
             if let Some((_, addr_pc)) = target_addr {
                 reported_addr_pcs.insert(addr_pc);
+            }
+            let explicit_withdraw_to_caller = selector.as_deref().is_some_and(is_withdraw_selector)
+                && target_facts.caller_pc.is_some()
+                && target_addr.is_none()
+                && !is_erc20_like
+                && selector
+                    .as_deref()
+                    .and_then(|s| func_reach.get(s))
+                    .is_some_and(|blocks| {
+                        function_has_authorization_gate(&cfg, &summaries, blocks)
+                    });
+            if explicit_withdraw_to_caller {
+                continue;
             }
             let suspicious_context = selector.is_none() || is_erc20_like || target_addr.is_some();
             let (kind, detail) = if suspicious_context {
@@ -647,10 +711,12 @@ fn is_transfer_or_transfer_from(selector: &str) -> bool {
     selector == TRANSFER_SELECTOR || selector == TRANSFER_FROM_SELECTOR
 }
 
+fn is_withdraw_selector(selector: &str) -> bool {
+    selector == WITHDRAW_SELECTOR || selector == WITHDRAW_UINT_SELECTOR
+}
+
 fn is_privileged_selector(selector: &str) -> bool {
-    is_transfer_or_transfer_from(selector)
-        || selector == WITHDRAW_SELECTOR
-        || selector == WITHDRAW_UINT_SELECTOR
+    is_transfer_or_transfer_from(selector) || is_withdraw_selector(selector)
 }
 
 fn is_recognized_proxy(kind: &ProxyKind) -> bool {
@@ -667,7 +733,8 @@ fn is_recognized_proxy(kind: &ProxyKind) -> bool {
 }
 
 fn is_canonical_or_special_address(addr: &[u8; 20]) -> bool {
-    if addr.iter().all(|&b| b == 0) {
+    // Zero address and the all-ones word-mask are not attacker constants.
+    if addr.iter().all(|&b| b == 0) || addr.iter().all(|&b| b == 0xff) {
         return true;
     }
     let hex_addr = hex::encode(addr);
@@ -792,6 +859,139 @@ fn leads_to_silent_success(
     false
 }
 
+fn recipient_calldata_offset(selector: &str) -> Option<u64> {
+    if selector == TRANSFER_SELECTOR {
+        Some(4)
+    } else if selector == TRANSFER_FROM_SELECTOR {
+        Some(0x24)
+    } else {
+        None
+    }
+}
+
+fn contains_calldata_offset(value: &AVal, offset: u64) -> bool {
+    match value {
+        AVal::CalldataLoad(inner, _) => {
+            inner.as_u64() == Some(offset) || contains_calldata_offset(inner, offset)
+        }
+        AVal::MappingSlot { key, slot, .. } => {
+            contains_calldata_offset(key, offset) || contains_calldata_offset(slot, offset)
+        }
+        AVal::SLoad(inner, _) | AVal::BalanceOf(inner, _) => {
+            contains_calldata_offset(inner, offset)
+        }
+        AVal::Bin { lhs, rhs, .. } => {
+            contains_calldata_offset(lhs, offset) || contains_calldata_offset(rhs, offset)
+        }
+        AVal::Unary { arg, .. } => contains_calldata_offset(arg, offset),
+        _ => false,
+    }
+}
+
+fn leads_to_success_without_credit(
+    cfg: &ControlFlowGraph,
+    summaries: &BTreeMap<usize, BlockEffects>,
+    start: usize,
+    max_depth: usize,
+    credit_offset: u64,
+) -> bool {
+    let mut visited: BTreeSet<(usize, bool)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, usize, bool)> = VecDeque::new();
+    visited.insert((start, false));
+    queue.push_back((start, max_depth, false));
+    while let Some((pc, depth, saw_credit)) = queue.pop_front() {
+        let Some(summary) = summaries.get(&pc) else {
+            continue;
+        };
+        if summary.has_revert {
+            continue;
+        }
+        let credited = saw_credit
+            || summary
+                .sstores
+                .iter()
+                .any(|store| contains_calldata_offset(&store.slot, credit_offset));
+        if summary.has_success_terminal {
+            if !credited {
+                return true;
+            }
+            continue;
+        }
+        if depth == 0 {
+            continue;
+        }
+        if let Some(block) = cfg.blocks.get(&pc) {
+            for edge in &block.edges {
+                if visited.insert((edge.target_pc, credited)) {
+                    queue.push_back((edge.target_pc, depth - 1, credited));
+                }
+            }
+        }
+    }
+    false
+}
+
+fn function_has_recipient_credit(
+    summaries: &BTreeMap<usize, BlockEffects>,
+    blocks: &BTreeSet<usize>,
+    credit_offset: u64,
+) -> bool {
+    blocks.iter().any(|pc| {
+        summaries.get(pc).is_some_and(|summary| {
+            summary
+                .sstores
+                .iter()
+                .any(|store| contains_calldata_offset(&store.slot, credit_offset))
+        })
+    })
+}
+
+fn losses_recipient_credit_on_success(
+    cfg: &ControlFlowGraph,
+    summaries: &BTreeMap<usize, BlockEffects>,
+    branch: &BranchEv,
+    selector: &str,
+) -> bool {
+    let Some(offset) = recipient_calldata_offset(selector) else {
+        return false;
+    };
+    branch
+        .true_target
+        .is_some_and(|t| leads_to_success_without_credit(cfg, summaries, t, 10, offset))
+        || branch
+            .false_target
+            .is_some_and(|t| leads_to_success_without_credit(cfg, summaries, t, 10, offset))
+}
+
+fn function_has_authorization_gate(
+    cfg: &ControlFlowGraph,
+    summaries: &BTreeMap<usize, BlockEffects>,
+    blocks: &BTreeSet<usize>,
+) -> bool {
+    for block_pc in blocks {
+        let Some(summary) = summaries.get(block_pc) else {
+            continue;
+        };
+        for branch in &summary.branches {
+            let facts = collect_expr_facts(&branch.cond);
+            let has_auth_subject = facts.caller_pc.is_some() || facts.origin_pc.is_some();
+            if !has_auth_subject {
+                continue;
+            }
+            if branch
+                .true_target
+                .is_some_and(|t| leads_to_revert(cfg, summaries, t, 4))
+                || branch
+                    .false_target
+                    .is_some_and(|t| leads_to_revert(cfg, summaries, t, 4))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Lightweight per-block abstract stack evaluator
 // ---------------------------------------------------------------------------
@@ -823,12 +1023,18 @@ struct SelfDestructEv {
     beneficiary: AVal,
 }
 
+#[derive(Debug, Clone)]
+struct StoreEv {
+    slot: AVal,
+}
+
 #[derive(Debug, Clone, Default)]
 struct BlockEffects {
     branches: Vec<BranchEv>,
     calls: Vec<CallEv>,
     delegatecalls: Vec<DelegateCallEv>,
     selfdestructs: Vec<SelfDestructEv>,
+    sstores: Vec<StoreEv>,
     has_state_modifying: bool,
     has_revert: bool,
     has_success_terminal: bool,
@@ -850,6 +1056,11 @@ enum AVal {
     CalldataLoad(Box<AVal>, usize),
     CalldataSize(usize),
     SLoad(Box<AVal>, usize),
+    MappingSlot {
+        key: Box<AVal>,
+        slot: Box<AVal>,
+        pc: usize,
+    },
     Bin {
         op: &'static str,
         lhs: Box<AVal>,
@@ -893,6 +1104,7 @@ struct ExprFacts {
     calldata_pcs: Vec<usize>,
     self_or_contract_balance_pcs: Vec<usize>,
     has_comparison: bool,
+    origin_eq_caller: bool,
 }
 
 fn collect_expr_facts(value: &AVal) -> ExprFacts {
@@ -949,20 +1161,52 @@ fn collect_expr_facts_into(value: &AVal, facts: &mut ExprFacts) {
             }
             collect_expr_facts_into(slot, facts);
         }
-        AVal::Bin { op, lhs, rhs, .. } => {
+        AVal::Bin {
+            op,
+            lhs,
+            rhs,
+            pc: _,
+        } => {
             if matches!(*op, "EQ" | "SUB" | "XOR" | "LT" | "GT" | "SLT" | "SGT") {
                 facts.has_comparison = true;
+            }
+            if *op == "EQ"
+                && ((expr_contains_origin(lhs) && expr_contains_caller(rhs))
+                    || (expr_contains_caller(lhs) && expr_contains_origin(rhs)))
+            {
+                facts.origin_eq_caller = true;
             }
             collect_expr_facts_into(lhs, facts);
             collect_expr_facts_into(rhs, facts);
         }
         AVal::Unary { arg, .. } => collect_expr_facts_into(arg, facts),
+        // Storage-mapping hashes are treated as opaque keys here so that a balance lookup
+        // keyed by CALLER is not misread as an access-control gate.
+        AVal::MappingSlot { .. } => {}
         AVal::ConstU64(_)
         | AVal::ConstBig(_)
         | AVal::Address(_)
         | AVal::CallValue(_)
         | AVal::CalldataSize(_)
         | AVal::Unknown => {}
+    }
+}
+
+fn expr_contains_origin(value: &AVal) -> bool {
+    match value {
+        AVal::Origin(_) => true,
+        AVal::Bin { lhs, rhs, .. } => expr_contains_origin(lhs) || expr_contains_origin(rhs),
+        AVal::Unary { arg, .. } => expr_contains_origin(arg),
+        _ => false,
+    }
+}
+
+fn expr_contains_caller(value: &AVal) -> bool {
+    match value {
+        AVal::Caller(_) => true,
+        AVal::Bin { lhs, rhs, .. } => expr_contains_caller(lhs) || expr_contains_caller(rhs),
+        AVal::Unary { arg, .. } => expr_contains_caller(arg),
+        _ => false,
     }
 }
 
@@ -1068,8 +1312,9 @@ fn evaluate_block(insns: &[Instruction], block: &BasicBlock) -> BlockEffects {
                 stack.push(AVal::SLoad(Box::new(slot), pc));
             }
             0x55 => {
-                let _slot = pop_unknown(&mut stack);
+                let slot = pop_unknown(&mut stack);
                 let _value = pop_unknown(&mut stack);
+                effects.sstores.push(StoreEv { slot });
                 effects.has_state_modifying = true;
             }
             0x56 => {
@@ -1086,9 +1331,20 @@ fn evaluate_block(insns: &[Instruction], block: &BasicBlock) -> BlockEffects {
                 });
             }
             0x20 => {
-                let _offset = pop_unknown(&mut stack);
-                let _size = pop_unknown(&mut stack);
-                stack.push(AVal::Unknown);
+                let offset = pop_unknown(&mut stack);
+                let size = pop_unknown(&mut stack);
+                let mapping_hash = match (offset.as_u64(), size.as_u64()) {
+                    (Some(0), Some(0x40)) => match (memory.get(&0), memory.get(&0x20)) {
+                        (Some(key), Some(slot)) => Some(AVal::MappingSlot {
+                            key: Box::new(key.clone()),
+                            slot: Box::new(slot.clone()),
+                            pc,
+                        }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                stack.push(mapping_hash.unwrap_or(AVal::Unknown));
             }
             0x00 => {
                 effects.has_success_terminal = true;
@@ -1490,6 +1746,59 @@ fn build_eip1167_minimal_proxy() -> Vec<u8> {
         0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
     ]);
     bytes
+}
+
+fn build_eip1822_proxy() -> Vec<u8> {
+    let slot = hex::decode("c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7")
+        .expect("valid EIP-1822 slot hex");
+    let mut a = Asm::new();
+    a.op(0x36); // CALLDATASIZE
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x37); // CALLDATACOPY
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x36);
+    a.push_u8(0x00);
+    a.push(&slot);
+    a.op(0x54); // SLOAD proxiable slot
+    a.op(0x5a); // GAS
+    a.op(0xf4); // DELEGATECALL
+    a.op(0x3d);
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x3e);
+    a.op(0x3d);
+    a.push_u8(0x00);
+    a.op(0xf3);
+    a.finish()
+}
+
+fn build_eip2535_diamond_proxy() -> Vec<u8> {
+    let mut a = Asm::new();
+    // facets() selector constant is the canonical EIP-2535 diamond marker.
+    a.push(&[0x7a, 0x0e, 0xd6, 0x27]);
+    a.op(0x50);
+    a.op(0x36); // CALLDATASIZE
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x37); // CALLDATACOPY
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x36);
+    a.push_u8(0x00);
+    a.push_u8(0x08);
+    a.op(0x54); // SLOAD facet slot
+    a.op(0x5a); // GAS
+    a.op(0xf4); // DELEGATECALL
+    a.op(0x3d);
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x3e);
+    a.op(0x3d);
+    a.push_u8(0x00);
+    a.op(0xf3);
+    a.finish()
 }
 
 fn find_evidence(report: &HoneypotRiskReport, kind: FindingKind) -> Vec<&RiskEvidence> {
@@ -2015,4 +2324,314 @@ fn json_report_is_deterministic_and_roundtrips() {
     for evidence in &first.evidence {
         assert!(evidence.pc > 0);
     }
+}
+
+#[test]
+fn origin_eq_caller_eoa_guard_in_transfer_is_not_flagged() {
+    let bytecode = build_token(
+        |a| {
+            // require(tx.origin == msg.sender)
+            a.op(0x32);
+            a.op(0x33);
+            a.op(0x14);
+            a.push_label("eoa_guard_ok");
+            a.op(0x57);
+            emit_revert(a);
+            a.label("eoa_guard_ok");
+            emit_clean_transfer_body(a);
+        },
+        emit_clean_transfer_from_body,
+        emit_revert,
+    );
+    let report = analyze_honeypot_risk(&bytecode);
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+    assert!(find_evidence(&report, FindingKind::OriginGate).is_empty());
+    assert!(find_evidence(&report, FindingKind::HardcodedAddressGate).is_empty());
+    assert!(find_evidence(&report, FindingKind::TransferRevertTrap).is_empty());
+}
+
+#[test]
+fn origin_eq_hardcoded_attacker_guard_in_transfer_is_confirmed() {
+    let bytecode = build_token(
+        |a| {
+            // require(tx.origin == hardcoded attacker)
+            a.op(0x32);
+            a.push_addr(TEST_ATTACKER);
+            a.op(0x14);
+            a.push_label("origin_attacker_ok");
+            a.op(0x57);
+            emit_revert(a);
+            a.label("origin_attacker_ok");
+            emit_clean_transfer_body(a);
+        },
+        emit_clean_transfer_from_body,
+        emit_revert,
+    );
+    let report = analyze_honeypot_risk(&bytecode);
+    assert_eq!(report.verdict, HoneypotVerdict::ConfirmedBackdoor);
+    assert!(!find_evidence(&report, FindingKind::OriginGate).is_empty());
+    let addr_gates = find_evidence(&report, FindingKind::HardcodedAddressGate);
+    assert!(!addr_gates.is_empty());
+    assert!(
+        addr_gates.iter().any(|e| {
+            e.address.as_deref() == Some("0xbaadf00d00000000000000000000000000001337")
+        })
+    );
+}
+
+#[test]
+fn push20_all_ones_bitmask_is_not_treated_as_attacker_address() {
+    let bytecode = build_token(
+        |a| {
+            a.push_addr([0xff; 20]);
+            a.op(0x50); // POP word-mask constant
+            emit_clean_transfer_body(a);
+        },
+        emit_clean_transfer_from_body,
+        emit_revert,
+    );
+    let report = analyze_honeypot_risk(&bytecode);
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+    assert!(find_evidence(&report, FindingKind::NonCanonicalAddressConstant).is_empty());
+    assert!(find_evidence(&report, FindingKind::HardcodedAddressGate).is_empty());
+}
+
+fn build_authorized_owner_withdraw(drain_to_caller: bool) -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatcher(
+        &mut a,
+        &[
+            (*b"\x3c\xcf\xd6\x0b", "withdraw"),
+            (*b"\x8d\xa5\xcb\x5b", "owner"),
+        ],
+    );
+    a.jump_to("fallback");
+    a.label("withdraw");
+    // require(msg.sender == owner)
+    a.push_u8(0x00);
+    a.op(0x54);
+    a.op(0x33);
+    a.op(0x14);
+    a.push_label("withdraw_auth_ok");
+    a.op(0x57);
+    emit_revert(&mut a);
+    a.label("withdraw_auth_ok");
+    a.push_u8(0x00); // out size
+    a.push_u8(0x00); // out offset
+    a.push_u8(0x00); // in size
+    a.push_u8(0x00); // in offset
+    a.op(0x47); // SELFBALANCE
+    if drain_to_caller {
+        a.op(0x33); // CALLER (authorized owner)
+    } else {
+        a.push_addr(TEST_ATTACKER);
+    }
+    a.op(0x5a);
+    a.op(0xf1); // CALL
+    a.op(0x00);
+    a.label("owner");
+    a.push_u8(0x00);
+    a.op(0x54);
+    a.push_u8(0x00);
+    a.op(0x52);
+    emit_return_success(&mut a);
+    a.label("fallback");
+    emit_revert(&mut a);
+    a.finish()
+}
+
+#[test]
+fn authorized_owner_withdraw_selfbalance_to_caller_is_not_hidden_drain() {
+    let report = analyze_honeypot_risk(&build_authorized_owner_withdraw(true));
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+    assert!(find_evidence(&report, FindingKind::HiddenEthDrain).is_empty());
+    assert!(find_evidence(&report, FindingKind::KnownSelectorEthDrain).is_empty());
+}
+
+#[test]
+fn authorized_owner_withdraw_selfbalance_to_attacker_is_confirmed() {
+    let report = analyze_honeypot_risk(&build_authorized_owner_withdraw(false));
+    assert_eq!(report.verdict, HoneypotVerdict::ConfirmedBackdoor);
+    let drains = find_evidence(&report, FindingKind::HiddenEthDrain);
+    assert!(!drains.is_empty());
+    assert!(
+        drains.iter().any(|e| {
+            e.address.as_deref() == Some("0xbaadf00d00000000000000000000000000001337")
+        })
+    );
+}
+
+fn build_public_withdraw() -> Vec<u8> {
+    let mut a = Asm::new();
+    emit_dispatcher(&mut a, &[(*b"\x3c\xcf\xd6\x0b", "withdraw")]);
+    a.jump_to("fallback");
+    a.label("withdraw");
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.push_u8(0x00);
+    a.op(0x47);
+    a.op(0x33);
+    a.op(0x5a);
+    a.op(0xf1);
+    a.op(0x00);
+    a.label("fallback");
+    emit_revert(&mut a);
+    a.finish()
+}
+
+#[test]
+fn public_withdraw_without_authorization_is_still_suspicious() {
+    let report = analyze_honeypot_risk(&build_public_withdraw());
+    assert_eq!(report.verdict, HoneypotVerdict::Suspicious);
+    assert!(!find_evidence(&report, FindingKind::KnownSelectorEthDrain).is_empty());
+}
+
+#[test]
+fn clean_eip1822_uups_proxy_is_not_flagged() {
+    let report = analyze_honeypot_risk(&build_eip1822_proxy());
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+    assert!(find_evidence(&report, FindingKind::DisguisedDelegatecall).is_empty());
+}
+
+#[test]
+fn clean_eip2535_diamond_proxy_is_not_flagged() {
+    let report = analyze_honeypot_risk(&build_eip2535_diamond_proxy());
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+    assert!(find_evidence(&report, FindingKind::DisguisedDelegatecall).is_empty());
+    assert!(find_evidence(&report, FindingKind::UnexpectedDelegatecall).is_empty());
+}
+
+#[test]
+fn silent_zero_credit_honeypot_in_transfer_is_detected() {
+    let bytecode = build_token(
+        |a| {
+            // if (msg.sender == owner) credit recipient, otherwise debit sender and return true.
+            a.push_u8(0x00);
+            a.op(0x54);
+            a.op(0x33);
+            a.op(0x14);
+            a.push_label("zero_credit_owner_path");
+            a.op(0x57);
+            emit_mapping_sstore(a, 0x02, true); // sender debit, no recipient credit
+            emit_return_success(a);
+            a.label("zero_credit_owner_path");
+            emit_mapping_sstore(a, 0x02, false);
+            emit_mapping_sstore(a, 0x03, false); // recipient credit
+            emit_return_success(a);
+        },
+        emit_clean_transfer_from_body,
+        emit_revert,
+    );
+    let report = analyze_honeypot_risk(&bytecode);
+    assert_eq!(report.verdict, HoneypotVerdict::LikelyHoneypot);
+    let zero_credit = find_evidence(&report, FindingKind::TransferSilentZeroCredit);
+    assert!(!zero_credit.is_empty());
+    assert!(
+        zero_credit
+            .iter()
+            .any(|e| e.selector.as_deref() == Some(TRANSFER_SELECTOR))
+    );
+    assert!((0.70..=1.0).contains(&report.confidence));
+}
+
+#[test]
+fn canonical_weth_router_permit2_push20_constants_are_not_flagged() {
+    let router: [u8; 20] = hex::decode("7a250d5630b4cf539739df2c5dacb4c659f2488d")
+        .expect("valid router hex")
+        .try_into()
+        .expect("20-byte router address");
+    let permit2: [u8; 20] = hex::decode("000000000022d473030f116ddee9f6b43ac78ba3")
+        .expect("valid permit2 hex")
+        .try_into()
+        .expect("20-byte permit2 address");
+    let bytecode = build_token(
+        |a| {
+            for addr in [WETH_ADDRESS, router, permit2] {
+                a.push_addr(addr);
+                a.op(0x50);
+            }
+            emit_clean_transfer_body(a);
+        },
+        emit_clean_transfer_from_body,
+        emit_revert,
+    );
+    let report = analyze_honeypot_risk(&bytecode);
+    assert_eq!(report.verdict, HoneypotVerdict::Clean);
+    assert!(report.evidence.is_empty());
+}
+
+#[test]
+fn hidden_selector_selfdestruct_inside_erc20_is_confirmed_backdoor() {
+    let mut a = Asm::new();
+    emit_dispatcher(
+        &mut a,
+        &[
+            (*b"\xa9\x05\x9c\xbb", "transfer"),
+            (*b"\x23\xb8\x72\xdd", "transfer_from"),
+            (*b"\x09\x5e\xa7\xb3", "approve"),
+            (*b"\x70\xa0\x82\x31", "balance_of"),
+            (*b"\xde\xad\xbe\xef", "rug"),
+        ],
+    );
+    a.jump_to("fallback");
+    a.label("transfer");
+    emit_clean_transfer_body(&mut a);
+    a.label("transfer_from");
+    emit_clean_transfer_from_body(&mut a);
+    a.label("approve");
+    emit_return_success(&mut a);
+    a.label("balance_of");
+    emit_return_success(&mut a);
+    a.label("rug");
+    a.push_addr(TEST_ATTACKER);
+    a.op(0xff);
+    a.label("fallback");
+    emit_revert(&mut a);
+    let report = analyze_honeypot_risk(&a.finish());
+    assert!(report.is_erc20_like);
+    assert_eq!(report.verdict, HoneypotVerdict::ConfirmedBackdoor);
+    let sds = find_evidence(&report, FindingKind::HiddenSelfdestruct);
+    assert_eq!(sds.len(), 1);
+    assert_eq!(sds[0].selector.as_deref(), Some("0xdeadbeef"));
+}
+
+#[test]
+fn confidence_is_calibrated_and_verdict_lattice_is_monotone() {
+    let clean = analyze_honeypot_risk(&build_clean_erc20());
+    let suspicious = analyze_honeypot_risk(&build_public_withdraw());
+    let likely = analyze_honeypot_risk(&build_token(
+        emit_clean_transfer_body,
+        emit_revert,
+        emit_revert,
+    ));
+    let confirmed = analyze_honeypot_risk(&build_token(
+        emit_clean_transfer_body,
+        emit_clean_transfer_from_body,
+        |a| {
+            a.push_addr(TEST_ATTACKER);
+            a.op(0xff);
+        },
+    ));
+    let reports = [&clean, &suspicious, &likely, &confirmed];
+    for report in reports {
+        assert!(report.confidence.is_finite());
+        assert!((0.0..=1.0).contains(&report.confidence));
+        assert!(!report.confidence.is_nan());
+    }
+    assert_eq!(clean.verdict, HoneypotVerdict::Clean);
+    assert_eq!(suspicious.verdict, HoneypotVerdict::Suspicious);
+    assert_eq!(likely.verdict, HoneypotVerdict::LikelyHoneypot);
+    assert_eq!(confirmed.verdict, HoneypotVerdict::ConfirmedBackdoor);
+    assert!(clean.verdict < suspicious.verdict);
+    assert!(suspicious.verdict < likely.verdict);
+    assert!(likely.verdict < confirmed.verdict);
+    assert!(clean.confidence <= suspicious.confidence);
+    assert!(suspicious.confidence <= likely.confidence);
+    assert!(likely.confidence <= confirmed.confidence);
 }
