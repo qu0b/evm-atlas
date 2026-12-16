@@ -131,8 +131,9 @@ impl SlotProfile {
         if self.full_access || self.packed_with_shift || self.narrow_widths.is_empty() {
             return None;
         }
-        let max = *self.narrow_widths.iter().max()?;
-        if max <= 160 { Some(max) } else { None }
+        // Widths >= 256 are recorded as `full_access`, so any remaining narrow width fits
+        // inside a single 256-bit slot. The caller validates that the adjacent pair fits.
+        self.narrow_widths.iter().next_back().copied()
     }
 }
 
@@ -167,6 +168,13 @@ impl SimState {
     fn resolve_packed(&mut self, id: usize, slot: u64) {
         self.resolved_ids.insert(id);
         self.profile_mut(slot).packed_with_shift = true;
+    }
+
+    /// A raw (unmasked) SLOAD value consumed by a full-width operation observes all 256 bits.
+    fn mark_full(&mut self, value: &Value) {
+        if let Some((id, slot)) = direct_sload(value) {
+            self.resolve_narrow(id, slot, 256);
+        }
     }
 
     fn finalize_unresolved_loads(&mut self) {
@@ -210,13 +218,12 @@ fn pop_or_unknown(stack: &mut Vec<Value>) -> Value {
     stack.pop().unwrap_or(Value::Unknown)
 }
 
-fn contains_direct_sload(value: &Value) -> Option<(usize, u64)> {
+/// Only an unmasked `SLOAD` result still has unresolved access width. Values already
+/// wrapped by `Masked`/`Shifted`/`IsZero` have had their storage bit-width accounted for.
+fn direct_sload(value: &Value) -> Option<(usize, u64)> {
     match value {
         Value::SLoad { id, slot } => Some((*id, *slot)),
-        Value::Masked { inner, .. } | Value::Shifted { inner, .. } | Value::IsZero(inner) => {
-            contains_direct_sload(inner)
-        }
-        Value::Const(_) | Value::Unknown => None,
+        _ => None,
     }
 }
 
@@ -273,34 +280,25 @@ fn simulate_block(
                 let result = match (a, c) {
                     (Value::Const(mask), other) | (other, Value::Const(mask)) => {
                         if let Some(width) = low_ones_width(&mask) {
-                            if let Some((id, slot)) = contains_direct_sload(&other) {
+                            if let Some((id, slot)) = direct_sload(&other) {
                                 state.resolve_narrow(id, slot, width);
                             }
                             Value::Masked {
                                 inner: Box::new(other),
                                 width,
                             }
-                        } else if let Some((id, slot)) = contains_direct_sload(&other) {
+                        } else {
                             // Non-contiguous mask makes this a full-width comparison access.
-                            state.resolve_narrow(id, slot, 256);
+                            state.mark_full(&other);
                             Value::Masked {
                                 inner: Box::new(other),
                                 width: 256,
                             }
-                        } else {
-                            Value::Masked {
-                                inner: Box::new(other),
-                                width: 0,
-                            }
                         }
                     }
                     (left, right) => {
-                        if let Some((id, slot)) = contains_direct_sload(&left) {
-                            state.resolve_narrow(id, slot, 256);
-                        }
-                        if let Some((id, slot)) = contains_direct_sload(&right) {
-                            state.resolve_narrow(id, slot, 256);
-                        }
+                        state.mark_full(&left);
+                        state.mark_full(&right);
                         Value::Unknown
                     }
                 };
@@ -311,7 +309,7 @@ fn simulate_block(
                 let shift_val = pop_or_unknown(&mut stack);
                 let value = pop_or_unknown(&mut stack);
                 let right = b == 0x1c;
-                if let Some((id, slot)) = contains_direct_sload(&value) {
+                if let Some((id, slot)) = direct_sload(&value) {
                     if right {
                         state.resolve_packed(id, slot);
                     } else {
@@ -328,11 +326,15 @@ fn simulate_block(
             // ISZERO
             0x15 => {
                 let v = pop_or_unknown(&mut stack);
+                // Zero-testing a raw slot observes all 256 bits (masked/derived values
+                // already recorded their access width).
+                state.mark_full(&v);
                 stack.push(Value::IsZero(Box::new(v)));
             }
             // SLOAD
             0x54 => {
                 let slot_val = pop_or_unknown(&mut stack);
+                state.mark_full(&slot_val);
                 if let Some(slot) = slot_val.as_u64() {
                     let id = insn.pc;
                     state.events.push(StorageEvent::SLoad { pc: insn.pc, slot });
@@ -345,14 +347,17 @@ fn simulate_block(
             // SSTORE
             0x55 => {
                 let slot_val = pop_or_unknown(&mut stack);
-                let _value = pop_or_unknown(&mut stack);
+                let value = pop_or_unknown(&mut stack);
+                state.mark_full(&slot_val);
+                state.mark_full(&value);
                 let slot = slot_val.as_u64();
                 state.events.push(StorageEvent::SStore { slot });
             }
             _ if opcode_barrier(b) => {
                 state.events.push(StorageEvent::MutatingCall);
                 for _ in 0..insn.opcode.inputs {
-                    let _ = pop_or_unknown(&mut stack);
+                    let v = pop_or_unknown(&mut stack);
+                    state.mark_full(&v);
                 }
                 for _ in 0..insn.opcode.outputs {
                     stack.push(Value::Unknown);
@@ -363,6 +368,8 @@ fn simulate_block(
                 0x01 | 0x03 => {
                     let a = pop_or_unknown(&mut stack);
                     let c = pop_or_unknown(&mut stack);
+                    state.mark_full(&a);
+                    state.mark_full(&c);
                     let folded = match (a.as_u64(), c.as_u64()) {
                         (Some(x), Some(y)) => Some(if b == 0x01 {
                             x.wrapping_add(y)
@@ -377,8 +384,11 @@ fn simulate_block(
                     });
                 }
                 _ => {
+                    // Any generic consumer (DIV, EQ, arithmetic, hashing, ...) observes
+                    // the full 256-bit value of a raw SLOAD result.
                     for _ in 0..insn.opcode.inputs {
-                        let _ = pop_or_unknown(&mut stack);
+                        let v = pop_or_unknown(&mut stack);
+                        state.mark_full(&v);
                     }
                     for _ in 0..insn.opcode.outputs {
                         stack.push(Value::Unknown);
@@ -524,7 +534,7 @@ fn detect_redundant_sloads(
                         width_bits_a: None,
                         width_bits_b: None,
                         count,
-                        runtime_gas_saved: redundant * REDUNDANT_WARM_SLOAD_SAVINGS,
+                        runtime_gas_saved: redundant.saturating_mul(REDUNDANT_WARM_SLOAD_SAVINGS),
                         deploy_gas_saved: 0,
                         per_iteration_gas_saved: 0,
                         summary: format!(
@@ -544,7 +554,7 @@ fn detect_redundant_sloads(
                     StorageEvent::SLoad { pc, slot } => {
                         cached
                             .entry(*slot)
-                            .and_modify(|(_, count)| *count += 1)
+                            .and_modify(|(_, count)| *count = count.saturating_add(1))
                             .or_insert((*pc, 1));
                     }
                     StorageEvent::SStore { slot: Some(s) } => {
@@ -789,7 +799,7 @@ fn detect_loop_invariant_sloads(
             }
             let load_count = pcs.len() as u64;
             let first_pc = *pcs.iter().min().unwrap_or(&natural.header);
-            let per_iter = load_count * REDUNDANT_WARM_SLOAD_SAVINGS;
+            let per_iter = load_count.saturating_mul(REDUNDANT_WARM_SLOAD_SAVINGS);
             for pc in pcs {
                 reported_pcs.insert(pc);
             }
@@ -830,7 +840,7 @@ fn detect_legacy_push1_zero(
         };
         for insn in &insns[block.insn_start..block.insn_end] {
             if insn.opcode.byte == 0x60 && insn.immediate == [0x00] {
-                count += 1;
+                count = count.saturating_add(1);
                 let pc = insn.pc;
                 first_pc.get_or_insert(pc);
                 pcs.push(pc);
@@ -840,8 +850,10 @@ fn detect_legacy_push1_zero(
     if count == 0 {
         return;
     }
-    let runtime = count * PUSH0_RUNTIME_SAVINGS;
-    let deploy = count * PUSH0_DEPLOY_BYTES_SAVINGS * CODE_DEPOSIT_GAS_PER_BYTE;
+    let runtime = count.saturating_mul(PUSH0_RUNTIME_SAVINGS);
+    let deploy = count
+        .saturating_mul(PUSH0_DEPLOY_BYTES_SAVINGS)
+        .saturating_mul(CODE_DEPOSIT_GAS_PER_BYTE);
     findings.push(GasFinding {
         detector: GasDetector::LegacyPush1ZeroUpgradeToPush0,
         severity: Severity::Low,
@@ -912,7 +924,7 @@ pub fn analyze_gas_optimizations(raw_bytecode: &[u8]) -> GasAdvisorReport {
         .iter()
         .filter_map(|pc| cfg.blocks.get(pc))
         .map(|block| block.insn_end.saturating_sub(block.insn_start))
-        .sum();
+        .fold(0usize, usize::saturating_add);
 
     let mut profiles: BTreeMap<u64, SlotProfile> = BTreeMap::new();
     let mut effects: BTreeMap<usize, BlockEffects> = BTreeMap::new();
@@ -943,9 +955,15 @@ pub fn analyze_gas_optimizations(raw_bytecode: &[u8]) -> GasAdvisorReport {
             .then_with(|| a.summary.cmp(&b.summary))
     });
 
-    let total_runtime_gas_savings = findings.iter().map(|f| f.runtime_gas_saved).sum();
-    let total_deploy_gas_savings = findings.iter().map(|f| f.deploy_gas_saved).sum();
-    let per_iter_loop_savings = findings.iter().map(|f| f.per_iteration_gas_saved).sum();
+    let total_runtime_gas_savings = findings
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.runtime_gas_saved));
+    let total_deploy_gas_savings = findings
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.deploy_gas_saved));
+    let per_iter_loop_savings = findings
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.per_iteration_gas_saved));
 
     GasAdvisorReport {
         raw_len: raw_bytecode.len(),
@@ -1186,9 +1204,10 @@ mod tests {
     fn detector1_unknown_slot_sstore_is_barrier() {
         let mut a = Asm::new();
         a.push0().op(0x54).op(0x50);
-        // Slot loaded from calldata: unknown concrete slot -> must be a universal barrier.
-        a.push0().op(0x35); // CALLDATALOAD(0) -> unknown slot/key
+        // SSTORE pops key (top) then value. Key loaded from calldata is an unknown
+        // concrete slot -> must be a universal storage barrier.
         a.push0(); // value
+        a.push0().op(0x35); // CALLDATALOAD(0) -> unknown slot/key
         a.op(0x55); // SSTORE(unknown, 0)
         a.push0().op(0x54).op(0x50);
         a.op(0x00);
@@ -1197,6 +1216,62 @@ mod tests {
             report
                 .findings_for(GasDetector::RedundantSloadUncachedInFunction)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn detector1_sstore_same_slot_unknown_value_is_barrier() {
+        let mut a = Asm::new();
+        a.push0().op(0x54).op(0x50);
+        a.push0().op(0x35); // CALLDATALOAD(0) -> unknown value
+        a.push0(); // concrete slot 0 key
+        a.op(0x55); // SSTORE(0, unknown)
+        a.push0().op(0x54).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::RedundantSloadUncachedInFunction)
+                .is_empty(),
+            "SSTORE(0, unknown) still mutates slot 0"
+        );
+    }
+
+    #[test]
+    fn detector1_tstore_is_not_a_persistent_storage_barrier() {
+        let mut a = Asm::new();
+        a.push0().op(0x54).op(0x50);
+        a.push1(0x2a); // value
+        a.push0(); // key (top)
+        a.op(0x5d); // TSTORE(0, 0x2a): transient storage, not persistent slot 0
+        a.push0().op(0x54).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        let f = report.findings_for(GasDetector::RedundantSloadUncachedInFunction);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].runtime_gas_saved, 97);
+    }
+
+    #[test]
+    fn detector1_mutually_exclusive_if_else_sloads_are_non_fp() {
+        let mut a = Asm::new();
+        a.push0(); // condition placeholder
+        a.jumpi("else_branch");
+        // then branch
+        a.push0().op(0x54).op(0x50);
+        a.push1_label("after_branch").op(0x56);
+        a.label("else_branch");
+        a.op(0x5b);
+        a.push0().op(0x54).op(0x50);
+        a.label("after_branch");
+        a.op(0x5b);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::RedundantSloadUncachedInFunction)
+                .is_empty(),
+            "SLOADs in mutually exclusive branches never execute on the same path"
         );
     }
 
@@ -1311,6 +1386,87 @@ mod tests {
     }
 
     #[test]
+    fn detector2_unknown_slot_sstore_in_loop_is_non_fp() {
+        let mut a = Asm::new();
+        a.label("loop");
+        a.op(0x5b);
+        a.push0().op(0x54).op(0x50); // SLOAD(0)
+        // SSTORE(unknown key, 0) inside the loop may alias slot 0.
+        a.push0(); // value
+        a.push0().op(0x35); // key = CALLDATALOAD(0) -> unknown
+        a.op(0x55);
+        a.push0().op(0x50);
+        a.jumpi("loop");
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::SloadInsideLoopInvariantSlot)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn detector2_staticcall_in_loop_still_flags() {
+        let mut a = Asm::new();
+        a.label("loop");
+        a.op(0x5b);
+        a.push0().op(0x54).op(0x50); // SLOAD(0)
+        for _ in 0..6 {
+            a.push0();
+        }
+        a.op(0xfa); // STATICCALL is read-only and cannot mutate slot 0
+        a.op(0x50);
+        a.push0().op(0x50);
+        a.jumpi("loop");
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        let f = report.findings_for(GasDetector::SloadInsideLoopInvariantSlot);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].slot, Some(0));
+    }
+
+    #[test]
+    fn detector2_dynamic_keccak_slot_in_loop_is_non_fp() {
+        let mut a = Asm::new();
+        a.label("loop");
+        a.op(0x5b);
+        // SLOAD(keccak256(i, base)): dynamic mapping slot, not a constant slot.
+        a.push0().op(0x35); // loop-varying index from calldata
+        a.push1(1); // constant base
+        a.op(0x20); // KECCAK256 -> unknown dynamic slot
+        a.op(0x54).op(0x50); // SLOAD(dynamic) -> not a constant-slot access
+        a.push0().op(0x50);
+        a.jumpi("loop");
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::SloadInsideLoopInvariantSlot)
+                .is_empty(),
+            "dynamic mapping slot is not loop-invariant concrete slot 0"
+        );
+    }
+
+    #[test]
+    fn detector2_tstore_in_loop_still_flags_persistent_sload() {
+        let mut a = Asm::new();
+        a.label("loop");
+        a.op(0x5b);
+        a.push0().op(0x54).op(0x50); // persistent SLOAD(0)
+        a.push1(1); // value
+        a.push0(); // key (top)
+        a.op(0x5d); // TSTORE(0, 1) does not mutate persistent slot 0
+        a.push0().op(0x50);
+        a.jumpi("loop");
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        let f = report.findings_for(GasDetector::SloadInsideLoopInvariantSlot);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].slot, Some(0));
+    }
+
+    #[test]
     fn detector3_push1_zero_count_and_exact_gas_savings() {
         let mut a = Asm::new();
         for _ in 0..10 {
@@ -1326,6 +1482,22 @@ mod tests {
         assert_eq!(f[0].deploy_gas_saved, 2000);
         assert_eq!(report.total_runtime_gas_savings, 10);
         assert_eq!(report.total_deploy_gas_savings, 2000);
+    }
+
+    #[test]
+    fn detector3_push2_zero_is_not_miscounted_as_push1_zero() {
+        let mut a = Asm::new();
+        a.push_word(&[0x00, 0x00]); // PUSH2 0x0000
+        a.op(0x50);
+        a.push1(0); // the only real PUSH1 0x00
+        a.op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        let f = report.findings_for(GasDetector::LegacyPush1ZeroUpgradeToPush0);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].count, 1);
+        assert_eq!(f[0].runtime_gas_saved, 1);
+        assert_eq!(f[0].deploy_gas_saved, 200);
     }
 
     #[test]
@@ -1459,6 +1631,97 @@ mod tests {
                 .findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn detector4_mixed_masked_and_unmasked_slot_is_non_fp() {
+        let mut a = Asm::new();
+        // slot 0 masked to 8 bits in one function...
+        a.push1(0).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        // ...but read in full (unmasked) in another function.
+        a.push1(0).op(0x54).op(0x50);
+        // slot 1 is narrow, but slot 0 is also accessed full-width.
+        a.push1(1).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots)
+                .is_empty(),
+            "a slot with any full-width access is not strictly narrow"
+        );
+    }
+
+    #[test]
+    fn detector4_iszero_then_mask_is_not_narrow_non_fp() {
+        let mut a = Asm::new();
+        // slot 0 is zero-tested at full width before its 1-bit result is masked.
+        a.push1(0)
+            .op(0x54)
+            .op(0x15) // ISZERO observes all 256 bits
+            .push_word(&[0xff])
+            .op(0x16)
+            .op(0x50);
+        a.push1(1).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots)
+                .is_empty(),
+            "zero-testing a raw slot is a full-width access"
+        );
+    }
+
+    #[test]
+    fn detector4_legacy_div_packed_slot_is_non_fp() {
+        let mut a = Asm::new();
+        // Low 160 bits: address field.
+        a.push1(0).op(0x54).push20_mask().op(0x16).op(0x50);
+        // High bits of the same slot via legacy pre-Constantinople DIV(..., 2^160).
+        let mut divisor = [0u8; 21];
+        divisor[0] = 1; // 2^160
+        a.push_word(&divisor);
+        a.push1(0).op(0x54);
+        a.op(0x04); // DIV
+        a.op(0x50);
+        // Adjacent slot 1 is narrow.
+        a.push1(1).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots)
+                .is_empty(),
+            "DIV by 2^160 indicates an already-packed slot, not unpacked fields"
+        );
+    }
+
+    #[test]
+    fn detector4_non_consecutive_slot_0_and_2_is_non_fp() {
+        let mut a = Asm::new();
+        // slot 0 narrow, slot 1 full-width, slot 2 narrow: slots 0 and 2 are not adjacent.
+        a.push1(0).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        a.push1(1).op(0x54).op(0x50);
+        a.push1(2).op(0x54).push_word(&[0xff]).op(0x16).op(0x50);
+        a.op(0x00);
+        let report = analyze_gas_optimizations(&a.build());
+        assert!(
+            report
+                .findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots)
+                .is_empty(),
+            "only consecutive (k, k+1) slot pairs may be packed"
+        );
+    }
+
+    #[test]
+    fn detector4_uint192_plus_uint64_exactly_fits_256() {
+        let code = two_masked_slots(0, &[0xff; 24], 1, &[0xff; 8]);
+        let report = analyze_gas_optimizations(&code);
+        let f = report.findings_for(GasDetector::UnpackedConsecutiveSmallStorageSlots);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].width_bits_a, Some(192));
+        assert_eq!(f[0].width_bits_b, Some(64));
     }
 
     #[test]
