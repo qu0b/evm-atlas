@@ -358,11 +358,20 @@ enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Fact {
     StopGtStart,
+    StopGeStart,
+    StopNeStart,
     TimestampLtStart,
+    TimestampGtStart,
     CallerIsSender,
     CallerIsRecipient,
     CallerIsSenderOrRecipient,
     AmountLeWithdrawable(String),
+    SlotIsZero(String),
+}
+
+fn has_strict_duration_guard(facts: &BTreeSet<Fact>) -> bool {
+    facts.contains(&Fact::StopGtStart)
+        || (facts.contains(&Fact::StopGeStart) && facts.contains(&Fact::StopNeStart))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -928,6 +937,23 @@ fn eq_caller_target(expr: &Expr, ctx: &FuncCtx<'_>) -> Option<SlotTag> {
     }
 }
 
+fn eq_zero_sload_slot(expr: &Expr) -> Option<String> {
+    let Expr::Eq(a, b) = expr else {
+        return None;
+    };
+    if let Expr::Sload(key) = strip_cast(a)
+        && const_zero(b)
+    {
+        return Some(expr_key(key));
+    }
+    if let Expr::Sload(key) = strip_cast(b)
+        && const_zero(a)
+    {
+        return Some(expr_key(key));
+    }
+    None
+}
+
 fn classify_pos(expr: &Expr, ctx: &FuncCtx<'_>, out: &mut BTreeSet<Fact>) {
     match expr {
         Expr::Gt(a, b) => {
@@ -935,6 +961,16 @@ fn classify_pos(expr: &Expr, ctx: &FuncCtx<'_>, out: &mut BTreeSet<Fact>) {
                 && is_start_expr(b, ctx.tags, ctx.allow_create_args)
             {
                 out.insert(Fact::StopGtStart);
+            }
+            if matches!(strip_cast(a), Expr::Timestamp)
+                && is_start_expr(b, ctx.tags, ctx.allow_create_args)
+            {
+                out.insert(Fact::TimestampGtStart);
+            }
+            if is_start_expr(a, ctx.tags, ctx.allow_create_args)
+                && matches!(strip_cast(b), Expr::Timestamp)
+            {
+                out.insert(Fact::TimestampLtStart);
             }
         }
         Expr::Lt(a, b) => {
@@ -953,8 +989,23 @@ fn classify_pos(expr: &Expr, ctx: &FuncCtx<'_>, out: &mut BTreeSet<Fact>) {
             {
                 out.insert(Fact::TimestampLtStart);
             }
+            if is_start_expr(a, ctx.tags, ctx.allow_create_args)
+                && matches!(strip_cast(b), Expr::Timestamp)
+            {
+                out.insert(Fact::TimestampGtStart);
+            }
+        }
+        Expr::Sub(a, b) => {
+            if is_stop_expr(a, ctx.tags, ctx.allow_create_args)
+                && is_start_expr(b, ctx.tags, ctx.allow_create_args)
+            {
+                out.insert(Fact::StopNeStart);
+            }
         }
         Expr::Eq(_, _) => {
+            if let Some(slot) = eq_zero_sload_slot(expr) {
+                out.insert(Fact::SlotIsZero(slot));
+            }
             if let Some(target) = eq_caller_target(expr, ctx) {
                 match target {
                     SlotTag::Sender => {
@@ -979,6 +1030,18 @@ fn classify_neg(expr: &Expr, ctx: &FuncCtx<'_>, out: &mut BTreeSet<Fact>) {
             {
                 out.insert(Fact::AmountLeWithdrawable(slot));
             }
+            if is_start_expr(a, ctx.tags, ctx.allow_create_args)
+                && is_stop_expr(b, ctx.tags, ctx.allow_create_args)
+            {
+                // !(start > stop) implies start <= stop, i.e. stop >= start.
+                out.insert(Fact::StopGeStart);
+            }
+            if is_start_expr(a, ctx.tags, ctx.allow_create_args)
+                && matches!(strip_cast(b), Expr::Timestamp)
+            {
+                // !(start > timestamp) implies start <= timestamp.
+                out.insert(Fact::TimestampGtStart);
+            }
         }
         Expr::Lt(a, b) => {
             if let Some(slot) = withdrawable_slot(a)
@@ -986,6 +1049,35 @@ fn classify_neg(expr: &Expr, ctx: &FuncCtx<'_>, out: &mut BTreeSet<Fact>) {
             {
                 out.insert(Fact::AmountLeWithdrawable(slot));
             }
+            if is_stop_expr(a, ctx.tags, ctx.allow_create_args)
+                && is_start_expr(b, ctx.tags, ctx.allow_create_args)
+            {
+                // !(stop < start) implies stop >= start (allows equal).
+                out.insert(Fact::StopGeStart);
+            }
+            if matches!(strip_cast(a), Expr::Timestamp)
+                && is_start_expr(b, ctx.tags, ctx.allow_create_args)
+            {
+                // !(timestamp < start) implies timestamp >= start.
+                out.insert(Fact::TimestampGtStart);
+            }
+        }
+        Expr::Eq(a, b) => {
+            let is_pair = |x: &Expr, y: &Expr| {
+                (is_stop_expr(x, ctx.tags, ctx.allow_create_args)
+                    && is_start_expr(y, ctx.tags, ctx.allow_create_args))
+                    || (is_start_expr(x, ctx.tags, ctx.allow_create_args)
+                        && is_stop_expr(y, ctx.tags, ctx.allow_create_args))
+            };
+            if is_pair(a, b) {
+                // !(stop == start) does not order the operands, but contributes
+                // the non-zero-duration half of a strict guard when combined
+                // with stop >= start.
+                out.insert(Fact::StopNeStart);
+            }
+        }
+        Expr::Sload(key) => {
+            out.insert(Fact::SlotIsZero(expr_key(key)));
         }
         _ => {}
     }
@@ -1809,7 +1901,7 @@ fn create_guards_stores(func: &FuncAnalysis, tags: &SlotTags) -> bool {
         if is_stop {
             saw_stop = true;
         }
-        if (is_start || is_stop) && !facts.contains(&Fact::StopGtStart) {
+        if (is_start || is_stop) && !has_strict_duration_guard(facts) {
             all_guarded = false;
         }
     }
@@ -1867,14 +1959,35 @@ fn is_stream_related_slot(key: &Expr, tags: &SlotTags, create_slots: &BTreeSet<S
 }
 
 fn is_cancel_marker(event: &Event, tags: &SlotTags, create_slots: &BTreeSet<String>) -> bool {
-    let Event::SStore { key, value, .. } = event else {
+    let Event::SStore {
+        key, value, facts, ..
+    } = event
+    else {
         return false;
     };
-    const_zero(value) && is_stream_related_slot(key, tags, create_slots)
+    if !is_stream_related_slot(key, tags, create_slots) {
+        return false;
+    }
+    if const_zero(value) {
+        return true;
+    }
+    // A cancel-flag set to 1 only prevents double-cancel if the same slot was
+    // checked to be zero on the dominating path before the write.
+    if const_one(value) {
+        let key_str = expr_key(key);
+        return facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::SlotIsZero(slot) if slot == &key_str));
+    }
+    false
 }
 
 fn const_zero(expr: &Expr) -> bool {
     matches!(strip_cast(expr), Expr::Const(word) if is_zero_word(word))
+}
+
+fn const_one(expr: &Expr) -> bool {
+    matches!(strip_cast(expr), Expr::Const(word) if word_as_u64(word) == Some(1))
 }
 
 fn push_finding(
@@ -1968,7 +2081,7 @@ fn analyze_streaming(bytecode: &[u8]) -> StreamingReport {
                 saw_stop = true;
             }
             if (is_start || is_stop)
-                && !facts.contains(&Fact::StopGtStart)
+                && !has_strict_duration_guard(facts)
                 && unguarded_store.is_none()
             {
                 unguarded_store = Some(*pc);
@@ -1999,7 +2112,7 @@ fn analyze_streaming(bytecode: &[u8]) -> StreamingReport {
                 if !is_stop_minus_start(den, &slot_tags, allow_create) {
                     continue;
                 }
-                if facts.contains(&Fact::StopGtStart) {
+                if has_strict_duration_guard(facts) {
                     continue;
                 }
                 let uses_stored_start_stop = matches!(strip_cast(den), Expr::Sub(a, b)
@@ -2039,19 +2152,21 @@ fn analyze_streaming(bytecode: &[u8]) -> StreamingReport {
             .filter_map(|e| is_withdraw_increment(e, amount_arg))
             .collect();
         for event in &analysis.events {
-            let Event::Transfer { pc, facts, .. } = event else {
+            let Event::Transfer { pc, to, facts, .. } = event else {
                 continue;
             };
-            let caller_ok = facts.contains(&Fact::CallerIsRecipient);
+            let transfers_to_recipient = slot_tag_of(to, &slot_tags) == Some(SlotTag::Recipient);
+            let caller_ok = facts.contains(&Fact::CallerIsRecipient)
+                || (facts.contains(&Fact::CallerIsSenderOrRecipient) && transfers_to_recipient);
             let cap_ok = facts.iter().any(|fact| match fact {
                 Fact::AmountLeWithdrawable(slot) => increments.contains(slot),
                 _ => false,
             });
             if !(caller_ok && cap_ok) {
                 let reason = if !caller_ok && !cap_ok {
-                    "withdraw transfers without CALLER == recipient guard and without a dominating amount <= vested - withdrawn cap plus same-slot withdrawn increment"
+                    "withdraw transfers without CALLER == recipient (or sender||recipient paying the recipient) guard and without a dominating amount <= vested - withdrawn cap plus same-slot withdrawn increment"
                 } else if !caller_ok {
-                    "withdraw transfers without a dominating CALLER == recipient guard"
+                    "withdraw transfers without a dominating CALLER == recipient guard (sender||recipient only permitted when paying the stream recipient)"
                 } else {
                     "withdraw transfers without a dominating amount <= vested - withdrawn cap backed by a same-slot withdrawn increment"
                 };
@@ -2084,8 +2199,9 @@ fn analyze_streaming(bytecode: &[u8]) -> StreamingReport {
             .events
             .iter()
             .any(|event| is_cancel_marker(event, &slot_tags, &create_slots));
-        let mut recipient_vested = false;
         let mut full_sender_refund: Option<usize> = None;
+        let mut inverted_pre_start_refund: Option<usize> = None;
+        let mut unmarked_payout: Option<usize> = None;
         for event in &analysis.events {
             let Event::Transfer {
                 pc,
@@ -2096,26 +2212,34 @@ fn analyze_streaming(bytecode: &[u8]) -> StreamingReport {
             else {
                 continue;
             };
+            if !facts.contains(&Fact::TimestampLtStart) && unmarked_payout.is_none() {
+                unmarked_payout = Some(*pc);
+            }
             match cancel_target_kind(to, &slot_tags) {
-                Some(SlotTag::Recipient) => {
-                    if expr_contains_timestamp(amount) {
-                        recipient_vested = true;
-                    }
-                }
                 Some(SlotTag::Sender)
                     if is_full_deposit_refund(amount, &slot_tags)
                         && !facts.contains(&Fact::TimestampLtStart) =>
                 {
                     full_sender_refund = Some(*pc);
+                    if facts.contains(&Fact::TimestampGtStart) {
+                        inverted_pre_start_refund = Some(*pc);
+                    }
                 }
                 _ => {}
             }
         }
-        if let Some(pc) = full_sender_refund
-            && !recipient_vested
-            && !has_mark
-        {
+        if let Some(pc) = inverted_pre_start_refund {
+            // An inverted post-start guard remains unsafe even if the stream is
+            // deleted after paying out the full deposit.
             cancel_steal_hit = Some((pc, sel));
+        } else if !has_mark {
+            if let Some(pc) = full_sender_refund {
+                cancel_steal_hit = Some((pc, sel));
+            } else if let Some(pc) = unmarked_payout {
+                // Even a correct vested/unvested split can be drained by repeated
+                // cancellation when the stream is never deleted or marked cancelled.
+                cancel_steal_hit = Some((pc, sel));
+            }
         }
 
         for event in &analysis.events {
@@ -2187,6 +2311,8 @@ enum StartStopGuard {
     GeAllowsEqual,
     InvertedGt,
     StrictLt,
+    GeAndNonZero,
+    StartGteTimestampOnly,
 }
 
 #[derive(Clone, Copy)]
@@ -2211,6 +2337,15 @@ fn emit_stop_minus_start(as_: &mut Asm) {
 }
 
 fn emit_create_body(as_: &mut Asm, revert: &str, cfg: CreateCfg) {
+    emit_create_body_with_extra_zero(as_, revert, cfg, None);
+}
+
+fn emit_create_body_with_extra_zero(
+    as_: &mut Asm,
+    revert: &str,
+    cfg: CreateCfg,
+    extra_zero_slot: Option<u8>,
+) {
     if cfg.division_before_guard {
         // duration = stop - start, then 1 / duration (DIV with zero denominator when equal)
         emit_stop_minus_start(as_);
@@ -2254,6 +2389,27 @@ fn emit_create_body(as_: &mut Asm, revert: &str, cfg: CreateCfg) {
             as_.push_label(revert);
             as_.op(0x57);
         }
+        StartStopGuard::GeAndNonZero => {
+            // if (stopTime < startTime) revert
+            load_arg(as_, 3);
+            load_arg(as_, 4);
+            as_.op(0x10);
+            as_.push_label(revert);
+            as_.op(0x57);
+            // if (stopTime - startTime == 0) revert
+            emit_stop_minus_start(as_);
+            as_.op(0x15);
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
+        StartStopGuard::StartGteTimestampOnly => {
+            // if (startTime < block.timestamp) revert (no stopTime ordering)
+            as_.op(0x42); // TIMESTAMP
+            load_arg(as_, 3); // startTime
+            as_.op(0x10); // LT: startTime < timestamp
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
     }
     store_slot_from_arg(as_, SLOT_RECIPIENT, 0);
     store_slot_from_arg(as_, SLOT_DEPOSIT, 1);
@@ -2267,6 +2423,11 @@ fn emit_create_body(as_: &mut Asm, revert: &str, cfg: CreateCfg) {
     as_.push1(1);
     push_u8(as_, SLOT_STREAM);
     as_.op(0x55);
+    if let Some(slot) = extra_zero_slot {
+        as_.push0();
+        push_u8(as_, slot);
+        as_.op(0x55);
+    }
     as_.op(0x00);
 }
 
@@ -2275,6 +2436,8 @@ enum RecipientGuard {
     Missing,
     Storage,
     AddrArg(usize),
+    Origin,
+    SenderOrRecipient,
 }
 
 #[derive(Clone, Copy)]
@@ -2284,6 +2447,7 @@ enum CapGuard {
     LtWithdrawableAmount,
     StrictLtAmountWithdrawable,
     InvertedPolarity,
+    RevertWhenAmountLtWithdrawable,
 }
 
 #[derive(Clone, Copy)]
@@ -2298,6 +2462,7 @@ enum IncrementKind {
 #[derive(Clone, Copy)]
 enum WithdrawTransfer {
     Erc20,
+    Erc20ToSender,
     Eth,
 }
 
@@ -2361,6 +2526,26 @@ fn emit_withdraw_body(as_: &mut Asm, revert: &str, cfg: WithdrawCfg, amount_arg:
             as_.push_label(revert);
             as_.op(0x57);
         }
+        RecipientGuard::Origin => {
+            as_.op(0x32); // ORIGIN
+            load_slot(as_, SLOT_RECIPIENT);
+            as_.op(0x14);
+            as_.op(0x15);
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
+        RecipientGuard::SenderOrRecipient => {
+            as_.op(0x33);
+            load_slot(as_, SLOT_SENDER);
+            as_.op(0x14);
+            as_.op(0x33);
+            load_slot(as_, SLOT_RECIPIENT);
+            as_.op(0x14);
+            as_.op(0x17); // OR
+            as_.op(0x15);
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
     }
 
     let cap_slot = match cfg.increment {
@@ -2408,6 +2593,14 @@ fn emit_withdraw_body(as_: &mut Asm, revert: &str, cfg: WithdrawCfg, amount_arg:
             as_.push_label(revert);
             as_.op(0x57);
         }
+        CapGuard::RevertWhenAmountLtWithdrawable => {
+            // if (amount < withdrawable) revert (inverted: allows over-withdrawal)
+            emit_withdrawable(as_, cap_slot);
+            load_arg(as_, amount_arg);
+            as_.op(0x10); // LT: amount < withdrawable
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
     }
 
     match cfg.increment {
@@ -2444,6 +2637,9 @@ fn emit_withdraw_body(as_: &mut Asm, revert: &str, cfg: WithdrawCfg, amount_arg:
         WithdrawTransfer::Erc20 => {
             emit_erc20_transfer_call(as_, Some(SLOT_RECIPIENT), Some(amount_arg));
         }
+        WithdrawTransfer::Erc20ToSender => {
+            emit_erc20_transfer_call(as_, Some(SLOT_SENDER), Some(amount_arg));
+        }
         WithdrawTransfer::Eth => {
             // CALL(gas, recipient, amount, 0, 0, 0, 0)
             as_.push0();
@@ -2465,6 +2661,7 @@ enum CallerGuard {
     Missing,
     SenderOnly,
     SenderOrRecipient,
+    SenderOrRecipientReversed,
     OriginOnly,
     InvertedSender,
     DeMorganAndNot,
@@ -2476,6 +2673,7 @@ enum CancelPayout {
     DepositMinusWithdrawnToSender,
     SplitVestedUnvested,
     FullDepositWithPreStart,
+    FullDepositWithInvertedPreStart,
     FullDepositWithMark,
 }
 
@@ -2514,6 +2712,19 @@ fn emit_cancel_guard(as_: &mut Asm, revert: &str, guard: CallerGuard) {
             as_.op(0x33);
             load_slot(as_, SLOT_RECIPIENT);
             as_.op(0x14);
+            as_.op(0x17); // OR
+            as_.op(0x15);
+            as_.push_label(revert);
+            as_.op(0x57);
+        }
+        CallerGuard::SenderOrRecipientReversed => {
+            // OR(EQ(sender, caller), EQ(recipient, caller)) with reversed operands
+            as_.op(0x33); // CALLER
+            load_slot(as_, SLOT_SENDER);
+            as_.op(0x14); // EQ(sload(sender), caller)
+            as_.op(0x33);
+            load_slot(as_, SLOT_RECIPIENT);
+            as_.op(0x14); // EQ(sload(recipient), caller)
             as_.op(0x17); // OR
             as_.op(0x15);
             as_.push_label(revert);
@@ -2590,10 +2801,20 @@ fn emit_cancel_body(as_: &mut Asm, revert: &str, cfg: CancelCfg) {
         as_.push_label(revert);
         as_.op(0x57);
     }
+    if matches!(cfg.payout, CancelPayout::FullDepositWithInvertedPreStart) {
+        // require(block.timestamp > startTime) (inverted polarity!)
+        load_slot(as_, SLOT_START);
+        as_.op(0x42);
+        as_.op(0x11); // GT: timestamp > start
+        as_.op(0x15);
+        as_.push_label(revert);
+        as_.op(0x57);
+    }
 
     match cfg.payout {
         CancelPayout::FullDepositToSender
         | CancelPayout::FullDepositWithPreStart
+        | CancelPayout::FullDepositWithInvertedPreStart
         | CancelPayout::FullDepositWithMark => {
             load_slot(as_, SLOT_DEPOSIT);
             as_.push1(0x24);
@@ -3466,4 +3687,339 @@ fn function_summaries_include_names_and_selectors() {
     assert_eq!(selectors["createStream"], "0xcc1b4bf6");
     assert_eq!(selectors["withdrawFromStream"], "0x7a9b2c6c");
     assert_eq!(selectors["cancelStream"], "0x6db9241b");
+}
+
+#[test]
+fn timestamp_only_create_guard_still_flags_zero_duration() {
+    let code = build_contract(
+        Some(CreateCfg {
+            guard: StartStopGuard::StartGteTimestampOnly,
+            division_before_guard: false,
+        }),
+        None,
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(
+        has_finding(&report, DET_ZERO_DURATION),
+        "startTime >= timestamp alone does not guarantee stopTime > startTime"
+    );
+}
+
+#[test]
+fn combined_ge_and_nonzero_duration_guards_are_clean() {
+    let code = build_contract(
+        Some(CreateCfg {
+            guard: StartStopGuard::GeAndNonZero,
+            division_before_guard: false,
+        }),
+        None,
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(report.findings.is_empty(), "got {:?}", report.findings);
+}
+
+#[test]
+fn over_withdrawal_missing_only_caller_guard_is_critical() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                caller_guard: RecipientGuard::Missing,
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.detector == DET_OVER_WITHDRAW)
+        .expect("missing CALLER == recipient must still flag");
+    assert_eq!(f.severity, "Critical");
+}
+
+#[test]
+fn over_withdrawal_origin_caller_guard_is_critical() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                caller_guard: RecipientGuard::Origin,
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(has_finding(&report, DET_OVER_WITHDRAW));
+}
+
+#[test]
+fn over_withdrawal_transient_tstore_only_increment_is_critical() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                increment: IncrementKind::TransientTstore(SLOT_WITHDRAWN),
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.detector == DET_OVER_WITHDRAW)
+        .expect("transient TSTORE must not satisfy persistent withdrawn increment");
+    assert_eq!(f.severity, "Critical");
+}
+
+#[test]
+fn over_withdrawal_revert_when_amount_lt_withdrawable_is_critical() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                cap_guard: CapGuard::RevertWhenAmountLtWithdrawable,
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(has_finding(&report, DET_OVER_WITHDRAW));
+}
+
+#[test]
+fn over_withdrawal_compound_guard_paying_recipient_is_clean() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                caller_guard: RecipientGuard::SenderOrRecipient,
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(report.findings.is_empty(), "got {:?}", report.findings);
+}
+
+#[test]
+fn over_withdrawal_compound_guard_paying_sender_is_critical() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        Some((
+            WithdrawCfg {
+                caller_guard: RecipientGuard::SenderOrRecipient,
+                transfer: WithdrawTransfer::Erc20ToSender,
+                ..WithdrawCfg::default()
+            },
+            1,
+        )),
+        None,
+    );
+    let report = analyze_streaming(&code);
+    assert!(has_finding(&report, DET_OVER_WITHDRAW));
+}
+
+#[test]
+fn over_withdrawal_guards_after_call_are_not_dominating() {
+    let mut as_ = Asm::new();
+    emit_dispatcher(
+        &mut as_,
+        &[
+            (SEL_CREATE_STREAM, "create"),
+            (SEL_WITHDRAW_FROM_STREAM, "withdraw"),
+        ],
+    );
+    as_.label("create");
+    emit_create_body(&mut as_, "revert", CreateCfg::default());
+    as_.label("withdraw");
+    // Transfer happens before the caller/cap guards, so they do not dominate it.
+    emit_erc20_transfer_call(&mut as_, Some(SLOT_RECIPIENT), Some(1));
+    as_.op(0x33);
+    load_slot(&mut as_, SLOT_RECIPIENT);
+    as_.op(0x14);
+    as_.op(0x15);
+    as_.push_label("revert");
+    as_.op(0x57);
+    emit_withdrawable(&mut as_, SLOT_WITHDRAWN);
+    load_arg(&mut as_, 1);
+    as_.op(0x11);
+    as_.push_label("revert");
+    as_.op(0x57);
+    load_slot(&mut as_, SLOT_WITHDRAWN);
+    load_arg(&mut as_, 1);
+    as_.op(0x01);
+    push_u8(&mut as_, SLOT_WITHDRAWN);
+    as_.op(0x55);
+    as_.op(0x00);
+    as_.label("revert");
+    as_.push0();
+    as_.push0();
+    as_.op(0xfd);
+    let report = analyze_streaming(&as_.finish());
+    assert!(has_finding(&report, DET_OVER_WITHDRAW));
+}
+
+#[test]
+fn decoy_withdraw_caller_guard_in_unrelated_function_does_not_authorize_withdraw() {
+    let mut as_ = Asm::new();
+    emit_dispatcher(
+        &mut as_,
+        &[
+            (SEL_CREATE_STREAM, "create"),
+            (SEL_WITHDRAW_FROM_STREAM, "withdraw"),
+            (SEL_WITHDRAWABLE_AMOUNT_OF, "decoy"),
+        ],
+    );
+    as_.label("create");
+    emit_create_body(&mut as_, "revert", CreateCfg::default());
+    as_.label("withdraw");
+    emit_withdraw_body(
+        &mut as_,
+        "revert",
+        WithdrawCfg {
+            caller_guard: RecipientGuard::Missing,
+            ..WithdrawCfg::default()
+        },
+        1,
+    );
+    as_.label("decoy");
+    as_.op(0x33);
+    load_slot(&mut as_, SLOT_RECIPIENT);
+    as_.op(0x14);
+    as_.op(0x15);
+    as_.push_label("revert");
+    as_.op(0x57);
+    as_.op(0x00);
+    as_.label("revert");
+    as_.push0();
+    as_.push0();
+    as_.op(0xfd);
+    let report = analyze_streaming(&as_.finish());
+    assert!(has_finding(&report, DET_OVER_WITHDRAW));
+}
+
+#[test]
+fn cancel_inverted_pre_start_guard_full_refund_is_high() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        None,
+        Some(CancelCfg {
+            caller_guard: CallerGuard::SenderOnly,
+            payout: CancelPayout::FullDepositWithInvertedPreStart,
+            mark_cancel: false,
+        }),
+    );
+    let report = analyze_streaming(&code);
+    assert!(has_finding(&report, DET_CANCEL_STEAL));
+    assert!(!has_finding(&report, DET_UNAUTHORIZED_CANCEL));
+}
+
+#[test]
+fn cancel_inverted_pre_start_guard_with_stream_deletion_still_flags() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        None,
+        Some(CancelCfg {
+            caller_guard: CallerGuard::SenderOnly,
+            payout: CancelPayout::FullDepositWithInvertedPreStart,
+            mark_cancel: true,
+        }),
+    );
+    let report = analyze_streaming(&code);
+    assert!(has_finding(&report, DET_CANCEL_STEAL));
+}
+
+#[test]
+fn cancel_split_without_deletion_or_cancel_flag_is_high() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        None,
+        Some(CancelCfg {
+            caller_guard: CallerGuard::SenderOrRecipient,
+            payout: CancelPayout::SplitVestedUnvested,
+            mark_cancel: false,
+        }),
+    );
+    let report = analyze_streaming(&code);
+    let f = report
+        .findings
+        .iter()
+        .find(|f| f.detector == DET_CANCEL_STEAL)
+        .expect("split cancel without stream deletion is double-cancel vulnerable");
+    assert_eq!(f.severity, "High");
+    assert!(!has_finding(&report, DET_UNAUTHORIZED_CANCEL));
+}
+
+#[test]
+fn cancel_reversed_operand_compound_guard_is_authorized() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        None,
+        Some(CancelCfg {
+            caller_guard: CallerGuard::SenderOrRecipientReversed,
+            ..CancelCfg::default()
+        }),
+    );
+    let report = analyze_streaming(&code);
+    assert!(report.findings.is_empty(), "got {:?}", report.findings);
+}
+
+#[test]
+fn cancel_pre_start_full_refund_with_stream_deletion_is_clean() {
+    let code = build_contract(
+        Some(CreateCfg::default()),
+        None,
+        Some(CancelCfg {
+            caller_guard: CallerGuard::SenderOnly,
+            payout: CancelPayout::FullDepositWithPreStart,
+            mark_cancel: true,
+        }),
+    );
+    let report = analyze_streaming(&code);
+    assert!(report.findings.is_empty(), "got {:?}", report.findings);
+}
+
+#[test]
+fn cancel_cancelled_flag_one_with_zero_check_is_clean() {
+    let mut as_ = Asm::new();
+    emit_dispatcher(
+        &mut as_,
+        &[(SEL_CREATE_STREAM, "create"), (SEL_CANCEL_STREAM, "cancel")],
+    );
+    as_.label("create");
+    emit_create_body_with_extra_zero(&mut as_, "revert", CreateCfg::default(), Some(SLOT_EXTRA));
+    as_.label("cancel");
+    emit_cancel_guard(&mut as_, "revert", CallerGuard::SenderOnly);
+    // require(cancelled == 0): revert when the flag is non-zero.
+    load_slot(&mut as_, SLOT_EXTRA);
+    as_.push_label("revert");
+    as_.op(0x57);
+    load_slot(&mut as_, SLOT_DEPOSIT);
+    as_.push1(0x24);
+    as_.op(0x52);
+    emit_transfer_sender_amount(&mut as_, true);
+    as_.push1(1);
+    push_u8(&mut as_, SLOT_EXTRA);
+    as_.op(0x55);
+    as_.op(0x00);
+    as_.label("revert");
+    as_.push0();
+    as_.push0();
+    as_.op(0xfd);
+    let report = analyze_streaming(&as_.finish());
+    assert!(report.findings.is_empty(), "got {:?}", report.findings);
 }
