@@ -202,6 +202,7 @@ const F_CALLDATA: u32 = 1 << 8;
 const F_TIME_DELTA: u32 = 1 << 9;
 const F_ADD: u32 = 1 << 10;
 const F_MUL: u32 = 1 << 11;
+const F_ORACLE_OK: u32 = 1 << 12;
 const ALL_FACTS: u32 = F_CALLER
     | F_KEEPER_MAP
     | F_RATE_CAP
@@ -213,7 +214,20 @@ const ALL_FACTS: u32 = F_CALLER
     | F_CALLDATA
     | F_TIME_DELTA
     | F_ADD
-    | F_MUL;
+    | F_MUL
+    | F_ORACLE_OK;
+
+/// Facts certified by dominating guards. Computational facts attached to
+/// values (calldata/oracle/time-delta/add/mul) are tracked per stored value so
+/// an unrelated computation in the same block cannot contaminate a sink.
+const GUARD_FACTS: u32 = F_CALLER
+    | F_KEEPER_MAP
+    | F_RATE_CAP
+    | F_MAX_LEVERAGE
+    | F_OI_CAP
+    | F_PRICE_POSITIVE
+    | F_FRESHNESS
+    | F_ORACLE_OK;
 
 const MAX_REACHABLE_BLOCKS: usize = 4096;
 const MAX_STACK_DEPTH: usize = 256;
@@ -234,6 +248,9 @@ struct Flags {
     freshness_delta: bool,
     mapping_slot: bool,
     keeper_value: bool,
+    oracle_price: bool,
+    oracle_updated_at: bool,
+    oracle_success: bool,
 }
 
 impl Flags {
@@ -253,6 +270,9 @@ impl Flags {
             freshness_delta: self.freshness_delta || other.freshness_delta,
             mapping_slot: self.mapping_slot || other.mapping_slot,
             keeper_value: self.keeper_value || other.keeper_value,
+            oracle_price: self.oracle_price || other.oracle_price,
+            oracle_updated_at: self.oracle_updated_at || other.oracle_updated_at,
+            oracle_success: self.oracle_success || other.oracle_success,
         }
     }
 }
@@ -361,11 +381,15 @@ struct GuardEffect {
     pass_true: Option<bool>,
 }
 
+type OracleLayout = (u64, u64, [u8; 4]);
+
 #[derive(Clone, Debug, Default)]
 struct BlockInfo {
     seq_facts: u32,
     guard: Option<GuardEffect>,
     sinks: Vec<Sink>,
+    saw_oracle: bool,
+    local_oracle_layout: Option<OracleLayout>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -451,14 +475,14 @@ fn combine_other_binary(op_byte: u8, a: &Val, b: &Val) -> Val {
         if a_time && !b_time && b.flags.storage && !b.flags.oracle {
             flags.time_delta = true;
         }
-        if a_time && !b_time && b.flags.oracle {
+        if a_time && !b_time && b.flags.oracle_updated_at {
             flags.freshness_delta = true;
         }
-        // Also tolerate commutative-style hand-written `SUB` with timestamp second.
+        // Also tolerate hand-written `SUB` with timestamp second.
         if b_time && !a_time && a.flags.storage && !a.flags.oracle {
             flags.time_delta = true;
         }
-        if b_time && !a_time && a.flags.oracle {
+        if b_time && !a_time && a.flags.oracle_updated_at {
             flags.freshness_delta = true;
         }
     }
@@ -492,6 +516,10 @@ fn make_cmp(op: CmpOp, a: &Val, b: &Val) -> Val {
     }
 }
 
+fn is_linear_edge(kind: &EdgeKind) -> bool {
+    matches!(kind, EdgeKind::Jump | EdgeKind::Fallthrough)
+}
+
 fn is_revert_target(cfg: &evm_re::cfg::ControlFlowGraph, pc: usize) -> bool {
     let mut cur = pc;
     for _ in 0..4 {
@@ -501,7 +529,7 @@ fn is_revert_target(cfg: &evm_re::cfg::ControlFlowGraph, pc: usize) -> bool {
         if block.ends_with_revert {
             return true;
         }
-        if block.edges.len() == 1 && block.edges[0].kind == EdgeKind::Jump {
+        if block.edges.len() == 1 && is_linear_edge(&block.edges[0].kind) {
             cur = block.edges[0].target_pc;
             continue;
         }
@@ -519,23 +547,35 @@ fn is_clamp_target(insns: &[Instruction], cfg: &evm_re::cfg::ControlFlowGraph, p
         if block.ends_with_revert || block.ends_with_return || block.ends_with_stop {
             return false;
         }
-        let body = &insns[block.insn_start..block.insn_end];
-        let has_sink = body
-            .iter()
-            .any(|i| matches!(i.opcode.byte, 0x55 | 0xf1 | 0xf2 | 0xf4 | 0xfa));
-        if has_sink {
+        if block.edges.len() != 1 || !is_linear_edge(&block.edges[0].kind) {
             return false;
         }
-        let has_pop = body.iter().any(|i| i.opcode.byte == 0x50);
-        let has_push = body.iter().any(|i| i.opcode.is_push());
-        if has_pop && has_push && block.edges.len() == 1 && block.edges[0].kind == EdgeKind::Jump {
+        let body = &insns[block.insn_start..block.insn_end];
+        // Clamp assignment blocks contain only stack manipulation plus an
+        // optional jump to the merge point. Exclude the trailing JUMP and its
+        // immediately preceding PUSH target when checking for a value write so
+        // a bare `PUSH merge; JUMP` safe branch is not mistaken for a clamp.
+        let mut end = body.len();
+        if end > 0 && body[end - 1].opcode.byte == 0x56 {
+            end -= 1;
+            if end > 0 && body[end - 1].opcode.is_push() {
+                end -= 1;
+            }
+        }
+        let mut has_value_write = false;
+        for insn in &body[..end] {
+            let b = insn.opcode.byte;
+            match b {
+                0x5b => {}
+                0x5f..=0x7f => has_value_write = true,
+                0x50 | 0x80..=0x9f => has_value_write = true,
+                _ => return false,
+            }
+        }
+        if has_value_write {
             return true;
         }
-        if block.edges.len() == 1 && block.edges[0].kind == EdgeKind::Jump {
-            cur = block.edges[0].target_pc;
-            continue;
-        }
-        return false;
+        cur = block.edges[0].target_pc;
     }
     false
 }
@@ -593,6 +633,39 @@ fn mapping_guard_violation(cond: &Val) -> Option<bool> {
     }
     if cond.flags.keeper_value {
         // Truthy mapping value: un-negated true means authorized.
+        return Some(false);
+    }
+    None
+}
+
+fn oracle_success_guard_violation(cond: &Val) -> Option<bool> {
+    if let Some(cmp) = &cond.cmp {
+        let l = &cmp.left;
+        let r = &cmp.right;
+        if l.flags.caller || r.flags.caller || l.flags.origin || r.flags.origin {
+            return None;
+        }
+        let (success_left, const_side) = if l.flags.oracle_success && r.is_const {
+            (true, r)
+        } else if r.flags.oracle_success && l.is_const {
+            (false, l)
+        } else {
+            return None;
+        };
+        let zero = const_side.const_val == Some(0);
+        let nonzero = const_side.const_val.is_some_and(|v| v != 0);
+        return match (success_left, cmp.op) {
+            (true, CmpOp::Gt) if zero => Some(false),
+            (true, CmpOp::Eq) if zero => Some(true),
+            (true, CmpOp::Eq) if nonzero => Some(false),
+            (false, CmpOp::Lt) if zero => Some(false),
+            (false, CmpOp::Eq) if zero => Some(true),
+            (false, CmpOp::Eq) if nonzero => Some(false),
+            _ => None,
+        };
+    }
+    if cond.flags.oracle_success {
+        // Truthy success status: un-negated true means the oracle call succeeded.
         return Some(false);
     }
     None
@@ -685,7 +758,7 @@ fn price_positive_guard_violation(cmp: &Cmp) -> Option<bool> {
         return None;
     }
     let zero_const = |s: &ValSummary| s.is_const && s.const_val == Some(0);
-    let oracle_side = |s: &ValSummary| s.flags.oracle && !s.is_const;
+    let oracle_side = |s: &ValSummary| s.flags.oracle_price && !s.is_const;
     let left_oracle_right_zero = oracle_side(l) && zero_const(r);
     let left_zero_right_oracle = zero_const(l) && oracle_side(r);
     if !left_oracle_right_zero && !left_zero_right_oracle {
@@ -764,6 +837,9 @@ fn predicate_guard_violation(kind: EntryKind, cond: &Val) -> Option<(u32, bool)>
             if let Some(v) = cond.cmp.as_ref().and_then(freshness_guard_violation) {
                 return Some((F_FRESHNESS, v));
             }
+            if let Some(v) = oracle_success_guard_violation(cond) {
+                return Some((F_ORACLE_OK, v));
+            }
             None
         }
         EntryKind::Other => None,
@@ -832,13 +908,17 @@ fn analyze_block(
     cfg: &evm_re::cfg::ControlFlowGraph,
     kind: EntryKind,
     sel: &Selectors,
+    inherited_oracle: Option<OracleLayout>,
 ) -> BlockInfo {
     let mut stack: VecDeque<Val> = VecDeque::new();
     let mut mem: BTreeMap<u64, Val> = BTreeMap::new();
     let mut local_facts = 0u32;
     let mut sinks = Vec::new();
     let mut pending_selector: Option<[u8; 4]> = None;
-    let mut oracle_returned = false;
+    let mut oracle_returned = inherited_oracle.is_some();
+    let mut oracle_return: Option<OracleLayout> = inherited_oracle;
+    let mut local_oracle_layout: Option<OracleLayout> = None;
+    let mut saw_oracle = false;
     let mut guard = None;
 
     for insn in &insns[block.insn_start..block.insn_end] {
@@ -917,7 +997,12 @@ fn analyze_block(
             }
             0x15 => {
                 let mut a = pop_stack(&mut stack);
-                if a.cmp.is_some() || a.flags.keeper_value || a.flags.caller || a.flags.calldata {
+                if a.cmp.is_some()
+                    || a.flags.keeper_value
+                    || a.flags.caller
+                    || a.flags.calldata
+                    || a.flags.oracle_success
+                {
                     a.negated = !a.negated;
                     push_stack(&mut stack, a);
                 } else {
@@ -995,16 +1080,42 @@ fn analyze_block(
             0x51 => {
                 let off = pop_stack(&mut stack);
                 let off_val = off.const_val;
-                let oracle_word = oracle_returned
-                    || matches!(kind, EntryKind::ClosePosition | EntryKind::Liquidate);
-                if oracle_word {
-                    push_stack(
-                        &mut stack,
-                        Val::with_flags(Flags {
-                            oracle: true,
-                            ..Flags::default()
-                        }),
-                    );
+                let mut oracle_val: Option<Val> = None;
+                if oracle_returned {
+                    match (off_val, oracle_return) {
+                        (Some(o), Some((ret_off, ret_size, osel))) => {
+                            if o >= ret_off && o < ret_off.saturating_add(ret_size) {
+                                let word = (o - ret_off) / 0x20;
+                                let is_latest = osel == sel.latest_round_data;
+                                // latestRoundData returns (roundId, answer,
+                                // startedAt, updatedAt, answeredInRound): answer
+                                // is word 1 and updatedAt is word 3. getPrice
+                                // returns the positive price in word 0 (we also
+                                // accept word 1 for legacy tuple-style fixtures).
+                                let price_word = if is_latest {
+                                    word == 1
+                                } else {
+                                    word == 0 || word == 1
+                                };
+                                let updated_word = word == 3;
+                                oracle_val = Some(Val::with_flags(Flags {
+                                    oracle: true,
+                                    oracle_price: price_word,
+                                    oracle_updated_at: updated_word,
+                                    ..Flags::default()
+                                }));
+                            }
+                        }
+                        _ => {
+                            oracle_val = Some(Val::with_flags(Flags {
+                                oracle: true,
+                                ..Flags::default()
+                            }));
+                        }
+                    }
+                }
+                if let Some(v) = oracle_val {
+                    push_stack(&mut stack, v);
                 } else if let Some(o) = off_val {
                     if let Some(v) = mem.get(&o) {
                         push_stack(&mut stack, v.clone());
@@ -1037,7 +1148,9 @@ fn analyze_block(
             0x55 => {
                 let _key = pop_stack(&mut stack);
                 let value = pop_stack(&mut stack);
-                let sink_facts = local_facts | flags_to_facts(&value.flags);
+                // Only facts carried by the stored value (plus dominating guard
+                // facts added later) are relevant to this sink.
+                let sink_facts = flags_to_facts(&value.flags);
                 sinks.push(Sink {
                     kind: SinkKind::SStore,
                     pc: insn.pc,
@@ -1055,39 +1168,93 @@ fn analyze_block(
                 }
             }
             0xf1 | 0xf2 | 0xf4 => {
-                let mut arg_flags = Flags::default();
+                let mut popped: Vec<Val> = Vec::with_capacity(insn.opcode.inputs as usize);
                 for _ in 0..insn.opcode.inputs {
-                    let v = pop_stack(&mut stack);
+                    popped.push(pop_stack(&mut stack));
+                }
+                let mut arg_flags = Flags::default();
+                for v in &popped {
                     arg_flags = arg_flags.union(&v.flags);
                 }
-                let sink_facts = local_facts | flags_to_facts(&arg_flags);
-                sinks.push(Sink {
-                    kind: SinkKind::Call,
-                    pc: insn.pc,
-                    local_facts: sink_facts,
-                });
-                pending_selector = None;
-                for _ in 0..insn.opcode.outputs {
-                    push_stack(&mut stack, Val::unknown());
+                let oracle_sel = if b == 0xf1 {
+                    pending_selector.filter(|s| sel.is_oracle_selector(*s))
+                } else {
+                    None
+                };
+                if let Some(s) = oracle_sel {
+                    // CALL to an oracle selector is a price read, not a settlement sink.
+                    let ret_off = popped.get(5).and_then(|v| v.const_val);
+                    let ret_size = popped.get(6).and_then(|v| v.const_val);
+                    local_facts |= F_ORACLE;
+                    local_facts |= flags_to_facts(&arg_flags) & !F_ORACLE;
+                    oracle_returned = true;
+                    oracle_return = match (ret_off, ret_size) {
+                        (Some(o), Some(z)) => Some((o, z, s)),
+                        _ => None,
+                    };
+                    local_oracle_layout = oracle_return;
+                    saw_oracle = true;
+                    pending_selector = None;
+                    for _ in 0..insn.opcode.outputs {
+                        push_stack(
+                            &mut stack,
+                            Val::with_flags(Flags {
+                                oracle_success: true,
+                                ..Flags::default()
+                            }),
+                        );
+                    }
+                } else {
+                    let sink_facts = flags_to_facts(&arg_flags);
+                    sinks.push(Sink {
+                        kind: SinkKind::Call,
+                        pc: insn.pc,
+                        local_facts: sink_facts,
+                    });
+                    pending_selector = None;
+                    for _ in 0..insn.opcode.outputs {
+                        push_stack(&mut stack, Val::unknown());
+                    }
                 }
             }
             0xfa => {
-                let mut arg_flags = Flags::default();
+                let mut popped: Vec<Val> = Vec::with_capacity(insn.opcode.inputs as usize);
                 for _ in 0..insn.opcode.inputs {
-                    let v = pop_stack(&mut stack);
+                    popped.push(pop_stack(&mut stack));
+                }
+                let mut arg_flags = Flags::default();
+                for v in &popped {
                     arg_flags = arg_flags.union(&v.flags);
                 }
                 if let Some(s) = pending_selector
                     && sel.is_oracle_selector(s)
                 {
+                    let ret_off = popped.get(4).and_then(|v| v.const_val);
+                    let ret_size = popped.get(5).and_then(|v| v.const_val);
                     local_facts |= F_ORACLE;
                     local_facts |= flags_to_facts(&arg_flags) & !F_ORACLE;
                     oracle_returned = true;
-                }
-                // Oracle reads are price sources, not settlement sinks.
-                pending_selector = None;
-                for _ in 0..insn.opcode.outputs {
-                    push_stack(&mut stack, Val::unknown());
+                    oracle_return = match (ret_off, ret_size) {
+                        (Some(o), Some(z)) => Some((o, z, s)),
+                        _ => None,
+                    };
+                    local_oracle_layout = oracle_return;
+                    saw_oracle = true;
+                    pending_selector = None;
+                    for _ in 0..insn.opcode.outputs {
+                        push_stack(
+                            &mut stack,
+                            Val::with_flags(Flags {
+                                oracle_success: true,
+                                ..Flags::default()
+                            }),
+                        );
+                    }
+                } else {
+                    pending_selector = None;
+                    for _ in 0..insn.opcode.outputs {
+                        push_stack(&mut stack, Val::unknown());
+                    }
                 }
             }
             _ => {
@@ -1105,6 +1272,8 @@ fn analyze_block(
         seq_facts: local_facts,
         guard,
         sinks,
+        saw_oracle,
+        local_oracle_layout,
     }
 }
 
@@ -1128,12 +1297,6 @@ fn analyze_function(
         return None;
     }
 
-    let mut infos: BTreeMap<usize, BlockInfo> = BTreeMap::new();
-    for &pc in &reachable {
-        let block = cfg.blocks.get(&pc)?;
-        infos.insert(pc, analyze_block(insns, block, cfg, kind, sel));
-    }
-
     let mut preds: BTreeMap<usize, Vec<(usize, EdgeKind)>> = BTreeMap::new();
     for &pc in &reachable {
         let Some(block) = cfg.blocks.get(&pc) else {
@@ -1149,61 +1312,94 @@ fn analyze_function(
         }
     }
 
-    let mut in_masks: BTreeMap<usize, u32> = BTreeMap::new();
-    for &pc in &reachable {
-        in_masks.insert(pc, if pc == entry_block { 0 } else { ALL_FACTS });
-    }
-
-    let max_iter = reachable.len().saturating_mul(32).max(32);
-    for _ in 0..max_iter {
-        let mut changed = false;
+    let solve_in_masks = |infos: &BTreeMap<usize, BlockInfo>| -> Option<BTreeMap<usize, u32>> {
+        let mut in_masks: BTreeMap<usize, u32> = BTreeMap::new();
         for &pc in &reachable {
-            let new_in = if pc == entry_block {
-                0
-            } else {
-                let mut mask = ALL_FACTS;
-                if let Some(ps) = preds.get(&pc) {
-                    for (pred_pc, edge_kind) in ps {
-                        let pred_info = infos.get(pred_pc)?;
-                        let mut out = in_masks.get(pred_pc).copied().unwrap_or(ALL_FACTS)
-                            | pred_info.seq_facts;
-                        if let Some(g) = pred_info.guard {
-                            let applies = match g.pass_true {
-                                Some(pass_true) => match edge_kind {
-                                    EdgeKind::ConditionalJumpTrue => pass_true,
-                                    EdgeKind::ConditionalJumpFalse => !pass_true,
-                                    _ => false,
-                                },
-                                None => true,
-                            };
-                            if applies {
-                                out |= g.fact;
+            in_masks.insert(pc, if pc == entry_block { 0 } else { ALL_FACTS });
+        }
+        let max_iter = reachable.len().saturating_mul(32).max(32);
+        for _ in 0..max_iter {
+            let mut changed = false;
+            for &pc in &reachable {
+                let new_in = if pc == entry_block {
+                    0
+                } else {
+                    let mut mask = ALL_FACTS;
+                    if let Some(ps) = preds.get(&pc) {
+                        for (pred_pc, edge_kind) in ps {
+                            let pred_info = infos.get(pred_pc)?;
+                            let mut out = in_masks.get(pred_pc).copied().unwrap_or(ALL_FACTS)
+                                | pred_info.seq_facts;
+                            if let Some(g) = pred_info.guard {
+                                let applies = match g.pass_true {
+                                    Some(pass_true) => match edge_kind {
+                                        EdgeKind::ConditionalJumpTrue => pass_true,
+                                        EdgeKind::ConditionalJumpFalse => !pass_true,
+                                        _ => false,
+                                    },
+                                    None => true,
+                                };
+                                if applies {
+                                    out |= g.fact;
+                                }
                             }
+                            mask &= out;
                         }
-                        mask &= out;
                     }
+                    mask
+                };
+                if in_masks.get(&pc).copied() != Some(new_in) {
+                    in_masks.insert(pc, new_in);
+                    changed = true;
                 }
-                mask
-            };
-            if in_masks.get(&pc).copied() != Some(new_in) {
-                in_masks.insert(pc, new_in);
-                changed = true;
+            }
+            if !changed {
+                break;
             }
         }
-        if !changed {
-            break;
-        }
+        Some(in_masks)
+    };
+
+    let mut infos: BTreeMap<usize, BlockInfo> = BTreeMap::new();
+    for &pc in &reachable {
+        let block = cfg.blocks.get(&pc)?;
+        infos.insert(pc, analyze_block(insns, block, cfg, kind, sel, None));
     }
+    let first_masks = solve_in_masks(&infos)?;
+
+    // Determine the oracle return-data layout (retOffset, retSize, selector)
+    // from oracle calls found in this function. When a single layout dominates a
+    // block on every path, propagate it so Chainlink words remain identifiable
+    // after guards split basic blocks.
+    let layouts: BTreeSet<OracleLayout> = infos
+        .values()
+        .filter_map(|info| info.local_oracle_layout)
+        .collect();
+    if layouts.len() == 1 {
+        let layout = *layouts.iter().next()?;
+        let mut second = BTreeMap::new();
+        for &pc in &reachable {
+            let block = cfg.blocks.get(&pc)?;
+            let dominates = first_masks.get(&pc).copied().unwrap_or(0) & F_ORACLE != 0;
+            let inherited = if dominates { Some(layout) } else { None };
+            second.insert(pc, analyze_block(insns, block, cfg, kind, sel, inherited));
+        }
+        infos = second;
+    }
+    let in_masks = solve_in_masks(&infos)?;
 
     let mut facts = FuncFacts::default();
     for &pc in &reachable {
         let info = infos.get(&pc)?;
-        if info.seq_facts & F_ORACLE != 0 {
+        if info.saw_oracle || info.seq_facts & F_ORACLE != 0 {
             facts.saw_oracle_call = true;
         }
         let base = in_masks.get(&pc).copied().unwrap_or(0);
+        // Only guard-certified facts dominate from predecessor blocks; value
+        // facts come from the stored value / call arguments themselves.
+        let guard_base = base & GUARD_FACTS;
         for sink in &info.sinks {
-            let mask = base | sink.local_facts;
+            let mask = guard_base | sink.local_facts;
             if mask & F_ORACLE != 0 {
                 facts.saw_oracle_call = true;
             }
@@ -1252,7 +1448,7 @@ fn detect_funding(selector: String, entry_pc: usize, facts: &FuncFacts) -> Optio
     let funding_sinks: Vec<u32> = facts
         .sstore_sinks
         .iter()
-        .filter(|(_, mask)| mask & F_TIME_DELTA != 0)
+        .filter(|(_, mask)| mask & F_TIME_DELTA != 0 && mask & F_MUL != 0)
         .map(|(_, mask)| *mask)
         .collect();
     if funding_sinks.is_empty() {
@@ -1267,7 +1463,7 @@ fn detect_funding(selector: String, entry_pc: usize, facts: &FuncFacts) -> Optio
         severity: Severity::High.as_str().to_string(),
         function_selector: selector,
         entry_pc,
-        reason: "funding accrual folds SUB(TIMESTAMP, lastFundingTime) into cumulative funding SSTORE without a dominating rate cap/clamp or time-delta cap".to_string(),
+        reason: "funding accrual folds SUB(TIMESTAMP, lastFundingTime) * rate into cumulative funding SSTORE without a dominating rate cap/clamp or time-delta cap".to_string(),
     })
 }
 
@@ -1306,26 +1502,37 @@ fn detect_oracle_settlement(
     entry_pc: usize,
     facts: &FuncFacts,
 ) -> Option<Finding> {
-    let masks = facts.all_sink_masks();
+    // Only sinks whose value actually depends on oracle data are settlements in
+    // this class; a pure local accounting mutation (e.g. closePosition reducing
+    // open interest with MLOAD/MSTORE scratch work and no oracle query) is not.
+    let masks: Vec<u32> = facts
+        .all_sink_masks()
+        .into_iter()
+        .filter(|m| m & F_ORACLE != 0)
+        .collect();
     if masks.is_empty() {
         return None;
     }
-    // Require an actual oracle interaction when checking settlement safety; a
-    // pure local accounting mutation with no oracle query is not this oracle class.
-    if !facts.saw_oracle_call && masks.iter().all(|m| m & F_ORACLE == 0) {
-        return None;
-    }
+    let missing_call_ok = masks.iter().any(|mask| mask & F_ORACLE_OK == 0);
     let missing_price = masks.iter().any(|mask| mask & F_PRICE_POSITIVE == 0);
     let missing_freshness = masks.iter().any(|mask| mask & F_FRESHNESS == 0);
-    if !missing_price && !missing_freshness {
+    if !missing_call_ok && !missing_price && !missing_freshness {
         return None;
     }
-    let reason = match (missing_price, missing_freshness) {
-        (true, true) => "oracle settlement lacks a dominating price > 0 check (GT/SGT(price, 0)) and freshness check (TIMESTAMP - updatedAt <= maxDelay)".to_string(),
-        (true, false) => "oracle settlement lacks a dominating price > 0 check (GT/SGT(price, 0))".to_string(),
-        (false, true) => "oracle settlement lacks a dominating freshness check (TIMESTAMP - updatedAt <= maxDelay)".to_string(),
-        (false, false) => unreachable!(),
-    };
+    let mut missing = Vec::new();
+    if missing_call_ok {
+        missing.push("checked oracle call status (ISZERO(success) -> revert)");
+    }
+    if missing_price {
+        missing.push("price > 0 check (GT/SGT(answer, 0))");
+    }
+    if missing_freshness {
+        missing.push("freshness check (TIMESTAMP - updatedAt <= maxDelay)");
+    }
+    let reason = format!(
+        "oracle settlement lacks a dominating {}",
+        missing.join(" and ")
+    );
     Some(Finding {
         detector: "ZeroPriceOrUncheckedOracleSettlement".to_string(),
         severity: Severity::Critical.as_str().to_string(),
@@ -1576,17 +1783,58 @@ fn emit_oracle_call(asm: &mut Asm, selector: [u8; 4]) {
     asm.push20([0x22; 20]); // oracle address
     asm.push_u64(0xffff); // gas
     asm.raw(&[0xfa]); // STATICCALL
-    asm.raw(&[0x50]); // POP success
+    asm.raw(&[0x50]); // POP success (unchecked)
+}
+
+fn emit_oracle_call_checked(asm: &mut Asm, selector: [u8; 4], revert_label: &str) {
+    asm.push4(selector);
+    asm.push_u64(0xe0);
+    asm.raw(&[0x1b]); // SHL
+    asm.push_u64(0);
+    asm.raw(&[0x52]); // MSTORE selector at 0
+    asm.push_u64(0x80); // retSize (4 words: round, price, startedAt, updatedAt)
+    asm.push_u64(0x20); // retOffset
+    asm.push_u64(0x04); // argsSize
+    asm.push_u64(0x00); // argsOffset
+    asm.push20([0x22; 20]); // oracle address
+    asm.push_u64(0xffff); // gas
+    asm.raw(&[0xfa]); // STATICCALL -> pushes success flag
+    asm.raw(&[0x15]); // ISZERO(success)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]); // JUMPI revert on failure
+}
+
+fn emit_oracle_call_via_call_unchecked(asm: &mut Asm, selector: [u8; 4]) {
+    asm.push4(selector);
+    asm.push_u64(0xe0);
+    asm.raw(&[0x1b]); // SHL
+    asm.push_u64(0);
+    asm.raw(&[0x52]); // MSTORE selector at 0
+    asm.push_u64(0x80); // retSize
+    asm.push_u64(0x20); // retOffset
+    asm.push_u64(0x04); // argsSize
+    asm.push_u64(0x00); // argsOffset
+    asm.push_u64(0x00); // value
+    asm.push20([0x22; 20]); // oracle address
+    asm.push_u64(0xffff); // gas
+    asm.raw(&[0xf1]); // CALL
+    asm.raw(&[0x50]); // POP success (unchecked)
+}
+
+fn emit_oracle_word_mload(asm: &mut Asm, word: u64) {
+    let offset = 0x20 + word * 0x20;
+    asm.push_u64(offset);
+    asm.raw(&[0x51]); // MLOAD
 }
 
 fn emit_oracle_price_mload(asm: &mut Asm) {
-    asm.push_u64(0x40); // price word at retOffset 0x20 + 0x20 (second word)
-    asm.raw(&[0x51]); // MLOAD
+    // answer is Chainlink word 1 at retOffset 0x20 + 0x20.
+    emit_oracle_word_mload(asm, 1);
 }
 
 fn emit_oracle_updated_at_mload(asm: &mut Asm) {
-    asm.push_u64(0x80); // updatedAt word at retOffset 0x20 + 0x60
-    asm.raw(&[0x51]); // MLOAD
+    // updatedAt is Chainlink word 3 at retOffset 0x20 + 0x60.
+    emit_oracle_word_mload(asm, 3);
 }
 
 fn emit_settlement_sstore(asm: &mut Asm) {
@@ -1607,11 +1855,48 @@ enum ExecuteVariant {
     VulnerableCalldataPrice,
     KeeperCallerGuard,
     KeeperMappingGuard,
+    KeeperMappingVyperGuard,
     KeeperlessOraclePriced,
     OriginGuard,
     InvertedCallerGuard,
     InvertedMappingGuard,
     KeeperGuardAfterSettle,
+    CalldataPriceWithBalanceOfStaticcall,
+    CalldataPriceWithDecimalsStaticcall,
+    CalldataPriceWithUnrelatedOracleRead,
+}
+
+fn emit_unrelated_staticcall(asm: &mut Asm, selector: [u8; 4]) {
+    asm.push4(selector);
+    asm.push_u64(0xe0);
+    asm.raw(&[0x1b]); // SHL
+    asm.push_u64(0);
+    asm.raw(&[0x52]);
+    asm.push_u64(0x20); // retSize
+    asm.push_u64(0xc0); // retOffset (distinct from oracle range)
+    asm.push_u64(0x04); // argsSize
+    asm.push_u64(0x00); // argsOffset
+    asm.push20([0x33; 20]);
+    asm.push_u64(0xffff);
+    asm.raw(&[0xfa]); // STATICCALL
+    asm.raw(&[0x50]); // POP
+}
+
+fn emit_keeper_mapping_vyper_guard(asm: &mut Asm, revert_label: &str) {
+    // Vyper-style keccak256(slot, msg.sender) key/slot order.
+    asm.push_u64(5);
+    asm.push_u64(0);
+    asm.raw(&[0x52]); // MSTORE(0, slot)
+    asm.raw(&[0x33]); // CALLER
+    asm.push_u64(0x20);
+    asm.raw(&[0x52]); // MSTORE(0x20, caller)
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.raw(&[0x20]); // KECCAK256(0, 0x40)
+    asm.raw(&[0x54]); // SLOAD
+    asm.raw(&[0x15]); // ISZERO
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
 }
 
 fn emit_execute_vulnerable_settle(asm: &mut Asm) {
@@ -1682,6 +1967,27 @@ fn build_execute_order(signature: &str, variant: ExecuteVariant) -> Vec<u8> {
             asm.raw(&[0x00]);
             emit_revert_block(&mut asm, rev);
         }
+        ExecuteVariant::KeeperMappingVyperGuard => {
+            emit_keeper_mapping_vyper_guard(&mut asm, rev);
+            emit_execute_vulnerable_settle(&mut asm);
+            asm.raw(&[0x00]);
+            emit_revert_block(&mut asm, rev);
+        }
+        ExecuteVariant::CalldataPriceWithBalanceOfStaticcall => {
+            emit_unrelated_staticcall(&mut asm, keccak4("balanceOf(address)"));
+            emit_execute_vulnerable_settle(&mut asm);
+            asm.raw(&[0x00]);
+        }
+        ExecuteVariant::CalldataPriceWithDecimalsStaticcall => {
+            emit_unrelated_staticcall(&mut asm, keccak4("decimals()"));
+            emit_execute_vulnerable_settle(&mut asm);
+            asm.raw(&[0x00]);
+        }
+        ExecuteVariant::CalldataPriceWithUnrelatedOracleRead => {
+            emit_oracle_call(&mut asm, keccak4(SIG_LATEST_ROUND_DATA));
+            emit_execute_vulnerable_settle(&mut asm);
+            asm.raw(&[0x00]);
+        }
     }
     asm.finalize()
 }
@@ -1743,8 +2049,12 @@ enum FundingVariant {
     CappedGtMaxRate,
     CappedTimeDelta,
     ClampedBranch,
+    ClampedMinNoPop,
+    ClampedDeltaBranch,
     InvertedPolarity,
     CapAfterSstore,
+    EventOnlyTimestamp,
+    InvertedClampedBranch,
 }
 
 fn build_funding(variant: FundingVariant) -> Vec<u8> {
@@ -1816,6 +2126,91 @@ fn build_funding(variant: FundingVariant) -> Vec<u8> {
             asm.raw(&[0x00]);
             emit_revert_block(&mut asm, rev);
         }
+        FundingVariant::ClampedMinNoPop => {
+            // if (rateDelta > maxRate) rateDelta = maxRate; (no POP in clamp block)
+            asm.push_u64(0x40);
+            emit_funding_delta_and_rate(&mut asm);
+            asm.raw(&[0x11]); // GT(rate, max)
+            asm.push_label2("funding_min_clamp");
+            asm.raw(&[0x57]);
+            asm.push_label2("funding_min_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_min_clamp");
+            asm.push_u64(0x40);
+            asm.push_label2("funding_min_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_min_merge");
+            asm.push_u64(0);
+            asm.raw(&[0x54]);
+            emit_funding_delta_and_rate(&mut asm);
+            asm.raw(&[0x01]);
+            asm.push_u64(0);
+            asm.raw(&[0x55]);
+            asm.raw(&[0x00]);
+        }
+        FundingVariant::ClampedDeltaBranch => {
+            // dt = TIMESTAMP - lastTime; if (dt > maxDt) dt = maxDt; then accrue.
+            asm.push_u64(0x20); // maxDt
+            asm.push_u64(1);
+            asm.raw(&[0x54]);
+            asm.raw(&[0x42]);
+            asm.raw(&[0x03]); // delta
+            asm.raw(&[0x11]); // GT(delta, maxDt)
+            asm.push_label2("funding_dt_clamp");
+            asm.raw(&[0x57]);
+            asm.push_label2("funding_dt_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_dt_clamp");
+            asm.push_u64(0x20);
+            asm.push_label2("funding_dt_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_dt_merge");
+            asm.push_u64(0);
+            asm.raw(&[0x54]);
+            emit_funding_delta_and_rate(&mut asm);
+            asm.raw(&[0x01]);
+            asm.push_u64(0);
+            asm.raw(&[0x55]);
+            asm.raw(&[0x00]);
+        }
+        FundingVariant::EventOnlyTimestamp => {
+            // Emit an event carrying delta, then only update lastFundingTime.
+            asm.push_u64(1);
+            asm.raw(&[0x54]);
+            asm.raw(&[0x42]);
+            asm.raw(&[0x03]); // delta = timestamp - lastFundingTime
+            asm.push_u64(0);
+            asm.raw(&[0x52]); // MSTORE(0, delta)
+            asm.push_u64(32);
+            asm.push_u64(0);
+            asm.raw(&[0xa0]); // LOG0(0, 32)
+            asm.raw(&[0x42]); // TIMESTAMP value
+            asm.push_u64(1); // slot 1 key
+            asm.raw(&[0x55]); // SSTORE lastFundingTime = TIMESTAMP
+            asm.raw(&[0x00]);
+        }
+        FundingVariant::InvertedClampedBranch => {
+            // Inverted clamp: if (rate < maxRate) rate = maxRate; does not bound high rates.
+            asm.push_u64(0x40);
+            emit_funding_delta_and_rate(&mut asm);
+            asm.raw(&[0x10]); // LT(rate, max)
+            asm.push_label2("funding_inv_clamp");
+            asm.raw(&[0x57]);
+            asm.push_label2("funding_inv_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_inv_clamp");
+            asm.push_u64(0x40);
+            asm.push_label2("funding_inv_merge");
+            asm.raw(&[0x56]);
+            asm.label("funding_inv_merge");
+            asm.push_u64(0);
+            asm.raw(&[0x54]);
+            emit_funding_delta_and_rate(&mut asm);
+            asm.raw(&[0x01]);
+            asm.push_u64(0);
+            asm.raw(&[0x55]);
+            asm.raw(&[0x00]);
+        }
     }
     asm.finalize()
 }
@@ -1826,8 +2221,11 @@ enum PositionVariant {
     MissingLeverage,
     MissingOiCap,
     SafeBoth,
+    SafeBothAltOrder,
     InvertedLeverage,
     InvertedOiCap,
+    InvertedLeverageAlt,
+    InvertedOiCapAlt,
     LeverageAfterSstore,
 }
 
@@ -1874,6 +2272,59 @@ fn emit_max_leverage_guard(asm: &mut Asm, revert_label: &str, inverted: bool) {
     }
 }
 
+fn emit_max_leverage_guard_alt(asm: &mut Asm, revert_label: &str) {
+    // require(collateral * maxLeverage >= size), written as
+    // LT(limit, size) -> REVERT.
+    asm.push_u64(4);
+    asm.raw(&[0x35]); // size
+    asm.push_u64(36);
+    asm.raw(&[0x35]); // collateral
+    asm.push_u64(20); // maxLeverage
+    asm.raw(&[0x02]); // limit
+    asm.raw(&[0x10]); // LT(limit, size)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_max_leverage_inverted_gt(asm: &mut Asm, revert_label: &str) {
+    // Inverted: GT(limit, size) -> REVERT rejects safe under-leveraged sizes.
+    asm.push_u64(4);
+    asm.raw(&[0x35]); // size
+    asm.push_u64(36);
+    asm.raw(&[0x35]);
+    asm.push_u64(20);
+    asm.raw(&[0x02]); // limit
+    asm.raw(&[0x11]); // GT(limit, size)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_max_oi_guard_alt(asm: &mut Asm, revert_label: &str) {
+    // require(newOI <= maxOI), written as LT(maxOI, newOI) -> REVERT.
+    asm.push_u64(2);
+    asm.raw(&[0x54]);
+    asm.push_u64(4);
+    asm.raw(&[0x35]);
+    asm.raw(&[0x01]); // newOI
+    asm.push_u64(10_000); // maxOI
+    asm.raw(&[0x10]); // LT(maxOI, newOI)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_max_oi_inverted_gt(asm: &mut Asm, revert_label: &str) {
+    // Inverted: GT(maxOI, newOI) -> REVERT rejects safe under-cap open interest.
+    asm.push_u64(2);
+    asm.raw(&[0x54]);
+    asm.push_u64(4);
+    asm.raw(&[0x35]);
+    asm.raw(&[0x01]); // newOI
+    asm.push_u64(10_000); // maxOI
+    asm.raw(&[0x11]); // GT(maxOI, newOI)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
 fn emit_max_oi_guard(asm: &mut Asm, revert_label: &str, inverted: bool) {
     // newOI = openInterest(slot 2) + size(calldata 4)
     asm.push_u64(10_000); // maxOI
@@ -1904,30 +2355,44 @@ fn build_open_position(signature: &str, variant: PositionVariant) -> Vec<u8> {
         variant,
         PositionVariant::MissingOiCap
             | PositionVariant::SafeBoth
+            | PositionVariant::SafeBothAltOrder
             | PositionVariant::InvertedLeverage
             | PositionVariant::InvertedOiCap
+            | PositionVariant::InvertedLeverageAlt
+            | PositionVariant::InvertedOiCapAlt
     );
     let oi_before = matches!(
         variant,
         PositionVariant::MissingLeverage
             | PositionVariant::SafeBoth
+            | PositionVariant::SafeBothAltOrder
             | PositionVariant::InvertedLeverage
             | PositionVariant::InvertedOiCap
+            | PositionVariant::InvertedLeverageAlt
+            | PositionVariant::InvertedOiCapAlt
     );
     let lev_after = matches!(variant, PositionVariant::LeverageAfterSstore);
     if lev_before {
-        emit_max_leverage_guard(
-            &mut asm,
-            rev,
-            matches!(variant, PositionVariant::InvertedLeverage),
-        );
+        match variant {
+            PositionVariant::SafeBothAltOrder => emit_max_leverage_guard_alt(&mut asm, rev),
+            PositionVariant::InvertedLeverageAlt => emit_max_leverage_inverted_gt(&mut asm, rev),
+            _ => emit_max_leverage_guard(
+                &mut asm,
+                rev,
+                matches!(variant, PositionVariant::InvertedLeverage),
+            ),
+        }
     }
     if oi_before {
-        emit_max_oi_guard(
-            &mut asm,
-            rev,
-            matches!(variant, PositionVariant::InvertedOiCap),
-        );
+        match variant {
+            PositionVariant::SafeBothAltOrder => emit_max_oi_guard_alt(&mut asm, rev),
+            PositionVariant::InvertedOiCapAlt => emit_max_oi_inverted_gt(&mut asm, rev),
+            _ => emit_max_oi_guard(
+                &mut asm,
+                rev,
+                matches!(variant, PositionVariant::InvertedOiCap),
+            ),
+        }
     }
     emit_open_position_mutation(&mut asm);
     if lev_after {
@@ -1939,8 +2404,11 @@ fn build_open_position(signature: &str, variant: PositionVariant) -> Vec<u8> {
         PositionVariant::MissingLeverage
             | PositionVariant::MissingOiCap
             | PositionVariant::SafeBoth
+            | PositionVariant::SafeBothAltOrder
             | PositionVariant::InvertedLeverage
             | PositionVariant::InvertedOiCap
+            | PositionVariant::InvertedLeverageAlt
+            | PositionVariant::InvertedOiCapAlt
             | PositionVariant::LeverageAfterSstore
     ) {
         emit_revert_block(&mut asm, rev);
@@ -1968,11 +2436,58 @@ fn emit_price_positive_guard(asm: &mut Asm, revert_label: &str, inverted: bool) 
     }
 }
 
+fn emit_price_positive_sgt_guard(asm: &mut Asm, revert_label: &str) {
+    // require(SGT(answer, 0)): signed int256 positivity.
+    asm.push_u64(0);
+    emit_oracle_price_mload(asm);
+    asm.raw(&[0x13]); // SGT(answer, 0)
+    asm.raw(&[0x15]); // ISZERO
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_price_positive_sgt_zero_guard(asm: &mut Asm, revert_label: &str) {
+    // Inverted SGT(0, answer) -> REVERT: rejects negative prices but allows zero.
+    emit_oracle_price_mload(asm);
+    asm.push_u64(0);
+    asm.raw(&[0x13]); // SGT(0, answer)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
 fn emit_price_positive_unrevert_guard(asm: &mut Asm, revert_label: &str) {
     // Correct comparison but inverted branch (reverts when price > 0): unsafe polarity.
     asm.push_u64(0);
     emit_oracle_price_mload(asm);
     asm.raw(&[0x11]); // GT(price, 0)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_freshness_guard_alt_inverted(asm: &mut Asm, revert_label: &str) {
+    // Inverted: GT(maxDelay, delta) -> REVERT rejects fresh oracle data.
+    emit_oracle_updated_at_mload(asm);
+    asm.raw(&[0x42]);
+    asm.raw(&[0x03]); // delta
+    asm.push_u64(3_600); // maxDelay on top
+    asm.raw(&[0x11]); // GT(maxDelay, delta)
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+}
+
+fn emit_wrong_word_guards(asm: &mut Asm, revert_label: &str) {
+    // Price guard on roundId (word 0) and freshness on startedAt (word 2).
+    asm.push_u64(0);
+    emit_oracle_word_mload(asm, 0);
+    asm.raw(&[0x11]); // GT(roundId, 0)
+    asm.raw(&[0x15]);
+    asm.push_label2(revert_label);
+    asm.raw(&[0x57]);
+    asm.push_u64(3_600);
+    emit_oracle_word_mload(asm, 2);
+    asm.raw(&[0x42]);
+    asm.raw(&[0x03]);
+    asm.raw(&[0x11]); // GT(ts - startedAt, maxDelay)
     asm.push_label2(revert_label);
     asm.raw(&[0x57]);
 }
@@ -1997,13 +2512,20 @@ fn emit_freshness_guard(asm: &mut Asm, revert_label: &str, inverted: bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OracleVariant {
     Safe,
+    SafeSgt,
     MissingPriceCheck,
     MissingFreshness,
     MissingBoth,
     InvertedPricePolarity,
     InvertedPriceBranch,
+    InvertedSignedPriceSgtZero,
     InvertedFreshnessPolarity,
+    InvertedFreshnessAlt,
     PriceCheckAfterSettle,
+    FreshnessCheckAfterSettle,
+    UncheckedStaticcallStatus,
+    UncheckedCallOpcodeStatus,
+    WrongChainlinkWord,
 }
 
 fn build_oracle_settlement(signature: &str, variant: OracleVariant) -> Vec<u8> {
@@ -2023,18 +2545,39 @@ fn build_oracle_settlement_with_oracle(
     let price_before = matches!(
         variant,
         OracleVariant::Safe
+            | OracleVariant::SafeSgt
             | OracleVariant::MissingFreshness
             | OracleVariant::InvertedFreshnessPolarity
+            | OracleVariant::InvertedFreshnessAlt
+            | OracleVariant::FreshnessCheckAfterSettle
+            | OracleVariant::UncheckedStaticcallStatus
+            | OracleVariant::UncheckedCallOpcodeStatus
     );
     let fresh_before = matches!(
         variant,
         OracleVariant::Safe
+            | OracleVariant::SafeSgt
             | OracleVariant::MissingPriceCheck
             | OracleVariant::InvertedPricePolarity
             | OracleVariant::InvertedPriceBranch
+            | OracleVariant::InvertedSignedPriceSgtZero
+            | OracleVariant::PriceCheckAfterSettle
+            | OracleVariant::UncheckedStaticcallStatus
+            | OracleVariant::UncheckedCallOpcodeStatus
     );
     let price_after = matches!(variant, OracleVariant::PriceCheckAfterSettle);
-    emit_oracle_call(&mut asm, keccak4(oracle_signature));
+    let fresh_after = matches!(variant, OracleVariant::FreshnessCheckAfterSettle);
+    match variant {
+        OracleVariant::UncheckedStaticcallStatus => {
+            emit_oracle_call(&mut asm, keccak4(oracle_signature));
+        }
+        OracleVariant::UncheckedCallOpcodeStatus => {
+            emit_oracle_call_via_call_unchecked(&mut asm, keccak4(oracle_signature));
+        }
+        _ => {
+            emit_oracle_call_checked(&mut asm, keccak4(oracle_signature), rev);
+        }
+    }
     match variant {
         OracleVariant::InvertedPricePolarity => {
             emit_price_positive_guard(&mut asm, rev, true);
@@ -2042,8 +2585,20 @@ fn build_oracle_settlement_with_oracle(
         OracleVariant::InvertedPriceBranch => {
             emit_price_positive_unrevert_guard(&mut asm, rev);
         }
+        OracleVariant::InvertedSignedPriceSgtZero => {
+            emit_price_positive_sgt_zero_guard(&mut asm, rev);
+        }
         OracleVariant::InvertedFreshnessPolarity => {
             emit_freshness_guard(&mut asm, rev, true);
+        }
+        OracleVariant::InvertedFreshnessAlt => {
+            emit_freshness_guard_alt_inverted(&mut asm, rev);
+        }
+        OracleVariant::SafeSgt => {
+            emit_price_positive_sgt_guard(&mut asm, rev);
+        }
+        OracleVariant::WrongChainlinkWord => {
+            emit_wrong_word_guards(&mut asm, rev);
         }
         _ => {}
     }
@@ -2056,6 +2611,9 @@ fn build_oracle_settlement_with_oracle(
     emit_settlement_sstore(&mut asm);
     if price_after {
         emit_price_positive_guard(&mut asm, rev, false);
+    }
+    if fresh_after {
+        emit_freshness_guard(&mut asm, rev, false);
     }
     asm.raw(&[0x00]);
     emit_revert_block(&mut asm, rev);
@@ -2086,11 +2644,19 @@ fn append_cbor_metadata(code: &[u8], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_close_position_reducing_oi() -> Vec<u8> {
+fn build_reducing_position(signature: &str) -> Vec<u8> {
     let mut asm = Asm::new();
-    let sel = keccak4(SIG_CLOSE_POSITION);
+    let sel = keccak4(signature);
     emit_dispatcher(&mut asm, &[(sel, "fn_close".to_string())]);
     asm.label("fn_close");
+    // Scratch memory work (MLOAD/MSTORE) must not be mistaken for oracle data.
+    asm.push_u64(4);
+    asm.raw(&[0x35]);
+    asm.push_u64(0);
+    asm.raw(&[0x52]);
+    asm.push_u64(0);
+    asm.raw(&[0x51]);
+    asm.raw(&[0x50]);
     // openInterest[slot 2] -= size(calldata 4) (risk-reducing, no leverage/OI cap needed)
     asm.push_u64(2);
     asm.raw(&[0x54]);
@@ -2100,6 +2666,38 @@ fn build_close_position_reducing_oi() -> Vec<u8> {
     asm.push_u64(2);
     asm.raw(&[0x55]);
     asm.raw(&[0x00]);
+    asm.finalize()
+}
+
+fn build_close_position_reducing_oi() -> Vec<u8> {
+    build_reducing_position(SIG_CLOSE_POSITION)
+}
+
+fn build_oracle_settlement_call_guards_after_call() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let sel = keccak4(SIG_LIQUIDATE_POSITION);
+    emit_dispatcher(&mut asm, &[(sel, "fn_settle_call".to_string())]);
+    asm.label("fn_settle_call");
+    let rev = "settle_call_rev";
+    emit_oracle_call_checked(&mut asm, keccak4(SIG_LATEST_ROUND_DATA), rev);
+    // Settlement via CALL whose value depends on the oracle price.
+    asm.push_u64(0); // retSize
+    asm.push_u64(0); // retOffset
+    asm.push_u64(0); // argsSize
+    asm.push_u64(0); // argsOffset
+    emit_oracle_price_mload(&mut asm);
+    asm.push_u64(4);
+    asm.raw(&[0x35]);
+    asm.raw(&[0x02]); // price * size
+    asm.push20([0x44; 20]);
+    asm.push_u64(0xffff);
+    asm.raw(&[0xf1]); // CALL
+    asm.raw(&[0x50]);
+    // Non-dominating guards placed after the settlement CALL.
+    emit_price_positive_guard(&mut asm, rev, false);
+    emit_freshness_guard(&mut asm, rev, false);
+    asm.raw(&[0x00]);
+    emit_revert_block(&mut asm, rev);
     asm.finalize()
 }
 
@@ -2641,5 +3239,141 @@ fn adversarial_24kib_latency_bounded_under_one_second() {
         "24 KiB adversarial analysis took {:?}",
         elapsed
     );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn clean_keeper_mapping_vyper_key_slot_order_no_finding() {
+    let report = selector_report(&build_execute_order(
+        SIG_EXECUTE_ORDER,
+        ExecuteVariant::KeeperMappingVyperGuard,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn execute_order_calldata_price_with_unrelated_staticcalls_still_flags() {
+    for variant in [
+        ExecuteVariant::CalldataPriceWithBalanceOfStaticcall,
+        ExecuteVariant::CalldataPriceWithDecimalsStaticcall,
+        ExecuteVariant::CalldataPriceWithUnrelatedOracleRead,
+    ] {
+        let report = selector_report(&build_execute_order(SIG_EXECUTE_ORDER_PRICE, variant));
+        assert_eq!(report.findings.len(), 1, "variant {variant:?}");
+        assert_eq!(
+            report.findings[0].detector,
+            "UnprotectedKeeperOrderExecution"
+        );
+        assert_eq!(report.findings[0].severity, "Critical");
+    }
+}
+
+#[test]
+fn clean_clamped_funding_min_and_time_delta_no_finding() {
+    for variant in [
+        FundingVariant::ClampedBranch,
+        FundingVariant::ClampedMinNoPop,
+        FundingVariant::ClampedDeltaBranch,
+    ] {
+        let report = selector_report(&build_funding(variant));
+        assert!(
+            report.findings.is_empty(),
+            "variant {variant:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn rejects_inverted_clamped_funding_branch_high() {
+    let report = selector_report(&build_funding(FundingVariant::InvertedClampedBranch));
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert_eq!(report.findings[0].detector, "UnboundedFundingRateDelta");
+}
+
+#[test]
+fn event_only_timestamp_log_without_funding_mul_no_finding() {
+    let report = selector_report(&build_funding(FundingVariant::EventOnlyTimestamp));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn clean_open_position_alt_order_guards_no_finding() {
+    let report = selector_report(&build_open_position(
+        SIG_OPEN_POSITION,
+        PositionVariant::SafeBothAltOrder,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rejects_inverted_leverage_and_oi_alt_order_high() {
+    for variant in [
+        PositionVariant::InvertedLeverageAlt,
+        PositionVariant::InvertedOiCapAlt,
+    ] {
+        let report = selector_report(&build_open_position(SIG_INCREASE_POSITION, variant));
+        assert_eq!(report.findings.len(), 1, "variant {variant:?}");
+        assert_eq!(
+            report.findings[0].detector,
+            "MissingLeverageOrOpenInterestCap"
+        );
+        assert_eq!(report.findings[0].severity, "High");
+    }
+}
+
+#[test]
+fn clean_signed_sgt_word1_and_updated_at_word3_oracle_no_finding() {
+    let report = selector_report(&build_oracle_settlement(
+        SIG_LIQUIDATE_POSITION,
+        OracleVariant::SafeSgt,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rejects_inverted_signed_price_alt_staleness_and_wrong_word_critical() {
+    for variant in [
+        OracleVariant::InvertedSignedPriceSgtZero,
+        OracleVariant::InvertedFreshnessAlt,
+        OracleVariant::WrongChainlinkWord,
+    ] {
+        let report = selector_report(&build_oracle_settlement(SIG_LIQUIDATE, variant));
+        assert_eq!(report.findings.len(), 1, "variant {variant:?}");
+        let f = &report.findings[0];
+        assert_eq!(f.detector, "ZeroPriceOrUncheckedOracleSettlement");
+        assert_eq!(f.severity, "Critical");
+    }
+}
+
+#[test]
+fn rejects_unchecked_oracle_call_status_and_non_dominating_freshness_critical() {
+    for variant in [
+        OracleVariant::UncheckedStaticcallStatus,
+        OracleVariant::UncheckedCallOpcodeStatus,
+        OracleVariant::FreshnessCheckAfterSettle,
+    ] {
+        let report = selector_report(&build_oracle_settlement(SIG_LIQUIDATE_POSITION, variant));
+        assert_eq!(report.findings.len(), 1, "variant {variant:?}");
+        let f = &report.findings[0];
+        assert_eq!(f.detector, "ZeroPriceOrUncheckedOracleSettlement");
+        assert_eq!(f.severity, "Critical");
+    }
+    let call_settlement = selector_report(&build_oracle_settlement_call_guards_after_call());
+    assert_eq!(
+        call_settlement.findings.len(),
+        1,
+        "{:?}",
+        call_settlement.findings
+    );
+    assert_eq!(
+        call_settlement.findings[0].detector,
+        "ZeroPriceOrUncheckedOracleSettlement"
+    );
+}
+
+#[test]
+fn clean_decrease_position_reducing_oi_no_finding() {
+    let report = selector_report(&build_reducing_position(SIG_DECREASE_POSITION));
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
