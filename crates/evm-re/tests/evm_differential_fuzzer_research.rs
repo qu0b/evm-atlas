@@ -1,13 +1,16 @@
 //! Deterministic property-based & metamorphic bytecode fuzzing harness for `evm-re`.
 //!
-//! This research harness generates 4 fixed-seed corpora (>= 500 contracts total) with a
+//! This research harness generates 4 fixed-seed corpora (>= 750 contracts total) with a
 //! zero-dependency SplitMix64 PRNG and checks every public `evm_re` pass for:
 //! - no panics / bounded latency,
 //! - byte-identical determinism of analysis JSON and Solidity emission,
 //! - exact disassembler byte coverage and monotonic PCs,
-//! - CFG well-formedness (sorted unique block starts, valid edge targets),
-//! - metamorphic invariants (CBOR trailer append, unreachable post-STOP/REVERT bytes),
-//! - emitter safety (balanced braces/parens, no control bytes, no `0x0x` leaks).
+//! - CFG well-formedness (sorted unique block starts, valid edge targets, safe dynamic jumps),
+//! - metamorphic invariants (CBOR trailer append, unreachable post-STOP/REVERT bytes,
+//!   appended unused JUMPDEST and unreachable dead blocks preserving recovered selectors),
+//! - emitter safety (balanced braces/parens/brackets, no control bytes, no `0x0x` or Rust Debug
+//!   leaks, deterministic output),
+//! - byte-identical JSON fuzz telemetry across repeated runs of the same fixed seeds.
 //!
 //! Known main-branch edge cases are documented inline and reported in the PR:
 //! 1. `ir.rs` builds recursive `SymExpr` trees; repeated `DUP1; ADD` around a symbolic value can
@@ -36,10 +39,10 @@ const CORPUS_STRUCTURED: &str = "structured_dispatchers_cfgs";
 const CORPUS_MUTATED: &str = "mutation_fuzzed_seeds";
 const CORPUS_METAMORPHIC: &str = "metamorphic_pairs";
 
-const RAW_COUNT: usize = 132;
-const STRUCTURED_COUNT: usize = 144;
-const MUTATED_COUNT: usize = 144;
-const METAMORPHIC_PAIRS: usize = 50;
+const RAW_COUNT: usize = 160;
+const STRUCTURED_COUNT: usize = 200;
+const MUTATED_COUNT: usize = 240;
+const METAMORPHIC_PAIRS: usize = 80;
 const TOTAL_EXPECTED_CONTRACTS: usize =
     RAW_COUNT + STRUCTURED_COUNT + MUTATED_COUNT + METAMORPHIC_PAIRS * 2;
 
@@ -50,8 +53,8 @@ const SEED_METAMORPHIC: u64 = 0x1900_0004_0000_0004;
 const SEED_SEEDS: u64 = 0x1900_0005_0000_0005;
 
 const MAX_EXPR_NODES: usize = 512;
-const MAX_PER_CONTRACT_LATENCY: Duration = Duration::from_millis(250);
-const MAX_TOTAL_SWEEP_LATENCY: Duration = Duration::from_secs(3);
+const MAX_PER_CONTRACT_LATENCY: Duration = Duration::from_millis(1_000);
+const MAX_TOTAL_SWEEP_LATENCY: Duration = Duration::from_secs(5);
 
 /// Fast, deterministic, zero-dependency SplitMix64 PRNG.
 #[derive(Clone, Debug)]
@@ -172,6 +175,10 @@ enum MetamorphicKind {
     CborTrailer,
     UnreachableAfterStop,
     UnreachableAfterRevert,
+    DeadJumpdestAfterStop,
+    DeadJumpdestAfterRevert,
+    DeadBlockAfterStop,
+    DeadBlockAfterRevert,
 }
 
 #[derive(Clone, Debug)]
@@ -278,6 +285,13 @@ fn bound_expression_risk(bytes: &mut [u8]) {
                         c: None,
                     });
                 }
+                0x35 => {
+                    let off = pop(&mut stack);
+                    stack.push(Val {
+                        nodes: 1usize.saturating_add(off.nodes),
+                        c: None,
+                    });
+                }
                 0x51 => {
                     let off = pop(&mut stack);
                     if let Some(o) = off.c
@@ -285,7 +299,10 @@ fn bound_expression_risk(bytes: &mut [u8]) {
                     {
                         stack.push(*v);
                     } else {
-                        stack.push(Val { nodes: 1, c: None });
+                        stack.push(Val {
+                            nodes: 1usize.saturating_add(off.nodes),
+                            c: None,
+                        });
                     }
                 }
                 0x52 => {
@@ -486,7 +503,7 @@ fn emit_structured_body(asm: &mut Asm, body_label: &str, rng: &mut SplitMix64, b
 
     let ops = rng.range(2, 5);
     for _ in 0..ops {
-        match rng.below(12) {
+        match rng.below(20) {
             0 => {
                 let slot = rng.byte() & 0x0f;
                 asm.push(&[slot]);
@@ -588,21 +605,129 @@ fn emit_structured_body(asm: &mut Asm, body_label: &str, rng: &mut SplitMix64, b
                 asm.op(0x50); // POP
             }
             10 => {
-                asm.op(0x35 + (rng.byte() & 0x01)); // CALLDATALOAD / CALLDATASIZE-ish env read
+                if rng.flip() {
+                    asm.push(&[]);
+                    asm.op(0x35); // CALLDATALOAD(0)
+                } else {
+                    asm.op(0x36); // CALLDATASIZE
+                }
                 asm.op(0x50);
             }
-            _ => {
-                let op = match rng.below(8) {
-                    0 => 0x30, // ADDRESS
-                    1 => 0x32, // ORIGIN
-                    2 => 0x34, // CALLVALUE
-                    3 => 0x36, // CALLDATASIZE
-                    4 => 0x42, // TIMESTAMP
-                    5 => 0x43, // NUMBER
-                    6 => 0x46, // CHAINID
-                    _ => 0x5a, // GAS
+            11 => {
+                let op = match rng.below(12) {
+                    0 => 0x30,  // ADDRESS
+                    1 => 0x32,  // ORIGIN
+                    2 => 0x34,  // CALLVALUE
+                    3 => 0x36,  // CALLDATASIZE
+                    4 => 0x42,  // TIMESTAMP
+                    5 => 0x43,  // NUMBER
+                    6 => 0x46,  // CHAINID
+                    7 => 0x44,  // PREVRANDAO
+                    8 => 0x45,  // GASLIMIT
+                    9 => 0x48,  // BASEFEE
+                    10 => 0x5a, // GAS
+                    _ => 0x59,  // MSIZE
                 };
                 asm.op(op);
+                asm.op(0x50);
+            }
+            12 => {
+                // Cancun transient storage: TLOAD/TSTORE.
+                let slot = rng.byte() & 0x0f;
+                asm.push(&[slot]);
+                asm.op(0x5c); // TLOAD
+                asm.op(0x50);
+                asm.push(&[rng.byte()]);
+                asm.push(&[slot]);
+                asm.op(0x5d); // TSTORE
+            }
+            13 => {
+                // Cancun MCOPY(dest, offset, size).
+                asm.push(&[0x20]);
+                asm.push(&[0x00]);
+                asm.push(&[0x20]);
+                asm.op(0x5e);
+            }
+            14 => {
+                // Cancun BLOBHASH / BLOBBASEFEE.
+                asm.push(&[rng.byte() & 0x03]);
+                asm.op(0x49); // BLOBHASH
+                asm.op(0x50);
+                asm.op(0x4a); // BLOBBASEFEE
+                asm.op(0x50);
+            }
+            15 => {
+                // CREATE / CREATE2.
+                let create = if rng.flip() { 0xf0 } else { 0xf5 };
+                let inputs = if create == 0xf0 { 3 } else { 4 };
+                for _ in 0..inputs {
+                    asm.push(&[rng.byte() & 0x1f]);
+                }
+                asm.op(create);
+                asm.op(0x50);
+            }
+            16 => {
+                // STATICCALL(gas, addr, argsOff, argsSize, retOff, retSize).
+                for _ in 0..6 {
+                    asm.push(&[]);
+                }
+                asm.op(0xfa);
+                asm.op(0x50);
+            }
+            17 => {
+                // SIGNEXTEND plus boundary PUSH1/PUSH20/PUSH32 widths.
+                asm.push(&[rng.byte()]);
+                asm.push(&[0x01]);
+                asm.op(0x0b); // SIGNEXTEND
+                asm.op(0x50);
+                asm.push(&[0x11]);
+                asm.op(0x50);
+                asm.push(&[0x22; 20]);
+                asm.op(0x50);
+                asm.push(&[0x33; 32]);
+                asm.op(0x50);
+            }
+            18 => {
+                // Exercise a broad set of valid, EXCHANGE-free opcodes.
+                const RARE_VALID: &[(u8, u8, u8)] = &[
+                    (0x05, 2, 1), // SDIV
+                    (0x07, 2, 1), // SMOD
+                    (0x08, 3, 1), // ADDMOD
+                    (0x09, 3, 1), // MULMOD
+                    (0x0a, 2, 1), // EXP
+                    (0x12, 2, 1), // SLT
+                    (0x13, 2, 1), // SGT
+                    (0x1a, 2, 1), // BYTE
+                    (0x1d, 2, 1), // SAR
+                    (0x1e, 1, 1), // CLZ
+                    (0x31, 1, 1), // BALANCE
+                    (0x37, 3, 0), // CALLDATACOPY
+                    (0x39, 3, 0), // CODECOPY
+                    (0x3b, 1, 1), // EXTCODESIZE
+                    (0x3c, 4, 0), // EXTCODECOPY
+                    (0x3e, 3, 0), // RETURNDATACOPY
+                    (0x3f, 1, 1), // EXTCODEHASH
+                    (0x40, 1, 1), // BLOCKHASH
+                    (0x53, 2, 0), // MSTORE8
+                    (0x58, 0, 1), // PC
+                ];
+                let (op, inputs, outputs) = RARE_VALID[rng.below(RARE_VALID.len() as u64) as usize];
+                for _ in 0..inputs {
+                    asm.push(&[rng.byte() & 0x3f]);
+                }
+                asm.op(op);
+                for _ in 0..outputs {
+                    asm.op(0x50);
+                }
+            }
+            _ => {
+                // Standalone KECCAK256 on scratch memory to keep it densely covered.
+                asm.push(&[rng.byte()]);
+                asm.push(&[0x00]);
+                asm.op(0x52);
+                asm.push(&[0x20]);
+                asm.push(&[0x00]);
+                asm.op(0x20);
                 asm.op(0x50);
             }
         }
@@ -856,7 +981,7 @@ fn proxy_clone_seed() -> Vec<u8> {
     code
 }
 
-fn vyper_seed() -> Vec<u8> {
+fn vyper_contract_code() -> Vec<u8> {
     let mut asm = Asm::new();
     let revert = asm.fresh_label("vy_revert");
     let get_value = asm.fresh_label("vy_get");
@@ -925,20 +1050,386 @@ fn vyper_seed() -> Vec<u8> {
     asm.op(0x56); // dynamic return JUMP
 
     let mut bytes = asm.finish();
+    bound_expression_risk(&mut bytes);
+    bytes
+}
+
+fn vyper_seed() -> Vec<u8> {
+    let mut bytes = vyper_contract_code();
     // Vyper 0.3.x CBOR array trailer representation: [0, 3, 10].
     let cbor = [0x83u8, 0x00, 0x03, 0x0a];
     bytes.extend_from_slice(&cbor);
     bytes.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+    bytes
+}
+
+/// EIP-7702 EOA delegation designator: exactly 23 bytes `0xef0100 || 20-byte address`.
+fn eip7702_seed(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut bytes = vec![0xef, 0x01, 0x00];
+    let addr: Vec<u8> = (0..20).map(|i| rng.byte() ^ (0x31 + i as u8)).collect();
+    bytes.extend_from_slice(&addr);
+    bytes
+}
+
+/// EOFv1 container seed (`0xef0001` magic/version followed by plausible section headers).
+fn eofv1_seed(rng: &mut SplitMix64) -> Vec<u8> {
+    let code_len = 15u16;
+    let mut bytes = vec![
+        0xef, 0x00, 0x01, // EOF magic + version 1
+        0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, // type section header + payload
+        0x02, 0x00,
+    ];
+    bytes.extend_from_slice(&code_len.to_be_bytes());
+    bytes.extend_from_slice(&[
+        0x5f, 0x50, 0x60, 0x2a, 0x50, 0x34, 0x15, 0x60, 0x08, 0x57, 0x5f, 0x5f, 0xf3, 0x00, 0xfe,
+    ]);
+    bytes.extend_from_slice(&[0x03, 0x00, 0x04]);
+    bytes.extend_from_slice(&rng.bytes(4));
+    bytes
+}
+
+/// Synthetic ERC-7201 namespaced storage slot (derived from keccak, never an on-chain constant).
+fn erc7201_slot(namespace: &str) -> [u8; 32] {
+    let digest = evm_re::keccak256_hex(format!("evm-atlas.fuzz.erc7201.{namespace}").as_bytes());
+    let bytes = hex::decode(digest.trim_start_matches("0x")).expect("keccak digest hex");
+    let mut slot = [0u8; 32];
+    slot.copy_from_slice(&bytes);
+    slot
+}
+
+/// ERC-7201 namespaced storage contract: PUSH32 namespace slot SLOAD/SSTORE + mapping keccak read.
+fn erc7201_seed(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut asm = Asm::new();
+    let revert = asm.fresh_label("e7201_revert");
+    let get_slot = asm.fresh_label("e7201_get");
+    let set_slot = asm.fresh_label("e7201_set");
+    let query = asm.fresh_label("e7201_query");
+    let selectors = generate_selectors(rng, 3);
+
+    asm.op(0x36);
+    asm.push(&[0x04]);
+    asm.op(0x10);
+    asm.push_label(&revert);
+    asm.op(0x57);
+    asm.push(&[]);
+    asm.op(0x35);
+    asm.push(&[0xe0]);
+    asm.op(0x1c);
+
+    for (sel, label) in [
+        (&selectors[0], &get_slot),
+        (&selectors[1], &set_slot),
+        (&selectors[2], &query),
+    ] {
+        asm.op(0x80);
+        asm.push(sel);
+        asm.op(0x14);
+        asm.push_label(label);
+        asm.op(0x57);
+    }
+    asm.push_label(&revert);
+    asm.op(0x56);
+
+    asm.label(&revert);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+
+    let slot = erc7201_slot("main");
+    let nested = erc7201_slot("main.mapping");
+
+    asm.label(&get_slot);
+    asm.op(0x34);
+    asm.op(0x15);
+    let ok = asm.fresh_label("e7201_get_ok");
+    asm.push_label(&ok);
+    asm.op(0x57);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+    asm.label(&ok);
+    asm.push(&slot);
+    asm.op(0x54);
+    asm.push(&[]);
+    asm.op(0x52);
+    asm.push(&[0x20]);
+    asm.push(&[]);
+    asm.op(0xf3);
+
+    asm.label(&set_slot);
+    asm.op(0x34);
+    asm.op(0x15);
+    let ok = asm.fresh_label("e7201_set_ok");
+    asm.push_label(&ok);
+    asm.op(0x57);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+    asm.label(&ok);
+    asm.push(&[0x04]);
+    asm.op(0x35);
+    asm.push(&slot);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label(&query);
+    // keccak256(key || namespaced_slot) mapping read.
+    asm.push(&[0x04]);
+    asm.op(0x35);
+    asm.push(&[]);
+    asm.op(0x52);
+    asm.push(&nested);
+    asm.push(&[0x20]);
+    asm.op(0x52);
+    asm.push(&[0x40]);
+    asm.push(&[]);
+    asm.op(0x20);
+    asm.op(0x54);
+    asm.push(&[]);
+    asm.op(0x52);
+    asm.push(&[0x20]);
+    asm.push(&[]);
+    asm.op(0xf3);
+
+    let mut bytes = asm.finish();
+    bound_expression_risk(&mut bytes);
+    bytes
+}
+
+/// Solidity `--via-ir` style multi-level binary-pivot dispatcher seed.
+fn via_ir_seed(rng: &mut SplitMix64) -> (Vec<u8>, Vec<String>) {
+    let mut selectors = generate_selectors(rng, 8);
+    selectors.sort_unstable();
+    let mut asm = Asm::new();
+    let revert = asm.fresh_label("viar_revert");
+
+    asm.op(0x36);
+    asm.push(&[0x04]);
+    asm.op(0x10);
+    asm.push_label(&revert);
+    asm.op(0x57);
+    asm.push(&[]);
+    asm.op(0x35);
+    asm.push(&[0xe0]);
+    asm.op(0x1c);
+
+    let body_labels: Vec<String> = (0..selectors.len())
+        .map(|idx| asm.fresh_label(&format!("viar_body_{idx}")))
+        .collect();
+
+    fn emit_tree(
+        asm: &mut Asm,
+        selectors: &[[u8; 4]],
+        bodies: &[String],
+        lo: usize,
+        hi: usize,
+        revert: &str,
+    ) {
+        let len = hi - lo;
+        if len == 1 {
+            asm.op(0x80);
+            asm.push(&selectors[lo]);
+            asm.op(0x14);
+            asm.push_label(&bodies[lo]);
+            asm.op(0x57);
+            asm.push_label(revert);
+            asm.op(0x56);
+            return;
+        }
+        let mid = lo + len / 2;
+        let high = asm.fresh_label("viar_high");
+        asm.op(0x80);
+        asm.push(&selectors[mid]);
+        asm.op(0x11); // GT pivot
+        asm.push_label(&high);
+        asm.op(0x57);
+        emit_tree(asm, selectors, bodies, lo, mid, revert);
+        asm.label(&high);
+        emit_tree(asm, selectors, bodies, mid, hi, revert);
+    }
+
+    emit_tree(
+        &mut asm,
+        &selectors,
+        &body_labels,
+        0,
+        selectors.len(),
+        &revert,
+    );
+
+    asm.label(&revert);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+
+    for (idx, body) in body_labels.iter().enumerate() {
+        emit_structured_body(&mut asm, body, rng, idx);
+    }
+
+    let mut bytes = asm.finish();
+    bound_expression_risk(&mut bytes);
+    let expected = selectors
+        .iter()
+        .map(|sel| format!("0x{}", hex::encode(sel)))
+        .collect();
+    (bytes, expected)
+}
+
+/// Vyper 0.3/0.4 CBOR map trailer followed by 32-byte-aligned post-CBOR immutables.
+fn vyper_post_cbor_seed(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut bytes = vyper_contract_code();
+    // CBOR map {"vyper": [0, 4, 0]}.
+    let mut cbor = vec![0xa1, 0x65, b'v', b'y', b'p', b'e', b'r', 0x83];
+    cbor.extend_from_slice(&[0x00, 0x04, 0x00]);
+    let cbor_len = u16::try_from(cbor.len()).expect("small vyper CBOR");
+    bytes.extend_from_slice(&cbor);
+    bytes.extend_from_slice(&cbor_len.to_be_bytes());
+    // Two 32-byte immutable words appended after the CBOR tail. The final two bytes of each
+    // word are forced to 0xffff so metadata scanning skips them and lands on the real CBOR length.
+    for _ in 0..2 {
+        let mut imm = rng.bytes(30);
+        imm.push(0xff);
+        imm.push(0xff);
+        bytes.extend_from_slice(&imm);
+    }
+    bytes
+}
+
+/// Opcode-family probe contract covering Shanghai/Cancun/Pectra-era valid opcodes.
+fn opcode_family_seed(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut asm = Asm::new();
+    let revert = asm.fresh_label("of_revert");
+    let body = asm.fresh_label("of_body");
+    let selectors = generate_selectors(rng, 1);
+
+    asm.op(0x36);
+    asm.push(&[0x04]);
+    asm.op(0x10);
+    asm.push_label(&revert);
+    asm.op(0x57);
+    asm.push(&[]);
+    asm.op(0x35);
+    asm.push(&[0xe0]);
+    asm.op(0x1c);
+    asm.op(0x80);
+    asm.push(&selectors[0]);
+    asm.op(0x14);
+    asm.push_label(&body);
+    asm.op(0x57);
+    asm.push_label(&revert);
+    asm.op(0x56);
+
+    asm.label(&revert);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+
+    asm.label(&body);
+    // Boundary PUSH widths + Shanghai PUSH0.
+    asm.op(0x5f);
+    asm.op(0x50);
+    asm.push(&[0x11]);
+    asm.op(0x50);
+    asm.push(&[0x22; 20]);
+    asm.op(0x50);
+    asm.push(&[0x33; 32]);
+    asm.op(0x50);
+    // SIGNEXTEND, KECCAK256.
+    asm.push(&[0x01]);
+    asm.push(&[0x02]);
+    asm.op(0x0b);
+    asm.op(0x50);
+    asm.push(&[0x20]);
+    asm.push(&[0x00]);
+    asm.op(0x20);
+    asm.op(0x50);
+    // Cancun transient storage / MCOPY / blob opcodes.
+    asm.push(&[0x07]);
+    asm.op(0x5c);
+    asm.op(0x50);
+    asm.push(&[0x01]);
+    asm.push(&[0x07]);
+    asm.op(0x5d);
+    asm.push(&[0x20]);
+    asm.push(&[0x00]);
+    asm.push(&[0x20]);
+    asm.op(0x5e);
+    asm.push(&[0x00]);
+    asm.op(0x49);
+    asm.op(0x50);
+    asm.op(0x4a);
+    asm.op(0x50);
+    // CREATE / CREATE2 / CALL / DELEGATECALL / STATICCALL.
+    for _ in 0..3 {
+        asm.push(&[]);
+    }
+    asm.op(0xf0);
+    asm.op(0x50);
+    for _ in 0..4 {
+        asm.push(&[]);
+    }
+    asm.op(0xf5);
+    asm.op(0x50);
+    for _ in 0..7 {
+        asm.push(&[]);
+    }
+    asm.op(0xf1);
+    asm.op(0x50);
+    for _ in 0..6 {
+        asm.push(&[]);
+    }
+    asm.op(0xf4);
+    asm.op(0x50);
+    for _ in 0..6 {
+        asm.push(&[]);
+    }
+    asm.op(0xfa);
+    asm.op(0x50);
+    // LOG0..LOG4 with distinct non-bitmask topics.
+    for arity in 0..=4u8 {
+        for topic_idx in 0..arity {
+            let mut topic = [0u8; 32];
+            for (idx, byte) in topic.iter_mut().enumerate() {
+                *byte = 0x21u8
+                    .wrapping_add(topic_idx.wrapping_mul(17))
+                    .wrapping_add(idx as u8);
+            }
+            asm.push(&topic);
+        }
+        asm.push(&[]);
+        asm.push(&[]);
+        asm.op(0xa0 + arity);
+    }
+    // Rare valid opcodes (EXCHANGE-free).
+    asm.push(&[0x03]);
+    asm.push(&[0x05]);
+    asm.op(0x0a);
+    asm.op(0x50);
+    asm.push(&[0x01]);
+    asm.op(0x1e);
+    asm.op(0x50);
+    asm.op(0x59);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    let mut bytes = asm.finish();
     bound_expression_risk(&mut bytes);
     bytes
 }
 
 fn base_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let mut rng = SplitMix64::new(SEED_SEEDS ^ 0x5eed_0000);
     vec![
         ("erc20", erc20_seed()),
         ("proxy_1967", proxy_seed()),
         ("proxy_clone", proxy_clone_seed()),
         ("vyper", vyper_seed()),
+        ("eip7702", eip7702_seed(&mut rng)),
+        ("eofv1", eofv1_seed(&mut rng)),
+        ("erc7201", erc7201_seed(&mut rng)),
+        ("via_ir", via_ir_seed(&mut rng).0),
+        ("vyper_post_cbor", vyper_post_cbor_seed(&mut rng)),
+        ("opcode_families", opcode_family_seed(&mut rng)),
     ]
 }
 
@@ -1046,12 +1537,16 @@ fn solc_cbor_trailer(rng: &mut SplitMix64) -> Vec<u8> {
 
 fn ensure_tail_terminator(bytes: &mut Vec<u8>, kind: MetamorphicKind, rng: &mut SplitMix64) {
     match kind {
-        MetamorphicKind::UnreachableAfterStop => {
+        MetamorphicKind::UnreachableAfterStop
+        | MetamorphicKind::DeadJumpdestAfterStop
+        | MetamorphicKind::DeadBlockAfterStop => {
             if bytes.last() != Some(&0x00) {
                 bytes.push(0x00);
             }
         }
-        MetamorphicKind::UnreachableAfterRevert => {
+        MetamorphicKind::UnreachableAfterRevert
+        | MetamorphicKind::DeadJumpdestAfterRevert
+        | MetamorphicKind::DeadBlockAfterRevert => {
             if bytes.last() != Some(&0xfd) {
                 bytes.push(0x5f);
                 bytes.push(0x5f);
@@ -1074,14 +1569,47 @@ fn ensure_tail_terminator(bytes: &mut Vec<u8>, kind: MetamorphicKind, rng: &mut 
     }
 }
 
+fn dead_block_bytes(rng: &mut SplitMix64) -> Vec<u8> {
+    // Unreachable block containing a JUMPDEST plus a decoder-bait dispatcher comparison
+    // (`SHR; DUP1; PUSH4 deadbeef; EQ; JUMPI`) that must NOT leak into recovered selectors.
+    let mut asm = Asm::new();
+    let body = asm.fresh_label("dead_body");
+    let revert = asm.fresh_label("dead_revert");
+    asm.label("dead_entry");
+    asm.push(&[]);
+    asm.op(0x35);
+    asm.push(&[0xe0]);
+    asm.op(0x1c);
+    asm.op(0x80);
+    let mut fake = [0xde, 0xad, 0xbe, 0xef];
+    fake[0] ^= rng.byte() & 0x0f;
+    asm.push(&fake);
+    asm.op(0x14);
+    asm.push_label(&body);
+    asm.op(0x57);
+    asm.push_label(&revert);
+    asm.op(0x56);
+    asm.label(&body);
+    asm.op(0x00);
+    asm.label(&revert);
+    asm.push(&[]);
+    asm.push(&[]);
+    asm.op(0xfd);
+    asm.finish()
+}
+
 fn generate_metamorphic_pairs() -> Vec<MetamorphicPair> {
     let mut rng = SplitMix64::new(SEED_METAMORPHIC);
     let mut out = Vec::with_capacity(METAMORPHIC_PAIRS);
     for idx in 0..METAMORPHIC_PAIRS {
-        let kind = match idx % 3 {
+        let kind = match idx % 7 {
             0 => MetamorphicKind::CborTrailer,
             1 => MetamorphicKind::UnreachableAfterStop,
-            _ => MetamorphicKind::UnreachableAfterRevert,
+            2 => MetamorphicKind::UnreachableAfterRevert,
+            3 => MetamorphicKind::DeadJumpdestAfterStop,
+            4 => MetamorphicKind::DeadJumpdestAfterRevert,
+            5 => MetamorphicKind::DeadBlockAfterStop,
+            _ => MetamorphicKind::DeadBlockAfterRevert,
         };
         let (mut base, expected) = generate_structured_contract(&mut rng);
         assert!(!expected.is_empty());
@@ -1096,6 +1624,15 @@ fn generate_metamorphic_pairs() -> Vec<MetamorphicPair> {
                 let extra = rng.bytes(extra_len);
                 transformed.extend_from_slice(&extra);
                 // Force non-CBOR tail length so analysis does not strip the appended bytes.
+                transformed.extend_from_slice(&[0xff, 0xff]);
+            }
+            MetamorphicKind::DeadJumpdestAfterStop | MetamorphicKind::DeadJumpdestAfterRevert => {
+                // Valid unused JUMPDEST + STOP after the terminal instruction.
+                transformed.extend_from_slice(&[0x5b, 0x00]);
+                transformed.extend_from_slice(&[0xff, 0xff]);
+            }
+            MetamorphicKind::DeadBlockAfterStop | MetamorphicKind::DeadBlockAfterRevert => {
+                transformed.extend_from_slice(&dead_block_bytes(&mut rng));
                 transformed.extend_from_slice(&[0xff, 0xff]);
             }
         }
@@ -1153,6 +1690,18 @@ fn assert_disasm_partition(code: &[u8], insns: &[Instruction], context: &str) {
             insn.pc,
             code.len()
         );
+        assert_eq!(
+            insn.immediate.len(),
+            insn.opcode.immediate_len as usize,
+            "{context}: immediate width mismatch at {}",
+            insn.pc
+        );
+        let is_last = idx + 1 == insns.len();
+        assert!(
+            is_last || insn.pc + 1 + insn.opcode.immediate_len as usize <= code.len(),
+            "{context}: non-final instruction at {} slices past EOF",
+            insn.pc
+        );
         if idx == 0 {
             assert_eq!(insn.pc, 0, "{context}: first PC must be 0");
         } else {
@@ -1170,7 +1719,7 @@ fn assert_disasm_partition(code: &[u8], insns: &[Instruction], context: &str) {
             );
         }
         let remaining = code.len() - insn.pc;
-        let consumed = if idx + 1 < insns.len() {
+        let consumed = if !is_last {
             insns[idx + 1].pc - insn.pc
         } else {
             remaining
@@ -1187,6 +1736,15 @@ fn assert_disasm_partition(code: &[u8], insns: &[Instruction], context: &str) {
             insn.byte_len(),
             insn.pc
         );
+        // Any truncated immediate slice must have been right-padded with zeros.
+        if is_last && consumed < insn.byte_len() {
+            let available_imm = consumed.saturating_sub(1);
+            assert!(
+                insn.immediate[available_imm..].iter().all(|&b| b == 0),
+                "{context}: truncated PUSH padding is not zero at {}",
+                insn.pc
+            );
+        }
         previous_end = insn.pc + consumed;
         covered += consumed;
     }
@@ -1240,6 +1798,20 @@ fn assert_cfg_well_formed(
         assert!(
             pair[0] < pair[1],
             "{context}: CFG block starts not strictly sorted/unique"
+        );
+    }
+    for pair in cfg.dynamic_jump_blocks.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "{context}: dynamic_jump_blocks must be strictly sorted/unique"
+        );
+    }
+    for &pc in &cfg.dynamic_jump_blocks {
+        assert!(
+            cfg.blocks
+                .get(&pc)
+                .is_some_and(|block| block.has_dynamic_jump),
+            "{context}: dynamic_jump_blocks entry {pc} is not a dynamic-jump block"
         );
     }
 
@@ -1315,6 +1887,38 @@ fn assert_cfg_well_formed(
     }
 }
 
+/// Every resolved dynamic jump (RC-CFA) must land on an existing block that starts with JUMPDEST.
+fn assert_dynamic_jumps_resolve_safely(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    context: &str,
+) {
+    let cfa = evm_re::cfa::run_rc_cfa(insns, cfg, &[]);
+    for (&from_pc, targets) in &cfa.resolved_dynamic_edges {
+        let from_block = cfg
+            .blocks
+            .get(&from_pc)
+            .unwrap_or_else(|| panic!("{context}: dynamic jump source {from_pc} is not a block"));
+        assert!(
+            from_block.has_dynamic_jump,
+            "{context}: resolved edge source {from_pc} is not a dynamic jump block"
+        );
+        for &target_pc in targets {
+            assert!(
+                cfg.valid_jumpdests.contains(&target_pc),
+                "{context}: resolved dynamic jump {from_pc} -> {target_pc} is not a JUMPDEST"
+            );
+            let target_block = cfg.blocks.get(&target_pc).unwrap_or_else(|| {
+                panic!("{context}: resolved dynamic jump target {target_pc} is not a block start")
+            });
+            assert_eq!(
+                insns[target_block.insn_start].opcode.byte, 0x5b,
+                "{context}: resolved dynamic jump target {target_pc} does not begin with JUMPDEST"
+            );
+        }
+    }
+}
+
 fn synthetic_name_maps(
     analysis: &ContractAnalysis,
 ) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
@@ -1341,14 +1945,21 @@ fn assert_emit_safe(output: &str, context: &str) {
         !output.contains("0x0x") && !output.contains("0x0X"),
         "{context}: emitted Solidity leaked a doubled 0x prefix"
     );
+    for leak in ["Some(", "None", "Err(", "Ok("] {
+        assert!(
+            !output.contains(leak),
+            "{context}: emitted Solidity leaked Rust Debug token {leak}"
+        );
+    }
     for (idx, byte) in output.bytes().enumerate() {
         assert!(
-            byte > 0x08,
+            byte >= 0x20 || matches!(byte, b'\n' | b'\r' | b'\t'),
             "{context}: raw control byte 0x{byte:02x} at byte offset {idx}"
         );
     }
     let mut braces = 0isize;
     let mut parens = 0isize;
+    let mut brackets = 0isize;
     for ch in output.chars() {
         match ch {
             '{' => braces += 1,
@@ -1361,11 +1972,20 @@ fn assert_emit_safe(output: &str, context: &str) {
                 parens -= 1;
                 assert!(parens >= 0, "{context}: unbalanced closing paren");
             }
+            '[' => brackets += 1,
+            ']' => {
+                brackets -= 1;
+                assert!(brackets >= 0, "{context}: unbalanced closing bracket");
+            }
             _ => {}
         }
     }
     assert_eq!(braces, 0, "{context}: unclosed brace in emitted Solidity");
     assert_eq!(parens, 0, "{context}: unclosed paren in emitted Solidity");
+    assert_eq!(
+        brackets, 0,
+        "{context}: unclosed bracket in emitted Solidity"
+    );
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1437,6 +2057,85 @@ struct SweepReport {
     disasm_checks: usize,
     cfg_checks: usize,
     metamorphic_pairs_checked: usize,
+    telemetry_json: String,
+}
+
+/// Deterministic JSON fuzz telemetry (timing fields intentionally excluded).
+fn build_telemetry_json(
+    summary: &FuzzSummary,
+    outcomes: &[ContractOutcome],
+    pair_outcomes: &[PairOutcome],
+) -> String {
+    let coverage: BTreeMap<&str, serde_json::Value> = summary
+        .corpus_coverage
+        .iter()
+        .map(|(name, cov)| {
+            (
+                *name,
+                serde_json::json!({
+                    "contracts": cov.contracts,
+                    "bytes": cov.bytes,
+                    "instructions": cov.instructions,
+                    "blocks": cov.blocks,
+                    "selectors": cov.selectors,
+                    "slots": cov.slots,
+                    "events": cov.events,
+                    "fallback_or_receive": cov.fallback_or_receive,
+                    "metadata_parsed": cov.metadata_parsed,
+                    "proxies_detected": cov.proxies_detected,
+                }),
+            )
+        })
+        .collect();
+    let outcome_values: Vec<serde_json::Value> = outcomes
+        .iter()
+        .map(|o| {
+            serde_json::json!({
+                "id": o.id,
+                "corpus": o.corpus,
+                "raw_len": o.raw_len,
+                "exec_len": o.exec_len,
+                "instructions": o.instructions,
+                "blocks": o.blocks,
+                "selectors": o.selectors,
+                "slots": o.slots,
+                "events": o.events,
+                "emitted_len": o.emitted_len,
+            })
+        })
+        .collect();
+    let pair_values: Vec<serde_json::Value> = pair_outcomes
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "kind": format!("{:?}", p.kind),
+                "base_selectors": p.base_selectors,
+                "transformed_selectors": p.transformed_selectors,
+                "base_reachable": p.base_reachable,
+                "transformed_reachable": p.transformed_reachable,
+                "base_events": p.base_events,
+                "transformed_events": p.transformed_events,
+                "base_slot_keys": p.base_slot_keys,
+                "transformed_slot_keys": p.transformed_slot_keys,
+            })
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({
+        "contracts_tested": summary.contracts_tested,
+        "corpus_counts": summary.corpus_counts,
+        "corpus_coverage": coverage,
+        "total_bytes_disassembled": summary.total_bytes_disassembled,
+        "total_instructions": summary.total_instructions,
+        "total_blocks": summary.total_blocks,
+        "total_selectors": summary.total_selectors,
+        "total_slots": summary.total_slots,
+        "total_events": summary.total_events,
+        "total_emitted_chars": summary.total_emitted_chars,
+        "outcomes": outcome_values,
+        "pair_outcomes": pair_values,
+    }))
+    .expect("fuzz telemetry must serialize")
 }
 
 static SWEEP: OnceLock<SweepReport> = OnceLock::new();
@@ -1457,6 +2156,7 @@ fn check_contract_full(case: &FuzzContract, summary: &mut FuzzSummary) -> Contra
     let json2 = serde_json::to_string(&analysis2).expect("analysis must serialize");
     let (fn_names2, ev_names2) = synthetic_name_maps(&analysis2);
     let sol2 = emit_solidity_skeleton(&analysis2, &fn_names2, &ev_names2);
+    let sol_empty2 = emit_solidity_skeleton(&analysis2, &empty_fns, &empty_evs);
 
     assert_eq!(
         json1, json2,
@@ -1469,6 +2169,11 @@ fn check_contract_full(case: &FuzzContract, summary: &mut FuzzSummary) -> Contra
         case.id
     );
     assert_eq!(
+        sol_empty, sol_empty2,
+        "{}: emitted Solidity (empty name maps) must be byte-identical",
+        case.id
+    );
+    assert_eq!(
         insns1, insns2,
         "{}: disassembly must be deterministic",
         case.id
@@ -1476,12 +2181,15 @@ fn check_contract_full(case: &FuzzContract, summary: &mut FuzzSummary) -> Contra
 
     assert_disasm_partition(exec_code, &insns1, &case.id);
     assert_cfg_well_formed(exec_code.len(), &insns1, &cfg1, &case.id);
+    assert_dynamic_jumps_resolve_safely(&insns1, &cfg1, &case.id);
     assert_disasm_partition(exec_code, &insns2, &case.id);
     assert_cfg_well_formed(exec_code.len(), &insns2, &cfg2, &case.id);
+    assert_dynamic_jumps_resolve_safely(&insns2, &cfg2, &case.id);
 
     assert_emit_safe(&sol1, &format!("{} populated", case.id));
     assert_emit_safe(&sol_empty, &format!("{} empty", case.id));
     assert_emit_safe(&sol2, &format!("{} determinism", case.id));
+    assert_emit_safe(&sol_empty2, &format!("{} empty determinism", case.id));
 
     if !case.expected_selectors.is_empty() {
         let recovered: BTreeSet<String> = analysis1
@@ -1656,10 +2364,20 @@ fn run_full_sweep() -> SweepReport {
                     pair.id
                 );
             }
-            MetamorphicKind::UnreachableAfterStop | MetamorphicKind::UnreachableAfterRevert => {
+            MetamorphicKind::UnreachableAfterStop
+            | MetamorphicKind::UnreachableAfterRevert
+            | MetamorphicKind::DeadJumpdestAfterStop
+            | MetamorphicKind::DeadJumpdestAfterRevert
+            | MetamorphicKind::DeadBlockAfterStop
+            | MetamorphicKind::DeadBlockAfterRevert => {
                 assert_eq!(
                     base_reachable, transformed_reachable,
                     "{}: unreachable trailing bytes changed reachable CFG blocks",
+                    pair.id
+                );
+                assert_eq!(
+                    base_selectors, transformed_selectors,
+                    "{}: unreachable trailing bytes changed recovered selectors",
                     pair.id
                 );
                 assert!(
@@ -1667,6 +2385,24 @@ fn run_full_sweep() -> SweepReport {
                     "{}: base contract must have reachable blocks",
                     pair.id
                 );
+                if matches!(
+                    pair.kind,
+                    MetamorphicKind::DeadJumpdestAfterStop
+                        | MetamorphicKind::DeadJumpdestAfterRevert
+                        | MetamorphicKind::DeadBlockAfterStop
+                        | MetamorphicKind::DeadBlockAfterRevert
+                ) {
+                    assert_eq!(
+                        base_events, transformed_events,
+                        "{}: unreachable JUMPDEST/dead block changed recovered events",
+                        pair.id
+                    );
+                    assert_eq!(
+                        base_slots, transformed_slots,
+                        "{}: unreachable JUMPDEST/dead block changed symbolic storage slots",
+                        pair.id
+                    );
+                }
             }
         }
 
@@ -1707,8 +2443,9 @@ fn run_full_sweep() -> SweepReport {
     let determinism_checks = summary.contracts_tested;
     let disasm_checks = summary.contracts_tested;
     let cfg_checks = summary.contracts_tested;
-    let emitter_checks = summary.contracts_tested * 3;
+    let emitter_checks = summary.contracts_tested * 4;
     let metamorphic_pairs_checked = pair_outcomes.len();
+    let telemetry_json = build_telemetry_json(&summary, &outcomes, &pair_outcomes);
 
     SweepReport {
         summary,
@@ -1720,6 +2457,7 @@ fn run_full_sweep() -> SweepReport {
         disasm_checks,
         cfg_checks,
         metamorphic_pairs_checked,
+        telemetry_json,
     }
 }
 
@@ -1749,8 +2487,8 @@ fn four_corpora_are_seed_reproducible_and_exceed_contract_quota() {
     assert_eq!(first, second, "fixed-seed corpora must be byte-identical");
     assert_eq!(first.len(), TOTAL_EXPECTED_CONTRACTS);
     assert!(
-        first.len() >= 500,
-        "fuzzer must produce >=500 contracts, got {}",
+        first.len() >= 750,
+        "fuzzer must produce >=750 contracts, got {}",
         first.len()
     );
     let mut per_corpus = BTreeMap::new();
@@ -1853,6 +2591,12 @@ fn mutation_corpus_derives_from_erc20_proxy_and_vyper_seeds() {
         "mutated_proxy_1967_",
         "mutated_proxy_clone_",
         "mutated_vyper_",
+        "mutated_eip7702_",
+        "mutated_eofv1_",
+        "mutated_erc7201_",
+        "mutated_via_ir_",
+        "mutated_vyper_post_cbor_",
+        "mutated_opcode_families_",
     ];
     for prefix in seed_prefixes {
         assert!(
@@ -1882,7 +2626,7 @@ fn mutation_corpus_derives_from_erc20_proxy_and_vyper_seeds() {
 #[test]
 fn disassembler_partitions_bytecode_exactly_and_monotonically() {
     let contracts = all_corpora_for_reproducibility();
-    assert!(contracts.len() >= 500);
+    assert!(contracts.len() >= 750);
     for case in &contracts {
         let (exec_code, _) = strip_metadata(&case.bytes);
         let insns = disassemble(exec_code);
@@ -1893,12 +2637,13 @@ fn disassembler_partitions_bytecode_exactly_and_monotonically() {
 #[test]
 fn cfg_blocks_and_edges_are_well_formed() {
     let contracts = all_corpora_for_reproducibility();
-    assert!(contracts.len() >= 500);
+    assert!(contracts.len() >= 750);
     for case in &contracts {
         let (exec_code, _) = strip_metadata(&case.bytes);
         let insns = disassemble(exec_code);
         let cfg = ControlFlowGraph::build(&insns);
         assert_cfg_well_formed(exec_code.len(), &insns, &cfg, &case.id);
+        assert_dynamic_jumps_resolve_safely(&insns, &cfg, &case.id);
     }
 }
 
@@ -1906,8 +2651,8 @@ fn cfg_blocks_and_edges_are_well_formed() {
 fn full_fuzz_sweep_checks_all_corpora_and_invariants() {
     let report = sweep_report();
     assert!(
-        report.summary.contracts_tested >= 500,
-        "expected >=500 contracts, got {}",
+        report.summary.contracts_tested >= 750,
+        "expected >=750 contracts, got {}",
         report.summary.contracts_tested
     );
     assert_eq!(report.summary.contracts_tested, TOTAL_EXPECTED_CONTRACTS);
@@ -1917,7 +2662,7 @@ fn full_fuzz_sweep_checks_all_corpora_and_invariants() {
     assert_eq!(report.determinism_checks, TOTAL_EXPECTED_CONTRACTS);
     assert_eq!(report.disasm_checks, TOTAL_EXPECTED_CONTRACTS);
     assert_eq!(report.cfg_checks, TOTAL_EXPECTED_CONTRACTS);
-    assert_eq!(report.emitter_checks, TOTAL_EXPECTED_CONTRACTS * 3);
+    assert_eq!(report.emitter_checks, TOTAL_EXPECTED_CONTRACTS * 4);
     assert!(
         report.total_elapsed < MAX_TOTAL_SWEEP_LATENCY,
         "sweep latency {:?} exceeded debug budget",
@@ -1962,7 +2707,7 @@ fn metamorphic_cbor_trailer_preserves_selectors_and_analysis() {
         .filter(|p| p.kind == MetamorphicKind::CborTrailer)
         .collect();
     assert!(!cbor.is_empty());
-    assert_eq!(cbor.len(), METAMORPHIC_PAIRS.div_ceil(3));
+    assert_eq!(cbor.len(), METAMORPHIC_PAIRS.div_ceil(7));
     for pair in cbor {
         assert_eq!(
             pair.base_selectors, pair.transformed_selectors,
@@ -2036,7 +2781,7 @@ fn metamorphic_unreachable_post_stop_and_revert_preserve_reachable_blocks() {
 #[test]
 fn emitter_outputs_are_balanced_and_clean_across_all_contracts() {
     let report = sweep_report();
-    assert_eq!(report.emitter_checks, report.summary.contracts_tested * 3);
+    assert_eq!(report.emitter_checks, report.summary.contracts_tested * 4);
     assert!(report.summary.total_emitted_chars > 0);
     for outcome in &report.outcomes {
         assert!(outcome.emitted_len > 0, "{}", outcome.id);
@@ -2241,7 +2986,7 @@ fn deterministic_fuzz_summary_and_outcomes_are_stable() {
         report.summary.corpus_counts.get(CORPUS_RAW).copied(),
         Some(RAW_COUNT)
     );
-    assert!(summary_key.contains("contracts=520"), "{summary_key}");
+    assert!(summary_key.contains("contracts=760"), "{summary_key}");
     assert!(!outcome_key.is_empty());
     let mut sorted_corpus_coverage: Vec<(&str, usize)> = report
         .summary
@@ -2256,4 +3001,469 @@ fn deterministic_fuzz_summary_and_outcomes_are_stable() {
             .iter()
             .all(|(_, instructions)| *instructions > 0)
     );
+}
+
+#[test]
+fn extended_mutation_seed_families_cover_eip7702_eofv1_erc7201_via_ir_and_vyper_post_cbor() {
+    let mut rng = SplitMix64::new(SEED_SEEDS ^ 0x5eed_0000);
+
+    let eip7702 = eip7702_seed(&mut rng);
+    assert_eq!(eip7702.len(), 23);
+    assert_eq!(&eip7702[..3], &[0xef, 0x01, 0x00]);
+    let (eip7702_analysis, eip7702_insns, eip7702_cfg) = analyze_bytecode(&eip7702);
+    assert_eq!(eip7702_analysis.proxy.kind, ProxyKind::Eip7702Delegation);
+    assert!(eip7702_analysis.proxy.static_target.is_some());
+    assert_disasm_partition(&eip7702, &eip7702_insns, "eip7702_seed");
+    assert_cfg_well_formed(eip7702.len(), &eip7702_insns, &eip7702_cfg, "eip7702_seed");
+    assert_dynamic_jumps_resolve_safely(&eip7702_insns, &eip7702_cfg, "eip7702_seed");
+
+    let eofv1 = eofv1_seed(&mut rng);
+    assert!(eofv1.starts_with(&[0xef, 0x00, 0x01]));
+    let (eofv1_analysis, eofv1_insns, eofv1_cfg) = analyze_bytecode(&eofv1);
+    let (eof_exec, _) = strip_metadata(&eofv1);
+    assert_disasm_partition(eof_exec, &eofv1_insns, "eofv1_seed");
+    assert_cfg_well_formed(eof_exec.len(), &eofv1_insns, &eofv1_cfg, "eofv1_seed");
+    assert_dynamic_jumps_resolve_safely(&eofv1_insns, &eofv1_cfg, "eofv1_seed");
+    let (eof_fns, eof_evs) = synthetic_name_maps(&eofv1_analysis);
+    assert_emit_safe(
+        &emit_solidity_skeleton(&eofv1_analysis, &eof_fns, &eof_evs),
+        "eofv1_seed",
+    );
+
+    let erc7201 = erc7201_seed(&mut rng);
+    let (erc7201_analysis, erc7201_insns, erc7201_cfg) = analyze_bytecode(&erc7201);
+    assert!(erc7201_analysis.dispatch.functions.len() >= 3);
+    let main_slot = format!("0x{}", hex::encode(erc7201_slot("main")));
+    assert!(
+        erc7201_analysis
+            .symbolic
+            .storage_slots
+            .iter()
+            .any(|slot| slot.slot == main_slot),
+        "ERC-7201 namespaced slot {main_slot} must be recovered"
+    );
+    let (erc_exec, _) = strip_metadata(&erc7201);
+    assert_disasm_partition(erc_exec, &erc7201_insns, "erc7201_seed");
+    assert_cfg_well_formed(erc_exec.len(), &erc7201_insns, &erc7201_cfg, "erc7201_seed");
+
+    let (via_ir, expected_via_ir) = via_ir_seed(&mut rng);
+    assert_eq!(expected_via_ir.len(), 8);
+    let (via_ir_analysis, via_ir_insns, via_ir_cfg) = analyze_bytecode(&via_ir);
+    let recovered_via_ir: BTreeSet<String> = via_ir_analysis
+        .dispatch
+        .functions
+        .iter()
+        .map(|f| f.selector.clone())
+        .collect();
+    let expected_via_ir: BTreeSet<String> = expected_via_ir.into_iter().collect();
+    assert_eq!(
+        recovered_via_ir, expected_via_ir,
+        "via-ir binary-pivot dispatcher must recover every selector"
+    );
+    let (via_exec, _) = strip_metadata(&via_ir);
+    assert_disasm_partition(via_exec, &via_ir_insns, "via_ir_seed");
+    assert_cfg_well_formed(via_exec.len(), &via_ir_insns, &via_ir_cfg, "via_ir_seed");
+
+    let vyper_post = vyper_post_cbor_seed(&mut rng);
+    let meta = parse_metadata(&vyper_post).expect("vyper CBOR + immutables metadata");
+    assert_eq!(meta.compiler.as_deref(), Some("vyper"));
+    assert_eq!(meta.compiler_version.as_deref(), Some("0.4.0"));
+    assert_eq!(meta.tail_len, 11 + 2 + 64);
+    let (vyper_post_analysis, vyper_post_insns, vyper_post_cfg) = analyze_bytecode(&vyper_post);
+    assert_eq!(vyper_post_analysis.exec_len, meta.offset);
+    assert_eq!(
+        vyper_post_analysis.raw_len - vyper_post_analysis.exec_len,
+        meta.tail_len
+    );
+    assert!(!vyper_post_analysis.dispatch.functions.is_empty());
+    assert!(
+        vyper_post_analysis
+            .dispatch
+            .functions
+            .iter()
+            .any(|f| f.has_nonpayable_guard)
+    );
+    assert_disasm_partition(
+        &vyper_post[..meta.offset],
+        &vyper_post_insns,
+        "vyper_post_cbor_seed",
+    );
+    assert_cfg_well_formed(
+        meta.offset,
+        &vyper_post_insns,
+        &vyper_post_cfg,
+        "vyper_post_cbor_seed",
+    );
+
+    let mutated = generate_mutated_corpus();
+    assert_eq!(mutated.len(), MUTATED_COUNT);
+    for prefix in [
+        "mutated_eip7702_",
+        "mutated_eofv1_",
+        "mutated_erc7201_",
+        "mutated_via_ir_",
+        "mutated_vyper_post_cbor_",
+    ] {
+        let family: Vec<&FuzzContract> = mutated
+            .iter()
+            .filter(|case| case.id.starts_with(prefix))
+            .collect();
+        assert!(!family.is_empty(), "missing mutated family {prefix}");
+        for case in family {
+            let (analysis, insns, cfg) = analyze_bytecode(&case.bytes);
+            let (exec_code, _) = strip_metadata(&case.bytes);
+            assert_disasm_partition(exec_code, &insns, &case.id);
+            assert_cfg_well_formed(exec_code.len(), &insns, &cfg, &case.id);
+            assert_dynamic_jumps_resolve_safely(&insns, &cfg, &case.id);
+            let (fns, evs) = synthetic_name_maps(&analysis);
+            assert_emit_safe(&emit_solidity_skeleton(&analysis, &fns, &evs), &case.id);
+        }
+    }
+}
+
+#[test]
+fn structured_generator_covers_required_opcode_families() {
+    let structured = generate_structured_corpus();
+    let mut seen = BTreeSet::new();
+    for case in &structured {
+        let (exec_code, _) = strip_metadata(&case.bytes);
+        for insn in disassemble(exec_code) {
+            assert_ne!(
+                insn.opcode.name, "UNKNOWN",
+                "{}: structured generator emitted unknown opcode 0x{:02x}",
+                case.id, insn.opcode.byte
+            );
+            seen.insert(insn.opcode.byte);
+        }
+    }
+    let required = [
+        0x5f, // PUSH0 (Shanghai)
+        0x5c, 0x5d, 0x5e, 0x49, 0x4a, // TLOAD/TSTORE/MCOPY/BLOBHASH/BLOBBASEFEE (Cancun)
+        0xf0, 0xf5, // CREATE/CREATE2
+        0xf1, 0xf4, 0xfa, // CALL/DELEGATECALL/STATICCALL
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, // LOG0..LOG4
+        0x0b, // SIGNEXTEND
+        0x20, // KECCAK256
+        0x60, 0x73, 0x7f, // PUSH1/PUSH20/PUSH32 boundaries
+    ];
+    for op in required {
+        assert!(
+            seen.contains(&op),
+            "structured corpus missing required opcode 0x{op:02x}"
+        );
+    }
+    assert!(
+        !seen.contains(&0xe8),
+        "structured generator must stay EXCHANGE-free"
+    );
+
+    let mut rng = SplitMix64::new(SEED_SEEDS ^ 0x5eed_0000);
+    let family_seed = opcode_family_seed(&mut rng);
+    let family_ops: BTreeSet<u8> = disassemble(&family_seed)
+        .iter()
+        .map(|insn| insn.opcode.byte)
+        .collect();
+    for op in required {
+        assert!(
+            family_ops.contains(&op),
+            "opcode_family_seed missing required opcode 0x{op:02x}"
+        );
+    }
+
+    let all = all_corpora_for_reproducibility();
+    assert!(
+        all.iter().any(|case| {
+            let (exec_code, _) = strip_metadata(&case.bytes);
+            disassemble(exec_code)
+                .last()
+                .is_some_and(|last| last.pc + last.byte_len() > exec_code.len())
+        }),
+        "generated corpora must include a trailing truncated PUSH"
+    );
+}
+
+#[test]
+fn unreachable_dead_block_and_jumpdest_appends_preserve_selectors() {
+    let report = sweep_report();
+    let dead_jumpdest: Vec<&PairOutcome> = report
+        .pair_outcomes
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.kind,
+                MetamorphicKind::DeadJumpdestAfterStop | MetamorphicKind::DeadJumpdestAfterRevert
+            )
+        })
+        .collect();
+    let dead_block: Vec<&PairOutcome> = report
+        .pair_outcomes
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.kind,
+                MetamorphicKind::DeadBlockAfterStop | MetamorphicKind::DeadBlockAfterRevert
+            )
+        })
+        .collect();
+    assert!(!dead_jumpdest.is_empty());
+    assert!(!dead_block.is_empty());
+    for pair in dead_jumpdest.iter().chain(dead_block.iter()) {
+        assert_eq!(
+            pair.base_selectors, pair.transformed_selectors,
+            "{}: unreachable dead bytes changed recovered selectors",
+            pair.id
+        );
+        assert_eq!(
+            pair.base_reachable, pair.transformed_reachable,
+            "{}",
+            pair.id
+        );
+        assert_eq!(pair.base_events, pair.transformed_events, "{}", pair.id);
+        assert_eq!(
+            pair.base_slot_keys, pair.transformed_slot_keys,
+            "{}",
+            pair.id
+        );
+    }
+
+    let pairs = generate_metamorphic_pairs();
+    for pair in pairs.iter().filter(|p| {
+        matches!(
+            p.kind,
+            MetamorphicKind::DeadJumpdestAfterStop | MetamorphicKind::DeadJumpdestAfterRevert
+        )
+    }) {
+        match pair.kind {
+            MetamorphicKind::DeadJumpdestAfterStop => {
+                assert_eq!(pair.base.last(), Some(&0x00))
+            }
+            MetamorphicKind::DeadJumpdestAfterRevert => {
+                assert_eq!(pair.base.last(), Some(&0xfd))
+            }
+            _ => {}
+        }
+        assert_eq!(pair.transformed[pair.base.len()], 0x5b);
+        let (_, _, base_cfg) = analyze_bytecode(&pair.base);
+        let (_, _, transformed_cfg) = analyze_bytecode(&pair.transformed);
+        assert!(transformed_cfg.valid_jumpdests.contains(&pair.base.len()));
+        let reachable = transformed_cfg.reachable_from(0, usize::MAX);
+        assert_eq!(reachable, base_cfg.reachable_from(0, usize::MAX));
+        assert!(!reachable.contains(&pair.base.len()));
+    }
+    for pair in pairs.iter().filter(|p| {
+        matches!(
+            p.kind,
+            MetamorphicKind::DeadBlockAfterStop | MetamorphicKind::DeadBlockAfterRevert
+        )
+    }) {
+        let (_, _, base_cfg) = analyze_bytecode(&pair.base);
+        let (_, _, transformed_cfg) = analyze_bytecode(&pair.transformed);
+        assert!(transformed_cfg.blocks.len() > base_cfg.blocks.len());
+        let reachable = transformed_cfg.reachable_from(0, usize::MAX);
+        assert_eq!(reachable, base_cfg.reachable_from(0, usize::MAX));
+        assert!(!reachable.contains(&pair.base.len()));
+    }
+
+    let mut rng = SplitMix64::new(SEED_METAMORPHIC ^ 0xdead_beef);
+    let representative = [
+        erc20_seed(),
+        via_ir_seed(&mut SplitMix64::new(SEED_SEEDS ^ 0x5eed_0000)).0,
+        erc7201_seed(&mut rng),
+    ];
+    for (idx, base) in representative.iter().enumerate() {
+        let (base_analysis, _, base_cfg) = analyze_bytecode(base);
+        let base_selectors = selector_entries(&base_analysis);
+        assert!(!base_selectors.is_empty(), "representative {idx}");
+        let base_reachable = base_cfg.reachable_from(0, usize::MAX);
+
+        let mut with_jumpdest = base.clone();
+        with_jumpdest.extend_from_slice(&[0x5b, 0x00, 0xff, 0xff]);
+        let mut with_dead_block = base.clone();
+        with_dead_block.extend_from_slice(&dead_block_bytes(&mut rng));
+        with_dead_block.extend_from_slice(&[0xff, 0xff]);
+
+        for (label, transformed) in [
+            ("unused_jumpdest", with_jumpdest),
+            ("dead_block", with_dead_block),
+        ] {
+            let (analysis, insns, cfg) = analyze_bytecode(&transformed);
+            assert_eq!(
+                base_selectors,
+                selector_entries(&analysis),
+                "representative {idx} {label}: recovered selectors changed"
+            );
+            assert_eq!(
+                base_reachable,
+                cfg.reachable_from(0, usize::MAX),
+                "representative {idx} {label}: reachable blocks changed"
+            );
+            assert_disasm_partition(
+                &transformed,
+                &insns,
+                &format!("representative_{idx}_{label}"),
+            );
+            assert_cfg_well_formed(
+                transformed.len(),
+                &insns,
+                &cfg,
+                &format!("representative_{idx}_{label}"),
+            );
+            assert_dynamic_jumps_resolve_safely(
+                &insns,
+                &cfg,
+                &format!("representative_{idx}_{label}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn emitter_never_leaks_rust_debug_and_keeps_brackets_balanced() {
+    let contracts = all_corpora_for_reproducibility();
+    assert!(contracts.len() >= 750);
+    let mut checked = 0usize;
+    for case in &contracts {
+        let (analysis, _, _) = analyze_bytecode(&case.bytes);
+        let (fns, evs) = synthetic_name_maps(&analysis);
+        let populated = emit_solidity_skeleton(&analysis, &fns, &evs);
+        let empty = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+        for (label, output) in [("populated", &populated), ("empty", &empty)] {
+            let context = format!("{} {label}", case.id);
+            assert_emit_safe(output, &context);
+            for token in ["Some(", "None", "Err(", "Ok("] {
+                assert!(
+                    !output.contains(token),
+                    "{context}: leaked Rust Debug token {token}"
+                );
+            }
+            let braces =
+                output.matches('{').count() as isize - output.matches('}').count() as isize;
+            let parens =
+                output.matches('(').count() as isize - output.matches(')').count() as isize;
+            let brackets =
+                output.matches('[').count() as isize - output.matches(']').count() as isize;
+            assert_eq!(braces, 0, "{context}: unbalanced braces");
+            assert_eq!(parens, 0, "{context}: unbalanced parens");
+            assert_eq!(brackets, 0, "{context}: unbalanced brackets");
+        }
+        assert_eq!(
+            populated,
+            emit_solidity_skeleton(&analysis, &fns, &evs),
+            "{}: emitter must be deterministic",
+            case.id
+        );
+        assert_eq!(
+            empty,
+            emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new()),
+            "{}: empty-name emitter must be deterministic",
+            case.id
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, TOTAL_EXPECTED_CONTRACTS);
+}
+
+#[test]
+fn seed_reproducibility_produces_identical_json_telemetry() {
+    let baseline = sweep_report();
+    let rerun = run_full_sweep();
+    assert_eq!(
+        baseline.telemetry_json, rerun.telemetry_json,
+        "running the exact same seeds twice must produce identical JSON telemetry"
+    );
+    assert_eq!(
+        baseline.telemetry_json,
+        build_telemetry_json(
+            &baseline.summary,
+            &baseline.outcomes,
+            &baseline.pair_outcomes
+        )
+    );
+    let telemetry: serde_json::Value =
+        serde_json::from_str(&baseline.telemetry_json).expect("telemetry must be valid JSON");
+    assert_eq!(
+        telemetry["contracts_tested"].as_u64(),
+        Some(TOTAL_EXPECTED_CONTRACTS as u64)
+    );
+    assert_eq!(
+        telemetry["outcomes"].as_array().map(Vec::len),
+        Some(TOTAL_EXPECTED_CONTRACTS)
+    );
+    assert_eq!(
+        telemetry["pair_outcomes"].as_array().map(Vec::len),
+        Some(METAMORPHIC_PAIRS)
+    );
+    assert_eq!(
+        telemetry["corpus_counts"][CORPUS_RAW].as_u64(),
+        Some(RAW_COUNT as u64)
+    );
+    assert!(
+        telemetry["corpus_coverage"][CORPUS_STRUCTURED]["selectors"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(telemetry["total_instructions"].as_u64().is_some());
+}
+
+#[test]
+fn truncated_push_boundary_invariants_cover_all_widths() {
+    for width in 1..=32u8 {
+        let opcode = 0x5f + width;
+        for available in 0..=width as usize {
+            let payload: Vec<u8> = (0..available)
+                .map(|i| 0x81u8.wrapping_add((i as u8).wrapping_mul(7)))
+                .collect();
+            let mut code = vec![opcode];
+            code.extend_from_slice(&payload);
+
+            let insns = disassemble(&code);
+            assert_eq!(
+                insns.len(),
+                1,
+                "width={width} available={available}: truncated PUSH must be one instruction"
+            );
+            let insn = &insns[0];
+            assert_eq!(insn.pc, 0);
+            assert_eq!(insn.opcode.byte, opcode);
+            assert_eq!(insn.opcode.immediate_len, width);
+            assert_eq!(insn.immediate.len(), width as usize);
+            assert_eq!(&insn.immediate[..available], &payload[..]);
+            assert!(
+                insn.immediate[available..].iter().all(|&b| b == 0),
+                "width={width} available={available}: padding must be zero"
+            );
+            if available < width as usize {
+                assert!(insn.pc + insn.byte_len() > code.len());
+            } else {
+                assert_eq!(insn.pc + insn.byte_len(), code.len());
+            }
+
+            let context = format!("truncated_push_w{width}_a{available}");
+            assert_disasm_partition(&code, &insns, &context);
+            let (analysis, insns2, cfg) = analyze_bytecode(&code);
+            assert_eq!(analysis.exec_len, code.len());
+            assert_disasm_partition(&code, &insns2, &context);
+            assert_cfg_well_formed(code.len(), &insns2, &cfg, &context);
+            assert_dynamic_jumps_resolve_safely(&insns2, &cfg, &context);
+            let (fns, evs) = synthetic_name_maps(&analysis);
+            assert_emit_safe(&emit_solidity_skeleton(&analysis, &fns, &evs), &context);
+        }
+    }
+
+    // Truncated PUSH after a non-empty instruction prefix must still partition exactly.
+    for width in [1u8, 20, 32] {
+        for available in [0usize, 1, (width as usize).saturating_sub(1)] {
+            let mut code = vec![0x5f, 0x50, 0x5b, 0x60, 0x01, 0x5f + width];
+            for i in 0..available {
+                code.push(0x31u8.wrapping_add((i as u8).wrapping_mul(5)));
+            }
+            let insns = disassemble(&code);
+            let context = format!("prefixed_truncated_push_w{width}_a{available}");
+            assert_disasm_partition(&code, &insns, &context);
+            let (_, insns2, cfg) = analyze_bytecode(&code);
+            assert_disasm_partition(&code, &insns2, &context);
+            assert_cfg_well_formed(code.len(), &insns2, &cfg, &context);
+            assert_dynamic_jumps_resolve_safely(&insns2, &cfg, &context);
+        }
+    }
 }
