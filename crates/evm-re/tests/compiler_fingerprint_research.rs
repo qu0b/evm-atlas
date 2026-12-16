@@ -154,6 +154,9 @@ fn fingerprint(raw: &[u8]) -> FingerprintReport {
 }
 
 fn round_confidence(value: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
     ((value.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0
 }
 
@@ -173,19 +176,133 @@ fn fork_tag(fork: EvmFork) -> &'static str {
 
 fn opcode_fork(byte: u8) -> Option<EvmFork> {
     match byte {
-        // Byzantium: REVERT, STATICCALL, RETURNDATASIZE, RETURNDATACOPY
+        // Byzantium: REVERT, STATICCALL, RETURNDATASIZE, RETURNDATACOPY.
+        // (Precompiles 0x05..=0x08 are handled by `precompile_fork`.)
         0xfd | 0xfa | 0x3d | 0x3e => Some(EvmFork::Byzantium),
         // Constantinople: SHL, SHR, SAR, CREATE2, EXTCODEHASH
         0x1b | 0x1c | 0x1d | 0xf5 | 0x3f => Some(EvmFork::Constantinople),
-        // Istanbul: CHAINID, SELFBALANCE
+        // Istanbul: CHAINID, SELFBALANCE (blake2f 0x09 via `precompile_fork`)
         0x46 | 0x47 => Some(EvmFork::Istanbul),
         // London: BASEFEE
         0x48 => Some(EvmFork::London),
         // Shanghai: PUSH0
         0x5f => Some(EvmFork::Shanghai),
         // Cancun: TLOAD, TSTORE, MCOPY, BLOBHASH, BLOBBASEFEE
+        // (KZG point-evaluation precompile 0x0a via `precompile_fork`)
         0x5c | 0x5d | 0x5e | 0x49 | 0x4a => Some(EvmFork::Cancun),
+        // Note: 0x44 (PREVRANDAO) was DIFFICULTY before the Merge, so it is
+        // intentionally not a minimum-fork witness (stays Homestead).
         _ => None,
+    }
+}
+
+/// Map a constant CALL-family target address to the fork that introduced that
+/// precompile. Low addresses 0x01..=0x04 existed since Frontier/Homestead.
+fn precompile_fork(address: u64) -> Option<EvmFork> {
+    match address {
+        // Byzantium: modexp (0x05), alt_bn128 add/mul/pairing (0x06..=0x08)
+        0x05..=0x08 => Some(EvmFork::Byzantium),
+        // Istanbul: blake2f (EIP-152)
+        0x09 => Some(EvmFork::Istanbul),
+        // Cancun: KZG point-evaluation (EIP-4844)
+        0x0a => Some(EvmFork::Cancun),
+        // Pectra: BLS12-381 precompiles (EIP-2537)
+        0x0b..=0x11 => Some(EvmFork::Pectra),
+        _ => None,
+    }
+}
+
+fn precompile_label(address: u64) -> &'static str {
+    match address {
+        0x05..=0x08 => "byzantium precompile",
+        0x09 => "blake2f precompile",
+        0x0a => "kzg point-evaluation precompile",
+        0x0b..=0x11 => "BLS12-381 precompile",
+        _ => "precompile",
+    }
+}
+
+/// Track constants on the per-block abstract stack and attribute a precompile
+/// witness only when the CALL-family address operand is a constant in range.
+/// This avoids false positives from arithmetic on `PUSH1 0x0b` etc.
+fn detect_precompile_call_witnesses(view: &CodeView, witnesses: &mut Vec<ForkWitness>) {
+    for &pc in &view.reachable_blocks {
+        let Some(block) = view.cfg.blocks.get(&pc) else {
+            continue;
+        };
+        let mut stack: Vec<AbsVal> = Vec::new();
+        for idx in block.insn_start..block.insn_end {
+            let Some(insn) = view.insns.get(idx) else {
+                continue;
+            };
+            let byte = insn.opcode.byte;
+            if byte == 0x5f {
+                stack.push(AbsVal::Const(0));
+                continue;
+            }
+            if insn.opcode.is_push() {
+                stack.push(match insn.imm_as_u64() {
+                    Some(v) => AbsVal::Const(v),
+                    None => AbsVal::Unknown,
+                });
+                continue;
+            }
+            if insn.opcode.is_dup() {
+                let depth = usize::from(byte - 0x7f);
+                let val = if stack.len() >= depth {
+                    stack[stack.len() - depth]
+                } else {
+                    AbsVal::Unknown
+                };
+                stack.push(val);
+                continue;
+            }
+            if insn.opcode.is_swap() {
+                let depth = usize::from(byte - 0x8f);
+                if stack.len() > depth {
+                    let top = stack.len() - 1;
+                    stack.swap(top, top - depth);
+                }
+                continue;
+            }
+            if matches!(byte, 0xf1 | 0xf2 | 0xf4 | 0xfa) {
+                // CALL/CALLCODE/DELEGATECALL/STATICCALL all take gas as top of
+                // stack and the target address immediately below it. For tiny
+                // malformed snippets with underflowed stacks, fall back to a
+                // single pushed constant so `PUSH1 addr CALL` is still caught.
+                // Only the entry block has a provably empty initial stack, so
+                // restrict the underflow fallback to pc 0 to avoid treating a
+                // lone pushed gas constant as the target in jumped-to blocks.
+                let address_val = if stack.len() >= 2 {
+                    stack[stack.len() - 2]
+                } else if stack.len() == 1 && block.start_pc == 0 {
+                    stack[0]
+                } else {
+                    AbsVal::Unknown
+                };
+                if let AbsVal::Const(address) = address_val
+                    && let Some(fork) = precompile_fork(address)
+                {
+                    witnesses.push(ForkWitness {
+                        fork,
+                        pc: insn.pc,
+                        opcode: insn.opcode.name.to_string(),
+                        detail: format!(
+                            "{} 0x{address:02x} call via {}",
+                            precompile_label(address),
+                            insn.opcode.name
+                        ),
+                    });
+                }
+            }
+            let info = decode_opcode(byte);
+            for _ in 0..info.inputs {
+                pop_abs(&mut stack);
+            }
+            for _ in 0..info.outputs {
+                stack.push(AbsVal::Unknown);
+            }
+        }
     }
 }
 
@@ -202,12 +319,14 @@ fn detect_fork_witnesses(raw: &[u8], view: &CodeView) -> Vec<ForkWitness> {
             opcode: "0xef".to_string(),
             detail: "EOF container magic 0xef0001".to_string(),
         });
-    } else if raw.starts_with(&[0xef, 0x01, 0x00]) {
+    } else if raw.len() == 23 && raw.starts_with(&[0xef, 0x01, 0x00]) {
+        // EIP-7702 delegation designator is exactly 23 bytes:
+        // 0xef0100 followed by a 20-byte delegate address.
         witnesses.push(ForkWitness {
             fork: EvmFork::Pectra,
             pc: 0,
             opcode: "0xef".to_string(),
-            detail: "EIP-7702 delegation designator 0xef0100".to_string(),
+            detail: "EIP-7702 delegation designator 0xef0100 (23 bytes)".to_string(),
         });
     }
 
@@ -226,46 +345,11 @@ fn detect_fork_witnesses(raw: &[u8], view: &CodeView) -> Vec<ForkWitness> {
         }
     }
 
-    // BLS12-381 precompile addresses 0x0b..=0x11 are only meaningful as EIP-2537
-    // precompile calls once Pectra activates. Require a reachable constant push
-    // of the address feeding a nearby CALL-family opcode.
-    for (pos, &idx) in view.reachable_indices.iter().enumerate() {
-        let Some(insn) = view.insns.get(idx) else {
-            continue;
-        };
-        if !matches!(insn.opcode.byte, 0x60 | 0x61) {
-            continue;
-        }
-        let Some(address) = insn.imm_as_u64() else {
-            continue;
-        };
-        if !(0x0b..=0x11).contains(&address) {
-            continue;
-        }
-        for &next_idx in view.reachable_indices.iter().skip(pos + 1).take(8) {
-            let Some(next) = view.insns.get(next_idx) else {
-                continue;
-            };
-            if matches!(next.opcode.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa) {
-                witnesses.push(ForkWitness {
-                    fork: EvmFork::Pectra,
-                    pc: next.pc,
-                    opcode: next.opcode.name.to_string(),
-                    detail: format!(
-                        "BLS12-381 precompile 0x{address:02x} call (pushed at pc {})",
-                        insn.pc
-                    ),
-                });
-                break;
-            }
-            if next.opcode.is_terminator
-                || matches!(next.opcode.byte, 0x56 | 0x57 | 0x5b)
-                || opcode_fork(next.opcode.byte).is_some_and(|f| f >= EvmFork::Pectra)
-            {
-                break;
-            }
-        }
-    }
+    // Constant CALL-family targets in precompile ranges imply the fork that
+    // introduced that precompile (Byzantium 0x05..=0x08, Istanbul 0x09,
+    // Cancun 0x0a, Pectra BLS12-381 0x0b..=0x11). Stack simulation ensures
+    // arithmetic over a pushed constant is not mistaken for a precompile call.
+    detect_precompile_call_witnesses(view, &mut witnesses);
 
     // Keep one deterministic representative witness per (fork, opcode, detail)
     // feature so adversarial bytecode cannot produce unbounded report growth.
@@ -395,10 +479,18 @@ impl CompilerSignals {
         let insns = &view.insns;
         let n = reachable.len();
 
+        // Solidity's free-memory pointer lives at 0x40. Post-0.4.22 emits
+        // PUSH1 0x80 PUSH1 0x40 MSTORE; pre-0.4.22 emitted PUSH1 0x60 ...;
+        // PUSH0-based prologues may emit PUSH0 DUP1 PUSH1 0x40 MSTORE.
         let allocator_0x40 = reachable.windows(3).any(|w| {
-            is_push_imm(&insns[w[0]], 0x80)
+            (is_push_imm(&insns[w[0]], 0x80) || is_push_imm(&insns[w[0]], 0x60))
                 && is_push_imm(&insns[w[1]], 0x40)
                 && insns[w[2]].opcode.byte == 0x52
+        }) || reachable.windows(4).any(|w| {
+            insns[w[0]].opcode.byte == 0x5f
+                && insns[w[1]].opcode.byte == 0x80
+                && is_push_imm(&insns[w[2]], 0x40)
+                && insns[w[3]].opcode.byte == 0x52
         });
 
         let panic_selector = view
@@ -1023,6 +1115,59 @@ fn solidity_08_legacy_code() -> Vec<u8> {
     a.finish()
 }
 
+fn solidity_08_push0_stripped_code(allocator: &[u8]) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.raw(allocator);
+    a.op(0x5f);
+    a.op(0x35); // PUSH0 CALLDATALOAD
+    a.push1(0xe0);
+    a.op(0x1c); // SHR 224 selector extraction
+    a.push4(0x4e48_7b71); // Panic(uint256)
+    a.op(0x00);
+    a.finish()
+}
+
+fn solidity_pre08_0x60_allocator_code() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push1(0x60);
+    a.push1(0x40);
+    a.op(0x52); // legacy MSTORE(0x40, 0x60) free-memory pointer
+    a.push1(0x00);
+    a.op(0x35); // CALLDATALOAD
+    a.op(0x7c); // PUSH29
+    a.raw(&[0x01]);
+    a.raw(&[0x00; 28]);
+    a.op(0x04); // DIV by 2^224 selector extraction
+    a.op(0xfe); // INVALID without Panic selector
+    a.finish()
+}
+
+fn vyper_04_push0_tload_code() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.op(0x5f);
+    a.op(0x35); // PUSH0 CALLDATALOAD
+    a.push1(0xe0);
+    a.op(0x1c); // singular selector extraction, no 0x40 allocator
+    a.op(0x33); // CALLER
+    a.push1(0xa0);
+    a.op(0x1c); // SHR(160) address clamp
+    // Reversed mapping layout: keccak256(slot at 0x00, key at 0x20).
+    a.push1(0x01);
+    a.op(0x5f);
+    a.op(0x52); // MSTORE(0x00, slot=1) using PUSH0 for the offset
+    a.push1(0x04);
+    a.op(0x35); // CALLDATALOAD key (unknown)
+    a.push1(0x20);
+    a.op(0x52); // MSTORE(0x20, key)
+    a.push1(0x40);
+    a.op(0x5f);
+    a.op(0x20); // KECCAK256
+    a.op(0x5f);
+    a.op(0x5c); // PUSH0; TLOAD (Cancun transient storage)
+    a.op(0x00);
+    a.finish()
+}
+
 fn solidity_08_via_ir_code() -> Vec<u8> {
     let mut a = Asm::new();
     a.push1(0x80);
@@ -1308,8 +1453,8 @@ fn fork_pectra_eip7702_and_bls_precompiles() {
             .any(|w| w.opcode == "STATICCALL")
     );
 
-    for non_bls in [0x0a_u8, 0x12] {
-        let report = fingerprint(&[0x60, non_bls, 0xf1, 0x00]);
+    for non_precompile in [0x00_u8, 0x01, 0x04, 0x12, 0xff] {
+        let report = fingerprint(&[0x60, non_precompile, 0xf1, 0x00]);
         assert_eq!(report.min_fork, EvmFork::Homestead);
         assert!(report.fork_witnesses.is_empty());
     }
@@ -1749,4 +1894,314 @@ fn fingerprint_report_json_is_deterministic() {
     assert!(parsed["min_fork"].is_string());
     assert!(parsed["fork_witnesses"].is_array());
     assert!(parsed["confidence"].is_number());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: red-team audit regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fork_precompile_calls_and_arithmetic_non_inflation() {
+    // Precompile call boundaries by fork: Byzantium 0x05..=0x08,
+    // Istanbul 0x09, Cancun 0x0a (KZG), Pectra 0x0b..=0x11 (BLS12-381).
+    let cases: &[(u8, EvmFork)] = &[
+        (0x05, EvmFork::Byzantium),
+        (0x06, EvmFork::Byzantium),
+        (0x07, EvmFork::Byzantium),
+        (0x08, EvmFork::Byzantium),
+        (0x09, EvmFork::Istanbul),
+        (0x0a, EvmFork::Cancun),
+        (0x0b, EvmFork::Pectra),
+        (0x0c, EvmFork::Pectra),
+        (0x0d, EvmFork::Pectra),
+        (0x0e, EvmFork::Pectra),
+        (0x0f, EvmFork::Pectra),
+        (0x10, EvmFork::Pectra),
+        (0x11, EvmFork::Pectra),
+    ];
+    for &(address, expected) in cases {
+        let report = fingerprint(&[0x60, address, 0xfa, 0x00]);
+        assert_eq!(report.min_fork, expected, "STATICCALL 0x{address:02x}");
+        let witness = report
+            .fork_witnesses
+            .iter()
+            .find(|w| w.fork == expected && w.opcode == "STATICCALL")
+            .expect("precompile witness");
+        assert_eq!(witness.pc, 2);
+        assert!(witness.detail.contains(&format!("0x{address:02x}")));
+    }
+
+    // STATICCALL(0x0a) specifically witnesses KZG Cancun.
+    let kzg = fingerprint(&[0x60, 0x0a, 0xfa, 0x00]);
+    assert_eq!(kzg.min_fork, EvmFork::Cancun);
+    assert!(
+        kzg.fork_witnesses
+            .iter()
+            .any(|w| w.fork == EvmFork::Cancun && w.opcode == "STATICCALL")
+    );
+
+    // A fully-formed 7-argument BLS call where 0x0b is the address operand.
+    let full_call = [
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x0b, 0x60, 0x00, 0xf1,
+        0x00,
+    ];
+    assert_eq!(fingerprint(&full_call).min_fork, EvmFork::Pectra);
+
+    // Arithmetic over a constant precompile-shaped value must not inflate fork.
+    // CALL is Homestead; STATICCALL itself is Byzantium, so use that as its
+    // non-precompile baseline (never Istanbul/Cancun/Pectra).
+    let arithmetic_cases: &[(&[u8], EvmFork)] = &[
+        (
+            &[0x60, 0x0b, 0x60, 0x02, 0x01, 0xf1, 0x00],
+            EvmFork::Homestead,
+        ), // 0x0b+2 CALL
+        (
+            &[0x60, 0x0b, 0x60, 0x02, 0x03, 0xfa, 0x00],
+            EvmFork::Byzantium,
+        ), // 0x0b-2 STATICCALL
+        (
+            &[0x60, 0x0b, 0x60, 0x02, 0x02, 0xf1, 0x00],
+            EvmFork::Homestead,
+        ), // 0x0b*2 CALL
+        (&[0x60, 0x0b, 0x15, 0xfa, 0x00], EvmFork::Byzantium), // ISZERO STATICCALL
+        (&[0x60, 0x0b, 0x50, 0xf1, 0x00], EvmFork::Homestead), // POP 0x0b CALL
+        (
+            &[0x60, 0x0a, 0x60, 0x02, 0x01, 0xf1, 0x00],
+            EvmFork::Homestead,
+        ), // 0x0a+2 CALL
+        (
+            &[0x60, 0x09, 0x60, 0x02, 0x01, 0xfa, 0x00],
+            EvmFork::Byzantium,
+        ), // 0x09+2 STATICCALL
+        (
+            &[0x60, 0x05, 0x60, 0x02, 0x01, 0xf1, 0x00],
+            EvmFork::Homestead,
+        ), // 0x05+2 CALL
+    ];
+    for &(code, expected) in arithmetic_cases {
+        let report = fingerprint(code);
+        assert_eq!(report.min_fork, expected, "arith code {code:02x?}");
+        assert!(
+            report
+                .fork_witnesses
+                .iter()
+                .all(|w| w.detail.contains("opcode 0x")),
+            "unexpected precompile witness for code {code:02x?}: {:?}",
+            report.fork_witnesses
+        );
+    }
+}
+
+#[test]
+fn solidity_08_push0_dispatcher_without_metadata() {
+    let prologues: &[&[u8]] = &[
+        &[0x5f, 0x80, 0x60, 0x40, 0x52], // PUSH0 DUP1 PUSH1 0x40 MSTORE
+        &[0x60, 0x80, 0x60, 0x40, 0x52], // PUSH1 0x80 PUSH1 0x40 MSTORE
+    ];
+    for prologue in prologues {
+        let code = solidity_08_push0_stripped_code(prologue);
+        assert!(evm_re::metadata::parse_metadata(&code).is_none());
+        let report = fingerprint(&code);
+        assert!(!report.metadata_present, "code {code:02x?}");
+        assert!(
+            matches!(
+                report.compiler_family,
+                CompilerFamily::Solidity08Legacy | CompilerFamily::Solidity08ViaIr
+            ),
+            "family {:?} for code {code:02x?}",
+            report.compiler_family
+        );
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|e| e == "selector_extract_shr_224")
+        );
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|e| e == "panic_selector_0x4e487b71")
+        );
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|e| e == "solidity_free_memory_pointer_0x40_0x80")
+        );
+    }
+}
+
+#[test]
+fn solidity_pre08_legacy_mstore_0x40_0x60_without_metadata() {
+    let code = solidity_pre08_0x60_allocator_code();
+    assert!(evm_re::metadata::parse_metadata(&code).is_none());
+    let report = fingerprint(&code);
+    assert!(!report.metadata_present);
+    assert_eq!(report.compiler_family, CompilerFamily::SolidityPre08);
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|e| e == "solidity_free_memory_pointer_0x40_0x80")
+    );
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|e| e == "selector_extract_div_224")
+    );
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|e| e == "invalid_without_panic_0xfe")
+    );
+    assert!(
+        !report
+            .evidence
+            .iter()
+            .any(|e| e == "no_solidity_free_memory_allocator")
+    );
+}
+
+#[test]
+fn vyper_04_push0_tload_is_not_misclassified_as_solidity() {
+    let code = vyper_04_push0_tload_code();
+    assert!(evm_re::metadata::parse_metadata(&code).is_none());
+    let report = fingerprint(&code);
+    assert!(!report.metadata_present);
+    assert_eq!(report.min_fork, EvmFork::Cancun);
+    assert_eq!(report.compiler_family, CompilerFamily::Vyper);
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|e| e == "vyper_shr_160_address_clamp")
+    );
+    assert!(
+        report
+            .evidence
+            .iter()
+            .any(|e| e == "vyper_reversed_mapping_keccak")
+    );
+    assert!(
+        !report
+            .evidence
+            .iter()
+            .any(|e| e == "solidity_free_memory_pointer_0x40_0x80")
+    );
+    assert!(
+        !report
+            .evidence
+            .iter()
+            .any(|e| e == "panic_selector_0x4e487b71")
+    );
+}
+
+#[test]
+fn malformed_eip7702_designator_lengths_and_bare_ef_are_safe() {
+    // Exact 23-byte EIP-7702 designator is Pectra.
+    let mut valid = vec![0xef, 0x01, 0x00];
+    valid.extend_from_slice(&[0x22; 20]);
+    assert_eq!(valid.len(), 23);
+    let report = fingerprint(&valid);
+    assert_eq!(report.min_fork, EvmFork::Pectra);
+    assert!(
+        report
+            .fork_witnesses
+            .iter()
+            .all(|w| w.fork == EvmFork::Pectra)
+    );
+
+    // 22-byte (truncated) and 24-byte (overlong) 0xef0100 are NOT EIP-7702.
+    let mut short = vec![0xef, 0x01, 0x00];
+    short.extend_from_slice(&[0x22; 19]);
+    assert_eq!(short.len(), 22);
+    let mut long = valid.clone();
+    long.push(0x5f); // trailing PUSH0 byte after the designator must stay unreachable
+    assert_eq!(long.len(), 24);
+
+    for malformed in [
+        vec![0xef],
+        vec![0xef, 0x00],
+        vec![0xef, 0x01],
+        short,
+        long,
+        vec![0xef, 0x01, 0x00],
+    ] {
+        let report = fingerprint(&malformed);
+        assert_ne!(report.min_fork, EvmFork::Pectra, "code {malformed:02x?}");
+        assert_ne!(report.min_fork, EvmFork::EofV1, "code {malformed:02x?}");
+        assert_eq!(report.min_fork, EvmFork::Homestead, "code {malformed:02x?}");
+        assert!(report.fork_witnesses.is_empty(), "code {malformed:02x?}");
+        assert!(report.confidence.is_finite());
+        assert!((0.0..=1.0).contains(&report.confidence));
+    }
+
+    // EOF magic 0xef0001 remains distinct from EIP-7702 0xef0100.
+    let eof = fingerprint(&[0xef, 0x00, 0x01]);
+    assert_eq!(eof.min_fork, EvmFork::EofV1);
+    assert!(
+        !eof.fork_witnesses
+            .iter()
+            .any(|w| w.detail.contains("EIP-7702"))
+    );
+}
+
+#[test]
+fn prevrandao_and_hidden_fork_bytes_do_not_inflate_min_fork() {
+    // 0x44 was DIFFICULTY pre-Merge; it must not force a post-Merge minimum.
+    let prevrandao = fingerprint(&[0x44, 0x00]);
+    assert_eq!(prevrandao.min_fork, EvmFork::Homestead);
+    assert!(prevrandao.fork_witnesses.is_empty());
+
+    // Hardfork opcodes hidden in PUSH32 immediate or post-STOP data.
+    let mut code = vec![0x7f];
+    code.extend_from_slice(&[0x5f; 32]);
+    code.push(0x00);
+    assert_eq!(fingerprint(&code).min_fork, EvmFork::Homestead);
+
+    let mut data_section = vec![0x60, 0x00, 0x50, 0x00]; // PUSH1 0x00; POP; STOP
+    data_section.extend_from_slice(&[0x5f, 0x5c, 0x5d, 0x5e, 0x48, 0x49, 0x4a]);
+    let report = fingerprint(&data_section);
+    assert_eq!(report.min_fork, EvmFork::Homestead);
+    assert!(report.fork_witnesses.is_empty());
+}
+
+#[test]
+fn confidence_bounds_and_deterministic_tie_breaking() {
+    let samples = [
+        Vec::new(),
+        vec![0xef],
+        solidity_pre08_code(),
+        solidity_08_legacy_code(),
+        solidity_08_via_ir_code(),
+        vyper_code(),
+        vyper_04_push0_tload_code(),
+        huff_or_raw_asm_code(),
+        eip1167_clone_code(),
+        optimized_code(),
+        unoptimized_code(),
+    ];
+    for code in &samples {
+        let first = fingerprint(code);
+        let second = fingerprint(code);
+        assert_eq!(first, second);
+        assert!(first.confidence.is_finite());
+        assert!((0.0..=1.0).contains(&first.confidence));
+        assert_eq!(
+            serde_json::to_string(&first).expect("serialize"),
+            serde_json::to_string(&second).expect("serialize")
+        );
+    }
+
+    // Allocator-only prologue creates an exact score tie between Pre08 and
+    // 08Legacy; fixed family order makes the lowest index win deterministically.
+    let tie_code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let tie = fingerprint(&tie_code);
+    assert_eq!(tie.compiler_family, CompilerFamily::SolidityPre08);
+    assert_eq!(tie, fingerprint(&tie_code));
+    assert!(tie.confidence.is_finite());
+    assert!((0.0..=1.0).contains(&tie.confidence));
 }
