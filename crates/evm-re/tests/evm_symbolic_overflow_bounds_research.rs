@@ -419,6 +419,63 @@ fn shift_to_u32(v: U256) -> Option<u32> {
     }
 }
 
+fn interval_div(a: Interval, b: Interval) -> Interval {
+    if let Some(d) = const_divisor(b) {
+        if d.is_zero() {
+            Interval::constant(U256::ZERO)
+        } else {
+            Interval {
+                lo: a.lo.checked_div(d),
+                hi: a.hi.checked_div(d),
+            }
+        }
+    } else {
+        Interval::FULL
+    }
+}
+
+fn interval_mod(a: Interval, b: Interval) -> Interval {
+    if let Some(m) = const_divisor(b) {
+        if m.is_zero() {
+            Interval::constant(U256::ZERO)
+        } else {
+            Interval::bounded_hi(a.hi.min(m.saturating_sub_one()))
+        }
+    } else {
+        Interval::FULL
+    }
+}
+
+fn interval_shr(shift: Interval, value: Interval) -> Interval {
+    if let Some(k) = const_divisor(shift) {
+        if k.is_zero() {
+            value
+        } else if k >= U256::from_u64(256) {
+            Interval::constant(U256::ZERO)
+        } else {
+            let k32 = shift_to_u32(k).unwrap();
+            Interval {
+                lo: value.lo.shr(k32),
+                hi: value.hi.shr(k32),
+            }
+        }
+    } else {
+        Interval::bounded_hi(value.hi)
+    }
+}
+
+fn interval_and(a: Interval, b: Interval) -> Interval {
+    if a.is_constant() && b.is_constant() {
+        Interval::constant(a.lo.bit_and(b.lo))
+    } else if a.is_constant() {
+        Interval::bounded_hi(b.hi.min(a.lo))
+    } else if b.is_constant() {
+        Interval::bounded_hi(a.hi.min(b.lo))
+    } else {
+        Interval::bounded_hi(a.hi.min(b.hi))
+    }
+}
+
 fn width_mask_width(mask: U256) -> Option<u32> {
     [8u32, 16, 32, 64, 96, 128, 160]
         .into_iter()
@@ -881,6 +938,18 @@ fn widen_state(previous: &State, joined: &State) -> State {
             }
         }
     }
+    for (offset, cur) in out.mem.iter_mut() {
+        if let Some(prev) = previous.mem.get(offset)
+            && prev.interval != cur.interval
+        {
+            if cur.interval.lo < prev.interval.lo {
+                cur.interval.lo = U256::ZERO;
+            }
+            if cur.interval.hi > prev.interval.hi {
+                cur.interval.hi = U256::MAX;
+            }
+        }
+    }
     out.canonicalize();
     out
 }
@@ -925,7 +994,7 @@ fn operands_match(a: &Operand, b: &Operand) -> bool {
     a.id == b.id || (a.interval.is_constant() && a.interval == b.interval)
 }
 
-fn apply_branch(mut state: State, cond: &Val, truth: bool, local_arith: &[ArithEvent]) -> State {
+fn apply_branch(mut state: State, cond: &Val, truth: bool) -> State {
     let mut constraints = Vec::new();
     if let Some(pred) = &cond.pred {
         constraints_from_bool(pred, truth, &mut constraints);
@@ -952,7 +1021,7 @@ fn apply_branch(mut state: State, cond: &Val, truth: bool, local_arith: &[ArithE
         }
     }
     for c in &constraints {
-        apply_constraint(&mut state, c, local_arith);
+        apply_constraint(&mut state, c);
         if !state.feasible {
             break;
         }
@@ -960,7 +1029,7 @@ fn apply_branch(mut state: State, cond: &Val, truth: bool, local_arith: &[ArithE
     state
 }
 
-fn apply_constraint(state: &mut State, c: &Constraint, local_arith: &[ArithEvent]) {
+fn apply_constraint(state: &mut State, c: &Constraint) {
     if !state.feasible {
         return;
     }
@@ -1105,12 +1174,6 @@ fn apply_constraint(state: &mut State, c: &Constraint, local_arith: &[ArithEvent
         {
             state.guarded_ops.insert(*pc);
         }
-        // Guard after a SUB: local_arith records the concrete operand ids.
-        for ev in local_arith {
-            if matches!(ev.kind, ArithKind::Sub) && ev.lhs_id == hi_op.id && ev.rhs_id == lo_op.id {
-                state.guarded_ops.insert(ev.pc);
-            }
-        }
     }
 
     // Solidity 0.8 multiplication check: DIV(prod, a) == b.
@@ -1119,9 +1182,8 @@ fn apply_constraint(state: &mut State, c: &Constraint, local_arith: &[ArithEvent
         check_mul_guard_pair(state, &c.rhs, &c.lhs);
     }
 
-    // Downcast guard recorded as an upper bound on the source value. The
-    // interval refinement above already handles guards preceding the AND.
-    let _ = local_arith;
+    // Downcast guards are recorded through the refined intervals and
+    // upper_bounds map; no extra post-operation guard state is needed here.
 }
 
 fn check_mul_guard_pair(state: &mut State, div_side: &Operand, other: &Operand) {
@@ -1184,8 +1246,6 @@ struct ArithEvent {
     pc: usize,
     kind: ArithKind,
     opcode: &'static str,
-    lhs_id: u64,
-    rhs_id: u64,
     lhs_interval: Interval,
     rhs_interval: Interval,
     result_interval: Interval,
@@ -1277,6 +1337,16 @@ impl U256AddExt for U256 {
     }
 }
 
+fn saturating_add_small(a: U256, b: u64) -> U256 {
+    a.checked_add_u256(U256::from_u64(b)).unwrap_or(U256::MAX)
+}
+
+fn ranges_overlap(a: U256, a_len: u64, b: U256, b_len: u64) -> bool {
+    let a_end = saturating_add_small(a, a_len.saturating_sub(1));
+    let b_end = saturating_add_small(b, b_len.saturating_sub(1));
+    a <= b_end && b <= a_end
+}
+
 fn run_block(
     insns: &[Instruction],
     block_pc: usize,
@@ -1366,8 +1436,6 @@ fn run_block(
                     pc,
                     kind,
                     opcode: kind.opcode_name(),
-                    lhs_id: a.id,
-                    rhs_id: c.id,
                     lhs_interval: a.interval,
                     rhs_interval: c.interval,
                     result_interval: res_interval,
@@ -1379,18 +1447,7 @@ fn run_block(
             0x04 => {
                 // DIV(a, b) = top a / second b
                 let (a, c) = state.pop_two();
-                let interval = if let Some(d) = const_divisor(c.interval) {
-                    if d.is_zero() {
-                        Interval::constant(U256::ZERO)
-                    } else {
-                        Interval {
-                            lo: a.interval.lo.checked_div(d),
-                            hi: a.interval.hi.checked_div(d),
-                        }
-                    }
-                } else {
-                    Interval::FULL
-                };
+                let interval = interval_div(a.interval, c.interval);
                 let lhs_origin = match &a.origin {
                     Origin::Mul { .. } => Some(Box::new(a.origin.clone())),
                     _ => None,
@@ -1408,16 +1465,7 @@ fn run_block(
             0x06 => {
                 // MOD(a, b)
                 let (a, c) = state.pop_two();
-                let interval = if let Some(m) = const_divisor(c.interval) {
-                    if m.is_zero() {
-                        Interval::constant(U256::ZERO)
-                    } else {
-                        let max_mod = m.saturating_sub_one();
-                        Interval::bounded_hi(a.interval.hi.min(max_mod))
-                    }
-                } else {
-                    Interval::FULL
-                };
+                let interval = interval_mod(a.interval, c.interval);
                 let result = state.fresh(interval, None, Origin::None);
                 state.stack.push(result);
             }
@@ -1436,21 +1484,7 @@ fn run_block(
                 // SHR(shift, value)
                 let (shift, value) = state.pop_two();
                 let shift_const = const_divisor(shift.interval);
-                let interval = if let Some(k) = shift_const {
-                    if k.is_zero() {
-                        value.interval
-                    } else if k >= U256::from_u64(256) {
-                        Interval::constant(U256::ZERO)
-                    } else {
-                        let k32 = shift_to_u32(k).unwrap();
-                        Interval {
-                            lo: value.interval.lo.shr(k32),
-                            hi: value.interval.hi.shr(k32),
-                        }
-                    }
-                } else {
-                    Interval::bounded_hi(value.interval.hi)
-                };
+                let interval = interval_shr(shift.interval, value.interval);
                 let origin = Origin::Shr {
                     pc,
                     shift: shift_const,
@@ -1540,15 +1574,7 @@ fn run_block(
                 } else {
                     (None, a.clone())
                 };
-                let interval = if let Some(m) = mask {
-                    if a.interval.is_constant() && c.interval.is_constant() {
-                        Interval::constant(a.interval.lo.bit_and(c.interval.lo))
-                    } else {
-                        Interval::bounded_hi(src.interval.hi.min(m))
-                    }
-                } else {
-                    Interval::bounded_hi(a.interval.hi.min(c.interval.hi))
-                };
+                let interval = interval_and(a.interval, c.interval);
                 let origin = if let Some(m) = mask {
                     if let Some(width) = width_mask_width(m) {
                         let narrowed = src.interval.hi > m;
@@ -1633,19 +1659,32 @@ fn run_block(
                 state.stack.push(val);
             }
             0x52 => {
-                // MSTORE(offset, value)
+                // MSTORE(offset, value) writes a full 32-byte word.
                 let off = state.pop();
                 let val = state.pop();
                 if off.interval.is_constant() {
-                    state.mem.insert(off.interval.lo, val);
+                    let offv = off.interval.lo;
+                    state
+                        .mem
+                        .retain(|key, _| !ranges_overlap(*key, 32, offv, 32));
+                    state.mem.insert(offv, val);
+                } else {
+                    // Unknown destination may clobber any previously cached word.
+                    state.mem.clear();
                 }
             }
             0x53 => {
-                // MSTORE8(offset, value)
+                // MSTORE8(offset, value) only writes one byte and invalidates
+                // every cached full-word entry whose range overlaps it.
                 let off = state.pop();
-                let val = state.pop();
+                let _ = state.pop();
                 if off.interval.is_constant() {
-                    state.mem.insert(off.interval.lo, val);
+                    let offv = off.interval.lo;
+                    state
+                        .mem
+                        .retain(|key, _| !ranges_overlap(*key, 32, offv, 1));
+                } else {
+                    state.mem.clear();
                 }
             }
             0x55 => {
@@ -1663,6 +1702,19 @@ fn run_block(
                 if audit {
                     record_downcast_sink(&state, &value, "TSTORE", &mut events);
                 }
+            }
+            0x37 | 0x39 | 0x3c | 0x3e | 0x5e => {
+                // CALLDATACOPY / CODECOPY / EXTCODECOPY / RETURNDATACOPY / MCOPY:
+                // destination may be unknown, so invalidate all cached memory.
+                let inputs = insn.opcode.inputs as usize;
+                for _ in 0..inputs {
+                    state.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    let v = state.unknown();
+                    state.stack.push(v);
+                }
+                state.mem.clear();
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
                 // CALL-like: check all consumed arguments as potential sinks.
@@ -1682,6 +1734,8 @@ fn run_block(
                         record_downcast_sink(&state, arg, sink, &mut events);
                     }
                 }
+                // The output buffer may overwrite any cached memory word.
+                state.mem.clear();
                 let result = state.fresh(
                     Interval {
                         lo: U256::ZERO,
@@ -1759,8 +1813,8 @@ fn run_block(
     let mut edges = Vec::new();
     if saw_jumpi {
         let cond = jumpi_cond.unwrap_or_else(|| state.unknown());
-        let true_state = apply_branch(state.clone(), &cond, true, &events.arith);
-        let false_state = apply_branch(state.clone(), &cond, false, &events.arith);
+        let true_state = apply_branch(state.clone(), &cond, true);
+        let false_state = apply_branch(state.clone(), &cond, false);
         for edge in &block_ref.edges {
             match edge.kind {
                 EdgeKind::ConditionalJumpTrue if true_state.feasible => {
@@ -1869,7 +1923,21 @@ fn compute_block_states(insns: &[Instruction], cfg: &ControlFlowGraph) -> BTreeM
                 joined.canonicalize();
                 if joined != old {
                     *v += 1;
-                    if *v <= 256 {
+                    if *v > 256 {
+                        // Convergence cap reached: fall back to a maximally
+                        // conservative state instead of silently dropping the
+                        // wider incoming state.
+                        let mut top = State::empty();
+                        for _ in 0..joined.stack.len() {
+                            let v = top.unknown();
+                            top.stack.push(v);
+                        }
+                        top.canonicalize();
+                        if top != old {
+                            in_states.insert(edge.target_pc, top);
+                            work.push_back(edge.target_pc);
+                        }
+                    } else {
                         in_states.insert(edge.target_pc, joined);
                         work.push_back(edge.target_pc);
                     }
@@ -2384,7 +2452,7 @@ fn branch_refinement_boundary_lt_vs_gt_false() {
         rhs: snapshot_operand(&y_val, true),
     };
     let cond = st.fresh(Interval::bounded_hi(U256::ONE), Some(pred), Origin::None);
-    let refined = apply_branch(st.clone(), &cond, true, &[]);
+    let refined = apply_branch(st.clone(), &cond, true);
     assert!(refined.feasible);
     assert_eq!(refined.stack[0].interval.hi, U256::MAX.saturating_sub_one());
     // ADD x + 1 is now overflow-free.
@@ -2398,7 +2466,7 @@ fn branch_refinement_boundary_lt_vs_gt_false() {
         rhs: snapshot_operand(&y_val, true),
     };
     let cond_gt = st.fresh(Interval::bounded_hi(U256::ONE), Some(pred_gt), Origin::None);
-    let refined_false = apply_branch(st, &cond_gt, false, &[]);
+    let refined_false = apply_branch(st, &cond_gt, false);
     assert!(refined_false.feasible);
     assert_eq!(refined_false.stack[0].interval.hi, U256::MAX);
     let (_, safe) = interval_add(
@@ -2868,5 +2936,554 @@ fn adversarial_24kib_latency_is_bounded() {
         report.findings.is_empty(),
         "findings: {:?}",
         report.findings
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Red-team adversarial soundness regressions
+// ---------------------------------------------------------------------------
+
+fn assert_interval_contains(name: &str, iv: Interval, value: U256) {
+    assert!(
+        iv.lo <= value && value <= iv.hi,
+        "{name}: concrete {} outside [{}, {}]",
+        value.hex(),
+        iv.lo.hex(),
+        iv.hi.hex()
+    );
+}
+
+struct DeterministicRng(u64);
+
+impl DeterministicRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn u256(&mut self) -> U256 {
+        match self.next() % 8 {
+            0 => U256::ZERO,
+            1 => U256::ONE,
+            2 => U256::MAX,
+            3 => U256::MAX.saturating_sub_one(),
+            4 => U256::mask_bits((self.next() % 257) as u32),
+            5 => {
+                let bits = 1 + (self.next() % 255) as u32;
+                U256::mask_bits(bits)
+            }
+            _ => U256([self.next(), self.next(), self.next(), self.next()]),
+        }
+    }
+
+    fn interval(&mut self) -> Interval {
+        let a = self.u256();
+        let b = self.u256();
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        match self.next() % 4 {
+            0 => Interval::constant(lo),
+            1 => Interval::bounded_hi(hi),
+            _ => Interval { lo, hi },
+        }
+    }
+
+    fn sample(&mut self, iv: Interval) -> U256 {
+        match self.next() % 5 {
+            0 => iv.lo,
+            1 => iv.hi,
+            _ => {
+                let v = self.u256();
+                if v < iv.lo {
+                    iv.lo
+                } else if v > iv.hi {
+                    iv.hi
+                } else {
+                    v
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_256_mul_square_2_128_overflows_but_2_128_minus_one_is_safe() {
+    let two128 = U256::ONE.shl_exact(128).unwrap();
+    let (_, safe) = interval_mul(Interval::constant(two128), Interval::constant(two128));
+    assert!(!safe);
+    assert!(U256::mul_overflows(two128, two128));
+
+    let mut a = Asm::new();
+    a.push_u256(two128);
+    a.dup(1);
+    a.op(0x02); // MUL(2^128, 2^128)
+    a.op(0x00);
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedOverflowableAddOrMul
+    );
+
+    let m128 = U256::mask_bits(128);
+    let (prod, safe) = interval_mul(Interval::bounded_hi(m128), Interval::bounded_hi(m128));
+    assert!(safe);
+    assert!(!U256::mul_overflows(m128, m128));
+    assert_eq!(prod.hi, m128.wrapping_mul(m128));
+
+    let mut b = Asm::new();
+    b.push_u256(m128);
+    b.dup(1);
+    b.op(0x02); // MUL(2^128-1, 2^128-1)
+    b.op(0x00);
+    let report = analyze_integer_bounds(&b.finish());
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        1
+    );
+}
+
+#[test]
+fn shl_shr_256_and_div_mod_zero_return_zero_without_panic() {
+    assert_eq!(
+        interval_shl(U256::from_u64(256), Interval::FULL),
+        Interval::constant(U256::ZERO)
+    );
+    assert_eq!(
+        interval_shr(Interval::constant(U256::from_u64(256)), Interval::FULL),
+        Interval::constant(U256::ZERO)
+    );
+    assert_eq!(
+        interval_div(Interval::FULL, Interval::constant(U256::ZERO)),
+        Interval::constant(U256::ZERO)
+    );
+    assert_eq!(
+        interval_mod(Interval::FULL, Interval::constant(U256::ZERO)),
+        Interval::constant(U256::ZERO)
+    );
+
+    for opcode in [0x04u8, 0x06, 0x1b, 0x1c] {
+        let mut a = Asm::new();
+        a.load_calldata(4);
+        a.push_u256(U256::from_u64(256));
+        a.op(opcode);
+        a.op(0x00);
+        let report = analyze_integer_bounds(&a.finish());
+        assert!(report.findings.is_empty(), "opcode {opcode:#x}: {report:?}");
+    }
+
+    let mut div_by_zero = Asm::new();
+    div_by_zero.push_u64(0); // divisor (second stack item)
+    div_by_zero.load_calldata(4); // dividend (top stack item)
+    div_by_zero.op(0x04);
+    div_by_zero.op(0x00);
+    let report = analyze_integer_bounds(&div_by_zero.finish());
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn add_u256_max_zero_safe_and_add_u256_max_one_overflows() {
+    let mut safe = Asm::new();
+    safe.push_u256(U256::MAX);
+    safe.push_u64(0);
+    safe.op(0x01);
+    safe.op(0x00);
+    let report = analyze_integer_bounds(&safe.finish());
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        1
+    );
+
+    let mut overflow = Asm::new();
+    overflow.push_u256(U256::MAX);
+    overflow.push_u64(1);
+    overflow.op(0x01);
+    overflow.op(0x00);
+    let report = analyze_integer_bounds(&overflow.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedOverflowableAddOrMul
+    );
+}
+
+#[test]
+fn lt_iszero_jumpi_body_branch_still_flags_increment() {
+    let mut a = Asm::new();
+    a.load_calldata(0); // i
+    a.dup(1); // i, i
+    a.load_calldata(32); // i, i, len
+    a.swap(1); // i, len, i (top i, second len)
+    a.op(0x10); // LT(i, len)
+    a.op(0x15); // ISZERO => i >= len
+    a.jumpi_to("body");
+    a.op(0x00); // exit STOP
+    a.label("body");
+    a.op(0x5b);
+    a.push_u64(1);
+    a.op(0x01); // ADD(i, 1) with i still unbounded above
+    a.op(0x00);
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedOverflowableAddOrMul
+    );
+}
+
+#[test]
+fn reversed_lt_b_a_guard_before_sub_still_flags_underflow() {
+    let mut a = Asm::new();
+    a.load_calldata(32); // b
+    a.load_calldata(0); // b, a
+    a.dup(1); // b, a, a
+    a.dup(3); // b, a, a, b
+    a.op(0x10); // LT(b, a): wrong order for guarding SUB(a, b)
+    a.jumpi_to("revert");
+    a.op(0x03); // SUB(a, b)
+    a.op(0x00);
+    a.emit_revert_block("revert");
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.underflowable_sub, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedUnderflowableSub
+    );
+}
+
+#[test]
+fn inverted_add_overflow_guard_gt_sum_a_still_flags() {
+    let mut a = Asm::new();
+    a.load_calldata(0); // a
+    a.dup(1); // a, a
+    a.load_calldata(32); // a, a, b
+    a.op(0x01); // a, sum
+    a.op(0x11); // GT(sum, a)
+    a.jumpi_to("revert");
+    a.op(0x00);
+    a.emit_revert_block("revert");
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedOverflowableAddOrMul
+    );
+}
+
+#[test]
+fn non_dominating_lt_guard_after_sub_still_flags() {
+    let mut a = Asm::new();
+    a.load_calldata(32); // b
+    a.load_calldata(0); // b, a
+    a.dup(2); // b, a, b
+    a.dup(2); // b, a, b, a
+    a.op(0x03); // SUB(a, b)
+    a.op(0x50); // POP result
+    a.op(0x10); // LT(a, b) AFTER the subtraction
+    a.jumpi_to("revert");
+    a.op(0x00);
+    a.emit_revert_block("revert");
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.underflowable_sub, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedUnderflowableSub
+    );
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        0
+    );
+}
+
+#[test]
+fn unconstrained_loop_widening_flags_unbounded_increment() {
+    let mut a = Asm::new();
+    a.push_u64(0); // i = 0
+    a.label("loop");
+    a.op(0x5b); // JUMPDEST
+    a.push_u64(1);
+    a.op(0x01); // ADD(i, 1)
+    a.dup(1); // keep loop value
+    a.jumpi_to("loop");
+    a.op(0x00); // false-branch exit
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UncheckedOverflowableAddOrMul
+    );
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        0
+    );
+}
+
+#[test]
+fn shr240_and_u16_and_byte_u8_are_already_narrowed() {
+    let mut shr = Asm::new();
+    shr.load_calldata(4);
+    shr.push_u64(240);
+    shr.op(0x1c); // SHR(240, x) is already in [0, 0xffff]
+    shr.push_u256(U256::from_u64(0xffff));
+    shr.op(0x16);
+    shr.store_top_to_slot0();
+    shr.op(0x00);
+    let report = analyze_integer_bounds(&shr.finish());
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+
+    let mut byte = Asm::new();
+    byte.load_calldata(4);
+    byte.push_u64(0);
+    byte.op(0x1a); // BYTE is already in [0, 0xff]
+    byte.push_u64(0xff);
+    byte.op(0x16);
+    byte.store_top_to_slot0();
+    byte.op(0x00);
+    let report = analyze_integer_bounds(&byte.finish());
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn u64_mask_downcast_and_inverted_safecast_guard_flag() {
+    let mut unguarded = Asm::new();
+    unguarded.load_calldata(4);
+    unguarded.push_u256(U256::mask_bits(64));
+    unguarded.op(0x16);
+    unguarded.store_top_to_slot0();
+    unguarded.op(0x00);
+    let report = analyze_integer_bounds(&unguarded.finish());
+    assert_eq!(report.summary.unsafe_downcast, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UnsafeSilentNarrowingDowncast
+    );
+
+    let mut inverted = Asm::new();
+    inverted.load_calldata(4); // x
+    inverted.dup(1); // x, x
+    inverted.push_u256(U256::mask_bits(64)); // x, x, mask
+    inverted.swap(1); // x, mask, x
+    inverted.op(0x10); // LT(x, mask): inverted / non-strict guard
+    inverted.jumpi_to("revert");
+    inverted.push_u256(U256::mask_bits(64));
+    inverted.op(0x16);
+    inverted.store_top_to_slot0();
+    inverted.op(0x00);
+    inverted.emit_revert_block("revert");
+    let report = analyze_integer_bounds(&inverted.finish());
+    assert_eq!(report.summary.unsafe_downcast, 1);
+    assert_eq!(
+        report.findings[0].classification,
+        Classification::UnsafeSilentNarrowingDowncast
+    );
+}
+
+#[test]
+fn overlapping_and_partial_memory_stores_invalidate_cached_words() {
+    let mut a = Asm::new();
+    a.push_u256(U256::MAX);
+    a.push_u64(0);
+    a.op(0x52); // MSTORE(0, MAX)
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0x53); // MSTORE8(0, 0): overwrites byte 0 of the cached word
+    a.push_u64(0);
+    a.op(0x51); // MLOAD(0) must no longer be the stale MAX word
+    a.push_u256(U256::MAX);
+    a.op(0x01); // ADD(mload0, MAX): cannot be certified safe
+    a.op(0x00);
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        0,
+        "report: {report:?}"
+    );
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+}
+
+#[test]
+fn unknown_memory_writes_invalidate_cached_words() {
+    // Unknown-offset MSTORE clobbers memory 0.
+    let mut a = Asm::new();
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0x52); // MSTORE(0, 0)
+    a.push_u64(0);
+    a.load_calldata(4);
+    a.op(0x52); // MSTORE(unknown, 0)
+    a.push_u64(0);
+    a.op(0x51); // MLOAD(0) must be unknown
+    a.push_u256(U256::MAX);
+    a.op(0x01);
+    a.op(0x00);
+    let report = analyze_integer_bounds(&a.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+
+    // CALLDATACOPY can overwrite any destination word.
+    let mut b = Asm::new();
+    b.push_u64(0);
+    b.push_u64(0);
+    b.op(0x52); // MSTORE(0, 0)
+    b.push_u64(0);
+    b.push_u64(0);
+    b.push_u64(0);
+    b.op(0x37); // CALLDATACOPY(0, 0, 0)
+    b.push_u64(0);
+    b.op(0x51); // MLOAD(0) must be unknown
+    b.push_u256(U256::MAX);
+    b.op(0x01);
+    b.op(0x00);
+    let report = analyze_integer_bounds(&b.finish());
+    assert_eq!(report.summary.overflowable_add_mul, 1);
+}
+
+#[test]
+fn randomized_interval_transfer_functions_are_sound() {
+    let mut rng = DeterministicRng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..400 {
+        let ia = rng.interval();
+        let ib = rng.interval();
+
+        let (add_iv, add_safe) = interval_add(ia, ib);
+        let (sub_iv, sub_safe) = interval_sub(ia, ib);
+        let (mul_iv, mul_safe) = interval_mul(ia, ib);
+        let div_iv = interval_div(ia, ib);
+        let mod_iv = interval_mod(ia, ib);
+        let and_iv = interval_and(ia, ib);
+        let shl_iv = if let Some(k) = const_divisor(ia) {
+            interval_shl(k, ib)
+        } else {
+            Interval::FULL
+        };
+        let shr_iv = interval_shr(ia, ib);
+
+        for _ in 0..6 {
+            let x = rng.sample(ia);
+            let y = rng.sample(ib);
+
+            if add_safe {
+                assert!(!U256::add_overflows(x, y));
+            }
+            assert_interval_contains("ADD", add_iv, x.wrapping_add(y));
+
+            if sub_safe {
+                assert!(!x.overflowing_sub(y).1);
+            }
+            assert_interval_contains("SUB", sub_iv, x.wrapping_sub(y));
+
+            if mul_safe {
+                assert!(!U256::mul_overflows(x, y));
+            }
+            assert_interval_contains("MUL", mul_iv, x.wrapping_mul(y));
+
+            assert_interval_contains("DIV", div_iv, x.checked_div(y));
+            assert_interval_contains("MOD", mod_iv, x.checked_mod(y));
+            assert_interval_contains("AND", and_iv, x.bit_and(y));
+
+            let shl = if x >= U256::from_u64(256) {
+                U256::ZERO
+            } else {
+                y.shl_wrapping(shift_to_u32(x).unwrap())
+            };
+            assert_interval_contains("SHL", shl_iv, shl);
+
+            let shr = if x >= U256::from_u64(256) {
+                U256::ZERO
+            } else {
+                y.shr(shift_to_u32(x).unwrap())
+            };
+            assert_interval_contains("SHR", shr_iv, shr);
+        }
+    }
+}
+
+#[test]
+fn randomized_u256_div_mod_identities() {
+    let mut rng = DeterministicRng(0x1234_5678_9abc_def1);
+    for _ in 0..400 {
+        let a = rng.u256();
+        let d = rng.u256();
+        let q = a.checked_div(d);
+        let r = a.checked_mod(d);
+        if d.is_zero() {
+            assert_eq!(q, U256::ZERO);
+            assert_eq!(r, U256::ZERO);
+        } else {
+            assert!(r < d);
+            assert!(!U256::mul_overflows(q, d));
+            let qd = q.wrapping_mul(d);
+            assert!(!U256::add_overflows(qd, r));
+            assert_eq!(qd.wrapping_add(r), a);
+        }
+    }
+}
+
+#[test]
+fn twenty_stage_diamond_is_fast_and_precise() {
+    let mut a = Asm::new();
+    for stage in 0..20 {
+        let true_label = format!("t{stage}");
+        let join_label = format!("j{stage}");
+        a.load_calldata(0);
+        a.push_u64(0);
+        a.op(0x14); // EQ
+        a.jumpi_to(&true_label);
+        a.push_u64(1);
+        a.push_u64(2);
+        a.op(0x01);
+        a.op(0x50);
+        a.jump_to(&join_label);
+        a.label(&true_label);
+        a.op(0x5b);
+        a.push_u64(3);
+        a.push_u64(4);
+        a.op(0x01);
+        a.op(0x50);
+        a.label(&join_label);
+        a.op(0x5b);
+    }
+    a.op(0x00);
+    let code = a.finish();
+    let start = Instant::now();
+    let report = analyze_integer_bounds(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.count(&Classification::ProvablySafeUncheckedArithmetic),
+        40
+    );
+    assert!(
+        elapsed.as_millis() < 1000,
+        "20-stage diamond took {:?}",
+        elapsed
     );
 }
