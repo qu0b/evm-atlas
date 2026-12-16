@@ -20,6 +20,14 @@ pub const EIP7702_MAGIC: [u8; 3] = [0xef, 0x01, 0x00];
 pub const TYPE_ENTRY_SIZE: usize = 4;
 /// The `outputs` field value denoting a non-returning code section (EIP-4750).
 pub const NON_RETURNING_OUTPUT: u8 = 0x80;
+/// Maximum valid `inputs` field in a type section entry (EIP-4750).
+pub const MAX_TYPE_INPUTS: u8 = 0x7f;
+/// Maximum valid `max_stack_height` in a type section entry (EIP-4750).
+pub const MAX_STACK_HEIGHT: u16 = 0x03ff;
+/// Maximum number of code sections in an EOFv1 container (EIP-3540).
+pub const MAX_CODE_SECTIONS: usize = 1024;
+/// Maximum number of container sections in an EOFv1 container (EIP-7620).
+pub const MAX_CONTAINER_SECTIONS: usize = 256;
 /// EIP-170 / EIP-3540 practical maximum container size (24 KiB).
 pub const MAX_EOF_CONTAINER_SIZE: usize = 24 * 1024;
 /// Strict default recursion cap for nested subcontainers.
@@ -137,8 +145,17 @@ pub enum EofError {
         num_code_sections: usize,
     },
     ZeroCodeSections,
+    TooManyCodeSections {
+        count: usize,
+        max: usize,
+    },
     InvalidCodeSectionLength {
         index: usize,
+    },
+    ContainerSectionCountOutOfRange {
+        count: usize,
+        min: usize,
+        max: usize,
     },
     ZeroContainerSectionLength {
         index: usize,
@@ -147,9 +164,18 @@ pub enum EofError {
         inputs: u8,
         outputs: u8,
     },
+    InvalidTypeInput {
+        section: usize,
+        inputs: u8,
+    },
     InvalidTypeOutput {
         section: usize,
         outputs: u8,
+    },
+    MaxStackTooHigh {
+        section: usize,
+        max_stack_height: u16,
+        max: u16,
     },
     MaxStackBelowInputs {
         section: usize,
@@ -206,6 +232,28 @@ pub enum EofError {
         section: usize,
         pc: usize,
         target: u16,
+    },
+    JumpfOutputMismatch {
+        section: usize,
+        pc: usize,
+        target: u16,
+        current_outputs: u8,
+        target_outputs: u8,
+    },
+    DataOffsetOutOfRange {
+        section: usize,
+        pc: usize,
+        offset: u16,
+        data_size: u16,
+    },
+    ReturnFromNonReturningSection {
+        section: usize,
+        pc: usize,
+    },
+    MissingTerminatingInstruction {
+        section: usize,
+        last_pc: usize,
+        last_opcode: u8,
     },
     ContainerIndexOutOfRange {
         section: usize,
@@ -314,6 +362,12 @@ fn parse_container_at(
     if num_code_sections == 0 {
         return Err(EofError::ZeroCodeSections);
     }
+    if num_code_sections > MAX_CODE_SECTIONS {
+        return Err(EofError::TooManyCodeSections {
+            count: num_code_sections,
+            max: MAX_CODE_SECTIONS,
+        });
+    }
     if types_size as usize != num_code_sections * TYPE_ENTRY_SIZE {
         return Err(EofError::InvalidTypesSize {
             types_size: types_size as usize,
@@ -334,8 +388,18 @@ fn parse_container_at(
         let inputs = chunk[0];
         let outputs = chunk[1];
         let max_stack_height = u16::from_be_bytes([chunk[2], chunk[3]]);
+        if inputs > MAX_TYPE_INPUTS {
+            return Err(EofError::InvalidTypeInput { section, inputs });
+        }
         if outputs > NON_RETURNING_OUTPUT {
             return Err(EofError::InvalidTypeOutput { section, outputs });
+        }
+        if max_stack_height > MAX_STACK_HEIGHT {
+            return Err(EofError::MaxStackTooHigh {
+                section,
+                max_stack_height,
+                max: MAX_STACK_HEIGHT,
+            });
         }
         if max_stack_height < inputs as u16 {
             return Err(EofError::MaxStackBelowInputs {
@@ -364,6 +428,13 @@ fn parse_container_at(
     let next_kind = read_u8_header(bytes, &mut offset)?;
     if next_kind == 0x03 {
         let num_containers = read_u16_header(bytes, &mut offset)? as usize;
+        if num_containers == 0 || num_containers > MAX_CONTAINER_SECTIONS {
+            return Err(EofError::ContainerSectionCountOutOfRange {
+                count: num_containers,
+                min: 1,
+                max: MAX_CONTAINER_SECTIONS,
+            });
+        }
         container_lengths.reserve(num_containers);
         for index in 0..num_containers {
             let len = read_u32_header(bytes, &mut offset)?;
@@ -535,20 +606,38 @@ pub struct EofInstruction {
 }
 
 /// Legacy opcodes removed/banned by EOFv1 code validation (EIP-3670 + EIP-3540).
+///
+/// `INVALID` (0xfe) is intentionally not banned: it remains a valid terminating
+/// instruction in EOFv1. Legacy `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`
+/// are replaced by EIP-7069 `EXTCALL`/`EXTDELEGATECALL`/`EXTSTATICCALL`.
 pub fn banned_eof_opcode_name(byte: u8) -> Option<&'static str> {
     match byte {
+        0x38 => Some("CODESIZE"),
         0x39 => Some("CODECOPY"),
+        0x3b => Some("EXTCODESIZE"),
+        0x3c => Some("EXTCODECOPY"),
+        0x3f => Some("EXTCODEHASH"),
         0x56 => Some("JUMP"),
         0x57 => Some("JUMPI"),
         0x58 => Some("PC"),
+        0x5a => Some("GAS"),
         0x5b => Some("JUMPDEST"),
         0xf0 => Some("CREATE"),
+        0xf1 => Some("CALL"),
         0xf2 => Some("CALLCODE"),
+        0xf4 => Some("DELEGATECALL"),
         0xf5 => Some("CREATE2"),
-        0xfe => Some("INVALID"),
+        0xfa => Some("STATICCALL"),
         0xff => Some("SELFDESTRUCT"),
         _ => None,
     }
+}
+
+/// Opcodes that terminate a code section's linear flow (EIP-5450).
+///
+/// `RJUMPI` and `RJUMPV` are intentionally excluded because they can fall through.
+pub fn is_terminating_eof_opcode(byte: u8) -> bool {
+    matches!(byte, 0x00 | 0xe0 | 0xe4 | 0xe5 | 0xee | 0xf3 | 0xfd | 0xfe)
 }
 
 /// Disassemble a single EOFv1 code section with exact immediate widths.
@@ -606,6 +695,11 @@ pub fn disassemble_eof_section(
             0xe8 => ("EXCHANGE", 1),
             0xec => ("EOFCREATE", 1),
             0xee => ("RETURNCONTRACT", 1),
+            // EIP-7069 replacements for legacy CALL/DELEGATECALL/STATICCALL.
+            0xf7 => ("RETURNDATALOAD", 0),
+            0xf8 => ("EXTCALL", 0),
+            0xf9 => ("EXTDELEGATECALL", 0),
+            0xfb => ("EXTSTATICCALL", 0),
             _ => {
                 let info = decode_opcode(opcode);
                 if info.name == "UNKNOWN" {
@@ -763,6 +857,25 @@ pub fn validate_and_analyze_container(
 
         for insn in &instructions {
             match insn.opcode {
+                0xd1 => {
+                    let offset = u16::from_be_bytes([insn.immediate[0], insn.immediate[1]]);
+                    if offset as u32 + 32 > container.data_size as u32 {
+                        return Err(EofError::DataOffsetOutOfRange {
+                            section: section_idx,
+                            pc: insn.pc,
+                            offset,
+                            data_size: container.data_size,
+                        });
+                    }
+                }
+                0xe4 => {
+                    if container.types[section_idx].is_non_returning() {
+                        return Err(EofError::ReturnFromNonReturningSection {
+                            section: section_idx,
+                            pc: insn.pc,
+                        });
+                    }
+                }
                 0xe0 | 0xe1 => {
                     let rel = i16::from_be_bytes([insn.immediate[0], insn.immediate[1]]) as i64;
                     let next_pc = (insn.pc + insn.byte_len) as i64;
@@ -819,6 +932,24 @@ pub fn validate_and_analyze_container(
                             target,
                         });
                     }
+                    if insn.opcode == 0xe5 {
+                        let current_outputs = container.types[section_idx].outputs;
+                        let target_outputs = container.types[target_idx].outputs;
+                        // JUMPF is a tail call: a returning target must have the
+                        // same outputs as the current section; a non-returning
+                        // target (0x80) is always compatible.
+                        if target_outputs != NON_RETURNING_OUTPUT
+                            && target_outputs != current_outputs
+                        {
+                            return Err(EofError::JumpfOutputMismatch {
+                                section: section_idx,
+                                pc: insn.pc,
+                                target,
+                                current_outputs,
+                                target_outputs,
+                            });
+                        }
+                    }
                     let kind = if insn.opcode == 0xe3 {
                         CallKind::Callf
                     } else {
@@ -848,6 +979,18 @@ pub fn validate_and_analyze_container(
                 }
                 _ => {}
             }
+        }
+
+        // EIP-5450: a code section must not fall off its end; the final
+        // instruction must be an unconditional terminating instruction.
+        if let Some(last) = instructions.last()
+            && !is_terminating_eof_opcode(last.opcode)
+        {
+            return Err(EofError::MissingTerminatingInstruction {
+                section: section_idx,
+                last_pc: last.pc,
+                last_opcode: last.opcode,
+            });
         }
 
         code_sections.push(CodeSectionAnalysis {
@@ -1193,7 +1336,7 @@ mod tests {
         duplicate_containers.extend_from_slice(&EOF_MAGIC);
         duplicate_containers.extend_from_slice(&[
             0x01, 0x00, 0x04, 0x00, 0x80, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x01, 0x03, 0x00,
-            0x00, 0x03, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
         ]);
         assert!(matches!(
             parse_eof_container(&duplicate_containers, ParseOptions::default()),
@@ -1363,7 +1506,10 @@ mod tests {
 
     #[test]
     fn rejects_banned_legacy_opcodes_and_undefined_opcodes() {
-        let banned = [0x39u8, 0x56, 0x57, 0x58, 0x5b, 0xf0, 0xf2, 0xf5, 0xfe, 0xff];
+        let banned = [
+            0x38u8, 0x39, 0x3b, 0x3c, 0x3f, 0x56, 0x57, 0x58, 0x5a, 0x5b, 0xf0, 0xf1, 0xf2, 0xf4,
+            0xf5, 0xfa, 0xff,
+        ];
         for opcode in banned {
             let bytes = build_eof(&[entry(0)], &[vec![opcode, 0x00]], &[], &[]);
             let result = parse_and_validate_eof(&bytes, ParseOptions::default());
@@ -1387,6 +1533,26 @@ mod tests {
                 pc: 0,
                 opcode: 0x0c
             })
+        );
+
+        // EIP-7069 replacement call opcodes decode as valid instructions.
+        let eip7069 = build_eof(&[entry(0)], &[vec![0xf7, 0xf8, 0xf9, 0xfb, 0x00]], &[], &[]);
+        let analysis = parse_and_validate_eof(&eip7069, ParseOptions::default())
+            .expect("EIP-7069 opcodes are valid EOFv1 instructions");
+        let names: Vec<&str> = analysis.code_sections[0]
+            .instructions
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "RETURNDATALOAD",
+                "EXTCALL",
+                "EXTDELEGATECALL",
+                "EXTSTATICCALL",
+                "STOP"
+            ]
         );
     }
 
@@ -1616,7 +1782,7 @@ mod tests {
 
     #[test]
     fn parses_nested_subcontainers_with_eofcreate_and_returncontract() {
-        let inner_a = build_eof(&[entry(0)], &[vec![0xe4]], &[], &[]);
+        let inner_a = build_eof(&[entry(0)], &[vec![0x00]], &[], &[]);
         let inner_b = build_eof(
             &[entry(1), ty(0, 0, 1)],
             &[vec![0x00], vec![0xe4]],
@@ -1776,9 +1942,9 @@ mod tests {
 
     #[test]
     fn deterministic_json_report_contains_expected_structure() {
-        let inner = build_eof(&[entry(0)], &[vec![0xe4]], &[], &[]);
+        let inner = build_eof(&[entry(0)], &[vec![0x00]], &[], &[]);
         let types = [entry(2), ty(0, 0, 1)];
-        let code_sections = vec![vec![0xe3, 0x00, 0x01, 0xe4], vec![0xe5, 0x00, 0x01, 0xe4]];
+        let code_sections = vec![vec![0xe3, 0x00, 0x01, 0x00], vec![0xe5, 0x00, 0x01, 0xe4]];
         let bytes = build_eof(&types, &code_sections, &[inner], &[0xaa, 0xbb]);
 
         let report_a = analyze_eof(&bytes, ParseOptions::default());
@@ -1834,5 +2000,395 @@ mod tests {
         assert_eq!(invalid_value["classification"], "legacy");
         assert_eq!(invalid_value["valid"], false);
         assert_eq!(invalid_value["errors"][0]["kind"], "not_eof_v1");
+    }
+
+    #[test]
+    fn rjumpv_offsets_are_relative_to_end_of_instruction_forward_and_backward() {
+        // pc0: RJUMPV max_index=1 (byte_len 6, next_pc 6)
+        // entry 0: +6 -> target 12 (forward)
+        // entry 1: -6 -> target 0 (backward)
+        // pc6: PUSH1 0xaa, pc8: PUSH1 0xbb, pc10: PUSH1 0xcc, pc12: STOP
+        let code = vec![
+            0xe2, 0x01, 0x00, 0x06, 0xff, 0xfa, 0x60, 0xaa, 0x60, 0xbb, 0x60, 0xcc, 0x00,
+        ];
+        let bytes = build_eof(&[entry(1)], &[code], &[], &[]);
+        let analysis =
+            parse_and_validate_eof(&bytes, ParseOptions::default()).expect("valid rjumpv math");
+        let section = &analysis.code_sections[0];
+        let rjumpv = &section.instructions[0];
+        assert_eq!(rjumpv.pc, 0);
+        assert_eq!(rjumpv.byte_len, 6);
+        assert_eq!(rjumpv.immediate, vec![0x01, 0x00, 0x06, 0xff, 0xfa]);
+        let targets: Vec<(usize, usize)> = section
+            .jump_targets
+            .iter()
+            .map(|j| (j.pc, j.target))
+            .collect();
+        assert_eq!(targets, vec![(0, 12), (0, 0)]);
+
+        // RJUMPV with max_index=0 has byte_len 4 and offsets relative to pc+4.
+        let code0 = vec![0xe2, 0x00, 0x00, 0x02, 0x60, 0xaa, 0x00];
+        let bytes0 = build_eof(&[entry(1)], &[code0], &[], &[]);
+        let analysis0 =
+            parse_and_validate_eof(&bytes0, ParseOptions::default()).expect("max_index=0 rjumpv");
+        assert_eq!(analysis0.code_sections[0].instructions[0].byte_len, 4);
+        assert_eq!(analysis0.code_sections[0].jump_targets[0].target, 6);
+    }
+
+    #[test]
+    fn rejects_callf_targeting_non_returning_sections() {
+        // Section 0 is always non-returning; a returning section must not CALLF it.
+        let call_section_zero = build_eof(
+            &[entry(0), ty(0, 0, 1)],
+            &[vec![0x00], vec![0xe3, 0x00, 0x00, 0xe4]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_eof(&call_section_zero, ParseOptions::default()),
+            Err(EofError::NonReturningCallTarget {
+                section: 1,
+                pc: 0,
+                target: 0
+            })
+        );
+
+        // Explicit non-returning (outputs == 0x80) section 1 is also rejected.
+        let call_non_returning = build_eof(
+            &[entry(0), ty(0, NON_RETURNING_OUTPUT, 0), ty(0, 0, 1)],
+            &[vec![0x00], vec![0x00], vec![0xe3, 0x00, 0x01, 0xe4]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_eof(&call_non_returning, ParseOptions::default()),
+            Err(EofError::NonReturningCallTarget {
+                section: 2,
+                pc: 0,
+                target: 1
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_retf_in_section_zero_and_non_returning_sections() {
+        let section_zero = build_eof(&[entry(0)], &[vec![0xe4]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&section_zero, ParseOptions::default()),
+            Err(EofError::ReturnFromNonReturningSection { section: 0, pc: 0 })
+        );
+
+        let non_returning = build_eof(
+            &[entry(0), ty(0, NON_RETURNING_OUTPUT, 0)],
+            &[vec![0x00], vec![0xe4]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_eof(&non_returning, ParseOptions::default()),
+            Err(EofError::ReturnFromNonReturningSection { section: 1, pc: 0 })
+        );
+
+        // RETF in a returning section remains valid.
+        let returning = build_eof(
+            &[entry(0), ty(0, 0, 0)],
+            &[vec![0x00], vec![0xe4]],
+            &[],
+            &[],
+        );
+        assert!(parse_and_validate_eof(&returning, ParseOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn rejects_code_sections_that_can_fall_off_the_end() {
+        let trailing_push = build_eof(&[entry(0)], &[vec![0x5f]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&trailing_push, ParseOptions::default()),
+            Err(EofError::MissingTerminatingInstruction {
+                section: 0,
+                last_pc: 0,
+                last_opcode: 0x5f
+            })
+        );
+
+        // RJUMPI has a valid backward target but may fall through past the end.
+        let rjumpi_tail = build_eof(&[entry(1)], &[vec![0xe1, 0xff, 0xfd]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&rjumpi_tail, ParseOptions::default()),
+            Err(EofError::MissingTerminatingInstruction {
+                section: 0,
+                last_pc: 0,
+                last_opcode: 0xe1
+            })
+        );
+
+        // RJUMPV also has fallthrough and cannot be the final instruction.
+        let rjumpv_tail = build_eof(&[entry(1)], &[vec![0xe2, 0x00, 0xff, 0xfc]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&rjumpv_tail, ParseOptions::default()),
+            Err(EofError::MissingTerminatingInstruction {
+                section: 0,
+                last_pc: 0,
+                last_opcode: 0xe2
+            })
+        );
+
+        // INVALID is a valid terminating instruction in EOFv1.
+        let invalid_terminator = build_eof(&[entry(0)], &[vec![0xfe]], &[], &[]);
+        assert!(parse_and_validate_eof(&invalid_terminator, ParseOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn rejects_dataloadn_out_of_bounds_and_bad_container_indices() {
+        let no_data = build_eof(&[entry(0)], &[vec![0xd1, 0x00, 0x00, 0x00]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&no_data, ParseOptions::default()),
+            Err(EofError::DataOffsetOutOfRange {
+                section: 0,
+                pc: 0,
+                offset: 0,
+                data_size: 0
+            })
+        );
+
+        let data32 = vec![0u8; 32];
+        let exact_boundary = build_eof(&[entry(0)], &[vec![0xd1, 0x00, 0x00, 0x00]], &[], &data32);
+        assert!(parse_and_validate_eof(&exact_boundary, ParseOptions::default()).is_ok());
+
+        let past_boundary = build_eof(&[entry(0)], &[vec![0xd1, 0x00, 0x01, 0x00]], &[], &data32);
+        assert_eq!(
+            parse_and_validate_eof(&past_boundary, ParseOptions::default()),
+            Err(EofError::DataOffsetOutOfRange {
+                section: 0,
+                pc: 0,
+                offset: 1,
+                data_size: 32
+            })
+        );
+
+        let child = minimal_eof();
+        let eofcreate_oob = build_eof(
+            &[entry(1)],
+            &[vec![0xec, 0x01, 0x00]],
+            std::slice::from_ref(&child),
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_eof(&eofcreate_oob, ParseOptions::default()),
+            Err(EofError::ContainerIndexOutOfRange {
+                section: 0,
+                pc: 0,
+                opcode: 0xec,
+                index: 1,
+                num_container_sections: 1
+            })
+        );
+
+        let returncontract_oob = build_eof(&[entry(1)], &[vec![0xee, 0x01, 0x00]], &[child], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&returncontract_oob, ParseOptions::default()),
+            Err(EofError::ContainerIndexOutOfRange {
+                section: 0,
+                pc: 0,
+                opcode: 0xee,
+                index: 1,
+                num_container_sections: 1
+            })
+        );
+    }
+
+    #[test]
+    fn handles_i16_min_jumps_truncated_rjumpv_255_and_nesting_bomb() {
+        // i16::MIN backward RJUMP underflows below zero without integer overflow.
+        let min_rjump = build_eof(&[entry(0)], &[vec![0xe0, 0x80, 0x00, 0x00]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&min_rjump, ParseOptions::default()),
+            Err(EofError::JumpTargetOutOfBounds {
+                section: 0,
+                pc: 0,
+                target: 3 + i16::MIN as i64,
+                code_len: 4
+            })
+        );
+
+        // i16::MIN RJUMPV entry underflows below zero.
+        let min_rjumpv = build_eof(&[entry(1)], &[vec![0xe2, 0x00, 0x80, 0x00, 0x00]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&min_rjumpv, ParseOptions::default()),
+            Err(EofError::JumpTargetOutOfBounds {
+                section: 0,
+                pc: 0,
+                target: 4 + i16::MIN as i64,
+                code_len: 5
+            })
+        );
+
+        // RJUMPV max_index=255 with a truncated 512-byte table must not panic.
+        let truncated = build_eof(&[entry(1)], &[vec![0xe2, 0xff, 0x00, 0x00]], &[], &[]);
+        assert_eq!(
+            parse_and_validate_eof(&truncated, ParseOptions::default()),
+            Err(EofError::TruncatedImmediate {
+                section: 0,
+                pc: 0,
+                opcode: 0xe2,
+                needed: 513,
+                available: 3
+            })
+        );
+
+        // A complete max_index=255 table is valid and resolves all 256 targets.
+        let mut full_table = vec![0xe2, 0xff];
+        for _ in 0..256 {
+            full_table.extend_from_slice(&[0x00, 0x00]);
+        }
+        full_table.push(0x00); // STOP at pc514 = end of RJUMPV
+        let full_bytes = build_eof(&[entry(1)], &[full_table], &[], &[]);
+        let full_analysis = parse_and_validate_eof(&full_bytes, ParseOptions::default())
+            .expect("full 256-entry RJUMPV table is valid");
+        assert_eq!(full_analysis.code_sections[0].jump_targets.len(), 256);
+        assert!(
+            full_analysis.code_sections[0]
+                .jump_targets
+                .iter()
+                .all(|j| j.target == 514)
+        );
+
+        // 32-deep nested subcontainer bomb is stopped by the default depth cap.
+        let mut nested = minimal_eof();
+        for _ in 0..32 {
+            nested = wrap_with_child(nested);
+        }
+        let report = analyze_eof(&nested, ParseOptions::default());
+        assert!(!report.valid);
+        assert_eq!(
+            report.errors,
+            vec![EofError::DepthExceeded {
+                depth: 9,
+                max: DEFAULT_MAX_DEPTH
+            }]
+        );
+
+        // Exactly DEFAULT_MAX_DEPTH wrappers are accepted.
+        let mut ok_nested = minimal_eof();
+        for _ in 0..DEFAULT_MAX_DEPTH {
+            ok_nested = wrap_with_child(ok_nested);
+        }
+        assert!(parse_eof_container(&ok_nested, ParseOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn rejects_header_count_and_type_invariant_violations() {
+        // 1025 code sections exceeds the EIP-3540 limit of 1024.
+        let mut too_many_code = Vec::new();
+        too_many_code.extend_from_slice(&EOF_MAGIC);
+        too_many_code.push(0x01);
+        too_many_code
+            .extend_from_slice(&(((MAX_CODE_SECTIONS + 1) * TYPE_ENTRY_SIZE) as u16).to_be_bytes());
+        for _ in 0..(MAX_CODE_SECTIONS + 1) {
+            too_many_code.extend_from_slice(&[0x00, NON_RETURNING_OUTPUT, 0x00, 0x00]);
+        }
+        too_many_code.push(0x02);
+        too_many_code.extend_from_slice(&((MAX_CODE_SECTIONS + 1) as u16).to_be_bytes());
+        assert_eq!(
+            parse_eof_container(&too_many_code, ParseOptions::default()),
+            Err(EofError::TooManyCodeSections {
+                count: MAX_CODE_SECTIONS + 1,
+                max: MAX_CODE_SECTIONS
+            })
+        );
+
+        // Container section count must be in 1..=256 when kind 0x03 is present.
+        let base = minimal_eof();
+        let mut zero_containers = base[..15].to_vec();
+        zero_containers.extend_from_slice(&[0x03, 0x00, 0x00]);
+        zero_containers.extend_from_slice(&base[15..]);
+        assert_eq!(
+            parse_eof_container(&zero_containers, ParseOptions::default()),
+            Err(EofError::ContainerSectionCountOutOfRange {
+                count: 0,
+                min: 1,
+                max: MAX_CONTAINER_SECTIONS
+            })
+        );
+
+        let mut too_many_containers = base[..15].to_vec();
+        too_many_containers.extend_from_slice(&[0x03, 0x01, 0x01]);
+        too_many_containers.extend_from_slice(&base[15..]);
+        assert_eq!(
+            parse_eof_container(&too_many_containers, ParseOptions::default()),
+            Err(EofError::ContainerSectionCountOutOfRange {
+                count: MAX_CONTAINER_SECTIONS + 1,
+                min: 1,
+                max: MAX_CONTAINER_SECTIONS
+            })
+        );
+
+        // Type inputs > 0x7f is rejected.
+        let bad_inputs = build_eof(
+            &[entry(0), ty(0x80, 0x00, 0x0080)],
+            &[vec![0x00], vec![0x00]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_eof_container(&bad_inputs, ParseOptions::default()),
+            Err(EofError::InvalidTypeInput {
+                section: 1,
+                inputs: 0x80
+            })
+        );
+
+        // max_stack_height > 0x03ff is rejected; exactly 0x03ff is valid.
+        let bad_stack = build_eof(
+            &[entry(0), ty(0, 0, MAX_STACK_HEIGHT + 1)],
+            &[vec![0x00], vec![0x00]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_eof_container(&bad_stack, ParseOptions::default()),
+            Err(EofError::MaxStackTooHigh {
+                section: 1,
+                max_stack_height: MAX_STACK_HEIGHT + 1,
+                max: MAX_STACK_HEIGHT
+            })
+        );
+
+        let max_stack_ok = build_eof(
+            &[entry(0), ty(0, 0, MAX_STACK_HEIGHT)],
+            &[vec![0x00], vec![0xe4]],
+            &[],
+            &[],
+        );
+        assert!(parse_and_validate_eof(&max_stack_ok, ParseOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn rejects_jumpf_output_signature_mismatch() {
+        let mismatch = build_eof(
+            &[entry(0), ty(0, 1, 1), ty(0, 0, 0)],
+            &[vec![0x00], vec![0xe5, 0x00, 0x02, 0xe4], vec![0xe4]],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            parse_and_validate_eof(&mismatch, ParseOptions::default()),
+            Err(EofError::JumpfOutputMismatch {
+                section: 1,
+                pc: 0,
+                target: 2,
+                current_outputs: 1,
+                target_outputs: 0
+            })
+        );
+
+        // Non-returning target is compatible with a returning JUMPF source.
+        let non_returning_target = build_eof(
+            &[entry(0), ty(0, 0, 0), ty(0, NON_RETURNING_OUTPUT, 0)],
+            &[vec![0x00], vec![0xe5, 0x00, 0x02, 0xe4], vec![0x00]],
+            &[],
+            &[],
+        );
+        assert!(parse_and_validate_eof(&non_returning_target, ParseOptions::default()).is_ok());
     }
 }
