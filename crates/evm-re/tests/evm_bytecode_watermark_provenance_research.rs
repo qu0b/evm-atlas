@@ -197,9 +197,12 @@ impl<'a> CborParser<'a> {
                 {
                     return Err(CborError::MaxItemsExceeded);
                 }
-                let mut entries = Vec::with_capacity(len);
+                let mut entries: Vec<(CborValue, CborValue)> = Vec::with_capacity(len);
                 for _ in 0..len {
                     let key = self.parse_value(depth + 1)?;
+                    if entries.iter().any(|(existing, _)| existing == &key) {
+                        return Err(CborError::DuplicateKey);
+                    }
                     let value = self.parse_value(depth + 1)?;
                     entries.push((key, value));
                 }
@@ -346,10 +349,12 @@ pub fn parse_metadata_payload(slice: &[u8], offset: usize) -> Result<MetadataFor
                     CborValue::Bytes(bytes) => bytes,
                     _ => return Err(CborError::InvalidMetadataValue("ipfs")),
                 };
+                // IPFS metadata entries are SHA-256 multihashes (CIDv0 payloads):
+                // reject wrong lengths or non-0x1220 prefixes instead of half-accepting them.
+                let cid = cidv0_from_multihash(&bytes)
+                    .map_err(|_| CborError::InvalidMetadataValue("ipfs"))?;
                 ipfs_multihash_hex = Some(format!("0x{}", hex::encode(&bytes)));
-                if let Ok(cid) = cidv0_from_multihash(&bytes) {
-                    ipfs_cid = Some(cid);
-                }
+                ipfs_cid = Some(cid);
             }
             "bzzr0" => {
                 has_known_key = true;
@@ -1686,5 +1691,374 @@ fn adversarial_24k_many_valid_auxdata_sections_stay_under_latency_bound() {
         section.metadata.compiler_version.as_deref() == Some("0.8.28")
             && section.metadata.ipfs_cid.is_some()
     }));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn cbor_rejects_all_reserved_additional_infos_and_indefinite_forms() {
+    for major in 0u8..8 {
+        let prefix = major << 5;
+        for info in 28u8..=30 {
+            assert_eq!(
+                decode_cbor(&[prefix | info]),
+                Err(CborError::InvalidAdditionalInfo),
+                "major {major} info {info}"
+            );
+        }
+        assert_eq!(
+            decode_cbor(&[prefix | 31]),
+            Err(CborError::IndefiniteLength),
+            "major {major} info 31"
+        );
+    }
+    assert_eq!(decode_cbor(&[0xbf, 0xff]), Err(CborError::IndefiniteLength));
+    assert_eq!(decode_cbor(&[0x9f, 0xff]), Err(CborError::IndefiniteLength));
+    assert_eq!(decode_cbor(&[0xff]), Err(CborError::IndefiniteLength));
+}
+
+#[test]
+fn cbor_rejects_u64_max_length_bombs_without_panic_or_oom() {
+    let max_len_bytes = [0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_len_bytes), Err(CborError::UnexpectedEof));
+    let max_len_text = [0x7b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_len_text), Err(CborError::UnexpectedEof));
+    let max_array = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_array), Err(CborError::MaxItemsExceeded));
+    let max_map = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_map), Err(CborError::MaxItemsExceeded));
+
+    // The same extreme u64 encoding is still valid for scalar integers.
+    let max_uint = [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_uint), Ok(CborValue::UInt(u64::MAX)));
+    let max_neg = [0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(decode_cbor(&max_neg), Ok(CborValue::NegInt(u64::MAX)));
+
+    // Framed as metadata with a u16 length, the decoder still fails cleanly.
+    let bomb = vec![
+        0xa1, 0x64, b'i', b'p', b'f', b's', 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    let mut code = sample_solc_code();
+    code.extend_from_slice(&bomb);
+    code.extend_from_slice(&(bomb.len() as u16).to_be_bytes());
+    assert!(scan_auxdata_sections(&code).is_empty());
+}
+
+#[test]
+fn cbor_rejects_invalid_utf8_text_strings_without_panics() {
+    let bad_sequences: &[&[u8]] = &[
+        &[0x62, 0xff, 0xfe],
+        &[0x61, 0x80],
+        &[0x62, 0xc0, 0xaf],
+        &[0x63, 0xed, 0xa0, 0x80],
+        &[0x64, 0xf4, 0x90, 0x80, 0x80],
+        &[0x62, 0xe2, 0x82],
+    ];
+    for bytes in bad_sequences {
+        assert_eq!(
+            decode_cbor(bytes),
+            Err(CborError::InvalidUtf8),
+            "bytes {bytes:02x?}"
+        );
+    }
+    let bad_map = [0xa1, 0x62, 0xff, 0xfe, 0x00];
+    assert_eq!(decode_cbor(&bad_map), Err(CborError::InvalidUtf8));
+    assert_eq!(
+        decode_cbor(&[0x64, 0xf0, 0x9f, 0x98, 0x80]),
+        Ok(CborValue::Text("\u{1f600}".to_string()))
+    );
+}
+
+#[test]
+fn cbor_rejects_duplicate_map_keys_at_any_depth() {
+    let duplicate_text = [0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02];
+    assert_eq!(decode_cbor(&duplicate_text), Err(CborError::DuplicateKey));
+    let duplicate_array_key = [0xa2, 0x80, 0x01, 0x80, 0x02];
+    assert_eq!(
+        decode_cbor(&duplicate_array_key),
+        Err(CborError::DuplicateKey)
+    );
+
+    let nested_duplicate = [0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02];
+    let cbor = cbor_map(&[
+        ("solc", cbor_bytes(&[0, 8, 28])),
+        ("custom", nested_duplicate.to_vec()),
+    ]);
+    assert_eq!(
+        parse_metadata_payload(&cbor, 0),
+        Err(CborError::DuplicateKey)
+    );
+}
+
+#[test]
+fn base58btc_leading_zero_and_canonical_cidv0_vectors() {
+    assert_eq!(base58btc_encode(&[]), "");
+    assert_eq!(base58btc_encode(&[0]), "1");
+    assert_eq!(base58btc_encode(&[0, 0]), "11");
+    assert_eq!(base58btc_encode(&[0, 0, 0]), "111");
+    assert_eq!(base58btc_encode(&[0, 0, 1]), "112");
+    assert_eq!(base58btc_encode(&[0, 0, 0, 0]), "1111");
+    assert_eq!(base58btc_encode(&[1]), "2");
+    assert_eq!(base58btc_encode(b"hello"), "Cn8eVZg");
+
+    // 0x1220 || sha256("") is a canonical CIDv0 payload.
+    let sha_empty =
+        digest_from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(
+        cidv0_from_multihash(&ipfs_multihash(&sha_empty)).expect("valid CIDv0"),
+        "QmdfTbBqBPQ7VNxZEYEj14VmRuZBkqFbiwReogJgS1zR1n"
+    );
+
+    // QmbFMke1... is the CIDv0 for the multihash 0x1220bfccda... (not sha256("")).
+    let known = hex::decode("1220bfccda787baba32b59c78450ac3d20b633360b43992c77289f9ed46d843561e6")
+        .expect("valid hex");
+    assert_eq!(
+        cidv0_from_multihash(&known).expect("valid CIDv0"),
+        "QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH"
+    );
+
+    assert_eq!(cidv0_from_multihash(&[]), Err(CidV0Error::InvalidLength(0)));
+    assert_eq!(
+        cidv0_from_multihash(&[0u8; 35]),
+        Err(CidV0Error::InvalidLength(35))
+    );
+}
+
+#[test]
+fn metadata_rejects_invalid_ipfs_multihash_lengths_and_prefixes() {
+    let short = cbor_map(&[("ipfs", cbor_bytes(&[0x12, 0x20, 0x00]))]);
+    assert_eq!(
+        parse_metadata_payload(&short, 0),
+        Err(CborError::InvalidMetadataValue("ipfs"))
+    );
+
+    let mut long_bytes = vec![0x12, 0x20];
+    long_bytes.extend_from_slice(&[0u8; 33]);
+    assert_eq!(long_bytes.len(), 35);
+    let long = cbor_map(&[("ipfs", cbor_bytes(&long_bytes))]);
+    assert_eq!(
+        parse_metadata_payload(&long, 0),
+        Err(CborError::InvalidMetadataValue("ipfs"))
+    );
+
+    let mut bad_prefix = ipfs_multihash(&[0x44; 32]);
+    bad_prefix[0] = 0x13;
+    let wrong_prefix = cbor_map(&[("ipfs", cbor_bytes(&bad_prefix))]);
+    assert_eq!(
+        parse_metadata_payload(&wrong_prefix, 0),
+        Err(CborError::InvalidMetadataValue("ipfs"))
+    );
+
+    let mut bad_digest_len = ipfs_multihash(&[0x44; 32]);
+    bad_digest_len[1] = 0x22;
+    let wrong_digest_len = cbor_map(&[("ipfs", cbor_bytes(&bad_digest_len))]);
+    assert_eq!(
+        parse_metadata_payload(&wrong_digest_len, 0),
+        Err(CborError::InvalidMetadataValue("ipfs"))
+    );
+
+    // Invalid IPFS payloads must not be accepted as scanner auxdata sections.
+    let mut code = sample_solc_code();
+    code.extend_from_slice(&short);
+    code.extend_from_slice(&(short.len() as u16).to_be_bytes());
+    assert!(scan_auxdata_sections(&code).is_empty());
+}
+
+#[test]
+fn scanner_does_not_confuse_crafted_push32_trailer_with_outer_auxdata() {
+    let digest = [0x9au8; 32];
+    let real_cbor = solc_metadata([0, 8, 28], &digest);
+    let crafted_cbor = cbor_map(&[("solc", cbor_bytes(&[0, 6, 12]))]);
+    let mut crafted_tail = crafted_cbor.clone();
+    crafted_tail.extend_from_slice(&(crafted_cbor.len() as u16).to_be_bytes());
+    assert!(crafted_tail.len() <= 32);
+
+    let mut exec = sample_solc_code();
+    let push32_pc = exec.len();
+    exec.push(0x7f);
+    let mut immediate = [0u8; 32];
+    immediate[..crafted_tail.len()].copy_from_slice(&crafted_tail);
+    exec.extend_from_slice(&immediate);
+    exec.extend_from_slice(&[0x00, 0x52, 0x00]);
+    let code = attach_cbor_tail(&exec, &real_cbor);
+
+    let sections = scan_auxdata_sections(&code);
+    assert!(
+        sections
+            .iter()
+            .any(|section| section.metadata.offset == push32_pc + 1)
+    );
+    let outer = outer_auxdata(&code).expect("real outer trailer");
+    assert!(outer.is_outer);
+    assert_eq!(outer.metadata.offset, exec.len());
+    assert_eq!(outer.metadata.compiler_version.as_deref(), Some("0.8.28"));
+    assert_eq!(
+        outer.metadata.ipfs_multihash_hex.as_deref(),
+        Some(format!("0x1220{}", hex::encode(digest)).as_str())
+    );
+    assert_eq!(sections.iter().filter(|s| s.is_outer).count(), 1);
+    assert!(
+        sections
+            .iter()
+            .filter(|s| !s.is_outer)
+            .all(|s| s.metadata.end_offset <= exec.len())
+    );
+    let (stripped, outer) = strip_outer_auxdata(&code);
+    assert_eq!(stripped, exec.as_slice());
+    assert_eq!(outer.expect("outer").metadata.offset, exec.len());
+    assert_eq!(build_provenance(&code).executable_len, exec.len());
+}
+
+#[test]
+fn provenance_vyper_post_cbor_immutables_one_two_and_four_slots() {
+    let vyper_cbor = cbor_map(&[(
+        "vyper",
+        cbor_array(&[cbor_uint(0), cbor_uint(4), cbor_uint(0)]),
+    )]);
+    let mut exec = sample_solc_code();
+    exec.extend_from_slice(&[0x60, 0x00, 0x52, 0x00]);
+
+    for slots in [1usize, 2, 4] {
+        let tail_len = slots * 32;
+        let mut a_tail = vec![0xabu8; tail_len];
+        for (index, byte) in a_tail.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        let mut b_tail = a_tail.clone();
+        b_tail[0] ^= 0xff;
+
+        let mut a = attach_cbor_tail(&exec, &vyper_cbor);
+        a.extend_from_slice(&a_tail);
+        let mut b = attach_cbor_tail(&exec, &vyper_cbor);
+        b.extend_from_slice(&b_tail);
+
+        let outer = outer_auxdata(&a).expect("vyper outer trailer");
+        assert!(outer.is_outer);
+        assert_eq!(outer.trailing_immutables_len, tail_len);
+        assert_eq!(outer.metadata.offset, exec.len());
+        assert_eq!(outer.metadata.end_offset, exec.len() + vyper_cbor.len() + 2);
+        assert_eq!(outer.metadata.compiler.as_deref(), Some("vyper"));
+        assert_eq!(outer.metadata.compiler_version.as_deref(), Some("0.4.0"));
+
+        let a_prov = build_provenance(&a);
+        let b_prov = build_provenance(&b);
+        assert_eq!(a_prov.executable_len, exec.len());
+        assert_eq!(b_prov.executable_len, exec.len());
+        assert_eq!(a_prov.trailing_immutables_len, tail_len);
+        assert_eq!(b_prov.trailing_immutables_len, tail_len);
+
+        let comparison = compare_provenance(&a, &b);
+        assert_eq!(comparison.classification, MatchClassification::PartialMatch);
+        assert!(!comparison.metadata_differs);
+        assert_eq!(comparison.immutables_differ_count, 1);
+        assert_eq!(
+            comparison.normalized_codehash_a,
+            comparison.normalized_codehash_b
+        );
+        assert_ne!(comparison.raw_codehash_a, comparison.raw_codehash_b);
+    }
+}
+
+#[test]
+fn provenance_mismatch_for_selector_jump_target_and_push1_diffs() {
+    let metadata = solc_metadata([0, 8, 28], &[0x6au8; 32]);
+
+    let with_selector = |selector: [u8; 4]| {
+        let mut code = vec![0x63];
+        code.extend_from_slice(&selector);
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x00]);
+        code
+    };
+    let selector_a = attach_cbor_tail(&with_selector([0x12, 0x34, 0x56, 0x78]), &metadata);
+    let selector_b = attach_cbor_tail(&with_selector([0xde, 0xad, 0xbe, 0xef]), &metadata);
+    let selector_cmp = compare_provenance(&selector_a, &selector_b);
+    assert_eq!(selector_cmp.classification, MatchClassification::Mismatch);
+    assert!(!selector_cmp.metadata_differs);
+    assert_eq!(selector_cmp.immutables_differ_count, 0);
+    assert_ne!(
+        selector_cmp.normalized_codehash_a,
+        selector_cmp.normalized_codehash_b
+    );
+
+    let with_jump_target = |target: [u8; 2]| {
+        let mut code = vec![0x61];
+        code.extend_from_slice(&target);
+        code.extend_from_slice(&[0x56, 0x5b, 0x00]);
+        code
+    };
+    let jump_a = attach_cbor_tail(&with_jump_target([0x00, 0x10]), &metadata);
+    let jump_b = attach_cbor_tail(&with_jump_target([0x00, 0x20]), &metadata);
+    let jump_cmp = compare_provenance(&jump_a, &jump_b);
+    assert_eq!(jump_cmp.classification, MatchClassification::Mismatch);
+    assert!(!jump_cmp.metadata_differs);
+    assert_eq!(jump_cmp.immutables_differ_count, 0);
+    assert_ne!(
+        jump_cmp.normalized_codehash_a,
+        jump_cmp.normalized_codehash_b
+    );
+
+    let push1_a = attach_cbor_tail(&[0x60, 0x01, 0x00], &metadata);
+    let push1_b = attach_cbor_tail(&[0x60, 0x02, 0x00], &metadata);
+    let push1_cmp = compare_provenance(&push1_a, &push1_b);
+    assert_eq!(push1_cmp.classification, MatchClassification::Mismatch);
+    assert!(!push1_cmp.metadata_differs);
+    assert_eq!(push1_cmp.immutables_differ_count, 0);
+}
+
+#[test]
+fn forensics_report_json_escapes_hostile_unknown_keys_and_values() {
+    let hostile_key = "weird\"key\\\n\t\u{0001}\u{1f600}";
+    let hostile_value = "line1\nline2\r\t\"quoted\"\\slash\u{0007}\u{2028}";
+    let cbor = cbor_map(&[
+        ("solc", cbor_text("0.8.28")),
+        (hostile_key, cbor_text(hostile_value)),
+    ]);
+    let code = attach_cbor_tail(&sample_solc_code(), &cbor);
+    let json = forensics_report_json(&code);
+    assert!(!json.contains('\u{0001}'));
+    let value: serde_json::Value = serde_json::from_str(&json).expect("escaped JSON parses");
+    assert_eq!(value["outer_metadata"]["unknown_keys"][0], hostile_key);
+    let reparsed: ForensicsReport =
+        serde_json::from_str(&json).expect("escaped report round-trips");
+    let meta = reparsed.outer_metadata.expect("outer metadata");
+    assert_eq!(meta.unknown_keys, vec![hostile_key.to_string()]);
+    assert_eq!(
+        meta.unknown_fields.get(hostile_key),
+        Some(&CborValue::Text(hostile_value.to_string()))
+    );
+}
+
+#[test]
+fn adversarial_empty_single_byte_all_zero_and_24k_inputs_are_fast() {
+    for input in [&[][..], &[0x00][..], &[0x60][..], &[0x7f][..], &[0xff][..]] {
+        let start = Instant::now();
+        let sections = scan_auxdata_sections(input);
+        let provenance = build_provenance(input);
+        let json = forensics_report_json(input);
+        assert!(sections.is_empty());
+        assert_eq!(provenance.executable_len, input.len());
+        assert_eq!(provenance.trailing_immutables_len, 0);
+        let _: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    let all_zero = vec![0u8; 24 * 1024];
+    let start = Instant::now();
+    assert!(scan_auxdata_sections(&all_zero).is_empty());
+    let provenance = build_provenance(&all_zero);
+    assert_eq!(provenance.executable_len, all_zero.len());
+    assert_eq!(provenance.push20_push32_count, 0);
+    let json = forensics_report_json(&all_zero);
+    let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(value["raw_len"], all_zero.len());
+    assert_eq!(value["sections"].as_array().map(Vec::len), Some(0));
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let all_push20 = vec![0x73u8; 24 * 1024];
+    let start = Instant::now();
+    let provenance = build_provenance(&all_push20);
+    assert_eq!(provenance.executable_len, all_push20.len());
+    assert!(provenance.push20_push32_count > 0);
+    let json = forensics_report_json(&all_push20);
+    let _: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert!(start.elapsed() < Duration::from_secs(1));
 }
