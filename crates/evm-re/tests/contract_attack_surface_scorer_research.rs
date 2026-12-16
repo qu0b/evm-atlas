@@ -128,7 +128,10 @@ pub struct ContractFeatures {
     pub caller_guard_evidence_pc: Option<usize>,
     pub tx_origin_auth: bool,
     pub tx_origin_evidence_pc: Option<usize>,
+    pub origin_caller_eoa_check: bool,
+    pub origin_caller_evidence_pc: Option<usize>,
     pub privileged_sink_count: usize,
+    pub guarded_privileged_sink_count: usize,
     pub unprotected_selfdestruct_count: usize,
     pub unprotected_delegatecall_count: usize,
     pub unprotected_callcode_count: usize,
@@ -323,17 +326,11 @@ fn extract_features(
     let mut create2_count = 0usize;
     let mut sstore_count = 0usize;
     let mut log_count = 0usize;
-    let mut has_transient_lock = false;
-    let mut transient_lock_pc: Option<usize> = None;
     let mut delegatecall_forwarding_pattern = false;
     let mut state_modifying_seen = false;
 
     for (idx, insn) in reachable_insns.iter().enumerate() {
         let byte = insn.opcode.byte;
-        if byte == 0x5c || byte == 0x5d {
-            has_transient_lock = true;
-            transient_lock_pc = Some(transient_lock_pc.map_or(insn.pc, |pc| pc.min(insn.pc)));
-        }
         if byte == 0x7f && insn.immediate.len() == 32 {
             let slot_hex = hex::encode(&insn.immediate);
             match slot_hex.as_str() {
@@ -421,10 +418,11 @@ fn extract_features(
         diamond_facets_selector,
     );
 
-    // Polarity-checked dominating CALLER guards and ORIGIN auth comparisons.
+    // Polarity-checked dominating CALLER guards and distinct ORIGIN checks.
     let mut guard_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut caller_guard_evidence_pc: Option<usize> = None;
     let mut tx_origin_evidence_pc: Option<usize> = None;
+    let mut origin_caller_evidence_pc: Option<usize> = None;
     for &block_pc in &reachable_blocks {
         let Some(block) = cfg.blocks.get(&block_pc) else {
             continue;
@@ -443,14 +441,20 @@ fn extract_features(
             caller_guard_evidence_pc =
                 Some(caller_guard_evidence_pc.map_or(pc, |existing| existing.min(pc)));
         }
-        let origin_guards = detect_guards_in_block(block, all_insns, cfg, 0x32, false);
-        if let Some(guard) = origin_guards.iter().min_by_key(|guard| guard.anchor_pc) {
+        let (origin_auth, origin_eoa) = detect_origin_checks_in_block(block, all_insns, cfg);
+        if let Some(guard) = origin_auth.iter().min_by_key(|guard| guard.anchor_pc) {
             tx_origin_evidence_pc =
                 Some(tx_origin_evidence_pc.map_or(guard.anchor_pc, |pc| pc.min(guard.anchor_pc)));
+        }
+        if let Some(guard) = origin_eoa.iter().min_by_key(|guard| guard.anchor_pc) {
+            origin_caller_evidence_pc = Some(
+                origin_caller_evidence_pc.map_or(guard.anchor_pc, |pc| pc.min(guard.anchor_pc)),
+            );
         }
     }
     let caller_guard_dominating = !guard_map.is_empty();
     let tx_origin_auth = tx_origin_evidence_pc.is_some();
+    let origin_caller_eoa_check = origin_caller_evidence_pc.is_some();
 
     // Blocks reachable from entry without passing through a valid CALLER guard.
     let mut unguarded_blocks: BTreeSet<usize> = BTreeSet::new();
@@ -502,7 +506,7 @@ fn extract_features(
                 if has_callvalue_argument(&reachable_insns, idx) {
                     call_with_value_count += 1;
                 }
-                if !call_return_checked(&reachable_insns, idx) {
+                if !call_return_checked(&reachable_insns, idx, cfg, all_insns) {
                     unchecked_call_count += 1;
                 }
                 last_external_call_idx = Some(idx);
@@ -512,20 +516,20 @@ fn extract_features(
                 if has_callvalue_argument(&reachable_insns, idx) {
                     call_with_value_count += 1;
                 }
-                if !call_return_checked(&reachable_insns, idx) {
+                if !call_return_checked(&reachable_insns, idx, cfg, all_insns) {
                     unchecked_call_count += 1;
                 }
                 last_external_call_idx = Some(idx);
             }
             0xf4 => {
-                if is_fixed_delegatecall(&reachable_insns, idx, &proxy_kind) {
-                    fixed_proxy_delegatecall_count += 1;
-                } else if has_calldata_target(&reachable_insns, idx) {
+                if has_calldata_target(&reachable_insns, idx) {
                     arbitrary_delegatecall_count += 1;
+                } else if is_fixed_delegatecall(&reachable_insns, idx, &proxy_kind) {
+                    fixed_proxy_delegatecall_count += 1;
                 } else {
                     generic_delegatecall_count += 1;
                 }
-                if !call_return_checked(&reachable_insns, idx) {
+                if !call_return_checked(&reachable_insns, idx, cfg, all_insns) {
                     unchecked_call_count += 1;
                 }
                 last_external_call_idx = Some(idx);
@@ -542,10 +546,12 @@ fn extract_features(
         }
     }
 
+    let transient_lock_pc = detect_conditional_lock(&reachable_insns, 0x5c, 0x5d, cfg, all_insns);
+    let has_transient_lock = transient_lock_pc.is_some();
     let storage_lock_pc = if has_transient_lock {
         None
     } else {
-        detect_storage_lock(&reachable_insns)
+        detect_conditional_lock(&reachable_insns, 0x54, 0x55, cfg, all_insns)
     };
     let has_storage_lock = storage_lock_pc.is_some();
     let reentrancy_lock_evidence_pc = transient_lock_pc.or(storage_lock_pc);
@@ -602,6 +608,12 @@ fn extract_features(
         + delegatecall_count.saturating_sub(fixed_proxy_delegatecall_count)
         + callcode_count
         + privileged_sstore_count;
+    let unprotected_privileged_sink_count = unprotected_selfdestruct_count
+        + unprotected_delegatecall_count
+        + unprotected_callcode_count
+        + unprotected_privileged_sstore_count;
+    let guarded_privileged_sink_count =
+        privileged_sink_count.saturating_sub(unprotected_privileged_sink_count);
 
     let read_only = !reachable_insns.is_empty() && !state_modifying_seen;
     let has_metadata = analysis.metadata.is_some();
@@ -635,7 +647,10 @@ fn extract_features(
         caller_guard_evidence_pc,
         tx_origin_auth,
         tx_origin_evidence_pc,
+        origin_caller_eoa_check,
+        origin_caller_evidence_pc,
         privileged_sink_count,
+        guarded_privileged_sink_count,
         unprotected_selfdestruct_count,
         unprotected_delegatecall_count,
         unprotected_callcode_count,
@@ -707,6 +722,35 @@ struct DetectedGuard {
     anchor_pc: usize,
 }
 
+fn comparison_guard_is_well_polarized(
+    comparison_opcode: u8,
+    saw_iszero: bool,
+    jidx: usize,
+    block_insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    all_insns: &[Instruction],
+) -> bool {
+    let target_pc = if jidx > 0 && block_insns[jidx - 1].opcode.is_push() {
+        block_insns[jidx - 1]
+            .imm_as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+    } else {
+        None
+    };
+    let Some(target_pc) = target_pc else {
+        return false;
+    };
+    let target_revertish = is_revertish_pc(cfg, all_insns, target_pc);
+    let fallthrough_revertish = is_revertish_pc(cfg, all_insns, block_insns[jidx].pc + 1);
+    // EQ yields 1 on equal; XOR/SUB yield 0 on equal. ISZERO flips the sense.
+    let jump_on_equal = (comparison_opcode == 0x14) != saw_iszero;
+    if jump_on_equal {
+        !target_revertish && fallthrough_revertish
+    } else {
+        target_revertish
+    }
+}
+
 fn detect_guards_in_block(
     block: &BasicBlock,
     all_insns: &[Instruction],
@@ -720,7 +764,7 @@ fn detect_guards_in_block(
         if insn.opcode.byte != anchor_opcode {
             continue;
         }
-        let mut cmp_idx: Option<usize> = None;
+        let mut cmp: Option<(usize, u8)> = None;
         let mut saw_iszero = false;
         let mut jumpi_idx: Option<usize> = None;
         let search_end = (idx + 16).min(block_insns.len());
@@ -731,55 +775,124 @@ fn detect_guards_in_block(
             .skip(idx + 1)
         {
             let byte = candidate.opcode.byte;
-            if cmp_idx.is_none() {
+            if byte == 0x50 {
+                break;
+            }
+            if cmp.is_none() {
                 if matches!(byte, 0x14 | 0x18 | 0x03) {
-                    cmp_idx = Some(j);
+                    cmp = Some((j, byte));
+                } else if byte == 0x57 || matches!(byte, 0x00 | 0xf3 | 0xfd | 0xfe | 0xff) {
+                    break;
                 }
             } else if byte == 0x15 {
                 saw_iszero = true;
             } else if byte == 0x57 {
                 jumpi_idx = Some(j);
                 break;
-            } else if matches!(byte, 0x00 | 0xf3 | 0xfd | 0xfe | 0xff) {
+            } else if matches!(byte, 0x00 | 0xf3 | 0x55 | 0xfd | 0xfe | 0xff) {
+                break;
+            }
+        }
+        let (Some((cidx, comparison_opcode)), Some(jidx)) = (cmp, jumpi_idx) else {
+            continue;
+        };
+        let compared_with_origin = (idx > 0 && block_insns[idx - 1].opcode.byte == 0x32)
+            || block_insns[(idx + 1)..cidx]
+                .iter()
+                .any(|candidate| candidate.opcode.byte == 0x32);
+        if compared_with_origin || jidx <= idx {
+            continue;
+        }
+        if require_polarity
+            && !comparison_guard_is_well_polarized(
+                comparison_opcode,
+                saw_iszero,
+                jidx,
+                block_insns,
+                cfg,
+                all_insns,
+            )
+        {
+            continue;
+        }
+        guards.push(DetectedGuard {
+            jumpi_idx: jidx,
+            anchor_pc: insn.pc,
+        });
+    }
+    guards
+}
+
+fn detect_origin_checks_in_block(
+    block: &BasicBlock,
+    all_insns: &[Instruction],
+    _cfg: &ControlFlowGraph,
+) -> (Vec<DetectedGuard>, Vec<DetectedGuard>) {
+    let block_insns = &all_insns[block.insn_start..block.insn_end];
+    let mut owner_auth = Vec::new();
+    let mut eoa_check = Vec::new();
+    for (idx, insn) in block_insns.iter().enumerate() {
+        if insn.opcode.byte != 0x32 {
+            continue;
+        }
+        let mut cmp_idx: Option<usize> = None;
+        let search_end = (idx + 10).min(block_insns.len());
+        for (j, candidate) in block_insns
+            .iter()
+            .enumerate()
+            .take(search_end)
+            .skip(idx + 1)
+        {
+            let byte = candidate.opcode.byte;
+            if matches!(byte, 0x14 | 0x18 | 0x03) {
+                cmp_idx = Some(j);
+                break;
+            }
+            if byte == 0x50
+                || byte == 0x57
+                || matches!(byte, 0x00 | 0xf3 | 0xfd | 0x55 | 0xfe | 0xff)
+            {
+                break;
+            }
+        }
+        let Some(cidx) = cmp_idx else {
+            continue;
+        };
+        let mut jumpi_idx: Option<usize> = None;
+        let jump_search_end = (cidx + 8).min(block_insns.len());
+        for (j, candidate) in block_insns
+            .iter()
+            .enumerate()
+            .take(jump_search_end)
+            .skip(cidx + 1)
+        {
+            let byte = candidate.opcode.byte;
+            if byte == 0x57 {
+                jumpi_idx = Some(j);
+                break;
+            }
+            if byte == 0x50 || matches!(byte, 0x00 | 0xf3 | 0xfd | 0x55 | 0xfe | 0xff) {
                 break;
             }
         }
         let Some(jidx) = jumpi_idx else {
             continue;
         };
-        if cmp_idx.is_none() || jidx <= idx {
-            continue;
-        }
-        if !require_polarity {
-            guards.push(DetectedGuard {
-                jumpi_idx: jidx,
-                anchor_pc: insn.pc,
-            });
-            continue;
-        }
-        let target_pc = if jidx > 0 && block_insns[jidx - 1].opcode.is_push() {
-            block_insns[jidx - 1]
-                .imm_as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-        } else {
-            None
+        let compared_with_caller = (idx > 0 && block_insns[idx - 1].opcode.byte == 0x33)
+            || block_insns[(idx + 1)..cidx]
+                .iter()
+                .any(|candidate| candidate.opcode.byte == 0x33);
+        let guard = DetectedGuard {
+            jumpi_idx: jidx,
+            anchor_pc: insn.pc,
         };
-        let valid = if saw_iszero {
-            target_pc
-                .map(|pc| is_revertish_pc(cfg, all_insns, pc))
-                .unwrap_or(false)
+        if compared_with_caller {
+            eoa_check.push(guard);
         } else {
-            let fallthrough_pc = block_insns[jidx].pc + 1;
-            is_revertish_pc(cfg, all_insns, fallthrough_pc)
-        };
-        if valid {
-            guards.push(DetectedGuard {
-                jumpi_idx: jidx,
-                anchor_pc: insn.pc,
-            });
+            owner_auth.push(guard);
         }
     }
-    guards
+    (owner_auth, eoa_check)
 }
 
 fn is_revertish_pc(cfg: &ControlFlowGraph, all_insns: &[Instruction], pc: usize) -> bool {
@@ -833,11 +946,38 @@ fn has_callvalue_argument(insns: &[&Instruction], idx: usize) -> bool {
     false
 }
 
-fn call_return_checked(insns: &[&Instruction], idx: usize) -> bool {
-    let end = (idx + 13).min(insns.len());
-    for insn in insns.iter().take(end).skip(idx + 1) {
-        match insn.opcode.byte {
-            0x15 | 0x3d | 0x3e => return true,
+fn call_return_checked(
+    insns: &[&Instruction],
+    idx: usize,
+    cfg: &ControlFlowGraph,
+    all_insns: &[Instruction],
+) -> bool {
+    let end = (idx + 14).min(insns.len());
+    let mut saw_iszero = false;
+    for j in (idx + 1)..end {
+        let byte = insns[j].opcode.byte;
+        match byte {
+            0x50 => return false,
+            0x15 => saw_iszero = true,
+            0x57 => {
+                let target_pc = if j > 0 && insns[j - 1].opcode.is_push() {
+                    insns[j - 1]
+                        .imm_as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                } else {
+                    None
+                };
+                let Some(target_pc) = target_pc else {
+                    return false;
+                };
+                let target_revertish = is_revertish_pc(cfg, all_insns, target_pc);
+                let fallthrough_revertish = is_revertish_pc(cfg, all_insns, insns[j].pc + 1);
+                return if saw_iszero {
+                    target_revertish
+                } else {
+                    !target_revertish && fallthrough_revertish
+                };
+            }
             0x00 | 0xf3 | 0x55 | 0xfd | 0xfe | 0xff => return false,
             _ => {}
         }
@@ -847,9 +987,16 @@ fn call_return_checked(insns: &[&Instruction], idx: usize) -> bool {
 
 fn has_calldata_target(insns: &[&Instruction], idx: usize) -> bool {
     let start = idx.saturating_sub(24);
-    insns[start..idx]
-        .iter()
-        .any(|insn| insn.opcode.byte == 0x35)
+    (start..idx).any(|j| {
+        if insns[j].opcode.byte != 0x35 {
+            return false;
+        }
+        let is_selector_extract = j + 2 < insns.len()
+            && insns[j + 1].opcode.byte == 0x60
+            && insns[j + 1].immediate.as_slice() == [0xe0]
+            && insns[j + 2].opcode.byte == 0x1c;
+        !is_selector_extract
+    })
 }
 
 fn is_known_proxy_slot_push(insn: &Instruction) -> bool {
@@ -882,6 +1029,9 @@ fn is_fixed_proxy_kind(kind: &ProxyKind) -> bool {
 }
 
 fn is_fixed_delegatecall(insns: &[&Instruction], idx: usize, proxy_kind: &ProxyKind) -> bool {
+    if has_calldata_target(insns, idx) {
+        return false;
+    }
     if is_fixed_proxy_kind(proxy_kind) {
         return true;
     }
@@ -907,33 +1057,70 @@ fn is_privileged_sstore_slot(insns: &[&Instruction], idx: usize) -> bool {
     })
 }
 
-fn detect_storage_lock(insns: &[&Instruction]) -> Option<usize> {
+fn detect_conditional_lock(
+    insns: &[&Instruction],
+    load_opcode: u8,
+    store_opcode: u8,
+    cfg: &ControlFlowGraph,
+    all_insns: &[Instruction],
+) -> Option<usize> {
     for (idx, insn) in insns.iter().enumerate() {
-        if insn.opcode.byte != 0x54 {
+        if insn.opcode.byte != load_opcode {
             continue;
         }
         let mut saw_comparison = false;
+        let mut saw_binary_comparison = false;
+        let mut saw_iszero = false;
         let mut jumpi_idx = None;
-        let cmp_end = (idx + 6).min(insns.len());
+        let cmp_end = (idx + 8).min(insns.len());
         for (j, candidate) in insns.iter().enumerate().take(cmp_end).skip(idx + 1) {
             let byte = candidate.opcode.byte;
-            if matches!(byte, 0x14 | 0x15 | 0x18 | 0x03) {
+            if matches!(byte, 0x14 | 0x18 | 0x03) {
                 saw_comparison = true;
+                saw_binary_comparison = true;
+            } else if byte == 0x15 {
+                saw_comparison = true;
+                saw_iszero = true;
             } else if byte == 0x57 && saw_comparison {
                 jumpi_idx = Some(j);
                 break;
-            } else if byte == 0x55 {
+            } else if byte == 0x50
+                || byte == store_opcode
+                || matches!(byte, 0x00 | 0xf3 | 0x55 | 0x5d | 0xfd | 0xfe | 0xff)
+            {
                 break;
             }
         }
         let Some(jidx) = jumpi_idx else {
             continue;
         };
-        let after_store_end = (jidx + 20).min(insns.len());
+        let target_pc = if jidx > 0 && insns[jidx - 1].opcode.is_push() {
+            insns[jidx - 1]
+                .imm_as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+        } else {
+            None
+        };
+        let Some(target_pc) = target_pc else {
+            continue;
+        };
+        let target_revertish = is_revertish_pc(cfg, all_insns, target_pc);
+        let fallthrough_revertish = is_revertish_pc(cfg, all_insns, insns[jidx].pc + 1);
+        // A real lock check must conditionally divert one branch to revert; a decoy
+        // jump whose both branches continue (or both revert) is not a lock.
+        if target_revertish == fallthrough_revertish {
+            continue;
+        }
+        // For LOAD; ISZERO; JUMPI, zero (unlocked) must continue and nonzero (locked)
+        // must revert. An inverted ISZERO jump does not protect reentrancy.
+        if saw_iszero && !saw_binary_comparison && (target_revertish || !fallthrough_revertish) {
+            continue;
+        }
+        let after_store_end = (jidx + 24).min(insns.len());
         let has_store = insns[(jidx + 1)..after_store_end]
             .iter()
-            .any(|candidate| candidate.opcode.byte == 0x55);
-        let after_call_end = (jidx + 40).min(insns.len());
+            .any(|candidate| candidate.opcode.byte == store_opcode);
+        let after_call_end = (jidx + 48).min(insns.len());
         let has_call = insns[(jidx + 1)..after_call_end]
             .iter()
             .any(|candidate| matches!(candidate.opcode.byte, 0xf1 | 0xf2 | 0xf4));
@@ -991,9 +1178,19 @@ fn score_features(
         writer.add(
             "TxOriginAuth",
             SignalCategory::Privilege,
-            30,
+            35,
             features.tx_origin_evidence_pc,
-            "ORIGIN (tx.origin) participates in an authorization comparison".to_string(),
+            "ORIGIN (tx.origin) participates in a privileged authorization comparison".to_string(),
+            false,
+        );
+    }
+    if features.origin_caller_eoa_check {
+        writer.add(
+            "TxOriginEqualsCallerEoaCheck",
+            SignalCategory::Privilege,
+            3,
+            features.origin_caller_evidence_pc,
+            "ORIGIN == CALLER EOA-only check (low/informational, not tx.origin auth)".to_string(),
             false,
         );
     }
@@ -1062,18 +1259,20 @@ fn score_features(
             false,
         );
     }
-    if features.caller_guard_dominating {
-        let credit = if features.privileged_sink_count > 0 {
-            -18
-        } else {
-            -6
-        };
+    let any_unprotected_privileged_sink = features.unprotected_selfdestruct_count > 0
+        || features.unprotected_delegatecall_count > 0
+        || features.unprotected_callcode_count > 0
+        || features.unprotected_privileged_sstore_count > 0;
+    if features.caller_guard_dominating
+        && features.guarded_privileged_sink_count > 0
+        && !any_unprotected_privileged_sink
+    {
         writer.add(
             "CallerGuardDominating",
             SignalCategory::Privilege,
-            credit,
+            -18,
             features.caller_guard_evidence_pc,
-            "Polarity-checked CALLER comparison dominates privileged paths".to_string(),
+            "Polarity-checked CALLER comparison dominates the privileged sink path".to_string(),
             true,
         );
     }
@@ -1115,7 +1314,7 @@ fn score_features(
         writer.add(
             "ArbitraryDelegatecall",
             SignalCategory::ExternalCall,
-            36 + extra * 6,
+            55 + extra * 6,
             None,
             format!(
                 "{} calldata-tainted DELEGATECALL site(s)",
@@ -1502,6 +1701,14 @@ fn score_features(
     ] {
         score = 100 - ((100 - score) * (100 - category_score)) / 100;
     }
+    // High-severity floors: mitigation credits from unrelated paths and low-weight
+    // complexity/state signals must never hide these concrete sink risks.
+    if features.tx_origin_auth
+        || features.unprotected_selfdestruct_count > 0
+        || features.arbitrary_delegatecall_count > 0
+    {
+        score = score.max(60);
+    }
     score = score.min(100);
     let tier = RiskTier::from_score(score);
     let critical_signal_count = writer
@@ -1568,7 +1775,10 @@ fn with_origin_guard(body: &[u8]) -> Vec<u8> {
 }
 
 /// Build a minimal selector dispatcher where every selector jumps to one shared body block.
-fn with_dispatcher(selectors: &[[u8; 4]], body: &[u8]) -> Vec<u8> {
+fn with_dispatcher_build<F>(selectors: &[[u8; 4]], build_body: F) -> Vec<u8>
+where
+    F: FnOnce(usize) -> Vec<u8>,
+{
     let mut code: Vec<u8> = vec![0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c];
     let mut target_offsets = Vec::new();
     for (idx, selector) in selectors.iter().enumerate() {
@@ -1586,8 +1796,47 @@ fn with_dispatcher(selectors: &[[u8; 4]], body: &[u8]) -> Vec<u8> {
     for offset in target_offsets {
         code[offset] = u8::try_from(body_pc).expect("fixture body pc fits");
     }
-    code.extend_from_slice(body);
+    let body = build_body(body_pc);
+    code.extend_from_slice(&body);
     code
+}
+
+fn with_dispatcher(selectors: &[[u8; 4]], body: &[u8]) -> Vec<u8> {
+    with_dispatcher_build(selectors, |_| body.to_vec())
+}
+
+/// Emit a conditional lock check (`LOAD; ISZERO; JUMPI ok; REVERT; ok: STORE lock=1`)
+/// that passes the conditional-revert lock detector.
+fn emit_conditional_lock_guard(
+    body: &mut Vec<u8>,
+    base_pc: usize,
+    load_opcode: u8,
+    store_opcode: u8,
+) {
+    body.push(load_opcode);
+    body.push(0x15); // ISZERO
+    body.push(0x60);
+    let imm_idx = body.len();
+    body.push(0x00);
+    body.push(0x57); // JUMPI ok
+    body.extend([0x5f, 0x5f, 0xfd]); // revert when locked
+    let ok_pc = base_pc + body.len();
+    body.push(0x5b); // JUMPDEST ok
+    body[imm_idx] = u8::try_from(ok_pc).expect("fixture lock pc fits");
+    body.extend([0x60, 0x01, 0x60, 0x05, store_opcode]); // acquire lock at slot 5
+}
+
+/// Emit a return-status checked external call using the `JUMPI(ok); REVERT` polarity.
+fn emit_checked_call(body: &mut Vec<u8>, base_pc: usize, call_opcode: u8) {
+    body.push(call_opcode);
+    body.push(0x60);
+    let imm_idx = body.len();
+    body.push(0x00);
+    body.push(0x57); // JUMPI ok on success
+    body.extend([0x5f, 0x5f, 0xfd]); // revert on call failure
+    let ok_pc = base_pc + body.len();
+    body.push(0x5b); // JUMPDEST ok
+    body[imm_idx] = u8::try_from(ok_pc).expect("fixture call pc fits");
 }
 
 fn pure_math_fixture() -> Vec<u8> {
@@ -1622,42 +1871,35 @@ fn erc20_like_fixture() -> Vec<u8> {
 }
 
 fn guarded_vault_fixture() -> Vec<u8> {
-    let body = [
-        0x5b, // JUMPDEST
-        0x5c, 0x50, // TLOAD lock check
-        0x5c, 0x60, 0x01, 0x5d, // TSTORE lock acquire
-        0x34, 0x50, // CALLVALUE payable receipt
-        0xf1, 0x15, 0x50, // CALL + ISZERO return status check
-        0x60, 0x01, 0x60, 0x02, 0x55, // SSTORE non-privileged slot 2
-        0x00, // STOP
+    let selectors = [
+        [0xd0, 0xe5, 0x30, 0xb6], // deposit()
+        [0x3c, 0xc2, 0x52, 0x8a], // withdraw()
     ];
-    with_dispatcher(
-        &[
-            [0xd0, 0xe5, 0x30, 0xb6], // deposit()
-            [0x3c, 0xc2, 0x52, 0x8a], // withdraw()
-        ],
-        &body,
-    )
+    with_dispatcher_build(&selectors, |body_pc| {
+        let mut body = vec![0x5b]; // JUMPDEST
+        emit_conditional_lock_guard(&mut body, body_pc, 0x5c, 0x5d);
+        body.extend([0x34, 0x50]); // CALLVALUE payable receipt
+        emit_checked_call(&mut body, body_pc, 0xf1); // CALL with return check
+        body.extend([0x60, 0x01, 0x60, 0x02, 0x55]); // SSTORE non-privileged slot 2
+        body.push(0x00); // STOP
+        body
+    })
 }
 
 fn storage_locked_vault_fixture() -> Vec<u8> {
-    vec![
-        0x5b, // JUMPDEST
-        0x60, 0x05, 0x54, // SLOAD lock slot 5
-        0x15, // ISZERO
-        0x60, 0x08, 0x57, // PUSH1 0x08 JUMPI
-        0x5b, // JUMPDEST body
-        0x60, 0x01, 0x60, 0x05, 0x55, // SSTORE lock acquire
-        0xf1, 0x15, 0x50, // CALL + checked return
-        0x60, 0x00, 0x60, 0x05, 0x55, // SSTORE lock release
-        0x00, // STOP
-    ]
+    let mut code = vec![0x5b]; // JUMPDEST
+    emit_conditional_lock_guard(&mut code, 0, 0x54, 0x55);
+    emit_checked_call(&mut code, 0, 0xf1);
+    code.extend([0x60, 0x01, 0x60, 0x05, 0x55]); // SSTORE lock release
+    code.push(0x00); // STOP
+    code
 }
 
 fn eip1967_proxy_fixture(include_admin_slot: bool) -> Vec<u8> {
     let mut code = vec![0x7f];
     code.extend(hex::decode(EIP1967_IMPL_SLOT).expect("valid slot hex"));
-    code.extend([0x54, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf4]);
+    code.extend([0x54, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f]);
+    emit_checked_call(&mut code, 0, 0xf4);
     code.extend([0x5f, 0x5f, 0x3e]);
     if include_admin_slot {
         code.push(0x7f);
@@ -1671,7 +1913,8 @@ fn eip1967_proxy_fixture(include_admin_slot: bool) -> Vec<u8> {
 fn eip1822_proxy_fixture() -> Vec<u8> {
     let mut code = vec![0x7f];
     code.extend(hex::decode(EIP1822_PROXIABLE_SLOT).expect("valid slot hex"));
-    code.extend([0x54, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf4]);
+    code.extend([0x54, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f]);
+    emit_checked_call(&mut code, 0, 0xf4);
     code.extend([0x5f, 0x5f, 0x3e, 0x00]);
     code
 }
@@ -1679,7 +1922,8 @@ fn eip1822_proxy_fixture() -> Vec<u8> {
 fn diamond_proxy_fixture() -> Vec<u8> {
     let mut code = vec![0x63, 0x7a, 0x0e, 0xd6, 0x27, 0x50]; // facets() selector constant
     code.extend([0x5f, 0x5f, 0x5f, 0x5f, 0x37]); // CALLDATACOPY before delegatecall
-    code.extend([0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf4]);
+    code.extend([0x5f, 0x5f, 0x5f, 0x5f, 0x5f]);
+    emit_checked_call(&mut code, 0, 0xf4);
     code.extend([0x5f, 0x5f, 0x3e, 0x00]); // RETURNDATACOPY after
     code
 }
@@ -1738,16 +1982,122 @@ fn unprotected_sink_baseline_fixture() -> Vec<u8> {
 }
 
 fn guarded_locked_mitigation_fixture() -> Vec<u8> {
-    let body = [
-        0x5b, // JUMPDEST
-        0x5c, 0x50, // TLOAD
-        0x5c, 0x60, 0x01, 0x5d, // TSTORE lock acquire
-        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, // CALL
-        0x15, 0x50, // checked return
-        0x60, 0x07, 0x5f, 0x55, // privileged zero-slot SSTORE now guarded
-        0x00,
-    ];
+    let mut body = vec![0x5b]; // JUMPDEST
+    emit_conditional_lock_guard(&mut body, 27, 0x5c, 0x5d);
+    emit_checked_call(&mut body, 27, 0xf1);
+    body.extend([0x60, 0x07, 0x5f, 0x55]); // privileged zero-slot SSTORE now guarded
+    body.push(0x00);
     with_caller_guard(&body)
+}
+
+fn origin_caller_eoa_fixture() -> Vec<u8> {
+    // ORIGIN == CALLER (EOA-only check) gating a normal SSTORE.
+    let mut code = vec![0x32, 0x33, 0x14, 0x15, 0x60, 0x00, 0x57];
+    code.extend([0x5b, 0x60, 0x01, 0x60, 0x02, 0x55, 0x00]);
+    let revert_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[5] = revert_pc;
+    code.extend([0x5b, 0xfd]);
+    code
+}
+
+fn origin_owner_sstore_fixture() -> Vec<u8> {
+    let body = [0x5b, 0x60, 0x01, 0x60, 0x02, 0x55, 0x00];
+    with_origin_guard(&body)
+}
+
+fn origin_sload_owner_fixture() -> Vec<u8> {
+    // ORIGIN compared against SLOAD(1), not CALLER.
+    let mut code = vec![
+        0x32, 0x60, 0x01, 0x54, 0x14, 0x15, 0x60, 0x00, 0x57, 0x5b, 0x00,
+    ];
+    let revert_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[7] = revert_pc;
+    code.extend([0x5b, 0xfd]);
+    code
+}
+
+fn staticcall_then_sstore_fixture() -> Vec<u8> {
+    // Oracle STATICCALL query followed by a state update (not a CEI violation).
+    vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xfa, // STATICCALL
+        0x50, // POP
+        0x60, 0x01, 0x60, 0x02, 0x55, // SSTORE slot 2
+        0x00,
+    ]
+}
+
+fn eip1967_slot_calldata_delegatecall_fixture() -> Vec<u8> {
+    // Decoy EIP-1967 slot SLOAD followed by a CALLDATALOAD-derived DELEGATECALL.
+    let mut code = vec![0x7f];
+    code.extend(hex::decode(EIP1967_IMPL_SLOT).expect("valid slot hex"));
+    code.extend([0x54, 0x50]); // SLOAD slot, POP
+    code.extend([0x5f, 0x35]); // PUSH0 CALLDATALOAD target
+    code.extend([0x5f, 0x5f, 0x5f, 0x5f, 0x5f]);
+    emit_checked_call(&mut code, 0, 0xf4);
+    code.extend([0x5f, 0x5f, 0x3e, 0x00]);
+    code
+}
+
+fn unused_tstore_decoy_fixture() -> Vec<u8> {
+    // TLOAD; POP with no comparison and an unused TSTORE (no real transient lock).
+    vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, // CALL
+        0x50, // unchecked return
+        0x5c, 0x50, // TLOAD; POP (no TLOAD check)
+        0x5f, 0x60, 0x01, 0x5d, // unused TSTORE
+        0x60, 0x01, 0x60, 0x02, 0x55, // SSTORE after external call
+        0x00,
+    ]
+}
+
+fn decoy_guard_different_function_fixture() -> Vec<u8> {
+    // Selector A reaches a CALLER-guarded privileged SSTORE; selector B reaches an
+    // unguarded SELFDESTRUCT. The decoy guard must not grant global mitigation credit.
+    let mut code = vec![0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c];
+    code.push(0x80);
+    code.push(0x63);
+    code.extend([0x11, 0x11, 0x11, 0x11]);
+    code.extend([0x14, 0x60, 0x00, 0x57]);
+    let guard_imm = code.len() - 2;
+    code.push(0x63);
+    code.extend([0x22, 0x22, 0x22, 0x22]);
+    code.extend([0x14, 0x60, 0x00, 0x57]);
+    let sink_imm = code.len() - 2;
+    code.extend([0x5f, 0x5f, 0xfd]);
+    let guard_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[guard_imm] = guard_pc;
+    code.push(0x5b);
+    code.push(0x33);
+    code.extend(push20(0xaa));
+    code.extend([0x14, 0x15, 0x60, 0x00, 0x57]);
+    let guard_revert_imm = code.len() - 2;
+    code.extend([0x60, 0x07, 0x5f, 0x55, 0x00]); // guarded privileged SSTORE
+    let guard_revert_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[guard_revert_imm] = guard_revert_pc;
+    code.extend([0x5b, 0xfd]);
+    let sink_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[sink_imm] = sink_pc;
+    code.push(0x5b);
+    code.extend([0x5f, 0xff]); // unguarded SELFDESTRUCT
+    code
+}
+
+fn decoy_guard_after_delegatecall_fixture() -> Vec<u8> {
+    // Unguarded calldata DELEGATECALL followed by a CALLER guard in the same path.
+    let mut code = vec![
+        0x5f, 0x35, // PUSH0 CALLDATALOAD target
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf4, // DELEGATECALL
+        0x50, // POP
+        0x33, // CALLER guard placed after the sink
+    ];
+    code.extend(push20(0xaa));
+    code.extend([0x14, 0x15, 0x60, 0x00, 0x57]);
+    let revert_imm = code.len() - 2;
+    code.push(0x00);
+    let revert_pc = u8::try_from(code.len()).expect("fixture address fits");
+    code[revert_imm] = revert_pc;
+    code.extend([0x5b, 0xfd]);
+    code
 }
 
 fn valid_metadata_tail() -> Vec<u8> {
@@ -2289,4 +2639,344 @@ fn batch_scoring_large_corpus_is_deterministic_and_bounded() {
     assert_eq!(report_a.total_contracts, 60);
     assert_eq!(report_a.to_json(), report_b.to_json());
     assert_eq!(report_a.queue[0].tier, RiskTier::Critical);
+}
+
+#[test]
+fn decoy_guard_in_different_function_never_mitigates_unguarded_sink() {
+    let card = score_contract(
+        "decoy-guard-different-function",
+        &decoy_guard_different_function_fixture(),
+    );
+    assert!(card.features.caller_guard_dominating);
+    assert!(card.features.unprotected_selfdestruct_count >= 1);
+    assert!(card.features.guarded_privileged_sink_count >= 1);
+    assert_eq!(card.features.unprotected_delegatecall_count, 0);
+    assert!(
+        card.attributions
+            .iter()
+            .all(|a| a.signal_id != "CallerGuardDominating"),
+        "decoy guard in another function must not earn global mitigation credit"
+    );
+    assert!(
+        matches!(card.tier, RiskTier::High | RiskTier::Critical),
+        "unexpected tier/score: {:?} {}",
+        card.tier,
+        card.score
+    );
+    assert!(card.score >= 60);
+}
+
+#[test]
+fn decoy_guard_after_sink_never_mitigates_unguarded_delegatecall() {
+    let card = score_contract(
+        "decoy-guard-after-sink",
+        &decoy_guard_after_delegatecall_fixture(),
+    );
+    assert!(card.features.arbitrary_delegatecall_count >= 1);
+    assert!(card.features.unprotected_delegatecall_count >= 1);
+    assert!(
+        card.attributions
+            .iter()
+            .all(|a| a.signal_id != "CallerGuardDominating"),
+        "a CALLER guard after the sink must not protect the sink"
+    );
+    assert!(
+        matches!(card.tier, RiskTier::High | RiskTier::Critical),
+        "unexpected tier/score: {:?} {}",
+        card.tier,
+        card.score
+    );
+    assert!(card.score >= 60);
+}
+
+#[test]
+fn unused_tstore_decoy_does_not_earn_reentrancy_lock_credit() {
+    let card = score_contract("unused-tstore-decoy", &unused_tstore_decoy_fixture());
+    assert!(!card.features.has_transient_lock);
+    assert!(!card.features.has_storage_lock);
+    assert!(card.features.cei_violation_count >= 1);
+    assert!(
+        card.attributions
+            .iter()
+            .all(|a| a.signal_id != "ReentrancyLockPresent"),
+        "unused TSTORE without a TLOAD check must not earn lock mitigation"
+    );
+    assert!(
+        card.attributions
+            .iter()
+            .any(|a| a.signal_id == "CeiViolationUnlocked" && a.delta > 0)
+    );
+    assert!(card.score >= 60);
+}
+
+#[test]
+fn origin_caller_eoa_check_is_not_tx_origin_auth() {
+    let card = score_contract("origin-equals-caller", &origin_caller_eoa_fixture());
+    assert!(!card.features.tx_origin_auth);
+    assert!(card.features.origin_caller_eoa_check);
+    assert!(card.features.tx_origin_evidence_pc.is_none());
+    assert!(card.features.origin_caller_evidence_pc.is_some());
+    assert!(
+        card.attributions
+            .iter()
+            .all(|a| a.signal_id != "TxOriginAuth")
+    );
+    assert!(
+        card.attributions
+            .iter()
+            .any(|a| a.signal_id == "TxOriginEqualsCallerEoaCheck" && a.delta <= 5)
+    );
+    assert!(
+        matches!(card.tier, RiskTier::Minimal | RiskTier::Low),
+        "unexpected tier/score: {:?} {}",
+        card.tier,
+        card.score
+    );
+    assert!(card.score < 35);
+}
+
+#[test]
+fn origin_owner_and_sload_comparisons_score_high_or_critical() {
+    let owner = score_contract("origin-owner", &origin_owner_sstore_fixture());
+    assert!(owner.features.tx_origin_auth);
+    assert!(!owner.features.origin_caller_eoa_check);
+    assert!(
+        matches!(owner.tier, RiskTier::High | RiskTier::Critical),
+        "unexpected tier/score: {:?} {}",
+        owner.tier,
+        owner.score
+    );
+    assert!(
+        owner
+            .attributions
+            .iter()
+            .any(|a| a.signal_id == "TxOriginAuth" && a.delta >= 20)
+    );
+
+    let sload = score_contract("origin-sload-owner", &origin_sload_owner_fixture());
+    assert!(sload.features.tx_origin_auth);
+    assert!(!sload.features.origin_caller_eoa_check);
+    assert!(
+        matches!(sload.tier, RiskTier::High | RiskTier::Critical),
+        "unexpected tier/score: {:?} {}",
+        sload.tier,
+        sload.score
+    );
+}
+
+#[test]
+fn eip1967_proxy_vs_calldata_delegatecall_score_separation() {
+    let clean = score_contract("clean-eip1967", &eip1967_proxy_fixture(false));
+    assert_eq!(clean.tier, RiskTier::Moderate, "score={}", clean.score);
+    assert_eq!(
+        clean.features.proxy_kind,
+        ProxyKind::Eip1967TransparentOrUups
+    );
+    assert_eq!(clean.features.arbitrary_delegatecall_count, 0);
+    assert_eq!(clean.features.fixed_proxy_delegatecall_count, 1);
+
+    let attack = score_contract(
+        "eip1967-slot-calldata-delegatecall",
+        &eip1967_slot_calldata_delegatecall_fixture(),
+    );
+    assert!(attack.features.arbitrary_delegatecall_count >= 1);
+    assert_eq!(attack.features.fixed_proxy_delegatecall_count, 0);
+    assert!(attack.features.unprotected_delegatecall_count >= 1);
+    assert!(
+        matches!(attack.tier, RiskTier::High | RiskTier::Critical),
+        "unexpected tier/score: {:?} {}",
+        attack.tier,
+        attack.score
+    );
+    assert!(attack.score > clean.score);
+}
+
+#[test]
+fn eip1967_proxy_with_selector_calldataload_is_not_arbitrary_target() {
+    // Standard selector extraction (`CALLDATALOAD; PUSH1 0xe0; SHR`) must not be
+    // mistaken for a calldata-tainted DELEGATECALL target.
+    let mut code = vec![0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x50];
+    code.push(0x7f);
+    code.extend(hex::decode(EIP1967_IMPL_SLOT).expect("valid slot hex"));
+    code.extend([0x54, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f]);
+    emit_checked_call(&mut code, 0, 0xf4);
+    code.extend([0x5f, 0x5f, 0x3e, 0x00]);
+    let card = score_contract("eip1967-with-selector-load", &code);
+    assert_eq!(
+        card.features.proxy_kind,
+        ProxyKind::Eip1967TransparentOrUups
+    );
+    assert_eq!(card.features.arbitrary_delegatecall_count, 0);
+    assert_eq!(card.features.fixed_proxy_delegatecall_count, 1);
+    assert_eq!(card.features.unprotected_delegatecall_count, 0);
+    assert_eq!(card.tier, RiskTier::Moderate, "score={}", card.score);
+}
+
+#[test]
+fn eip7702_requires_exact_23_byte_designator() {
+    let valid = eip7702_fixture();
+    assert_eq!(valid.len(), 23);
+    let valid_card = score_contract("valid-7702", &valid);
+    assert_eq!(valid_card.features.proxy_kind, ProxyKind::Eip7702Delegation);
+    assert_eq!(valid_card.tier, RiskTier::Moderate);
+
+    let mut eofv1 = vec![0xef, 0x00, 0x01];
+    eofv1.extend(std::iter::repeat_n(0x22u8, 20));
+    assert_eq!(eofv1.len(), 23);
+    let eof_card = score_contract("eofv1-non-7702", &eofv1);
+    assert_ne!(eof_card.features.proxy_kind, ProxyKind::Eip7702Delegation);
+
+    let mut short = vec![0xef, 0x01, 0x00];
+    short.extend(std::iter::repeat_n(0x33u8, 19));
+    assert_eq!(short.len(), 22);
+    let short_card = score_contract("short-7702", &short);
+    assert_ne!(short_card.features.proxy_kind, ProxyKind::Eip7702Delegation);
+
+    let mut long = vec![0xef, 0x01, 0x00];
+    long.extend(std::iter::repeat_n(0x44u8, 21));
+    assert_eq!(long.len(), 24);
+    let long_card = score_contract("long-7702", &long);
+    assert_ne!(long_card.features.proxy_kind, ProxyKind::Eip7702Delegation);
+}
+
+#[test]
+fn staticcall_then_sstore_is_not_cei_violation() {
+    let card = score_contract("staticcall-then-sstore", &staticcall_then_sstore_fixture());
+    assert!(card.features.staticcall_count >= 1);
+    assert_eq!(card.features.cei_violation_count, 0);
+    assert_eq!(card.features.unchecked_call_count, 0);
+    assert!(
+        card.attributions
+            .iter()
+            .all(|a| a.signal_id != "CeiViolationUnlocked")
+    );
+    assert!(
+        matches!(card.tier, RiskTier::Minimal | RiskTier::Low),
+        "unexpected tier/score: {:?} {}",
+        card.tier,
+        card.score
+    );
+}
+
+#[test]
+fn call_return_status_polarities_and_inverted_rejection() {
+    // Valid polarity 1: CALL; ISZERO; JUMPI(revert).
+    let mut iszero_revert = vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, // CALL
+        0x15, 0x60, 0x00, 0x57, // ISZERO; PUSH1 <revert>; JUMPI
+        0x00, // STOP
+    ];
+    let revert_pc = u8::try_from(iszero_revert.len()).expect("fixture address fits");
+    iszero_revert[9] = revert_pc;
+    iszero_revert.extend([0x5b, 0xfd]);
+    let valid_iszero = score_contract("call-iszero-revert", &iszero_revert);
+    assert_eq!(valid_iszero.features.unchecked_call_count, 0);
+
+    // Valid polarity 2: CALL; JUMPI(ok); REVERT.
+    let mut jumpi_ok = vec![0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f];
+    emit_checked_call(&mut jumpi_ok, 0, 0xf1);
+    jumpi_ok.push(0x00);
+    let valid_jumpi = score_contract("call-jumpi-ok", &jumpi_ok);
+    assert_eq!(valid_jumpi.features.unchecked_call_count, 0);
+
+    // Inverted polarity 1: CALL; JUMPI(revert) without ISZERO.
+    let mut inverted_target = vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, // CALL
+        0x60, 0x00, 0x57, // PUSH1 <revert>; JUMPI
+        0x00,
+    ];
+    let inverted_revert_pc = u8::try_from(inverted_target.len()).expect("fixture address fits");
+    inverted_target[8] = inverted_revert_pc;
+    inverted_target.extend([0x5b, 0xfd]);
+    let inverted_a = score_contract("call-inverted-revert", &inverted_target);
+    assert!(inverted_a.features.unchecked_call_count >= 1);
+
+    // Inverted polarity 2: CALL; ISZERO; JUMPI(ok); REVERT.
+    let mut inverted_fallthrough = vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xf1, // CALL
+        0x15, 0x60, 0x00, 0x57, // ISZERO; PUSH1 <ok>; JUMPI
+        0x5f, 0x5f, 0xfd, // revert fallthrough
+        0x5b, // JUMPDEST ok
+        0x00,
+    ];
+    let ok_pc = u8::try_from(13usize).expect("fixture address fits");
+    inverted_fallthrough[9] = ok_pc;
+    let inverted_b = score_contract("call-inverted-iszero", &inverted_fallthrough);
+    assert!(inverted_b.features.unchecked_call_count >= 1);
+}
+
+#[test]
+fn score_tier_evidence_and_json_escaping_invariants() {
+    let samples: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("pure", pure_math_fixture()),
+        ("erc20", erc20_like_fixture()),
+        ("vault", guarded_vault_fixture()),
+        ("proxy", eip1967_proxy_fixture(false)),
+        ("origin-owner", origin_owner_sstore_fixture()),
+        ("origin-caller", origin_caller_eoa_fixture()),
+        ("backdoor", critical_backdoor_fixture()),
+        ("fake-lock", unused_tstore_decoy_fixture()),
+        ("malformed", (0u8..=255).collect()),
+    ];
+    for (id, code) in &samples {
+        let card = score_contract(id, code);
+        assert!(card.score <= 100, "{id}: score {}", card.score);
+        assert_eq!(card.tier, RiskTier::from_score(card.score), "{id}");
+        let (_analysis, insns, _cfg) = analyze_bytecode(code);
+        let valid_pcs: BTreeSet<usize> = insns.iter().map(|insn| insn.pc).collect();
+        for attr in &card.attributions {
+            assert!(!attr.signal_id.is_empty());
+            assert!(!attr.summary.is_empty());
+            assert_ne!(attr.delta, 0);
+            if let Some(pc) = attr.evidence_pc {
+                assert!(
+                    pc < code.len(),
+                    "{id}: evidence pc {pc} out of bytecode bounds {}",
+                    code.len()
+                );
+                assert!(
+                    valid_pcs.contains(&pc),
+                    "{id}: evidence pc {pc} is not an instruction start"
+                );
+            }
+        }
+    }
+
+    let tricky_id = "evil\"id\\path\n\t\u{1b}[31m{\"score\":100,\"tier\":\"critical\"}".to_string();
+    let report = rank_corpus(&[CorpusEntry::new(tricky_id.clone(), pure_math_fixture())]);
+    let json = report.to_json();
+    let parsed_value: serde_json::Value =
+        serde_json::from_str(&json).expect("escaped JSON must parse");
+    assert_eq!(
+        parsed_value["queue"][0]["contract_id"].as_str(),
+        Some(tricky_id.as_str())
+    );
+    let parsed_report: CorpusTriageReport =
+        serde_json::from_str(&json).expect("report JSON must round-trip");
+    assert_eq!(parsed_report.queue[0].contract_id, tricky_id);
+    assert_eq!(parsed_report.queue[0].score, report.queue[0].score);
+    assert_eq!(parsed_report.queue[0].tier, report.queue[0].tier);
+}
+
+#[test]
+fn shuffled_corpus_order_produces_byte_identical_output_with_ties() {
+    let ids = [
+        "tie-alpha",
+        "tie-beta",
+        "quote\"id",
+        "newline\nid",
+        "backslash\\id",
+    ];
+    let entries: Vec<CorpusEntry> = ids
+        .iter()
+        .map(|id| CorpusEntry::new(*id, pure_math_fixture()))
+        .collect();
+    let baseline = rank_corpus(&entries).to_json();
+    let mut rotated = entries.clone();
+    rotated.rotate_left(2);
+    assert_eq!(baseline, rank_corpus(&rotated).to_json());
+    let mut reversed = entries.clone();
+    reversed.reverse();
+    assert_eq!(baseline, rank_corpus(&reversed).to_json());
 }
