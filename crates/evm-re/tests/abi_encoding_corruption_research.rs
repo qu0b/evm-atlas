@@ -126,7 +126,7 @@ fn analyze_insns(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<AbiFindin
     let mut dirty_uses: BTreeMap<(usize, Option<u64>), DirtyAggregate> = BTreeMap::new();
 
     for (&block_pc, sim) in &sims {
-        let block_facts = facts.get(&block_pc).copied().unwrap_or_default();
+        let block_facts = facts.get(&block_pc).cloned().unwrap_or_default();
 
         detect_returnbomb(
             block_pc,
@@ -145,10 +145,22 @@ fn analyze_insns(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<AbiFindin
             &mut raw_findings,
         );
         detect_encode_packed_collision(block_pc, sim, &block_selectors, &mut raw_findings);
-        collect_dirty_uses(sim, &mut dirty_uses);
+        collect_dirty_uses(sim, &block_facts, &mut dirty_uses);
     }
 
     for ((source_pc, offset), aggregate) in dirty_uses {
+        // An unmasked value is only a dirty-upper-bits hazard when it actually flows into an
+        // address-consuming context. Raw uint256 amounts/IDs hashed or stored as values are not
+        // address hazards.
+        let has_address_sink = aggregate.sinks.iter().any(|sink| {
+            matches!(
+                *sink,
+                "CALL" | "CALLCODE" | "DELEGATECALL" | "STATICCALL" | "EQ"
+            )
+        });
+        if !has_address_sink {
+            continue;
+        }
         let block_pc = pc_to_block(insns, cfg, source_pc);
         let selectors = selectors_for_block(&block_selectors, block_pc);
         let sinks = aggregate.sinks.into_iter().collect::<Vec<_>>().join(", ");
@@ -260,6 +272,17 @@ fn detect_returnbomb(
         if facts.ret_max.is_some() {
             continue;
         }
+        // Forwarding the callee's return data unchanged (`RETURNDATACOPY` followed only by
+        // stack preparation for `RETURN`/`REVERT` of `RETURNDATASIZE` bytes) is the standard
+        // proxy and revert-bubbling idiom, not a best-effort return-data bomb.
+        if copy.passthrough_tail
+            && sim
+                .exit
+                .as_ref()
+                .is_some_and(|exit| uses_ret_size(&exit.size))
+        {
+            continue;
+        }
         let Some(call_pc) = prior_call_pc(block_pc, copy.pc, sims, predecessors) else {
             continue;
         };
@@ -363,8 +386,13 @@ fn detect_encode_packed_collision(
     block_selectors: &BTreeMap<usize, BTreeSet<String>>,
     out: &mut Vec<(usize, AbiFinding)>,
 ) {
+    let mut write_cursor = 0usize;
     for keccak in &sim.keccaks {
-        let writes = &sim.mem_writes[..keccak.write_count.min(sim.mem_writes.len())];
+        let end = keccak.write_count.min(sim.mem_writes.len());
+        let start = write_cursor.min(end);
+        // Writes already consumed by an earlier KECCAK belong to that hash, not this one.
+        let writes = &sim.mem_writes[start..end];
+        write_cursor = end;
         let mut segment: Vec<&MemWriteEvent> = Vec::new();
 
         for write in writes {
@@ -463,9 +491,15 @@ fn writes_feed_keccak(
 
 fn collect_dirty_uses(
     sim: &BlockSim,
+    facts: &PathFacts,
     aggregates: &mut BTreeMap<(usize, Option<u64>), DirtyAggregate>,
 ) {
     for sink in &sim.dirty_sinks {
+        if let Some(offset) = sink.offset
+            && facts.cleaned_offsets.contains(&offset)
+        {
+            continue;
+        }
         let entry = aggregates
             .entry((sink.source_pc, sink.offset))
             .or_insert_with(|| DirtyAggregate {
@@ -489,12 +523,20 @@ struct DirtyAggregate {
 #[derive(Debug, Clone, Default)]
 struct BlockSim {
     guard_cond: Option<SymVal>,
+    exit: Option<ExitEvent>,
     calldata_loads: Vec<CalldataLoadEvent>,
     ret_copies: Vec<ReturnDataCopyEvent>,
     calls: Vec<CallEvent>,
     keccaks: Vec<KeccakEvent>,
     mem_writes: Vec<MemWriteEvent>,
     dirty_sinks: Vec<DirtySinkEvent>,
+}
+
+#[derive(Debug, Clone)]
+struct ExitEvent {
+    #[allow(dead_code)]
+    offset: SymVal,
+    size: SymVal,
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +553,8 @@ struct ReturnDataCopyEvent {
     #[allow(dead_code)]
     offset: SymVal,
     len: SymVal,
+    /// True when only stack preparation for a `RETURN`/`REVERT` follows this copy in the block.
+    passthrough_tail: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -603,7 +647,7 @@ fn simulate_block(insns: &[Instruction], start: usize, end: usize) -> BlockSim {
     let mut stack: Vec<SymVal> = Vec::new();
     let mut mem: BTreeMap<u64, SymVal> = BTreeMap::new();
 
-    for insn in &insns[start..end] {
+    for (rel_idx, insn) in insns[start..end].iter().enumerate() {
         let byte = insn.opcode.byte;
         match byte {
             0x5f => stack.push(SymVal::Const(ZERO_WORD)),
@@ -696,15 +740,17 @@ fn simulate_block(insns: &[Instruction], start: usize, end: usize) -> BlockSim {
             }
             0x3d => stack.push(SymVal::RetDataSize),
             0x3e => {
-                // RETURNDATACOPY(destOffset, offset, size).
+                // RETURNDATACOPY(destOffset, offset, size): dest is top, offset second, size third.
                 let dest = pop_val(&mut stack);
                 let offset = pop_val(&mut stack);
                 let len = pop_val(&mut stack);
+                let passthrough_tail = is_passthrough_tail(&insns[start + rel_idx + 1..end]);
                 sim.ret_copies.push(ReturnDataCopyEvent {
                     pc: insn.pc,
                     dest,
                     offset,
                     len,
+                    passthrough_tail,
                 });
             }
             0x51 => {
@@ -785,6 +831,12 @@ fn simulate_block(insns: &[Instruction], start: usize, end: usize) -> BlockSim {
                     value: None,
                 });
             }
+            0xf3 | 0xfd => {
+                // RETURN/REVERT(offset, size): offset is top, size second.
+                let offset = pop_val(&mut stack);
+                let size = pop_val(&mut stack);
+                sim.exit = Some(ExitEvent { offset, size });
+            }
             0xf1 | 0xf2 => {
                 // CALL/CALLCODE(gas, address, value, inOff, inSize, outOff, outSize).
                 let _gas = pop_val(&mut stack);
@@ -836,6 +888,17 @@ fn simulate_block(insns: &[Instruction], start: usize, end: usize) -> BlockSim {
     }
 
     sim
+}
+
+fn is_passthrough_tail(insns: &[Instruction]) -> bool {
+    for insn in insns {
+        match insn.opcode.byte {
+            0xf3 | 0xfd => return true,
+            0x5f..=0x7f | 0x80..=0x9f | 0x3d | 0x5a => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn collect_keccak_dirty_sinks(
@@ -960,12 +1023,15 @@ fn ret_expr_is_capped(value: &SymVal) -> bool {
 // Guard / path-fact dataflow
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PathFacts {
     /// Minimum CALLDATASIZE guaranteed on every path reaching a block.
     calldata_min: u64,
     /// Maximum RETURNDATASIZE guaranteed on every path reaching a block, if bounded.
     ret_max: Option<u64>,
+    /// Calldata offsets whose upper 96 bits were proven zero (for example by a Vyper
+    /// `SHR(160, value)` clamp) on every path reaching a block.
+    cleaned_offsets: BTreeSet<u64>,
 }
 
 impl PathFacts {
@@ -987,9 +1053,17 @@ impl PathFacts {
             (Some(a), Some(b)) => Some(a.max(b)),
             _ => None,
         };
-        let changed = new_min != self.calldata_min || new_ret != self.ret_max;
+        let new_cleaned: BTreeSet<u64> = self
+            .cleaned_offsets
+            .intersection(&other.cleaned_offsets)
+            .copied()
+            .collect();
+        let changed = new_min != self.calldata_min
+            || new_ret != self.ret_max
+            || new_cleaned != self.cleaned_offsets;
         self.calldata_min = new_min;
         self.ret_max = new_ret;
+        self.cleaned_offsets = new_cleaned;
         changed
     }
 }
@@ -1015,7 +1089,7 @@ fn propagate_facts(
         let Some(block) = cfg.blocks.get(&block_pc) else {
             continue;
         };
-        let Some(current_facts) = facts.get(&block_pc).copied() else {
+        let Some(current_facts) = facts.get(&block_pc).cloned() else {
             continue;
         };
         let guard_cond = sims.get(&block_pc).and_then(|sim| sim.guard_cond.as_ref());
@@ -1024,7 +1098,7 @@ fn propagate_facts(
             if !cfg.blocks.contains_key(&edge.target_pc) {
                 continue;
             }
-            let mut next_facts = current_facts;
+            let mut next_facts = current_facts.clone();
             if let Some(cond) = guard_cond {
                 match edge.kind {
                     EdgeKind::ConditionalJumpTrue => {
@@ -1050,6 +1124,7 @@ fn propagate_facts(
 }
 
 fn apply_cond_facts(cond: &SymVal, truth: bool, facts: &mut PathFacts) {
+    record_clean_guards(cond, truth, facts);
     match cond {
         SymVal::Unary { op: "ISZERO", arg } => apply_cond_facts(arg, !truth, facts),
         SymVal::Bin { op: "EQ", lhs, rhs } => {
@@ -1071,6 +1146,61 @@ fn apply_cond_facts(cond: &SymVal, truth: bool, facts: &mut PathFacts) {
             lhs,
             rhs,
         } => apply_lt_facts(rhs, lhs, truth, facts),
+        _ => {}
+    }
+}
+
+/// Record calldata offsets proven to be address-clean (upper 96 bits zero) by a guard.
+fn record_clean_guards(cond: &SymVal, truth: bool, facts: &mut PathFacts) {
+    match cond {
+        SymVal::Unary { op: "ISZERO", arg } => record_clean_guards(arg, !truth, facts),
+        // `SHR(160, x)` is zero iff the upper 96 bits of x are all zero. A guard that takes the
+        // false edge (or `ISZERO` true edge) therefore proves x address-clean on that path.
+        SymVal::Bin {
+            op: "SHR",
+            lhs,
+            rhs,
+        } => {
+            if rhs.as_u64() == Some(160) && !truth {
+                collect_cleaned_offsets(lhs, &mut facts.cleaned_offsets);
+            }
+        }
+        SymVal::Bin { op: "EQ", lhs, rhs } if truth => {
+            if is_zero_const(rhs) {
+                record_zero_shift_clean(lhs, facts);
+            } else if is_zero_const(lhs) {
+                record_zero_shift_clean(rhs, facts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_zero_shift_clean(expr: &SymVal, facts: &mut PathFacts) {
+    if let SymVal::Bin {
+        op: "SHR",
+        lhs,
+        rhs,
+    } = expr
+        && rhs.as_u64() == Some(160)
+    {
+        collect_cleaned_offsets(lhs, &mut facts.cleaned_offsets);
+    }
+}
+
+fn collect_cleaned_offsets(value: &SymVal, out: &mut BTreeSet<u64>) {
+    match value {
+        SymVal::CalldataLoad { offset, .. } => {
+            if let Some(offset) = offset.as_u64() {
+                out.insert(offset);
+            }
+        }
+        SymVal::Bin { lhs, rhs, .. } => {
+            collect_cleaned_offsets(lhs, out);
+            collect_cleaned_offsets(rhs, out);
+        }
+        SymVal::Unary { arg, .. } => collect_cleaned_offsets(arg, out),
+        SymVal::MemoryLoad(offset) => collect_cleaned_offsets(offset, out),
         _ => {}
     }
 }
@@ -1895,4 +2025,356 @@ fn adversarial_24kib_bytecode_is_bounded_and_panic_free() {
         elapsed.as_secs() < 15,
         "adversarial analysis took too long: {elapsed:?}"
     );
+}
+
+#[test]
+fn revert_bubbling_passthrough_is_not_returnbomb_fp() {
+    let mut asm = Asm::default();
+    emit_call(&mut asm, 0xf1, true);
+    asm.op(0x15) // ISZERO(ok)
+        .push_label("revert")
+        .op(0x57) // if failure -> bubble revert
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xf3) // success path: RETURN(0, 0)
+        .label("revert")
+        .op(0x5b)
+        .op(0x3d) // size = RETURNDATASIZE
+        .push1(0x00) // offset
+        .push1(0x00) // dest
+        .op(0x3e) // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+        .op(0x3d) // size = RETURNDATASIZE
+        .push1(0x00) // offset
+        .op(0xfd); // REVERT(0, RETURNDATASIZE)
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::UnboundedReturnDataBomb),
+        "revert-bubbling pass-through must not be reported, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn eip1967_proxy_passthrough_is_not_returnbomb_fp() {
+    let mut asm = Asm::default();
+    asm.op(0x36) // CALLDATASIZE
+        .push1(0x00) // data offset
+        .push1(0x00) // dest offset
+        .op(0x37) // CALLDATACOPY(0, 0, CALLDATASIZE)
+        .push1(0x00) // retSize
+        .push1(0x00) // retOffset
+        .op(0x36) // argsSize = CALLDATASIZE
+        .push1(0x00) // argsOffset
+        .push1(0xab) // implementation address
+        .op(0x5a) // GAS
+        .op(0xf4) // DELEGATECALL
+        .op(0x50) // POP success
+        .op(0x3d) // size = RETURNDATASIZE
+        .push1(0x00) // offset
+        .push1(0x00) // dest
+        .op(0x3e) // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+        .op(0x3d) // size = RETURNDATASIZE
+        .push1(0x00) // offset
+        .op(0xf3); // RETURN(0, RETURNDATASIZE)
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "EIP-1967/EIP-1167 proxy pass-through must be clean, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn continuing_call_with_empty_return_still_flags_returnbomb() {
+    let mut asm = Asm::default();
+    emit_call(&mut asm, 0xf1, true);
+    asm.op(0x50) // POP success
+        .op(0x3d) // size = RETURNDATASIZE (unbounded)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x3e) // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+        .push1(0x00) // size = 0
+        .push1(0x00) // offset = 0
+        .op(0xf3); // RETURN(0, 0)
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(report.findings.iter().any(|f| {
+        f.kind == AbiCorruptionKind::UnboundedReturnDataBomb && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn checked_calldata_36_still_flags_load_36() {
+    let mut asm = Asm::default();
+    // CALLDATASIZE >= 36 expressed as ISZERO(GT(CALLDATASIZE, 35)) -> revert.
+    asm.push1(0x23) // 35
+        .op(0x36) // CALLDATASIZE
+        .op(0x11) // GT(CALLDATASIZE, 35)
+        .op(0x15) // ISZERO => CALLDATASIZE <= 35
+        .push_label("revert")
+        .op(0x57)
+        .push1(0x24) // CALLDATALOAD(36) needs 68 bytes
+        .op(0x35)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    let unchecked: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == AbiCorruptionKind::UncheckedCalldataLength)
+        .collect();
+    assert_eq!(unchecked.len(), 1);
+    assert!(unchecked[0].summary.contains("0x24"));
+}
+
+#[test]
+fn single_dynamic_calldatacopy_keccak_is_not_encode_packed_fp() {
+    let mut asm = Asm::default();
+    asm.push1(0x04)
+        .op(0x36)
+        .op(0x03) // size = CALLDATASIZE - 4
+        .push1(0x04) // data offset
+        .push1(0x00) // dest offset
+        .op(0x37) // CALLDATACOPY(0, 4, CALLDATASIZE - 4)
+        .push1(0x04)
+        .op(0x36)
+        .op(0x03) // size = CALLDATASIZE - 4
+        .push1(0x00) // offset
+        .op(0x20) // KECCAK256(0, CALLDATASIZE - 4)
+        .op(0x00);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::EncodePackedHashCollision),
+        "single dynamic buffer cannot collide with itself, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn vyper_shr160_guard_cleans_address() {
+    let mut asm = Asm::default();
+    // Guard: if SHR(160, CALLDATALOAD(4)) != 0 -> revert.
+    asm.push1(0x04)
+        .op(0x35)
+        .push1(0xa0)
+        .op(0x1c) // SHR(160, value)
+        .push_label("revert")
+        .op(0x57)
+        // Fallthrough: CALLDATALOAD(4) is address-clean; use it as CALL target.
+        .push1(0x00)
+        .push1(0x00)
+        .push1(0x00)
+        .push1(0x00)
+        .push1(0x00)
+        .push1(0x04)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xf1)
+        .op(0x50)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::DirtyUpperBitsHazard),
+        "SHR(160) guard must clean the address, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn via_ir_slt_sub_calldatasize_safe() {
+    let mut asm = Asm::default();
+    // if SLT(SUB(CALLDATASIZE, 4), 64) -> revert.
+    asm.push1(0x40) // 64
+        .op(0x36) // CALLDATASIZE
+        .push1(0x04)
+        .op(0x90) // SWAP1 => [64, 4, CALLDATASIZE]
+        .op(0x03) // SUB => CALLDATASIZE - 4
+        .op(0x12) // SLT(SUB(CALLDATASIZE - 4), 64)
+        .push_label("revert")
+        .op(0x57)
+        .push1(0x04)
+        .op(0x35) // CALLDATALOAD(4) needs 36
+        .op(0x50)
+        .push1(0x24)
+        .op(0x35) // CALLDATALOAD(36) needs 68
+        .op(0x50)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::UncheckedCalldataLength),
+        "via-ir SUB(CALLDATASIZE, 4)/SLT guard must certify calldata length, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn uint256_keccak_key_is_not_dirty_upper_bits_fp() {
+    let mut asm = Asm::default();
+    // Ensure CALLDATASIZE >= 68 so the only possible finding is DirtyUpperBitsHazard.
+    asm.push1(0x44)
+        .op(0x36)
+        .op(0x10)
+        .push_label("revert")
+        .op(0x57)
+        .push1(0x24)
+        .op(0x35)
+        .push1(0x00)
+        .op(0x52) // memory[0] = uint256 key
+        .push1(0x01)
+        .push1(0x20)
+        .op(0x52) // memory[32] = mapping slot
+        .push1(0x40)
+        .push1(0x00)
+        .op(0x20) // KECCAK256(0, 64)
+        .op(0x50)
+        .push1(0x24)
+        .op(0x35)
+        .push1(0x05)
+        .op(0x01) // ADD(amount, 5)
+        .push1(0x00)
+        .op(0x55) // SSTORE(0, amount + 5)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::DirtyUpperBitsHazard),
+        "uint256 key/amount must not be treated as an address, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn safe_lt_clamped_returndatasize_branch_guard() {
+    let mut asm = Asm::default();
+    emit_call(&mut asm, 0xf1, true);
+    // if ISZERO(RETURNDATASIZE < 32) -> revert leaves RETURNDATASIZE < 32.
+    asm.op(0x50)
+        .push1(0x20)
+        .op(0x3d)
+        .op(0x10) // LT(RETURNDATASIZE, 32)
+        .op(0x15) // ISZERO => RETURNDATASIZE >= 32
+        .push_label("revert")
+        .op(0x57)
+        .op(0x3d)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x3e)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::UnboundedReturnDataBomb),
+        "LT-based RETURNDATASIZE clamp must be safe, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn inverted_lt_returndatasize_guard_still_flags() {
+    let mut asm = Asm::default();
+    emit_call(&mut asm, 0xf1, true);
+    // Inverted clamp: reverts when RETURNDATASIZE < 32, continues only with >= 32.
+    asm.op(0x50)
+        .push1(0x20)
+        .op(0x3d)
+        .op(0x10) // LT(RETURNDATASIZE, 32)
+        .push_label("revert")
+        .op(0x57)
+        .op(0x3d)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x3e)
+        .op(0x00)
+        .label("revert")
+        .op(0x5b)
+        .push1(0x00)
+        .push1(0x00)
+        .op(0xfd);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(report.findings.iter().any(|f| {
+        f.kind == AbiCorruptionKind::UnboundedReturnDataBomb && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn returndatacopy_fixed_size_with_retsize_dest_offset_is_safe() {
+    let mut asm = Asm::default();
+    emit_call(&mut asm, 0xf1, true);
+    // Stack order is destOffset, offset, size: size is fixed at 32 even though the other two
+    // operands derive from RETURNDATASIZE.
+    asm.op(0x50)
+        .push1(0x20) // size = 32
+        .op(0x3d) // offset = RETURNDATASIZE
+        .op(0x3d) // destOffset = RETURNDATASIZE
+        .op(0x3e)
+        .op(0x00);
+    let report = analyze_abi_corruption(&asm.finish());
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.kind != AbiCorruptionKind::UnboundedReturnDataBomb),
+        "RETURNDATACOPY with fixed size must be safe regardless of dest/offset, got {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn max_u256_copy_lengths_do_not_panic() {
+    let mut asm = Asm::default();
+    asm.push_bytes(&[0xff; 32])
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x37) // CALLDATACOPY(0, 0, u256::MAX)
+        .push_bytes(&[0xff; 32])
+        .push1(0x00)
+        .push1(0x00)
+        .op(0x5e) // MCOPY(0, 0, u256::MAX)
+        .push_bytes(&[0xff; 32])
+        .push1(0x00)
+        .op(0x20) // KECCAK256(0, u256::MAX)
+        .op(0x00);
+    let code = asm.finish();
+    let first = analyze_abi_corruption(&code);
+    let second = analyze_abi_corruption(&code);
+    assert_eq!(first, second);
 }
