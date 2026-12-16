@@ -13,7 +13,7 @@ use evm_re::disasm::{Instruction, disassemble};
 use evm_re::selector::analyze_dispatch_and_events;
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 // ---------------------------------------------------------------------------
@@ -298,7 +298,7 @@ enum SymId {
     Timestamp,
     SelfBalance,
     Coinbase,
-    CallDataLoad(Option<U256>),
+    CallDataLoad(U256),
     ShiftRight { shift: u32, value: Box<SymId> },
     ShiftLeft { shift: u32, value: Box<SymId> },
     BitAnd { mask: U256, value: Box<SymId> },
@@ -588,12 +588,19 @@ impl AbsVal {
             } else {
                 None
             },
-            neq_const: self
-                .neq_const
-                .intersection(&other.neq_const)
-                .copied()
-                .collect(),
-            eq_syms: self.eq_syms.intersection(&other.eq_syms).cloned().collect(),
+            neq_const: if self.neq_const.is_empty() || other.neq_const.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.neq_const
+                    .intersection(&other.neq_const)
+                    .copied()
+                    .collect()
+            },
+            eq_syms: if self.eq_syms.is_empty() || other.eq_syms.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.eq_syms.intersection(&other.eq_syms).cloned().collect()
+            },
             and_source: if self.and_source == other.and_source {
                 self.and_source.clone()
             } else {
@@ -680,8 +687,22 @@ impl AbsVal {
                 out.min = lo;
                 out.max = hi;
             }
-            // Wrap-around is possible: keep the full 256-bit hull. Never prune
-            // `x + 1 == 0` when `x` may be `U256::MAX`.
+            // Both endpoints wrap past 2^256: the integer sum range has width
+            // < 2^256, so the wrapped image is exactly [min.wrapping_add,
+            // max.wrapping_add]. Never clamp with saturating arithmetic.
+            (None, None) => {
+                let lo = self.min.wrapping_add(other.min);
+                let hi = self.max.wrapping_add(other.max);
+                if lo <= hi {
+                    out.min = lo;
+                    out.max = hi;
+                } else {
+                    out.min = U256::ZERO;
+                    out.max = U256::MAX;
+                }
+            }
+            // Only the upper endpoint wraps: sums straddle the modulus, so the
+            // sound hull is the full 256-bit range. `x + 1 == 0` stays feasible.
             _ => {
                 out.min = U256::ZERO;
                 out.max = U256::MAX;
@@ -774,7 +795,21 @@ impl AbsVal {
         if other.min > U256::ZERO && self.max < other.min {
             return AbsVal::exact(U256::ZERO);
         }
-        AbsVal::top()
+        let mut out = AbsVal::top();
+        if other.min > U256::ZERO {
+            // Divisor is strictly positive: unsigned division is monotone in
+            // the numerator and antitone in the denominator.
+            let lo = self.min.div_rem(other.max).map_or(U256::ZERO, |(q, _)| q);
+            let hi = self.max.div_rem(other.min).map_or(U256::ZERO, |(q, _)| q);
+            out.min = lo;
+            out.max = hi;
+        } else {
+            // 0 lies in the divisor interval, so EVM `x / 0 == 0` is feasible
+            // and 0 must be included. Nonzero divisors are >= 1, so x / y <= x.
+            out.min = U256::ZERO;
+            out.max = self.max;
+        }
+        out.normalize()
     }
 
     fn modulo(&self, other: &AbsVal) -> AbsVal {
@@ -790,19 +825,37 @@ impl AbsVal {
                 None => AbsVal::exact(U256::ZERO),
             };
         }
+        if self.exact_const() == Some(U256::ZERO) {
+            return AbsVal::exact(U256::ZERO);
+        }
         if let Some(d) = other.exact_const() {
+            // d > 0 here (exact zero divisor was handled above).
+            if self.max < d {
+                return self.clone();
+            }
             let mut out = self.clone();
             out.sym = None;
             out.eq_const = None;
             out.neq_const.clear();
             out.and_source = None;
+            out.eq_syms.clear();
             out.min = U256::ZERO;
             out.max = d.wrapping_sub(U256::ONE);
             out.known_zeros = U256::ZERO;
             out.known_ones = U256::ZERO;
             return out.normalize();
         }
-        AbsVal::top()
+        let mut out = AbsVal::top();
+        // For every y (including y == 0 where EVM defines x % 0 == 0), the
+        // result is at most x and at most max(y) - 1; zero is always included.
+        out.min = U256::ZERO;
+        out.max = if other.max.is_zero() {
+            U256::ZERO
+        } else {
+            let by_y = other.max.wrapping_sub(U256::ONE);
+            if self.max < by_y { self.max } else { by_y }
+        };
+        out.normalize()
     }
 
     fn bit_and(&self, other: &AbsVal) -> AbsVal {
@@ -821,17 +874,22 @@ impl AbsVal {
             other.max
         };
         out.min = U256::ZERO;
-        let mask = self.exact_const().or_else(|| other.exact_const());
-        let sym = self.sym.clone().or_else(|| other.sym.clone());
-        if let Some(mask) = mask
-            && let Some(sym) = sym.clone()
-        {
+        // Provenance `result = source & mask` is only valid when one operand is
+        // an exact mask and the *other* operand supplies the source symbol. An
+        // exact value may itself still carry a symbol after branch refinement;
+        // using that symbol as the source would wrongly drop the other operand.
+        let (mask, source_sym) = match (self.exact_const(), other.exact_const()) {
+            (Some(mask), None) => (Some(mask), other.sym.clone()),
+            (None, Some(mask)) => (Some(mask), self.sym.clone()),
+            _ => (None, None),
+        };
+        if let (Some(mask), Some(source_sym)) = (mask, source_sym) {
             out.sym = Some(SymId::BitAnd {
                 mask,
-                value: Box::new(sym.wrapped()),
+                value: Box::new(source_sym.wrapped()),
             });
             out.and_source = Some(AndSource {
-                source_sym: Some(sym),
+                source_sym: Some(source_sym),
                 mask,
             });
         }
@@ -944,12 +1002,6 @@ impl State {
             sym_eq: BTreeSet::new(),
             bottom: false,
         }
-    }
-
-    fn bottom() -> Self {
-        let mut s = Self::new();
-        s.bottom = true;
-        s
     }
 
     fn is_bottom(&self) -> bool {
@@ -1418,21 +1470,31 @@ impl State {
                 out.stack.push(StackVal::from_val(AbsVal::top()));
             }
         }
-        let keys: BTreeSet<SymId> = self
-            .sym_env
-            .keys()
-            .filter(|k| other.sym_env.contains_key(*k))
-            .cloned()
-            .collect();
-        for k in keys {
-            if let (Some(a), Some(b)) = (self.sym_env.get(&k), other.sym_env.get(&k)) {
-                let mut v = a.join(b);
-                v.sym = Some(k.clone());
-                out.sym_env.insert(k, v);
+        if !self.sym_env.is_empty() && !other.sym_env.is_empty() {
+            let keys: BTreeSet<SymId> = self
+                .sym_env
+                .keys()
+                .filter(|k| other.sym_env.contains_key(*k))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let (Some(a), Some(b)) = (self.sym_env.get(&k), other.sym_env.get(&k)) {
+                    let mut v = a.join(b);
+                    v.sym = Some(k.clone());
+                    out.sym_env.insert(k, v);
+                }
             }
         }
-        out.facts = self.facts.intersection(&other.facts).cloned().collect();
-        out.sym_eq = self.sym_eq.intersection(&other.sym_eq).cloned().collect();
+        out.facts = if self.facts.is_empty() || other.facts.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.facts.intersection(&other.facts).cloned().collect()
+        };
+        out.sym_eq = if self.sym_eq.is_empty() || other.sym_eq.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.sym_eq.intersection(&other.sym_eq).cloned().collect()
+        };
         out
     }
 
@@ -1454,22 +1516,32 @@ impl State {
                 slot.cond = None;
             }
         }
-        let keys: BTreeSet<SymId> = self
-            .sym_env
-            .keys()
-            .filter(|k| new.sym_env.contains_key(*k))
-            .cloned()
-            .collect();
-        for k in keys {
-            if let (Some(a), Some(b)) = (self.sym_env.get(&k), new.sym_env.get(&k)) {
-                let mut v = a.widen(b);
-                v.sym = Some(k.clone());
-                out.sym_env.insert(k, v);
+        if !self.sym_env.is_empty() && !new.sym_env.is_empty() {
+            let keys: BTreeSet<SymId> = self
+                .sym_env
+                .keys()
+                .filter(|k| new.sym_env.contains_key(*k))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let (Some(a), Some(b)) = (self.sym_env.get(&k), new.sym_env.get(&k)) {
+                    let mut v = a.widen(b);
+                    v.sym = Some(k.clone());
+                    out.sym_env.insert(k, v);
+                }
             }
         }
         // Widening rapidly converges facts to the intersection of both sides.
-        out.facts = self.facts.intersection(&new.facts).cloned().collect();
-        out.sym_eq = self.sym_eq.intersection(&new.sym_eq).cloned().collect();
+        out.facts = if self.facts.is_empty() || new.facts.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.facts.intersection(&new.facts).cloned().collect()
+        };
+        out.sym_eq = if self.sym_eq.is_empty() || new.sym_eq.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.sym_eq.intersection(&new.sym_eq).cloned().collect()
+        };
         out
     }
 
@@ -1493,7 +1565,7 @@ impl State {
 fn selector_sym() -> SymId {
     SymId::ShiftRight {
         shift: 0xe0,
-        value: Box::new(SymId::CallDataLoad(Some(U256::ZERO))),
+        value: Box::new(SymId::CallDataLoad(U256::ZERO)),
     }
 }
 
@@ -1629,10 +1701,9 @@ fn eval_shr(shift: &AbsVal, value: &AbsVal) -> AbsVal {
     }
     let Some(s) = shift.exact_const() else {
         let mut out = AbsVal::top();
-        if !value.max.is_zero() {
-            out.max = value.max;
-        }
-        return out;
+        // x >> s <= x for every shift amount (including >= 256 -> 0).
+        out.max = value.max;
+        return out.normalize();
     };
     if s >= U256::from_u64(256) {
         return AbsVal::exact(U256::ZERO);
@@ -1857,12 +1928,17 @@ impl<'a> AbstractInterp<'a> {
             }
             0x35 => {
                 let offset = state.pop();
-                let key = offset.val.exact_const();
-                let sym = SymId::CallDataLoad(key);
-                let mut base = AbsVal::top();
-                base.sym = Some(sym.clone());
-                let value = state.env_value(sym, base);
-                state.push(StackVal::from_val(value));
+                // Only a statically known key identifies a unique calldata word.
+                // Unknown offsets must not alias each other through a shared symbol.
+                if let Some(key) = offset.val.exact_const() {
+                    let sym = SymId::CallDataLoad(key);
+                    let mut base = AbsVal::top();
+                    base.sym = Some(sym.clone());
+                    let value = state.env_value(sym, base);
+                    state.push(StackVal::from_val(value));
+                } else {
+                    state.push(StackVal::from_val(AbsVal::top()));
+                }
             }
             0x36 => {
                 let sym = SymId::CallDataSize;
@@ -1947,15 +2023,18 @@ impl<'a> AbstractInterp<'a> {
         let mut reached_blocks: BTreeSet<usize> = BTreeSet::new();
         let mut entry_states: BTreeMap<usize, State> = BTreeMap::new();
         let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut queue: VecDeque<(usize, State)> = VecDeque::new();
+        // Smallest-PC-first worklist: processes forward branches before their
+        // join targets, avoiding repeated re-analysis waves on deep acyclic
+        // diamond chains while remaining a sound chaotic iteration.
+        let mut worklist: BTreeSet<usize> = BTreeSet::new();
         let mut iterations = 0usize;
         let mut truncated = false;
 
-        entry_states.insert(entry_pc, state0.clone());
+        entry_states.insert(entry_pc, state0);
         reached_blocks.insert(entry_pc);
-        queue.push_back((entry_pc, state0));
+        worklist.insert(entry_pc);
 
-        while let Some((block_pc, incoming)) = queue.pop_front() {
+        while let Some(block_pc) = worklist.pop_first() {
             if iterations >= MAX_PRUNE_STEPS {
                 truncated = true;
                 break;
@@ -1966,7 +2045,9 @@ impl<'a> AbstractInterp<'a> {
             if *count > MAX_BLOCK_VISITS {
                 continue;
             }
-            let mut state = incoming;
+            let Some(mut state) = entry_states.get(&block_pc).cloned() else {
+                continue;
+            };
             if state.bottom {
                 continue;
             }
@@ -1982,57 +2063,109 @@ impl<'a> AbstractInterp<'a> {
             };
 
             // Process outgoing edges.
+            // JUMP pops its destination; JUMPI pops destination (top) then
+            // condition (second). Leaving the destination on the stack would
+            // corrupt stack depths across loop/back edges and later operands.
+            let has_jump = last_b == 0x56;
             let has_jumpi = last_b == 0x57;
-            let mut branch_cond: Option<StackVal> = None;
             if has_jumpi {
-                // JUMPI pops destination (top) then condition (second).
                 let _dest = state.pop();
-                branch_cond = Some(state.pop());
-            }
-            for (edge_idx, edge) in block.edges.iter().enumerate() {
-                let key = (block_pc, edge_idx);
-                match edge.kind {
-                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse => {
-                        let truth = edge.kind == EdgeKind::ConditionalJumpTrue;
-                        let Some(cond_sv) = branch_cond.as_ref() else {
-                            edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
-                            continue;
-                        };
-                        let mut next = state.clone();
-                        if truth {
-                            next.assume_true(cond_sv);
-                        } else {
-                            next.assume_false(cond_sv);
-                        }
-                        if next.bottom {
-                            edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
-                            continue;
-                        }
-                        edge_status.insert(key, EdgeStatus::Feasible);
-                        if self.cfg.blocks.contains_key(&edge.target_pc) {
-                            self.propagate(
-                                &mut queue,
-                                &mut entry_states,
-                                &mut visits,
-                                edge.target_pc,
-                                next,
-                            );
-                        }
+                let cond_sv = state.pop();
+                let true_count = block
+                    .edges
+                    .iter()
+                    .filter(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+                    .count();
+                let false_count = block
+                    .edges
+                    .iter()
+                    .filter(|e| e.kind == EdgeKind::ConditionalJumpFalse)
+                    .count();
+                let (mut true_state, mut false_state) = match (true_count > 0, false_count > 0) {
+                    (true, true) => {
+                        let mut t = state.clone();
+                        t.assume_true(&cond_sv);
+                        let mut f = state;
+                        f.assume_false(&cond_sv);
+                        (Some(t), Some(f))
                     }
-                    EdgeKind::Jump | EdgeKind::Fallthrough => {
-                        if state.bottom {
-                            edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
+                    (true, false) => {
+                        let mut t = state;
+                        t.assume_true(&cond_sv);
+                        (Some(t), None)
+                    }
+                    (false, true) => {
+                        let mut f = state;
+                        f.assume_false(&cond_sv);
+                        (None, Some(f))
+                    }
+                    (false, false) => (None, None),
+                };
+                for (edge_idx, edge) in block.edges.iter().enumerate() {
+                    let key = (block_pc, edge_idx);
+                    let truth = match edge.kind {
+                        EdgeKind::ConditionalJumpTrue => true,
+                        EdgeKind::ConditionalJumpFalse => false,
+                        _ => {
+                            edge_status.insert(key, EdgeStatus::Unreachable);
                             continue;
                         }
-                        edge_status.insert(key, EdgeStatus::Feasible);
-                        if self.cfg.blocks.contains_key(&edge.target_pc) {
-                            self.propagate(
-                                &mut queue,
-                                &mut entry_states,
-                                &mut visits,
-                                edge.target_pc,
-                                state.clone(),
-                            );
+                    };
+                    let next = if truth {
+                        if true_count == 1 {
+                            true_state.take()
+                        } else {
+                            true_state.clone()
+                        }
+                    } else if false_count == 1 {
+                        false_state.take()
+                    } else {
+                        false_state.clone()
+                    };
+                    let Some(next) = next else {
+                        edge_status.insert(key, EdgeStatus::Unreachable);
+                        continue;
+                    };
+                    if next.bottom {
+                        edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
+                        continue;
+                    }
+                    edge_status.insert(key, EdgeStatus::Feasible);
+                    if self.cfg.blocks.contains_key(&edge.target_pc) {
+                        self.propagate(
+                            &mut worklist,
+                            &mut entry_states,
+                            &mut visits,
+                            edge.target_pc,
+                            next,
+                        );
+                    }
+                }
+            } else {
+                if has_jump {
+                    let _dest = state.pop();
+                }
+                for (edge_idx, edge) in block.edges.iter().enumerate() {
+                    let key = (block_pc, edge_idx);
+                    match edge.kind {
+                        EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse => {
+                            edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
+                        }
+                        EdgeKind::Jump | EdgeKind::Fallthrough => {
+                            if state.bottom {
+                                edge_status.insert(key, EdgeStatus::InfeasibleContradiction);
+                                continue;
+                            }
+                            edge_status.insert(key, EdgeStatus::Feasible);
+                            if self.cfg.blocks.contains_key(&edge.target_pc) {
+                                self.propagate(
+                                    &mut worklist,
+                                    &mut entry_states,
+                                    &mut visits,
+                                    edge.target_pc,
+                                    state.clone(),
+                                );
+                            }
                         }
                     }
                 }
@@ -2087,7 +2220,7 @@ impl<'a> AbstractInterp<'a> {
 
     fn propagate(
         &self,
-        queue: &mut VecDeque<(usize, State)>,
+        worklist: &mut BTreeSet<usize>,
         entry_states: &mut BTreeMap<usize, State>,
         visits: &mut BTreeMap<usize, usize>,
         target_pc: usize,
@@ -2111,12 +2244,14 @@ impl<'a> AbstractInterp<'a> {
                 }
             }
         };
-        if merged.is_bottom() || merged == *entry_states.get(&target_pc).unwrap_or(&State::bottom())
-        {
+        if merged.is_bottom() {
             return;
         }
-        entry_states.insert(target_pc, merged.clone());
-        queue.push_back((target_pc, merged));
+        if entry_states.get(&target_pc) == Some(&merged) {
+            return;
+        }
+        entry_states.insert(target_pc, merged);
+        worklist.insert(target_pc);
     }
 }
 
@@ -2323,6 +2458,152 @@ fn run_code_with_cfg(
     let cfg = ControlFlowGraph::build(&insns);
     let report = analyze_feasibility(&insns, &cfg, entry_pc, assumptions);
     (report, insns, cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic random abstraction helpers for the concrete-vs-abstract oracle.
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_u256(&mut self) -> U256 {
+        U256([
+            self.next_u64(),
+            self.next_u64(),
+            self.next_u64(),
+            self.next_u64(),
+        ])
+    }
+}
+
+fn make_abs(v: U256, mode: usize, rng: &mut Rng) -> AbsVal {
+    match mode % 4 {
+        0 => AbsVal::exact(v),
+        1 => AbsVal::top(),
+        2 => {
+            let delta = U256::from_u64(rng.next_u64() % 1024);
+            let lo = v.checked_sub(delta).unwrap_or(U256::ZERO);
+            let hi = v.checked_add(delta).unwrap_or(U256::MAX);
+            AbsVal {
+                min: lo,
+                max: hi,
+                ..AbsVal::top()
+            }
+            .normalize()
+        }
+        _ => {
+            let ones_mask = rng.next_u256();
+            let zeros_mask = rng.next_u256();
+            let known_ones = v.bitand(ones_mask);
+            let known_zeros = v.not().bitand(zeros_mask);
+            AbsVal {
+                known_zeros,
+                known_ones,
+                ..AbsVal::top()
+            }
+            .normalize()
+        }
+    }
+}
+
+fn concrete_div(x: U256, y: U256) -> U256 {
+    if y.is_zero() {
+        U256::ZERO
+    } else {
+        x.div_rem(y).map_or(U256::ZERO, |(q, _)| q)
+    }
+}
+
+fn concrete_mod(x: U256, y: U256) -> U256 {
+    if y.is_zero() {
+        U256::ZERO
+    } else {
+        x.div_rem(y).map_or(U256::ZERO, |(_, r)| r)
+    }
+}
+
+fn concrete_shift_amount(v: U256) -> Option<u32> {
+    if v >= U256::from_u64(256) {
+        None
+    } else {
+        Some(v.to_be_bytes()[31] as u32)
+    }
+}
+
+fn concrete_shl(shift: U256, value: U256) -> U256 {
+    match concrete_shift_amount(shift) {
+        Some(s) => value.shl(s),
+        None => U256::ZERO,
+    }
+}
+
+fn concrete_shr(shift: U256, value: U256) -> U256 {
+    match concrete_shift_amount(shift) {
+        Some(s) => value.shr(s),
+        None => U256::ZERO,
+    }
+}
+
+fn concrete_byte(index: U256, value: U256) -> U256 {
+    let ib = index.to_be_bytes();
+    if ib[..31].iter().any(|b| *b != 0) {
+        return U256::ZERO;
+    }
+    let idx = ib[31] as usize;
+    if idx >= 32 {
+        return U256::ZERO;
+    }
+    let vb = value.to_be_bytes();
+    U256::from_u64(vb[idx] as u64)
+}
+
+fn assert_contains(abs: &AbsVal, concrete: U256, op: &str, x: U256, y: U256) {
+    assert!(
+        !abs.is_bottom(),
+        "{op} unsoundly returned bottom for concrete x={} y={}",
+        x.hex(),
+        y.hex()
+    );
+    assert_eq!(
+        abs.known_zeros.bitand(abs.known_ones),
+        U256::ZERO,
+        "{op} known_zeros/known_ones overlap for x={} y={}",
+        x.hex(),
+        y.hex()
+    );
+    assert!(
+        abs.min <= abs.max,
+        "{op} inverted interval for x={} y={}",
+        x.hex(),
+        y.hex()
+    );
+    assert!(
+        abs.may_equal(concrete),
+        "{op} excluded concrete result {} for x={} y={} (abstract min={} max={})",
+        concrete.hex(),
+        x.hex(),
+        y.hex(),
+        abs.min.hex(),
+        abs.max.hex()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2962,9 +3243,16 @@ fn adversarial_24k_diamond_loop_bytecode_is_bounded() {
     asm.jump("b0"); // back-edge loop
     let code = asm.finish();
     assert!(code.len() >= TARGET_LEN, "generated {} bytes", code.len());
+    let started = std::time::Instant::now();
     let (report, _insns, _cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let elapsed = started.elapsed();
     assert!(report.block_count > 100);
     assert!(report.iterations <= MAX_PRUNE_STEPS);
+    assert!(!report.truncated);
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "24 KiB adversarial analysis took {elapsed:?} (budget 200 ms debug)"
+    );
     let json1 = report.to_json();
     let report2 = run_code(&code, 0, &EntryAssumptions::default());
     assert!(report2.iterations <= MAX_PRUNE_STEPS);
@@ -3096,4 +3384,426 @@ fn contract_analysis_pipeline_reuse_smoke() {
     assert!(analysis.block_count >= 2);
     let report = analyze_feasibility(&insns, &cfg, 0, &EntryAssumptions::default());
     assert!(report.feasible_edges >= 1);
+}
+
+#[test]
+fn soundness_differential_oracle_all_operations() {
+    let mut rng = Rng::new(0x1234_5678_9abc_def1);
+    let specials = [
+        U256::ZERO,
+        U256::ONE,
+        U256::from_u64(2),
+        U256::from_u64(3),
+        U256::from_u64(7),
+        U256::from_u64(255),
+        U256::from_u64(256),
+        U256::from_u64(257),
+        U256::from_u64(0xffff),
+        U256::pow2(128).wrapping_sub(U256::ONE),
+        U256::pow2(128),
+        U256::pow2(128).wrapping_add(U256::ONE),
+        U256::pow2(255).wrapping_sub(U256::ONE),
+        U256::pow2(255),
+        U256::pow2(255).wrapping_add(U256::ONE),
+        U256::MAX.wrapping_sub(U256::from_u64(2)),
+        U256::MAX.wrapping_sub(U256::ONE),
+        U256::MAX,
+    ];
+
+    for i in 0..256usize {
+        let (x, y) = if i < specials.len() {
+            (specials[i], specials[specials.len() - 1 - i])
+        } else {
+            (rng.next_u256(), rng.next_u256())
+        };
+        let ax = make_abs(x, i % 4, &mut rng);
+        let by = make_abs(y, (i / 4) % 4, &mut rng);
+        assert!(ax.may_equal(x), "input abstraction excluded x={}", x.hex());
+        assert!(by.may_equal(y), "input abstraction excluded y={}", y.hex());
+
+        assert_contains(&ax.add(&by), x.wrapping_add(y), "ADD", x, y);
+        assert_contains(&ax.sub(&by), x.wrapping_sub(y), "SUB", x, y);
+        assert_contains(&ax.mul(&by), x.wrapping_mul(y), "MUL", x, y);
+        assert_contains(&ax.div(&by), concrete_div(x, y), "DIV", x, y);
+        assert_contains(&ax.modulo(&by), concrete_mod(x, y), "MOD", x, y);
+        assert_contains(&ax.bit_and(&by), x.bitand(y), "AND", x, y);
+        assert_contains(&ax.bit_or(&by), x.bitor(y), "OR", x, y);
+        assert_contains(&ax.bit_xor(&by), x.bitxor(y), "XOR", x, y);
+        assert_contains(&ax.bit_not(), x.not(), "NOT", x, y);
+        assert_contains(&eval_shl(&by, &ax), concrete_shl(y, x), "SHL(y,x)", x, y);
+        assert_contains(&eval_shl(&ax, &by), concrete_shl(x, y), "SHL(x,y)", x, y);
+        assert_contains(&eval_shr(&by, &ax), concrete_shr(y, x), "SHR(y,x)", x, y);
+        assert_contains(&eval_shr(&ax, &by), concrete_shr(x, y), "SHR(x,y)", x, y);
+        assert_contains(&eval_byte(&by, &ax), concrete_byte(y, x), "BYTE(y,x)", x, y);
+        assert_contains(&eval_byte(&ax, &by), concrete_byte(x, y), "BYTE(x,y)", x, y);
+        assert_contains(
+            &eval_lt(&ax, &by),
+            if x < y { U256::ONE } else { U256::ZERO },
+            "LT",
+            x,
+            y,
+        );
+        assert_contains(
+            &eval_gt(&ax, &by),
+            if x > y { U256::ONE } else { U256::ZERO },
+            "GT",
+            x,
+            y,
+        );
+        assert_contains(
+            &eval_eq(&ax, &by),
+            if x == y { U256::ONE } else { U256::ZERO },
+            "EQ",
+            x,
+            y,
+        );
+        assert_contains(
+            &iszero_val(ax.clone()),
+            if x.is_zero() { U256::ONE } else { U256::ZERO },
+            "ISZERO",
+            x,
+            y,
+        );
+
+        let joined = ax.join(&by);
+        let widened = ax.widen(&by);
+        assert_contains(&joined, x, "JOIN(x)", x, y);
+        assert_contains(&joined, y, "JOIN(y)", x, y);
+        assert_contains(&widened, x, "WIDEN(x)", x, y);
+        assert_contains(&widened, y, "WIDEN(y)", x, y);
+    }
+}
+
+#[test]
+fn modular_add_wrap_soundness_and_both_wrap_precision() {
+    let max = U256::MAX;
+    let exact_zero = AbsVal::exact(max).add(&AbsVal::exact(U256::ONE));
+    assert_eq!(exact_zero.exact_const(), Some(U256::ZERO));
+
+    let near_max = AbsVal {
+        min: max.wrapping_sub(U256::ONE),
+        max,
+        ..AbsVal::top()
+    }
+    .normalize();
+    let partial = near_max.add(&AbsVal::exact(U256::ONE));
+    assert!(!partial.is_bottom());
+    assert_eq!(partial.min, U256::ZERO);
+    assert_eq!(partial.max, U256::MAX);
+    assert!(partial.may_equal(U256::ZERO));
+    assert!(partial.may_equal(max));
+
+    let a = AbsVal {
+        min: max.wrapping_sub(U256::from_u64(3)),
+        max,
+        ..AbsVal::top()
+    }
+    .normalize();
+    let b = AbsVal {
+        min: max.wrapping_sub(U256::from_u64(2)),
+        max,
+        ..AbsVal::top()
+    }
+    .normalize();
+    let both_wrap = a.add(&b);
+    assert!(!both_wrap.is_bottom());
+    assert!(!both_wrap.may_equal(U256::ZERO));
+    assert!(!both_wrap.may_equal(U256::ONE));
+    assert_eq!(both_wrap.min, max.wrapping_sub(U256::from_u64(6)));
+    assert_eq!(both_wrap.max, max.wrapping_sub(U256::ONE));
+    for x in [a.min, a.min.wrapping_add(U256::ONE), a.max] {
+        for y in [b.min, b.min.wrapping_add(U256::ONE), b.max] {
+            assert!(both_wrap.may_equal(x.wrapping_add(y)));
+        }
+    }
+}
+
+#[test]
+fn modular_sub_underflow_soundness() {
+    let max = U256::MAX;
+    let exact_underflow = AbsVal::exact(U256::ZERO).sub(&AbsVal::exact(U256::ONE));
+    assert_eq!(exact_underflow.exact_const(), Some(max));
+
+    let any_word = AbsVal::top();
+    let minus_one = any_word.sub(&AbsVal::exact(U256::ONE));
+    assert!(!minus_one.is_bottom());
+    assert!(minus_one.may_equal(max));
+    assert!(minus_one.may_equal(U256::ZERO));
+    assert_ne!(
+        eval_eq(&minus_one, &AbsVal::exact(max)).exact_const(),
+        Some(U256::ZERO)
+    );
+
+    // End-to-end: `(CALLDATALOAD(0) - 1) == U256::MAX` is feasible.
+    let mut asm = Asm::new();
+    asm.push_u8(1);
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x03); // SUB -> word - 1
+    asm.push_u256(max);
+    asm.op(0x14); // EQ
+    asm.jumpi("underflow");
+    asm.op(0x00);
+    asm.jumpdest("underflow");
+    asm.push0();
+    asm.op(0xff);
+    let code = asm.finish();
+    let (report, _insns, cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let target = *cfg.blocks.keys().next_back().unwrap();
+    assert!(report.edges.iter().any(|e| e.to_pc == target && e.feasible));
+    assert!(!report.dead_blocks.contains(&target));
+}
+
+#[test]
+fn div_mod_zero_divisor_interval_keeps_zero() {
+    let ten = U256::from_u64(10);
+    let numerator = AbsVal::exact(ten);
+    let zero = AbsVal::exact(U256::ZERO);
+    let divisors = [
+        AbsVal::top(),
+        AbsVal {
+            min: U256::ZERO,
+            max: U256::from_u64(5),
+            ..AbsVal::top()
+        }
+        .normalize(),
+        AbsVal {
+            min: U256::ZERO,
+            max: U256::ONE,
+            ..AbsVal::top()
+        }
+        .normalize(),
+        zero.clone(),
+    ];
+
+    for divisor in &divisors {
+        let q = numerator.div(divisor);
+        let r = numerator.modulo(divisor);
+        assert!(!q.is_bottom());
+        assert!(!r.is_bottom());
+        assert!(q.may_equal(U256::ZERO), "DIV must include x / 0 == 0");
+        assert!(r.may_equal(U256::ZERO), "MOD must include x % 0 == 0");
+    }
+
+    let d05 = AbsVal {
+        min: U256::ZERO,
+        max: U256::from_u64(5),
+        ..AbsVal::top()
+    }
+    .normalize();
+    let q05 = numerator.div(&d05);
+    let r05 = numerator.modulo(&d05);
+    for y in 0..=5u64 {
+        let yy = U256::from_u64(y);
+        assert!(q05.may_equal(concrete_div(ten, yy)));
+        assert!(r05.may_equal(concrete_mod(ten, yy)));
+    }
+
+    assert_eq!(AbsVal::top().div(&zero).exact_const(), Some(U256::ZERO));
+    assert_eq!(AbsVal::top().modulo(&zero).exact_const(), Some(U256::ZERO));
+    assert_eq!(zero.modulo(&AbsVal::top()).exact_const(), Some(U256::ZERO));
+    assert_eq!(
+        zero.modulo(&AbsVal::exact(U256::from_u64(7))).exact_const(),
+        Some(U256::ZERO)
+    );
+}
+
+#[test]
+fn lt_zero_and_gt_max_boundary_refinement_no_overflow() {
+    let top = AbsVal::top();
+    let zero = AbsVal::exact(U256::ZERO);
+    let max = AbsVal::exact(U256::MAX);
+
+    let mut lt_true = State::new();
+    lt_true.assume_bool_cond(&BoolCond::Lt(top.clone(), zero.clone()), true);
+    assert!(lt_true.is_bottom(), "x < 0 is always false");
+
+    let mut lt_false = State::new();
+    lt_false.assume_bool_cond(&BoolCond::Lt(top.clone(), zero.clone()), false);
+    assert!(!lt_false.is_bottom(), "x >= 0 is always satisfiable");
+
+    let mut gt_true = State::new();
+    gt_true.assume_bool_cond(&BoolCond::Gt(top.clone(), max.clone()), true);
+    assert!(gt_true.is_bottom(), "x > U256::MAX is always false");
+
+    let mut gt_false = State::new();
+    gt_false.assume_bool_cond(&BoolCond::Gt(top.clone(), max.clone()), false);
+    assert!(!gt_false.is_bottom(), "x <= U256::MAX is satisfiable");
+
+    let mut sym_gt = State::new();
+    sym_gt.assume_bool_cond(&BoolCond::Gt(address_val(SymId::Caller), max.clone()), true);
+    assert!(sym_gt.is_bottom());
+
+    let mut lt_max_true = State::new();
+    lt_max_true.assume_bool_cond(&BoolCond::Lt(top, max), true);
+    assert!(!lt_max_true.is_bottom());
+
+    // End-to-end: `CALLDATALOAD(0) < 0` cannot jump.
+    let mut asm = Asm::new();
+    asm.push0();
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x10); // LT -> word < 0
+    asm.jumpi("dead_lt");
+    asm.op(0x00);
+    asm.jumpdest("dead_lt");
+    asm.push0();
+    asm.op(0xff);
+    let code = asm.finish();
+    let (report, _insns, cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let dead_pc = *cfg.blocks.keys().next_back().unwrap();
+    assert!(report.dead_blocks.contains(&dead_pc));
+    assert!(
+        report
+            .edges
+            .iter()
+            .any(|e| e.to_pc == dead_pc && !e.feasible && e.reason == "branch_contradiction")
+    );
+
+    // End-to-end: `CALLDATALOAD(0) > U256::MAX` cannot jump.
+    let mut asm = Asm::new();
+    asm.push_u256(U256::MAX);
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x11); // GT -> word > MAX
+    asm.jumpi("dead_gt");
+    asm.op(0x00);
+    asm.jumpdest("dead_gt");
+    asm.push0();
+    asm.op(0xff);
+    let code = asm.finish();
+    let (report, _insns, cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let dead_pc = *cfg.blocks.keys().next_back().unwrap();
+    assert!(report.dead_blocks.contains(&dead_pc));
+    assert!(
+        report
+            .edges
+            .iter()
+            .any(|e| e.to_pc == dead_pc && !e.feasible && e.reason == "branch_contradiction")
+    );
+}
+
+#[test]
+fn shifts_and_byte_out_of_range_yield_known_zero() {
+    for shift in [256u64, 257, 1000, 70_000, u64::MAX] {
+        let s = AbsVal::exact(U256::from_u64(shift));
+        let shl = eval_shl(&s, &AbsVal::top());
+        let shr = eval_shr(&s, &AbsVal::top());
+        assert_eq!(shl.exact_const(), Some(U256::ZERO));
+        assert_eq!(shr.exact_const(), Some(U256::ZERO));
+        assert_eq!(shl.known_zeros.bitand(shl.known_ones), U256::ZERO);
+        assert_eq!(shr.known_zeros.bitand(shr.known_ones), U256::ZERO);
+    }
+    for idx in [32u64, 33, 255, 256, 257, u64::MAX] {
+        let b = eval_byte(&AbsVal::exact(U256::from_u64(idx)), &AbsVal::top());
+        assert_eq!(b.exact_const(), Some(U256::ZERO));
+    }
+    assert_eq!(
+        eval_byte(&AbsVal::exact(U256::MAX), &AbsVal::top()).exact_const(),
+        Some(U256::ZERO)
+    );
+
+    let shl4 = eval_shl(&AbsVal::exact(U256::from_u64(4)), &AbsVal::top());
+    assert_eq!(
+        shl4.known_zeros.bitand(U256::low_bits(4)),
+        U256::low_bits(4)
+    );
+    assert_eq!(shl4.known_zeros.bitand(shl4.known_ones), U256::ZERO);
+
+    let shr224 = eval_shr(&AbsVal::exact(U256::from_u64(0xe0)), &AbsVal::top());
+    assert_eq!(shr224.max, U256::from_u64(0xffff_ffff));
+    assert_eq!(shr224.known_zeros, U256::mask_bits(32).not());
+    assert_eq!(shr224.known_zeros.bitand(shr224.known_ones), U256::ZERO);
+
+    let byte0 = eval_byte(&AbsVal::exact(U256::ZERO), &AbsVal::top());
+    assert_eq!(byte0.max, U256::from_u64(255));
+    assert_eq!(byte0.known_zeros, U256::mask_bits(8).not());
+    assert_eq!(byte0.known_zeros.bitand(byte0.known_ones), U256::ZERO);
+}
+
+#[test]
+fn and_mask_provenance_never_uses_exact_operand_symbol() {
+    let mut state = State::new();
+    state.add_eq_const(&SymId::Caller, U256::from_u64(0x0f));
+    let caller_exact_sym = state.env_value(SymId::Caller, AbsVal::top());
+    assert_eq!(caller_exact_sym.exact_const(), Some(U256::from_u64(0x0f)));
+    assert_eq!(caller_exact_sym.sym, Some(SymId::Caller));
+
+    // `(CALLER known == 0x0f) & unknown_other` may still be zero when
+    // unknown_other is zero; it must not be modeled as `CALLER & 0x0f`.
+    let masked = caller_exact_sym.bit_and(&AbsVal::top());
+    assert!(masked.and_source.is_none());
+    let mut st = State::new();
+    st.add_eq_const(&SymId::Caller, U256::from_u64(0x0f));
+    st.assume_bool_cond(&BoolCond::Eq(masked, AbsVal::exact(U256::ZERO)), true);
+    assert!(!st.is_bottom());
+    assert_eq!(
+        st.sym_env.get(&SymId::Caller).and_then(AbsVal::exact_const),
+        Some(U256::from_u64(0x0f))
+    );
+
+    // The legitimate `x & 0x0f == 0` refinement still tightens x.
+    let x = address_val(SymId::Caller);
+    let mask = AbsVal::exact(U256::from_u64(0x0f));
+    let masked2 = x.bit_and(&mask);
+    assert!(masked2.and_source.is_some());
+    let mut st2 = State::new();
+    st2.assume_bool_cond(&BoolCond::Eq(masked2, AbsVal::exact(U256::ZERO)), true);
+    assert!(!st2.is_bottom());
+    let refined = st2.sym_env.get(&SymId::Caller).unwrap();
+    assert_eq!(
+        refined.known_zeros.bitand(U256::from_u64(0x0f)),
+        U256::from_u64(0x0f)
+    );
+}
+
+#[test]
+fn calldataload_unknown_offsets_do_not_alias_symbols() {
+    // Two loads at different non-constant offsets must not be assumed equal.
+    let mut asm = Asm::new();
+    asm.op(0x36); // CALLDATASIZE (unknown offset)
+    asm.op(0x35); // CALLDATALOAD
+    asm.op(0x42); // TIMESTAMP (different unknown offset)
+    asm.op(0x35); // CALLDATALOAD
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO -> loads differ
+    asm.jumpi("differ");
+    asm.op(0x00);
+    asm.jumpdest("differ");
+    asm.push0();
+    asm.op(0xff);
+    let code = asm.finish();
+    let (report, _insns, cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let target = *cfg.blocks.keys().next_back().unwrap();
+    assert!(!report.dead_blocks.contains(&target));
+    assert!(
+        report.edges.iter().any(|e| e.to_pc == target && e.feasible),
+        "unknown-offset calldata loads must remain independently symbolic"
+    );
+}
+
+#[test]
+fn jump_pops_destination_and_preserves_stack_soundness() {
+    // A static JUMP must pop its destination operand. Otherwise the jump
+    // target stays on the stack and corrupts later operand alignment.
+    let mut asm = Asm::new();
+    asm.push_u8(1); // preserved stack value
+    asm.jump("target");
+    asm.op(0x00);
+    asm.jumpdest("target");
+    asm.push_u8(1);
+    asm.op(0x14); // EQ: preserved 1 == 1 must stay feasible
+    asm.jumpi("ok");
+    asm.op(0x00);
+    asm.jumpdest("ok");
+    asm.push0();
+    asm.op(0xff);
+    let code = asm.finish();
+    let (report, _insns, cfg) = run_code_with_cfg(&code, 0, &EntryAssumptions::default());
+    let ok_pc = *cfg.blocks.keys().next_back().unwrap();
+    assert!(!report.dead_blocks.contains(&ok_pc));
+    assert!(
+        report.edges.iter().any(|e| e.to_pc == ok_pc && e.feasible),
+        "JUMP destination must not remain on the abstract stack"
+    );
 }
