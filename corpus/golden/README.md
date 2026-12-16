@@ -1,0 +1,43 @@
+# Offline Golden Eval Corpus
+
+This directory holds the deterministic, network-free golden ABI corpus scored by the standalone
+`evm-eval` crate and gated by `scripts/ci/eval-gate.sh`.
+
+## Provenance and licensing
+
+- Every contract is **synthetic**: runtime bytecode is hand-assembled to exercise compiler-family
+  dispatcher and proxy idioms, and its expected ABI is authored alongside it as ground truth.
+- No verified contract source text, verified source file, or mainnet address is included.
+- Each manifest entry records a permissive SPDX license (`MIT`) and `provenance = "synthetic"`
+  under the in-git bytecode policy in `ARCHITECTURE.md`.
+- `evm-eval` rejects any manifest entry with a non-permissive license, a path escaping this
+  directory, or a bytecode `codehash` that does not match the manifest.
+
+## Files
+
+- `manifest.toml`: schema version, per-contract compiler family/version, `via_ir`, category,
+  proxy kind, license/provenance, optional `codehash`, and relative contract file path.
+- `contracts/<id>.json`: `{ "name", "bytecode", "abi" }`, where `abi` is the expected Solidity
+  ABI JSON array (functions and events, including legacy `constant`/`payable` mutability fields
+  and nested tuple components).
+- `baseline.json`: recorded current metric scores and enforced minimum thresholds. The gate exits
+  non-zero if any current score falls below its threshold; raising a threshold above the current
+  score therefore fails the gate by design.
+
+## Coverage
+
+The 24 entries span:
+
+- Solidity 0.4–0.8 legacy dispatchers (linear `EQ` and `LT`/`GT` binary-search pivot forms),
+  including legacy ABI `constant`/`payable` mutability fields and minimal-width selector pushes.
+- Solidity 0.8.20–0.8.26 `via_ir` inverted-branch dispatchers (`PUSH0` runtime), nested tuple ABI
+  signatures, and declared-but-unemitted events.
+- Vyper 0.2, 0.3, and 0.4 scratch-memory selector extraction (`MLOAD`), with the Vyper 0.2
+  constant-true skip-over-helpers preamble.
+- Proxy runtimes: EIP-1167 minimal clone, EIP-1967 transparent/UUPS-style, EIP-1967 beacon,
+  EIP-1822 UUPS, EIP-2535 diamond loupe, and custom `DELEGATECALL` forwarding.
+- EIP-7702 delegation designators (`0xef0100 || address`).
+
+The baseline intentionally records current engine behavior, including a `view`-declared getter
+whose optimized body reads no state (recovered as `pure`) and two events declared in the ABI but
+never emitted in runtime bytecode.

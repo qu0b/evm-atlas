@@ -3,6 +3,7 @@ members = [
     "crates/evm-re",
     "crates/evm-store",
     "crates/evm-atlas-cli",
+    "crates/evm-eval",
 ]
 resolver = "2"
 
