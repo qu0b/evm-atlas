@@ -1235,8 +1235,8 @@ fn erc721_erc165_end_to_end_matrix() {
     }
     assert!(skeleton.contains(&transfer_topic));
     assert!(skeleton.contains(&approval_for_all_topic));
-    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
-    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
+    assert!(skeleton.contains("mapping_slot_2; // slot=0x2 access=read+write"));
+    assert!(skeleton.contains("mapping_slot_3; // slot=0x3 access=write"));
     assert!(skeleton.contains("compiler=solc version=0.8.26"));
 }
 
@@ -1353,9 +1353,9 @@ fn erc4626_vault_end_to_end_matrix() {
     }
     assert!(skeleton.contains(&deposit_topic));
     assert!(skeleton.contains(&withdraw_topic));
-    assert!(skeleton.contains("slot_0; // 0x0 (read)"));
-    assert!(skeleton.contains("slot_1; // 0x1 (read/write)"));
-    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
+    assert!(skeleton.contains("slot_0; // slot=0x0 access=read"));
+    assert!(skeleton.contains("slot_1; // slot=0x1 access=read+write"));
+    assert!(skeleton.contains("mapping_slot_2; // slot=0x2 access=read+write"));
     assert!(skeleton.contains("compiler=solc version=0.8.26"));
 }
 
@@ -1459,9 +1459,9 @@ fn via_ir_binary_dispatch_and_shared_callvalue_helper() {
     }
     assert!(skeleton.contains(&transfer_topic));
     assert!(skeleton.contains(&approval_topic));
-    assert!(skeleton.contains("slot_0; // 0x0 (read)"));
-    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read/write)"));
-    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
+    assert!(skeleton.contains("slot_0; // slot=0x0 access=read"));
+    assert!(skeleton.contains("mapping_slot_2; // slot=0x2 access=read+write"));
+    assert!(skeleton.contains("mapping_slot_3; // slot=0x3 access=write"));
 }
 
 #[test]
@@ -1549,7 +1549,7 @@ fn mined_zero_selector_and_xor_sub_dispatch_idioms() {
     }
     assert!(skeleton.contains(&transfer_topic));
     assert!(skeleton.contains(&approval_topic));
-    assert!(skeleton.contains("slot_0; // 0x0 (read/write)"));
-    assert!(skeleton.contains("mapping_slot_2; // 0x2 (read)"));
-    assert!(skeleton.contains("mapping_slot_3; // 0x3 (write)"));
+    assert!(skeleton.contains("slot_0; // slot=0x0 access=read+write"));
+    assert!(skeleton.contains("mapping_slot_2; // slot=0x2 access=read"));
+    assert!(skeleton.contains("mapping_slot_3; // slot=0x3 access=write"));
 }
