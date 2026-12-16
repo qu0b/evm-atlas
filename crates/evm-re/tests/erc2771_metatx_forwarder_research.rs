@@ -307,6 +307,31 @@ fn expr_is_address(expr: &Expr) -> bool {
     matches!(&*expr.kind, ExprNode::Address)
 }
 
+fn expr_is_timestamp(expr: &Expr) -> bool {
+    matches!(&*expr.kind, ExprNode::Timestamp)
+}
+
+fn expr_has_timestamp_comparison(expr: &Expr) -> bool {
+    let mut budget = 256u32;
+    expr_has_timestamp_comparison_inner(expr, &mut budget)
+}
+
+fn expr_has_timestamp_comparison_inner(expr: &Expr, budget: &mut u32) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match &*expr.kind {
+        ExprNode::Not(inner) => expr_has_timestamp_comparison_inner(inner, budget),
+        ExprNode::Bin { op, lhs, rhs } => {
+            ((*op == "LT" || *op == "GT") && (expr_is_timestamp(lhs) || expr_is_timestamp(rhs)))
+                || expr_has_timestamp_comparison_inner(lhs, budget)
+                || expr_has_timestamp_comparison_inner(rhs, budget)
+        }
+        _ => false,
+    }
+}
+
 fn expr_is_sub_calldatasize_20(expr: &Expr) -> bool {
     let ExprNode::Bin { op, lhs, rhs } = &*expr.kind else {
         return false;
@@ -727,6 +752,7 @@ enum Fact {
     CalldataGe(u64),
     CalldataGt(u64),
     CalldataLe(u64),
+    TimestampSafe,
 }
 
 fn derive_calldata_facts(lhs: &Expr, rhs: &Expr, is_lt: bool, truth: bool) -> Vec<Fact> {
@@ -753,6 +779,36 @@ fn derive_calldata_facts(lhs: &Expr, rhs: &Expr, is_lt: bool, truth: bool) -> Ve
     Vec::new()
 }
 
+fn derive_timestamp_facts(lhs: &Expr, rhs: &Expr, is_lt: bool, truth: bool) -> Vec<Fact> {
+    let ts_on_left = if expr_is_timestamp(lhs) {
+        true
+    } else if expr_is_timestamp(rhs) {
+        false
+    } else {
+        return Vec::new();
+    };
+    // Only report facts that prove the safe side of a deadline check:
+    // `timestamp < deadline` or `timestamp <= deadline`.
+    let safe = if ts_on_left {
+        match (is_lt, truth) {
+            (true, true) => true,   // timestamp < deadline
+            (false, false) => true, // !(timestamp > deadline) => timestamp <= deadline
+            _ => false,
+        }
+    } else {
+        match (is_lt, truth) {
+            (true, false) => true, // !(deadline < timestamp) => timestamp <= deadline
+            (false, true) => true, // deadline > timestamp => timestamp < deadline
+            _ => false,
+        }
+    };
+    if safe {
+        vec![Fact::TimestampSafe]
+    } else {
+        Vec::new()
+    }
+}
+
 fn derive_facts(expr: &Expr, truth: bool) -> Vec<Fact> {
     match &*expr.kind {
         ExprNode::Not(inner) => derive_facts(inner, !truth),
@@ -766,8 +822,16 @@ fn derive_facts(expr: &Expr, truth: bool) -> Vec<Fact> {
                     }]
                 })
                 .unwrap_or_default(),
-            "LT" => derive_calldata_facts(lhs, rhs, true, truth),
-            "GT" => derive_calldata_facts(lhs, rhs, false, truth),
+            "LT" => {
+                let mut facts = derive_calldata_facts(lhs, rhs, true, truth);
+                facts.extend(derive_timestamp_facts(lhs, rhs, true, truth));
+                facts
+            }
+            "GT" => {
+                let mut facts = derive_calldata_facts(lhs, rhs, false, truth);
+                facts.extend(derive_timestamp_facts(lhs, rhs, false, truth));
+                facts
+            }
             "SUB" | "XOR" => caller_target_key(lhs, rhs)
                 .map(|key| {
                     // XOR/SUB equals zero when the operands match; nonzero means unequal.
@@ -790,6 +854,7 @@ enum GuardState {
     CalldataSat,
     OwnerSat(String),
     CallerNeSat(String),
+    TimestampSat,
     Violated,
 }
 
@@ -798,6 +863,7 @@ enum Requirement {
     CalldataGe(usize),
     CallerIsOwner,
     CallerNotForwarder(TargetKey),
+    TimestampSafe,
 }
 
 impl Requirement {
@@ -863,22 +929,23 @@ impl Requirement {
                     }
                 }
             }
+            Requirement::TimestampSafe => {
+                if facts.iter().any(|fact| matches!(fact, Fact::TimestampSafe)) {
+                    next = GuardState::TimestampSat;
+                }
+            }
         }
         next
     }
 
     fn is_satisfied(&self, state: &GuardState) -> bool {
         match self {
-            Requirement::CalldataGe(_) => {
-                matches!(state, GuardState::CalldataSat | GuardState::OwnerSat(_))
-                    || matches!(state, GuardState::CallerNeSat(_))
-            }
-            Requirement::CallerIsOwner => {
-                matches!(state, GuardState::OwnerSat(_))
-            }
+            Requirement::CalldataGe(_) => matches!(state, GuardState::CalldataSat),
+            Requirement::CallerIsOwner => matches!(state, GuardState::OwnerSat(_)),
             Requirement::CallerNotForwarder(target) => {
                 matches!(state, GuardState::CallerNeSat(key) if *key == target.canonical())
             }
+            Requirement::TimestampSafe => matches!(state, GuardState::TimestampSat),
         }
     }
 }
@@ -1074,8 +1141,28 @@ fn nonce_increment_ok(func: &FunctionInfo, block_facts: &BTreeMap<usize, BlockFa
     }
     for (load_pc, load_key) in &sloads {
         for (store_pc, store_key, increments) in &sstores {
-            if load_key == store_key && load_pc < store_pc && (*increments || saw_add_one) {
+            if load_key != store_key || load_pc >= store_pc {
+                continue;
+            }
+            let unchanged = expr_key_of_store_value_equals_sload(store_key, *store_pc, block_facts);
+            if *increments || (saw_add_one && !unchanged) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn expr_key_of_store_value_equals_sload(
+    slot_key: &str,
+    store_pc: usize,
+    block_facts: &BTreeMap<usize, BlockFacts>,
+) -> bool {
+    let expected = format!("sload({slot_key})");
+    for facts in block_facts.values() {
+        for st in &facts.sstores {
+            if st.pc == store_pc {
+                return expr_key(&st.value).as_deref() == Some(expected.as_str());
             }
         }
     }
@@ -1238,19 +1325,34 @@ fn analyze_erc2771(raw_bytecode: &[u8]) -> Erc2771Report {
         let mut has_call = false;
         let mut has_suffix = false;
         let mut uses_chainid = false;
+        let mut has_timestamp_cmp = false;
         let mut primary_pc = func.entry_pc;
+        let mut sink_pcs: BTreeSet<usize> = BTreeSet::new();
         for &bpc in &func.reachable {
             let Some(facts) = block_facts.get(&bpc) else {
                 continue;
             };
+            if facts
+                .terminal_cond
+                .as_ref()
+                .is_some_and(expr_has_timestamp_comparison)
+            {
+                has_timestamp_cmp = true;
+            }
+            let mut is_sink = false;
             for sc in &facts.staticcalls {
                 if expr_const_u64(&sc.addr) == Some(1) {
                     has_ecrecover = true;
                     primary_pc = primary_pc.min(sc.pc);
+                    is_sink = true;
                 }
             }
             if !facts.calls.is_empty() {
                 has_call = true;
+                is_sink = true;
+            }
+            if is_sink {
+                sink_pcs.insert(bpc);
             }
             if !facts.suffix_evidence_pcs.is_empty() {
                 has_suffix = true;
@@ -1263,12 +1365,24 @@ fn analyze_erc2771(raw_bytecode: &[u8]) -> Erc2771Report {
             continue;
         }
         let nonce_ok = nonce_increment_ok(func, &block_facts);
-        if !(nonce_ok && uses_chainid) {
-            let missing = match (nonce_ok, uses_chainid) {
-                (false, false) => "nonce increment and CHAINID replay guard",
-                (false, true) => "same-slot nonce SLOAD+SSTORE increment",
-                (true, false) => "CHAINID replay guard",
-                (true, true) => unreachable!(),
+        let deadline_ok = !has_timestamp_cmp
+            || (!sink_pcs.is_empty()
+                && sink_pcs.iter().all(|&bpc| {
+                    all_paths_satisfy(
+                        &cfg,
+                        &block_facts,
+                        func.entry_pc,
+                        bpc,
+                        &Requirement::TimestampSafe,
+                    )
+                }));
+        if !(nonce_ok && uses_chainid && deadline_ok) {
+            let missing = match (nonce_ok, uses_chainid, deadline_ok) {
+                (false, false, _) => "nonce increment and CHAINID replay guard",
+                (false, true, _) => "same-slot nonce SLOAD+SSTORE increment",
+                (true, false, _) => "CHAINID replay guard",
+                (true, true, false) => "safe dominating TIMESTAMP deadline guard",
+                (true, true, true) => unreachable!(),
             };
             findings.push(Finding {
                 detector: DET_FORWARDER_REPLAY.to_string(),
@@ -1435,7 +1549,15 @@ const FWD_ADDR: [u8; 20] = [0x11; 20];
 
 fn push_fwd_target(asm: &mut Asm, target: FwdTarget) {
     match target {
-        FwdTarget::Immutable(addr) => asm.push_bytes(&addr),
+        FwdTarget::Immutable(addr) => {
+            // Compilers omit leading-zero address bytes, emitting PUSH15..PUSH20.
+            let first_nz = addr.iter().position(|&b| b != 0).unwrap_or(addr.len());
+            if first_nz == addr.len() {
+                asm.op(0x5f);
+            } else {
+                asm.push_bytes(&addr[first_nz..]);
+            }
+        }
         FwdTarget::Storage(slot) => {
             asm.push_u8(slot);
             asm.op(0x54);
@@ -1449,6 +1571,9 @@ enum LenGuardMode {
     Unguarded,
     Inverted,
     AfterExtract,
+    GuardedGt20,
+    GuardedIszero,
+    GuardedLt19,
 }
 
 fn emit_extract_pattern(asm: &mut Asm) {
@@ -1516,6 +1641,43 @@ fn emit_extract_body(
             asm.label(&format!("{prefix}:safe"));
             asm.op(0x00);
         }
+        LenGuardMode::GuardedGt20 => {
+            // GT(20, CALLDATASIZE) -> fallback (i.e. CALLDATASIZE < 20 -> safe)
+            asm.op(0x36);
+            asm.push_u8(20);
+            asm.op(0x11);
+            asm.jumpi(&format!("{prefix}:safe"));
+            emit_extract_pattern(asm);
+            asm.op(0x50);
+            asm.op(0x00);
+            asm.label(&format!("{prefix}:safe"));
+            asm.op(0x00);
+        }
+        LenGuardMode::GuardedIszero => {
+            // ISZERO(LT(CALLDATASIZE, 20)) -> extract (i.e. CALLDATASIZE >= 20)
+            asm.push_u8(20);
+            asm.op(0x36);
+            asm.op(0x10);
+            asm.op(0x15);
+            asm.jumpi(&format!("{prefix}:extract"));
+            asm.op(0x00);
+            asm.label(&format!("{prefix}:extract"));
+            emit_extract_pattern(asm);
+            asm.op(0x50);
+            asm.op(0x00);
+        }
+        LenGuardMode::GuardedLt19 => {
+            // CALLDATASIZE < 19 -> safe, so extraction can run with 19 bytes (underflow).
+            asm.push_u8(19);
+            asm.op(0x36);
+            asm.op(0x10);
+            asm.jumpi(&format!("{prefix}:safe"));
+            emit_extract_pattern(asm);
+            asm.op(0x50);
+            asm.op(0x00);
+            asm.label(&format!("{prefix}:safe"));
+            asm.op(0x00);
+        }
     }
 }
 
@@ -1536,6 +1698,9 @@ enum MulticallPatch {
     Vulnerable,
     RejectForwarder,
     ReappendSuffix,
+    InvertedForwarderGuard,
+    GuardAfterDelegatecall,
+    ExternalCallOnly,
 }
 
 fn build_multicall_contract(fwd: FwdTarget, patch: MulticallPatch) -> Vec<u8> {
@@ -1569,6 +1734,53 @@ fn build_multicall_contract(fwd: FwdTarget, patch: MulticallPatch) -> Vec<u8> {
                 asm.op(0x50);
                 asm.label("multicall:forward");
                 emit_self_delegatecall_body(asm);
+            }
+            MulticallPatch::InvertedForwarderGuard => {
+                // CALLER != trustedForwarder -> revert (only the forwarder can enter multicall).
+                asm.op(0x33);
+                push_fwd_target(asm, fwd);
+                asm.op(0x14);
+                asm.op(0x15);
+                asm.jumpi("multicall:revert");
+                emit_self_delegatecall_body(asm);
+                asm.label("multicall:revert");
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0xfd);
+            }
+            MulticallPatch::GuardAfterDelegatecall => {
+                // Forwarder rejection block is not dominating: delegatecall executes first.
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.push_u8(0x20);
+                asm.op(0x5f);
+                asm.op(0x30);
+                asm.push_u8(0xff);
+                asm.op(0xf4);
+                asm.op(0x50);
+                asm.label("multicall:after");
+                asm.op(0x33);
+                push_fwd_target(asm, fwd);
+                asm.op(0x14);
+                asm.jumpi("multicall:revert");
+                asm.op(0x00);
+                asm.label("multicall:revert");
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0xfd);
+            }
+            MulticallPatch::ExternalCallOnly => {
+                // External CALL, not self-DELEGATECALL, must not trigger the spoof detector.
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.push_u8(0x22);
+                asm.push_u8(0xff);
+                asm.op(0xf1);
+                asm.op(0x50);
+                asm.op(0x00);
             }
         }
     })
@@ -1698,21 +1910,52 @@ enum NonceMode {
     Missing,
     DifferentSlot,
     NoIncrement,
+    NoIncrementWithNoise,
+    TransientTstore,
+}
+
+#[derive(Clone, Copy)]
+enum DeadlineMode {
+    Absent,
+    Good,
+    Inverted,
 }
 
 fn build_forwarder_contract(
     execute_selector: [u8; 4],
     nonce: NonceMode,
     chainid: bool,
-    deadline: bool,
+    deadline: DeadlineMode,
     include_suffix: bool,
 ) -> Vec<u8> {
     let funcs = [(execute_selector, "execute")];
     build_contract(&funcs, |asm| {
         asm.label("execute");
-        if deadline {
-            asm.op(0x42);
-            asm.op(0x50);
+        match deadline {
+            DeadlineMode::Absent => {}
+            DeadlineMode::Good => {
+                // require(timestamp <= 0x50): if timestamp > deadline revert.
+                asm.push_u8(0x50);
+                asm.op(0x42);
+                asm.op(0x11);
+                asm.op(0x15);
+                asm.jumpi("execute:deadline_ok");
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0xfd);
+                asm.label("execute:deadline_ok");
+            }
+            DeadlineMode::Inverted => {
+                // Inverted: timestamp > deadline -> continue (accepts expired signatures).
+                asm.push_u8(0x50);
+                asm.op(0x42);
+                asm.op(0x11);
+                asm.jumpi("execute:deadline_ok");
+                asm.op(0x5f);
+                asm.op(0x5f);
+                asm.op(0xfd);
+                asm.label("execute:deadline_ok");
+            }
         }
 
         // ecrecover precompile 0x01 via STATICCALL(gas, 1, ...)
@@ -1758,6 +2001,26 @@ fn build_forwarder_contract(
                 asm.op(0x54);
                 asm.push_u8(5);
                 asm.op(0x55);
+            }
+            NonceMode::NoIncrementWithNoise => {
+                // Unrelated ADD 1 must not make an unchanged nonce write count as an increment.
+                asm.push_u8(1);
+                asm.push_u8(2);
+                asm.op(0x01);
+                asm.op(0x50);
+                asm.push_u8(5);
+                asm.op(0x54);
+                asm.push_u8(5);
+                asm.op(0x55);
+            }
+            NonceMode::TransientTstore => {
+                // Transient storage nonce is replayable in the next transaction.
+                asm.push_u8(5);
+                asm.op(0x5c);
+                asm.push_u8(1);
+                asm.op(0x01);
+                asm.push_u8(5);
+                asm.op(0x5d);
             }
             NonceMode::Missing => {}
         }
@@ -2047,6 +2310,7 @@ fn origin_owner_guard_does_not_protect_forwarder_setter() {
     let code = build_setter_contract(SetterMode::OriginGuard);
     let report = analyze_erc2771(&code);
     assert!(has_detector(&report, DET_UNPROTECTED_FORWARDER_UPDATE));
+    assert_eq!(report.findings[0].severity, Severity::Critical);
 }
 
 #[test]
@@ -2054,6 +2318,7 @@ fn inverted_caller_guard_does_not_protect_forwarder_setter() {
     let code = build_setter_contract(SetterMode::InvertedPolarity);
     let report = analyze_erc2771(&code);
     assert!(has_detector(&report, DET_UNPROTECTED_FORWARDER_UPDATE));
+    assert_eq!(report.findings[0].severity, Severity::Critical);
 }
 
 #[test]
@@ -2061,11 +2326,18 @@ fn guard_after_sstore_does_not_protect_forwarder_setter() {
     let code = build_setter_contract(SetterMode::GuardAfterSstore);
     let report = analyze_erc2771(&code);
     assert!(has_detector(&report, DET_UNPROTECTED_FORWARDER_UPDATE));
+    assert_eq!(report.findings[0].severity, Severity::Critical);
 }
 
 #[test]
 fn forwarder_missing_nonce_is_detected_high() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::Missing, true, true, true);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::Missing,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
     let report = analyze_erc2771(&code);
     assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
     assert_eq!(report.findings[0].severity, Severity::High);
@@ -2074,7 +2346,13 @@ fn forwarder_missing_nonce_is_detected_high() {
 
 #[test]
 fn forwarder_missing_chainid_is_detected_high() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::Good, false, true, true);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::Good,
+        false,
+        DeadlineMode::Good,
+        true,
+    );
     let report = analyze_erc2771(&code);
     assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
     assert!(report.findings[0].detail.contains("CHAINID"));
@@ -2082,39 +2360,70 @@ fn forwarder_missing_chainid_is_detected_high() {
 
 #[test]
 fn forwarder_same_slot_nonce_without_increment_is_detected() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::NoIncrement, true, true, true);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::NoIncrement,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
     let report = analyze_erc2771(&code);
     assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
 }
 
 #[test]
 fn forwarder_nonce_on_different_slot_is_detected() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::DifferentSlot, true, true, true);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::DifferentSlot,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
     let report = analyze_erc2771(&code);
     assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
 }
 
 #[test]
 fn clean_forwarder_with_nonce_chainid_deadline_and_ecrecover_is_clean() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::Good, true, true, true);
+    let code =
+        build_forwarder_contract(SEL_EXECUTE, NonceMode::Good, true, DeadlineMode::Good, true);
     let report = analyze_erc2771(&code);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
 #[test]
 fn forwarder_without_deadline_still_satisfies_replay_detector() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::Good, true, false, true);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::Good,
+        true,
+        DeadlineMode::Absent,
+        true,
+    );
     let report = analyze_erc2771(&code);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
 #[test]
 fn oz_v5_execute_selector_is_also_analyzed() {
-    let bad = build_forwarder_contract(SEL_EXECUTE_OZ_V5, NonceMode::Good, false, true, true);
+    let bad = build_forwarder_contract(
+        SEL_EXECUTE_OZ_V5,
+        NonceMode::Good,
+        false,
+        DeadlineMode::Good,
+        true,
+    );
     let bad_report = analyze_erc2771(&bad);
     assert!(has_detector(&bad_report, DET_FORWARDER_REPLAY));
 
-    let good = build_forwarder_contract(SEL_EXECUTE_OZ_V5, NonceMode::Good, true, true, true);
+    let good = build_forwarder_contract(
+        SEL_EXECUTE_OZ_V5,
+        NonceMode::Good,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
     let good_report = analyze_erc2771(&good);
     assert!(
         good_report.findings.is_empty(),
@@ -2125,7 +2434,13 @@ fn oz_v5_execute_selector_is_also_analyzed() {
 
 #[test]
 fn forwarder_without_suffix_append_is_not_flagged() {
-    let code = build_forwarder_contract(SEL_EXECUTE, NonceMode::Missing, false, true, false);
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::Missing,
+        false,
+        DeadlineMode::Good,
+        false,
+    );
     let report = analyze_erc2771(&code);
     assert!(!has_detector(&report, DET_FORWARDER_REPLAY));
 }
@@ -2314,4 +2629,286 @@ fn multi_finding_report_contains_all_expected_detectors() {
     assert_eq!(original, sorted);
     original.dedup();
     assert_eq!(original.len(), 4);
+}
+
+#[test]
+fn inverted_multicall_forwarder_guard_still_flags_spoof() {
+    let code = build_multicall_contract(
+        FwdTarget::Immutable(FWD_ADDR),
+        MulticallPatch::InvertedForwarderGuard,
+    );
+    let report = analyze_erc2771(&code);
+    assert_eq!(detectors(&report), vec![DET_MULTICALL_SPOOF]);
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn non_dominating_forwarder_guard_after_delegatecall_still_flags_spoof() {
+    let code = build_multicall_contract(
+        FwdTarget::Immutable(FWD_ADDR),
+        MulticallPatch::GuardAfterDelegatecall,
+    );
+    let report = analyze_erc2771(&code);
+    assert!(has_detector(&report, DET_MULTICALL_SPOOF));
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == DET_MULTICALL_SPOOF)
+        .unwrap();
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn multicall_external_call_does_not_trigger_spoof_detector() {
+    let code = build_multicall_contract(
+        FwdTarget::Immutable(FWD_ADDR),
+        MulticallPatch::ExternalCallOnly,
+    );
+    let report = analyze_erc2771(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn push15_to_push19_leading_zero_forwarders_are_recognized() {
+    for zero_bytes in 1usize..=5 {
+        let mut addr = [0u8; 20];
+        addr[zero_bytes..].fill(0x22 + zero_bytes as u8);
+        let sig_len = 20 - zero_bytes;
+        let push_opcode = 0x5f + sig_len as u8;
+        let code = build_multicall_contract(FwdTarget::Immutable(addr), MulticallPatch::Vulnerable);
+        assert!(
+            code.windows(sig_len + 1)
+                .any(|w| w[0] == push_opcode && w[1..] == addr[zero_bytes..]),
+            "expected PUSH{sig_len} encoding for {zero_bytes} leading zero byte(s)"
+        );
+        let report = analyze_erc2771(&code);
+        assert!(
+            has_detector(&report, DET_MULTICALL_SPOOF),
+            "PUSH{sig_len} forwarder must be recognized"
+        );
+
+        let patched =
+            build_multicall_contract(FwdTarget::Immutable(addr), MulticallPatch::RejectForwarder);
+        let patched_report = analyze_erc2771(&patched);
+        assert!(
+            patched_report.findings.is_empty(),
+            "PUSH{sig_len} reject-forwarder patch must be clean: {:?}",
+            patched_report.findings
+        );
+    }
+}
+
+#[test]
+fn dispatcher_lt_4_does_not_satisfy_calldata_ge_20() {
+    let funcs = [(SEL_TRANSFER, "transfer")];
+    let code = build_contract(&funcs, |asm| {
+        asm.label("transfer");
+        emit_extract_body(
+            asm,
+            "transfer",
+            FwdTarget::Immutable(FWD_ADDR),
+            true,
+            LenGuardMode::Unguarded,
+        );
+    });
+    assert!(
+        code.windows(4).any(|w| w == [0x60, 0x04, 0x36, 0x10]),
+        "dispatcher should contain the standard CALLDATASIZE < 4 guard"
+    );
+    let report = analyze_erc2771(&code);
+    assert!(has_detector(&report, DET_MISSING_LEN_CHECK));
+}
+
+#[test]
+fn calibrated_calldata_len_guards_have_expected_polarity() {
+    for mode in [LenGuardMode::GuardedGt20, LenGuardMode::GuardedIszero] {
+        let code = build_contract(&[(SEL_TRANSFER, "transfer")], |asm| {
+            asm.label("transfer");
+            emit_extract_body(asm, "transfer", FwdTarget::Immutable(FWD_ADDR), true, mode);
+        });
+        let report = analyze_erc2771(&code);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    let code = build_contract(&[(SEL_TRANSFER, "transfer")], |asm| {
+        asm.label("transfer");
+        emit_extract_body(
+            asm,
+            "transfer",
+            FwdTarget::Immutable(FWD_ADDR),
+            true,
+            LenGuardMode::GuardedLt19,
+        );
+    });
+    let report = analyze_erc2771(&code);
+    assert!(has_detector(&report, DET_MISSING_LEN_CHECK));
+}
+
+#[test]
+fn view_only_verify_is_not_flagged_as_missing_replay_guard() {
+    let funcs = [(SEL_VERIFY, "verify")];
+    let code = build_contract(&funcs, |asm| {
+        asm.label("verify");
+        // ecrecover STATICCALL only: no external CALL, no state mutation.
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.push_u8(1);
+        asm.push_u8(0xff);
+        asm.op(0xfa);
+        asm.op(0x50);
+        // Suffix-buffer copy to make sure the suffix heuristic alone cannot trigger.
+        asm.push_u8(20);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x37);
+        asm.op(0x00);
+    });
+    let report = analyze_erc2771(&code);
+    assert!(!has_detector(&report, DET_FORWARDER_REPLAY));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn transient_tstore_only_nonce_is_detected() {
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::TransientTstore,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
+    let report = analyze_erc2771(&code);
+    assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
+    assert_eq!(report.findings[0].severity, Severity::High);
+    assert!(report.findings[0].detail.contains("nonce"));
+}
+
+#[test]
+fn unchanged_nonce_with_unrelated_add_one_noise_is_detected() {
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::NoIncrementWithNoise,
+        true,
+        DeadlineMode::Good,
+        true,
+    );
+    let report = analyze_erc2771(&code);
+    assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
+    assert!(report.findings[0].detail.contains("nonce"));
+}
+
+#[test]
+fn inverted_timestamp_deadline_check_is_detected() {
+    let code = build_forwarder_contract(
+        SEL_EXECUTE,
+        NonceMode::Good,
+        true,
+        DeadlineMode::Inverted,
+        true,
+    );
+    let report = analyze_erc2771(&code);
+    assert_eq!(detectors(&report), vec![DET_FORWARDER_REPLAY]);
+    assert_eq!(report.findings[0].severity, Severity::High);
+    assert!(report.findings[0].detail.contains("TIMESTAMP"));
+}
+
+#[test]
+fn decoy_caller_owner_guard_in_other_function_does_not_protect_setter() {
+    let funcs = [(SEL_TRANSFER, "decoy"), (SEL_SET_TRUSTED_FORWARDER, "set")];
+    let code = build_contract(&funcs, |asm| {
+        asm.label("decoy");
+        asm.op(0x33); // CALLER
+        asm.op(0x5f);
+        asm.op(0x54); // SLOAD(0)
+        asm.op(0x14);
+        asm.jumpi("decoy:ok");
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0xfd);
+        asm.label("decoy:ok");
+        asm.op(0x00);
+        asm.label("set");
+        asm.op(0x33);
+        asm.op(0x5f);
+        asm.op(0x55);
+        asm.op(0x00);
+    });
+    let report = analyze_erc2771(&code);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == DET_UNPROTECTED_FORWARDER_UPDATE)
+        .expect("setter must be flagged despite unrelated owner guard");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn cbor_and_dead_data_with_selectors_and_delegatecall_are_ignored() {
+    let funcs = [(SEL_TRANSFER, "transfer")];
+    let mut code = build_contract(&funcs, |asm| {
+        asm.label("transfer");
+        emit_extract_body(
+            asm,
+            "transfer",
+            FwdTarget::Immutable(FWD_ADDR),
+            true,
+            LenGuardMode::Guarded,
+        );
+        // Dead data after STOP: selectors + self-DELEGATECALL must be unreachable.
+        asm.raw(&[
+            0x63, 0xac, 0x96, 0x50, 0xd8, // multicall(bytes[])
+            0x63, 0x57, 0x2b, 0x6c, 0x05, // isTrustedForwarder(address)
+            0x30, 0x5f, 0x5f, 0x5f, 0x5f, 0xff, 0xf4, // ADDRESS ... DELEGATECALL
+            0x00,
+        ]);
+    });
+    let spoof_payload = [
+        0x63, 0xac, 0x96, 0x50, 0xd8, 0x63, 0x57, 0x2b, 0x6c, 0x05, 0x30, 0x5f, 0x5f, 0x5f, 0x5f,
+        0xff, 0xf4,
+    ];
+    let mut cbor = vec![
+        0xa1,
+        0x64,
+        b'i',
+        b'p',
+        b'f',
+        b's',
+        0x58,
+        spoof_payload.len() as u8,
+    ];
+    cbor.extend_from_slice(&spoof_payload);
+    let cbor_len = cbor.len() as u16;
+    code.extend_from_slice(&cbor);
+    code.extend_from_slice(&cbor_len.to_be_bytes());
+
+    let report = analyze_erc2771(&code);
+    assert!(report.metadata_stripped);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn ecrecover_suffix_without_external_call_is_not_flagged() {
+    let funcs = [(SEL_EXECUTE, "execute")];
+    let code = build_contract(&funcs, |asm| {
+        asm.label("execute");
+        // View-only ecrecover path without external CALL or state mutation.
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.push_u8(1);
+        asm.push_u8(0xff);
+        asm.op(0xfa);
+        asm.op(0x50);
+        asm.push_u8(20);
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0x37);
+        asm.op(0x00);
+    });
+    let report = analyze_erc2771(&code);
+    assert!(!has_detector(&report, DET_FORWARDER_REPLAY));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
