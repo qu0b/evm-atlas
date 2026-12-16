@@ -252,6 +252,11 @@ struct Block {
     insn_end: usize,
     terminator: Terminator,
     exits_to_exit: bool,
+    /// True if there is a normal-halt exit path from this block (implicit STOP at EOF,
+    /// JUMPI whose fallthrough is past the end of bytecode, STOP, RETURN, SELFDESTRUCT,
+    /// or an unresolved dynamic jump whose runtime target may halt normally).
+    /// Such exits persist storage writes, unlike exceptional exits (REVERT/INVALID).
+    normal_exit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -301,16 +306,38 @@ struct Program {
     graph: Graph,
 }
 
-fn static_jump_target(insns: &[Instruction], block_start: usize, jump_idx: usize) -> Option<usize> {
+enum JumpTarget {
+    Static(usize),
+    /// A known static PUSH destination that is not a valid JUMPDEST.
+    InvalidStatic,
+    /// The destination is computed at runtime and cannot be resolved statically.
+    Dynamic,
+}
+
+fn classify_jump_target(
+    insns: &[Instruction],
+    block_start: usize,
+    jump_idx: usize,
+    valid_jumpdests: &BTreeSet<usize>,
+) -> JumpTarget {
     if jump_idx <= block_start {
-        return None;
+        return JumpTarget::Dynamic;
     }
     let prev = &insns[jump_idx - 1];
     if !prev.opcode.is_push() {
-        return None;
+        return JumpTarget::Dynamic;
     }
-    let value = prev.imm_as_u64()?;
-    usize::try_from(value).ok()
+    let Some(value) = prev.imm_as_u64() else {
+        return JumpTarget::InvalidStatic;
+    };
+    let Ok(pc) = usize::try_from(value) else {
+        return JumpTarget::InvalidStatic;
+    };
+    if valid_jumpdests.contains(&pc) {
+        JumpTarget::Static(pc)
+    } else {
+        JumpTarget::InvalidStatic
+    }
 }
 
 fn build_program(raw_bytecode: &[u8]) -> Program {
@@ -326,6 +353,7 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
             insn_end: 0,
             terminator: Terminator::Stop,
             exits_to_exit: true,
+            normal_exit: true,
         }];
         return Program {
             insns,
@@ -366,6 +394,7 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
     let mut raw_succ: Vec<Vec<usize>> = vec![Vec::new(); raw_blocks.len()];
     let mut raw_terminators: Vec<Terminator> = vec![Terminator::Fallthrough; raw_blocks.len()];
     let mut raw_exits: Vec<bool> = vec![false; raw_blocks.len()];
+    let mut raw_normal_exit: Vec<bool> = vec![false; raw_blocks.len()];
 
     for (raw_id, &(start_idx, end_idx)) in raw_blocks.iter().enumerate() {
         let last_idx = end_idx - 1;
@@ -380,10 +409,12 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
             0x00 => {
                 raw_terminators[raw_id] = Terminator::Stop;
                 raw_exits[raw_id] = true;
+                raw_normal_exit[raw_id] = true;
             }
             0xf3 => {
                 raw_terminators[raw_id] = Terminator::Return;
                 raw_exits[raw_id] = true;
+                raw_normal_exit[raw_id] = true;
             }
             0xfd => {
                 raw_terminators[raw_id] = Terminator::Revert;
@@ -396,17 +427,29 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
             0xff => {
                 raw_terminators[raw_id] = Terminator::SelfDestruct;
                 raw_exits[raw_id] = true;
+                raw_normal_exit[raw_id] = true;
             }
             0x56 => {
                 raw_terminators[raw_id] = Terminator::Jump;
-                let target = static_jump_target(&insns, start_idx, last_idx)
-                    .filter(|pc| valid_jumpdests.contains(pc))
-                    .and_then(|pc| pc_to_raw.get(&pc).copied());
-                if let Some(target_raw) = target {
-                    raw_succ[raw_id].push(target_raw);
-                } else {
-                    // Dynamic or invalid static JUMP: exceptional halt (no normal edge).
-                    raw_exits[raw_id] = true;
+                match classify_jump_target(&insns, start_idx, last_idx, &valid_jumpdests) {
+                    JumpTarget::Static(pc) => {
+                        if let Some(&target_raw) = pc_to_raw.get(&pc) {
+                            raw_succ[raw_id].push(target_raw);
+                        } else {
+                            raw_exits[raw_id] = true;
+                        }
+                    }
+                    JumpTarget::InvalidStatic => {
+                        // Known non-JUMPDEST target: guaranteed exceptional halt.
+                        raw_exits[raw_id] = true;
+                    }
+                    JumpTarget::Dynamic => {
+                        // The runtime target is unknown and may reach normal-halting
+                        // code, so keep liveness conservative rather than claiming
+                        // the whole path rolls back.
+                        raw_exits[raw_id] = true;
+                        raw_normal_exit[raw_id] = true;
+                    }
                 }
             }
             0x57 => {
@@ -414,17 +457,29 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
                 if let Some(fall) = next_raw {
                     raw_succ[raw_id].push(fall);
                 } else {
+                    // A JUMPI at the very end of bytecode falls off into an implicit
+                    // STOP on its false branch, which persists storage writes.
                     raw_exits[raw_id] = true;
+                    raw_normal_exit[raw_id] = true;
                 }
-                let target = static_jump_target(&insns, start_idx, last_idx)
-                    .filter(|pc| valid_jumpdests.contains(pc))
-                    .and_then(|pc| pc_to_raw.get(&pc).copied());
-                if let Some(target_raw) = target {
-                    raw_succ[raw_id].push(target_raw);
-                } else {
-                    // The true branch either is dynamic or jumps to a non-JUMPDEST:
-                    // the exceptional path exits.
-                    raw_exits[raw_id] = true;
+                match classify_jump_target(&insns, start_idx, last_idx, &valid_jumpdests) {
+                    JumpTarget::Static(pc) => {
+                        if let Some(&target_raw) = pc_to_raw.get(&pc) {
+                            raw_succ[raw_id].push(target_raw);
+                        } else {
+                            raw_exits[raw_id] = true;
+                        }
+                    }
+                    JumpTarget::InvalidStatic => {
+                        // Known non-JUMPDEST target: this branch rolls back storage.
+                        raw_exits[raw_id] = true;
+                    }
+                    JumpTarget::Dynamic => {
+                        // An unresolved JUMPI target may jump to a normal-halting
+                        // block, so conservatively keep all slots live on that path.
+                        raw_exits[raw_id] = true;
+                        raw_normal_exit[raw_id] = true;
+                    }
                 }
             }
             _ => {
@@ -439,6 +494,7 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
                     } else {
                         // Falling off the end of bytecode is an implicit STOP.
                         raw_exits[raw_id] = true;
+                        raw_normal_exit[raw_id] = true;
                     }
                 }
             }
@@ -479,6 +535,7 @@ fn build_program(raw_bytecode: &[u8]) -> Program {
                 insn_end: end_idx,
                 terminator: raw_terminators[raw_id],
                 exits_to_exit: raw_exits[raw_id],
+                normal_exit: raw_normal_exit[raw_id],
             });
         }
     }
@@ -888,12 +945,16 @@ impl PostDominators {
         };
         let rev = aug.reverse();
         let rev_dom = DomTree::compute(&rev, exit);
-        let rdf = dominance_frontiers(&rev, &rev_dom, false);
+        // Formal CDG includes self-control-dependence on loop headers: y is
+        // control-dependent on x when some edge x -> z has y post-dominating z
+        // and y not strictly post-dominating x.  For y == x this is legal, and a
+        // reverse-dominance-frontier pass with self-inclusion captures it.
+        let rdf = dominance_frontiers(&rev, &rev_dom, true);
         let ipdom = rev_dom.idom.clone();
         let mut cdg_edges = Vec::new();
         for (y, controllers) in rdf.iter().enumerate().take(nb) {
             for &x in controllers {
-                if x < nb && x != y {
+                if x < nb {
                     cdg_edges.push((x, y));
                 }
             }
@@ -915,6 +976,10 @@ impl PostDominators {
     /// `a` post-dominates `b` iff `a` dominates `b` in the reversed EXIT-rooted graph.
     fn post_dominates(&self, a: usize, b: usize) -> bool {
         self.rev_dom.dominates(a, b)
+    }
+
+    fn strictly_post_dominates(&self, a: usize, b: usize) -> bool {
+        a != b && self.post_dominates(a, b)
     }
 
     fn is_control_dependent_on(&self, sink: usize, cond: usize) -> bool {
@@ -985,12 +1050,12 @@ fn brute_cdg_edge(
     cond: usize,
     sink: usize,
 ) -> bool {
-    if cond == sink {
-        return false;
-    }
+    // Formal definition, including self-control-dependence on loop headers:
+    // sink is control-dependent on cond iff there is an edge cond -> z such that
+    // sink post-dominates z and sink does not strictly post-dominate cond.
     forward_succ[cond]
         .iter()
-        .any(|&z| post.post_dominates(sink, z) && !post.post_dominates(sink, cond))
+        .any(|&z| post.post_dominates(sink, z) && !post.strictly_post_dominates(sink, cond))
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,12 +1127,12 @@ impl Asm {
     }
 
     fn raw_callsite(&mut self, opcode: u8) {
-        let inputs = if opcode == 0xf1 {
-            7
-        } else if opcode == 0xf4 || opcode == 0xfa {
-            6
-        } else {
-            0
+        let inputs = match opcode {
+            0xf1 | 0xf2 => 7,
+            0xf4 | 0xfa => 6,
+            0xf0 => 3,
+            0xf5 => 4,
+            _ => 0,
         };
         for _ in 0..inputs {
             self.push_u64(0);
@@ -1126,7 +1191,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackVal {
     Known(Slot),
     Unknown,
@@ -1145,13 +1210,24 @@ impl StackVal {
 const STACK_CAP: usize = 64;
 
 fn join_stacks(a: &[StackVal], b: &[StackVal]) -> Vec<StackVal> {
+    // Stacks are stored bottom-to-top, but EVM operations address entries from
+    // the top.  Align the two stacks by depth from the top; entries that only
+    // exist on the taller stack become Unknown rather than being paired with a
+    // same-index element of the shorter stack (which would be unsound).
     let len = a.len().max(b.len()).min(STACK_CAP);
-    let off_a = a.len().saturating_sub(len);
-    let off_b = b.len().saturating_sub(len);
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        let av = a.get(i + off_a).copied().unwrap_or(StackVal::Unknown);
-        let bv = b.get(i + off_b).copied().unwrap_or(StackVal::Unknown);
+        let depth = len - 1 - i;
+        let av = if depth < a.len() {
+            a[a.len() - 1 - depth]
+        } else {
+            StackVal::Unknown
+        };
+        let bv = if depth < b.len() {
+            b[b.len() - 1 - depth]
+        } else {
+            StackVal::Unknown
+        };
         out.push(av.join(bv));
     }
     out
@@ -1173,6 +1249,7 @@ struct StorageEvent {
 struct BlockStorage {
     events: Vec<StorageEvent>,
     terminator: Terminator,
+    normal_exit: bool,
 }
 
 fn push_capped(stack: &mut Vec<StackVal>, value: StackVal) {
@@ -1238,7 +1315,9 @@ fn apply_abstract_insn(stack: &mut Vec<StackVal>, insn: &Instruction) -> Option<
     for _ in 0..info.outputs {
         push_capped(stack, StackVal::Unknown);
     }
-    if matches!(byte, 0xf1 | 0xf4 | 0xfa | 0xf2) {
+    // CALL/CALLCODE/DELEGATECALL/STATICCALL can re-enter or read this contract,
+    // and CREATE/CREATE2 run arbitrary initcode which can call back and read it.
+    if matches!(byte, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa) {
         return Some(StorageEventKind::Barrier);
     }
     None
@@ -1336,6 +1415,7 @@ fn analyze_liveness(program: &Program) -> LivenessResult {
         storage.push(BlockStorage {
             events,
             terminator: program.blocks[b].terminator,
+            normal_exit: program.blocks[b].normal_exit,
         });
     }
 
@@ -1354,7 +1434,7 @@ fn analyze_liveness(program: &Program) -> LivenessResult {
         let mut live = out_set.clone();
         if storage[b].terminator.is_dead_exit() {
             live.clear();
-        } else if storage[b].terminator.is_halt() || program.graph.succ[b].is_empty() {
+        } else if storage[b].normal_exit || storage[b].terminator.is_halt() {
             live = all.clone();
         }
         let mut use_set = BTreeSet::new();
@@ -1413,7 +1493,7 @@ fn analyze_liveness(program: &Program) -> LivenessResult {
         let mut live = live_out[b].clone();
         if storage[b].terminator.is_dead_exit() {
             live.clear();
-        } else if storage[b].terminator.is_halt() || program.graph.succ[b].is_empty() {
+        } else if storage[b].normal_exit || storage[b].terminator.is_halt() {
             live = all_slots.clone();
         }
         for ev in storage[b].events.iter().rev() {
@@ -1733,6 +1813,7 @@ fn synthetic_program(n: usize, edges: &[(usize, usize)], exit_blocks: &[bool]) -
                 Terminator::Fallthrough
             },
             exits_to_exit: exit_blocks.get(i).copied().unwrap_or(false),
+            normal_exit: exit_blocks.get(i).copied().unwrap_or(false),
         })
         .collect();
     Program {
@@ -2344,7 +2425,7 @@ fn cdg_nested_loops_matches_bruteforce_edges() {
 }
 
 #[test]
-fn cdg_does_not_include_self_loop_self_dependence() {
+fn cdg_includes_self_control_dependence_on_loop_header() {
     let mut asm = Asm::new();
     asm.label("loop");
     asm.op(0x5b);
@@ -2352,8 +2433,12 @@ fn cdg_does_not_include_self_loop_self_dependence() {
     asm.op(0x00);
     let engine = Engine::analyze(&asm.finish());
     let header = 0usize;
-    assert!(!engine.is_control_dependent_on(header, header));
-    assert!(!engine.post.cdg_edges.iter().any(|&(x, y)| x == y));
+    // Formal CDG: the loop header has an edge back to itself, post-dominates its
+    // own successor, and does not strictly post-dominate itself.
+    assert!(engine.is_control_dependent_on(header, header));
+    assert!(engine.post.cdg_edges.contains(&(header, header)));
+    let succ = augmented_forward_succ(&engine.program, &engine.post);
+    assert!(brute_cdg_edge(&engine.post, &succ, header, header));
 }
 
 #[test]
@@ -3024,4 +3109,559 @@ fn analysis_never_panics_on_many_random_malformed_bytecodes() {
             .unwrap_or_else(|e| panic!("invalid JSON for random case {case}: {e}"));
         assert!(parsed.is_object());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: graph theory, CDG, liveness soundness, DoS/JSON
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_dominance_frontier_self_loops_root_and_non_root() {
+    // Non-root self-loop: b must be in DF(b) and form a natural loop.
+    let nonroot = synthetic_program(3, &[(0, 1), (1, 1), (1, 2)], &[false, false, true]);
+    let dom = DomTree::compute(&nonroot.graph, 0);
+    let df = dominance_frontiers(&nonroot.graph, &dom, true);
+    assert!(df[1].contains(&1), "non-root self-loop missing from DF");
+    for (x, frontier) in df.iter().enumerate() {
+        for y in 0..3 {
+            assert_eq!(
+                frontier.contains(&y),
+                brute_forward_df(&nonroot.graph, &dom, x, y),
+                "self-loop root DF mismatch x={x} y={y}"
+            );
+        }
+    }
+    let loops = compute_natural_loops(&nonroot.graph, &dom);
+    assert_eq!(loops.len(), 1);
+    assert!(loops[0].back_edges.contains(&(1, 1)));
+    assert_eq!(loops[0].body.iter().copied().collect::<Vec<_>>(), vec![1]);
+
+    // Root self-loop: formal DF includes entry in DF(entry).
+    let rootloop = synthetic_program(2, &[(0, 0), (0, 1)], &[false, true]);
+    let dom = DomTree::compute(&rootloop.graph, 0);
+    let df = dominance_frontiers(&rootloop.graph, &dom, true);
+    assert!(df[0].contains(&0), "root self-loop missing from DF(root)");
+    for (x, frontier) in df.iter().enumerate() {
+        for y in 0..2 {
+            assert_eq!(
+                frontier.contains(&y),
+                brute_forward_df(&rootloop.graph, &dom, x, y),
+                "root self-loop DF mismatch x={x} y={y}"
+            );
+        }
+    }
+    let loops = compute_natural_loops(&rootloop.graph, &dom);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].header, 0);
+    assert!(loops[0].back_edges.contains(&(0, 0)));
+}
+
+#[test]
+fn redteam_irreducible_two_entry_loop_idom_df_and_flag() {
+    // entry 0 -> A(1), entry 0 -> B(2), A <-> B, A -> exit 3.
+    let edges = [(0, 1), (0, 2), (1, 2), (2, 1), (1, 3)];
+    let program = synthetic_program(4, &edges, &[false, false, false, true]);
+    let dom = DomTree::compute(&program.graph, 0);
+    assert_eq!(dom.idom[1], Some(0));
+    assert_eq!(dom.idom[2], Some(0));
+    assert!(!dom.dominates(1, 2));
+    assert!(!dom.dominates(2, 1));
+    let df = dominance_frontiers(&program.graph, &dom, true);
+    assert!(df[1].contains(&2), "B must be in DF(A)");
+    assert!(df[2].contains(&1), "A must be in DF(B)");
+    let sccs = strongly_connected_components(&program.graph);
+    let bad = detect_irreducibility(&program.graph, &dom, 0, &sccs);
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0], vec![1, 2]);
+    assert_dom_oracle_agreement(&program, &dom);
+}
+
+#[test]
+fn redteam_duplicate_jumpi_edges_and_unreachable_cycle_are_safe() {
+    let mut asm = Asm::new();
+    asm.label("start");
+    asm.op(0x5b);
+    asm.jumpi("fall"); // taken target == immediate fallthrough
+    asm.label("fall");
+    asm.op(0x5b);
+    asm.sstore(1, 1);
+    asm.op(0x00);
+    let dead_pc = asm.bytes.len();
+    asm.label("dead_cycle");
+    asm.op(0x5b);
+    asm.jump("dead_cycle");
+    asm.sstore(2, 2);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+
+    assert_eq!(engine.program.blocks.len(), 2);
+    assert_eq!(engine.program.graph.succ[0], vec![1]);
+    assert!(engine.program.blocks.iter().all(|b| b.start_pc != dead_pc));
+    // Unreachable cycle's storage must not leak into the slot universe.
+    assert!(engine.liveness.slots.contains(&Slot::from_u64(1)));
+    assert!(!engine.liveness.slots.contains(&Slot::from_u64(2)));
+    assert!(engine.liveness.dead_sstores.is_empty());
+    assert_dom_oracle_agreement(&engine.program, &engine.dom);
+    let df = dominance_frontiers(&engine.program.graph, &engine.dom, true);
+    for (x, frontier) in df.iter().enumerate() {
+        for y in 0..engine.program.graph.n {
+            assert_eq!(
+                frontier.contains(&y),
+                brute_forward_df(&engine.program.graph, &engine.dom, x, y)
+            );
+        }
+    }
+}
+
+#[test]
+fn redteam_infinite_loop_is_control_dependent_on_entry_and_self() {
+    // entry: JUMPI(inf_loop, exit); exit: STOP; inf_loop: JUMP inf_loop.
+    let mut asm = Asm::new();
+    asm.jumpi("inf");
+    asm.op(0x00);
+    asm.label("inf");
+    asm.op(0x5b);
+    asm.jump("inf");
+    let engine = Engine::analyze(&asm.finish());
+    assert_eq!(engine.program.blocks.len(), 3);
+    let inf = (0..engine.program.blocks.len())
+        .find(|&b| engine.program.graph.succ[b].contains(&b))
+        .expect("self-loop block");
+    let entry = 0usize;
+    assert!(
+        engine.is_control_dependent_on(inf, entry),
+        "infinite loop must remain control-dependent on entry"
+    );
+    assert!(engine.post.cdg_edges.contains(&(entry, inf)));
+    assert!(engine.is_control_dependent_on(inf, inf));
+    for b in 0..engine.program.blocks.len() {
+        assert!(engine.post.ipdom[b].is_some());
+    }
+    assert_eq!(
+        engine.post.rev_dom.rpo.len(),
+        engine.program.blocks.len() + 1
+    );
+    let succ = augmented_forward_succ(&engine.program, &engine.post);
+    for y in 0..engine.program.blocks.len() {
+        for x in 0..engine.program.blocks.len() {
+            assert_eq!(
+                engine.is_control_dependent_on(y, x),
+                brute_cdg_edge(&engine.post, &succ, x, y),
+                "infinite-loop CDG mismatch x={x} y={y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redteam_cdg_formal_oracle_matches_loop_header_self_dependence() {
+    // 0 -> 1(header) -> {2(body)->1, 3(exit)}
+    let program = synthetic_program(
+        4,
+        &[(0, 1), (1, 2), (1, 3), (2, 1)],
+        &[false, false, false, true],
+    );
+    let post = PostDominators::compute(&program);
+    let succ = augmented_forward_succ(&program, &post);
+    assert!(
+        brute_cdg_edge(&post, &succ, 1, 1),
+        "formal CDG must include loop-header self dependence"
+    );
+    assert!(post.strictly_post_dominates(3, 1));
+    assert!(!post.strictly_post_dominates(1, 1));
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                post.is_control_dependent_on(y, x),
+                brute_cdg_edge(&post, &succ, x, y),
+                "formal CDG mismatch x={x} y={y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redteam_postdom_infinite_scc_multinode_keeps_all_cdg_nodes() {
+    // 0 -> 1(exit STOP), 0 -> 2 <-> 3 (non-terminating SCC).
+    let program = synthetic_program(
+        4,
+        &[(0, 1), (0, 2), (2, 3), (3, 2)],
+        &[false, true, false, false],
+    );
+    let post = PostDominators::compute(&program);
+    assert_eq!(post.synthetic_exits, vec![2]);
+    for b in 0..4 {
+        assert!(post.ipdom[b].is_some(), "dropped ipdom for block {b}");
+    }
+    assert_eq!(post.rev_dom.rpo.len(), 5);
+    let succ = augmented_forward_succ(&program, &post);
+    for y in 0..4 {
+        for x in 0..4 {
+            assert_eq!(
+                post.is_control_dependent_on(y, x),
+                brute_cdg_edge(&post, &succ, x, y),
+                "infinite-SCC CDG mismatch x={x} y={y}"
+            );
+        }
+    }
+    // Entry controls the synthetic-exit representative of the non-terminating
+    // SCC, and internal control dependence inside the SCC is preserved.
+    assert!(brute_cdg_edge(&post, &succ, 0, 2));
+    assert!(brute_cdg_edge(&post, &succ, 2, 3));
+    assert!(post.cdg_edges.iter().any(|&(_, sink)| sink == 3));
+}
+
+#[test]
+fn redteam_liveness_same_block_sstore_sload_sstore_first_is_live() {
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.sload(0);
+    asm.sstore(0, 2);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "first SSTORE is read by SLOAD and must not be dead"
+    );
+}
+
+#[test]
+fn redteam_liveness_external_calls_keep_prior_sstore_live_same_block() {
+    for call_opcode in [0xf1u8, 0xf2, 0xf4, 0xfa] {
+        let mut asm = Asm::new();
+        asm.sstore(0, 1);
+        asm.raw_callsite(call_opcode);
+        asm.sstore(0, 2);
+        asm.op(0x00);
+        let engine = Engine::analyze(&asm.finish());
+        assert!(
+            engine.liveness.dead_sstores.is_empty(),
+            "call opcode {call_opcode:#x} must keep same-block prior SSTORE live"
+        );
+    }
+}
+
+#[test]
+fn redteam_liveness_create_and_create2_are_read_barriers() {
+    for create_opcode in [0xf0u8, 0xf5] {
+        let mut asm = Asm::new();
+        asm.sstore(0, 1);
+        asm.raw_callsite(create_opcode);
+        asm.sstore(0, 2);
+        asm.op(0x00);
+        let engine = Engine::analyze(&asm.finish());
+        assert!(
+            engine.liveness.dead_sstores.is_empty(),
+            "create opcode {create_opcode:#x} can execute reentrant initcode and must be a barrier"
+        );
+    }
+}
+
+#[test]
+fn redteam_liveness_unknown_mapping_sload_marks_all_concrete_slots_live() {
+    let mut asm = Asm::new();
+    asm.sstore(3, 1);
+    asm.push_u64(0x1234);
+    asm.push_u64(0x5678);
+    asm.op(0x20); // KECCAK256 -> unknown dynamic slot
+    asm.op(0x54); // SLOAD(unknown)
+    asm.op(0x50);
+    asm.sstore(3, 2);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "dynamic SLOAD must conservatively read every concrete slot"
+    );
+
+    // Control: without the dynamic SLOAD the first store is genuinely dead.
+    let mut ctrl = Asm::new();
+    ctrl.sstore(3, 1);
+    ctrl.sstore(3, 2);
+    ctrl.op(0x00);
+    let ctrl_engine = Engine::analyze(&ctrl.finish());
+    assert_eq!(ctrl_engine.liveness.dead_sstores.len(), 1);
+}
+
+#[test]
+fn redteam_liveness_unknown_sstore_neither_kills_nor_rescues() {
+    // Case A: unknown-slot SSTORE cannot must-kill concrete slot 0 -> prior store live.
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.push_u64(5); // value
+    asm.push_u64(1);
+    asm.push_u64(2);
+    asm.op(0x01); // ADD -> unknown key
+    asm.op(0x55);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "unknown-slot SSTORE must not be treated as a kill"
+    );
+
+    // Case B: a later unconditional concrete overwrite still makes the first store dead.
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.push_u64(5);
+    asm.push_u64(1);
+    asm.push_u64(2);
+    asm.op(0x01);
+    asm.op(0x55); // unknown slot
+    asm.sstore(0, 3);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert_eq!(engine.liveness.dead_sstores.len(), 1);
+    assert_eq!(engine.liveness.dead_sstores[0].2, Slot::zero());
+}
+
+#[test]
+fn redteam_liveness_branch_partial_overwrite_still_live() {
+    // SSTORE(0,1); if (c) { goto done; } SSTORE(0,2); done: RETURN;
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.jumpi("done");
+    asm.sstore(0, 2);
+    asm.label("done");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xf3); // RETURN persists storage
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "partial overwrite branch must keep first SSTORE live on the non-overwrite path"
+    );
+}
+
+#[test]
+fn redteam_liveness_push0_and_push1_zero_slot_are_equivalent() {
+    // Store slot 0 via PUSH1 0, overwrite via PUSH0 -> first dead.
+    let mut asm = Asm::new();
+    asm.push_u64(1);
+    asm.op(0x60);
+    asm.op(0x00); // PUSH1 0x00
+    asm.op(0x55);
+    asm.push_u64(2);
+    asm.op(0x5f); // PUSH0
+    asm.op(0x55);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert_eq!(engine.liveness.dead_sstores.len(), 1);
+    assert_eq!(engine.liveness.dead_sstores[0].2, Slot::zero());
+
+    // Store slot 0 via PUSH0, read via PUSH1 0 -> live.
+    let mut asm = Asm::new();
+    asm.push_u64(7);
+    asm.op(0x5f);
+    asm.op(0x55);
+    asm.op(0x60);
+    asm.op(0x00);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(engine.liveness.dead_sstores.is_empty());
+}
+
+#[test]
+fn redteam_liveness_all_paths_overwrite_or_invalid_rollback_is_dead() {
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.jumpi("bad");
+    asm.sstore(0, 2);
+    asm.op(0x00);
+    asm.label("bad");
+    asm.op(0x5b);
+    asm.op(0xfe); // INVALID rolls back
+    let engine = Engine::analyze(&asm.finish());
+    assert_eq!(engine.liveness.dead_sstores.len(), 1);
+    assert_eq!(engine.liveness.dead_sstores[0].2, Slot::zero());
+}
+
+#[test]
+fn redteam_liveness_jumpi_at_eof_implicit_stop_keeps_store_live() {
+    // entry jumps forward to main; main does SSTORE(0,1) then a JUMPI as the
+    // final instruction of the bytecode.  The false branch falls off the end of
+    // code, which is an implicit STOP that persists slot 0's value.
+    let mut asm = Asm::new();
+    asm.jump("main");
+    asm.label("overwrite");
+    asm.op(0x5b);
+    asm.sstore(0, 2);
+    asm.op(0x00);
+    asm.label("main");
+    asm.op(0x5b);
+    asm.sstore(0, 1);
+    asm.jumpi("overwrite"); // last byte of bytecode
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine
+            .program
+            .blocks
+            .iter()
+            .any(|b| b.terminator == Terminator::JumpI && b.exits_to_exit && b.normal_exit),
+        "expected a JUMPI block with an implicit STOP fallthrough"
+    );
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "implicit STOP fallthrough must keep the store live"
+    );
+}
+
+#[test]
+fn redteam_liveness_dynamic_jump_and_jumpi_stay_conservative() {
+    // Dynamic JUMP target (computed at runtime) may reach normal-halting code,
+    // so a preceding store must not be reported dead.
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.op(0x34); // CALLVALUE -> unknown jump destination
+    asm.op(0x56);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(engine.program.blocks.iter().any(|b| b.normal_exit));
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "dynamic JUMP must conservatively keep prior store live"
+    );
+
+    // Dynamic JUMPI target plus a fallthrough that overwrites: the unresolved
+    // taken branch could still persist slot 0.
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.op(0x5f); // condition
+    asm.op(0x34); // unknown destination
+    asm.op(0x57);
+    asm.sstore(0, 2);
+    asm.op(0x00);
+    let engine = Engine::analyze(&asm.finish());
+    assert!(
+        engine.liveness.dead_sstores.is_empty(),
+        "dynamic JUMPI must conservatively keep prior store live"
+    );
+}
+
+#[test]
+fn redteam_liveness_invalid_jump_rollback_marks_store_dead() {
+    let mut asm = Asm::new();
+    asm.sstore(0, 1);
+    asm.push_u64(0x00);
+    asm.op(0x56); // JUMP to non-JUMPDEST -> exceptional revert halt
+    let engine = Engine::analyze(&asm.finish());
+    assert_eq!(engine.liveness.dead_sstores.len(), 1);
+    assert_eq!(engine.liveness.dead_sstores[0].2, Slot::zero());
+}
+
+#[test]
+fn redteam_join_stacks_aligns_by_top_depth_not_bottom_index() {
+    let k0 = StackVal::Known(Slot::zero());
+    let k1 = StackVal::Known(Slot::from_u64(1));
+    let k2 = StackVal::Known(Slot::from_u64(2));
+    // Same known values at equal bottom indices but different heights must NOT
+    // collapse into a known bottom value.
+    let tall = [k0, k1, k2, StackVal::Unknown];
+    let short = [k0, k1, k2];
+    let joined = join_stacks(&tall, &short);
+    assert_eq!(joined.len(), 4);
+    assert!(
+        joined.iter().all(|&v| v == StackVal::Unknown),
+        "differing stack heights must not retain spuriously-paired known values: {joined:?}"
+    );
+    // Equal heights join pairwise from the top.
+    assert_eq!(join_stacks(&[k0, k1], &[k0, k1]), vec![k0, k1]);
+    assert_eq!(
+        join_stacks(&[k0, k1], &[k1, k1]),
+        vec![StackVal::Unknown, k1]
+    );
+}
+
+#[test]
+fn redteam_cbor_unknown_key_trailing_bytes_and_indefinite_are_rejected() {
+    let mut unknown = Vec::new();
+    unknown.extend_from_slice(&[0xa1, 0x64, b'e', b'v', b'i', b'l', 0x01]);
+    let mut trailing = Vec::new();
+    trailing.extend_from_slice(&[0xa1, 0x64, b's', b'o', b'l', b'c', 0x01, 0x00]);
+    let indefinite = vec![0xbf, 0x64, b's', b'o', b'l', b'c'];
+    for (name, tail) in [
+        ("unknown", unknown),
+        ("trailing", trailing),
+        ("indefinite", indefinite),
+    ] {
+        let mut code = vec![0x00];
+        code.extend_from_slice(&tail);
+        code.extend_from_slice(&(tail.len() as u16).to_be_bytes());
+        assert_eq!(strip_cbor_tail(&code), None, "case {name}");
+        let engine = Engine::analyze(&code);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&engine.json_report()).expect("valid JSON");
+        assert!(parsed.is_object());
+    }
+    let valid = [0xa1, 0x64, b's', b'o', b'l', b'c', 0x01];
+    let mut code = vec![0x00];
+    code.extend_from_slice(&valid);
+    code.extend_from_slice(&(valid.len() as u16).to_be_bytes());
+    assert_eq!(strip_cbor_tail(&code), Some(1));
+}
+
+#[test]
+fn redteam_json_string_escapes_every_control_character() {
+    let mut s = String::new();
+    for b in 0u8..0x20 {
+        s.push(b as char);
+    }
+    s.push_str("\"\\\u{7f}é");
+    let escaped = json_string(&s);
+    for b in 0u8..0x20 {
+        assert!(
+            !escaped.contains(b as char),
+            "raw control byte {b:#04x} leaked into JSON string"
+        );
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&escaped).expect("escaped control string parses");
+    assert_eq!(parsed.as_str(), Some(s.as_str()));
+}
+
+#[test]
+fn redteam_adversarial_24kib_storage_ladder_liveness_latency() {
+    let mut asm = Asm::new();
+    let layers = 1300usize;
+    for i in 0..layers {
+        let then_lbl = format!("then_{i}");
+        let join_lbl = format!("join_{i}");
+        asm.sstore(0, (i as u64) + 1);
+        asm.jumpi(&then_lbl);
+        asm.jump(&join_lbl);
+        asm.label(&then_lbl);
+        asm.op(0x5b);
+        asm.jump(&join_lbl);
+        asm.label(&join_lbl);
+        asm.op(0x5b);
+    }
+    asm.op(0x00);
+    let code = asm.finish();
+    assert!(
+        code.len() >= 24 * 1024,
+        "bytecode size {} < 24 KiB",
+        code.len()
+    );
+    let start = Instant::now();
+    let engine = Engine::analyze(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "storage ladder analysis took {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(engine.program.blocks.len() > 3000);
+    assert_eq!(engine.liveness.dead_sstores.len(), layers - 1);
+    assert!(
+        engine
+            .liveness
+            .dead_sstores
+            .iter()
+            .all(|&(_, _, slot)| slot == Slot::zero())
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&engine.json_report()).expect("valid JSON");
+    assert!(parsed["dead_sstores"].as_array().is_some());
 }
