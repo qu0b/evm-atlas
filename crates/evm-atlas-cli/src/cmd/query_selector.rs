@@ -1,3 +1,4 @@
+use crate::util::normalize_selector;
 use anyhow::Result;
 use evm_store::AtlasStore;
 use std::path::PathBuf;
@@ -12,8 +13,9 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    let selector = normalize_selector(&args.selector)?;
     let store = AtlasStore::open(&args.db)?;
-    let rows = store.find_by_selector(&args.selector, args.limit)?;
+    let rows = store.find_by_selector(&selector, args.limit)?;
     for (ch, addr) in rows {
         println!("{ch}\t{addr}");
     }

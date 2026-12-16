@@ -7,7 +7,7 @@ pub struct ContractMetadata {
     pub offset: usize,
     /// Total stripped tail length including the trailing 2-byte big-endian length field.
     pub tail_len: usize,
-    /// Compiler family if recognized ("solc" or "vyper").
+    /// Compiler family if recognized ("solc", "vyper", "fe", "solang", or "huff").
     pub compiler: Option<String>,
     /// Compiler version string if present (e.g., "0.8.26").
     pub compiler_version: Option<String>,
@@ -21,11 +21,20 @@ pub struct ContractMetadata {
     pub keys: Vec<String>,
 }
 
+/// Maximum accepted CBOR auxdata payload length in bytes.
+const MAX_CBOR_LEN: usize = 1024;
+/// Maximum CBOR nesting depth accepted while skipping/parsing values.
+const MAX_DEPTH: usize = 16;
+/// Maximum Vyper post-CBOR immutable/data trailer scanned by [`parse_metadata`].
+const MAX_IMMUTABLE_TRAILER: usize = 2048;
+
 /// Detect and parse trailing Solidity/Vyper CBOR metadata.
 /// Handles:
-/// - Standard Solidity/Vyper trailing CBOR maps (`major == 5`)
+/// - Standard Solidity/Vyper trailing CBOR maps (`major == 5`), including `solc`, `ipfs`,
+///   `bzzr0`, `bzzr1`, `experimental`, and known alternative compiler keys (`fe`, `solang`, `huff`)
 /// - Vyper 0.2.x–0.3.x trailing CBOR arrays (`major == 4`, e.g. `[0, 2, 4]` or `[{"vyper": ...}]`)
-/// - Vyper >=0.3.10 post-CBOR immutable trailers (scans backward in 32-byte steps)
+/// - Vyper >=0.3.10 post-CBOR immutable trailers (32-byte word steps and bounded non-aligned
+///   trailing data)
 pub fn parse_metadata(bytecode: &[u8]) -> Option<ContractMetadata> {
     if bytecode.len() < 4 {
         return None;
@@ -33,12 +42,31 @@ pub fn parse_metadata(bytecode: &[u8]) -> Option<ContractMetadata> {
     if let Some(meta) = parse_metadata_at_end(bytecode, bytecode.len()) {
         return Some(meta);
     }
-    // Vyper >=0.3.10 appends 32-byte constructor immutables *after* the CBOR tail.
-    let max_imm_tail = 2048.min(bytecode.len().saturating_sub(8));
-    for back in (32..=max_imm_tail).step_by(32) {
+    // Vyper >=0.3.10 appends immutable values (and sometimes other trailing data) *after* the
+    // CBOR tail. Scan backwards from the end in increasing trailer length so the nearest valid
+    // Vyper CBOR tail wins (word-aligned and non-aligned trailers are considered together).
+    // Only Vyper metadata is accepted here and the trailing region must look like immutable
+    // data rather than zero padding, so ordinary Solidity bytecode cannot easily false-positive.
+    let max_tail = MAX_IMMUTABLE_TRAILER.min(bytecode.len().saturating_sub(4));
+    for back in 1..=max_tail {
         let end = bytecode.len() - back;
+        if end < 4 {
+            break;
+        }
+        // Cheap pre-filter: the 2-byte length field must be plausible and point at a
+        // plausible CBOR map/array header before doing any parsing work.
+        let cbor_len = u16::from_be_bytes([bytecode[end - 2], bytecode[end - 1]]) as usize;
+        if !(4..=MAX_CBOR_LEN).contains(&cbor_len) || cbor_len + 2 > end {
+            continue;
+        }
+        let offset = end - 2 - cbor_len;
+        let major = bytecode[offset] >> 5;
+        if major != 4 && major != 5 {
+            continue;
+        }
         if let Some(mut meta) = parse_metadata_at_end(bytecode, end)
             && meta.compiler.as_deref() == Some("vyper")
+            && is_plausible_vyper_trailer(&bytecode[end..])
         {
             meta.tail_len = bytecode.len() - meta.offset;
             return Some(meta);
@@ -47,13 +75,169 @@ pub fn parse_metadata(bytecode: &[u8]) -> Option<ContractMetadata> {
     None
 }
 
+/// A Vyper >=0.3.10 post-CBOR immutable trailer consists of 32-byte immutable words (possibly
+/// followed by bounded unaligned compiler data). Reject all-zero trailing data: that is ordinary
+/// zero padding, not an immutable section, and treating it as a trailer causes false positives
+/// when a Vyper-like CBOR map is embedded inside Solidity bytecode.
+fn is_plausible_vyper_trailer(trailer: &[u8]) -> bool {
+    !trailer.is_empty() && trailer.len() <= MAX_IMMUTABLE_TRAILER && trailer.iter().any(|&b| b != 0)
+}
+
+/// Find all trailing and embedded valid CBOR metadata tails in `bytecode`.
+///
+/// Useful for factory contracts that embed child creation/runtime bytecode carrying its own
+/// CBOR auxdata. Results are sorted by `offset` and deduplicated by metadata start offset.
+/// The scan is linear in the bytecode length and only runs the bounded CBOR parser on
+/// candidate positions whose 2-byte length field and leading header byte look plausible.
+pub fn find_all_metadata(bytecode: &[u8]) -> Vec<ContractMetadata> {
+    let mut found = Vec::new();
+    if bytecode.len() < 4 {
+        return found;
+    }
+    for end in 4..=bytecode.len() {
+        let cbor_len = u16::from_be_bytes([bytecode[end - 2], bytecode[end - 1]]) as usize;
+        if !(4..=MAX_CBOR_LEN).contains(&cbor_len) || cbor_len + 2 > end {
+            continue;
+        }
+        let offset = end - 2 - cbor_len;
+        let major = bytecode[offset] >> 5;
+        if major != 4 && major != 5 {
+            continue;
+        }
+        if let Some(meta) = parse_metadata_at_end(bytecode, end) {
+            found.push(meta);
+        }
+    }
+    // Sort by start offset, preferring the longer tail when two candidates start at the same
+    // offset, then drop duplicate starts and overlapping tails (e.g. a valid-looking CBOR tail
+    // accidentally embedded inside another metadata map's digest bytes).
+    found.sort_unstable_by_key(|m| (m.offset, std::cmp::Reverse(m.tail_len)));
+    let mut deduped: Vec<ContractMetadata> = Vec::with_capacity(found.len());
+    let mut last_end = 0usize;
+    for meta in found {
+        if let Some(last) = deduped.last()
+            && (meta.offset == last.offset || meta.offset < last_end)
+        {
+            continue;
+        }
+        last_end = meta.offset + meta.tail_len;
+        deduped.push(meta);
+    }
+    deduped
+}
+
+fn parse_vyper_array_metadata(
+    cur: &mut CborCursor<'_>,
+    slice: &[u8],
+    offset: usize,
+    cbor_len: usize,
+) -> Option<ContractMetadata> {
+    let arr_len = cur.read_array_header()?;
+    if arr_len == 0 || arr_len > 8 {
+        return None;
+    }
+    let mut version_parts = Vec::new();
+    let mut compiler = None;
+    let mut compiler_version = None;
+    let mut keys = Vec::new();
+    let mut saw_vyper_map = false;
+
+    for _ in 0..arr_len {
+        match cur.peek_major()? {
+            0 => {
+                if let Some(n) = cur.read_uint() {
+                    version_parts.push(n.to_string());
+                }
+            }
+            5 => {
+                let mlen = cur.read_map_header()?;
+                if mlen > 16 {
+                    return None;
+                }
+                for _ in 0..mlen {
+                    let k = cur.read_text_string()?;
+                    keys.push(k.clone());
+                    if k == "vyper" {
+                        saw_vyper_map = true;
+                        compiler = Some("vyper".to_string());
+                        compiler_version = read_version_value(cur, 2)?;
+                    } else {
+                        cur.skip_value(2)?;
+                    }
+                }
+            }
+            _ => cur.skip_value(1)?,
+        }
+    }
+    if cur.pos != slice.len() {
+        return None;
+    }
+    if !saw_vyper_map {
+        // The legacy flat array form is `[0, major, minor]`; requiring the leading zero avoids
+        // accepting arbitrary 3-element CBOR integer arrays as Vyper metadata.
+        if version_parts.len() == 3 && version_parts[0] == "0" {
+            compiler = Some("vyper".to_string());
+            compiler_version = Some(version_parts.join("."));
+            keys.push("vyper_array".to_string());
+        } else {
+            return None;
+        }
+    }
+    Some(ContractMetadata {
+        offset,
+        tail_len: cbor_len + 2,
+        compiler,
+        compiler_version,
+        ipfs_hex: None,
+        swarm_hex: None,
+        experimental: false,
+        keys,
+    })
+}
+
+/// Parse a compiler version value encoded as a text string, a 3-byte binary version, an array of
+/// integers (e.g. Vyper's `[0, 3, 10]`), or skip any other well-formed CBOR value.
+fn read_version_value(cur: &mut CborCursor<'_>, depth: usize) -> Option<Option<String>> {
+    match cur.peek_major()? {
+        3 => Some(Some(cur.read_text_string()?)),
+        2 => {
+            let b = cur.read_byte_string()?;
+            if b.len() == 3 {
+                Some(Some(format!("{}.{}.{}", b[0], b[1], b[2])))
+            } else {
+                Some(Some(format!("0x{}", hex::encode(b))))
+            }
+        }
+        4 => {
+            let len = cur.read_array_header()?;
+            let mut parts = Vec::new();
+            for _ in 0..len {
+                if let Some(n) = cur.read_uint() {
+                    parts.push(n.to_string());
+                } else {
+                    cur.skip_value(depth)?;
+                }
+            }
+            if parts.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(parts.join(".")))
+            }
+        }
+        _ => {
+            cur.skip_value(depth)?;
+            Some(None)
+        }
+    }
+}
+
 fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata> {
     if end < 4 || end > bytecode.len() {
         return None;
     }
     let cbor_len = u16::from_be_bytes([bytecode[end - 2], bytecode[end - 1]]) as usize;
     // Sanity bounds: Solidity/Vyper auxdata maps/arrays are typically 4..1024 bytes.
-    if !(4..=1024).contains(&cbor_len) || cbor_len + 2 > end {
+    if !(4..=MAX_CBOR_LEN).contains(&cbor_len) || cbor_len + 2 > end {
         return None;
     }
     let offset = end - 2 - cbor_len;
@@ -65,75 +249,10 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
     // Vyper 0.2.x–0.3.3 sometimes emits a CBOR array at top-level containing either a 3-int version
     // or a map with `"vyper"`.
     if top_major == 4 {
-        let arr_len = cur.read_array_header()?;
-        if arr_len == 0 || arr_len > 8 {
-            return None;
-        }
-        let mut version_parts = Vec::new();
-        let mut compiler = None;
-        let mut compiler_version = None;
-        let mut keys = Vec::new();
-        let mut saw_vyper_map = false;
-
-        for _ in 0..arr_len {
-            match cur.peek_major()? {
-                0 => {
-                    if let Some(n) = cur.read_uint() {
-                        version_parts.push(n.to_string());
-                    }
-                }
-                5 => {
-                    let mlen = cur.read_map_header()?;
-                    for _ in 0..mlen {
-                        let k = cur.read_text_string()?;
-                        keys.push(k.clone());
-                        if k == "vyper" {
-                            saw_vyper_map = true;
-                            compiler = Some("vyper".to_string());
-                            if cur.peek_major()? == 4 {
-                                let vlen = cur.read_array_header()?;
-                                let mut vp = Vec::new();
-                                for _ in 0..vlen {
-                                    if let Some(n) = cur.read_uint() {
-                                        vp.push(n.to_string());
-                                    } else {
-                                        cur.skip_value()?;
-                                    }
-                                }
-                                if !vp.is_empty() {
-                                    compiler_version = Some(vp.join("."));
-                                }
-                            } else {
-                                cur.skip_value()?;
-                            }
-                        } else {
-                            cur.skip_value()?;
-                        }
-                    }
-                }
-                _ => cur.skip_value()?,
-            }
-        }
-        if cur.pos != slice.len() {
-            return None;
-        }
-        if !saw_vyper_map && version_parts.len() == 3 {
-            compiler = Some("vyper".to_string());
-            compiler_version = Some(version_parts.join("."));
-            keys.push("vyper_array".to_string());
-        } else if !saw_vyper_map {
-            return None;
-        }
-        return Some(ContractMetadata {
-            offset,
-            tail_len: cbor_len + 2,
-            compiler,
-            compiler_version,
-            ipfs_hex: None,
-            swarm_hex: None,
-            experimental: false,
-            keys,
-        });
+        return parse_vyper_array_metadata(&mut cur, slice, offset, cbor_len);
+    }
+    if top_major != 5 {
+        return None;
     }
 
     let map_len = cur.read_map_header()?;
@@ -166,47 +285,24 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
             "solc" => {
                 has_known_key = true;
                 compiler = Some("solc".to_string());
-                match cur.peek_major()? {
-                    2 => {
-                        let b = cur.read_byte_string()?;
-                        if b.len() == 3 {
-                            compiler_version = Some(format!("{}.{}.{}", b[0], b[1], b[2]));
-                        } else {
-                            compiler_version = Some(format!("0x{}", hex::encode(b)));
-                        }
-                    }
-                    3 => {
-                        compiler_version = Some(cur.read_text_string()?);
-                    }
-                    _ => cur.skip_value()?,
-                }
+                compiler_version = read_version_value(&mut cur, 2)?;
             }
             "vyper" => {
                 has_known_key = true;
                 compiler = Some("vyper".to_string());
-                if cur.peek_major()? == 4 {
-                    let arr_len = cur.read_array_header()?;
-                    let mut parts = Vec::new();
-                    for _ in 0..arr_len {
-                        if let Some(n) = cur.read_uint() {
-                            parts.push(n.to_string());
-                        } else {
-                            cur.skip_value()?;
-                        }
-                    }
-                    if !parts.is_empty() {
-                        compiler_version = Some(parts.join("."));
-                    }
-                } else {
-                    cur.skip_value()?;
-                }
+                compiler_version = read_version_value(&mut cur, 2)?;
             }
             "experimental" => {
                 has_known_key = true;
-                experimental = cur.read_bool().unwrap_or(false);
+                experimental = cur.read_bool()?;
+            }
+            "fe" | "solang" | "huff" => {
+                has_known_key = true;
+                compiler = Some(key.clone());
+                compiler_version = read_version_value(&mut cur, 2)?;
             }
             _ => {
-                cur.skip_value()?;
+                cur.skip_value(2)?;
             }
         }
     }
@@ -255,6 +351,10 @@ impl<'a> CborCursor<'a> {
         self.data.get(self.pos).map(|b| b >> 5)
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_byte(&mut self) -> Option<u8> {
         let b = *self.data.get(self.pos)?;
         self.pos += 1;
@@ -265,13 +365,17 @@ impl<'a> CborCursor<'a> {
         let first = self.read_byte()?;
         let major = first >> 5;
         let info = first & 0x1f;
-        let val = match info {
-            0..=23 => info as u64,
-            24 => self.read_byte()? as u64,
+        let (val, minimal) = match info {
+            0..=23 => (info as u64, true),
+            24 => {
+                let v = self.read_byte()? as u64;
+                (v, v >= 24)
+            }
             25 => {
                 let b0 = self.read_byte()?;
                 let b1 = self.read_byte()?;
-                u16::from_be_bytes([b0, b1]) as u64
+                let v = u16::from_be_bytes([b0, b1]) as u64;
+                (v, v > 0xff)
             }
             26 => {
                 let bytes = [
@@ -280,36 +384,56 @@ impl<'a> CborCursor<'a> {
                     self.read_byte()?,
                     self.read_byte()?,
                 ];
-                u32::from_be_bytes(bytes) as u64
+                let v = u32::from_be_bytes(bytes) as u64;
+                (v, v > 0xffff)
             }
             27 => {
                 let mut bytes = [0u8; 8];
                 for slot in &mut bytes {
                     *slot = self.read_byte()?;
                 }
-                u64::from_be_bytes(bytes)
+                let v = u64::from_be_bytes(bytes);
+                (v, v > 0xffff_ffff)
             }
             _ => return None,
         };
+        // Reject non-canonical (over-wide) integer/length encodings. Major 7 covers simple
+        // values (where over-wide simple values are still non-canonical) and floats, whose
+        // payload bits are not integer lengths.
+        if major != 7 {
+            if !minimal {
+                return None;
+            }
+        } else if info == 24 && val < 24 {
+            return None;
+        }
         Some((major, val))
     }
 
     fn read_map_header(&mut self) -> Option<usize> {
         let (major, len) = self.read_head()?;
-        if major == 5 {
-            usize::try_from(len).ok()
-        } else {
-            None
+        if major != 5 {
+            return None;
         }
+        let len = usize::try_from(len).ok()?;
+        let remaining = self.remaining();
+        // Each map entry needs at least one byte for its key and one for its value.
+        if len > remaining / 2 {
+            return None;
+        }
+        Some(len)
     }
 
     fn read_array_header(&mut self) -> Option<usize> {
         let (major, len) = self.read_head()?;
-        if major == 4 {
-            usize::try_from(len).ok()
-        } else {
-            None
+        if major != 4 {
+            return None;
         }
+        let len = usize::try_from(len).ok()?;
+        if len > self.remaining() {
+            return None;
+        }
+        Some(len)
     }
 
     fn read_uint(&mut self) -> Option<u64> {
@@ -355,7 +479,10 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    fn skip_value(&mut self) -> Option<()> {
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
         let (major, val) = self.read_head()?;
         match major {
             0 | 1 | 7 => Some(()),
@@ -369,19 +496,32 @@ impl<'a> CborCursor<'a> {
                 Some(())
             }
             4 => {
-                for _ in 0..val {
-                    self.skip_value()?;
+                let len = usize::try_from(val).ok()?;
+                if len > self.remaining() {
+                    return None;
+                }
+                for _ in 0..len {
+                    self.skip_value(depth + 1)?;
                 }
                 Some(())
             }
             5 => {
-                for _ in 0..val {
-                    self.skip_value()?;
-                    self.skip_value()?;
+                let len = usize::try_from(val).ok()?;
+                if len > self.remaining() / 2 {
+                    return None;
+                }
+                for _ in 0..len {
+                    self.skip_value(depth + 1)?;
+                    self.skip_value(depth + 1)?;
                 }
                 Some(())
             }
-            6 => self.skip_value(),
+            6 => {
+                if depth + 1 > MAX_DEPTH {
+                    return None;
+                }
+                self.skip_value(depth + 1)
+            }
             _ => None,
         }
     }
