@@ -329,6 +329,101 @@ impl U256 {
         }
         Self::from_u64(self.to_be_bytes()[index] as u64)
     }
+
+    /// Divide a little-endian wide integer by `modulus`, returning the remainder.
+    /// The running remainder is kept in 257 bits via the carry bit so wide
+    /// dividends (512-bit products/sums) never lose their top bit.
+    fn mod_wide(limbs: &[u64], modulus: Self) -> Self {
+        if modulus.is_zero() {
+            return Self::ZERO;
+        }
+        let mut remainder = Self::ZERO;
+        for &limb in limbs.iter().rev() {
+            for bit in (0..64).rev() {
+                let carry = remainder.bit(255) != 0;
+                remainder = remainder.shl_one();
+                if (limb >> bit) & 1 != 0 {
+                    remainder.0[0] |= 1;
+                }
+                if carry || remainder >= modulus {
+                    remainder = remainder.wrapping_sub(modulus);
+                }
+            }
+        }
+        remainder
+    }
+
+    /// EVM `ADDMOD`: `(self + rhs) mod modulus` without 256-bit intermediate wrap.
+    fn addmod(self, rhs: Self, modulus: Self) -> Self {
+        if modulus.is_zero() {
+            return Self::ZERO;
+        }
+        let mut wide = [0u64; 5];
+        let mut carry = 0u128;
+        for (i, slot) in wide.iter_mut().enumerate().take(4) {
+            let sum = self.0[i] as u128 + rhs.0[i] as u128 + carry;
+            *slot = sum as u64;
+            carry = sum >> 64;
+        }
+        wide[4] = carry as u64;
+        Self::mod_wide(&wide, modulus)
+    }
+
+    /// EVM `MULMOD`: `(self * rhs) mod modulus` without 256-bit intermediate wrap.
+    fn mulmod(self, rhs: Self, modulus: Self) -> Self {
+        if modulus.is_zero() {
+            return Self::ZERO;
+        }
+        let mut wide = [0u64; 8];
+        for i in 0..4 {
+            let mut carry = 0u128;
+            for j in 0..4 {
+                let idx = i + j;
+                let product = self.0[i] as u128 * rhs.0[j] as u128 + wide[idx] as u128 + carry;
+                wide[idx] = product as u64;
+                carry = product >> 64;
+            }
+            wide[i + 4] = carry as u64;
+        }
+        Self::mod_wide(&wide, modulus)
+    }
+
+    /// EVM `EXP`: `self ** exponent mod 2^256`, with `0 ** 0 == 1`.
+    fn exp(self, exponent: Self) -> Self {
+        let mut result = Self::ONE;
+        let mut base = self;
+        let mut remaining = exponent;
+        for _ in 0..256 {
+            if remaining.0[0] & 1 != 0 {
+                result = result.wrapping_mul(base);
+            }
+            remaining = remaining.shr(Self::ONE);
+            if remaining.is_zero() {
+                break;
+            }
+            base = base.wrapping_mul(base);
+        }
+        result
+    }
+
+    /// EVM `SIGNEXTEND`: extend `value` from byte index `byte_index` (0 = LSB).
+    fn signextend(byte_index: Self, value: Self) -> Self {
+        let Some(index) = byte_index.as_usize() else {
+            return value;
+        };
+        if index >= 31 {
+            return value;
+        }
+        let sign_bit = (index + 1) * 8 - 1;
+        let low_mask = Self::ONE
+            .shl(Self::from_u64((sign_bit + 1) as u64))
+            .wrapping_sub(Self::ONE);
+        if value.bit(sign_bit) != 0 {
+            value.bit_or(low_mask.bit_not())
+        } else {
+            value.bit_and(low_mask)
+        }
+    }
 }
 
 impl Ord for U256 {
@@ -381,6 +476,7 @@ struct ExecOutcome {
     stack: Vec<U256>,
     memory: Vec<u8>,
     storage: BTreeMap<U256, U256>,
+    transient: BTreeMap<U256, U256>,
     logs: Vec<LogEntry>,
     external_calls: u64,
     status: HaltStatus,
@@ -455,12 +551,18 @@ fn ensure_memory(memory: &mut Vec<u8>, end: usize) -> Result<(), ()> {
 }
 
 fn memory_read(memory: &mut Vec<u8>, offset: usize, size: usize) -> Result<Vec<u8>, ()> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
     let end = offset.checked_add(size).ok_or(())?;
     ensure_memory(memory, end)?;
     Ok(memory[offset..end].to_vec())
 }
 
 fn memory_write(memory: &mut Vec<u8>, offset: usize, data: &[u8]) -> Result<(), ()> {
+    if data.is_empty() {
+        return Ok(());
+    }
     let end = offset.checked_add(data.len()).ok_or(())?;
     ensure_memory(memory, end)?;
     memory[offset..end].copy_from_slice(data);
@@ -481,6 +583,7 @@ fn execute(code: &[u8], env: &ExecEnv, initial_storage: &BTreeMap<U256, U256>) -
     let mut stack: Vec<U256> = Vec::new();
     let mut memory: Vec<u8> = Vec::new();
     let mut storage: BTreeMap<U256, U256> = initial_storage.clone();
+    let mut transient: BTreeMap<U256, U256> = BTreeMap::new();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut external_calls: u64 = 0;
     let mut status = HaltStatus::Stopped;
@@ -514,6 +617,22 @@ fn execute(code: &[u8], env: &ExecEnv, initial_storage: &BTreeMap<U256, U256>) -
                 0x05 => stack_binary(&mut stack, |a, b| a.sdiv(b)),
                 0x06 => stack_binary(&mut stack, |a, b| a.evm_mod(b)),
                 0x07 => stack_binary(&mut stack, |a, b| a.smod(b)),
+                0x08 => {
+                    let a = stack_pop(&mut stack)?;
+                    let b = stack_pop(&mut stack)?;
+                    let modulus = stack_pop(&mut stack)?;
+                    stack_push(&mut stack, a.addmod(b, modulus))
+                }
+                0x09 => {
+                    let a = stack_pop(&mut stack)?;
+                    let b = stack_pop(&mut stack)?;
+                    let modulus = stack_pop(&mut stack)?;
+                    stack_push(&mut stack, a.mulmod(b, modulus))
+                }
+                0x0a => stack_binary(&mut stack, |base, exponent| base.exp(exponent)),
+                0x0b => stack_binary(&mut stack, |byte_index, value| {
+                    U256::signextend(byte_index, value)
+                }),
                 0x10 => stack_binary(&mut stack, |a, b| bool_to_u256(a < b)),
                 0x11 => stack_binary(&mut stack, |a, b| bool_to_u256(a > b)),
                 0x12 => stack_binary(&mut stack, |a, b| bool_to_u256(a.slt(b))),
@@ -639,6 +758,17 @@ fn execute(code: &[u8], env: &ExecEnv, initial_storage: &BTreeMap<U256, U256>) -
                 0x59 => stack_push(&mut stack, U256::from_u64(memory.len() as u64)),
                 0x5a => stack_push(&mut stack, env.gas),
                 0x5b => Ok(()),
+                0x5c => {
+                    let key = stack_pop(&mut stack)?;
+                    let value = transient.get(&key).copied().unwrap_or(U256::ZERO);
+                    stack_push(&mut stack, value)
+                }
+                0x5d => {
+                    let key = stack_pop(&mut stack)?;
+                    let value = stack_pop(&mut stack)?;
+                    transient.insert(key, value);
+                    Ok(())
+                }
                 0x5f => stack_push(&mut stack, U256::ZERO),
                 0x60..=0x7f => {
                     let width = (opcode - 0x5f) as usize;
@@ -752,6 +882,7 @@ fn execute(code: &[u8], env: &ExecEnv, initial_storage: &BTreeMap<U256, U256>) -
             stack,
             memory,
             storage,
+            transient,
             logs,
             external_calls,
             status,
@@ -764,7 +895,7 @@ fn execute(code: &[u8], env: &ExecEnv, initial_storage: &BTreeMap<U256, U256>) -
 // Peephole optimizer (within-basic-block, bounded fixpoint)
 // ---------------------------------------------------------------------------
 
-const MAX_FIXPOINT_ROUNDS: usize = 128;
+const MAX_FIXPOINT_ROUNDS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PeepholeReport {
@@ -854,9 +985,15 @@ fn fold_binary(opcode: u8, top: U256, second: U256) -> Option<U256> {
         0x02 => Some(top.wrapping_mul(second)),
         0x03 => Some(top.wrapping_sub(second)),
         0x04 => Some(top.evm_div(second)),
+        0x05 => Some(top.sdiv(second)),
         0x06 => Some(top.evm_mod(second)),
+        0x07 => Some(top.smod(second)),
+        0x0a => Some(top.exp(second)),
+        0x0b => Some(U256::signextend(top, second)),
         0x10 => Some(bool_to_u256(top < second)),
         0x11 => Some(bool_to_u256(top > second)),
+        0x12 => Some(bool_to_u256(top.slt(second))),
+        0x13 => Some(bool_to_u256(top.sgt(second))),
         0x14 => Some(bool_to_u256(top == second)),
         0x16 => Some(top.bit_and(second)),
         0x17 => Some(top.bit_or(second)),
@@ -864,37 +1001,130 @@ fn fold_binary(opcode: u8, top: U256, second: U256) -> Option<U256> {
         0x1a => Some(second.byte_at(top)),
         0x1b => Some(second.shl(top)),
         0x1c => Some(second.shr(top)),
+        0x1d => Some(second.sar(top)),
         _ => None,
     }
 }
 
-fn apply_stack_effect(depth: &mut usize, byte: u8) {
+/// Conservative stack-height interval for the current point in a block.
+/// `min` is a proven lower bound (to preserve stack-underflow halts) and `max`
+/// is a proven upper bound (to preserve stack-overflow halts at 1024 items).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StackBounds {
+    min: usize,
+    max: usize,
+}
+
+impl StackBounds {
+    const fn exact(depth: usize) -> Self {
+        Self {
+            min: depth,
+            max: depth,
+        }
+    }
+
+    const fn unknown() -> Self {
+        Self {
+            min: 0,
+            max: STACK_LIMIT,
+        }
+    }
+
+    fn has_at_least(self, count: usize) -> bool {
+        self.min >= count
+    }
+
+    fn can_push(self, count: usize) -> bool {
+        self.max.saturating_add(count) <= STACK_LIMIT
+    }
+
+    fn grow(self, delta: usize) -> Self {
+        Self {
+            min: self.min.saturating_add(delta).min(STACK_LIMIT),
+            max: self.max.saturating_add(delta).min(STACK_LIMIT),
+        }
+    }
+}
+
+fn apply_stack_effect(bounds: &mut StackBounds, byte: u8) {
     let info = decode_opcode(byte);
     let inputs = info.inputs as usize;
     let outputs = info.outputs as usize;
-    if *depth < inputs {
-        // The original program would halt on underflow here; keep the lower
-        // bound conservative for the unreachable remainder of the block.
-        *depth = 0;
+    // Lower bound: if an operand may be missing, keep the conservative lower
+    // bound at zero so underflow-hiding rewrites stay disabled.
+    if bounds.min < inputs {
+        bounds.min = 0;
     } else {
-        *depth = *depth - inputs + outputs;
+        bounds.min = (bounds.min - inputs + outputs).min(STACK_LIMIT);
     }
+    // Upper bound: an instruction can only overflow if its post-stack exceeds
+    // the 1024 limit; continuing paths always stay at or below the limit.
+    if bounds.max < inputs {
+        bounds.min = 0;
+        bounds.max = STACK_LIMIT;
+    } else {
+        bounds.max = (bounds.max - inputs + outputs).min(STACK_LIMIT);
+    }
+}
+
+/// Check that every jump is a direct `PUSH <valid JUMPDEST>; JUMP|JUMPI` pair.
+/// Indirect or invalid-target jumps make code shrinking/relocation unsound.
+fn validate_direct_jumps(instructions: &[Instruction]) -> bool {
+    let jumpdests: BTreeSet<usize> = instructions
+        .iter()
+        .filter(|insn| insn.opcode.byte == 0x5b)
+        .map(|insn| insn.pc)
+        .collect();
+    for (index, insn) in instructions.iter().enumerate() {
+        if !matches!(insn.opcode.byte, 0x56 | 0x57) {
+            continue;
+        }
+        let Some(previous) = index.checked_sub(1).and_then(|i| instructions.get(i)) else {
+            return false;
+        };
+        if !is_push_byte(previous.opcode.byte) {
+            return false;
+        }
+        let Some(target) = push_value(previous).and_then(|value| value.as_usize()) else {
+            return false;
+        };
+        if !jumpdests.contains(&target) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encode `value` as a PUSH immediate of exactly `width` bytes, refusing to
+/// silently truncate values that no longer fit the original width.
+fn encode_fixed_width(value: U256, width: usize) -> Option<Vec<u8>> {
+    if width == 0 || width > 32 {
+        return None;
+    }
+    let minimal = value.to_minimal_bytes();
+    if minimal.len() > width {
+        return None;
+    }
+    let mut out = vec![0u8; width];
+    out[width - minimal.len()..].copy_from_slice(&minimal);
+    Some(out)
 }
 
 /// Apply one left-to-right rewrite pass over a single basic block.
 ///
-/// `depth` is a conservative lower bound on the stack height at the current
-/// instruction (starting at zero for every block). Rules that require stack
-/// operands only fire when the lower bound proves the operands exist, so
-/// underflow behavior is preserved exactly even on malformed bytecode.
+/// `bounds` tracks both a lower and an upper stack-height bound; every rewrite
+/// preserves both bounds and only fires when operand availability and 1024-item
+/// stack-overflow behavior are provably unchanged.
 fn rewrite_pass(
     input: &[Instruction],
     counts: &mut BTreeMap<String, u64>,
-) -> (Vec<Instruction>, bool) {
+    entry: StackBounds,
+    allow_growth: bool,
+) -> (Vec<Instruction>, bool, StackBounds) {
     let mut out = Vec::with_capacity(input.len());
     let mut changed = false;
     let mut i = 0usize;
-    let mut depth = 0usize;
+    let mut bounds = entry;
 
     while i < input.len() {
         let first = input[i].opcode.byte;
@@ -902,32 +1132,40 @@ fn rewrite_pass(
         let next2 = input.get(i + 2).map(|insn| insn.opcode.byte);
         let next3 = input.get(i + 3).map(|insn| insn.opcode.byte);
 
-        // Stack-neutral eliminations.
-        if is_push_byte(first) && next == Some(0x50) {
+        // Stack-neutral eliminations. Each requires its exact operand count and,
+        // for anything that pushes, a proven non-full stack (max < 1024).
+        if is_push_byte(first) && next == Some(0x50) && bounds.can_push(1) {
             bump_rule(counts, "push_pop");
             changed = true;
             i += 2;
             continue;
         }
-        if is_dup_byte(first) && next == Some(0x50) && depth > (first - 0x80) as usize {
+        if is_dup_byte(first)
+            && next == Some(0x50)
+            && bounds.has_at_least((first - 0x80) as usize + 1)
+            && bounds.can_push(1)
+        {
             bump_rule(counts, "dup_pop");
             changed = true;
             i += 2;
             continue;
         }
-        if is_swap_byte(first) && next == Some(first) && depth >= (first - 0x90) as usize + 2 {
+        if is_swap_byte(first)
+            && next == Some(first)
+            && bounds.has_at_least((first - 0x90) as usize + 2)
+        {
             bump_rule(counts, "swap_swap");
             changed = true;
             i += 2;
             continue;
         }
-        if first == 0x19 && next == Some(0x19) && depth >= 1 {
+        if first == 0x19 && next == Some(0x19) && bounds.has_at_least(1) {
             bump_rule(counts, "double_not");
             changed = true;
             i += 2;
             continue;
         }
-        if first == 0x15 && next == Some(0x15) && next2 == Some(0x15) && depth >= 1 {
+        if first == 0x15 && next == Some(0x15) && next2 == Some(0x15) && bounds.has_at_least(1) {
             out.push(make_instruction(0x15, Vec::new(), input[i].pc));
             bump_rule(counts, "triple_iszero");
             changed = true;
@@ -937,7 +1175,8 @@ fn rewrite_pass(
 
         // Algebraic identities involving a constant push followed by a pure op.
         // The binary op consumes the push plus one pre-existing stack item.
-        if depth >= 1
+        if bounds.has_at_least(1)
+            && bounds.can_push(1)
             && let Some(value) = push_value(&input[i])
             && let Some(op) = next
         {
@@ -954,7 +1193,7 @@ fn rewrite_pass(
                 Some("xor_zero")
             } else if all_ones && op == 0x16 {
                 Some("and_max")
-            } else if zero && matches!(op, 0x1b | 0x1c) {
+            } else if zero && matches!(op, 0x1b..=0x1d) {
                 Some("shift_zero")
             } else {
                 None
@@ -968,7 +1207,7 @@ fn rewrite_pass(
         }
 
         // `DUP1` self identities.
-        if first == 0x80 && depth >= 1 {
+        if first == 0x80 && bounds.has_at_least(1) && bounds.can_push(1) {
             match next {
                 Some(0x18) => {
                     out.push(make_instruction(0x50, Vec::new(), input[i].pc));
@@ -1002,60 +1241,108 @@ fn rewrite_pass(
             }
         }
 
+        // Constant folding of ternary `PUSH a; PUSH b; PUSH c; ADDMOD|MULMOD`.
+        if let (Some(third), Some(second), Some(top)) = (
+            push_value(&input[i]),
+            input.get(i + 1).and_then(push_value),
+            input.get(i + 2).and_then(push_value),
+        ) && let Some(op) = next3
+            && matches!(op, 0x08 | 0x09)
+            && bounds.can_push(3)
+        {
+            let folded = if op == 0x08 {
+                top.addmod(second, third)
+            } else {
+                top.mulmod(second, third)
+            };
+            let new_insn = make_push(folded, input[i].pc);
+            let old_len = input[i].byte_len()
+                + input[i + 1].byte_len()
+                + input[i + 2].byte_len()
+                + input[i + 3].byte_len();
+            if allow_growth || new_insn.byte_len() <= old_len {
+                out.push(new_insn);
+                bump_rule(counts, "fold_ternary");
+                changed = true;
+                i += 4;
+                bounds = bounds.grow(1);
+                continue;
+            }
+        }
+
         // Constant folding of `PUSH a; PUSH b; op`.
         if let (Some(second), Some(top)) =
             (push_value(&input[i]), input.get(i + 1).and_then(push_value))
             && let Some(op) = next2
             && let Some(folded) = fold_binary(op, top, second)
+            && bounds.can_push(2)
         {
-            out.push(make_push(folded, input[i].pc));
-            bump_rule(counts, "fold_binary");
-            changed = true;
-            i += 3;
-            depth += 1;
-            continue;
+            let new_insn = make_push(folded, input[i].pc);
+            let old_len = input[i].byte_len() + input[i + 1].byte_len() + input[i + 2].byte_len();
+            if allow_growth || new_insn.byte_len() <= old_len {
+                out.push(new_insn);
+                bump_rule(counts, "fold_binary");
+                changed = true;
+                i += 3;
+                bounds = bounds.grow(1);
+                continue;
+            }
         }
 
         // Constant folding of unary `PUSH a; NOT/ISZERO`. Look ahead so the
         // stack-neutral `NOT; NOT` and `ISZERO; ISZERO; ISZERO` rules keep
         // priority and their firing counts stay observable.
-        if let Some(value) = push_value(&input[i]) {
+        if let Some(value) = push_value(&input[i])
+            && bounds.can_push(1)
+        {
             if next == Some(0x19) && next2 != Some(0x19) {
-                out.push(make_push(value.bit_not(), input[i].pc));
-                bump_rule(counts, "fold_unary");
-                changed = true;
-                i += 2;
-                depth += 1;
-                continue;
+                let new_insn = make_push(value.bit_not(), input[i].pc);
+                let old_len = input[i].byte_len() + input[i + 1].byte_len();
+                if allow_growth || new_insn.byte_len() <= old_len {
+                    out.push(new_insn);
+                    bump_rule(counts, "fold_unary");
+                    changed = true;
+                    i += 2;
+                    bounds = bounds.grow(1);
+                    continue;
+                }
             }
             if next == Some(0x15) && !(next2 == Some(0x15) && next3 == Some(0x15)) {
                 let folded = bool_to_u256(value.is_zero());
-                out.push(make_push(folded, input[i].pc));
-                bump_rule(counts, "fold_unary");
-                changed = true;
-                i += 2;
-                depth += 1;
-                continue;
+                let new_insn = make_push(folded, input[i].pc);
+                let old_len = input[i].byte_len() + input[i + 1].byte_len();
+                if allow_growth || new_insn.byte_len() <= old_len {
+                    out.push(new_insn);
+                    bump_rule(counts, "fold_unary");
+                    changed = true;
+                    i += 2;
+                    bounds = bounds.grow(1);
+                    continue;
+                }
             }
         }
 
         out.push(input[i].clone());
-        apply_stack_effect(&mut depth, first);
+        apply_stack_effect(&mut bounds, first);
         i += 1;
     }
 
-    (out, changed)
+    (out, changed, bounds)
 }
 
 fn optimize_block(
     block: &[Instruction],
     counts: &mut BTreeMap<String, u64>,
-) -> (Vec<Instruction>, usize) {
+    entry: StackBounds,
+    allow_growth: bool,
+) -> (Vec<Instruction>, usize, StackBounds, bool) {
     let mut current = block.to_vec();
+    let mut terminated = false;
 
     // Dead-tail elimination: drop everything after the first halting opcode
     // in this block, which by construction ends at the next JUMPDEST.
     if let Some(pos) = current.iter().position(is_halting_instruction) {
+        terminated = true;
         let removed = current.len().saturating_sub(pos + 1);
         if removed > 0 {
             bump_rule_n(counts, "dead_tail", removed as u64);
@@ -1064,15 +1351,17 @@ fn optimize_block(
     }
 
     let mut rounds = 0usize;
+    let mut exit_bounds = entry;
     for _ in 0..MAX_FIXPOINT_ROUNDS {
         rounds += 1;
-        let (next, changed) = rewrite_pass(&current, counts);
+        let (next, changed, bounds) = rewrite_pass(&current, counts, entry, allow_growth);
         current = next;
+        exit_bounds = bounds;
         if !changed {
             break;
         }
     }
-    (current, rounds)
+    (current, rounds, exit_bounds, terminated)
 }
 
 fn encode_instructions(instructions: &[Instruction]) -> Vec<u8> {
@@ -1092,8 +1381,10 @@ fn encode_instructions(instructions: &[Instruction]) -> Vec<u8> {
 
 /// Relocate direct `PUSH target; JUMP|JUMPI` constants after block shrinking.
 /// The PUSH width is kept unchanged (leading zeros added as needed) so this
-/// pass never shifts an already-computed destination a second time.
-fn relocate_jump_targets(instructions: &mut [Instruction]) {
+/// pass never shifts an already-computed destination a second time. Returns
+/// false if a target cannot be represented faithfully; the caller then falls
+/// back to the unoptimized program.
+fn relocate_jump_targets(instructions: &mut [Instruction]) -> bool {
     let mut pc = 0usize;
     let mut mapping: BTreeMap<usize, usize> = BTreeMap::new();
     for insn in instructions.iter() {
@@ -1103,7 +1394,7 @@ fn relocate_jump_targets(instructions: &mut [Instruction]) {
         pc += insn.byte_len();
     }
     if mapping.is_empty() {
-        return;
+        return true;
     }
 
     for i in 0..instructions.len() {
@@ -1119,48 +1410,102 @@ fn relocate_jump_targets(instructions: &mut [Instruction]) {
         }
         let old_target = U256::from_be_slice(&instructions[i].immediate);
         let Some(old_target) = old_target.as_usize() else {
-            continue;
+            return false;
         };
         let Some(&new_target) = mapping.get(&old_target) else {
-            continue;
+            return false;
         };
         let width = instructions[i].immediate.len();
-        if width == 0 || width > 32 {
-            continue;
-        }
-        let mut full = [0u8; 32];
-        full[24..32].copy_from_slice(&(new_target as u64).to_be_bytes());
-        instructions[i].immediate = full[32 - width..].to_vec();
+        let Ok(new_target_u64) = u64::try_from(new_target) else {
+            return false;
+        };
+        let Some(immediate) = encode_fixed_width(U256::from_u64(new_target_u64), width) else {
+            return false;
+        };
+        instructions[i].immediate = immediate;
     }
+    true
 }
 
 fn optimize_bytecode_with_env(code: &[u8], env: &ExecEnv) -> PeepholeOptimization {
     let original_instructions = disassemble(code);
     let original_count = original_instructions.len();
-
-    let mut blocks: Vec<Vec<Instruction>> = Vec::new();
-    let mut current: Vec<Instruction> = Vec::new();
-    for insn in original_instructions.iter().cloned() {
-        if insn.opcode.byte == 0x5b && !current.is_empty() {
-            blocks.push(std::mem::take(&mut current));
-        }
-        current.push(insn);
-    }
-    if !current.is_empty() {
-        blocks.push(current);
-    }
+    let has_jump = original_instructions
+        .iter()
+        .any(|insn| matches!(insn.opcode.byte, 0x56 | 0x57));
+    // Opcodes whose result depends on code positions/length/hash/gas: any
+    // size-changing rewrite would change their observable value.
+    let position_sensitive = original_instructions.iter().any(|insn| {
+        matches!(
+            insn.opcode.byte,
+            0x38 | 0x39 | 0x3b | 0x3c | 0x3f | 0x58 | 0x5a
+        )
+    });
+    let can_optimize =
+        !position_sensitive && (!has_jump || validate_direct_jumps(&original_instructions));
+    let allow_growth = !has_jump;
 
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut total_rounds = 0usize;
-    let mut simplified_instructions: Vec<Instruction> = Vec::new();
-    for block in &blocks {
-        let (optimized, rounds) = optimize_block(block, &mut counts);
-        total_rounds += rounds;
-        simplified_instructions.extend(optimized);
-    }
+    let mut simplified_instructions: Vec<Instruction>;
+    let simplified_code: Vec<u8>;
 
-    relocate_jump_targets(&mut simplified_instructions);
-    let simplified_code = encode_instructions(&simplified_instructions);
+    if can_optimize {
+        let mut blocks: Vec<Vec<Instruction>> = Vec::new();
+        let mut current: Vec<Instruction> = Vec::new();
+        for insn in original_instructions.iter().cloned() {
+            if insn.opcode.byte == 0x5b && !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            current.push(insn);
+        }
+        if !current.is_empty() {
+            blocks.push(current);
+        }
+
+        simplified_instructions = Vec::new();
+        let mut next_entry = StackBounds::exact(0);
+        let mut previous_terminated = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let starts_jumpdest = block.first().is_some_and(|insn| insn.opcode.byte == 0x5b);
+            let entry = if index == 0 {
+                if starts_jumpdest && has_jump {
+                    StackBounds::unknown()
+                } else {
+                    StackBounds::exact(0)
+                }
+            } else if starts_jumpdest && has_jump {
+                // Any JUMP/JUMPI may arrive with an arbitrary stack height.
+                StackBounds::unknown()
+            } else if previous_terminated {
+                // No jumps exist, so a block after a halt is unreachable; its
+                // local stack can be modeled as empty without weakening any
+                // reachable rewrite.
+                StackBounds::exact(0)
+            } else {
+                next_entry
+            };
+            let (optimized, rounds, exit_bounds, terminated) =
+                optimize_block(block, &mut counts, entry, allow_growth);
+            total_rounds += rounds;
+            simplified_instructions.extend(optimized);
+            next_entry = exit_bounds;
+            previous_terminated = terminated;
+        }
+
+        let relocation_ok = !has_jump || relocate_jump_targets(&mut simplified_instructions);
+        if relocation_ok {
+            simplified_code = encode_instructions(&simplified_instructions);
+        } else {
+            simplified_instructions = original_instructions.clone();
+            simplified_code = code.to_vec();
+            counts.clear();
+            total_rounds = 0;
+        }
+    } else {
+        simplified_instructions = original_instructions.clone();
+        simplified_code = code.to_vec();
+    }
     let simplified_count = simplified_instructions.len();
     let eliminated = original_count.saturating_sub(simplified_count);
     let reduction_percent = if original_count == 0 {
@@ -1258,6 +1603,28 @@ fn optimized_opcodes(opt: &PeepholeOptimization) -> Vec<u8> {
         .iter()
         .map(|insn| insn.opcode.byte)
         .collect()
+}
+
+fn run_default(code: &[u8]) -> ExecResult {
+    execute(code, &ExecEnv::default(), &BTreeMap::new())
+}
+
+fn eval_stack(code: &[u8]) -> Vec<U256> {
+    let result = run_default(code);
+    assert_eq!(
+        result.outcome.status,
+        HaltStatus::Stopped,
+        "expected STOP outcome for {code:02x?}"
+    );
+    result.outcome.stack
+}
+
+fn min_int256() -> U256 {
+    U256::ONE.shl(uint(255))
+}
+
+fn max_int256() -> U256 {
+    min_int256().wrapping_sub(U256::ONE)
 }
 
 struct Rng(u64);
@@ -2260,6 +2627,672 @@ fn one_hundred_plus_randomized_programs_preserve_semantics() {
     );
     assert!(total_original > total_simplified);
     assert!(total_eliminated > 0);
+}
+
+#[test]
+fn interpreter_addmod_mulmod_exact_wide_reduction() {
+    let max = U256::MAX;
+    let addmod_code = |a: U256, b: U256, n: U256| {
+        cat(&[
+            &push_bytes(n),
+            &push_bytes(b),
+            &push_bytes(a),
+            &[0x08, 0x00],
+        ])
+    };
+    let mulmod_code = |a: U256, b: U256, n: U256| {
+        cat(&[
+            &push_bytes(n),
+            &push_bytes(b),
+            &push_bytes(a),
+            &[0x09, 0x00],
+        ])
+    };
+
+    assert_eq!(eval_stack(&addmod_code(max, max, uint(3))), vec![uint(0)]);
+    assert_eq!(eval_stack(&addmod_code(max, max, uint(7))), vec![uint(2)]);
+    assert_eq!(eval_stack(&addmod_code(max, max, uint(11))), vec![uint(5)]);
+    assert_eq!(
+        eval_stack(&addmod_code(max, max, U256::ZERO)),
+        vec![U256::ZERO]
+    );
+    assert_eq!(
+        eval_stack(&addmod_code(uint(5), uint(7), uint(10))),
+        vec![uint(2)]
+    );
+    assert_eq!(eval_stack(&addmod_code(max, uint(1), max)), vec![uint(1)]);
+    assert_eq!(eval_stack(&addmod_code(max, max, max)), vec![U256::ZERO]);
+
+    assert_eq!(eval_stack(&mulmod_code(max, max, uint(11))), vec![uint(9)]);
+    assert_eq!(eval_stack(&mulmod_code(max, max, uint(7))), vec![uint(1)]);
+    assert_eq!(
+        eval_stack(&mulmod_code(max, max, U256::ZERO)),
+        vec![U256::ZERO]
+    );
+    assert_eq!(
+        eval_stack(&mulmod_code(min_int256(), uint(2), uint(7))),
+        vec![uint(2)]
+    );
+    assert_eq!(
+        eval_stack(&mulmod_code(U256::ZERO, U256::ZERO, U256::ZERO)),
+        vec![U256::ZERO]
+    );
+    let two_128 = U256::ONE.shl(uint(128));
+    assert_eq!(
+        eval_stack(&mulmod_code(two_128, two_128, max)),
+        vec![uint(1)]
+    );
+
+    let ternary_cases: [(u8, U256); 2] = [(0x08, uint(5)), (0x09, uint(9))];
+    for (op, expected) in ternary_cases {
+        let code = cat(&[
+            &push_bytes(uint(11)),
+            &push_bytes(max),
+            &push_bytes(max),
+            &[op, 0x00],
+        ]);
+        let opt = optimize_bytecode(&code);
+        assert_eq!(opt.report.rule_counts.get("fold_ternary"), Some(&1));
+        assert_eq!(push_value(&opt.simplified_instructions[0]), Some(expected));
+        let outcome =
+            assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+        assert_eq!(outcome.stack, vec![expected], "op {op:#04x}");
+    }
+}
+
+#[test]
+fn interpreter_signed_arithmetic_and_shift_edges() {
+    let min = min_int256();
+    let max_int = max_int256();
+    let neg_one = U256::MAX;
+    let neg8 = U256::ZERO.wrapping_sub(uint(8));
+
+    assert_eq!(min.sdiv(neg_one), min);
+    assert_eq!(min.sdiv(uint(2)), min.sar(uint(1)));
+    assert_eq!(uint(7).sdiv(U256::ZERO), U256::ZERO);
+    assert_eq!(min.sdiv(U256::ZERO), U256::ZERO);
+    assert_eq!(uint(10).sdiv(uint(3)), uint(3));
+
+    assert_eq!(neg8.smod(uint(3)), U256::ZERO.wrapping_sub(uint(2)));
+    assert_eq!(uint(8).smod(U256::ZERO.wrapping_sub(uint(3))), uint(2));
+    assert_eq!(uint(8).smod(neg_one), U256::ZERO);
+    assert_eq!(uint(8).smod(U256::ZERO), U256::ZERO);
+    assert_eq!(neg8.smod(U256::ZERO), U256::ZERO);
+
+    assert_eq!(U256::ONE.shl(uint(255)), min);
+    assert_eq!(U256::ONE.shl(uint(256)), U256::ZERO);
+    assert_eq!(U256::ONE.shl(uint(257)), U256::ZERO);
+    assert_eq!(U256::ONE.shl(U256::MAX), U256::ZERO);
+    assert_eq!(min.shr(uint(255)), U256::ONE);
+    assert_eq!(min.shr(uint(256)), U256::ZERO);
+    assert_eq!(min.shr(uint(257)), U256::ZERO);
+    assert_eq!(min.sar(uint(0)), min);
+    assert_eq!(min.sar(uint(1)), min.shr(uint(1)).bit_or(min));
+    assert_eq!(min.sar(uint(255)), U256::MAX);
+    assert_eq!(min.sar(uint(256)), U256::MAX);
+    assert_eq!(min.sar(uint(257)), U256::MAX);
+    assert_eq!(min.sar(U256::MAX), U256::MAX);
+    assert_eq!(max_int.sar(uint(256)), U256::ZERO);
+    assert_eq!(max_int.sar(uint(255)), U256::ZERO);
+    assert_eq!(max_int.sar(uint(1)), max_int.shr(uint(1)));
+
+    assert_eq!(U256::MAX.byte_at(uint(0)), uint(0xff));
+    assert_eq!(U256::MAX.byte_at(uint(31)), uint(0xff));
+    assert_eq!(U256::MAX.byte_at(uint(32)), U256::ZERO);
+    assert_eq!(U256::MAX.byte_at(U256::MAX), U256::ZERO);
+
+    assert_eq!(
+        U256::signextend(uint(0), uint(0x80)),
+        U256::MAX.wrapping_sub(uint(0x7f))
+    );
+    assert_eq!(U256::signextend(uint(0), uint(0x7f)), uint(0x7f));
+    assert_eq!(
+        U256::signextend(uint(1), uint(0x8034)),
+        U256::MAX.wrapping_sub(uint(0x7fcb))
+    );
+    assert_eq!(U256::signextend(uint(31), uint(0x1234)), uint(0x1234));
+    assert_eq!(U256::signextend(uint(32), uint(0x1234)), uint(0x1234));
+    assert_eq!(U256::signextend(U256::MAX, uint(0x1234)), uint(0x1234));
+
+    assert_eq!(U256::ZERO.exp(U256::ZERO), U256::ONE);
+    assert_eq!(uint(2).exp(uint(3)), uint(8));
+    assert_eq!(uint(2).exp(uint(255)), min);
+    assert_eq!(uint(2).exp(uint(256)), U256::ZERO);
+    assert_eq!(U256::ZERO.exp(uint(5)), U256::ZERO);
+    assert_eq!(U256::MAX.exp(uint(2)), U256::ONE);
+
+    let sdiv_code = cat(&[&push_bytes(neg_one), &push_bytes(min), &[0x05, 0x00]]);
+    assert_eq!(eval_stack(&sdiv_code), vec![min]);
+    let smod_code = cat(&[&push_bytes(uint(3)), &push_bytes(neg8), &[0x07, 0x00]]);
+    assert_eq!(
+        eval_stack(&smod_code),
+        vec![U256::ZERO.wrapping_sub(uint(2))]
+    );
+    let sar_code = cat(&[&push_bytes(min), &push_bytes(uint(256)), &[0x1d, 0x00]]);
+    assert_eq!(eval_stack(&sar_code), vec![U256::MAX]);
+    let exp_code = cat(&[&push_bytes(uint(3)), &push_bytes(uint(2)), &[0x0a, 0x00]]);
+    assert_eq!(eval_stack(&exp_code), vec![uint(8)]);
+    let sext_code = cat(&[&push_bytes(uint(0x80)), &push_bytes(uint(0)), &[0x0b, 0x00]]);
+    assert_eq!(
+        eval_stack(&sext_code),
+        vec![U256::MAX.wrapping_sub(uint(0x7f))]
+    );
+}
+
+#[test]
+fn constant_folding_new_arithmetic_ops_matches_interpreter() {
+    let min = min_int256();
+    let max_int = max_int256();
+    let neg8 = U256::ZERO.wrapping_sub(uint(8));
+    let sext_expected = U256::MAX.wrapping_sub(uint(0x7fcb));
+    let cases: Vec<(u8, U256, U256, U256)> = vec![
+        (0x05, U256::MAX, min, min),
+        (0x05, uint(3), uint(10), uint(3)),
+        (0x05, U256::ZERO, uint(7), U256::ZERO),
+        (0x07, uint(3), neg8, U256::ZERO.wrapping_sub(uint(2))),
+        (0x07, U256::ZERO.wrapping_sub(uint(3)), uint(8), uint(2)),
+        (0x07, U256::ZERO, neg8, U256::ZERO),
+        (0x12, uint(0), min, U256::ONE),
+        (0x12, min, uint(0), U256::ZERO),
+        (0x13, uint(0), max_int, U256::ONE),
+        (0x13, max_int, uint(0), U256::ZERO),
+        (0x1d, min, uint(256), U256::MAX),
+        (0x1d, min, uint(255), U256::MAX),
+        (0x1d, U256::MAX, uint(256), U256::MAX),
+        (0x1d, max_int, uint(256), U256::ZERO),
+        (0x1d, min, uint(0), min),
+        (0x1d, max_int, uint(1), max_int.shr(uint(1))),
+        (0x0a, uint(3), uint(2), uint(8)),
+        (0x0a, U256::ZERO, U256::ZERO, U256::ONE),
+        (0x0a, uint(256), uint(2), U256::ZERO),
+        (0x0a, uint(255), uint(2), min),
+        (
+            0x0b,
+            uint(0x80),
+            uint(0),
+            U256::MAX.wrapping_sub(uint(0x7f)),
+        ),
+        (0x0b, uint(0x7f), uint(0), uint(0x7f)),
+        (0x0b, uint(0x8034), uint(1), sext_expected),
+        (0x0b, uint(0x1234), uint(31), uint(0x1234)),
+        (0x0b, uint(0x1234), uint(32), uint(0x1234)),
+        (0x0b, uint(0x1234), U256::MAX, uint(0x1234)),
+        (0x1a, U256::MAX, uint(0), uint(0xff)),
+        (0x1a, U256::MAX, uint(31), uint(0xff)),
+        (0x1a, U256::MAX, uint(32), U256::ZERO),
+    ];
+    for (op, below, top, expected) in cases {
+        let code = cat(&[&push_bytes(below), &push_bytes(top), &[op, 0x00]]);
+        let opt = optimize_bytecode(&code);
+        assert_eq!(
+            opt.report.rule_counts.get("fold_binary"),
+            Some(&1),
+            "op {op:#04x} below {below:?} top {top:?}"
+        );
+        assert_eq!(
+            push_value(&opt.simplified_instructions[0]),
+            Some(expected),
+            "op {op:#04x}"
+        );
+        let outcome =
+            assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+        assert_eq!(outcome.stack, vec![expected], "op {op:#04x}");
+    }
+}
+
+#[test]
+fn stack_overflow_blocks_push_pop_and_self_identity_rewrites() {
+    let full_extra_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("push_pop", vec![0x5f, 0x50, 0x00]),
+        ("dup_pop", vec![0x80, 0x50, 0x00]),
+        ("dup1_and", vec![0x80, 0x16, 0x00]),
+        ("add_zero", vec![0x5f, 0x01, 0x00]),
+    ];
+    for (rule, extra) in full_extra_cases {
+        let mut code = vec![0x5f; 1024];
+        code.extend_from_slice(&extra);
+        let opt = optimize_bytecode(&code);
+        assert_eq!(
+            opt.report.rule_counts.get(rule).copied().unwrap_or(0),
+            0,
+            "rule {rule} must not fire when the stack may be full"
+        );
+        assert!(opt.report.equivalence_verified);
+        let outcome =
+            assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+        assert_eq!(outcome.status, HaltStatus::Invalid, "rule {rule}");
+    }
+
+    let safe_extra_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("push_pop", vec![0x5f, 0x50, 0x00]),
+        ("dup_pop", vec![0x80, 0x50, 0x00]),
+        ("dup1_and", vec![0x80, 0x16, 0x00]),
+    ];
+    for (rule, extra) in safe_extra_cases {
+        let mut code = vec![0x5f; 1023];
+        code.extend_from_slice(&extra);
+        let opt = optimize_bytecode(&code);
+        assert_eq!(
+            opt.report.rule_counts.get(rule),
+            Some(&1),
+            "rule {rule} should fire at depth 1023"
+        );
+        assert!(opt.report.equivalence_verified);
+        let outcome =
+            assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+        assert_eq!(outcome.status, HaltStatus::Stopped, "rule {rule}");
+        assert_eq!(outcome.stack.len(), 1023, "rule {rule}");
+    }
+}
+
+#[test]
+fn underflow_sensitive_rules_preserve_halts() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("dup1_xor", vec![0x80, 0x18, 0x00]),
+        ("dup1_sub", vec![0x80, 0x03, 0x00]),
+        ("dup1_and", vec![0x80, 0x16, 0x00]),
+        ("dup1_or", vec![0x80, 0x17, 0x00]),
+        ("dup_pop", vec![0x80, 0x50, 0x00]),
+        ("swap_swap", vec![0x90, 0x90, 0x00]),
+        ("double_not", vec![0x19, 0x19, 0x00]),
+        ("triple_iszero", vec![0x15, 0x15, 0x15, 0x00]),
+        ("swap_swap", cat(&[&[0x5f], &[0x90, 0x90, 0x00]])),
+        ("swap_swap", cat(&[&[0x5f, 0x5f], &[0x91, 0x91, 0x00]])),
+        ("add_zero", vec![0x5f, 0x01, 0x00]),
+    ];
+    for (rule, code) in cases {
+        let opt = optimize_bytecode(&code);
+        assert_eq!(
+            opt.report.rule_counts.get(rule).copied().unwrap_or(0),
+            0,
+            "rule {rule} fired on underflowing {code:02x?}: {:?}",
+            opt.report.rule_counts
+        );
+        assert!(opt.report.equivalence_verified);
+        let outcome =
+            assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+        assert_eq!(outcome.status, HaltStatus::Invalid, "rule {rule}");
+    }
+}
+
+#[test]
+fn iszero_pairs_are_not_erased_and_triples_fold_to_one() {
+    let env_zero = ExecEnv::default();
+    let env_five = ExecEnv {
+        callvalue: uint(5),
+        ..ExecEnv::default()
+    };
+
+    let pair = vec![0x34, 0x15, 0x15, 0x00];
+    let opt_pair = optimize_bytecode_with_env(&pair, &env_zero);
+    assert!(opt_pair.report.equivalence_verified);
+    assert_eq!(
+        optimized_opcodes(&opt_pair)
+            .iter()
+            .filter(|&&byte| byte == 0x15)
+            .count(),
+        2,
+        "double ISZERO must be preserved (it normalizes to bool)"
+    );
+    let out_zero = assert_equivalent_with_env(&pair, &opt_pair.code, &env_zero, &BTreeMap::new());
+    assert_eq!(out_zero.stack, vec![U256::ZERO]);
+    let out_five = assert_equivalent_with_env(&pair, &opt_pair.code, &env_five, &BTreeMap::new());
+    assert_eq!(out_five.stack, vec![U256::ONE]);
+
+    let triple = vec![0x34, 0x15, 0x15, 0x15, 0x00];
+    let opt_triple = optimize_bytecode_with_env(&triple, &env_zero);
+    assert_eq!(opt_triple.report.rule_counts.get("triple_iszero"), Some(&1));
+    assert_eq!(
+        optimized_opcodes(&opt_triple)
+            .iter()
+            .filter(|&&byte| byte == 0x15)
+            .count(),
+        1
+    );
+    let out_zero =
+        assert_equivalent_with_env(&triple, &opt_triple.code, &env_zero, &BTreeMap::new());
+    assert_eq!(out_zero.stack, vec![U256::ONE]);
+    let out_five =
+        assert_equivalent_with_env(&triple, &opt_triple.code, &env_five, &BTreeMap::new());
+    assert_eq!(out_five.stack, vec![U256::ZERO]);
+}
+
+#[test]
+fn position_sensitive_opcodes_disable_rewrites() {
+    let cases: Vec<Vec<u8>> = vec![
+        cat(&[&push_bytes(uint(5)), &[0x50, 0x38, 0x00]]),
+        cat(&[&push_bytes(uint(5)), &[0x50, 0x58, 0x00]]),
+        cat(&[
+            &push_bytes(uint(5)),
+            &[0x50],
+            &push_bytes(uint(4)),
+            &push_bytes(uint(2)),
+            &push_bytes(uint(0)),
+            &[0x39, 0x00],
+        ]),
+        cat(&[&push_bytes(uint(5)), &[0x50], &[0x5f, 0x3b, 0x00]]),
+        cat(&[&push_bytes(uint(5)), &[0x50], &[0x5f, 0x3f, 0x00]]),
+        cat(&[&push_bytes(uint(5)), &[0x50, 0x5a, 0x00]]),
+    ];
+    for code in cases {
+        let opt = optimize_bytecode(&code);
+        assert!(
+            opt.report.rule_counts.is_empty(),
+            "position-sensitive code must not be rewritten: {:?}",
+            opt.report.rule_counts
+        );
+        assert_eq!(opt.code, code);
+        assert!(opt.report.equivalence_verified);
+        assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+    }
+
+    let codesize = cat(&[&push_bytes(uint(5)), &[0x50, 0x38, 0x00]]);
+    assert_eq!(eval_stack(&codesize), vec![uint(5)]);
+    let pc = cat(&[&push_bytes(uint(5)), &[0x50, 0x58, 0x00]]);
+    assert_eq!(eval_stack(&pc), vec![uint(3)]);
+    let codecopy = cat(&[
+        &push_bytes(uint(5)),
+        &[0x50],
+        &push_bytes(uint(4)),
+        &push_bytes(uint(2)),
+        &push_bytes(uint(0)),
+        &[0x39, 0x00],
+    ]);
+    let outcome = run_default(&codecopy).outcome;
+    assert_eq!(&outcome.memory[..4], &[0x50, 0x60, 0x04, 0x60]);
+    let gas = cat(&[&push_bytes(uint(5)), &[0x50, 0x5a, 0x00]]);
+    assert_eq!(eval_stack(&gas), vec![ExecEnv::default().gas]);
+}
+
+#[test]
+fn unsafe_and_invalid_jump_targets_disable_rewrites() {
+    let indirect = cat(&[
+        &push_bytes(uint(6)),
+        &push_bytes(uint(1)),
+        &[0x50, 0x56, 0x5b, 0x00],
+    ]);
+    let opt_indirect = optimize_bytecode(&indirect);
+    assert!(opt_indirect.report.rule_counts.is_empty());
+    assert_eq!(opt_indirect.code, indirect);
+    assert!(opt_indirect.report.equivalence_verified);
+    let out_indirect = assert_equivalent_with_env(
+        &indirect,
+        &opt_indirect.code,
+        &ExecEnv::default(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(out_indirect.status, HaltStatus::Stopped);
+    assert!(
+        out_indirect.stack.is_empty(),
+        "JUMP consumes its destination"
+    );
+
+    let invalid = cat(&[&[0x5f, 0x50], &push_bytes(uint(3)), &[0x56, 0x5b, 0x00]]);
+    let opt_invalid = optimize_bytecode(&invalid);
+    assert!(opt_invalid.report.rule_counts.is_empty());
+    assert_eq!(opt_invalid.code, invalid);
+    assert!(opt_invalid.report.equivalence_verified);
+    let out_invalid = assert_equivalent_with_env(
+        &invalid,
+        &opt_invalid.code,
+        &ExecEnv::default(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(out_invalid.status, HaltStatus::Invalid);
+
+    let huge = cat(&[&[0x5f, 0x50], &push_bytes(U256::MAX), &[0x56, 0x5b, 0x00]]);
+    let opt_huge = optimize_bytecode(&huge);
+    assert!(opt_huge.report.rule_counts.is_empty());
+    assert_eq!(opt_huge.code, huge);
+    let out_huge =
+        assert_equivalent_with_env(&huge, &opt_huge.code, &ExecEnv::default(), &BTreeMap::new());
+    assert_eq!(out_huge.status, HaltStatus::Invalid);
+}
+
+#[test]
+fn conditional_cfg_jumpi_relocation_preserves_semantics() {
+    let code = vec![
+        0x5f, 0x50, // PUSH0; POP noise
+        0x34, // CALLVALUE
+        0x60, 0x09, // PUSH1 9 (original JUMPDEST pc)
+        0x57, // JUMPI
+        0x60, 0x11, // PUSH1 0x11
+        0x00, // STOP
+        0x5b, // JUMPDEST at pc 9
+        0x60, 0x22, // PUSH1 0x22
+        0x00, // STOP
+    ];
+    assert_eq!(code.len(), 13);
+    let opt = optimize_bytecode(&code);
+    assert_eq!(opt.report.rule_counts.get("push_pop"), Some(&1));
+    assert!(opt.report.equivalence_verified);
+    assert!(
+        opt.simplified_instructions.iter().any(|insn| {
+            insn.opcode.byte == 0x60 && U256::from_be_slice(&insn.immediate) == uint(7)
+        }),
+        "JUMPI target should be relocated to 7: {:?}",
+        opt.simplified_instructions
+    );
+
+    let env_zero = ExecEnv::default();
+    let env_nonzero = ExecEnv {
+        callvalue: uint(5),
+        ..ExecEnv::default()
+    };
+    let out_zero = assert_equivalent_with_env(&code, &opt.code, &env_zero, &BTreeMap::new());
+    assert_eq!(out_zero.status, HaltStatus::Stopped);
+    assert_eq!(out_zero.stack, vec![uint(0x11)]);
+    let out_nonzero = assert_equivalent_with_env(&code, &opt.code, &env_nonzero, &BTreeMap::new());
+    assert_eq!(out_nonzero.status, HaltStatus::Stopped);
+    assert_eq!(out_nonzero.stack, vec![uint(0x22)]);
+}
+
+#[test]
+fn side_effect_tstore_and_zero_size_memory_edges() {
+    let code = cat(&[
+        &push_bytes(uint(0x42)),
+        &push_bytes(uint(1)),
+        &[0x5d],
+        &[0x5f, 0x50],
+        &push_bytes(uint(1)),
+        &[0x5c, 0x00],
+    ]);
+    let opt = optimize_bytecode(&code);
+    assert_eq!(opt.report.rule_counts.get("push_pop"), Some(&1));
+    assert!(optimized_opcodes(&opt).contains(&0x5d));
+    assert!(optimized_opcodes(&opt).contains(&0x5c));
+    let outcome =
+        assert_equivalent_with_env(&code, &opt.code, &ExecEnv::default(), &BTreeMap::new());
+    assert_eq!(outcome.stack, vec![uint(0x42)]);
+    assert_eq!(outcome.transient.get(&uint(1)), Some(&uint(0x42)));
+
+    let huge_offset = uint((MEMORY_LIMIT + 64) as u64);
+    let zero_copy = cat(&[
+        &push_bytes(U256::ZERO),
+        &push_bytes(U256::MAX),
+        &push_bytes(huge_offset),
+        &[0x37, 0x59, 0x00],
+    ]);
+    let out = run_default(&zero_copy);
+    assert_eq!(out.outcome.status, HaltStatus::Stopped);
+    assert_eq!(out.outcome.stack, vec![U256::ZERO]);
+    assert!(out.outcome.memory.is_empty());
+
+    let zero_return = cat(&[&push_bytes(U256::ZERO), &push_bytes(huge_offset), &[0xf3]]);
+    assert_eq!(
+        run_default(&zero_return).outcome.status,
+        HaltStatus::Returned(Vec::new())
+    );
+    let zero_revert = cat(&[&push_bytes(U256::ZERO), &push_bytes(huge_offset), &[0xfd]]);
+    assert_eq!(
+        run_default(&zero_revert).outcome.status,
+        HaltStatus::Reverted(Vec::new())
+    );
+    let zero_log = cat(&[
+        &push_bytes(U256::ZERO),
+        &push_bytes(huge_offset),
+        &[0xa0, 0x00],
+    ]);
+    let out = run_default(&zero_log);
+    assert_eq!(out.outcome.logs.len(), 1);
+    assert!(out.outcome.logs[0].data.is_empty());
+}
+
+#[test]
+fn randomized_corner_value_differential_equivalence() {
+    let corners = [
+        U256::ZERO,
+        U256::ONE,
+        uint(2),
+        U256::MAX,
+        min_int256(),
+        max_int256(),
+        uint(31),
+        uint(32),
+        uint(255),
+        uint(256),
+        uint(257),
+    ];
+    let binary_ops: [u8; 21] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16,
+        0x17, 0x18, 0x1a, 0x1b, 0x1c, 0x1d,
+    ];
+    let mut total_eliminated = 0usize;
+
+    for seed in 1..=64u64 {
+        let mut rng = Rng::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut code = Vec::new();
+        let mut depth = 0usize;
+
+        for _ in 0..4 {
+            code.extend_from_slice(&push_bytes(corners[rng.next_usize(corners.len())]));
+            depth += 1;
+        }
+        let ops = 24 + rng.next_usize(32);
+        for _ in 0..ops {
+            match rng.next_usize(16) {
+                0..=4 => {
+                    code.extend_from_slice(&push_bytes(corners[rng.next_usize(corners.len())]));
+                    depth += 1;
+                }
+                5..=8 if depth >= 2 => {
+                    code.push(binary_ops[rng.next_usize(binary_ops.len())]);
+                    depth -= 1;
+                }
+                9 if depth >= 1 => {
+                    code.push(if rng.next_usize(2) == 0 { 0x15 } else { 0x19 });
+                }
+                10 if depth >= 3 => {
+                    code.push(if rng.next_usize(2) == 0 { 0x08 } else { 0x09 });
+                    depth -= 2;
+                }
+                11 if depth >= 1 => {
+                    code.push(0x50);
+                    depth -= 1;
+                }
+                12 if depth >= 1 => {
+                    code.push(0x80);
+                    depth += 1;
+                }
+                13 if depth >= 2 => {
+                    let dup_index = if depth >= 3 { 1 + rng.next_usize(2) } else { 1 };
+                    code.push(0x80 + dup_index as u8);
+                    depth += 1;
+                }
+                14 if depth >= 2 => {
+                    let op = if depth >= 3 && rng.next_usize(2) == 0 {
+                        0x91
+                    } else {
+                        0x90
+                    };
+                    code.push(op);
+                }
+                15 => {
+                    code.push(0x5b);
+                }
+                _ => {
+                    code.extend_from_slice(&push_bytes(corners[rng.next_usize(corners.len())]));
+                    code.push(0x50);
+                }
+            }
+        }
+        code.push(0x00);
+
+        let env = ExecEnv {
+            callvalue: corners[rng.next_usize(corners.len())],
+            ..ExecEnv::default()
+        };
+        let opt = optimize_bytecode_with_env(&code, &env);
+        assert!(
+            opt.report.equivalence_verified,
+            "seed {seed}: default-env equivalence failed for {code:02x?}"
+        );
+        assert_equivalent_with_env(&code, &opt.code, &env, &BTreeMap::new());
+        total_eliminated += opt.report.eliminated_instruction_count;
+    }
+
+    assert!(
+        total_eliminated > 0,
+        "randomized corner programs should exercise some rewrites"
+    );
+}
+
+#[test]
+fn fixpoint_adversarial_chains_are_bounded() {
+    let mut chain = Vec::new();
+    chain.extend_from_slice(&push_bytes(uint(1)));
+    chain.extend_from_slice(&push_bytes(uint(1)));
+    chain.push(0x01);
+    while chain.len() + 3 <= 24 * 1024 {
+        chain.extend_from_slice(&push_bytes(uint(1)));
+        chain.push(0x01);
+    }
+    chain.push(0x00);
+    assert!(chain.len() > 20 * 1024);
+
+    let start = Instant::now();
+    let opt_chain = optimize_bytecode(&chain);
+    let chain_elapsed = start.elapsed();
+    assert!(
+        chain_elapsed < Duration::from_secs(2),
+        "accumulator chain optimization took {chain_elapsed:?}"
+    );
+    assert!(opt_chain.report.equivalence_verified);
+    assert!(opt_chain.report.fixpoint_rounds <= MAX_FIXPOINT_ROUNDS);
+    assert_equivalent_with_env(
+        &chain,
+        &opt_chain.code,
+        &ExecEnv::default(),
+        &BTreeMap::new(),
+    );
+
+    let mut swap_chain = vec![0x60, 0x01, 0x60, 0x02];
+    let mut pair_count = 0u64;
+    while swap_chain.len() + 2 <= 24 * 1024 {
+        swap_chain.extend_from_slice(&[0x90, 0x90]);
+        pair_count += 1;
+    }
+    swap_chain.push(0x00);
+    let start = Instant::now();
+    let opt_swap = optimize_bytecode(&swap_chain);
+    let swap_elapsed = start.elapsed();
+    assert!(
+        swap_elapsed < Duration::from_secs(2),
+        "SWAP1 pair chain optimization took {swap_elapsed:?}"
+    );
+    assert!(opt_swap.report.equivalence_verified);
+    assert_eq!(
+        opt_swap.report.rule_counts.get("swap_swap"),
+        Some(&pair_count)
+    );
+    assert!(opt_swap.report.fixpoint_rounds <= 4);
+    let out_swap = assert_equivalent_with_env(
+        &swap_chain,
+        &opt_swap.code,
+        &ExecEnv::default(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(out_swap.stack, vec![uint(1), uint(2)]);
 }
 
 // Additional trait helpers used by the interpreter above.
