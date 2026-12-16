@@ -5,7 +5,7 @@
 //! land without touching any production source file. The analysis is static, offline, bounded,
 //! and deterministic.
 
-use evm_re::cfg::{BasicBlock, ControlFlowGraph};
+use evm_re::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::keccak256_hex;
 use evm_re::metadata::strip_metadata;
@@ -117,7 +117,15 @@ impl SecurityReport {
 enum SlotId {
     Static(u64),
     Mapping(u64),
+    TransientStatic(u64),
+    TransientMapping(u64),
     Dynamic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TimeKind {
+    Timestamp,
+    BlockNumber,
 }
 
 #[derive(Debug, Clone)]
@@ -125,29 +133,35 @@ enum Val {
     ConstU64(u64),
     ConstWord,
     Caller,
-    Timestamp,
-    BlockNumber,
+    Time(TimeKind),
+    TimeExpr(TimeKind),
+    TimeCmp(TimeKind),
     Sload(SlotId),
+    Tload(SlotId),
     MappingSlot {
         base: u64,
         #[allow(dead_code)]
         key: Box<Val>,
     },
     Keccak,
+    Masked(Box<Val>),
+    IsZero(Box<Val>),
+    Eq(Box<Val>, Box<Val>),
     Unknown,
 }
 
 #[derive(Debug, Clone)]
 enum Op {
-    Sload { pc: usize, slot: SlotId },
     Sstore { pc: usize, slot: SlotId },
+    Tstore { pc: usize, slot: SlotId },
     Call { pc: usize },
     Keccak,
 }
 
 struct SimResult {
     ops: Vec<Op>,
-    eq_operands: Vec<(usize, Val, Val)>,
+    branch_conditions: Vec<(usize, Val)>,
+    has_time_math: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,11 +182,66 @@ fn slot_from_val(v: &Val) -> SlotId {
     }
 }
 
+fn transient_slot_from_val(v: &Val) -> SlotId {
+    match v {
+        Val::ConstU64(n) => SlotId::TransientStatic(*n),
+        Val::MappingSlot { base, .. } => SlotId::TransientMapping(*base),
+        _ => SlotId::Dynamic,
+    }
+}
+
+fn time_kind_of(v: &Val) -> Option<TimeKind> {
+    match v {
+        Val::Time(k) | Val::TimeExpr(k) | Val::TimeCmp(k) => Some(*k),
+        Val::IsZero(inner) | Val::Masked(inner) => time_kind_of(inner),
+        Val::Eq(a, b) => time_kind_of(a).or_else(|| time_kind_of(b)),
+        _ => None,
+    }
+}
+
+fn contains_time_cmp(v: &Val) -> bool {
+    match v {
+        Val::TimeCmp(_) => true,
+        Val::IsZero(inner) | Val::Masked(inner) => contains_time_cmp(inner),
+        Val::Eq(a, b) => contains_time_cmp(a) || contains_time_cmp(b),
+        _ => false,
+    }
+}
+
+fn contains_keccak(v: &Val) -> bool {
+    match v {
+        Val::Keccak => true,
+        Val::IsZero(inner) | Val::Masked(inner) => contains_keccak(inner),
+        Val::Eq(a, b) => contains_keccak(a) || contains_keccak(b),
+        _ => false,
+    }
+}
+
+fn direct_slot(v: &Val) -> Option<SlotId> {
+    match v {
+        Val::Sload(slot) | Val::Tload(slot) => Some(slot.clone()),
+        _ => None,
+    }
+}
+
+fn maskable_source(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::Sload(_)
+            | Val::Tload(_)
+            | Val::Masked(_)
+            | Val::Time(_)
+            | Val::TimeExpr(_)
+            | Val::TimeCmp(_)
+    )
+}
+
 fn simulate_block(insns: &[Instruction], blk: &BasicBlock) -> SimResult {
     let mut stack: Vec<Val> = Vec::new();
     let mut mem: BTreeMap<u64, Val> = BTreeMap::new();
     let mut ops = Vec::new();
-    let mut eq_operands = Vec::new();
+    let mut branch_conditions = Vec::new();
+    let mut has_time_math = false;
 
     for insn in &insns[blk.insn_start..blk.insn_end] {
         let pc = insn.pc;
@@ -212,16 +281,77 @@ fn simulate_block(insns: &[Instruction], blk: &BasicBlock) -> SimResult {
                 stack.push(Val::Caller);
             }
             0x42 => {
-                stack.push(Val::Timestamp);
+                stack.push(Val::Time(TimeKind::Timestamp));
             }
             0x43 => {
-                stack.push(Val::BlockNumber);
+                stack.push(Val::Time(TimeKind::BlockNumber));
+            }
+            0x15 => {
+                let a = pop_val(&mut stack);
+                stack.push(Val::IsZero(Box::new(a)));
             }
             0x14 => {
                 let a = pop_val(&mut stack);
                 let b = pop_val(&mut stack);
-                eq_operands.push((pc, a, b));
-                stack.push(Val::Unknown);
+                if let Some(kind) = time_kind_of(&a).or_else(|| time_kind_of(&b)) {
+                    stack.push(Val::TimeCmp(kind));
+                } else {
+                    stack.push(Val::Eq(Box::new(a), Box::new(b)));
+                }
+            }
+            0x10..=0x13 => {
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                if let Some(kind) = time_kind_of(&a).or_else(|| time_kind_of(&b)) {
+                    stack.push(Val::TimeCmp(kind));
+                } else {
+                    stack.push(Val::Unknown);
+                }
+            }
+            0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x0a => {
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                if let Some(kind) = time_kind_of(&a).or_else(|| time_kind_of(&b)) {
+                    has_time_math = true;
+                    stack.push(Val::TimeExpr(kind));
+                } else {
+                    stack.push(Val::Unknown);
+                }
+            }
+            0x1b..=0x1d => {
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                if let Some(kind) = time_kind_of(&a).or_else(|| time_kind_of(&b)) {
+                    has_time_math = true;
+                    stack.push(Val::TimeExpr(kind));
+                } else {
+                    stack.push(Val::Unknown);
+                }
+            }
+            0x16 => {
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                let base = if maskable_source(&a) {
+                    Some(a)
+                } else if maskable_source(&b) {
+                    Some(b)
+                } else {
+                    None
+                };
+                stack.push(match base {
+                    Some(v) => Val::Masked(Box::new(v)),
+                    None => Val::Unknown,
+                });
+            }
+            0x17 | 0x18 => {
+                let a = pop_val(&mut stack);
+                let b = pop_val(&mut stack);
+                if let Some(kind) = time_kind_of(&a).or_else(|| time_kind_of(&b)) {
+                    has_time_math = true;
+                    stack.push(Val::TimeExpr(kind));
+                } else {
+                    stack.push(Val::Unknown);
+                }
             }
             0x51 => {
                 let off = pop_val(&mut stack);
@@ -257,10 +387,6 @@ fn simulate_block(insns: &[Instruction], blk: &BasicBlock) -> SimResult {
             0x54 => {
                 let slot_val = pop_val(&mut stack);
                 let slot = slot_from_val(&slot_val);
-                ops.push(Op::Sload {
-                    pc,
-                    slot: slot.clone(),
-                });
                 stack.push(Val::Sload(slot));
             }
             0x55 => {
@@ -268,6 +394,25 @@ fn simulate_block(insns: &[Instruction], blk: &BasicBlock) -> SimResult {
                 let _value_val = pop_val(&mut stack);
                 let slot = slot_from_val(&slot_val);
                 ops.push(Op::Sstore { pc, slot });
+            }
+            0x5c => {
+                let slot_val = pop_val(&mut stack);
+                let slot = transient_slot_from_val(&slot_val);
+                stack.push(Val::Tload(slot));
+            }
+            0x5d => {
+                let slot_val = pop_val(&mut stack);
+                let _value_val = pop_val(&mut stack);
+                let slot = transient_slot_from_val(&slot_val);
+                ops.push(Op::Tstore { pc, slot });
+            }
+            0x57 => {
+                let _dest = pop_val(&mut stack);
+                let cond = pop_val(&mut stack);
+                branch_conditions.push((pc, cond));
+            }
+            0x56 => {
+                let _dest = pop_val(&mut stack);
             }
             0xf1 | 0xf2 => {
                 for _ in 0..7 {
@@ -293,30 +438,148 @@ fn simulate_block(insns: &[Instruction], blk: &BasicBlock) -> SimResult {
         }
     }
 
-    SimResult { ops, eq_operands }
+    SimResult {
+        ops,
+        branch_conditions,
+        has_time_math,
+    }
 }
 
-fn block_branch_leads_to_revert(cfg: &ControlFlowGraph, blk: &BasicBlock) -> bool {
-    blk.edges.iter().any(|edge| {
+fn edge_kind_reaches_revert(cfg: &ControlFlowGraph, blk: &BasicBlock, kind: EdgeKind) -> bool {
+    blk.edges.iter().filter(|e| e.kind == kind).any(|edge| {
         cfg.blocks.get(&edge.target_pc).is_some_and(|target| {
             target.ends_with_revert
-                || target.edges.iter().any(|next| {
-                    cfg.blocks
-                        .get(&next.target_pc)
-                        .is_some_and(|t| t.ends_with_revert)
-                })
+                || (target.edges.len() == 1
+                    && target.edges.iter().all(|next| {
+                        cfg.blocks
+                            .get(&next.target_pc)
+                            .is_some_and(|t| t.ends_with_revert)
+                    }))
         })
     })
+}
+
+fn block_revert_direction(cfg: &ControlFlowGraph, blk: &BasicBlock) -> Option<bool> {
+    let true_reverts = edge_kind_reaches_revert(cfg, blk, EdgeKind::ConditionalJumpTrue);
+    let false_reverts = edge_kind_reaches_revert(cfg, blk, EdgeKind::ConditionalJumpFalse);
+    match (true_reverts, false_reverts) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn peel_condition(v: &Val) -> (usize, &Val) {
+    let mut parity = 0usize;
+    let mut cur = v;
+    loop {
+        match cur {
+            Val::IsZero(inner) => {
+                parity ^= 1;
+                cur = inner;
+            }
+            Val::Masked(inner) => {
+                cur = inner;
+            }
+            _ => break,
+        }
+    }
+    (parity, cur)
+}
+
+fn positive_guard_slot(cond: &Val) -> Option<SlotId> {
+    let (parity, base) = peel_condition(cond);
+    if let Some(slot) = direct_slot(base) {
+        if parity == 0 {
+            return Some(slot);
+        }
+        return None;
+    }
+    if parity == 1
+        && let Val::Eq(a, b) = base
+    {
+        if let Some(slot) = direct_slot(a.as_ref())
+            && matches!(b.as_ref(), Val::ConstU64(0))
+        {
+            return Some(slot);
+        }
+        if let Some(slot) = direct_slot(b.as_ref())
+            && matches!(a.as_ref(), Val::ConstU64(0))
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+fn collect_condition_slots(v: &Val, out: &mut BTreeSet<SlotId>) {
+    match v {
+        Val::Sload(slot) | Val::Tload(slot) => {
+            out.insert(slot.clone());
+        }
+        Val::IsZero(inner) | Val::Masked(inner) => collect_condition_slots(inner, out),
+        Val::Eq(a, b) => {
+            collect_condition_slots(a, out);
+            collect_condition_slots(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn caller_guard_info(cond: &Val) -> Option<Option<SlotId>> {
+    let (parity, base) = peel_condition(cond);
+    if parity != 1 {
+        return None;
+    }
+    let Val::Eq(a, b) = base else {
+        return None;
+    };
+    let a_caller = matches!(a.as_ref(), Val::Caller);
+    let b_caller = matches!(b.as_ref(), Val::Caller);
+    if !a_caller && !b_caller {
+        return None;
+    }
+    let other = if a_caller { b.as_ref() } else { a.as_ref() };
+    let slot = match other {
+        Val::Sload(slot) | Val::Tload(slot) => Some(slot.clone()),
+        _ => None,
+    };
+    Some(slot)
+}
+
+fn root_check_info(cond: &Val) -> Option<Option<SlotId>> {
+    let (parity, base) = peel_condition(cond);
+    if parity != 1 {
+        return None;
+    }
+    let Val::Eq(a, b) = base else {
+        return None;
+    };
+    let a = a.as_ref();
+    let b = b.as_ref();
+    let other = if contains_keccak(a) {
+        b
+    } else if contains_keccak(b) {
+        a
+    } else {
+        return None;
+    };
+    match other {
+        Val::ConstWord | Val::ConstU64(_) => Some(None),
+        Val::Sload(slot) | Val::Tload(slot) => Some(Some(slot.clone())),
+        _ => None,
+    }
 }
 
 struct BlockFacts {
     start_pc: usize,
     ops: Vec<Op>,
     has_timestamp: bool,
-    has_block_number: bool,
     has_calldata: bool,
     has_time_math: bool,
+    has_time_guard: bool,
     guarded_sloads: Vec<(usize, SlotId)>,
+    guard_loaded_slots: Vec<(usize, SlotId)>,
     root_check: bool,
     root_slots: Vec<SlotId>,
     caller_guard: bool,
@@ -327,57 +590,52 @@ fn analyze_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBlock
     let sim = simulate_block(insns, blk);
     let slice = &insns[blk.insn_start..blk.insn_end];
     let has_timestamp = slice.iter().any(|i| i.opcode.byte == 0x42);
-    let has_block_number = slice.iter().any(|i| i.opcode.byte == 0x43);
     let has_calldata = slice.iter().any(|i| matches!(i.opcode.byte, 0x35 | 0x36));
-    let has_time_math = slice
-        .iter()
-        .any(|i| matches!(i.opcode.byte, 0x03 | 0x10 | 0x11 | 0x12 | 0x13));
-    let ends_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
-    let guard_branch = ends_jumpi && block_branch_leads_to_revert(cfg, blk);
-    let has_caller = slice.iter().any(|i| i.opcode.byte == 0x33);
-    let has_caller_compare = slice
-        .iter()
-        .any(|i| matches!(i.opcode.byte, 0x14 | 0x03 | 0x18));
-    let caller_guard = guard_branch && has_caller && has_caller_compare;
+    let has_time_math = sim.has_time_math;
 
     let mut guarded_sloads = Vec::new();
-    if guard_branch {
-        for op in &sim.ops {
-            if let Op::Sload { pc, slot } = op {
-                guarded_sloads.push((*pc, slot.clone()));
-            }
-        }
-    }
-
-    let mut caller_guard_slots = Vec::new();
-    if caller_guard {
-        for (_, slot) in &guarded_sloads {
-            caller_guard_slots.push(slot.clone());
-        }
-    }
-
+    let mut guard_loaded_slots = Vec::new();
     let mut root_check = false;
     let mut root_slots = Vec::new();
-    if guard_branch && !caller_guard {
-        for (_, a, b) in &sim.eq_operands {
-            let a_word = matches!(a, Val::ConstWord);
-            let b_word = matches!(b, Val::ConstWord);
-            if a_word || b_word {
-                root_check = true;
-                continue;
+    let mut caller_guard = false;
+    let mut caller_guard_slots = Vec::new();
+    let mut has_time_guard = false;
+
+    let ends_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
+    if ends_jumpi
+        && let Some(last_pc) = slice.last().map(|i| i.pc)
+        && let Some((_, cond)) = sim
+            .branch_conditions
+            .iter()
+            .rev()
+            .find(|(pc, _)| *pc == last_pc)
+        && let Some(revert_on_true) = block_revert_direction(cfg, blk)
+    {
+        let revert_cond = if revert_on_true {
+            cond.clone()
+        } else {
+            Val::IsZero(Box::new(cond.clone()))
+        };
+        let mut slots = BTreeSet::new();
+        collect_condition_slots(&revert_cond, &mut slots);
+        for slot in slots {
+            guard_loaded_slots.push((last_pc, slot));
+        }
+        if contains_time_cmp(&revert_cond) {
+            has_time_guard = true;
+        }
+        if let Some(slot) = positive_guard_slot(&revert_cond) {
+            guarded_sloads.push((last_pc, slot));
+        }
+        if let Some(slot_opt) = caller_guard_info(&revert_cond) {
+            caller_guard = true;
+            if let Some(slot) = slot_opt {
+                caller_guard_slots.push(slot);
             }
-            let a_sload = matches!(a, Val::Sload(_));
-            let b_sload = matches!(b, Val::Sload(_));
-            let a_small = matches!(a, Val::ConstU64(_));
-            let b_small = matches!(b, Val::ConstU64(_));
-            if (a_sload && !b_small) || (b_sload && !a_small) {
-                root_check = true;
-                if let Val::Sload(slot) = a {
-                    root_slots.push(slot.clone());
-                }
-                if let Val::Sload(slot) = b {
-                    root_slots.push(slot.clone());
-                }
+        } else if let Some(slot_opt) = root_check_info(&revert_cond) {
+            root_check = true;
+            if let Some(slot) = slot_opt {
+                root_slots.push(slot);
             }
         }
     }
@@ -386,10 +644,11 @@ fn analyze_block(insns: &[Instruction], cfg: &ControlFlowGraph, blk: &BasicBlock
         start_pc: blk.start_pc,
         ops: sim.ops,
         has_timestamp,
-        has_block_number,
         has_calldata,
         has_time_math,
+        has_time_guard,
         guarded_sloads,
+        guard_loaded_slots,
         root_check,
         root_slots,
         caller_guard,
@@ -408,10 +667,11 @@ struct FunctionFacts {
     caller_guard_pc: Option<usize>,
     calls: Vec<usize>,
     sstores: Vec<SstoreInfo>,
+    block_ops: BTreeMap<usize, Vec<Op>>,
     lock_slots: BTreeSet<SlotId>,
     has_timestamp: bool,
-    has_block_number: bool,
     has_time_math: bool,
+    has_time_guard: bool,
     has_call: bool,
 }
 
@@ -489,11 +749,12 @@ fn analyze_function(
     let mut root_check = false;
     let mut root_slots = BTreeSet::new();
     let mut guarded_sload_slots = Vec::new();
+    let mut guard_loaded_slots = Vec::new();
     let mut owner_slots = BTreeSet::new();
     let mut caller_guard_pc: Option<usize> = None;
     let mut has_timestamp = false;
-    let mut has_block_number = false;
     let mut has_time_math = false;
+    let mut has_time_guard = false;
 
     for facts in facts_by_pc.values() {
         root_check |= facts.root_check;
@@ -501,6 +762,7 @@ fn analyze_function(
             root_slots.insert(slot.clone());
         }
         guarded_sload_slots.extend(facts.guarded_sloads.iter().cloned());
+        guard_loaded_slots.extend(facts.guard_loaded_slots.iter().cloned());
         if facts.caller_guard {
             caller_guard_pc = Some(match caller_guard_pc {
                 Some(pc) => pc.min(facts.start_pc),
@@ -511,9 +773,14 @@ fn analyze_function(
             }
         }
         has_timestamp |= facts.has_timestamp;
-        has_block_number |= facts.has_block_number;
         has_time_math |= facts.has_time_math;
+        has_time_guard |= facts.has_time_guard;
     }
+
+    let block_ops: BTreeMap<usize, Vec<Op>> = facts_by_pc
+        .iter()
+        .map(|(&pc, facts)| (pc, facts.ops.clone()))
+        .collect();
 
     let calls: Vec<usize> = ops
         .iter()
@@ -536,15 +803,33 @@ fn analyze_function(
         })
         .collect();
 
+    let tstores: Vec<SstoreInfo> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Tstore { pc, slot } => Some(SstoreInfo {
+                pc: *pc,
+                slot: slot.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+
     let mut lock_slots = BTreeSet::new();
     if let (Some(&first_call), Some(&last_call)) = (calls_sorted.first(), calls_sorted.last()) {
-        let guard_slots: BTreeSet<SlotId> = guarded_sload_slots
+        let guard_slots: BTreeSet<SlotId> = guard_loaded_slots
             .iter()
             .map(|(_, slot)| slot.clone())
+            .filter(|slot| *slot != SlotId::Dynamic)
             .collect();
         for slot in guard_slots {
-            let has_before = sstores.iter().any(|s| s.slot == slot && s.pc < first_call);
-            let has_after = sstores.iter().any(|s| s.slot == slot && s.pc > last_call);
+            let has_before = sstores
+                .iter()
+                .chain(tstores.iter())
+                .any(|s| s.slot == slot && s.pc < first_call);
+            let has_after = sstores
+                .iter()
+                .chain(tstores.iter())
+                .any(|s| s.slot == slot && s.pc > last_call);
             if has_before && has_after {
                 lock_slots.insert(slot);
             }
@@ -563,12 +848,74 @@ fn analyze_function(
         caller_guard_pc,
         calls: calls_sorted,
         sstores,
+        block_ops,
         lock_slots,
         has_timestamp,
-        has_block_number,
         has_time_math,
+        has_time_guard,
         has_call,
     }
+}
+
+fn post_call_sstore_pc(
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+    block_ops: &BTreeMap<usize, Vec<Op>>,
+    call_pc: usize,
+    lock_slots: &BTreeSet<SlotId>,
+) -> Option<usize> {
+    let (&call_block_pc, call_block_ops) = block_ops.iter().find(|(_, ops)| {
+        ops.iter()
+            .any(|op| matches!(op, Op::Call { pc } if *pc == call_pc))
+    })?;
+
+    let mut best: Option<usize> = None;
+    for op in call_block_ops {
+        if let Op::Sstore { pc, slot } = op
+            && *pc > call_pc
+            && !lock_slots.contains(slot)
+        {
+            best = Some(match best {
+                Some(existing) => existing.min(*pc),
+                None => *pc,
+            });
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut stack = Vec::new();
+    if let Some(blk) = cfg.blocks.get(&call_block_pc) {
+        for edge in &blk.edges {
+            if reachable.contains(&edge.target_pc) {
+                stack.push(edge.target_pc);
+            }
+        }
+    }
+    while let Some(bpc) = stack.pop() {
+        if !seen.insert(bpc) || seen.len() > 512 {
+            continue;
+        }
+        if let Some(ops) = block_ops.get(&bpc) {
+            for op in ops {
+                if let Op::Sstore { pc, slot } = op
+                    && !lock_slots.contains(slot)
+                {
+                    best = Some(match best {
+                        Some(existing) => existing.min(*pc),
+                        None => *pc,
+                    });
+                }
+            }
+        }
+        if let Some(blk) = cfg.blocks.get(&bpc) {
+            for edge in &blk.edges {
+                if reachable.contains(&edge.target_pc) {
+                    stack.push(edge.target_pc);
+                }
+            }
+        }
+    }
+    best
 }
 
 fn is_staking_selector(selector: &str) -> bool {
@@ -657,7 +1004,7 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
         for func in &claim_funcs {
             let locked = !func.lock_slots.is_empty();
             merkle.reentrancy_locked |= locked;
-            let (Some(&first_call), Some(&last_call)) = (func.calls.first(), func.calls.last())
+            let (Some(&first_call), Some(_last_call)) = (func.calls.first(), func.calls.last())
             else {
                 continue;
             };
@@ -691,7 +1038,7 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
                     if ss.pc < first_call && ss.pc > *guard_pc {
                         set_before = true;
                     }
-                    if ss.pc > first_call && ss.pc > last_call.min(first_call) {
+                    if ss.pc > first_call {
                         set_after = Some(match set_after {
                             Some(existing) => existing.min(ss.pc),
                             None => ss.pc,
@@ -702,10 +1049,12 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
             merkle.claim_state_before_call |= set_before;
             merkle.claim_state_after_call |= set_after.is_some();
 
+            let func_status;
             if !checked_before.is_empty() && set_before {
                 // Claim state is checked and marked before the outbound transfer.
+                func_status = DoubleClaimStatus::Safe;
             } else if !checked_before.is_empty() && set_after.is_some() {
-                status = DoubleClaimStatus::AfterTransfer;
+                func_status = DoubleClaimStatus::AfterTransfer;
                 if !locked {
                     findings.push(Finding {
                         severity: Severity::High,
@@ -718,7 +1067,7 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
                     });
                 }
             } else {
-                status = DoubleClaimStatus::MissingGuard;
+                func_status = DoubleClaimStatus::MissingGuard;
                 findings.push(Finding {
                     severity: Severity::Critical,
                     code: "MissingDoubleClaimGuard".to_string(),
@@ -728,6 +1077,15 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
                     ),
                     pc: Some(first_call),
                 });
+            }
+            let rank = |s: DoubleClaimStatus| match s {
+                DoubleClaimStatus::NotApplicable => 0u8,
+                DoubleClaimStatus::Safe => 1,
+                DoubleClaimStatus::AfterTransfer => 2,
+                DoubleClaimStatus::MissingGuard => 3,
+            };
+            if rank(func_status) > rank(status) {
+                status = func_status;
             }
         }
         merkle.double_claim_status = status;
@@ -774,16 +1132,26 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
             }
             staking.timestamp_accrual |= func.has_timestamp;
             staking.reentrancy_lock |= !func.lock_slots.is_empty();
-            if let Some(&first_call) = func.calls.first() {
+            if !func.calls.is_empty() {
                 saw_call = true;
                 if func.lock_slots.is_empty() {
-                    let mut after_sstores: Vec<&SstoreInfo> = func
-                        .sstores
-                        .iter()
-                        .filter(|ss| ss.pc > first_call && !func.lock_slots.contains(&ss.slot))
-                        .collect();
-                    after_sstores.sort_by_key(|ss| ss.pc);
-                    if let Some(ss) = after_sstores.first() {
+                    let reachable = cfg.reachable_from(func.entry_pc, 4096);
+                    let mut risk_pc: Option<usize> = None;
+                    for &call_pc in &func.calls {
+                        if let Some(pc) = post_call_sstore_pc(
+                            &cfg,
+                            &reachable,
+                            &func.block_ops,
+                            call_pc,
+                            &func.lock_slots,
+                        ) {
+                            risk_pc = Some(match risk_pc {
+                                Some(existing) => existing.min(pc),
+                                None => pc,
+                            });
+                        }
+                    }
+                    if let Some(pc) = risk_pc {
                         all_cei = false;
                         findings.push(Finding {
                             severity: Severity::High,
@@ -792,7 +1160,7 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
                                 "staking function {} writes reward/balance storage after outbound CALL without reentrancy lock",
                                 func.selector
                             ),
-                            pc: Some(ss.pc),
+                            pc: Some(pc),
                         });
                     }
                 }
@@ -812,19 +1180,19 @@ pub fn analyze_security(raw_bytecode: &[u8]) -> SecurityReport {
         if !release_funcs.is_empty() {
             vesting.release_time_check = release_funcs
                 .iter()
-                .all(|f| f.has_timestamp || f.has_block_number);
+                .all(|f| f.has_time_math || f.has_time_guard);
             vesting.cliff_or_linear_check = release_funcs
                 .iter()
-                .any(|f| (f.has_timestamp || f.has_block_number) && f.has_time_math);
+                .any(|f| f.has_time_math || f.has_time_guard);
         }
         for func in release_funcs {
-            let time_read = func.has_timestamp || func.has_block_number;
-            if func.has_call && !time_read {
+            let time_checked = func.has_time_math || func.has_time_guard;
+            if func.has_call && !time_checked {
                 findings.push(Finding {
                     severity: Severity::High,
                     code: "MissingVestingTimeCheck".to_string(),
                     message: format!(
-                        "vesting function {} transfers tokens without reading TIMESTAMP or NUMBER",
+                        "vesting function {} transfers tokens without a TIMESTAMP/NUMBER cliff or vesting-time check",
                         func.selector
                     ),
                     pc: func.calls.first().copied(),
@@ -1038,6 +1406,14 @@ fn emit_claim_function(
     asm.op(0x00); // STOP
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetterMode {
+    None,
+    OwnerGuarded,
+    Unprotected,
+    InvertedOwner,
+}
+
 fn build_merkle(
     immutable_root: Option<[u8; 32]>,
     root_slot: Option<u64>,
@@ -1046,11 +1422,34 @@ fn build_merkle(
     mark_after_call: bool,
     setter: Option<bool>, // Some(owner_guarded)
 ) -> Vec<u8> {
+    let mode = match setter {
+        None => SetterMode::None,
+        Some(true) => SetterMode::OwnerGuarded,
+        Some(false) => SetterMode::Unprotected,
+    };
+    build_merkle_with_setter(
+        immutable_root,
+        root_slot,
+        guard,
+        mark_before_call,
+        mark_after_call,
+        mode,
+    )
+}
+
+fn build_merkle_with_setter(
+    immutable_root: Option<[u8; 32]>,
+    root_slot: Option<u64>,
+    guard: bool,
+    mark_before_call: bool,
+    mark_after_call: bool,
+    setter: SetterMode,
+) -> Vec<u8> {
     let mut asm = Asm::default();
     let claim_sel = hex_to_selector(SEL_CLAIM);
     let setter_sel = hex_to_selector(SEL_SET_MERKLE_ROOT);
     let mut sels: Vec<([u8; 4], &str)> = vec![(claim_sel, "body_claim")];
-    if setter.is_some() {
+    if setter != SetterMode::None {
         sels.push((setter_sel, "body_set_root"));
     }
     emit_dispatcher(&mut asm, &sels);
@@ -1066,15 +1465,28 @@ fn build_merkle(
         mark_after_call,
     );
 
-    if let Some(owner_guarded) = setter {
+    if setter != SetterMode::None {
         asm.label("body_set_root");
-        if owner_guarded {
-            asm.op(0x33); // CALLER
-            asm.push_u64(0); // owner slot
-            asm.op(0x54); // SLOAD owner
-            asm.op(0x14); // EQ
-            asm.push_label("revert");
-            asm.op(0x57); // revert if not owner
+        match setter {
+            SetterMode::OwnerGuarded => {
+                asm.op(0x33); // CALLER
+                asm.push_u64(0); // owner slot
+                asm.op(0x54); // SLOAD owner
+                asm.op(0x14); // EQ
+                asm.op(0x15); // ISZERO: caller != owner
+                asm.push_label("revert");
+                asm.op(0x57); // revert if not owner
+            }
+            SetterMode::InvertedOwner => {
+                asm.op(0x33); // CALLER
+                asm.push_u64(0); // owner slot
+                asm.op(0x54); // SLOAD owner
+                asm.op(0x14); // EQ
+                // Missing ISZERO: reverts when caller == owner (inverted guard).
+                asm.push_label("revert");
+                asm.op(0x57);
+            }
+            SetterMode::Unprotected | SetterMode::None => {}
         }
         asm.push_u64(4);
         asm.op(0x35); // CALLDATALOAD(4) new root
@@ -1082,6 +1494,101 @@ fn build_merkle(
         asm.op(0x55); // SSTORE(root_slot, new_root)
         asm.op(0x00);
     }
+    asm.finish()
+}
+
+fn emit_packed_slot(asm: &mut Asm, base: u64) {
+    asm.push_u64(4);
+    asm.op(0x35); // CALLDATALOAD(4) index
+    asm.push_u64(8);
+    asm.op(0x1c); // SHR 8 -> wordIndex
+    asm.op(0x5f);
+    asm.op(0x52); // MSTORE(0, wordIndex)
+    asm.push_u64(base);
+    asm.push_u64(0x20);
+    asm.op(0x52); // MSTORE(0x20, base slot)
+    asm.push_u64(0x40);
+    asm.op(0x5f);
+    asm.op(0x20); // KECCAK256(0, 0x40)
+}
+
+fn emit_packed_bitmask(asm: &mut Asm) {
+    asm.push_u64(4);
+    asm.op(0x35); // index
+    asm.push_u64(0xff);
+    asm.op(0x16); // AND 0xff
+    asm.push_u64(1);
+    asm.op(0x1b); // SHL -> 1 << (index & 0xff)
+}
+
+fn emit_packed_bitmap_guard(asm: &mut Asm, base: u64, inverted: bool) {
+    emit_packed_slot(asm, base);
+    asm.op(0x54); // SLOAD(wordIndex slot)
+    emit_packed_bitmask(asm);
+    asm.op(0x16); // AND bitMask
+    if inverted {
+        asm.op(0x15); // ISZERO: inverted polarity, reverts when bit is NOT set
+    }
+    asm.push_label("revert");
+    asm.op(0x57); // JUMPI revert if bit already claimed
+}
+
+fn emit_packed_bitmap_mark(asm: &mut Asm, base: u64) {
+    emit_packed_slot(asm, base);
+    asm.op(0x54); // SLOAD word
+    emit_packed_bitmask(asm);
+    asm.op(0x17); // OR bitMask
+    emit_packed_slot(asm, base);
+    asm.op(0x55); // SSTORE(slot, word | bitMask)
+}
+
+fn build_merkle_packed_bitmap(
+    immutable_root: Option<[u8; 32]>,
+    root_slot: Option<u64>,
+    guard: bool,
+    inverted_guard: bool,
+    mark_before_call: bool,
+    mark_after_call: bool,
+) -> Vec<u8> {
+    let mut asm = Asm::default();
+    let sels = [(hex_to_selector(SEL_CLAIM), "body_claim")];
+    emit_dispatcher(&mut asm, &sels);
+    emit_revert_block(&mut asm);
+
+    asm.label("body_claim");
+    emit_proof_loop(&mut asm, "proof_loop");
+    emit_root_check(&mut asm, immutable_root, root_slot);
+    if guard {
+        emit_packed_bitmap_guard(&mut asm, 2, inverted_guard);
+    }
+    if mark_before_call {
+        emit_packed_bitmap_mark(&mut asm, 2);
+    }
+    emit_call(&mut asm);
+    if mark_after_call {
+        emit_packed_bitmap_mark(&mut asm, 2);
+    }
+    asm.op(0x00);
+    asm.finish()
+}
+
+fn build_merkle_inverted_mapping_guard() -> Vec<u8> {
+    let mut asm = Asm::default();
+    let sels = [(hex_to_selector(SEL_CLAIM), "body_claim")];
+    emit_dispatcher(&mut asm, &sels);
+    emit_revert_block(&mut asm);
+
+    asm.label("body_claim");
+    emit_proof_loop(&mut asm, "proof_loop");
+    emit_root_check(&mut asm, Some([0x44u8; 32]), None);
+    emit_mapping_slot(&mut asm, 3);
+    asm.op(0x54); // SLOAD(claimed[msg.sender])
+    asm.op(0x15); // ISZERO: inverted polarity
+    asm.push_label("revert");
+    asm.op(0x57);
+    emit_mapping_mark(&mut asm, 3);
+    emit_call(&mut asm);
+    asm.op(0x00);
     asm.finish()
 }
 
@@ -1152,23 +1659,162 @@ fn build_staking(locked_get_reward: bool, reward_reset_after_call: bool) -> Vec<
     asm.finish()
 }
 
+fn build_staking_transient_locked_get_reward() -> Vec<u8> {
+    let mut asm = Asm::default();
+    let sels = [
+        (hex_to_selector(SEL_STAKE), "body_stake"),
+        (hex_to_selector(SEL_WITHDRAW), "body_withdraw"),
+        (hex_to_selector(SEL_GET_REWARD), "body_get_reward"),
+        (hex_to_selector(SEL_EXIT), "body_exit"),
+    ];
+    emit_dispatcher(&mut asm, &sels);
+    emit_revert_block(&mut asm);
+
+    asm.label("body_stake");
+    asm.push_u64(0);
+    asm.push_u64(8);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.label("body_withdraw");
+    asm.push_u64(0);
+    asm.push_u64(9);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.label("body_get_reward");
+    asm.op(0x42); // TIMESTAMP
+    asm.push_u64(0);
+    asm.op(0x03); // SUB
+    asm.op(0x50);
+    asm.push_u64(11);
+    asm.op(0x5c); // TLOAD transient lock
+    asm.push_label("revert");
+    asm.op(0x57); // JUMPI if already entered
+    asm.push_u64(1);
+    asm.push_u64(11);
+    asm.op(0x5d); // TSTORE lock = 1 before call
+    emit_call(&mut asm);
+    asm.push_u64(0);
+    asm.push_u64(11);
+    asm.op(0x5d); // TSTORE lock = 0 unlock after call
+    asm.push_u64(0);
+    asm.push_u64(7);
+    asm.op(0x55); // reward reset after call
+    asm.op(0x00);
+
+    asm.label("body_exit");
+    asm.push_u64(0);
+    asm.push_u64(10);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.finish()
+}
+
+fn build_staking_cross_block_reward_reset() -> Vec<u8> {
+    let mut asm = Asm::default();
+    let sels = [
+        (hex_to_selector(SEL_STAKE), "body_stake"),
+        (hex_to_selector(SEL_WITHDRAW), "body_withdraw"),
+        (hex_to_selector(SEL_GET_REWARD), "body_get_reward"),
+        (hex_to_selector(SEL_EXIT), "body_exit"),
+    ];
+    emit_dispatcher(&mut asm, &sels);
+    emit_revert_block(&mut asm);
+
+    asm.label("body_stake");
+    asm.push_u64(0);
+    asm.push_u64(8);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.label("body_withdraw");
+    asm.push_u64(0);
+    asm.push_u64(9);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.label("body_get_reward");
+    asm.op(0x42); // TIMESTAMP
+    asm.push_u64(0);
+    asm.op(0x03); // SUB
+    asm.op(0x50);
+    emit_call(&mut asm);
+    asm.label("after_call");
+    asm.push_u64(0);
+    asm.push_u64(7);
+    asm.op(0x55); // reward reset after CALL in a separate basic block
+    asm.op(0x00);
+
+    asm.label("body_exit");
+    asm.push_u64(0);
+    asm.push_u64(10);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.finish()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VestingTimeMode {
+    None,
+    Timestamp,
+    BlockNumber,
+    EventOnlyTimestamp,
+}
+
 fn build_vesting(release_selector: &str, time_check: bool) -> Vec<u8> {
+    build_vesting_with(
+        release_selector,
+        if time_check {
+            VestingTimeMode::Timestamp
+        } else {
+            VestingTimeMode::None
+        },
+    )
+}
+
+fn build_vesting_with(release_selector: &str, mode: VestingTimeMode) -> Vec<u8> {
     let mut asm = Asm::default();
     let sels = [(hex_to_selector(release_selector), "body_release")];
     emit_dispatcher(&mut asm, &sels);
     emit_revert_block(&mut asm);
 
     asm.label("body_release");
-    if time_check {
-        asm.op(0x42); // TIMESTAMP
-        asm.push_u64(1000); // cliff
-        asm.op(0x10); // LT
-        asm.push_label("revert");
-        asm.op(0x57); // JUMPI before cliff
-        asm.op(0x42); // TIMESTAMP
-        asm.push_u64(100); // start
-        asm.op(0x03); // SUB
-        asm.op(0x50);
+    match mode {
+        VestingTimeMode::None => {}
+        VestingTimeMode::Timestamp | VestingTimeMode::BlockNumber => {
+            let opcode = if mode == VestingTimeMode::Timestamp {
+                0x42
+            } else {
+                0x43
+            };
+            asm.op(opcode); // TIMESTAMP or NUMBER
+            asm.push_u64(1000); // cliff
+            asm.op(0x10); // LT
+            asm.push_label("revert");
+            asm.op(0x57); // JUMPI before cliff
+            asm.op(opcode);
+            asm.push_u64(100); // start
+            asm.op(0x03); // SUB
+            asm.op(0x50);
+        }
+        VestingTimeMode::EventOnlyTimestamp => {
+            asm.op(0x42); // TIMESTAMP
+            asm.push_u64(0);
+            asm.op(0x52); // MSTORE(0, timestamp)
+            asm.push_u64(0x20);
+            asm.push_u64(0);
+            asm.push_u64(0);
+            asm.op(0xa1); // LOG1: timestamp only emitted in an event
+        }
     }
     emit_call(&mut asm);
     asm.op(0x00);
@@ -1215,6 +1861,52 @@ fn build_plain_erc20() -> Vec<u8> {
     asm.finish()
 }
 
+fn build_plain_erc721() -> Vec<u8> {
+    let mut asm = Asm::default();
+    let sels = [
+        (hex_to_selector("0x6352211e"), "body_owner_of"),
+        (hex_to_selector("0x70a08231"), "body_balance_of"),
+        (hex_to_selector("0x081812fc"), "body_get_approved"),
+        (hex_to_selector("0x23b872dd"), "body_transfer_from"),
+        (hex_to_selector("0x42842e0e"), "body_safe_transfer_from"),
+    ];
+    emit_dispatcher(&mut asm, &sels);
+    emit_revert_block(&mut asm);
+
+    asm.label("body_owner_of");
+    asm.push_u64(0);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    asm.label("body_balance_of");
+    asm.push_u64(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    asm.label("body_get_approved");
+    asm.push_u64(2);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+
+    asm.label("body_transfer_from");
+    asm.push_u64(0);
+    asm.push_u64(3);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("body_safe_transfer_from");
+    asm.push_u64(0);
+    asm.push_u64(3);
+    asm.op(0x55);
+    emit_call(&mut asm);
+    asm.op(0x00);
+
+    asm.finish()
+}
+
 fn hex_to_selector(hex_selector: &str) -> [u8; 4] {
     let bytes = evm_re::decode_hex_bytecode(hex_selector).expect("valid selector hex");
     assert_eq!(bytes.len(), 4);
@@ -1239,6 +1931,14 @@ fn selector_hex(signature: &str) -> String {
 
 #[test]
 fn selectors_match_keccak256() {
+    assert_eq!(SEL_CLAIM, "0x2e7ba6ef");
+    assert_eq!(SEL_SET_MERKLE_ROOT, "0x7cb64759");
+    assert_eq!(SEL_STAKE, "0xa694fc3a");
+    assert_eq!(SEL_WITHDRAW, "0x2e1a7d4d");
+    assert_eq!(SEL_GET_REWARD, "0x3d18b912");
+    assert_eq!(SEL_EXIT, "0xe9fad8ee");
+    assert_eq!(SEL_RELEASE_ADDRESS, "0x19165587");
+    assert_eq!(SEL_RELEASE, "0x86d1a69f");
     assert_eq!(
         selector_hex("claim(uint256,address,uint256,bytes32[])"),
         SEL_CLAIM
@@ -1407,6 +2107,17 @@ fn plain_erc20_is_other_with_no_findings() {
 }
 
 #[test]
+fn plain_erc721_is_other_with_no_findings() {
+    let code = build_plain_erc721();
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::Other);
+    assert!(report.selectors.iter().any(|s| s == "0x6352211e"));
+    assert!(report.selectors.iter().any(|s| s == "0x42842e0e"));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
 fn data_section_bytes_do_not_false_positive() {
     let mut code = build_plain_erc20();
     let fake_merkle = build_merkle(Some([0x99u8; 32]), None, false, false, false, None);
@@ -1501,4 +2212,164 @@ fn findings_are_severity_ranked_and_report_is_deterministic() {
     let json = first.to_json();
     let decoded: SecurityReport = serde_json::from_str(&json).expect("round-trip JSON");
     assert_eq!(decoded, first);
+}
+
+#[test]
+fn merkle_packed_bitmap_double_claim_is_safe() {
+    let code = build_merkle_packed_bitmap(Some([0x55u8; 32]), None, true, false, true, false);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert_eq!(report.merkle.proof_loops, 1);
+    assert!(report.merkle.root_check);
+    assert_eq!(report.merkle.double_claim_status, DoubleClaimStatus::Safe);
+    assert!(report.merkle.claim_state_before_call);
+    assert!(!report.merkle.claim_state_after_call);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn merkle_packed_bitmap_inverted_guard_is_missing() {
+    let code = build_merkle_packed_bitmap(Some([0x56u8; 32]), None, true, true, true, false);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert_eq!(
+        report.merkle.double_claim_status,
+        DoubleClaimStatus::MissingGuard
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Critical && f.code == "MissingDoubleClaimGuard")
+    );
+}
+
+#[test]
+fn merkle_guard_without_sstore_is_missing_guard() {
+    let code = build_merkle(Some([0x57u8; 32]), None, true, false, false, None);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert_eq!(
+        report.merkle.double_claim_status,
+        DoubleClaimStatus::MissingGuard
+    );
+    assert!(!report.merkle.claim_state_before_call);
+    assert!(!report.merkle.claim_state_after_call);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+    assert_eq!(report.findings[0].code, "MissingDoubleClaimGuard");
+}
+
+#[test]
+fn merkle_sstore_without_guard_is_missing_guard() {
+    let code = build_merkle(Some([0x58u8; 32]), None, false, true, false, None);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert_eq!(
+        report.merkle.double_claim_status,
+        DoubleClaimStatus::MissingGuard
+    );
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+    assert_eq!(report.findings[0].code, "MissingDoubleClaimGuard");
+}
+
+#[test]
+fn merkle_inverted_mapping_guard_is_missing_guard() {
+    let code = build_merkle_inverted_mapping_guard();
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert_eq!(
+        report.merkle.double_claim_status,
+        DoubleClaimStatus::MissingGuard
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Critical && f.code == "MissingDoubleClaimGuard")
+    );
+}
+
+#[test]
+fn merkle_inverted_set_merkle_root_guard_is_critical() {
+    let code =
+        build_merkle_with_setter(None, Some(5), true, true, false, SetterMode::InvertedOwner);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::MerkleDistributor);
+    assert!(report.merkle.root_check);
+    assert_eq!(report.merkle.root_slot, Some(5));
+    assert!(report.merkle.mutable_root_setter);
+    assert_eq!(report.merkle.double_claim_status, DoubleClaimStatus::Safe);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Critical && f.code == "UnprotectedSetMerkleRoot")
+    );
+}
+
+#[test]
+fn staking_transient_locked_get_reward_not_flagged() {
+    let code = build_staking_transient_locked_get_reward();
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::StakingRewards);
+    assert!(report.staking.reentrancy_lock);
+    assert!(report.staking.reward_cei);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn staking_cross_block_reward_reset_is_high() {
+    let code = build_staking_cross_block_reward_reset();
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::StakingRewards);
+    assert!(!report.staking.reward_cei);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].severity, Severity::High);
+    assert_eq!(report.findings[0].code, "RewardReentrancyRisk");
+}
+
+#[test]
+fn vesting_event_only_timestamp_is_missing_time_check() {
+    let code = build_vesting_with(SEL_RELEASE_ADDRESS, VestingTimeMode::EventOnlyTimestamp);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::TokenVesting);
+    assert!(!report.vesting.release_time_check);
+    assert!(!report.vesting.cliff_or_linear_check);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].severity, Severity::High);
+    assert_eq!(report.findings[0].code, "MissingVestingTimeCheck");
+}
+
+#[test]
+fn vesting_block_number_check_is_safe() {
+    let code = build_vesting_with(SEL_RELEASE, VestingTimeMode::BlockNumber);
+    let report = analyze_security(&code);
+
+    assert_eq!(report.protocol, ProtocolKind::TokenVesting);
+    assert!(report.vesting.release_time_check);
+    assert!(report.vesting.cliff_or_linear_check);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {:?}",
+        report.findings
+    );
 }
