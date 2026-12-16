@@ -47,8 +47,8 @@ impl DependencyRole {
 
     fn priority(self) -> u8 {
         match self {
-            Self::DelegateImplementation => 6,
-            Self::LinkedLibrary => 5,
+            Self::LinkedLibrary => 6,
+            Self::DelegateImplementation => 5,
             Self::Oracle => 4,
             Self::TokenOrPool => 3,
             Self::AdminOrRecipient => 2,
@@ -302,10 +302,11 @@ pub fn build_dependency_graph(corpus: &BTreeMap<String, Vec<u8>>) -> DependencyG
 // ---------------------------------------------------------------------------
 
 const MAX_CYCLES: usize = 1024;
+const MAX_CYCLE_STEPS: usize = 500_000;
 
 struct GuardScan {
     public: Option<LibrarySelfGuard>,
-    address_bytes: Option<[u8; 20]>,
+    addresses: BTreeSet<[u8; 20]>,
     push_pcs: BTreeSet<usize>,
 }
 
@@ -351,8 +352,7 @@ fn analyze_internal(raw_bytecode: &[u8]) -> LibraryLinkAnalysis {
         })
         .collect();
 
-    let dependencies =
-        aggregate_dependencies(&mut tracker.candidates, guard_scan.address_bytes.as_ref());
+    let dependencies = aggregate_dependencies(&mut tracker.candidates, &guard_scan.addresses);
 
     LibraryLinkAnalysis {
         self_guard: guard_scan.public,
@@ -402,44 +402,49 @@ fn compute_reachable_insns(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec
 fn detect_self_guards(insns: &[Instruction], reachable: &[bool], code_len: usize) -> GuardScan {
     let mut scan = GuardScan {
         public: None,
-        address_bytes: None,
+        addresses: BTreeSet::new(),
         push_pcs: BTreeSet::new(),
     };
     if insns.len() < 3 {
         return scan;
     }
 
-    for i in 0..insns.len() - 2 {
-        let first = &insns[i];
-        if first.opcode.byte != 0x73 || first.immediate.len() != 20 || first.pc + 21 > code_len {
-            continue;
-        }
-        if !reachable[i] || !reachable[i + 1] || !reachable[i + 2] {
-            continue;
-        }
-        if insns[i + 1].opcode.byte != 0x30 || insns[i + 2].opcode.byte != 0x14 {
-            continue;
-        }
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&first.immediate);
+    let record = |guard_idx: usize, push_idx: usize, scan: &mut GuardScan| {
+        let Some(address) = address_from_push(&insns[push_idx], code_len) else {
+            return;
+        };
         if is_zero_address(&address)
             || is_all_ones_address(&address)
             || is_precompile_address(&address)
             || is_burn_address(&address)
         {
-            continue;
+            return;
         }
-        let has_iszero = insns
-            .get(i + 3)
-            .is_some_and(|next| next.opcode.byte == 0x15 && reachable.get(i + 3) == Some(&true));
-        scan.push_pcs.insert(first.pc);
+        let has_iszero = insns.get(guard_idx + 3).is_some_and(|next| {
+            next.opcode.byte == 0x15 && reachable.get(guard_idx + 3) == Some(&true)
+        });
+        scan.push_pcs.insert(insns[push_idx].pc);
+        scan.addresses.insert(address);
         if scan.public.is_none() {
             scan.public = Some(LibrarySelfGuard {
                 address: format_address(&address),
-                pc: first.pc,
+                pc: insns[push_idx].pc,
                 has_iszero,
             });
-            scan.address_bytes = Some(address);
+        }
+    };
+
+    for i in 0..insns.len() - 2 {
+        if !reachable[i] || !reachable[i + 1] || !reachable[i + 2] {
+            continue;
+        }
+        // `PUSH20 <self>; ADDRESS; EQ`.
+        if insns[i + 1].opcode.byte == 0x30 && insns[i + 2].opcode.byte == 0x14 {
+            record(i, i, &mut scan);
+        }
+        // Symmetric operand order: `ADDRESS; PUSH20 <self>; EQ`.
+        if insns[i].opcode.byte == 0x30 && insns[i + 2].opcode.byte == 0x14 {
+            record(i, i + 1, &mut scan);
         }
     }
     scan
@@ -501,13 +506,9 @@ impl<'a> Tracker<'a> {
             match byte {
                 0x5f => stack.push(Val::Other),
                 0x60..=0x7f => {
-                    if byte == 0x73
-                        && insn.immediate.len() == 20
-                        && insn.pc + 21 <= self.code_len
-                        && !self.guard_pcs.contains(&insn.pc)
-                    {
-                        let mut address = [0u8; 20];
-                        address.copy_from_slice(&insn.immediate);
+                    if self.guard_pcs.contains(&insn.pc) {
+                        stack.push(Val::Other);
+                    } else if let Some(address) = address_from_push(insn, self.code_len) {
                         let is_zero = is_zero_address(&address);
                         if !is_zero
                             && (is_all_ones_address(&address)
@@ -564,7 +565,9 @@ impl<'a> Tracker<'a> {
                     self.handle_eq(&a, &b, insn.pc);
                     stack.push(Val::Other);
                 }
-                0x16 => {
+                0x16 | 0x17 | 0x18 | 0x1b | 0x1c => {
+                    // AND / OR / XOR / SHL / SHR: a constant used only as a bitmask is
+                    // not an address dependency.
                     let a = pop_val(&mut stack);
                     let b = pop_val(&mut stack);
                     if let Val::Candidate(id) = a {
@@ -616,7 +619,7 @@ impl<'a> Tracker<'a> {
         pc: usize,
         stack: &mut Vec<Val>,
     ) {
-        let arity = if opcode == 0xf1 { 7 } else { 6 };
+        let arity = if matches!(opcode, 0xf1 | 0xf2) { 7 } else { 6 };
         let mut args = Vec::with_capacity(arity);
         for _ in 0..arity {
             args.push(pop_val(stack));
@@ -684,6 +687,11 @@ impl<'a> Tracker<'a> {
             if candidate.is_zero_placeholder {
                 return;
             }
+            // A behavioral call target is an address even if the same pushed value
+            // was also consumed by a bitmask operation.
+            if role != DependencyRole::ReferencedOnly {
+                candidate.suppressed = false;
+            }
             candidate.roles.insert(role);
             candidate.pcs.insert(pc);
         }
@@ -723,7 +731,7 @@ fn pop_val(stack: &mut Vec<Val>) -> Val {
 
 fn aggregate_dependencies(
     candidates: &mut BTreeMap<usize, CandidateState>,
-    guard_address: Option<&[u8; 20]>,
+    guard_addresses: &BTreeSet<[u8; 20]>,
 ) -> Vec<ExternalDependency> {
     struct Acc {
         role: DependencyRole,
@@ -736,7 +744,7 @@ fn aggregate_dependencies(
         if candidate.is_zero_placeholder || candidate.suppressed {
             continue;
         }
-        if guard_address.is_some_and(|guard| guard == &candidate.addr) {
+        if guard_addresses.contains(&candidate.addr) {
             continue;
         }
         if is_zero_address(&candidate.addr)
@@ -918,6 +926,44 @@ fn is_proxy_delegatecall_site(insns: &[Instruction], idx: usize, block_start: us
 // Address filters & formatting
 // ---------------------------------------------------------------------------
 
+/// Minimum PUSH immediate length accepted as an address-bearing push.
+///
+/// Addresses with leading zero bytes are emitted as shorter PUSH opcodes
+/// (e.g. `PUSH15` when five high bytes are zero, `PUSH16` for four).
+const MIN_ADDRESS_PUSH_BYTES: usize = 15;
+
+/// Decode a PUSH opcode immediate as a left-zero-padded 20-byte address.
+///
+/// Accepts `PUSH15..=PUSH20` (left-padded) and `PUSH21..=PUSH32` whose leading
+/// prefix bytes are all zero (e.g. `--via-ir`/Vyper 32-byte address words).
+fn address_from_push(insn: &Instruction, code_len: usize) -> Option<[u8; 20]> {
+    let byte = insn.opcode.byte;
+    if !(0x60..=0x7f).contains(&byte) {
+        return None;
+    }
+    let imm_len = (byte - 0x5f) as usize;
+    if insn.immediate.len() != imm_len || insn.pc + 1 + imm_len > code_len {
+        return None;
+    }
+    if imm_len < MIN_ADDRESS_PUSH_BYTES {
+        return None;
+    }
+    if imm_len < 20 {
+        let mut out = [0u8; 20];
+        out[20 - imm_len..].copy_from_slice(&insn.immediate);
+        return Some(out);
+    }
+    if imm_len > 20 {
+        let prefix_len = imm_len - 20;
+        if !insn.immediate[..prefix_len].iter().all(|&b| b == 0) {
+            return None;
+        }
+    }
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&insn.immediate[imm_len - 20..]);
+    Some(out)
+}
+
 fn is_zero_address(address: &[u8; 20]) -> bool {
     address.iter().all(|&byte| byte == 0)
 }
@@ -927,7 +973,11 @@ fn is_all_ones_address(address: &[u8; 20]) -> bool {
 }
 
 fn is_precompile_address(address: &[u8; 20]) -> bool {
-    address[..19].iter().all(|&byte| byte == 0) && (1..=0x11).contains(&address[19])
+    if !address[..18].iter().all(|&byte| byte == 0) {
+        return false;
+    }
+    let value = u16::from_be_bytes([address[18], address[19]]);
+    (1..=0x0100).contains(&value)
 }
 
 fn is_burn_address(address: &[u8; 20]) -> bool {
@@ -961,9 +1011,10 @@ fn detect_cycles(
 ) -> Vec<Vec<String>> {
     let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
     let starts: Vec<String> = nodes.keys().cloned().collect();
+    let mut steps: usize = 0;
 
     for start in &starts {
-        if found.len() >= MAX_CYCLES {
+        if found.len() >= MAX_CYCLES || steps >= MAX_CYCLE_STEPS {
             break;
         }
         let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -973,7 +1024,8 @@ fn detect_cycles(
             vec![(start.clone(), neighbors_of(adjacency, start), 0)];
 
         while let Some((current, neighbors, next_index)) = frames.last_mut() {
-            if found.len() >= MAX_CYCLES {
+            steps += 1;
+            if found.len() >= MAX_CYCLES || steps >= MAX_CYCLE_STEPS {
                 break;
             }
             if *next_index >= neighbors.len() {
@@ -1066,6 +1118,49 @@ mod tests {
         code[target_pos + 1] = target as u8;
         code.push(0x5b); // JUMPDEST
         code.push(0x00); // STOP
+    }
+
+    fn append_reversed_self_guard(code: &mut Vec<u8>, library: &[u8; 20], has_iszero: bool) {
+        code.push(0x30); // ADDRESS
+        push20(code, library);
+        code.push(0x14); // EQ
+        if has_iszero {
+            code.push(0x15); // ISZERO
+        }
+        code.push(0x61); // PUSH2 jump target placeholder
+        let target_pos = code.len();
+        code.push(0x00);
+        code.push(0x00);
+        code.push(0x57); // JUMPI
+        code.push(0x5f);
+        code.push(0x5f);
+        code.push(0xfd); // REVERT
+        let target = code.len();
+        code[target_pos] = (target >> 8) as u8;
+        code[target_pos + 1] = target as u8;
+        code.push(0x5b); // JUMPDEST
+    }
+
+    fn push_n(code: &mut Vec<u8>, n: usize, bytes: &[u8]) {
+        assert!((1..=32).contains(&n));
+        assert_eq!(bytes.len(), n);
+        code.push(0x5f + n as u8);
+        code.extend_from_slice(bytes);
+    }
+
+    fn push_left_padded_address(code: &mut Vec<u8>, address: &[u8; 20]) {
+        let first_nz = address.iter().position(|&b| b != 0).unwrap_or(20);
+        let len = (20 - first_nz).max(1);
+        let start = 20 - len;
+        push_n(code, len, &address[start..]);
+    }
+
+    fn parse_address_hex(input: &str) -> [u8; 20] {
+        let bytes = hex::decode(input).expect("valid address hex");
+        assert_eq!(bytes.len(), 20);
+        let mut out = [0u8; 20];
+        out.copy_from_slice(&bytes);
+        out
     }
 
     fn append_delegatecall(code: &mut Vec<u8>, target: &[u8; 20]) {
@@ -1659,6 +1754,328 @@ mod tests {
         let graph_second = build_dependency_graph(&corpus);
         assert_eq!(graph_first.export_dot(), graph_second.export_dot());
         assert_eq!(graph_first.export_json(), graph_second.export_json());
+    }
+
+    #[test]
+    fn detects_reversed_operand_library_self_guard_and_excludes_self_dependency() {
+        let library = addr(0xab);
+        let token = addr(0xac);
+        for has_iszero in [false, true] {
+            let mut code = Vec::new();
+            append_reversed_self_guard(&mut code, &library, has_iszero);
+            append_staticcall_with_selector(&mut code, &token, selector("balanceOf(address)"));
+            code.push(0x00);
+
+            let analysis = analyze_library_and_dependencies(&code);
+            let guard = analysis.self_guard.as_ref().expect("self guard detected");
+            assert_eq!(guard.address, addr_hex(&library));
+            assert_eq!(guard.pc, 1);
+            assert_eq!(guard.has_iszero, has_iszero);
+            assert!(
+                analysis
+                    .dependencies
+                    .iter()
+                    .all(|dep| dep.address != addr_hex(&library)),
+                "reversed self-guard address must not be an external dependency"
+            );
+            assert!(analysis.dependencies.iter().any(|dep| {
+                dep.address == addr_hex(&token) && dep.role == DependencyRole::TokenOrPool
+            }));
+        }
+    }
+
+    #[test]
+    fn extracts_permit2_and_entrypoint_leading_zero_pushes() {
+        let permit2 = parse_address_hex("000000000022d473030f116ddee9f6b43ac78ba3");
+        let entrypoint = parse_address_hex("0000000071727de22e5e9d8baf0edac6f37da032");
+        assert_eq!(permit2.iter().position(|&b| b != 0), Some(5));
+        assert_eq!(entrypoint.iter().position(|&b| b != 0), Some(4));
+
+        let mut code = Vec::new();
+        push4(&mut code, selector("balanceOf(address)"));
+        code.push(0x50);
+        push1(&mut code, 0x20);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x04);
+        push1(&mut code, 0x00);
+        push_left_padded_address(&mut code, &permit2);
+        code.push(0x5a);
+        code.push(0xfa);
+        code.push(0x50);
+
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push_left_padded_address(&mut code, &entrypoint);
+        code.push(0x5a);
+        code.push(0xf4);
+        code.push(0x50);
+        code.push(0x00);
+
+        let deps = extract_external_dependencies(&code);
+        assert_eq!(deps.len(), 2);
+        let permit2_dep = deps
+            .iter()
+            .find(|dep| dep.address == addr_hex(&permit2))
+            .expect("permit2 dependency");
+        assert_eq!(permit2_dep.role, DependencyRole::TokenOrPool);
+        assert_eq!(permit2_dep.selectors, vec!["0x70a08231".to_string()]);
+        let entrypoint_dep = deps
+            .iter()
+            .find(|dep| dep.address == addr_hex(&entrypoint))
+            .expect("entrypoint dependency");
+        assert_eq!(entrypoint_dep.role, DependencyRole::LinkedLibrary);
+    }
+
+    #[test]
+    fn extracts_push16_push19_and_push32_left_padded_addresses() {
+        let a19 = {
+            let mut value = addr(0x5a);
+            value[0] = 0;
+            value
+        };
+        let a16 = {
+            let mut value = addr(0x5b);
+            value[..4].fill(0);
+            value
+        };
+        let a32 = addr(0x5c);
+        let mut word32 = [0u8; 32];
+        word32[12..].copy_from_slice(&a32);
+
+        let mut code = Vec::new();
+        push_n(&mut code, 19, &a19[1..]);
+        code.push(0x50);
+
+        push4(&mut code, selector("getReserves()"));
+        code.push(0x50);
+        push1(&mut code, 0x20);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x04);
+        push1(&mut code, 0x00);
+        push_n(&mut code, 16, &a16[4..]);
+        code.push(0x5a);
+        code.push(0xfa);
+        code.push(0x50);
+
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push_n(&mut code, 32, &word32);
+        code.push(0x5a);
+        code.push(0xf4);
+        code.push(0x50);
+        code.push(0x00);
+
+        let deps = extract_external_dependencies(&code);
+        assert_eq!(deps.len(), 3);
+        assert!(deps.iter().any(|dep| {
+            dep.address == addr_hex(&a19) && dep.role == DependencyRole::ReferencedOnly
+        }));
+        assert!(deps.iter().any(|dep| {
+            dep.address == addr_hex(&a16) && dep.role == DependencyRole::TokenOrPool
+        }));
+        assert!(deps.iter().any(|dep| {
+            dep.address == addr_hex(&a32) && dep.role == DependencyRole::LinkedLibrary
+        }));
+    }
+
+    #[test]
+    fn filters_all_bitwise_mask_operators_and_burn_sentinel() {
+        let mut code = Vec::new();
+        let masked = [addr(0xc1), addr(0xc2), addr(0xc3), addr(0xc4), addr(0xc5)];
+        for (address, opcode) in masked.iter().zip([0x16u8, 0x17, 0x18, 0x1b, 0x1c]) {
+            code.push(0x5f);
+            push20(&mut code, address);
+            code.push(opcode);
+            code.push(0x50);
+        }
+        code.push(0x5f);
+        push20(&mut code, &[0xff; 20]);
+        code.push(0x16);
+        code.push(0x50);
+        let mut burn = [0u8; 20];
+        burn[18] = 0xde;
+        burn[19] = 0xad;
+        append_eth_call(&mut code, &burn);
+        let precompile_0100 = {
+            let mut value = [0u8; 20];
+            value[18] = 0x01;
+            value[19] = 0x00;
+            value
+        };
+        append_staticcall_with_selector(&mut code, &precompile_0100, selector("latestRoundData()"));
+        code.push(0x00);
+
+        let deps = extract_external_dependencies(&code);
+        assert!(deps.is_empty(), "unexpected dependencies: {deps:?}");
+    }
+
+    #[test]
+    fn bitmasked_constant_is_kept_when_also_a_call_target() {
+        let target = addr(0xc9);
+        let mut code = Vec::new();
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push1(&mut code, 0x00);
+        push20(&mut code, &target);
+        code.push(0x80); // DUP1
+        code.push(0x5f); // PUSH0
+        code.push(0x16); // AND consumes one copy and flags the candidate
+        code.push(0x50); // POP result, keep original copy below
+        code.push(0x5a); // GAS
+        code.push(0xf4); // DELEGATECALL
+        code.push(0x50);
+        code.push(0x00);
+
+        let deps = extract_external_dependencies(&code);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].address, addr_hex(&target));
+        assert_eq!(deps[0].role, DependencyRole::LinkedLibrary);
+    }
+
+    #[test]
+    fn role_priority_oracle_beats_referenced_only_and_library_beats_oracle() {
+        let oracle = addr(0xd1);
+        let library = addr(0xd2);
+        let mut code = Vec::new();
+        push20(&mut code, &oracle);
+        code.push(0x50); // POP -> ReferencedOnly first
+        append_staticcall_with_selector(&mut code, &oracle, selector("latestRoundData()"));
+        append_staticcall_with_selector(&mut code, &library, selector("latestRoundData()"));
+        append_delegatecall(&mut code, &library);
+        code.push(0x00);
+
+        let deps = extract_external_dependencies(&code);
+        assert_eq!(deps.len(), 2);
+        let oracle_dep = deps
+            .iter()
+            .find(|dep| dep.address == addr_hex(&oracle))
+            .expect("oracle dependency");
+        assert_eq!(oracle_dep.role, DependencyRole::Oracle);
+        let library_dep = deps
+            .iter()
+            .find(|dep| dep.address == addr_hex(&library))
+            .expect("library dependency");
+        assert_eq!(library_dep.role, DependencyRole::LinkedLibrary);
+    }
+
+    #[test]
+    fn graph_reports_unresolved_external_nodes_and_three_node_cycle() {
+        let a = addr(0x21);
+        let b = addr(0x22);
+        let c = addr(0x23);
+        let external = addr(0xf0);
+
+        let mut a_code = Vec::new();
+        append_delegatecall(&mut a_code, &b);
+        a_code.push(0x00);
+
+        let mut b_code = Vec::new();
+        append_staticcall_with_selector(&mut b_code, &c, selector("balanceOf(address)"));
+        b_code.push(0x00);
+
+        let mut c_code = Vec::new();
+        append_call_with_selector(&mut c_code, &a, selector("getReserves()"));
+        append_staticcall_with_selector(&mut c_code, &external, selector("latestRoundData()"));
+        c_code.push(0x00);
+
+        let mut corpus = BTreeMap::new();
+        corpus.insert(addr_hex(&a), a_code);
+        corpus.insert(addr_hex(&b), b_code);
+        corpus.insert(addr_hex(&c), c_code);
+
+        let graph = build_dependency_graph(&corpus);
+        assert_eq!(graph.nodes.len(), 4);
+        assert_eq!(graph.edges.len(), 4);
+        assert!(graph.nodes[&addr_hex(&a)].has_bytecode);
+        assert!(!graph.nodes[&addr_hex(&external)].has_bytecode);
+        assert_eq!(graph.nodes[&addr_hex(&external)].fan_in, 1);
+        assert_eq!(graph.nodes[&addr_hex(&external)].fan_out, 0);
+        assert_eq!(graph.nodes[&addr_hex(&c)].fan_out, 2);
+        assert_eq!(
+            graph.cycles,
+            vec![vec![addr_hex(&a), addr_hex(&b), addr_hex(&c)]]
+        );
+        let transitive = graph.transitive_of(&addr_hex(&a));
+        for expected in [b, c, external] {
+            assert!(transitive.contains(&addr_hex(&expected)));
+        }
+        assert!(!transitive.contains(&addr_hex(&a)));
+        let dot = graph.export_dot();
+        assert!(dot.contains("shape=ellipse"));
+        let again = build_dependency_graph(&corpus);
+        assert_eq!(graph, again);
+        assert_eq!(dot, again.export_dot());
+        assert_eq!(graph.export_json(), again.export_json());
+    }
+
+    #[test]
+    fn stress_24k_with_500_push20_dependencies_is_bounded() {
+        let mut code = Vec::with_capacity(24 * 1024);
+        for i in 0..500u32 {
+            let address = address_nonce(0x70, i);
+            push20(&mut code, &address);
+            code.push(0x50);
+        }
+        while code.len() < 24 * 1024 {
+            code.push(0x5b); // Reachable JUMPDEST padding.
+        }
+        assert_eq!(code.len(), 24 * 1024);
+
+        let start = Instant::now();
+        let deps = extract_external_dependencies(&code);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "500-PUSH20 24 KiB analysis took {elapsed:?}"
+        );
+        assert_eq!(deps.len(), 500);
+        assert!(
+            deps.iter()
+                .all(|dep| dep.role == DependencyRole::ReferencedOnly)
+        );
+        assert_eq!(deps, extract_external_dependencies(&code));
+    }
+
+    #[test]
+    fn stress_dense_100_contract_corpus_graph_is_bounded_and_deterministic() {
+        let addresses: Vec<[u8; 20]> = (0..100u32).map(|i| address_nonce(0x50, i)).collect();
+        let mut corpus = BTreeMap::new();
+        for (i, from) in addresses.iter().enumerate() {
+            let mut code = Vec::new();
+            for (j, to) in addresses.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                push20(&mut code, to);
+                code.push(0x50);
+            }
+            code.push(0x00);
+            corpus.insert(addr_hex(from), code);
+        }
+
+        let start = Instant::now();
+        let graph = build_dependency_graph(&corpus);
+        let dot = graph.export_dot();
+        let json = graph.export_json();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "dense 100-contract graph took {elapsed:?}"
+        );
+        assert_eq!(graph.nodes.len(), 100);
+        assert_eq!(graph.edges.len(), 100 * 99);
+        assert!(graph.has_cycles());
+        assert!(dot.starts_with("digraph evm_dependency_graph"));
+        assert!(!json.is_empty());
+        let again = build_dependency_graph(&corpus);
+        assert_eq!(graph, again);
+        assert_eq!(dot, again.export_dot());
+        assert_eq!(json, again.export_json());
     }
 
     #[test]
