@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+if ! command -v rustup >/dev/null; then
+  echo 'Installing rustup'
+  time curl --compressed -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+  source "$HOME/.cargo/env"
+fi
+
+echo 'Installing the toolchain from rust-toolchain.toml'
+time rustup toolchain install
+
+echo 'Fetching Rust dependencies for the orb'
+time cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+
+echo 'Syncing Python and development dependencies'
+time uv sync --directory py --frozen

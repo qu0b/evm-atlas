@@ -12,3 +12,4 @@ py/.venv/
 .pytest_cache/
 .ruff_cache/
 /dist/
+/.amp/portals/*
