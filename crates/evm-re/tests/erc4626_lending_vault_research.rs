@@ -24,6 +24,10 @@ const SEL_MINT: [u8; 4] = [0x94, 0xbf, 0x80, 0x4d];
 const SEL_WITHDRAW: [u8; 4] = [0xb4, 0x60, 0xaf, 0x94];
 const SEL_REDEEM: [u8; 4] = [0xba, 0x08, 0x76, 0x52];
 const SEL_BALANCE_OF: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
+const SEL_PREVIEW_DEPOSIT: [u8; 4] = [0xef, 0x8b, 0x30, 0xf7];
+const SEL_PREVIEW_MINT: [u8; 4] = [0xb3, 0xd7, 0xf6, 0xb9];
+const SEL_PREVIEW_WITHDRAW: [u8; 4] = [0x0a, 0x28, 0xa4, 0x77];
+const SEL_PREVIEW_REDEEM: [u8; 4] = [0x4c, 0xda, 0xd5, 0x06];
 
 const ERC4626_SELECTORS: [([u8; 4], &str); 8] = [
     (SEL_ASSET, "asset()"),
@@ -34,6 +38,13 @@ const ERC4626_SELECTORS: [([u8; 4], &str); 8] = [
     (SEL_MINT, "mint(uint256,address)"),
     (SEL_WITHDRAW, "withdraw(uint256,address,address)"),
     (SEL_REDEEM, "redeem(uint256,address,address)"),
+];
+
+const ERC4626_PREVIEW_SELECTORS: [([u8; 4], &str); 4] = [
+    (SEL_PREVIEW_DEPOSIT, "previewDeposit(uint256)"),
+    (SEL_PREVIEW_MINT, "previewMint(uint256)"),
+    (SEL_PREVIEW_WITHDRAW, "previewWithdraw(uint256)"),
+    (SEL_PREVIEW_REDEEM, "previewRedeem(uint256)"),
 ];
 
 const ERC20_SELECTORS: [([u8; 4], &str); 5] = [
@@ -88,6 +99,7 @@ pub enum FindingKind {
     LiveBalanceAccounting,
     InflationAttackRisk,
     ZeroSharesMintAllowed,
+    ZeroAssetsRedeemAllowed,
     UnsafeFloorRoundingInWithdrawOrMint,
 }
 
@@ -120,10 +132,16 @@ pub struct RoundingAudit {
     pub mint: RoundingDirection,
     pub withdraw: RoundingDirection,
     pub redeem: RoundingDirection,
+    pub preview_deposit: RoundingDirection,
+    pub preview_mint: RoundingDirection,
+    pub preview_withdraw: RoundingDirection,
+    pub preview_redeem: RoundingDirection,
     pub deposit_compliant: bool,
     pub mint_compliant: bool,
     pub withdraw_compliant: bool,
     pub redeem_compliant: bool,
+    pub preview_mint_compliant: bool,
+    pub preview_withdraw_compliant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,12 +171,8 @@ pub struct VaultSecurityReport {
 struct BodyAnalysis {
     insns: Vec<Instruction>,
     has_sload: bool,
-    has_ext_call: bool,
-    has_balance_of: bool,
     has_mul: bool,
     has_div: bool,
-    has_add: bool,
-    has_sub: bool,
     first_div_pc: Option<usize>,
     live_balance_pc: Option<usize>,
 }
@@ -180,7 +194,7 @@ impl BodyAnalysis {
         if !self.has_div {
             return RoundingDirection::None;
         }
-        if detect_ceiling_rounding(&self.insns, self.has_add, self.has_sub) {
+        if detect_ceiling_rounding(&self.insns) {
             RoundingDirection::Ceiling
         } else {
             RoundingDirection::Floor
@@ -210,19 +224,40 @@ fn is_power_of_ten(value: u64) -> bool {
     x == 1
 }
 
-fn is_virtual_const_add(insns: &[Instruction], add_idx: usize) -> bool {
+/// Value of a constant pushed immediately before an ADD (allowing DUP/SWAP glue).
+fn add_const_value(insns: &[Instruction], add_idx: usize) -> Option<u64> {
     if insns.get(add_idx).map(|i| i.opcode.byte) != Some(0x01) {
-        return false;
+        return None;
     }
     let mut idx = add_idx;
-    for _ in 0..2 {
-        if idx == 0 {
-            break;
-        }
+    let mut steps = 0;
+    while idx > 0 && steps < 4 {
         idx -= 1;
+        steps += 1;
         let insn = &insns[idx];
         if let Some(value) = push_const_u64(insn) {
-            return is_power_of_ten(value);
+            return Some(value);
+        }
+        if !(insn.opcode.is_dup() || insn.opcode.is_swap()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// True when SUB is subtracting the literal constant 1.
+fn sub_const_one_before(insns: &[Instruction], sub_idx: usize) -> bool {
+    if insns.get(sub_idx).map(|i| i.opcode.byte) != Some(0x03) {
+        return false;
+    }
+    let mut idx = sub_idx;
+    let mut steps = 0;
+    while idx > 0 && steps < 4 {
+        idx -= 1;
+        steps += 1;
+        let insn = &insns[idx];
+        if let Some(value) = push_const_u64(insn) {
+            return value == 1;
         }
         if !(insn.opcode.is_dup() || insn.opcode.is_swap()) {
             return false;
@@ -231,59 +266,208 @@ fn is_virtual_const_add(insns: &[Instruction], add_idx: usize) -> bool {
     false
 }
 
-fn has_virtual_offset_before_div(insns: &[Instruction]) -> bool {
-    let mut saw_virtual_add = false;
-    for (idx, insn) in insns.iter().enumerate() {
-        if insn.opcode.byte == 0x01 && is_virtual_const_add(insns, idx) {
-            saw_virtual_add = true;
+fn find_prev_add_with_const(
+    insns: &[Instruction],
+    before_idx: usize,
+    window: usize,
+    pred: impl Fn(u64) -> bool,
+) -> Option<usize> {
+    let start = before_idx.saturating_sub(window);
+    for idx in (start..before_idx).rev() {
+        let byte = insns[idx].opcode.byte;
+        if byte == 0x01
+            && let Some(value) = add_const_value(insns, idx)
+            && pred(value)
+        {
+            return Some(idx);
         }
-        if insn.opcode.byte == 0x04 && saw_virtual_add {
+        if matches!(byte, 0x04 | 0x56 | 0x57 | 0x5b | 0x00 | 0xfd | 0xf3) {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_prev_opcode(
+    insns: &[Instruction],
+    before_idx: usize,
+    window: usize,
+    opcode: u8,
+) -> Option<usize> {
+    let start = before_idx.saturating_sub(window);
+    for idx in (start..before_idx).rev() {
+        let byte = insns[idx].opcode.byte;
+        if byte == opcode {
+            return Some(idx);
+        }
+        if matches!(byte, 0x04 | 0x56 | 0x57 | 0x5b | 0x00 | 0xfd | 0xf3) {
+            return None;
+        }
+    }
+    None
+}
+
+/// OpenZeppelin v5 virtual offset: a numerator `ADD(totalSupply, 10^offset)` feeding
+/// into `MUL`, followed by a denominator `ADD(totalAssets, 1)` feeding into `DIV`.
+/// Requiring both additions in that order avoids certifying an unrelated ADD as a defense.
+fn has_virtual_offset_before_div(insns: &[Instruction]) -> bool {
+    for (div_idx, insn) in insns.iter().enumerate() {
+        if insn.opcode.byte != 0x04 {
+            continue;
+        }
+        let Some(den_add_idx) = find_prev_add_with_const(insns, div_idx, 6, |value| value == 1)
+        else {
+            continue;
+        };
+        if insns[den_add_idx + 1..div_idx]
+            .iter()
+            .any(|insn| insn.opcode.byte == 0x02)
+        {
+            continue;
+        }
+        let Some(mul_idx) = find_prev_opcode(insns, den_add_idx, 8, 0x02) else {
+            continue;
+        };
+        if find_prev_add_with_const(insns, mul_idx, 8, is_power_of_ten).is_some() {
             return true;
         }
     }
     false
 }
 
-fn detect_ceiling_rounding(insns: &[Instruction], has_add: bool, has_sub: bool) -> bool {
-    // Pattern A: modulo remainder adjusted upward: MOD/MULMOD -> ISZERO -> ADD
-    // (usually `iszero(iszero(mod(...)))` then `add`, as in OpenZeppelin Math.mulDiv round-up).
+/// Detect `MOD/MULMOD -> (GT(rem, 0) | ISZERO(ISZERO(rem))) -> ADD`. This covers
+/// OpenZeppelin `Math.mulDiv(..., Math.Rounding.Ceil)` and Solmate's modulo-style guard.
+fn detect_mod_ceiling(insns: &[Instruction]) -> bool {
     for (idx, insn) in insns.iter().enumerate() {
         if insn.opcode.byte != 0x06 && insn.opcode.byte != 0x09 {
             continue;
         }
-        let mut seen_iszero = false;
-        for next in &insns[idx + 1..] {
+        let mut saw_condition = false;
+        let end = (idx + 16).min(insns.len());
+        for next in &insns[idx + 1..end] {
             match next.opcode.byte {
-                0x15 => seen_iszero = true,
-                0x01 if seen_iszero => return true,
-                0x55 | 0xf3 | 0xfd => break,
+                0x15 | 0x11 => saw_condition = true,
+                0x01 if saw_condition => return true,
+                0x01 => break,
+                0x02 | 0x03 | 0x04 | 0x06 | 0x09 | 0x00 | 0xf3 | 0xfd => break,
                 _ => {}
-            }
-        }
-    }
-
-    // Pattern B: `(num + denom - 1) / denom` with an ADD and a SUB before DIV.
-    if has_add && has_sub {
-        let has_const_one = insns.iter().any(|insn| push_const_u64(insn) == Some(1));
-        if has_const_one {
-            let mut seen_add = false;
-            let mut seen_sub = false;
-            for insn in insns {
-                match insn.opcode.byte {
-                    0x01 => seen_add = true,
-                    0x03 => seen_sub = true,
-                    0x04 if seen_add && seen_sub => return true,
-                    _ => {}
-                }
             }
         }
     }
     false
 }
 
-fn detect_zero_shares_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+/// Detect the classic ceiling division `(num + denom - 1) / denom` tightly: a
+/// `SUB(..., 1)` followed by an `ADD` that feeds directly into `DIV`.
+fn detect_classic_ceiling(insns: &[Instruction]) -> bool {
     for (idx, insn) in insns.iter().enumerate() {
-        if insn.opcode.byte != 0x15 {
+        if insn.opcode.byte != 0x03 || !sub_const_one_before(insns, idx) {
+            continue;
+        }
+        let add_end = (idx + 10).min(insns.len());
+        let mut add_idx = None;
+        for (offset, next) in insns[idx + 1..add_end].iter().enumerate() {
+            match next.opcode.byte {
+                0x01 => {
+                    add_idx = Some(idx + 1 + offset);
+                    break;
+                }
+                0x02 | 0x03 | 0x04 | 0x06 | 0x09 | 0x56 | 0x57 | 0x00 | 0xf3 | 0xfd => break,
+                _ => {}
+            }
+        }
+        let Some(add_idx) = add_idx else {
+            continue;
+        };
+        let div_end = (add_idx + 12).min(insns.len());
+        for next in &insns[add_idx + 1..div_end] {
+            match next.opcode.byte {
+                0x04 => return true,
+                0x01 | 0x02 | 0x03 | 0x06 | 0x09 | 0x56 | 0x57 | 0x00 | 0xf3 | 0xfd => break,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Detect Solmate `mulDivUp`: `(x * y - 1) / d + 1`, i.e. `SUB(..., 1) -> DIV -> ADD(..., 1)`.
+fn detect_sub_div_add_one(insns: &[Instruction]) -> bool {
+    for (idx, insn) in insns.iter().enumerate() {
+        if insn.opcode.byte != 0x03 || !sub_const_one_before(insns, idx) {
+            continue;
+        }
+        let div_end = (idx + 10).min(insns.len());
+        let mut div_idx = None;
+        for (offset, next) in insns[idx + 1..div_end].iter().enumerate() {
+            match next.opcode.byte {
+                0x04 => {
+                    div_idx = Some(idx + 1 + offset);
+                    break;
+                }
+                0x01 | 0x02 | 0x03 | 0x06 | 0x09 | 0x56 | 0x57 | 0x00 | 0xf3 | 0xfd => break,
+                _ => {}
+            }
+        }
+        let Some(div_idx) = div_idx else {
+            continue;
+        };
+        let add_end = (div_idx + 6).min(insns.len());
+        for j in (div_idx + 1)..add_end {
+            match insns[j].opcode.byte {
+                0x01 => {
+                    if add_const_value(insns, j) == Some(1) {
+                        return true;
+                    }
+                    break;
+                }
+                0x02 | 0x03 | 0x04 | 0x06 | 0x09 | 0x56 | 0x57 | 0x00 | 0xf3 | 0xfd => break,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn detect_ceiling_rounding(insns: &[Instruction]) -> bool {
+    detect_mod_ceiling(insns) || detect_classic_ceiling(insns) || detect_sub_div_add_one(insns)
+}
+
+/// Detect a real `STATICCALL`/`CALL` to `balanceOf(address(this))` inside the current
+/// function body: the balanceOf selector must be followed by `ADDRESS` and then a call.
+fn detect_live_self_balance_call(insns: &[Instruction]) -> Option<usize> {
+    for (idx, insn) in insns.iter().enumerate() {
+        if (0x60..=0x63).contains(&insn.opcode.byte)
+            && insn.imm_as_selector4() == Some(SEL_BALANCE_OF)
+        {
+            let mut seen_address = false;
+            let end = (idx + 64).min(insns.len());
+            for next in &insns[idx + 1..end] {
+                match next.opcode.byte {
+                    0x30 => seen_address = true,
+                    0xf1 | 0xfa => {
+                        if seen_address {
+                            return Some(insn.pc);
+                        }
+                        break;
+                    }
+                    0x00 | 0x56 | 0x57 | 0xf3 | 0xfd => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_zero_shares_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+    let mut saw_div = false;
+    for (idx, insn) in insns.iter().enumerate() {
+        if insn.opcode.byte == 0x04 {
+            saw_div = true;
+            continue;
+        }
+        if insn.opcode.byte != 0x15 || !saw_div {
             continue;
         }
         // Exclude the ubiquitous `CALLVALUE; ISZERO; JUMPI revert` nonpayable guard.
@@ -294,8 +478,29 @@ fn detect_zero_shares_guard(insns: &[Instruction], cfg: &ControlFlowGraph) -> bo
         {
             continue;
         }
+        // Reject inverted polarity such as `ISZERO; ISZERO; JUMPI revert` (reverts on != 0)
+        // and guards that are not close to the share-computation DIV.
+        let prev_non_stack = insns[..idx].iter().rev().find(|prev| {
+            !(prev.opcode.is_dup()
+                || prev.opcode.is_swap()
+                || prev.opcode.is_push()
+                || prev.opcode.byte == 0x5f)
+        });
+        if prev_non_stack.is_some_and(|prev| prev.opcode.byte == 0x15) {
+            continue;
+        }
+        let recent_div = insns[..idx]
+            .iter()
+            .rposition(|prev| prev.opcode.byte == 0x04)
+            .is_some_and(|div_idx| idx - div_idx <= 12);
+        if !recent_div {
+            continue;
+        }
         let end = (idx + 4).min(insns.len());
         for j in (idx + 1)..end {
+            if insns[j].opcode.byte == 0x15 {
+                break;
+            }
             if insns[j].opcode.byte != 0x57 || j == 0 {
                 continue;
             }
@@ -344,60 +549,39 @@ fn collect_body_insns(
 
 fn analyze_body(insns: &[Instruction], cfg: &ControlFlowGraph, entry_pc: usize) -> BodyAnalysis {
     let body = collect_body_insns(insns, cfg, entry_pc);
-    let mut analysis = BodyAnalysis {
-        has_sload: false,
-        has_ext_call: false,
-        has_balance_of: false,
-        has_mul: false,
-        has_div: false,
-        has_add: false,
-        has_sub: false,
-        first_div_pc: None,
-        live_balance_pc: None,
-        insns: body,
-    };
-
-    for insn in &analysis.insns {
+    let mut has_sload = false;
+    let mut has_mul = false;
+    let mut has_div = false;
+    let mut first_div_pc = None;
+    for insn in &body {
         match insn.opcode.byte {
-            0x01 => analysis.has_add = true,
-            0x02 => analysis.has_mul = true,
-            0x03 => analysis.has_sub = true,
+            0x02 => has_mul = true,
             0x04 => {
-                analysis.has_div = true;
-                if analysis.first_div_pc.is_none() {
-                    analysis.first_div_pc = Some(insn.pc);
+                has_div = true;
+                if first_div_pc.is_none() {
+                    first_div_pc = Some(insn.pc);
                 }
             }
-            0x54 => analysis.has_sload = true,
-            0xf1 | 0xfa => analysis.has_ext_call = true,
+            0x54 => has_sload = true,
             _ => {}
         }
-        if (0x60..=0x63).contains(&insn.opcode.byte)
-            && insn.imm_as_selector4() == Some(SEL_BALANCE_OF)
-        {
-            analysis.has_balance_of = true;
-            if analysis.live_balance_pc.is_none() {
-                analysis.live_balance_pc = Some(insn.pc);
-            }
-        }
     }
-    // If the staticcall appeared before the balanceOf selector constant in instruction order,
-    // make sure we still have a useful reference PC.
-    if analysis.live_balance_pc.is_none() {
-        analysis.live_balance_pc = analysis
-            .insns
-            .iter()
-            .find(|insn| matches!(insn.opcode.byte, 0xf1 | 0xfa))
-            .map(|insn| insn.pc);
+    let live_balance_pc = detect_live_self_balance_call(&body);
+    BodyAnalysis {
+        insns: body,
+        has_sload,
+        has_mul,
+        has_div,
+        first_div_pc,
+        live_balance_pc,
     }
-    analysis
 }
 
 fn classify_accounting(facts: Option<&BodyAnalysis>) -> AccountingModel {
     let Some(facts) = facts else {
         return AccountingModel::HybridOrUnknown;
     };
-    let live = facts.has_balance_of && facts.has_ext_call;
+    let live = facts.live_balance_pc.is_some();
     let internal = facts.has_sload;
     match (live, internal) {
         (true, false) => AccountingModel::LiveTokenBalance,
@@ -446,10 +630,16 @@ pub fn analyze_erc4626_vault(raw_bytecode: &[u8]) -> VaultSecurityReport {
         mint: RoundingDirection::None,
         withdraw: RoundingDirection::None,
         redeem: RoundingDirection::None,
+        preview_deposit: RoundingDirection::None,
+        preview_mint: RoundingDirection::None,
+        preview_withdraw: RoundingDirection::None,
+        preview_redeem: RoundingDirection::None,
         deposit_compliant: true,
         mint_compliant: true,
         withdraw_compliant: true,
         redeem_compliant: true,
+        preview_mint_compliant: true,
+        preview_withdraw_compliant: true,
     };
 
     if !is_vault {
@@ -467,93 +657,118 @@ pub fn analyze_erc4626_vault(raw_bytecode: &[u8]) -> VaultSecurityReport {
         };
     }
 
+    let body_specs = [
+        ("asset", SEL_ASSET),
+        ("totalAssets", SEL_TOTAL_ASSETS),
+        ("convertToShares", SEL_CONVERT_TO_SHARES),
+        ("convertToAssets", SEL_CONVERT_TO_ASSETS),
+        ("deposit", SEL_DEPOSIT),
+        ("mint", SEL_MINT),
+        ("withdraw", SEL_WITHDRAW),
+        ("redeem", SEL_REDEEM),
+        ("previewDeposit", SEL_PREVIEW_DEPOSIT),
+        ("previewMint", SEL_PREVIEW_MINT),
+        ("previewWithdraw", SEL_PREVIEW_WITHDRAW),
+        ("previewRedeem", SEL_PREVIEW_REDEEM),
+    ];
     let mut bodies: BTreeMap<String, BodyAnalysis> = BTreeMap::new();
-    for key in [
-        "asset",
-        "totalAssets",
-        "convertToShares",
-        "convertToAssets",
-        "deposit",
-        "mint",
-        "withdraw",
-        "redeem",
-    ] {
-        let selector = match key {
-            "asset" => SEL_ASSET,
-            "totalAssets" => SEL_TOTAL_ASSETS,
-            "convertToShares" => SEL_CONVERT_TO_SHARES,
-            "convertToAssets" => SEL_CONVERT_TO_ASSETS,
-            "deposit" => SEL_DEPOSIT,
-            "mint" => SEL_MINT,
-            "withdraw" => SEL_WITHDRAW,
-            _ => SEL_REDEEM,
-        };
+    for (key, selector) in body_specs {
         let hex = selector_hex(selector);
         if let Some(entry_pc) = selector_entries.get(&hex) {
             bodies.insert(key.to_string(), analyze_body(&insns, &cfg, *entry_pc));
         }
     }
 
-    let accounting_model = classify_accounting(bodies.get("totalAssets"));
+    let total_assets = bodies.get("totalAssets");
+    let accounting_model = classify_accounting(total_assets);
+    let live_balance_pc = total_assets.and_then(|body| body.live_balance_pc);
+    let donation_sensitive = live_balance_pc.is_some();
 
     let convert_to_shares = bodies.get("convertToShares");
+    let convert_to_assets = bodies.get("convertToAssets");
     let deposit = bodies.get("deposit");
     let mint = bodies.get("mint");
     let withdraw = bodies.get("withdraw");
     let redeem = bodies.get("redeem");
 
     let has_share_math = convert_to_shares.is_some_and(BodyAnalysis::has_share_math)
-        || deposit.is_some_and(BodyAnalysis::has_share_math);
+        || deposit.is_some_and(BodyAnalysis::has_share_math)
+        || convert_to_assets.is_some_and(BodyAnalysis::has_share_math);
     let virtual_offset = convert_to_shares.is_some_and(BodyAnalysis::has_virtual_offset)
-        || deposit.is_some_and(BodyAnalysis::has_virtual_offset);
+        || deposit.is_some_and(BodyAnalysis::has_virtual_offset)
+        || convert_to_assets.is_some_and(BodyAnalysis::has_virtual_offset);
     let zero_shares_guard = deposit.is_some_and(|body| body.has_zero_shares_guard(&cfg));
+    let redeem_zero_assets_guard = redeem.is_some_and(|body| body.has_zero_shares_guard(&cfg));
 
     let deposit_rounding = deposit.map_or(RoundingDirection::None, BodyAnalysis::rounding);
     let mint_rounding = mint.map_or(RoundingDirection::None, BodyAnalysis::rounding);
     let withdraw_rounding = withdraw.map_or(RoundingDirection::None, BodyAnalysis::rounding);
     let redeem_rounding = redeem.map_or(RoundingDirection::None, BodyAnalysis::rounding);
+    let preview_deposit_rounding = bodies
+        .get("previewDeposit")
+        .map_or(RoundingDirection::None, BodyAnalysis::rounding);
+    let preview_mint_rounding = bodies
+        .get("previewMint")
+        .map_or(RoundingDirection::None, BodyAnalysis::rounding);
+    let preview_withdraw_rounding = bodies
+        .get("previewWithdraw")
+        .map_or(RoundingDirection::None, BodyAnalysis::rounding);
+    let preview_redeem_rounding = bodies
+        .get("previewRedeem")
+        .map_or(RoundingDirection::None, BodyAnalysis::rounding);
 
     let rounding = RoundingAudit {
         deposit: deposit_rounding,
         mint: mint_rounding,
         withdraw: withdraw_rounding,
         redeem: redeem_rounding,
+        preview_deposit: preview_deposit_rounding,
+        preview_mint: preview_mint_rounding,
+        preview_withdraw: preview_withdraw_rounding,
+        preview_redeem: preview_redeem_rounding,
         deposit_compliant: deposit_rounding != RoundingDirection::Ceiling,
         mint_compliant: mint_rounding == RoundingDirection::Ceiling,
         withdraw_compliant: withdraw_rounding == RoundingDirection::Ceiling,
         redeem_compliant: redeem_rounding != RoundingDirection::Ceiling,
+        preview_mint_compliant: preview_mint_rounding == RoundingDirection::Ceiling,
+        preview_withdraw_compliant: preview_withdraw_rounding == RoundingDirection::Ceiling,
     };
 
     let mut findings: Vec<SecurityFinding> = Vec::new();
 
-    if accounting_model == AccountingModel::LiveTokenBalance
-        && let Some(total_assets) = bodies.get("totalAssets")
-    {
+    if donation_sensitive {
+        let detail = if accounting_model == AccountingModel::HybridOrUnknown {
+            "totalAssets() sums live balanceOf(address(this)) with internal accounting -- still donation-sensitive"
+        } else {
+            "totalAssets() reads live balanceOf(address(this)) -- donation-sensitive accounting"
+        };
         findings.push(SecurityFinding {
             kind: FindingKind::LiveBalanceAccounting,
             severity: Severity::Info,
-            pc: total_assets.live_balance_pc.unwrap_or(0),
+            pc: live_balance_pc.unwrap_or(0),
             selector: Some(selector_hex(SEL_TOTAL_ASSETS)),
-            detail:
-                "totalAssets() reads live balanceOf(address(this)) -- donation-sensitive accounting"
-                    .to_string(),
+            detail: detail.to_string(),
         });
     }
 
-    if accounting_model == AccountingModel::LiveTokenBalance && has_share_math && !virtual_offset {
-        let pc = convert_to_shares
-            .and_then(|body| body.first_div_pc)
-            .or_else(|| deposit.and_then(|body| body.first_div_pc))
-            .unwrap_or(0);
-        let selector = if convert_to_shares.is_some_and(BodyAnalysis::has_share_math) {
-            SEL_CONVERT_TO_SHARES
+    if donation_sensitive && has_share_math && !virtual_offset {
+        let (pc, selector) = if convert_to_shares.is_some_and(BodyAnalysis::has_share_math) {
+            (
+                convert_to_shares.and_then(|body| body.first_div_pc),
+                SEL_CONVERT_TO_SHARES,
+            )
+        } else if deposit.is_some_and(BodyAnalysis::has_share_math) {
+            (deposit.and_then(|body| body.first_div_pc), SEL_DEPOSIT)
         } else {
-            SEL_DEPOSIT
+            (
+                convert_to_assets.and_then(|body| body.first_div_pc),
+                SEL_CONVERT_TO_ASSETS,
+            )
         };
         findings.push(SecurityFinding {
             kind: FindingKind::InflationAttackRisk,
             severity: Severity::Critical,
-            pc,
+            pc: pc.unwrap_or(0),
             selector: Some(selector_hex(selector)),
             detail: "live-balance totalAssets() combined with assets * totalSupply / totalAssets share math and no virtual offset"
                 .to_string(),
@@ -571,6 +786,21 @@ pub fn analyze_erc4626_vault(raw_bytecode: &[u8]) -> VaultSecurityReport {
             pc,
             selector: Some(selector_hex(SEL_DEPOSIT)),
             detail: "deposit() lacks an ISZERO(shares) -> JUMPI revert guard for zero-share mints"
+                .to_string(),
+        });
+    }
+
+    if redeem.is_some_and(|body| body.has_div) && !redeem_zero_assets_guard {
+        let pc = redeem
+            .and_then(|body| body.first_div_pc)
+            .or_else(|| selector_entries.get(&selector_hex(SEL_REDEEM)).copied())
+            .unwrap_or(0);
+        findings.push(SecurityFinding {
+            kind: FindingKind::ZeroAssetsRedeemAllowed,
+            severity: Severity::Medium,
+            pc,
+            selector: Some(selector_hex(SEL_REDEEM)),
+            detail: "redeem() computes assets with DIV but lacks an ISZERO(assets) -> JUMPI revert guard for zero-asset redemptions"
                 .to_string(),
         });
     }
@@ -751,6 +981,8 @@ enum AccountingFixture {
     Live,
     Internal,
     Hybrid,
+    OtherAddressBalance,
+    StrayBalanceInDeposit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -758,6 +990,8 @@ enum CeilingFixture {
     Floor,
     ModAdjust,
     AddSubOne,
+    MulMod,
+    SolmateMulDivUp,
 }
 
 #[derive(Clone, Copy)]
@@ -766,9 +1000,11 @@ struct VaultConfig {
     virtual_offset: bool,
     zero_shares_guard: bool,
     ceiling: CeilingFixture,
+    post_div_state_add: bool,
+    noise_before_div: bool,
 }
 
-const SURFACE_ENTRIES: [([u8; 4], &str); 8] = [
+const VAULT_ENTRIES: [([u8; 4], &str); 12] = [
     (SEL_ASSET, "fn_asset"),
     (SEL_TOTAL_ASSETS, "fn_total_assets"),
     (SEL_CONVERT_TO_SHARES, "fn_convert_to_shares"),
@@ -777,11 +1013,125 @@ const SURFACE_ENTRIES: [([u8; 4], &str); 8] = [
     (SEL_MINT, "fn_mint"),
     (SEL_WITHDRAW, "fn_withdraw"),
     (SEL_REDEEM, "fn_redeem"),
+    (SEL_PREVIEW_DEPOSIT, "fn_preview_deposit"),
+    (SEL_PREVIEW_MINT, "fn_preview_mint"),
+    (SEL_PREVIEW_WITHDRAW, "fn_preview_withdraw"),
+    (SEL_PREVIEW_REDEEM, "fn_preview_redeem"),
 ];
+
+fn emit_balance_of_call(a: &mut Asm, self_address: bool) {
+    a.push4(SEL_BALANCE_OF);
+    if self_address {
+        a.op(0x30); // ADDRESS (address(this))
+    } else {
+        a.op(0x5f); // PUSH0
+        a.op(0x35); // CALLDATALOAD (arbitrary caller-supplied address)
+    }
+    a.push1(0x20);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfa); // STATICCALL
+    a.op(0x50); // POP
+}
+
+/// Unrelated arithmetic that looks risky to a naive token-presence detector but never
+/// feeds the share division (no const-1 SUB feeding ADD/DIV).
+fn emit_noise_before_div(a: &mut Asm) {
+    a.push1(0x01);
+    a.op(0x5f);
+    a.op(0x54); // SLOAD
+    a.op(0x01); // ADD
+    a.op(0x50); // POP
+    a.push1(0x03);
+    a.push1(0x02);
+    a.op(0x03); // SUB (3 - 2), not SUB 1
+    a.op(0x50); // POP
+}
+
+/// Ordinary state update `balance[to] += shares` emitted after the share DIV.
+fn emit_post_div_state_add(a: &mut Asm) {
+    a.op(0x80); // DUP1 (shares)
+    a.op(0x5f); // PUSH0
+    a.op(0x54); // SLOAD (stored balance)
+    a.op(0x01); // ADD (balance + shares)
+    a.op(0x50); // POP
+}
+
+fn emit_floor_share_math(a: &mut Asm, config: VaultConfig) {
+    if config.noise_before_div {
+        emit_noise_before_div(a);
+    }
+    emit_share_math(a, config.virtual_offset);
+}
+
+fn emit_ceiling_math(a: &mut Asm, config: VaultConfig) {
+    match config.ceiling {
+        CeilingFixture::Floor => emit_floor_share_math(a, config),
+        CeilingFixture::ModAdjust => {
+            emit_floor_share_math(a, config);
+            a.op(0x06); // MOD
+            a.op(0x15); // ISZERO
+            a.op(0x15); // ISZERO
+            a.op(0x01); // ADD
+        }
+        CeilingFixture::AddSubOne => {
+            a.op(0x5f);
+            a.op(0x35);
+            a.op(0x5f);
+            a.op(0x54);
+            a.op(0x02); // MUL
+            a.push1(0x01);
+            a.op(0x54); // SLOAD (denom)
+            a.op(0x80); // DUP1
+            a.push1(0x01); // constant 1
+            a.op(0x03); // SUB (denom - 1)
+            a.op(0x01); // ADD (num + denom - 1)
+            a.push1(0x01);
+            a.op(0x54);
+            a.op(0x04); // DIV
+        }
+        CeilingFixture::MulMod => {
+            // OpenZeppelin Math.mulDiv(..., Ceil): quotient/residue adjustment via MULMOD + GT.
+            a.op(0x5f);
+            a.op(0x35);
+            a.op(0x5f);
+            a.op(0x54);
+            a.op(0x02); // product
+            a.push1(0x01);
+            a.op(0x54); // denominator
+            a.op(0x09); // MULMOD (remainder)
+            a.op(0x5f); // PUSH0
+            a.op(0x11); // GT (remainder > 0)
+            a.op(0x15); // ISZERO
+            a.push1(0x01);
+            a.op(0x01); // ADD (quotient + 1)
+            a.op(0x04); // DIV
+        }
+        CeilingFixture::SolmateMulDivUp => {
+            // Solmate FixedPointMathLib.mulDivUp: (x * y - 1) / d + 1.
+            a.op(0x5f);
+            a.op(0x35);
+            a.op(0x5f);
+            a.op(0x54);
+            a.op(0x02); // product
+            a.push1(0x01);
+            a.op(0x03); // SUB (product - 1)
+            a.push1(0x01);
+            a.op(0x54); // denominator
+            a.op(0x04); // DIV
+            a.push1(0x01);
+            a.op(0x01); // ADD (quotient + 1)
+        }
+    }
+    if config.post_div_state_add {
+        emit_post_div_state_add(a);
+    }
+}
 
 fn build_vault(config: VaultConfig) -> Vec<u8> {
     let mut a = Asm::new();
-    emit_dispatcher(&mut a, &SURFACE_ENTRIES);
+    emit_dispatcher(&mut a, &VAULT_ENTRIES);
 
     a.label("fallback");
     a.op(0x5b); // JUMPDEST
@@ -797,27 +1147,28 @@ fn build_vault(config: VaultConfig) -> Vec<u8> {
     a.op(0x5b);
     match config.accounting {
         AccountingFixture::Live | AccountingFixture::Hybrid => {
-            a.push4(SEL_BALANCE_OF);
-            a.op(0x30); // ADDRESS
-            a.push1(0x20);
-            a.op(0x5f);
-            a.op(0x5f);
-            a.op(0x5f);
-            a.op(0xfa); // STATICCALL
-            a.op(0x50); // POP
+            emit_balance_of_call(&mut a, true);
         }
-        AccountingFixture::Internal => {}
+        AccountingFixture::OtherAddressBalance => {
+            emit_balance_of_call(&mut a, false);
+        }
+        AccountingFixture::Internal | AccountingFixture::StrayBalanceInDeposit => {}
     }
     if matches!(
         config.accounting,
-        AccountingFixture::Internal | AccountingFixture::Hybrid
+        AccountingFixture::Internal
+            | AccountingFixture::Hybrid
+            | AccountingFixture::StrayBalanceInDeposit
     ) {
         a.op(0x5f);
-        a.op(0x54); // SLOAD
+        a.op(0x54); // SLOAD (strategy/internal balance)
         a.op(0x50); // POP
     }
     a.op(0x5f);
-    if config.accounting == AccountingFixture::Internal {
+    if matches!(
+        config.accounting,
+        AccountingFixture::Internal | AccountingFixture::StrayBalanceInDeposit
+    ) {
         a.op(0x54); // SLOAD (result)
     } else {
         a.op(0x51); // MLOAD (result from staticcall returndata)
@@ -843,7 +1194,13 @@ fn build_vault(config: VaultConfig) -> Vec<u8> {
 
     a.label("fn_deposit");
     a.op(0x5b);
-    emit_share_math(&mut a, config.virtual_offset);
+    if config.accounting == AccountingFixture::StrayBalanceInDeposit {
+        emit_balance_of_call(&mut a, true);
+    }
+    emit_floor_share_math(&mut a, config);
+    if config.post_div_state_add {
+        emit_post_div_state_add(&mut a);
+    }
     if config.zero_shares_guard {
         a.op(0x80); // DUP1
         a.op(0x15); // ISZERO
@@ -860,36 +1217,49 @@ fn build_vault(config: VaultConfig) -> Vec<u8> {
     for label in ["fn_mint", "fn_withdraw"] {
         a.label(label);
         a.op(0x5b);
-        match config.ceiling {
-            CeilingFixture::Floor => {
-                emit_share_math(&mut a, config.virtual_offset);
-            }
-            CeilingFixture::ModAdjust => {
-                emit_share_math(&mut a, config.virtual_offset);
-                a.op(0x06); // MOD
-                a.op(0x15); // ISZERO
-                a.op(0x15); // ISZERO
-                a.op(0x01); // ADD
-            }
-            CeilingFixture::AddSubOne => {
-                a.op(0x5f);
-                a.op(0x35);
-                a.op(0x5f);
-                a.op(0x54);
-                a.op(0x02); // MUL
-                a.push1(0x01);
-                a.op(0x54); // SLOAD
-                a.op(0x03); // SUB (denom - 1)
-                a.op(0x01); // ADD (num + denom - 1)
-                a.push1(0x01);
-                a.op(0x54);
-                a.op(0x04); // DIV
-            }
-        }
+        emit_ceiling_math(&mut a, config);
         emit_return_word(&mut a);
     }
 
     a.label("fn_redeem");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x35);
+    a.op(0x5f);
+    a.op(0x54);
+    a.op(0x02);
+    a.push1(0x01);
+    a.op(0x54);
+    a.op(0x04);
+    if config.zero_shares_guard {
+        a.op(0x80); // DUP1
+        a.op(0x15); // ISZERO
+        a.push2_label("redeem_revert");
+        a.op(0x57); // JUMPI
+        emit_return_word(&mut a);
+        a.label("redeem_revert");
+        a.op(0x5b);
+        emit_revert(&mut a);
+    } else {
+        emit_return_word(&mut a);
+    }
+
+    a.label("fn_preview_deposit");
+    a.op(0x5b);
+    emit_share_math(&mut a, config.virtual_offset);
+    emit_return_word(&mut a);
+
+    a.label("fn_preview_mint");
+    a.op(0x5b);
+    emit_ceiling_math(&mut a, config);
+    emit_return_word(&mut a);
+
+    a.label("fn_preview_withdraw");
+    a.op(0x5b);
+    emit_ceiling_math(&mut a, config);
+    emit_return_word(&mut a);
+
+    a.label("fn_preview_redeem");
     a.op(0x5b);
     a.op(0x5f);
     a.op(0x35);
@@ -910,6 +1280,8 @@ fn naive_vault_config() -> VaultConfig {
         virtual_offset: false,
         zero_shares_guard: false,
         ceiling: CeilingFixture::Floor,
+        post_div_state_add: false,
+        noise_before_div: false,
     }
 }
 
@@ -919,6 +1291,8 @@ fn hardened_vault_config() -> VaultConfig {
         virtual_offset: true,
         zero_shares_guard: true,
         ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
     }
 }
 
@@ -951,6 +1325,35 @@ fn build_erc20() -> Vec<u8> {
     a.finish()
 }
 
+fn build_erc721() -> Vec<u8> {
+    let entries: [([u8; 4], &'static str); 5] = [
+        ([0x23, 0xb8, 0x72, 0xdd], "erc721_transfer_from"),
+        ([0x63, 0x52, 0x21, 0x1e], "erc721_owner_of"),
+        ([0x09, 0x5e, 0xa7, 0xb3], "erc721_approve"),
+        (SEL_BALANCE_OF, "erc721_balance_of"),
+        ([0xa2, 0x2c, 0xb4, 0x65], "erc721_set_approval_for_all"),
+    ];
+    let mut a = Asm::new();
+    emit_dispatcher(&mut a, &entries);
+    a.label("fallback");
+    a.op(0x5b);
+    emit_revert(&mut a);
+    for label in [
+        "erc721_transfer_from",
+        "erc721_owner_of",
+        "erc721_approve",
+        "erc721_balance_of",
+        "erc721_set_approval_for_all",
+    ] {
+        a.label(label);
+        a.op(0x5b);
+        a.op(0x5f);
+        a.op(0x54);
+        emit_return_word(&mut a);
+    }
+    a.finish()
+}
+
 fn findings_of(report: &VaultSecurityReport, kind: FindingKind) -> Vec<&SecurityFinding> {
     report
         .findings
@@ -972,7 +1375,10 @@ fn has_risk_finding_above_info(report: &VaultSecurityReport) -> bool {
 
 #[test]
 fn erc4626_selectors_match_exact_keccak256() {
-    for (selector, signature) in ERC4626_SELECTORS {
+    for (selector, signature) in ERC4626_SELECTORS
+        .into_iter()
+        .chain(ERC4626_PREVIEW_SELECTORS)
+    {
         let hash = keccak256_hex(signature.as_bytes());
         let hex = selector_hex(selector);
         assert_eq!(&hash[..10], hex, "selector mismatch for {signature}");
@@ -1039,8 +1445,14 @@ fn hardened_openzeppelin_v5_vault_is_safe() {
     assert_eq!(report.rounding.mint, RoundingDirection::Ceiling);
     assert_eq!(report.rounding.withdraw, RoundingDirection::Ceiling);
     assert_eq!(report.rounding.redeem, RoundingDirection::Floor);
+    assert_eq!(report.rounding.preview_deposit, RoundingDirection::Floor);
+    assert_eq!(report.rounding.preview_mint, RoundingDirection::Ceiling);
+    assert_eq!(report.rounding.preview_withdraw, RoundingDirection::Ceiling);
+    assert_eq!(report.rounding.preview_redeem, RoundingDirection::Floor);
     assert!(report.rounding.mint_compliant);
     assert!(report.rounding.withdraw_compliant);
+    assert!(report.rounding.preview_mint_compliant);
+    assert!(report.rounding.preview_withdraw_compliant);
     assert_eq!(report.verdict, VaultVerdict::Safe);
     assert!(!has_risk_finding_above_info(&report));
     assert!(findings_of(&report, FindingKind::InflationAttackRisk).is_empty());
@@ -1055,6 +1467,8 @@ fn internal_accounting_vault_is_donation_resistant() {
         virtual_offset: false,
         zero_shares_guard: true,
         ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
     };
     let report = analyze_erc4626_vault(&build_vault(config));
     assert!(report.surface.is_vault);
@@ -1072,6 +1486,8 @@ fn hybrid_accounting_vault_is_classified_as_unknown() {
         virtual_offset: true,
         zero_shares_guard: true,
         ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
     };
     let report = analyze_erc4626_vault(&build_vault(config));
     assert!(report.surface.is_vault);
@@ -1308,4 +1724,220 @@ fn json_report_is_deterministic_and_roundtrips() {
     let roundtrip: VaultSecurityReport =
         serde_json::from_str(&json_first).expect("report parses back");
     assert_eq!(roundtrip, first);
+}
+
+#[test]
+fn naive_vault_with_post_div_state_add_still_flags_inflation_and_floor_rounding() {
+    let config = VaultConfig {
+        post_div_state_add: true,
+        noise_before_div: true,
+        ..naive_vault_config()
+    };
+    let report = analyze_erc4626_vault(&build_vault(config));
+    assert!(report.surface.is_vault);
+    assert_eq!(report.accounting_model, AccountingModel::LiveTokenBalance);
+    assert!(!report.virtual_offset);
+    assert_eq!(report.rounding.withdraw, RoundingDirection::Floor);
+    assert_eq!(report.rounding.mint, RoundingDirection::Floor);
+    assert_eq!(report.verdict, VaultVerdict::Vulnerable);
+    assert_eq!(
+        findings_of(&report, FindingKind::InflationAttackRisk).len(),
+        1
+    );
+    let floor = findings_of(&report, FindingKind::UnsafeFloorRoundingInWithdrawOrMint);
+    assert_eq!(floor.len(), 2);
+    let selectors: BTreeSet<&str> = floor
+        .iter()
+        .filter_map(|finding| finding.selector.as_deref())
+        .collect();
+    assert!(selectors.contains(&selector_hex(SEL_WITHDRAW).as_str()));
+    assert!(selectors.contains(&selector_hex(SEL_MINT).as_str()));
+}
+
+#[test]
+fn solmate_muldiv_up_sub_div_add_one_is_ceiling_rounding() {
+    let config = VaultConfig {
+        ceiling: CeilingFixture::SolmateMulDivUp,
+        ..naive_vault_config()
+    };
+    let report = analyze_erc4626_vault(&build_vault(config));
+    assert_eq!(report.rounding.withdraw, RoundingDirection::Ceiling);
+    assert_eq!(report.rounding.mint, RoundingDirection::Ceiling);
+    assert!(report.rounding.withdraw_compliant);
+    assert!(report.rounding.mint_compliant);
+    assert_eq!(report.rounding.preview_withdraw, RoundingDirection::Ceiling);
+    assert_eq!(report.rounding.preview_mint, RoundingDirection::Ceiling);
+    assert!(findings_of(&report, FindingKind::UnsafeFloorRoundingInWithdrawOrMint).is_empty());
+}
+
+#[test]
+fn openzeppelin_mulmod_gt_is_ceiling_rounding() {
+    let config = VaultConfig {
+        ceiling: CeilingFixture::MulMod,
+        ..hardened_vault_config()
+    };
+    let report = analyze_erc4626_vault(&build_vault(config));
+    assert_eq!(report.rounding.withdraw, RoundingDirection::Ceiling);
+    assert_eq!(report.rounding.mint, RoundingDirection::Ceiling);
+    assert!(report.rounding.withdraw_compliant);
+    assert!(report.rounding.mint_compliant);
+    assert_eq!(report.rounding.withdraw, report.rounding.preview_withdraw);
+    assert_eq!(report.rounding.mint, report.rounding.preview_mint);
+    assert_eq!(report.verdict, VaultVerdict::Safe);
+}
+
+#[test]
+fn hybrid_balance_of_self_plus_strategy_sload_is_donation_sensitive() {
+    let config = VaultConfig {
+        accounting: AccountingFixture::Hybrid,
+        virtual_offset: false,
+        zero_shares_guard: true,
+        ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
+    };
+    let report = analyze_erc4626_vault(&build_vault(config));
+    assert!(report.surface.is_vault);
+    assert_eq!(report.accounting_model, AccountingModel::HybridOrUnknown);
+    assert!(!report.virtual_offset);
+    let inflation = findings_of(&report, FindingKind::InflationAttackRisk);
+    assert_eq!(inflation.len(), 1);
+    assert_eq!(inflation[0].severity, Severity::Critical);
+    assert_eq!(report.verdict, VaultVerdict::Vulnerable);
+    assert_eq!(
+        findings_of(&report, FindingKind::LiveBalanceAccounting).len(),
+        1
+    );
+}
+
+#[test]
+fn preview_mint_and_withdraw_rounding_is_consistent() {
+    let floor = analyze_erc4626_vault(&build_vault(VaultConfig {
+        ceiling: CeilingFixture::Floor,
+        ..hardened_vault_config()
+    }));
+    assert_eq!(floor.rounding.preview_mint, floor.rounding.mint);
+    assert_eq!(floor.rounding.preview_withdraw, floor.rounding.withdraw);
+    assert_eq!(floor.rounding.preview_mint, RoundingDirection::Floor);
+    assert_eq!(floor.rounding.preview_withdraw, RoundingDirection::Floor);
+
+    let ceiling = analyze_erc4626_vault(&build_vault(hardened_vault_config()));
+    assert_eq!(ceiling.rounding.preview_mint, ceiling.rounding.mint);
+    assert_eq!(ceiling.rounding.preview_withdraw, ceiling.rounding.withdraw);
+    assert_eq!(ceiling.rounding.preview_mint, RoundingDirection::Ceiling);
+    assert_eq!(
+        ceiling.rounding.preview_withdraw,
+        RoundingDirection::Ceiling
+    );
+    assert_eq!(ceiling.rounding.preview_deposit, RoundingDirection::Floor);
+    assert_eq!(ceiling.rounding.preview_redeem, RoundingDirection::Floor);
+}
+
+#[test]
+fn balance_of_other_address_or_other_function_is_not_live_total_assets() {
+    let other_address = analyze_erc4626_vault(&build_vault(VaultConfig {
+        accounting: AccountingFixture::OtherAddressBalance,
+        virtual_offset: false,
+        zero_shares_guard: true,
+        ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
+    }));
+    assert_eq!(
+        other_address.accounting_model,
+        AccountingModel::HybridOrUnknown
+    );
+    assert!(findings_of(&other_address, FindingKind::LiveBalanceAccounting).is_empty());
+    assert!(findings_of(&other_address, FindingKind::InflationAttackRisk).is_empty());
+
+    let stray = analyze_erc4626_vault(&build_vault(VaultConfig {
+        accounting: AccountingFixture::StrayBalanceInDeposit,
+        virtual_offset: false,
+        zero_shares_guard: true,
+        ceiling: CeilingFixture::ModAdjust,
+        post_div_state_add: false,
+        noise_before_div: false,
+    }));
+    assert_eq!(stray.accounting_model, AccountingModel::InternalAccounting);
+    assert!(findings_of(&stray, FindingKind::LiveBalanceAccounting).is_empty());
+    assert!(findings_of(&stray, FindingKind::InflationAttackRisk).is_empty());
+}
+
+#[test]
+fn inverted_zero_shares_guard_polarity_is_not_accepted() {
+    let mut a = Asm::new();
+    emit_dispatcher(&mut a, &VAULT_ENTRIES);
+    a.label("fallback");
+    a.op(0x5b);
+    emit_revert(&mut a);
+    a.label("fn_asset");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x54);
+    emit_return_word(&mut a);
+    a.label("fn_total_assets");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x54);
+    emit_return_word(&mut a);
+    for label in [
+        "fn_convert_to_shares",
+        "fn_convert_to_assets",
+        "fn_mint",
+        "fn_withdraw",
+        "fn_redeem",
+        "fn_preview_deposit",
+        "fn_preview_mint",
+        "fn_preview_withdraw",
+        "fn_preview_redeem",
+    ] {
+        a.label(label);
+        a.op(0x5b);
+        emit_share_math(&mut a, false);
+        emit_return_word(&mut a);
+    }
+    a.label("fn_deposit");
+    a.op(0x5b);
+    emit_share_math(&mut a, false);
+    a.op(0x15); // ISZERO
+    a.op(0x15); // ISZERO (inverted: reverts when shares != 0)
+    a.push2_label("bad_revert");
+    a.op(0x57); // JUMPI
+    emit_return_word(&mut a);
+    a.label("bad_revert");
+    a.op(0x5b);
+    emit_revert(&mut a);
+
+    let report = analyze_erc4626_vault(&a.finish());
+    assert!(report.surface.is_vault);
+    assert!(!report.zero_shares_guard);
+    assert_eq!(
+        findings_of(&report, FindingKind::ZeroSharesMintAllowed).len(),
+        1
+    );
+}
+
+#[test]
+fn redeem_without_zero_assets_guard_is_flagged() {
+    let guarded = analyze_erc4626_vault(&build_vault(hardened_vault_config()));
+    assert!(findings_of(&guarded, FindingKind::ZeroAssetsRedeemAllowed).is_empty());
+    let unguarded = analyze_erc4626_vault(&build_vault(naive_vault_config()));
+    let finding = findings_of(&unguarded, FindingKind::ZeroAssetsRedeemAllowed);
+    assert_eq!(finding.len(), 1);
+    assert_eq!(finding[0].severity, Severity::Medium);
+    assert_eq!(
+        finding[0].selector.as_deref(),
+        Some(selector_hex(SEL_REDEEM).as_str())
+    );
+}
+
+#[test]
+fn plain_erc721_negative_control_is_not_a_vault() {
+    let report = analyze_erc4626_vault(&build_erc721());
+    assert!(!report.surface.is_vault);
+    assert!(report.surface.present_selectors.is_empty());
+    assert_eq!(report.surface.missing_selectors.len(), 8);
+    assert_eq!(report.accounting_model, AccountingModel::HybridOrUnknown);
+    assert!(report.findings.is_empty());
+    assert_eq!(report.verdict, VaultVerdict::Safe);
 }
