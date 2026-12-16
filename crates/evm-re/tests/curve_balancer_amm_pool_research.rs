@@ -731,23 +731,80 @@ fn is_timestamp_ramp_guard(g: &GuardInfo) -> bool {
     relation_ok(&g.expr, g.nonzero)
 }
 
-fn expr_contains_lock_access_full(expr: &Expr, shared_slots: &BTreeSet<[u8; 32]>) -> bool {
-    match expr {
-        Expr::Add(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Sub(a, b) => {
-            expr_contains_lock_access_full(a, shared_slots)
-                || expr_contains_lock_access_full(b, shared_slots)
+fn is_unlocked_lock_const(expr: &Expr) -> bool {
+    matches!(expr.minor(), Some(v) if v == 0 || v == 2)
+}
+
+/// Returns the storage slot of a correctly-polarized reentrancy lock guard.
+/// The required continuation predicate must be `SLOAD(slot) == c` where `c`
+/// is an unlocked marker (0 or Vyper's 2). Inverted checks such as
+/// `require(lock != 0)` normalize to `Eq(..., nonzero = false)` and are
+/// deliberately rejected.
+fn lock_guard_slot(g: &GuardInfo) -> Option<[u8; 32]> {
+    if !g.nonzero {
+        return None;
+    }
+    let Expr::Eq(a, b) = &g.expr else {
+        return None;
+    };
+    let slot_of = |e: &Expr| match e {
+        Expr::SLoad(inner) | Expr::TLoad(inner) => static_slot(inner),
+        _ => None,
+    };
+    if let Some(slot) = slot_of(a)
+        && is_unlocked_lock_const(b)
+    {
+        return Some(slot);
+    }
+    if let Some(slot) = slot_of(b)
+        && is_unlocked_lock_const(a)
+    {
+        return Some(slot);
+    }
+    None
+}
+
+/// Slots the exit function uses as its own reentrancy lock.
+fn exit_lock_slots(f: &FunctionModel) -> BTreeSet<[u8; 32]> {
+    let mut guard_slots = BTreeSet::new();
+    for g in &f.guards {
+        if let Some(slot) = lock_guard_slot(g) {
+            guard_slots.insert(slot);
         }
-        Expr::Lt(a, b) | Expr::Gt(a, b) | Expr::Eq(a, b) => {
-            expr_contains_lock_access_full(a, shared_slots)
-                || expr_contains_lock_access_full(b, shared_slots)
+    }
+    let mut stored_small = BTreeSet::new();
+    let mut stored_strong = BTreeSet::new();
+    for lift in f.lifts.values() {
+        for ev in lift.sstores.iter().chain(lift.tstores.iter()) {
+            let Some(slot) = ev.slot else {
+                continue;
+            };
+            if let Some(v) = ev.value.minor() {
+                if v <= 3 {
+                    stored_small.insert(slot);
+                }
+                if v == 2 || v == 3 {
+                    stored_strong.insert(slot);
+                }
+            }
         }
-        Expr::Not(e) | Expr::Calldata(e) => expr_contains_lock_access_full(e, shared_slots),
-        Expr::SLoad(inner) | Expr::TLoad(inner) => {
-            let is_shared = static_slot(inner).is_some_and(|s| shared_slots.contains(&s));
-            !is_shared || expr_contains_lock_access_full(inner, shared_slots)
-        }
-        Expr::CallResult(_) => true,
-        Expr::Const(_) | Expr::Caller | Expr::Origin | Expr::Timestamp | Expr::Unknown => false,
+    }
+    let mut slots = stored_strong;
+    slots.extend(guard_slots.intersection(&stored_small).copied());
+    slots
+}
+
+/// Balancer V2's vault-context probe (`STATICCALL` to the Vault gated by
+/// success/failure) is also a valid oracle read guard.
+fn is_vault_context_guard(g: &GuardInfo) -> bool {
+    if !g.nonzero {
+        return false;
+    }
+    match &g.expr {
+        Expr::CallResult(inner) => inner
+            .is_address_const()
+            .is_some_and(|addr| addr == BALANCER_VAULT),
+        _ => false,
     }
 }
 
@@ -950,6 +1007,7 @@ fn can_reach_shared_store(
             let has_shared_store = lift
                 .sstores
                 .iter()
+                .chain(lift.tstores.iter())
                 .any(|ev| ev.slot.is_some_and(|s| shared_slots.contains(&s)));
             if has_shared_store {
                 return true;
@@ -986,13 +1044,27 @@ fn detect_read_only_reentrancy(
         if exit_slots.is_empty() {
             continue;
         }
+        let exit_lock = exit_lock_slots(exit_fn);
         for oracle_fn in functions
             .iter()
             .filter(|f| oracle_selectors.contains(&f.selector))
         {
+            let oracle_lock_slots: BTreeSet<[u8; 32]> = oracle_fn
+                .guards
+                .iter()
+                .filter_map(lock_guard_slot)
+                .collect();
             let oracle_slots = oracle_fn.static_reads();
-            let shared: BTreeSet<[u8; 32]> =
+            let mut shared: BTreeSet<[u8; 32]> =
                 oracle_slots.intersection(&exit_slots).copied().collect();
+            // Reentrancy lock slots are not the balance/supply state whose
+            // stale read is exploitable. Excluding them also prevents the lock
+            // reset after the ETH transfer from being mistaken for a pending
+            // balance update, and prevents oracle-side lock SLOADs themselves
+            // from being reported as unprotected reads.
+            for slot in exit_lock.iter().chain(oracle_lock_slots.iter()) {
+                shared.remove(slot);
+            }
             if shared.is_empty() {
                 continue;
             }
@@ -1001,55 +1073,12 @@ fn detect_read_only_reentrancy(
                 continue;
             }
 
-            // Compute which blocks can be entered without any prior shared-slot store.
-            let mut unstored_entry = BTreeSet::new();
-            let mut queue = VecDeque::new();
-            unstored_entry.insert(exit_fn.entry_pc);
-            queue.push_back(exit_fn.entry_pc);
-            while let Some(pc) = queue.pop_front() {
-                let lift = exit_fn.lifts.get(&pc);
-                let stores_shared = lift.is_some_and(|l| {
-                    l.sstores
-                        .iter()
-                        .chain(l.tstores.iter())
-                        .any(|ev| ev.slot.is_some_and(|s| shared.contains(&s)))
-                });
-                if stores_shared {
-                    continue;
-                }
-                if let Some(block) = cfg.blocks.get(&pc) {
-                    for edge in &block.edges {
-                        if exit_fn.reachable.contains(&edge.target_pc)
-                            && unstored_entry.insert(edge.target_pc)
-                        {
-                            queue.push_back(edge.target_pc);
-                        }
-                    }
-                }
-            }
-
             let mut vulnerable_call: Option<(usize, [u8; 32])> = None;
             'call_search: for &block_pc in &exit_fn.reachable {
                 let Some(lift) = exit_fn.lifts.get(&block_pc) else {
                     continue;
                 };
-                if !unstored_entry.contains(&block_pc) {
-                    continue;
-                }
-                let first_shared_store_order = lift
-                    .sstores
-                    .iter()
-                    .chain(lift.tstores.iter())
-                    .filter(|ev| ev.slot.is_some_and(|s| shared.contains(&s)))
-                    .map(|ev| ev.order)
-                    .min();
                 for call in lift.calls.iter().filter(|c| is_nonzero_eth_call(c)) {
-                    if let Some(store_order) = first_shared_store_order
-                        && call.order > store_order
-                    {
-                        // Strict CEI on this path: state is updated before the ETH send.
-                        continue;
-                    }
                     let stores_after_same_block =
                         lift.sstores.iter().chain(lift.tstores.iter()).any(|ev| {
                             ev.order > call.order && ev.slot.is_some_and(|s| shared.contains(&s))
@@ -1075,18 +1104,29 @@ fn detect_read_only_reentrancy(
                 continue;
             };
 
-            // Is every shared-slot read protected by a dominating lock/context guard?
+            // Is every shared-slot read protected by a dominating,
+            // polarity-correct guard? A lock guard must reference the SAME
+            // lock slot the exit function uses; a mismatched lock slot does not
+            // prevent reentrancy into the oracle.
             let mut unprotected_read: Option<LoadEvent> = None;
             for read in &shared_reads {
                 let protected = oracle_fn.guards.iter().any(|g| {
-                    expr_contains_lock_access_full(&g.expr, &shared)
-                        && block_dominates(
-                            cfg,
-                            &oracle_fn.reachable,
-                            oracle_fn.entry_pc,
-                            g.block_pc,
-                            read.block_pc,
-                        )
+                    if !block_dominates(
+                        cfg,
+                        &oracle_fn.reachable,
+                        oracle_fn.entry_pc,
+                        g.block_pc,
+                        read.block_pc,
+                    ) {
+                        return false;
+                    }
+                    if is_vault_context_guard(g) {
+                        return true;
+                    }
+                    let Some(slot) = lock_guard_slot(g) else {
+                        return false;
+                    };
+                    exit_lock.is_empty() || exit_lock.contains(&slot)
                 });
                 if !protected {
                     unprotected_read = Some(read.clone());
@@ -1273,14 +1313,52 @@ fn detect_unprotected_callbacks(
 // Detector 4: unbounded invariant convergence loop
 // ---------------------------------------------------------------------------
 
-fn contains_const_cap_comparison(expr: &Expr) -> bool {
+fn const_iteration_cap(expr: &Expr) -> Option<u64> {
+    // `1` is commonly a convergence tolerance (`abs(D - Dprev) <= 1`), not an
+    // iteration bound, so it must not turn an unbounded Newton loop into a
+    // "bounded" one.
+    expr.minor().filter(|&v| (2..=MAX_LOOP_CAP).contains(&v))
+}
+
+fn is_nonconstant(expr: &Expr) -> bool {
+    expr.minor().is_none()
+}
+
+/// True iff `cond` (evaluated as required truth value `required_nonzero`)
+/// encodes a monotone upper bound on an induction variable:
+///   i < c, c > i, i != c, i <= c
+/// Inverted forms (`i > c` as the continue condition) and equality-to-cap
+/// continue tests are rejected.
+fn is_valid_cap_pred(cond: &Expr, required_nonzero: bool) -> bool {
+    let (expr, nonzero) = normalize_pred(cond.clone(), required_nonzero);
     match expr {
-        Expr::Lt(a, b) | Expr::Gt(a, b) | Expr::Eq(a, b) => {
-            let is_cap = |e: &Expr| e.minor().is_some_and(|v| (1..=MAX_LOOP_CAP).contains(&v));
-            let other_nonconst = |e: &Expr| e.minor().is_none();
-            (is_cap(a) && other_nonconst(b)) || (is_cap(b) && other_nonconst(a))
+        Expr::Lt(a, b) => {
+            if nonzero {
+                // a < b: valid only when b is the cap and a is the counter.
+                const_iteration_cap(&b).is_some() && is_nonconstant(&a)
+            } else {
+                // NOT(a < b) => a >= b: valid only as cap >= counter.
+                const_iteration_cap(&a).is_some() && is_nonconstant(&b)
+            }
         }
-        Expr::Not(e) => contains_const_cap_comparison(e),
+        Expr::Gt(a, b) => {
+            if nonzero {
+                // a > b: valid only as cap > counter.
+                const_iteration_cap(&a).is_some() && is_nonconstant(&b)
+            } else {
+                // NOT(a > b) => a <= b: valid only as counter <= cap.
+                is_nonconstant(&a) && const_iteration_cap(&b).is_some()
+            }
+        }
+        Expr::Eq(a, b) => {
+            if nonzero {
+                false
+            } else {
+                // NOT(a == b) => a != b, i.e. `EQ(i, cap) -> break`.
+                (const_iteration_cap(&a).is_some() && is_nonconstant(&b))
+                    || (const_iteration_cap(&b).is_some() && is_nonconstant(&a))
+            }
+        }
         _ => false,
     }
 }
@@ -1309,16 +1387,28 @@ fn detect_unbounded_loops(
                 continue;
             };
             let last_byte = insns[block.insn_end - 1].opcode.byte;
-            if last_byte != 0x57 {
-                continue;
+            let mut headers = Vec::new();
+            if last_byte == 0x57 {
+                for edge in &block.edges {
+                    if edge.kind == EdgeKind::ConditionalJumpTrue
+                        && edge.target_pc <= latch_pc
+                        && f.reachable.contains(&edge.target_pc)
+                    {
+                        headers.push(edge.target_pc);
+                    }
+                }
+            } else if last_byte == 0x56 {
+                for edge in &block.edges {
+                    if edge.kind == EdgeKind::Jump
+                        && edge.target_pc <= latch_pc
+                        && f.reachable.contains(&edge.target_pc)
+                    {
+                        headers.push(edge.target_pc);
+                    }
+                }
             }
-            for edge in &block.edges {
-                let header_pc = edge.target_pc;
-                if edge.kind != EdgeKind::ConditionalJumpTrue
-                    || header_pc > latch_pc
-                    || !f.reachable.contains(&header_pc)
-                    || !seen_headers.insert((header_pc, latch_pc))
-                {
+            for header_pc in headers {
+                if !seen_headers.insert((header_pc, latch_pc)) {
                     continue;
                 }
                 // Forward reachable from the header, intersected with blocks
@@ -1374,10 +1464,30 @@ fn detect_unbounded_loops(
                     {
                         return false;
                     }
-                    f.lifts
-                        .get(&pc)
-                        .and_then(|l| l.jumpi.as_ref())
-                        .is_some_and(|j| contains_const_cap_comparison(&j.cond))
+                    let Some(block) = cfg.blocks.get(&pc) else {
+                        return false;
+                    };
+                    let last = insns[block.insn_end - 1].opcode.byte;
+                    if last != 0x57 {
+                        return false;
+                    }
+                    let Some(j) = f.lifts.get(&pc).and_then(|l| l.jumpi.as_ref()) else {
+                        return false;
+                    };
+                    let true_in_loop = block.edges.iter().any(|e| {
+                        e.kind == EdgeKind::ConditionalJumpTrue
+                            && loop_blocks.contains(&e.target_pc)
+                    });
+                    let false_in_loop = block.edges.iter().any(|e| {
+                        e.kind == EdgeKind::ConditionalJumpFalse
+                            && loop_blocks.contains(&e.target_pc)
+                    });
+                    let required_nonzero = match (true_in_loop, false_in_loop) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => return false,
+                    };
+                    is_valid_cap_pred(&j.cond, required_nonzero)
                 });
                 if bounded {
                     continue;
@@ -1630,6 +1740,67 @@ fn emit_timestamp_add_guard(asm: &mut Asm, min_time: u32, revert: &str) {
     asm.op(0x35); // future_time
     asm.op(0x10); // LT: future_time < TIMESTAMP + min_time
     asm.jumpi(revert);
+}
+
+fn emit_lock_guard(asm: &mut Asm, slot: u8, revert: &str) {
+    // require SLOAD(slot) == 0
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.push0();
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi(revert);
+}
+
+fn emit_lock_guard_inverted(asm: &mut Asm, slot: u8, revert: &str) {
+    // Inverted polarity: proceed only when SLOAD(slot) != 0.
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.push0();
+    asm.op(0x14);
+    asm.jumpi(revert);
+}
+
+fn emit_timestamp_add_le_guard(asm: &mut Asm, min_time: u32, revert: &str) {
+    // Revert when TIMESTAMP + min_time > future_time, i.e. require
+    // TIMESTAMP + min_time <= future_time.
+    asm.op(0x42); // TIMESTAMP
+    asm.push3(min_time);
+    asm.op(0x01); // ADD
+    asm.push1(4);
+    asm.op(0x35); // future_time
+    asm.op(0x90); // SWAP1
+    asm.op(0x11); // GT: TIMESTAMP + min_time > future_time
+    asm.jumpi(revert);
+}
+
+fn emit_vault_guard_reversed(asm: &mut Asm, revert: &str) {
+    // PUSH20 vault; CALLER; EQ; ISZERO; JUMPI revert
+    asm.push20(BALANCER_VAULT);
+    asm.op(0x33); // CALLER
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi(revert);
+}
+
+fn emit_vault_guard_branch_continue(asm: &mut Asm, ok: &str, revert: &str) {
+    // CALLER; PUSH20 vault; EQ; JUMPI ok; JUMP revert; ok:
+    asm.op(0x33);
+    asm.push20(BALANCER_VAULT);
+    asm.op(0x14);
+    asm.jumpi(ok);
+    asm.jump(revert);
+    asm.label(ok);
+}
+
+fn emit_vault_guard_reversed_branch_continue(asm: &mut Asm, ok: &str, revert: &str) {
+    // PUSH20 vault; CALLER; EQ; JUMPI ok; JUMP revert; ok:
+    asm.push20(BALANCER_VAULT);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.jumpi(ok);
+    asm.jump(revert);
+    asm.label(ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -2507,5 +2678,524 @@ fn adversarial_24kib_latency_is_bounded() {
         elapsed < Duration::from_secs(1),
         "24 KiB adversarial analysis took {elapsed:?}"
     );
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn read_only_reentrancy_curve_locked_exit_unlocked_oracle_is_critical() {
+    // July 2023 Curve/Vyper pattern: remove_liquidity is @nonreentrant, but
+    // get_virtual_price does not enforce the same lock slot.
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "CurveBalancerReadOnlyReentrancy"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn read_only_reentrancy_mismatched_lock_slot_is_critical() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    emit_lock_guard(&mut asm, 0x30, "view_revert");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    emit_revert_sink(&mut asm, "view_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "CurveBalancerReadOnlyReentrancy"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn read_only_reentrancy_inverted_oracle_lock_is_critical() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    emit_lock_guard_inverted(&mut asm, 0x20, "view_revert");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    emit_revert_sink(&mut asm, "view_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "CurveBalancerReadOnlyReentrancy"
+    );
+}
+
+#[test]
+fn read_only_reentrancy_matching_oracle_lock_slot_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    emit_lock_guard(&mut asm, 0x20, "view_revert");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    emit_revert_sink(&mut asm, "view_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn read_only_reentrancy_locked_exit_unrelated_view_slot_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    asm.push1(2);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn read_only_reentrancy_locked_exit_strict_cei_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_store_const(&mut asm, 1, 9);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn read_only_reentrancy_staticcall_with_locked_exit_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    emit_lock_guard(&mut asm, 0x20, "exit_revert");
+    emit_store_const(&mut asm, 0x20, 2);
+    emit_staticcall(&mut asm, RECIPIENT_ADDRESS);
+    asm.op(0x50);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 0);
+    asm.op(0x00);
+    asm.label("view_fn");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn safe_ramp_a_add_le_timelock_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("ramp", SEL_RAMP_A)]);
+    asm.label("ramp");
+    emit_admin_eq_guard(&mut asm, OTHER_ADDRESS, "revert");
+    emit_timestamp_add_le_guard(&mut asm, MIN_RAMP_TIME as u32, "revert");
+    emit_store_calldata_arg0(&mut asm, 1);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn ramp_a_timelock_guard_after_store_is_high() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("ramp", SEL_RAMP_A)]);
+    asm.label("ramp");
+    emit_admin_eq_guard(&mut asm, OTHER_ADDRESS, "revert");
+    emit_store_calldata_arg0(&mut asm, 1);
+    emit_timestamp_sub_guard(&mut asm, MIN_RAMP_TIME as u32, "revert");
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnsafeAmplificationRampNoTimelock"
+    );
+    assert_eq!(report.findings[0].severity, Severity::High);
+}
+
+#[test]
+fn stop_ramp_a_emergency_stop_is_not_flagged() {
+    let stop_selector = keccak_selector("stop_ramp_A()");
+    assert_ne!(stop_selector, SEL_RAMP_A);
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("stop_ramp", stop_selector)]);
+    asm.label("stop_ramp");
+    emit_admin_eq_guard(&mut asm, OTHER_ADDRESS, "revert");
+    emit_store_const(&mut asm, 1, 0);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn callback_vault_guard_operand_orders_and_branch_polarities_are_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("swap", SEL_ON_SWAP),
+            ("join", SEL_ON_JOIN_POOL),
+            ("flash", SEL_RECEIVE_FLASH_LOAN),
+        ],
+    );
+    asm.label("swap");
+    emit_vault_guard_reversed(&mut asm, "revert");
+    emit_store_const(&mut asm, 3, 7);
+    asm.op(0x00);
+    asm.label("join");
+    emit_vault_guard_branch_continue(&mut asm, "join_ok", "revert");
+    emit_store_const(&mut asm, 3, 8);
+    asm.op(0x00);
+    asm.label("flash");
+    emit_vault_guard_reversed_branch_continue(&mut asm, "flash_ok", "revert");
+    emit_store_const(&mut asm, 3, 9);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn callback_vault_guard_after_store_is_critical() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("exit", SEL_ON_EXIT_POOL)]);
+    asm.label("exit");
+    emit_store_const(&mut asm, 3, 7);
+    emit_vault_guard(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnprotectedBalancerVaultCallback"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn callback_inverted_sload_vault_guard_is_critical() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("swap", SEL_ON_SWAP)]);
+    asm.label("swap");
+    // Inverted polarity: revert only when CALLER == SLOAD(0).
+    asm.op(0x33);
+    asm.push1(0);
+    asm.op(0x54);
+    asm.op(0x14);
+    asm.jumpi("revert");
+    emit_store_const(&mut asm, 3, 7);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnprotectedBalancerVaultCallback"
+    );
+}
+
+#[test]
+fn bounded_gt_255_invariant_loop_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("loop", SEL_GET_RATE)]);
+    asm.label("loop");
+    asm.push1(2);
+    asm.push1(4);
+    asm.op(0x02);
+    asm.push1(3);
+    asm.op(0x04);
+    asm.op(0x50);
+    asm.push1(0);
+    asm.op(0x54); // counter
+    asm.push2(0x00ff);
+    asm.op(0x11); // GT: 255 > counter
+    asm.jumpi("loop");
+    asm.op(0x00);
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn bounded_eq_255_break_invariant_loop_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("loop", SEL_GET_RATE)]);
+    asm.label("loop");
+    asm.push1(2);
+    asm.push1(4);
+    asm.op(0x02);
+    asm.push1(3);
+    asm.op(0x04);
+    asm.op(0x50);
+    asm.push1(0);
+    asm.op(0x54); // counter
+    asm.push2(0x00ff);
+    asm.op(0x14); // EQ(counter, 255)
+    asm.jumpi("done"); // break when counter == 255
+    asm.jump("loop");
+    asm.label("done");
+    asm.op(0x00);
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn unbounded_convergence_only_loop_with_tolerance_is_medium() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("loop", SEL_GET_RATE)]);
+    asm.label("loop");
+    asm.push1(2);
+    asm.push1(4);
+    asm.op(0x02);
+    asm.push1(3);
+    asm.op(0x04);
+    asm.op(0x50);
+    asm.push1(5);
+    asm.push1(6);
+    asm.op(0x03); // D - Dprev
+    asm.push1(1);
+    asm.op(0x90);
+    asm.op(0x11); // GT: diff > 1 (convergence tolerance only)
+    asm.jumpi("loop");
+    asm.op(0x00);
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnboundedInvariantConvergenceLoop"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Medium);
+}
+
+#[test]
+fn inverted_counter_gt_i_255_loop_is_medium() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("loop", SEL_GET_RATE)]);
+    asm.label("loop");
+    asm.push1(2);
+    asm.push1(4);
+    asm.op(0x02);
+    asm.push1(3);
+    asm.op(0x04);
+    asm.op(0x50);
+    asm.push2(0x00ff);
+    asm.push1(0);
+    asm.op(0x54); // counter
+    asm.op(0x11); // GT: counter > 255 (inverted lower bound)
+    asm.jumpi("loop");
+    asm.op(0x00);
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnboundedInvariantConvergenceLoop"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Medium);
+}
+
+#[test]
+fn straight_line_div_mul_invariant_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("rate", SEL_GET_RATE)]);
+    asm.label("rate");
+    asm.push1(2);
+    asm.push1(4);
+    asm.op(0x02);
+    asm.push1(3);
+    asm.op(0x04);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn ramp_a_admin_guard_after_store_is_critical() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("ramp", SEL_RAMP_A)]);
+    asm.label("ramp");
+    emit_store_calldata_arg0(&mut asm, 1);
+    emit_admin_eq_guard(&mut asm, OTHER_ADDRESS, "revert");
+    emit_timestamp_sub_guard(&mut asm, MIN_RAMP_TIME as u32, "revert");
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(
+        report.findings[0].detector,
+        "UnsafeAmplificationRampNoTimelock"
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn callback_vault_sload_guard_reversed_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[("swap", SEL_ON_SWAP)]);
+    asm.label("swap");
+    asm.push1(0);
+    asm.op(0x54); // SLOAD(0)
+    asm.op(0x33); // CALLER
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi("revert");
+    emit_store_const(&mut asm, 3, 7);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_amm_security(&asm.finish());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn read_only_reentrancy_vyper_unlocked_const_lock_is_clean() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            ("exit_fn", SEL_REMOVE_LIQUIDITY),
+            ("view_fn", SEL_GET_VIRTUAL_PRICE),
+        ],
+    );
+    asm.label("exit_fn");
+    // Vyper-style unlocked marker 2, locked marker 3.
+    asm.push1(0x20);
+    asm.op(0x54);
+    asm.push1(2);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("exit_revert");
+    emit_store_const(&mut asm, 0x20, 3);
+    emit_eth_call(&mut asm, Some(1), RECIPIENT_ADDRESS);
+    emit_store_const(&mut asm, 1, 9);
+    emit_store_const(&mut asm, 0x20, 2);
+    asm.op(0x00);
+    asm.label("view_fn");
+    asm.push1(0x20);
+    asm.op(0x54);
+    asm.push1(2);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("view_revert");
+    asm.push1(1);
+    asm.op(0x54);
+    asm.op(0x50);
+    asm.op(0x00);
+    emit_revert_sink(&mut asm, "exit_revert");
+    emit_revert_sink(&mut asm, "view_revert");
+    let report = analyze_amm_security(&asm.finish());
     assert!(report.findings.is_empty());
 }
