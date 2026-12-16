@@ -33,6 +33,17 @@ fn selector_hex(sel: [u8; 4]) -> String {
     format!("0x{}", hex::encode(sel))
 }
 
+// Canonical mainnet stETH / wstETH token addresses used as rebasing-integration
+// evidence when a contract does not expose explicit share-conversion selectors.
+const STETH_ADDRESS: [u8; 20] = [
+    0xae, 0x7a, 0xb9, 0x65, 0x20, 0xde, 0x3a, 0x18, 0xe5, 0xe1, 0x11, 0xb5, 0xea, 0xab, 0x09, 0x53,
+    0x12, 0xd7, 0xfe, 0x84,
+];
+const WSTETH_ADDRESS: [u8; 20] = [
+    0x7f, 0x39, 0xc5, 0x81, 0xf5, 0x95, 0xb5, 0x3c, 0x5c, 0xb1, 0x9b, 0xd0, 0xb3, 0xf8, 0xda, 0x6c,
+    0x93, 0x5e, 0x2c, 0xa0,
+];
+
 #[derive(Clone, Debug)]
 struct Selectors {
     get_shares_by_pooled_eth: [u8; 4],
@@ -181,6 +192,8 @@ const T_TOTAL_UPDATE: u32 = 1 << 7;
 const T_AMOUNT_MUL_STORAGE: u32 = 1 << 8;
 const T_STRICT_EQ_BALANCE: u32 = 1 << 9;
 const T_TOLERANCE_CHECK: u32 = 1 << 10;
+const T_DELTA_MINUS_AMOUNT: u32 = 1 << 11;
+const T_CALLER_KEYED_STORAGE: u32 = 1 << 12;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KeyRole {
@@ -211,7 +224,9 @@ enum Kind {
     SelectorWord([u8; 4]),
     CalldataArg(u32),
     Caller,
+    Origin,
     This,
+    ConstWord([u8; 32]),
     Storage(SlotKey),
     Slot(SlotKey),
     CallResult([u8; 4]),
@@ -254,6 +269,22 @@ impl Val {
 
     fn has(&self, tag: u32) -> bool {
         self.tags & tag != 0
+    }
+}
+
+fn is_const_like(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Const(_) | Kind::ConstWord(_) | Kind::Selector(_) | Kind::SelectorWord(_)
+    )
+}
+
+fn const_is_zero(v: &Val) -> bool {
+    match &v.kind {
+        Kind::Const(0) => true,
+        Kind::ConstWord(word) => word.iter().all(|&b| b == 0),
+        Kind::Selector(sel) | Kind::SelectorWord(sel) => sel.iter().all(|&b| b == 0),
+        _ => false,
     }
 }
 
@@ -340,7 +371,6 @@ struct CallOp {
     block_pc: usize,
     selector: [u8; 4],
     args: Vec<Val>,
-    result: Val,
     #[allow(dead_code)]
     is_static: bool,
 }
@@ -568,6 +598,13 @@ fn binop(op: u8, lhs: &Val, rhs: &Val) -> Val {
                 if lhs.has(T_STORAGE_VALUE) && rhs.has(T_RAW_AMOUNT) {
                     tags |= T_TOTAL_UPDATE;
                 }
+                if (lhs.has(T_BALANCE_DELTA) && rhs.has(T_RAW_AMOUNT))
+                    || (rhs.has(T_BALANCE_DELTA) && lhs.has(T_RAW_AMOUNT))
+                    || (lhs.has(T_BALANCE_THIS) && rhs.has(T_EXPECTED_BALANCE))
+                    || (rhs.has(T_BALANCE_THIS) && lhs.has(T_EXPECTED_BALANCE))
+                {
+                    tags |= T_DELTA_MINUS_AMOUNT;
+                }
                 Kind::Binary(op)
             }
         }
@@ -606,15 +643,31 @@ fn binop(op: u8, lhs: &Val, rhs: &Val) -> Val {
                 || (balance_lhs
                     && balance_rhs
                     && (lhs.has(T_BALANCE_THIS) || rhs.has(T_BALANCE_THIS)))
+                || (lhs.has(T_DELTA_MINUS_AMOUNT) && const_is_zero(rhs))
+                || (rhs.has(T_DELTA_MINUS_AMOUNT) && const_is_zero(lhs))
             {
                 tags |= T_STRICT_EQ_BALANCE;
             }
-            let caller_eq = (lhs.kind == Kind::Caller
-                && matches!(rhs.kind, Kind::Storage(_) | Kind::Const(_)))
-                || (rhs.kind == Kind::Caller
-                    && matches!(lhs.kind, Kind::Storage(_) | Kind::Const(_)));
+            let caller_eq = (lhs.kind == Kind::Caller && is_const_like(&rhs.kind))
+                || (rhs.kind == Kind::Caller && is_const_like(&lhs.kind))
+                || (lhs.kind == Kind::Caller && matches!(rhs.kind, Kind::Storage(_)))
+                || (rhs.kind == Kind::Caller && matches!(lhs.kind, Kind::Storage(_)));
+            let role_eq = (lhs.has(T_CALLER_KEYED_STORAGE) && is_const_like(&rhs.kind))
+                || (rhs.has(T_CALLER_KEYED_STORAGE) && is_const_like(&lhs.kind));
             if caller_eq {
                 Kind::Cond(CondKind::CallerEq)
+            } else if role_eq {
+                let other = if lhs.has(T_CALLER_KEYED_STORAGE) {
+                    &rhs
+                } else {
+                    &lhs
+                };
+                if const_is_zero(other) {
+                    // `role[caller] == 0` is true precisely when unauthorized.
+                    Kind::Cond(CondKind::CallerNeq)
+                } else {
+                    Kind::Cond(CondKind::CallerEq)
+                }
             } else {
                 Kind::Compare(op)
             }
@@ -627,6 +680,12 @@ fn binop(op: u8, lhs: &Val, rhs: &Val) -> Val {
                     CondKind::CallerNeq => CondKind::CallerEq,
                 };
                 Kind::Cond(flipped)
+            } else if lhs.has(T_DELTA_MINUS_AMOUNT) {
+                tags |= T_STRICT_EQ_BALANCE;
+                Kind::Compare(0x15)
+            } else if lhs.has(T_CALLER_KEYED_STORAGE) {
+                // `!role[caller]` is true precisely when unauthorized.
+                Kind::Cond(CondKind::CallerNeq)
             } else {
                 Kind::Compare(0x15)
             }
@@ -769,7 +828,6 @@ fn record_call(
             block_pc,
             selector,
             args,
-            result: result.clone(),
             is_static,
         },
     );
@@ -839,8 +897,14 @@ fn exec_block(
                     let mut bytes = [0u8; 4];
                     bytes.copy_from_slice(&insn.immediate);
                     Val::with_tags(Kind::Selector(bytes), 0)
-                } else {
+                } else if imm_len <= 8 {
                     Val::constant(insn.imm_as_u64().unwrap_or(0))
+                } else {
+                    let mut word = [0u8; 32];
+                    let start = 32usize.saturating_sub(imm_len.min(32));
+                    let src_start = imm_len.saturating_sub(32);
+                    word[start..].copy_from_slice(&insn.immediate[src_start..]);
+                    Val::with_tags(Kind::ConstWord(word), 0)
                 };
                 st.push(val);
             }
@@ -892,16 +956,22 @@ fn exec_block(
                 let size = st.pop();
                 let slot = match (offset.as_const(), size.as_const()) {
                     (Some(off), Some(0x40)) => {
-                        let key_val = st.mem.get(&off).cloned().unwrap_or_else(Val::unknown);
-                        let base_val = st
+                        let w0 = st.mem.get(&off).cloned().unwrap_or_else(Val::unknown);
+                        let w1 = st
                             .mem
                             .get(&off.saturating_add(0x20))
                             .cloned()
                             .unwrap_or_else(Val::unknown);
-                        if let Some(base) = base_val.as_const() {
+                        // Solidity: keccak256(key . slot); Vyper: keccak256(slot . key).
+                        if let Some(base) = w1.as_const() {
                             SlotKey::Mapping {
                                 base,
-                                key: key_role(&key_val),
+                                key: key_role(&w0),
+                            }
+                        } else if let Some(base) = w0.as_const() {
+                            SlotKey::Mapping {
+                                base,
+                                key: key_role(&w1),
                             }
                         } else {
                             SlotKey::Unknown
@@ -916,6 +986,7 @@ fn exec_block(
                 st.pop();
                 st.push(Val::unknown());
             }
+            0x32 => st.push(Val::with_tags(Kind::Origin, 0)),
             0x33 => st.push(Val::with_tags(Kind::Caller, 0)),
             0x34 => st.push(Val::constant(0)),
             0x35 => {
@@ -981,8 +1052,14 @@ fn exec_block(
                 let key = st.pop();
                 let slot = slot_from_key(&key);
                 let mut tags = T_STORAGE_VALUE;
-                if matches!(slot, SlotKey::Mapping { .. }) {
-                    tags |= 0;
+                if matches!(
+                    &slot,
+                    SlotKey::Mapping {
+                        key: KeyRole::Caller,
+                        ..
+                    }
+                ) {
+                    tags |= T_CALLER_KEYED_STORAGE;
                 }
                 st.push(Val::with_tags(Kind::Storage(slot), tags));
             }
@@ -1247,16 +1324,87 @@ fn compute_dominators(
 fn branch_guard_kind(branch: &BranchOp) -> Option<CondKind> {
     match &branch.cond.kind {
         Kind::Cond(c) => Some(c.clone()),
+        Kind::Storage(_) if branch.cond.has(T_CALLER_KEYED_STORAGE) => {
+            // Truthy role/allowance mapping keyed by msg.sender.
+            Some(CondKind::CallerEq)
+        }
         _ => None,
     }
 }
 
-/// True iff `target_block` is protected by a dominating caller guard whose
-/// unauthorized branch cannot reach the target.
+fn can_reach_block(cfg: &ControlFlowGraph, start: usize, target: usize, max_blocks: usize) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    queue.push_back(start);
+    while let Some(pc) = queue.pop_front() {
+        if !seen.insert(pc) || seen.len() > max_blocks {
+            continue;
+        }
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        for edge in &block.edges {
+            if edge.target_pc == target {
+                return true;
+            }
+            queue.push_back(edge.target_pc);
+        }
+    }
+    false
+}
+
+/// True iff every path from `start` terminates in a revert without ever reaching
+/// `forbidden_target`. A split branch with one reverting arm and one reachable
+/// target arm is therefore NOT protected.
+fn unauthorized_paths_revert_without_target(
+    cfg: &ControlFlowGraph,
+    start: usize,
+    forbidden_target: usize,
+    max_blocks: usize,
+) -> bool {
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    queue.push_back(start);
+    while let Some(pc) = queue.pop_front() {
+        if pc == forbidden_target {
+            return false;
+        }
+        if !seen.insert(pc) {
+            continue;
+        }
+        if seen.len() > max_blocks {
+            return false;
+        }
+        let Some(block) = cfg.blocks.get(&pc) else {
+            return false;
+        };
+        if block_has_revert(block) {
+            continue;
+        }
+        if block.ends_with_stop || block.ends_with_return || block.edges.is_empty() {
+            // Non-reverting exit: not an explicit authorization revert gate.
+            return false;
+        }
+        for edge in &block.edges {
+            if edge.target_pc == forbidden_target {
+                return false;
+            }
+            queue.push_back(edge.target_pc);
+        }
+    }
+    true
+}
+
+/// True iff `target_block` (at `site_pc`) is protected by a dominating caller
+/// guard whose unauthorized branch always reverts without reaching the target.
 fn is_guarded(
     cfg: &ControlFlowGraph,
     fa: &FunctionAnalysis,
     target_block: usize,
+    site_pc: usize,
     dom: &BTreeMap<usize, BTreeSet<usize>>,
 ) -> bool {
     for br in &fa.branches {
@@ -1270,7 +1418,12 @@ fn is_guarded(
         if !dominated {
             continue;
         }
-        // Authorized edge: truth of condition = (caller == owner).
+        // A guard branch in the same basic block executes after the CALL/transfer
+        // (the JUMPI terminates the block). Post-action authentication is not protection.
+        if guard_block == target_block && br.pc > site_pc {
+            continue;
+        }
+        // Authorized edge: truth of condition == authorized caller state.
         let authorized_pc = match kind {
             CondKind::CallerEq => br.true_pc,
             CondKind::CallerNeq => br.false_pc,
@@ -1285,17 +1438,17 @@ fn is_guarded(
         if !fa.reachable_blocks.contains(&auth_pc) {
             continue;
         }
-        if let Some(unauth_pc) = unauthorized_pc {
-            if unauth_pc == guard_block {
-                continue;
-            }
-            // If the unauthorized path can reach the target or is not a revert
-            // path that terminates, protection fails (inverted/weak guard).
-            let unauth_block = cfg.blocks.get(&unauth_pc);
-            let unauth_is_revert = unauth_block.is_some_and(block_has_revert);
-            if !unauth_is_revert && !leads_to_revert(cfg, unauth_pc) {
-                continue;
-            }
+        if !can_reach_block(cfg, auth_pc, target_block, 256) {
+            continue;
+        }
+        let Some(unauth_pc) = unauthorized_pc else {
+            continue;
+        };
+        if unauth_pc == guard_block {
+            continue;
+        }
+        if !unauthorized_paths_revert_without_target(cfg, unauth_pc, target_block, 256) {
+            continue;
         }
         return true;
     }
@@ -1331,85 +1484,98 @@ fn is_raw_amount_unconverted(v: &Val) -> bool {
 }
 
 fn has_share_evidence(fa: &FunctionAnalysis, sels: &Selectors) -> bool {
-    fa.calls
-        .iter()
-        .any(|c| sels.is_share_conversion(c.selector))
+    fa.calls.iter().any(|c| {
+        sels.is_share_transfer(c.selector) || c.args.iter().any(|a| a.has(T_SHARE_CONVERTED))
+    }) || fa.stores.iter().any(|s| s.value.has(T_SHARE_CONVERTED))
 }
 
-fn deposit_has_conversion(fa: &FunctionAnalysis, sels: &Selectors) -> bool {
-    fa.calls.iter().any(|c| {
-        c.selector == sels.get_shares_by_pooled_eth
-            || c.selector == sels.get_pooled_eth_by_shares
-            || c.selector == sels.shares_of
-            || c.selector == sels.scaled_balance_of
-            || c.selector == sels.wrap
-            || c.selector == sels.unwrap
-            || c.selector == sels.transfer_shares
-            || c.selector == sels.transfer_shares_from
-    }) || fa.stores.iter().any(|s| s.value.has(T_SHARE_CONVERTED))
-        || fa.calls.iter().any(|c| c.result.has(T_SHARE_CONVERTED))
+fn immediate_matches_canonical_address(immediate: &[u8], address: &[u8; 20]) -> bool {
+    if immediate.is_empty() || immediate.len() > 32 {
+        return false;
+    }
+    let mut word = [0u8; 32];
+    let start = 32 - immediate.len();
+    word[start..].copy_from_slice(immediate);
+    word[..12].iter().all(|&b| b == 0) && word[12..] == *address
+}
+
+fn code_references_rebasing_address(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+    let reachable = cfg.reachable_from(0, MAX_BLOCK_VISITS);
+    for bpc in reachable {
+        let Some(block) = cfg.blocks.get(&bpc) else {
+            continue;
+        };
+        for insn in &insns[block.insn_start..block.insn_end] {
+            if insn.opcode.is_push()
+                && (immediate_matches_canonical_address(&insn.immediate, &STETH_ADDRESS)
+                    || immediate_matches_canonical_address(&insn.immediate, &WSTETH_ADDRESS))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contract_has_rebasing_evidence(
+    analyses: &[FunctionAnalysis],
+    cfg: &ControlFlowGraph,
+    insns: &[Instruction],
+    sels: &Selectors,
+) -> bool {
+    analyses.iter().any(|fa| {
+        fa.calls
+            .iter()
+            .any(|c| sels.is_share_conversion(c.selector))
+    }) || code_references_rebasing_address(insns, cfg)
 }
 
 fn run_detectors_with_cfg(
     analyses: &[FunctionAnalysis],
     cfg: &ControlFlowGraph,
+    insns: &[Instruction],
     sels: &Selectors,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let mut contract_tracks_raw_total = false;
     let mut contract_has_yield_path = false;
+    let contract_has_evidence = contract_has_rebasing_evidence(analyses, cfg, insns, sels);
     for fa in analyses {
         let dom = compute_dominators(cfg, fa.entry_pc, &fa.reachable_blocks);
 
         // ---- Detector 1: RebasingAmountCachedNotShares (Critical) ----
-        let has_deposit_call = fa
-            .calls
-            .iter()
-            .any(|c| c.selector == sels.transfer_from || c.selector == sels.deposit)
-            || fa
-                .calls
-                .iter()
-                .any(|c| sels.is_share_conversion(c.selector));
-        for store in &fa.stores {
-            if is_raw_amount_unconverted(&store.value) && has_deposit_call {
-                // Require a deposit-ish call preceding the store when possible.
-                let has_preceding_deposit = fa.calls.iter().any(|c| {
-                    (c.selector == sels.transfer_from || c.selector == sels.deposit)
-                        && c.pc < store.pc
-                });
-                if has_preceding_deposit || !deposit_has_conversion(fa, sels) {
-                    findings.push(finding(
-                        "RebasingAmountCachedNotShares",
-                        "critical",
-                        fa.selector,
-                        fa.entry_pc,
-                        store.pc,
-                        format!(
-                            "SSTORE at pc=0x{:x} caches raw amount without share conversion",
-                            store.pc
-                        ),
-                        "Deposit/transferFrom amount is cached in raw rebasing units instead of shares, wstETH, or a share-exchange-rate conversion",
-                    ));
-                    contract_tracks_raw_total = true;
-                    break;
+        if contract_has_evidence {
+            let has_deposit_call = fa.calls.iter().any(|c| {
+                c.selector == sels.transfer_from
+                    || c.selector == sels.deposit
+                    || sels.is_share_conversion(c.selector)
+            });
+            if has_deposit_call {
+                let mut reported_pc = None;
+                for store in &fa.stores {
+                    if is_raw_amount_unconverted(&store.value) {
+                        findings.push(finding(
+                            "RebasingAmountCachedNotShares",
+                            "critical",
+                            fa.selector,
+                            fa.entry_pc,
+                            store.pc,
+                            format!(
+                                "SSTORE at pc=0x{:x} caches raw amount without share conversion",
+                                store.pc
+                            ),
+                            "Deposit/transferFrom amount is cached in raw rebasing units instead of shares, wstETH, or a share-exchange-rate conversion",
+                        ));
+                        contract_tracks_raw_total = true;
+                        reported_pc = Some(store.pc);
+                        break;
+                    }
                 }
-            }
-        }
-        if fa
-            .stores
-            .iter()
-            .any(|s| s.value.has(T_TOTAL_UPDATE) && !s.value.has(T_SHARE_CONVERTED))
-        {
-            contract_tracks_raw_total = true;
-            if !deposit_has_conversion(fa, sels)
-                && !fa.stores.iter().any(|s| s.value.has(T_SHARE_CONVERTED))
-                && let Some(store) = fa
-                    .stores
-                    .iter()
-                    .find(|s| s.value.has(T_TOTAL_UPDATE) && !s.value.has(T_SHARE_CONVERTED))
-            {
-                // Only report if a raw deposit path was present.
-                if has_deposit_call || fa.calls.iter().any(|c| c.selector == sels.transfer_from) {
+                if let Some(store) = fa.stores.iter().find(|s| {
+                    s.value.has(T_TOTAL_UPDATE)
+                        && !s.value.has(T_SHARE_CONVERTED)
+                        && Some(s.pc) != reported_pc
+                }) {
                     findings.push(finding(
                         "RebasingAmountCachedNotShares",
                         "critical",
@@ -1419,6 +1585,7 @@ fn run_detectors_with_cfg(
                         format!("raw total accounting SSTORE at pc=0x{:x}", store.pc),
                         "Total accounting is updated with raw rebasing amounts rather than shares",
                     ));
+                    contract_tracks_raw_total = true;
                 }
             }
         }
@@ -1446,7 +1613,7 @@ fn run_detectors_with_cfg(
                 continue;
             }
             let target_block = call.block_pc;
-            let protected = is_guarded(cfg, fa, target_block, &dom);
+            let protected = is_guarded(cfg, fa, target_block, call.pc, &dom);
             if protected {
                 contract_has_yield_path = true;
                 continue;
@@ -1466,96 +1633,70 @@ fn run_detectors_with_cfg(
             contract_has_yield_path = true;
         }
 
-        // Harvest/distribution entrypoints protected by an owner guard count as
-        // a valid yield path (suppresses the "trapped" variant).
-        if sels.is_yield_entrypoint(fa.selector) {
-            let all_protected = fa.branches.iter().any(|br| {
-                let Some(kind) = branch_guard_kind(br) else {
-                    return false;
-                };
-                let guard_block = br.block_pc;
-                let dominated = dom
-                    .get(&fa.entry_pc)
-                    .is_some_and(|set| set.contains(&guard_block))
-                    || br.block_pc == fa.entry_pc;
-                let _ = (kind, dominated);
-                true
-            });
-            let has_transfer = fa.calls.iter().any(|c| {
-                c.selector == sels.transfer
-                    || c.selector == sels.transfer_shares
-                    || c.selector == sels.transfer_from
-            });
-            if has_transfer && all_protected {
-                // Check any guard exists and protects transfer blocks.
-                let any_guarded = fa.calls.iter().any(|c| {
-                    (c.selector == sels.transfer
-                        || c.selector == sels.transfer_shares
-                        || c.selector == sels.transfer_from)
-                        && is_guarded(cfg, fa, c.block_pc, &dom)
-                });
-                if any_guarded {
-                    contract_has_yield_path = true;
-                }
-            }
-        }
-
         // ---- Detector 3: NegativeRebaseInsolvencyDoS (High) ----
-        let has_balance_scaling = fa.branches.iter().any(|br| br.cond.has(T_BALANCE_THIS))
-            || fa.calls.iter().any(|c| c.result.has(T_SHARE_CONVERTED));
-        let has_share_transfer = fa
-            .calls
+        let has_balance_scaling = fa
+            .branches
             .iter()
-            .any(|c| sels.is_share_transfer(c.selector) || sels.is_share_conversion(c.selector));
-        for call in &fa.calls {
-            if call.selector != sels.transfer {
-                continue;
+            .any(|br| br.cond.has(T_BALANCE_THIS) || br.cond.has(T_SHARE_CONVERTED));
+        let has_share_transfer = fa.calls.iter().any(|c| sels.is_share_transfer(c.selector));
+        if contract_has_evidence {
+            for call in &fa.calls {
+                if call.selector != sels.transfer {
+                    continue;
+                }
+                let Some(recipient) = call.args.first() else {
+                    continue;
+                };
+                let Some(amount) = call.args.get(1) else {
+                    continue;
+                };
+                if recipient.kind != Kind::Caller {
+                    continue;
+                }
+                if !amount.has(T_STORAGE_VALUE) {
+                    continue;
+                }
+                if amount.has(T_YIELD_SURPLUS)
+                    || amount.has(T_BALANCE_THIS)
+                    || amount.has(T_BALANCE_DELTA)
+                    || amount.has(T_SHARE_CONVERTED)
+                    || has_balance_scaling
+                    || has_share_transfer
+                {
+                    continue;
+                }
+                findings.push(finding(
+                    "NegativeRebaseInsolvencyDoS",
+                    "high",
+                    fa.selector,
+                    fa.entry_pc,
+                    call.pc,
+                    format!(
+                        "withdrawal transfers cached deposited[msg.sender] at pc=0x{:x} without pro-rata scaling",
+                        call.pc
+                    ),
+                    "Withdrawal pays a raw cached balance without balanceOf(this)/totalCached scaling or wstETH/share conversion; negative rebase causes revert/insolvency",
+                ));
             }
-            let Some(recipient) = call.args.first() else {
-                continue;
-            };
-            let Some(amount) = call.args.get(1) else {
-                continue;
-            };
-            if recipient.kind != Kind::Caller {
-                continue;
-            }
-            if !amount.has(T_STORAGE_VALUE) {
-                continue;
-            }
-            if amount.has(T_YIELD_SURPLUS)
-                || amount.has(T_BALANCE_THIS)
-                || amount.has(T_BALANCE_DELTA)
-                || amount.has(T_SHARE_CONVERTED)
-                || has_balance_scaling
-                || has_share_transfer
-            {
-                continue;
-            }
-            findings.push(finding(
-                "NegativeRebaseInsolvencyDoS",
-                "high",
-                fa.selector,
-                fa.entry_pc,
-                call.pc,
-                format!(
-                    "withdrawal transfers cached deposited[msg.sender] at pc=0x{:x} without pro-rata scaling",
-                    call.pc
-                ),
-                "Withdrawal pays a raw cached balance without balanceOf(this)/totalCached scaling or wstETH/share conversion; negative rebase causes revert/insolvency",
-            ));
         }
 
         // ---- Detector 4: StEthOneTwoWeiRoundingRevert (Medium) ----
-        let has_rebasing_calls = fa
-            .calls
-            .iter()
-            .any(|c| sels.is_rebasing_evidence(c.selector));
+        let has_rebasing_calls = fa.calls.iter().any(|c| {
+            sels.is_rebasing_evidence(c.selector)
+                || c.selector == sels.transfer
+                || c.selector == sels.transfer_from
+        });
+        let has_transfer_call = fa.calls.iter().any(|c| {
+            c.selector == sels.transfer
+                || c.selector == sels.transfer_from
+                || c.selector == sels.transfer_shares
+                || c.selector == sels.transfer_shares_from
+        });
         let uses_transfer_shares_from = fa
             .calls
             .iter()
             .any(|c| c.selector == sels.transfer_shares_from);
-        if has_rebasing_calls && !uses_transfer_shares_from {
+        if has_rebasing_calls && has_transfer_call && !uses_transfer_shares_from {
             for br in &fa.branches {
                 if !br.cond.has(T_STRICT_EQ_BALANCE) {
                     continue;
@@ -1587,7 +1728,7 @@ fn run_detectors_with_cfg(
 
     // Trapped positive rebase variant: contract caches raw total/deposits and has
     // no yield distribution/share-accrual mechanism at all.
-    if contract_tracks_raw_total && !contract_has_yield_path {
+    if contract_has_evidence && contract_tracks_raw_total && !contract_has_yield_path {
         // Attribute to the first function that has a raw store when possible.
         let target = analyses
             .iter()
@@ -1629,7 +1770,7 @@ fn analyze_code(code: &[u8]) -> SecurityReport {
         selectors_analyzed.push(selector_hex(sel));
         analyses.push(analyze_function(sel, entry_pc, &insns, &cfg, &sels));
     }
-    let findings = run_detectors_with_cfg(&analyses, &cfg, &sels);
+    let findings = run_detectors_with_cfg(&analyses, &cfg, &insns, &sels);
     let critical_count = findings.iter().filter(|f| f.severity == "critical").count();
     let high_count = findings.iter().filter(|f| f.severity == "high").count();
     let medium_count = findings.iter().filter(|f| f.severity == "medium").count();
@@ -1659,6 +1800,7 @@ enum A {
     Const(u64),
     Load(u64),
     LoadMapCaller(u64),
+    LoadMapCallerVyper(u64),
     Sub(Box<A>, Box<A>),
     Mul(Box<A>, Box<A>),
     Div(Box<A>, Box<A>),
@@ -1698,6 +1840,12 @@ impl Asm {
     fn push_selector(&mut self, sel: [u8; 4]) {
         self.code.push(0x63);
         self.code.extend_from_slice(&sel);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        assert!(!bytes.is_empty() && bytes.len() <= 32);
+        self.code.push(0x60 + (bytes.len() as u8 - 1));
+        self.code.extend_from_slice(bytes);
     }
 
     fn push_label(&mut self, label: &str) {
@@ -1741,12 +1889,27 @@ impl Asm {
     }
 
     fn mapping_slot(&mut self, base: u64, key: &A) {
-        self.emit(key);
-        self.push_const(0);
-        self.op(0x52); // mstore(0, key)
-        self.push_const(base);
-        self.push_const(0x20);
-        self.op(0x52); // mstore(0x20, base)
+        self.mapping_slot_order(base, key, false);
+    }
+
+    fn mapping_slot_order(&mut self, base: u64, key: &A, vyper: bool) {
+        if vyper {
+            // Vyper HashMap layout: keccak256(slot . key)
+            self.push_const(base);
+            self.push_const(0);
+            self.op(0x52); // mstore(0, slot)
+            self.emit(key);
+            self.push_const(0x20);
+            self.op(0x52); // mstore(0x20, key)
+        } else {
+            // Solidity mapping layout: keccak256(key . slot)
+            self.emit(key);
+            self.push_const(0);
+            self.op(0x52); // mstore(0, key)
+            self.push_const(base);
+            self.push_const(0x20);
+            self.op(0x52); // mstore(0x20, base)
+        }
         self.push_const(0x40);
         self.push_const(0);
         self.op(0x20); // keccak256(0, 0x40)
@@ -1759,6 +1922,11 @@ impl Asm {
 
     fn store_mapping_caller(&mut self, base: u64) {
         self.mapping_slot(base, &A::Caller);
+        self.op(0x55);
+    }
+
+    fn store_mapping_caller_vyper(&mut self, base: u64) {
+        self.mapping_slot_order(base, &A::Caller, true);
         self.op(0x55);
     }
 
@@ -1777,6 +1945,10 @@ impl Asm {
             }
             A::LoadMapCaller(base) => {
                 self.mapping_slot(*base, &A::Caller);
+                self.op(0x54);
+            }
+            A::LoadMapCallerVyper(base) => {
+                self.mapping_slot_order(*base, &A::Caller, true);
                 self.op(0x54);
             }
             A::Sub(l, r) => {
@@ -2002,6 +2174,9 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            // Canonical stETH address constant marks this as a rebasing integration.
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -2023,6 +2198,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&WSTETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Load(1));
             a.emit(&A::Arg(0));
@@ -2048,11 +2225,11 @@ mod tests {
             a.op(0x00);
         });
         c.add("withdraw(uint256)", move |a| {
-            a.emit(&A::Call {
+            let unwrapped = A::Call {
                 sel: sels.unwrap,
                 args: vec![A::LoadMapCaller(2)],
-            });
-            a.emit_call_discard(sels.transfer, &[A::Caller, A::LoadMapCaller(2)]);
+            };
+            a.emit_call_discard(sels.transfer, &[A::Caller, unwrapped]);
             a.op(0x00);
         });
         let report = analyze_code(&c.finish());
@@ -2328,6 +2505,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -2353,6 +2532,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -2394,6 +2575,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("withdraw(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer, &[A::Caller, A::LoadMapCaller(2)]);
             a.op(0x00);
         });
@@ -2857,6 +3040,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -2901,6 +3086,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -3128,6 +3315,8 @@ mod tests {
         let sels = Selectors::new();
         let mut c = ContractBuilder::new();
         c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
             a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
             a.emit(&A::Arg(0));
             a.store_mapping_caller(2);
@@ -3173,5 +3362,483 @@ mod tests {
         });
         let report = analyze_code(&c.finish());
         assert!(!has_finding(&report, "NegativeRebaseInsolvencyDoS"));
+    }
+
+    // ---------------- Red-team audit regressions ----------------
+
+    #[test]
+    fn canonical_steth_wsteth_address_constants_are_verified() {
+        assert_eq!(
+            hex::encode(STETH_ADDRESS),
+            "ae7ab96520de3a18e5e111b5eaab095312d7fe84"
+        );
+        assert_eq!(
+            hex::encode(WSTETH_ADDRESS),
+            "7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+        );
+        assert_ne!(STETH_ADDRESS, WSTETH_ADDRESS);
+        assert_eq!(STETH_ADDRESS.len(), 20);
+        assert_eq!(WSTETH_ADDRESS.len(), 20);
+    }
+
+    #[test]
+    fn detector1_plain_non_rebasing_erc20_vault_is_clean() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit(&A::Arg(0));
+            a.store_mapping_caller(2);
+            a.op(0x00);
+        });
+        c.add("withdraw(uint256)", move |a| {
+            a.emit_call_discard(sels.transfer, &[A::Caller, A::LoadMapCaller(2)]);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector1_discarded_get_shares_result_still_flags_raw_store() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            // Return value discarded: raw calldata amount is still cached.
+            a.emit_call_discard(sels.get_shares_by_pooled_eth, &[A::Arg(0)]);
+            a.emit(&A::Arg(0));
+            a.store_mapping_caller(2);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "RebasingAmountCachedNotShares"));
+    }
+
+    #[test]
+    fn detector1_discarded_wrap_result_still_flags_raw_store() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&WSTETH_ADDRESS);
+            a.op(0x50);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit_call_discard(sels.wrap, &[A::Arg(0)]);
+            a.emit(&A::Arg(0));
+            a.store_mapping_caller(2);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "RebasingAmountCachedNotShares"));
+    }
+
+    #[test]
+    fn detector1_unreachable_decoy_conversion_still_flags_raw_store() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit(&A::Arg(0));
+            a.store_mapping_caller(2);
+            a.op(0x00); // STOP: everything appended after is dead.
+        });
+        let mut code = c.finish();
+        let mut dead = Asm::new();
+        dead.push_bytes(&WSTETH_ADDRESS);
+        dead.op(0x50);
+        dead.emit_call_discard(sels.get_shares_by_pooled_eth, &[A::Arg(0)]);
+        dead.emit_call_discard(sels.wrap, &[A::Arg(0)]);
+        dead.op(0x00);
+        code.extend_from_slice(&dead.finish());
+        let report = analyze_code(&code);
+        assert!(has_finding(&report, "RebasingAmountCachedNotShares"));
+    }
+
+    #[test]
+    fn dead_block_conversion_and_address_are_not_rebasing_evidence() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit(&A::Arg(0));
+            a.store_mapping_caller(2);
+            a.op(0x00);
+        });
+        let mut code = c.finish();
+        let mut dead = Asm::new();
+        dead.push_bytes(&STETH_ADDRESS);
+        dead.op(0x50);
+        dead.emit_call_discard(sels.get_shares_by_pooled_eth, &[A::Arg(0)]);
+        dead.op(0x00);
+        code.extend_from_slice(&dead.finish());
+        let report = analyze_code(&code);
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector1_clean_erc4626_ratio_vyper_mapping_orders() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&WSTETH_ADDRESS);
+            a.op(0x50);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            let shares = A::Div(
+                Box::new(A::Mul(
+                    Box::new(A::Arg(0)),
+                    Box::new(A::Load(1)), // totalSupply
+                )),
+                Box::new(A::Load(2)), // totalAssets
+            );
+            a.emit(&shares);
+            a.store_mapping_caller_vyper(3);
+            a.emit(&A::Load(1));
+            a.emit(&shares);
+            a.op(0x01);
+            a.store_slot(1);
+            a.op(0x00);
+        });
+        c.add("withdraw(uint256)", move |a| {
+            let assets = A::Div(
+                Box::new(A::Mul(
+                    Box::new(A::LoadMapCallerVyper(3)),
+                    Box::new(A::Load(2)),
+                )),
+                Box::new(A::Load(1)),
+            );
+            a.emit_call_discard(sels.transfer, &[A::Caller, assets]);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector2_origin_phishing_guard_is_flagged() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("harvest()", move |a| {
+            // tx.origin == owner is phishable, not a caller authorization.
+            a.op(0x32);
+            a.push_const(0x1234);
+            a.op(0x14);
+            a.op(0x15);
+            a.jumpi("origin_revert");
+            a.emit_call_discard(
+                sels.transfer,
+                &[
+                    A::Caller,
+                    A::Sub(
+                        Box::new(A::Call {
+                            sel: sels.balance_of,
+                            args: vec![A::This],
+                        }),
+                        Box::new(A::Load(1)),
+                    ),
+                ],
+            );
+            a.op(0x00);
+            a.revert_label("origin_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(
+            &report,
+            "PositiveRebaseYieldTrappedOrSkimmable"
+        ));
+    }
+
+    #[test]
+    fn detector2_post_call_same_block_auth_is_flagged() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("harvest()", move |a| {
+            a.emit_call_discard(
+                sels.transfer,
+                &[
+                    A::Caller,
+                    A::Sub(
+                        Box::new(A::Call {
+                            sel: sels.balance_of,
+                            args: vec![A::This],
+                        }),
+                        Box::new(A::Load(1)),
+                    ),
+                ],
+            );
+            // Guard branch is in the same basic block, i.e. after the CALL.
+            a.guard_only_owner(7, "late_revert");
+            a.op(0x00);
+            a.revert_label("late_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(
+            &report,
+            "PositiveRebaseYieldTrappedOrSkimmable"
+        ));
+    }
+
+    #[test]
+    fn detector2_vyper_role_mapping_harvest_is_clean() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("harvest()", move |a| {
+            // if not roles[msg.sender]: revert  (Vyper mapping order)
+            a.mapping_slot_order(9, &A::Caller, true);
+            a.op(0x54); // SLOAD roles[msg.sender]
+            a.op(0x15); // ISZERO
+            a.jumpi("role_revert");
+            a.emit_call_discard(
+                sels.transfer,
+                &[
+                    A::Caller,
+                    A::Sub(
+                        Box::new(A::Call {
+                            sel: sels.balance_of,
+                            args: vec![A::This],
+                        }),
+                        Box::new(A::Load(1)),
+                    ),
+                ],
+            );
+            a.op(0x00);
+            a.revert_label("role_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector2_leading_zero_push15_to_20_treasury_harvest_is_clean() {
+        for len in 15usize..=20 {
+            let sels = Selectors::new();
+            let mut c = ContractBuilder::new();
+            // Address/treasury constant with leading zero bytes, emitted as
+            // PUSH15..PUSH20 depending on significant bytes.
+            let constant = vec![0x11u8; len];
+            c.add("harvest()", move |a| {
+                a.op(0x33); // CALLER
+                a.push_bytes(&constant);
+                a.op(0x14); // EQ
+                a.op(0x15); // ISZERO
+                a.jumpi("treasury_revert");
+                a.emit_call_discard(
+                    sels.transfer,
+                    &[
+                        A::Caller,
+                        A::Sub(
+                            Box::new(A::Call {
+                                sel: sels.balance_of,
+                                args: vec![A::This],
+                            }),
+                            Box::new(A::Load(1)),
+                        ),
+                    ],
+                );
+                a.op(0x00);
+                a.revert_label("treasury_revert");
+            });
+            let report = analyze_code(&c.finish());
+            assert_no_findings(&report);
+        }
+    }
+
+    #[test]
+    fn detector2_split_unauthorized_branch_with_one_revert_is_flagged() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("harvest()", move |a| {
+            a.op(0x33);
+            a.push_const(7);
+            a.op(0x54);
+            a.op(0x14);
+            a.op(0x15);
+            a.jumpi("unauth");
+            // Authorized path.
+            a.emit_call_discard(
+                sels.transfer,
+                &[
+                    A::Caller,
+                    A::Sub(
+                        Box::new(A::Call {
+                            sel: sels.balance_of,
+                            args: vec![A::This],
+                        }),
+                        Box::new(A::Load(1)),
+                    ),
+                ],
+            );
+            a.op(0x00);
+            // Unauthorized path splits: one arm reverts, the other transfers.
+            a.label("unauth");
+            a.op(0x5b);
+            a.emit(&A::Arg(0));
+            a.jumpi("unauth_transfer");
+            a.push_const(0);
+            a.push_const(0);
+            a.op(0xfd);
+            a.label("unauth_transfer");
+            a.op(0x5b);
+            a.emit_call_discard(
+                sels.transfer,
+                &[
+                    A::Caller,
+                    A::Sub(
+                        Box::new(A::Call {
+                            sel: sels.balance_of,
+                            args: vec![A::This],
+                        }),
+                        Box::new(A::Load(1)),
+                    ),
+                ],
+            );
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(
+            &report,
+            "PositiveRebaseYieldTrappedOrSkimmable"
+        ));
+    }
+
+    #[test]
+    fn detector2_erc4626_automatic_share_accrual_vault_is_clean() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.push_bytes(&WSTETH_ADDRESS);
+            a.op(0x50);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            let shares = A::Div(
+                Box::new(A::Mul(Box::new(A::Arg(0)), Box::new(A::Load(1)))),
+                Box::new(A::Load(2)),
+            );
+            a.emit(&shares);
+            a.store_mapping_caller(3);
+            a.emit(&A::Load(1));
+            a.emit(&shares);
+            a.op(0x01);
+            a.store_slot(1);
+            a.op(0x00);
+        });
+        c.add("withdraw(uint256)", move |a| {
+            let assets = A::Div(
+                Box::new(A::Mul(Box::new(A::LoadMapCaller(3)), Box::new(A::Load(2)))),
+                Box::new(A::Load(1)),
+            );
+            a.emit_call_discard(sels.transfer, &[A::Caller, assets]);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector3_discarded_conversion_decoy_does_not_suppress_raw_withdrawal() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("withdraw(uint256)", move |a| {
+            // Reachable conversion call, but its return value is discarded.
+            a.emit_call_discard(sels.get_shares_by_pooled_eth, &[A::Arg(0)]);
+            a.emit_call_discard(sels.transfer, &[A::Caller, A::LoadMapCaller(2)]);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "NegativeRebaseInsolvencyDoS"));
+    }
+
+    #[test]
+    fn detector3_clean_pro_rata_vyper_mapping_withdrawal() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("withdraw(uint256)", move |a| {
+            a.push_bytes(&STETH_ADDRESS);
+            a.op(0x50);
+            let scaled = A::Div(
+                Box::new(A::Mul(
+                    Box::new(A::LoadMapCallerVyper(2)),
+                    Box::new(A::Call {
+                        sel: sels.balance_of,
+                        args: vec![A::This],
+                    }),
+                )),
+                Box::new(A::Load(3)),
+            );
+            a.emit_call_discard(sels.transfer, &[A::Caller, scaled]);
+            a.op(0x00);
+        });
+        let report = analyze_code(&c.finish());
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn detector4_iszero_sub_delta_amount_is_medium() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.store_mem(0x200);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.load_mem(0x200);
+            a.op(0x03); // delta = after - before
+            a.emit(&A::Arg(0));
+            a.op(0x03); // delta - amount
+            a.op(0x15); // ISZERO(delta - amount)
+            a.jumpi("rounding_revert");
+            a.op(0x00);
+            a.revert_label("rounding_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "StEthOneTwoWeiRoundingRevert"));
+    }
+
+    #[test]
+    fn detector4_iszero_sub_delta_amount_on_transfer_is_medium() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("transferOut(uint256)", move |a| {
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.store_mem(0x200);
+            a.emit_call_discard(sels.transfer, &[A::Arg(0), A::Arg(1)]);
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.load_mem(0x200);
+            a.op(0x03); // delta
+            a.emit(&A::Arg(1));
+            a.op(0x03); // delta - amount
+            a.op(0x15);
+            a.jumpi("transfer_rounding_revert");
+            a.op(0x00);
+            a.revert_label("transfer_rounding_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "StEthOneTwoWeiRoundingRevert"));
+    }
+
+    #[test]
+    fn detector4_eq_sub_delta_amount_zero_is_medium() {
+        let sels = Selectors::new();
+        let mut c = ContractBuilder::new();
+        c.add("deposit(uint256)", move |a| {
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.store_mem(0x200);
+            a.emit_call_discard(sels.transfer_from, &[A::Caller, A::This, A::Arg(0)]);
+            a.emit_call_value(sels.balance_of, &[A::This]);
+            a.load_mem(0x200);
+            a.op(0x03);
+            a.emit(&A::Arg(0));
+            a.op(0x03);
+            a.push_const(0);
+            a.op(0x14); // EQ(delta - amount, 0)
+            a.op(0x15);
+            a.jumpi("zero_revert");
+            a.op(0x00);
+            a.revert_label("zero_revert");
+        });
+        let report = analyze_code(&c.finish());
+        assert!(has_finding(&report, "StEthOneTwoWeiRoundingRevert"));
     }
 }
