@@ -9,7 +9,7 @@
 use evm_re::cfg::{ControlFlowGraph, EdgeKind};
 use evm_re::disasm::disassemble;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const EXIT: usize = usize::MAX;
 const MAX_NESTING: usize = 64;
@@ -119,23 +119,27 @@ enum Stmt {
     RevertGuard {
         cond: String,
         reason: Option<String>,
+        ops: Vec<String>,
         blocks: Vec<usize>,
     },
     IfElse {
         cond: String,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
+        ops: Vec<String>,
         blocks: Vec<usize>,
     },
     While {
         cond: String,
         body: Vec<Stmt>,
+        ops: Vec<String>,
         blocks: Vec<usize>,
     },
     Switch {
         expr: String,
         cases: Vec<SwitchCase>,
         default: Vec<Stmt>,
+        ops: Vec<String>,
         blocks: Vec<usize>,
     },
     Return {
@@ -591,7 +595,11 @@ fn build_dom_tree(root: usize, edges: &BTreeMap<usize, Vec<usize>>) -> DomTree {
     idom.insert(root, root);
     let mut changed = true;
     let mut iterations = 0usize;
-    while changed && iterations <= visited.len() + 1 {
+    let max_iterations = visited
+        .len()
+        .saturating_mul(visited.len())
+        .saturating_add(1);
+    while changed && iterations <= max_iterations {
         changed = false;
         iterations += 1;
         for &node in rpo.iter().skip(1) {
@@ -675,6 +683,10 @@ struct LoopCtx {
     header: usize,
     exit: usize,
     body: BTreeSet<usize>,
+    /// When set, the first evaluation of `header` may fall through instead of producing
+    /// `continue`. Used once when emitting a bottom-tested loop body starting at its header;
+    /// recursive branch emissions clear it.
+    entry_ok: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -683,22 +695,39 @@ struct SwitchPlan {
     cases: Vec<(u64, usize)>,
     default_target: Option<usize>,
     chain: Vec<usize>,
+    ops: Vec<String>,
 }
 
 fn eq_const(e: &Expr) -> Option<(Expr, u64)> {
     if let Expr::Eq(a, b) = e {
         match (&**a, &**b) {
-            (Expr::Const(v), other) if !matches!(other, Expr::Const(_)) => {
-                Some((other.clone(), *v))
-            }
-            (other, Expr::Const(v)) if !matches!(other, Expr::Const(_)) => {
-                Some((other.clone(), *v))
-            }
+            (Expr::Const(v), other) if !is_const_like(other) => Some((other.clone(), *v)),
+            (other, Expr::Const(v)) if !is_const_like(other) => Some((other.clone(), *v)),
             _ => None,
         }
     } else {
         None
     }
+}
+
+fn op_has_side_effect(op: &str) -> bool {
+    matches!(
+        op,
+        "SSTORE"
+            | "TSTORE"
+            | "SELFDESTRUCT"
+            | "CREATE"
+            | "CREATE2"
+            | "CALL"
+            | "CALLCODE"
+            | "DELEGATECALL"
+            | "STATICCALL"
+            | "LOG0"
+            | "LOG1"
+            | "LOG2"
+            | "LOG3"
+            | "LOG4"
+    )
 }
 
 struct Structurer<'a> {
@@ -777,7 +806,14 @@ impl<'a> Structurer<'a> {
             return false;
         }
         match self.cfg.blocks.get(&pc) {
-            Some(b) => b.term == Term::Revert && b.succs.iter().all(|s| s.target == EXIT),
+            // Only fold a side-effect-free revert leaf into a `require` guard. A revert arm
+            // that performs ops before reverting must stay an explicit branch so those
+            // instructions are not silently dropped.
+            Some(b) => {
+                b.term == Term::Revert
+                    && b.ops.is_empty()
+                    && b.succs.iter().all(|s| s.target == EXIT)
+            }
             None => false,
         }
     }
@@ -821,72 +857,143 @@ impl<'a> Structurer<'a> {
         Some(block.clone())
     }
 
-    fn switch_step_matches(&self, pc: usize, key: &str) -> bool {
-        if pc == EXIT || self.visited.contains(&pc) || self.loops.contains_key(&pc) {
-            return false;
-        }
-        let Some(block) = self.cfg.blocks.get(&pc) else {
+    fn switch_step_matches(
+        &self,
+        pc: usize,
+        key_expr: &Expr,
+        stop: Option<usize>,
+        loop_ctx: &Option<LoopCtx>,
+    ) -> bool {
+        let Some(block) = self.candidate_cond_block(pc, stop, loop_ctx) else {
             return false;
         };
-        if block.term != Term::JumpI || block.true_false().is_none() {
+        if block.ops.iter().any(|op| op_has_side_effect(op)) {
             return false;
         }
         match block.cond.as_ref().and_then(eq_const) {
-            Some((expr, _)) => render_expr(&expr) == key,
+            Some((expr, _)) => expr == *key_expr,
             None => false,
         }
     }
 
-    fn detect_switch(&self, start: usize) -> Option<SwitchPlan> {
+    fn chain_reachable_from(&self, sources: &[usize], chain_set: &BTreeSet<usize>) -> bool {
+        let mut queue = VecDeque::new();
+        let mut seen = BTreeSet::new();
+        for &src in sources {
+            if chain_set.contains(&src) {
+                return true;
+            }
+            if src != EXIT && self.cfg.blocks.contains_key(&src) && seen.insert(src) {
+                queue.push_back(src);
+            }
+        }
+        while let Some(pc) = queue.pop_front() {
+            let Some(block) = self.cfg.blocks.get(&pc) else {
+                continue;
+            };
+            for target in block.next_targets() {
+                if target == EXIT || !self.cfg.blocks.contains_key(&target) {
+                    continue;
+                }
+                if chain_set.contains(&target) {
+                    return true;
+                }
+                if seen.insert(target) {
+                    queue.push_back(target);
+                }
+            }
+        }
+        false
+    }
+
+    fn detect_switch(
+        &self,
+        start: usize,
+        stop: Option<usize>,
+        loop_ctx: &Option<LoopCtx>,
+    ) -> Option<SwitchPlan> {
+        const MAX_SWITCH_CASES: usize = 256;
         let mut chain = Vec::new();
         let mut cases = Vec::new();
-        let mut expr_key: Option<String> = None;
+        let mut ops = Vec::new();
+        let mut expr_key: Option<Expr> = None;
+        let mut seen = BTreeSet::new();
         let mut cur = start;
         let mut default_target = None;
+        let mut reached_default = false;
+        let mut chain_ok = true;
 
-        for _ in 0..64 {
+        for _ in 0..MAX_SWITCH_CASES {
             let Some(block) = self.cfg.blocks.get(&cur) else {
+                chain_ok = false;
                 break;
             };
-            if block.term != Term::JumpI {
+            if block.term != Term::JumpI || block.ops.iter().any(|op| op_has_side_effect(op)) {
+                chain_ok = false;
                 break;
             }
             let Some((t, f)) = block.true_false() else {
+                chain_ok = false;
                 break;
             };
             let Some((key_expr, value)) = block.cond.as_ref().and_then(eq_const) else {
+                chain_ok = false;
                 break;
             };
-            let key = render_expr(&key_expr);
-            if let Some(prev) = &expr_key {
-                if prev != &key {
+            match &expr_key {
+                Some(prev) if prev != &key_expr => {
+                    chain_ok = false;
                     break;
                 }
-            } else {
-                expr_key = Some(key.clone());
+                Some(_) => {}
+                None => expr_key = Some(key_expr.clone()),
+            }
+            if !seen.insert(cur) {
+                chain_ok = false;
+                break;
             }
             chain.push(cur);
+            ops.extend(block.ops.iter().cloned());
             cases.push((value, t));
             if f == EXIT || !self.cfg.blocks.contains_key(&f) {
                 default_target = None;
+                reached_default = true;
                 break;
             }
-            if self.switch_step_matches(f, &key) {
+            if self.switch_step_matches(
+                f,
+                expr_key.as_ref().expect("expr key set for current case"),
+                stop,
+                loop_ctx,
+            ) {
                 cur = f;
                 continue;
             }
             default_target = Some(f);
+            reached_default = true;
             break;
         }
 
-        if cases.len() < 2 {
+        if !chain_ok || !reached_default || cases.len() < 2 {
+            return None;
+        }
+        let chain_set: BTreeSet<usize> = chain.iter().copied().collect();
+        let mut sources: Vec<usize> = cases.iter().map(|&(_, target)| target).collect();
+        if let Some(default) = default_target {
+            sources.push(default);
+        }
+        // A true switch cascade never re-enters the comparison chain from a case/default body.
+        // Rejecting such CFGs prevents diamond chains with repeated equality guards from being
+        // misgrouped as a switch and keeps the chain blocks from being silently skipped.
+        if self.chain_reachable_from(&sources, &chain_set) {
             return None;
         }
         Some(SwitchPlan {
-            expr: expr_key.unwrap_or_else(|| "expr".to_string()),
+            expr: render_expr(expr_key.as_ref().expect("chain has at least one case")),
             cases,
             default_target,
             chain,
+            ops,
         })
     }
 
@@ -1018,6 +1125,79 @@ impl<'a> Structurer<'a> {
         }]
     }
 
+    fn is_terminating_block(&self, pc: usize) -> bool {
+        pc == EXIT
+            || matches!(
+                self.cfg.blocks.get(&pc).map(|b| &b.term),
+                Some(Term::Stop | Term::Return | Term::Revert | Term::Dynamic)
+            )
+    }
+
+    fn loop_main_exit(&self, lp: &NaturalLoop) -> usize {
+        if let Some(block) = self.cfg.blocks.get(&lp.header)
+            && let Some((t, f)) = block.true_false()
+        {
+            let t_in = t != lp.header && lp.body.contains(&t);
+            let f_in = f != lp.header && lp.body.contains(&f);
+            if t_in && !lp.body.contains(&f) {
+                return f;
+            }
+            if f_in && !lp.body.contains(&t) {
+                return t;
+            }
+        }
+        self.find_loop_exit(lp)
+    }
+
+    fn loop_requires_fallback(&self, lp: &NaturalLoop) -> bool {
+        let main_exit = self.loop_main_exit(lp);
+        for &pc in &lp.body {
+            let Some(block) = self.cfg.blocks.get(&pc) else {
+                continue;
+            };
+            for target in block.next_targets() {
+                if target == EXIT || lp.body.contains(&target) {
+                    continue;
+                }
+                if target != main_exit && !self.is_terminating_block(target) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn find_loop_exit(&self, lp: &NaturalLoop) -> usize {
+        for &latch in &lp.latches {
+            let Some(block) = self.cfg.blocks.get(&latch) else {
+                continue;
+            };
+            let Some((t, f)) = block.true_false() else {
+                continue;
+            };
+            for (inside, outside) in [(t, f), (f, t)] {
+                if inside == lp.header && (outside == EXIT || !lp.body.contains(&outside)) {
+                    return outside;
+                }
+            }
+        }
+        let mut candidates = BTreeSet::new();
+        for &pc in &lp.body {
+            if let Some(block) = self.cfg.blocks.get(&pc) {
+                for target in block.next_targets() {
+                    if target == EXIT || !lp.body.contains(&target) {
+                        candidates.insert(target);
+                    }
+                }
+            }
+        }
+        if candidates.contains(&EXIT) {
+            EXIT
+        } else {
+            candidates.into_iter().next().unwrap_or(EXIT)
+        }
+    }
+
     fn structure_while(&mut self, lp: &NaturalLoop, depth: usize) -> (Stmt, Option<usize>) {
         let header = lp.header;
         let Some(block) = self.cfg.blocks.get(&header).cloned() else {
@@ -1027,6 +1207,7 @@ impl<'a> Structurer<'a> {
                 Stmt::While {
                     cond: "false".to_string(),
                     body: Vec::new(),
+                    ops: Vec::new(),
                     blocks: vec![header],
                 },
                 None,
@@ -1036,68 +1217,61 @@ impl<'a> Structurer<'a> {
             .cond
             .clone()
             .unwrap_or_else(|| Expr::var(&format!("cond_at_0x{:x}", header)));
-        let Some((t, f)) = block.true_false() else {
-            self.visited.insert(header);
-            self.steps += 1;
-            return (
-                Stmt::While {
-                    cond: render_expr(&raw_cond),
-                    body: vec![Stmt::Continue],
-                    blocks: vec![header],
-                },
-                None,
-            );
-        };
-        let t_in = t != header && lp.body.contains(&t);
-        let f_in = f != header && lp.body.contains(&f);
-        let (cond, body_entry, exit_target) = if t_in && !f_in {
-            (raw_cond.clone(), t, f)
-        } else if f_in && !t_in {
-            (negate(raw_cond.clone()), f, t)
-        } else if t_in && f_in {
-            self.visited.insert(header);
-            self.steps += 1;
-            let body = self.fallback_region(Some(t), None);
-            return (
-                Stmt::While {
-                    cond: render_expr(&raw_cond),
-                    body,
-                    blocks: vec![header],
-                },
-                None,
-            );
-        } else {
-            self.visited.insert(header);
-            self.steps += 1;
-            let exit = if t != header && t != EXIT {
-                Some(t)
-            } else if f != header && f != EXIT {
-                Some(f)
+
+        if let Some((t, f)) = block.true_false() {
+            let t_in = t != header && lp.body.contains(&t);
+            let f_in = f != header && lp.body.contains(&f);
+            // The non-body successor must truly exit the loop body, not jump back to the
+            // header (a self-loop edge still remains inside the natural loop).
+            let top_tested = if t_in && !lp.body.contains(&f) {
+                Some((raw_cond.clone(), t, f))
+            } else if f_in && !lp.body.contains(&t) {
+                Some((negate(raw_cond.clone()), f, t))
             } else {
                 None
             };
-            return (
-                Stmt::While {
-                    cond: render_expr(&raw_cond),
-                    body: vec![Stmt::Continue],
-                    blocks: vec![header],
-                },
-                exit,
-            );
-        };
+            if let Some((cond, body_entry, exit_target)) = top_tested {
+                self.visited.insert(header);
+                self.steps += 1;
+                let lc = LoopCtx {
+                    header,
+                    exit: exit_target,
+                    body: lp.body.clone(),
+                    entry_ok: false,
+                };
+                let body = if body_entry == header || body_entry == exit_target {
+                    vec![Stmt::Continue]
+                } else {
+                    self.emit_region(Some(body_entry), None, Some(lc), depth + 1)
+                };
+                let next = if exit_target == EXIT {
+                    None
+                } else {
+                    Some(exit_target)
+                };
+                return (
+                    Stmt::While {
+                        cond: render_expr(&cond),
+                        body,
+                        ops: block.ops.clone(),
+                        blocks: vec![header],
+                    },
+                    next,
+                );
+            }
+        }
 
-        self.visited.insert(header);
-        self.steps += 1;
+        // Bottom-tested (`do { ... } while (cond)`) or infinite loops: represent as
+        // `while (true)` and structure the body from the loop header, letting the latch
+        // condition turn into `if (!cond) break;` plus the back-edge `continue`.
+        let exit_target = self.find_loop_exit(lp);
         let lc = LoopCtx {
             header,
             exit: exit_target,
             body: lp.body.clone(),
+            entry_ok: true,
         };
-        let body = if body_entry == header || body_entry == exit_target {
-            vec![Stmt::Continue]
-        } else {
-            self.emit_region(Some(body_entry), None, Some(lc), depth + 1)
-        };
+        let body = self.emit_region(Some(header), None, Some(lc), depth + 1);
         let next = if exit_target == EXIT {
             None
         } else {
@@ -1105,8 +1279,9 @@ impl<'a> Structurer<'a> {
         };
         (
             Stmt::While {
-                cond: render_expr(&cond),
+                cond: "true".to_string(),
                 body,
+                ops: Vec::new(),
                 blocks: vec![header],
             },
             next,
@@ -1124,10 +1299,19 @@ impl<'a> Structurer<'a> {
         let Some(mut pc) = start else {
             return out;
         };
+        let mut loop_ctx = loop_ctx;
+        let mut allow_header_entry = false;
+        if let Some(lc) = &mut loop_ctx {
+            allow_header_entry = lc.entry_ok;
+            lc.entry_ok = false;
+        }
+        let mut first_iteration = true;
         let mut iterations = 0usize;
 
         loop {
             iterations += 1;
+            let header_entry = allow_header_entry && first_iteration && Some(pc) == start;
+            first_iteration = false;
             if iterations > MAX_STEPS {
                 self.emit_fallback_into(&mut out, Some(pc), stop);
                 break;
@@ -1136,13 +1320,18 @@ impl<'a> Structurer<'a> {
                 break;
             }
             if let Some(lc) = &loop_ctx {
-                if pc == lc.header {
+                if pc == lc.header && !header_entry {
                     out.push(Stmt::Continue);
                     break;
                 }
                 if pc == lc.exit || !lc.body.contains(&pc) {
-                    out.push(Stmt::Break);
-                    break;
+                    let inline_terminal = pc != lc.exit
+                        && self.is_terminating_block(pc)
+                        && self.cfg.blocks.contains_key(&pc);
+                    if !inline_terminal {
+                        out.push(Stmt::Break);
+                        break;
+                    }
                 }
             }
             if depth > MAX_NESTING || self.steps >= MAX_STEPS {
@@ -1162,10 +1351,17 @@ impl<'a> Structurer<'a> {
                 break;
             }
 
-            // Natural loop header?
+            // Natural loop header? Skip on the initial entry of a bottom-tested loop body
+            // whose header is being processed inline by `structure_while`.
             if let Some(lp) = self.loops.get(&pc).cloned()
                 && !lp.latches.is_empty()
+                && !header_entry
             {
+                if self.loop_requires_fallback(&lp) {
+                    let mut fallback = self.fallback_region(Some(pc), stop);
+                    out.append(&mut fallback);
+                    break;
+                }
                 let (stmt, next) = self.structure_while(&lp, depth);
                 out.push(stmt);
                 match next {
@@ -1237,9 +1433,10 @@ impl<'a> Structurer<'a> {
                         .cond
                         .clone()
                         .unwrap_or_else(|| Expr::var(&format!("cond_at_0x{:x}", pc)));
+                    let jump_ops = block.ops.clone();
 
                     // Switch chain recognition first (before && / || folding).
-                    if let Some(plan) = self.detect_switch(pc) {
+                    if let Some(plan) = self.detect_switch(pc, stop, &loop_ctx) {
                         let mut consumed = 0usize;
                         for &chain_pc in plan.chain.iter().skip(1) {
                             if self.visited.insert(chain_pc) {
@@ -1270,6 +1467,7 @@ impl<'a> Structurer<'a> {
                             expr: plan.expr,
                             cases,
                             default: default_body,
+                            ops: plan.ops,
                             blocks: plan.chain,
                         });
                         match merge {
@@ -1290,6 +1488,7 @@ impl<'a> Structurer<'a> {
                         let mut progressed = false;
                         if t != f
                             && let Some(next) = self.candidate_cond_block(t, stop, &loop_ctx)
+                            && next.ops.is_empty()
                             && let Some((nt, nf)) = next.true_false()
                             && let Some(nc) = next.cond.clone()
                         {
@@ -1312,6 +1511,7 @@ impl<'a> Structurer<'a> {
                         }
                         if t != f
                             && let Some(next) = self.candidate_cond_block(f, stop, &loop_ctx)
+                            && next.ops.is_empty()
                             && let Some((nt, nf)) = next.true_false()
                             && let Some(nc) = next.cond.clone()
                         {
@@ -1341,16 +1541,24 @@ impl<'a> Structurer<'a> {
                     let mut all_blocks = vec![pc];
                     all_blocks.extend(folded.iter().copied());
 
-                    // Secondary loop exit becomes a clean `if (cond) break;`.
+                    // Secondary loop exit becomes a clean `if (cond) break;`, except for
+                    // terminating blocks (return/revert/stop) which are inlined verbatim.
                     if let Some(lc) = &loop_ctx {
-                        let t_out = !lc.body.contains(&t);
-                        let f_out = !lc.body.contains(&f);
+                        let t_inline_terminal = t != lc.exit
+                            && self.is_terminating_block(t)
+                            && self.cfg.blocks.contains_key(&t);
+                        let f_inline_terminal = f != lc.exit
+                            && self.is_terminating_block(f)
+                            && self.cfg.blocks.contains_key(&f);
+                        let t_out = !lc.body.contains(&t) && !t_inline_terminal;
+                        let f_out = !lc.body.contains(&f) && !f_inline_terminal;
                         if t_out || f_out {
                             if t_out && f_out {
                                 out.push(Stmt::IfElse {
                                     cond: render_expr(&cond),
                                     then_body: vec![Stmt::Break],
                                     else_body: vec![Stmt::Break],
+                                    ops: jump_ops.clone(),
                                     blocks: all_blocks,
                                 });
                                 break;
@@ -1364,6 +1572,7 @@ impl<'a> Structurer<'a> {
                                 cond: render_expr(&break_cond),
                                 then_body: vec![Stmt::Break],
                                 else_body: Vec::new(),
+                                ops: jump_ops.clone(),
                                 blocks: all_blocks,
                             });
                             if cont == EXIT || !self.cfg.blocks.contains_key(&cont) {
@@ -1388,6 +1597,7 @@ impl<'a> Structurer<'a> {
                                 cond: render_expr(&cond),
                                 then_body: vec![then_stmt],
                                 else_body: vec![else_stmt],
+                                ops: jump_ops.clone(),
                                 blocks: all_blocks,
                             });
                             break;
@@ -1404,6 +1614,7 @@ impl<'a> Structurer<'a> {
                         out.push(Stmt::RevertGuard {
                             cond: render_expr(&require_cond),
                             reason: None,
+                            ops: jump_ops.clone(),
                             blocks: all_blocks,
                         });
                         if cont == EXIT || !self.cfg.blocks.contains_key(&cont) {
@@ -1422,6 +1633,7 @@ impl<'a> Structurer<'a> {
                             cond: render_expr(&cond),
                             then_body,
                             else_body,
+                            ops: jump_ops.clone(),
                             blocks: all_blocks,
                         });
                         break;
@@ -1433,6 +1645,7 @@ impl<'a> Structurer<'a> {
                             cond: render_expr(&cond),
                             then_body,
                             else_body,
+                            ops: jump_ops.clone(),
                             blocks: all_blocks,
                         });
                         break;
@@ -1468,6 +1681,7 @@ impl<'a> Structurer<'a> {
                         cond: render_expr(&if_cond),
                         then_body,
                         else_body,
+                        ops: jump_ops.clone(),
                         blocks: all_blocks,
                     });
                     if merge == EXIT {
@@ -1600,7 +1814,13 @@ fn render_block(stmts: &[Stmt], depth: usize, out: &mut String) {
 
 fn render_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
     match stmt {
-        Stmt::RevertGuard { cond, reason, .. } => {
+        Stmt::RevertGuard {
+            cond, reason, ops, ..
+        } => {
+            if !ops.is_empty() {
+                push_indent(out, depth);
+                out.push_str(&format!("// ops: {}\n", ops.join(" ")));
+            }
             push_indent(out, depth);
             match reason {
                 Some(r) => {
@@ -1615,8 +1835,13 @@ fn render_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
             cond,
             then_body,
             else_body,
+            ops,
             ..
         } => {
+            if !ops.is_empty() {
+                push_indent(out, depth);
+                out.push_str(&format!("// ops: {}\n", ops.join(" ")));
+            }
             push_indent(out, depth);
             out.push_str(&format!("if ({cond}) {{\n"));
             render_block(then_body, depth + 1, out);
@@ -1630,7 +1855,13 @@ fn render_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
                 out.push_str("}\n");
             }
         }
-        Stmt::While { cond, body, .. } => {
+        Stmt::While {
+            cond, body, ops, ..
+        } => {
+            if !ops.is_empty() {
+                push_indent(out, depth);
+                out.push_str(&format!("// ops: {}\n", ops.join(" ")));
+            }
             push_indent(out, depth);
             out.push_str(&format!("while ({cond}) {{\n"));
             render_block(body, depth + 1, out);
@@ -1641,8 +1872,13 @@ fn render_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
             expr,
             cases,
             default,
+            ops,
             ..
         } => {
+            if !ops.is_empty() {
+                push_indent(out, depth);
+                out.push_str(&format!("// ops: {}\n", ops.join(" ")));
+            }
             push_indent(out, depth);
             out.push_str(&format!("switch ({expr}) {{\n"));
             for case in cases {
@@ -2441,4 +2677,578 @@ fn structure_checker_detects_missing_block() {
     let broken = verify_structure(&cfg, &trimmed);
     assert_eq!(broken.missing, vec![0usize]);
     assert!(!broken.is_clean());
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests
+// ---------------------------------------------------------------------------
+
+fn next_random(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state >> 33
+}
+
+fn random_target(state: &mut u64, block_count: usize) -> usize {
+    let value = (next_random(state) % (block_count as u64 + 1)) as usize;
+    if value == block_count { EXIT } else { value }
+}
+
+fn postdom_oracle(cfg: &FunctionCfg) -> (BTreeSet<usize>, BTreeMap<usize, BTreeSet<usize>>) {
+    let mut reverse_adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    reverse_adj.entry(EXIT).or_default();
+    for &pc in &cfg.reachable {
+        reverse_adj.entry(pc).or_default();
+    }
+    for (&pc, block) in &cfg.blocks {
+        for target in block.next_targets() {
+            let mapped = if target == EXIT || !cfg.reachable.contains(&target) {
+                EXIT
+            } else {
+                target
+            };
+            reverse_adj.entry(mapped).or_default().insert(pc);
+        }
+    }
+
+    let mut can_reach_exit = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    can_reach_exit.insert(EXIT);
+    queue.push_back(EXIT);
+    while let Some(node) = queue.pop_front() {
+        if let Some(prev) = reverse_adj.get(&node) {
+            for &next in prev {
+                if can_reach_exit.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    let mut dom: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &node in &can_reach_exit {
+        dom.insert(node, can_reach_exit.clone());
+    }
+    dom.insert(EXIT, BTreeSet::from([EXIT]));
+
+    loop {
+        let mut changed = false;
+        for &node in &can_reach_exit {
+            if node == EXIT {
+                continue;
+            }
+            let Some(block) = cfg.blocks.get(&node) else {
+                continue;
+            };
+            let mut succs = Vec::new();
+            for target in block.next_targets() {
+                let mapped = if target == EXIT || !cfg.reachable.contains(&target) {
+                    EXIT
+                } else {
+                    target
+                };
+                if can_reach_exit.contains(&mapped) {
+                    succs.push(mapped);
+                }
+            }
+            let mut new_set: Option<BTreeSet<usize>> = None;
+            for succ in succs {
+                let succ_dom = dom.get(&succ).expect("successor in oracle domain");
+                new_set = Some(match new_set {
+                    None => succ_dom.clone(),
+                    Some(cur) => cur.intersection(succ_dom).copied().collect(),
+                });
+            }
+            let mut new_set = new_set.unwrap_or_default();
+            new_set.insert(node);
+            if new_set != *dom.get(&node).expect("node in oracle domain") {
+                dom.insert(node, new_set);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (can_reach_exit, dom)
+}
+
+#[test]
+fn deep_diamond_60_stages_is_linear_and_fast() {
+    const STAGES: usize = 60;
+    let mut a = Asm::new();
+    for stage in 0..STAGES {
+        let next = if stage + 1 < STAGES {
+            format!("h{}", stage + 1)
+        } else {
+            "end".to_string()
+        };
+        a.jumpdest(&format!("h{stage}"));
+        a.push1(0);
+        a.op(0x35); // CALLDATALOAD 0
+        a.jumpi(&format!("t{stage}"));
+        a.jumpdest(&format!("f{stage}"));
+        a.jump(&next);
+        a.jumpdest(&format!("t{stage}"));
+        a.jump(&next);
+    }
+    a.jumpdest("end");
+    a.op(0x00);
+    let code = a.finish();
+
+    let started = Instant::now();
+    let cfg = FunctionCfg::from_bytecode(&code);
+    let (ast, report) = structure(&cfg);
+    let rendered = render_pseudo_solidity(&ast);
+    let elapsed = started.elapsed();
+
+    assert_eq!(cfg.reachable.len(), STAGES * 3 + 1);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert!(
+        report.stmt_count <= 10 * STAGES + 16,
+        "AST grew super-linearly: {} statements for {STAGES} stages",
+        report.stmt_count
+    );
+    assert!(
+        report.max_depth <= 4,
+        "deep diamond should stay flat, max_depth={}",
+        report.max_depth
+    );
+    assert!(
+        rendered.len() < 40_000,
+        "rendered output blew up: {} bytes",
+        rendered.len()
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "60-stage diamond took {elapsed:?}"
+    );
+    assert!(rendered.contains("if (calldata[0])"));
+}
+
+#[test]
+fn postdominator_brute_force_differential_oracle_50_random_cfgs() {
+    for seed in 0..50u64 {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let block_count = 3 + (next_random(&mut state) % 8) as usize;
+        let mut dsl = CfgDsl::new();
+        for pc in 0..block_count {
+            match next_random(&mut state) % 10 {
+                0 => dsl.add_terminal(pc, Term::Stop, &[]),
+                1 => dsl.add_terminal(pc, Term::Revert, &[]),
+                2..=5 => {
+                    let t = random_target(&mut state, block_count);
+                    let f = random_target(&mut state, block_count);
+                    dsl.add_cond(pc, Expr::var("c"), t, f);
+                }
+                _ => {
+                    let target = random_target(&mut state, block_count);
+                    dsl.add_linear(pc, target, &["SSTORE"]);
+                }
+            }
+        }
+        let cfg = dsl.build(0);
+        let structurer = Structurer::new(&cfg);
+        let (can_reach_exit, dom) = postdom_oracle(&cfg);
+
+        assert_eq!(
+            structurer.postdom.idom.get(&EXIT).copied(),
+            Some(EXIT),
+            "seed {seed}: EXIT must be root"
+        );
+        for &node in &cfg.reachable {
+            let expected = if can_reach_exit.contains(&node) {
+                let doms = dom.get(&node).expect("node in oracle");
+                let strict: Vec<usize> = doms.iter().copied().filter(|&d| d != node).collect();
+                strict
+                    .iter()
+                    .copied()
+                    .find(|&cand| {
+                        strict.iter().all(|&other| {
+                            dom.get(&cand)
+                                .map(|set| set.contains(&other))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .or(Some(EXIT))
+            } else {
+                None
+            };
+            assert_eq!(
+                structurer.postdom.idom.get(&node).copied(),
+                expected,
+                "seed {seed}: wrong immediate post-dominator for block {node}\ncfg={cfg:?}"
+            );
+        }
+
+        let mut all_nodes: Vec<usize> = cfg.reachable.iter().copied().collect();
+        all_nodes.push(EXIT);
+        for &a in &all_nodes {
+            for &b in &all_nodes {
+                let expected = dom.get(&b).map(|set| set.contains(&a)).unwrap_or(false);
+                assert_eq!(
+                    structurer.postdom.dominates(a, b),
+                    expected,
+                    "seed {seed}: dominance mismatch a={a} b={b}"
+                );
+            }
+        }
+
+        let (_, report) = structure(&cfg);
+        assert!(
+            report.is_clean(),
+            "seed {seed}: structuring dropped blocks: {report:?}\ncfg={cfg:?}"
+        );
+    }
+}
+
+#[test]
+fn bottom_tested_do_while_with_continue_edge() {
+    let mut dsl = CfgDsl::new();
+    // do { if (skip) continue; body; } while (again);
+    dsl.add_cond(0, Expr::var("skip"), 0, 1);
+    dsl.add_linear(1, 2, &["SSTORE"]);
+    dsl.add_cond(2, Expr::var("again"), 0, 3);
+    dsl.add_stop(3);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.reachable, BTreeSet::from([0, 1, 2, 3]));
+    assert_eq!(report.covered, report.reachable);
+
+    let Stmt::While { cond, body, .. } = &ast[0] else {
+        panic!("expected While, got {ast:?}");
+    };
+    assert_eq!(cond, "true");
+    assert!(body.iter().any(|s| matches!(s, Stmt::Continue)));
+    assert!(body.iter().any(
+        |s| matches!(s, Stmt::IfElse { then_body, .. } if then_body.contains(&Stmt::Continue))
+    ));
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("while (true)"));
+    assert!(rendered.contains("continue;"));
+    assert!(rendered.contains("break;"));
+    assert!(rendered.contains("if (skip)"));
+    assert!(rendered.contains("if (!again)"));
+    assert!(matches!(ast[1], Stmt::Return { pc: 3, .. }));
+}
+
+#[test]
+fn infinite_loop_without_exit_does_not_hang_or_corrupt_postdom() {
+    let mut dsl = CfgDsl::new();
+    dsl.add_linear(0, 1, &["SSTORE"]);
+    dsl.add_cond(1, Expr::var("x"), 2, 3);
+    dsl.add_linear(2, 1, &["LOG1"]);
+    dsl.add_linear(3, 1, &["LOG2"]);
+    let cfg = dsl.build(0);
+    let structurer = Structurer::new(&cfg);
+    for block in 0..4usize {
+        assert!(
+            !structurer.postdom.idom.contains_key(&block),
+            "non-terminating block {block} must have no post-dominator rooted at EXIT"
+        );
+    }
+
+    let started = Instant::now();
+    let (ast, report) = structure(&cfg);
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "infinite-loop structuring took too long"
+    );
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.covered, BTreeSet::from([0, 1, 2, 3]));
+    assert!(rendered.contains("while (true)"));
+
+    // Bytecode self-loop with no exit path to STOP/RETURN/REVERT.
+    let code = [0x5b, 0x60, 0x00, 0x56];
+    let (ast_bytecode, report_bytecode, rendered_bytecode) = parse_and_structure(&code);
+    assert!(!ast_bytecode.is_empty());
+    assert!(report_bytecode.is_clean());
+    assert_eq!(report_bytecode.covered, BTreeSet::from([0usize]));
+    assert!(rendered_bytecode.contains("while (true)"));
+}
+
+#[test]
+fn revert_guard_polarity_both_directions_and_bytecode() {
+    // JUMPI(revert): true branch reverts, so the guard is `require(!c)`.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("c"), 1, 2);
+    dsl.add_revert(1);
+    dsl.add_stop(2);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean());
+    let Stmt::RevertGuard { cond, .. } = &ast[0] else {
+        panic!("expected RevertGuard, got {ast:?}");
+    };
+    assert_eq!(cond, "!c");
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("require(!c);"));
+
+    // JUMPI(continue); fallthrough REVERT: false branch reverts, so guard is `require(c)`.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("c"), 2, 1);
+    dsl.add_revert(1);
+    dsl.add_stop(2);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean());
+    let Stmt::RevertGuard { cond, .. } = &ast[0] else {
+        panic!("expected RevertGuard, got {ast:?}");
+    };
+    assert_eq!(cond, "c");
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("require(c);"));
+
+    // Bytecode: CALLVALUE JSET? Use ISZERO so the expression is non-trivial.
+    // JUMPI to revert block when calldata size != 0 => require(calldatasize == 0).
+    // Bytecode: CALLVALUE; PUSH rev; JUMPI; STOP; rev: PUSH0 PUSH0 REVERT
+    let mut b = Asm::new();
+    b.op(0x34); // CALLVALUE -> cond true goes to revert
+    b.jumpi("rev");
+    b.op(0x00);
+    b.jumpdest("rev");
+    b.push0();
+    b.push0();
+    b.op(0xfd);
+    let (_, report_rev, rendered_rev) = parse_and_structure(&b.finish());
+    assert!(report_rev.is_clean());
+    assert!(rendered_rev.contains("require(CALLVALUE == 0);"));
+
+    // JUMPI(continue); fallthrough revert => require(CALLVALUE).
+    let mut c = Asm::new();
+    c.op(0x34);
+    c.jumpi("cont");
+    c.push0();
+    c.push0();
+    c.op(0xfd);
+    c.jumpdest("cont");
+    c.op(0x00);
+    let (_, report_cont, rendered_cont) = parse_and_structure(&c.finish());
+    assert!(report_cont.is_clean());
+    assert!(rendered_cont.contains("require(CALLVALUE);"));
+}
+
+#[test]
+fn symmetric_return_revert_arms_preserve_side_effects() {
+    // Pure revert leaf folds to a guard while the return arm's ops stay in the AST.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("cond"), 1, 2);
+    dsl.add_terminal(1, Term::Return, &["SSTORE"]);
+    dsl.add_revert(2);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert!(matches!(ast[0], Stmt::RevertGuard { .. }));
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("require(cond);"));
+    assert!(rendered.contains("SSTORE"));
+    assert!(rendered.contains("return;"));
+
+    // A revert arm with side effects must not be flattened away; both arms' ops survive.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("cond"), 1, 2);
+    dsl.add_terminal(1, Term::Return, &["SSTORE", "RETURN"]);
+    dsl.add_terminal(2, Term::Revert, &["MSTORE", "REVERT"]);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    let Stmt::IfElse {
+        then_body,
+        else_body,
+        ..
+    } = &ast[0]
+    else {
+        panic!("expected explicit IfElse, got {ast:?}");
+    };
+    assert!(
+        matches!(&then_body[..], [Stmt::Return { ops, .. }] if ops.contains(&"SSTORE".to_string()))
+    );
+    assert!(
+        matches!(&else_body[..], [Stmt::Revert { ops, .. }] if ops.contains(&"MSTORE".to_string()))
+    );
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("SSTORE"));
+    assert!(rendered.contains("MSTORE"));
+    assert!(rendered.contains("revert();"));
+}
+
+#[test]
+fn switch_not_fooled_by_unrelated_else_if_or_diamond_chains() {
+    // Unrelated relational conditions must stay structured IfElses, not a switch.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(
+        0,
+        Expr::Gt(Box::new(Expr::var("x")), Box::new(Expr::c(1))),
+        1,
+        2,
+    );
+    dsl.add_cond(
+        2,
+        Expr::Lt(Box::new(Expr::var("x")), Box::new(Expr::c(5))),
+        3,
+        4,
+    );
+    dsl.add_linear(1, 5, &["SSTORE"]);
+    dsl.add_linear(3, 5, &["LOG1"]);
+    dsl.add_stop(4);
+    dsl.add_stop(5);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean());
+    assert!(!format!("{ast:?}").contains("Switch"));
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(!rendered.contains("switch ("));
+
+    // Equality comparisons on different scrutinees must not be merged into one switch.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::eq(Expr::var("x"), Expr::c(1)), 1, 2);
+    dsl.add_cond(2, Expr::eq(Expr::var("y"), Expr::c(2)), 3, 4);
+    dsl.add_linear(1, 5, &["SSTORE"]);
+    dsl.add_linear(3, 5, &["LOG1"]);
+    dsl.add_stop(4);
+    dsl.add_stop(5);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean());
+    assert!(!format!("{ast:?}").contains("Switch"));
+
+    // A diamond chain of `x == k` checks whose true arms flow into the next check is not a
+    // switch cascade; every block must be covered and the result must stay if/else.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::eq(Expr::var("x"), Expr::c(1)), 1, 2);
+    dsl.add_linear(1, 2, &["LOG1"]);
+    dsl.add_cond(2, Expr::eq(Expr::var("x"), Expr::c(2)), 3, 4);
+    dsl.add_linear(3, 4, &["LOG2"]);
+    dsl.add_cond(4, Expr::eq(Expr::var("x"), Expr::c(3)), 5, 6);
+    dsl.add_linear(5, 6, &["LOG3"]);
+    dsl.add_stop(6);
+    let cfg = dsl.build(0);
+    let (ast, report, rendered) = {
+        let (ast, report) = structure(&cfg);
+        let rendered = render_pseudo_solidity(&ast);
+        (ast, report, rendered)
+    };
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.covered, BTreeSet::from([0, 1, 2, 3, 4, 5, 6]));
+    assert!(!format!("{ast:?}").contains("Switch"));
+    assert!(!rendered.contains("switch ("));
+}
+
+#[test]
+fn dead_blocks_do_not_corrupt_loops_and_three_entry_irreducible_terminates() {
+    // Dead block 10 points into the loop header and must not affect reachability/dominators.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("x"), 1, 2);
+    dsl.add_linear(1, 0, &["SSTORE"]);
+    dsl.add_stop(2);
+    dsl.add_linear(10, 0, &["LOG1"]);
+    let cfg = dsl.build(0);
+    assert_eq!(cfg.reachable, BTreeSet::from([0, 1, 2]));
+    let (ast, report) = structure(&cfg);
+    assert!(!ast.is_empty());
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert!(!report.covered.contains(&10));
+
+    // Three-entry irreducible cycle reached from conditional entries; no natural loop header.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("a"), 1, 5);
+    dsl.add_linear(1, 2, &["SSTORE"]);
+    dsl.add_linear(2, 3, &["LOG1"]);
+    dsl.add_linear(3, 1, &["LOG2"]);
+    dsl.add_cond(5, Expr::var("b"), 2, 6);
+    dsl.add_cond(6, Expr::var("c"), 3, 7);
+    dsl.add_stop(7);
+    let cfg = dsl.build(0);
+    let started = Instant::now();
+    let (ast, report) = structure(&cfg);
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "irreducible structuring took too long"
+    );
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.covered, BTreeSet::from([0, 1, 2, 3, 5, 6, 7]));
+    assert!(!rendered.is_empty());
+    // Determinism check.
+    let (ast2, report2) = structure(&cfg);
+    assert_eq!(report.covered, report2.covered);
+    assert_eq!(ast, ast2);
+}
+
+#[test]
+fn nested_loops_with_early_revert_and_shared_exit() {
+    // Inner loop contains an early revert; outer and inner latches stay structured.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("outer_cond"), 1, 5);
+    dsl.add_cond(1, Expr::var("inner_cond"), 2, 4);
+    dsl.add_cond(2, Expr::var("bad"), 6, 3);
+    dsl.add_linear(3, 1, &["LOG1"]);
+    dsl.add_linear(4, 0, &["LOG2"]);
+    dsl.add_stop(5);
+    dsl.add_revert(6);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.covered, BTreeSet::from([0, 1, 2, 3, 4, 5, 6]));
+    assert_eq!(rendered_while_count(&ast), 2);
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(rendered.contains("require(!bad);"));
+    assert!(rendered.contains("while (outer_cond)"));
+    assert!(rendered.contains("while (inner_cond)"));
+    assert!(rendered.contains("LOG1"));
+    assert!(rendered.contains("LOG2"));
+
+    // Inner and outer loops both exit to the same shared STOP block; coverage stays clean
+    // even when the inner loop also jumps to an outer latch.
+    let mut dsl = CfgDsl::new();
+    dsl.add_cond(0, Expr::var("outer_cond"), 1, 5);
+    dsl.add_cond(1, Expr::var("inner_cond"), 2, 5);
+    dsl.add_linear(2, 3, &["SSTORE"]);
+    dsl.add_cond(3, Expr::var("again"), 1, 4);
+    dsl.add_linear(4, 0, &["LOG1"]);
+    dsl.add_stop(5);
+    let cfg = dsl.build(0);
+    let (ast, report) = structure(&cfg);
+    assert!(report.is_clean(), "report not clean: {report:?}");
+    assert_eq!(report.covered, BTreeSet::from([0, 1, 2, 3, 4, 5]));
+    let rendered = render_pseudo_solidity(&ast);
+    assert!(!rendered.is_empty());
+    let (ast2, report2) = structure(&cfg);
+    assert_eq!(report.covered, report2.covered);
+    assert_eq!(ast, ast2);
+}
+
+fn rendered_while_count(stmts: &[Stmt]) -> usize {
+    let mut count = 0usize;
+    fn count_inner(stmts: &[Stmt], count: &mut usize) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::While { body, .. } => {
+                    *count += 1;
+                    count_inner(body, count);
+                }
+                Stmt::IfElse {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    count_inner(then_body, count);
+                    count_inner(else_body, count);
+                }
+                Stmt::Switch { cases, default, .. } => {
+                    for case in cases {
+                        count_inner(&case.body, count);
+                    }
+                    count_inner(default, count);
+                }
+                Stmt::IrreducibleLoop { body, .. } => count_inner(body, count),
+                _ => {}
+            }
+        }
+    }
+    count_inner(stmts, &mut count);
+    count
 }
