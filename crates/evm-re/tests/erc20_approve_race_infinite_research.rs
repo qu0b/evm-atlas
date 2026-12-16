@@ -351,7 +351,11 @@ fn expr_is_const_zero(e: &Expr) -> bool {
 }
 
 fn expr_is_max(e: &Expr) -> bool {
-    matches!(e, Expr::Const(w) if *w == MAX_WORD)
+    match e {
+        Expr::Const(w) => *w == MAX_WORD,
+        Expr::Unary(0x19, inner) => expr_is_const_zero(inner),
+        _ => false,
+    }
 }
 
 fn expr_as_u64(e: &Expr) -> Option<u64> {
@@ -525,6 +529,7 @@ struct CallRecord {
     target: Expr,
     spender: Expr,
     amount: Expr,
+    facts: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -603,6 +608,54 @@ fn selector_from_word(expr: &Expr) -> Option<[u8; 4]> {
         return Some([w[0], w[1], w[2], w[3]]);
     }
     None
+}
+
+fn selector_from_low_word(expr: &Expr) -> Option<[u8; 4]> {
+    let Expr::Const(w) = expr else {
+        return None;
+    };
+    if w[..28].iter().all(|&b| b == 0) && w[28..].iter().any(|&b| b != 0) {
+        return Some([w[28], w[29], w[30], w[31]]);
+    }
+    None
+}
+
+fn parse_call_arguments(
+    mem: &BTreeMap<u32, Expr>,
+    args_off: u32,
+    args_size: &Expr,
+) -> (Option<[u8; 4]>, Expr, Expr) {
+    let selector_at_off = selector_from_word(&mem_read(mem, args_off));
+    let selector_before_off = if args_off >= 28 {
+        mem.get(&(args_off - 28)).and_then(selector_from_low_word)
+    } else {
+        None
+    };
+    let selector = selector_at_off.or(selector_before_off);
+    let packed_slot_present = mem.contains_key(&args_off.saturating_add(4))
+        || mem.contains_key(&args_off.saturating_add(36));
+    let aligned_slot_present = mem.contains_key(&args_off.saturating_add(32))
+        || mem.contains_key(&args_off.saturating_add(64));
+    let selector_before_only = selector_before_off.is_some() && selector_at_off.is_none();
+    let packed = if selector_before_only || (packed_slot_present && !aligned_slot_present) {
+        true
+    } else if aligned_slot_present && !packed_slot_present {
+        false
+    } else if matches!(expr_as_u32(args_size), Some(68)) {
+        true
+    } else if matches!(expr_as_u32(args_size), Some(100)) {
+        false
+    } else {
+        packed_slot_present
+    };
+    let (spender_off, amount_off) = if packed {
+        (args_off.saturating_add(4), args_off.saturating_add(36))
+    } else {
+        (args_off.saturating_add(32), args_off.saturating_add(64))
+    };
+    let spender = mem_read(mem, spender_off);
+    let amount = mem_read(mem, amount_off);
+    (selector, spender, amount)
 }
 
 fn expr_to_diag(e: &Expr) -> String {
@@ -808,13 +861,10 @@ fn apply_instruction(insn: &Instruction, state: &mut State, next_pc: Option<usiz
             let args_size = state.pop();
             let ret_off = state.pop();
             let ret_size = state.pop();
-            let _ = (gas, value, args_size);
+            let _ = (gas, value);
             let id = state.calls.len();
             let (selector, spender, amount) = if let Some(off) = expr_as_u32(&args_off) {
-                let sel = selector_from_word(&mem_read(&state.mem, off));
-                let spender = mem_read(&state.mem, off.saturating_add(32));
-                let amount = mem_read(&state.mem, off.saturating_add(64));
-                (sel, spender, amount)
+                parse_call_arguments(&state.mem, off, &args_size)
             } else {
                 (None, Expr::Top, Expr::Top)
             };
@@ -831,6 +881,7 @@ fn apply_instruction(insn: &Instruction, state: &mut State, next_pc: Option<usiz
                 target,
                 spender,
                 amount,
+                facts: state.facts.clone(),
             });
             state.last_call = Some(id);
             state.push(Expr::CallStatus(id));
@@ -971,7 +1022,13 @@ fn fact_is_nonzero_const(e: &Expr) -> bool {
 
 fn facts_assert_nonzero(facts: &[Expr], target: &Expr) -> bool {
     facts.iter().any(|f| match f {
-        Expr::Unary(0x15, _) => false,
+        Expr::Unary(0x15, inner) => match inner.as_ref() {
+            Expr::Binary(0x14, a, b) => {
+                (expr_is_const_zero(a) && **b == *target)
+                    || (expr_is_const_zero(b) && **a == *target)
+            }
+            _ => false,
+        },
         Expr::Binary(0x14, a, b) => {
             (fact_is_nonzero_const(a) && **b == *target)
                 || (fact_is_nonzero_const(b) && **a == *target)
@@ -1075,14 +1132,29 @@ fn is_allowance_decrement_store(store: &StoreEvent) -> bool {
     )
 }
 
-fn facts_imply_allowed_max(facts: &[Expr]) -> bool {
-    facts.iter().any(|f| match f {
+fn is_sload(e: &Expr) -> bool {
+    matches!(e, Expr::Sload(_))
+}
+
+fn is_not_sload(e: &Expr) -> bool {
+    matches!(e, Expr::Unary(0x19, inner) if is_sload(inner))
+}
+
+fn fact_implies_allowed_max(f: &Expr) -> bool {
+    match f {
         Expr::Binary(0x14, a, b) => {
-            (matches!(**a, Expr::Sload(_)) && expr_is_max(b))
-                || (matches!(**b, Expr::Sload(_)) && expr_is_max(a))
+            (is_sload(a) && expr_is_max(b))
+                || (is_sload(b) && expr_is_max(a))
+                || (is_not_sload(a) && expr_is_const_zero(b))
+                || (is_not_sload(b) && expr_is_const_zero(a))
         }
+        Expr::Unary(0x15, inner) => is_not_sload(inner),
         _ => false,
-    })
+    }
+}
+
+fn facts_imply_allowed_max(facts: &[Expr]) -> bool {
+    facts.iter().any(fact_implies_allowed_max)
 }
 
 fn facts_imply_from_caller(facts: &[Expr]) -> bool {
@@ -1212,8 +1284,8 @@ fn evaluate_consumer_path(st: &State, terminal_pc: usize, out: &mut Vec<Finding>
 
         if expr_is_max(&call.amount)
             && expr_contains_calldata(&call.spender)
-            && !has_owner_guard(&st.facts)
-            && !has_allowlist_guard(&st.facts, &call.spender)
+            && !has_owner_guard(&call.facts)
+            && !has_allowlist_guard(&call.facts, &call.spender)
         {
             add_finding(
                 out,
@@ -1496,6 +1568,28 @@ fn emit_allowance_key_transfer_from(a: &mut Asm) {
     a.op(0x20); // key = keccak(caller, h1)
 }
 
+/// Vyper nested mapping order: keccak(keccak(slot . from) . CALLER).
+fn emit_allowance_key_transfer_from_vyper(a: &mut Asm) {
+    a.push_u64(1);
+    a.push_u64(0);
+    a.op(0x52); // mem[0] = slot 1
+    a.push_u64(4);
+    a.op(0x35);
+    a.push_u64(0x20);
+    a.op(0x52); // mem[0x20] = from
+    a.push_u64(0x40);
+    a.push_u64(0);
+    a.op(0x20); // inner = keccak(slot . from)
+    a.push_u64(0);
+    a.op(0x52); // mem[0] = inner
+    a.op(0x33);
+    a.push_u64(0x20);
+    a.op(0x52); // mem[0x20] = CALLER
+    a.push_u64(0x40);
+    a.push_u64(0);
+    a.op(0x20); // key = keccak(inner . CALLER)
+}
+
 /// balance[address_arg] mapping slot 0.
 fn emit_balance_key(a: &mut Asm, calldata_off: u64) {
     a.push_u64(calldata_off);
@@ -1581,9 +1675,72 @@ fn emit_approve_usdt_trap_body(a: &mut Asm, label: &str, store_label: &str) {
 #[derive(Clone, Copy)]
 enum TransferFromKind {
     Clean,
+    CleanNotPush0,
+    CleanNotPush1Zero,
+    CleanIsZeroNot,
+    CleanVyper,
+    InvertedMaxSkip,
     NoDecrement,
     CheckNoWrite,
     MaxOnlyNoDecrement,
+}
+
+fn emit_transfer_from_finite_decrement(a: &mut Asm, sentinel: u8, vyper: bool) {
+    if vyper {
+        emit_allowance_key_transfer_from_vyper(a);
+    } else {
+        emit_allowance_key_transfer_from(a);
+    }
+    a.push_u64(0x100);
+    a.op(0x52);
+    a.push_u64(0x100);
+    a.op(0x51);
+    a.op(0x54); // allowed
+    a.push_u64(0x120);
+    a.op(0x52);
+    a.push_u64(0x120);
+    a.op(0x51);
+    match sentinel {
+        0 => {
+            a.push_word(MAX_WORD);
+            a.op(0x14); // EQ(allowed, max)
+        }
+        1 => {
+            a.op(0x5f);
+            a.op(0x19);
+            a.op(0x14); // EQ(allowed, NOT(PUSH0))
+        }
+        2 => {
+            a.op(0x60);
+            a.op(0x00);
+            a.op(0x19);
+            a.op(0x14); // EQ(allowed, NOT(PUSH1 0))
+        }
+        _ => {
+            a.op(0x19);
+            a.op(0x15); // ISZERO(NOT(allowed))
+        }
+    }
+    a.jumpi("balances");
+    a.push_u64(4);
+    a.op(0x35); // from
+    a.op(0x33); // CALLER
+    a.op(0x14);
+    a.jumpi("balances");
+    a.push_u64(0x44);
+    a.op(0x35); // amount
+    a.push_u64(0x120);
+    a.op(0x51); // allowed
+    a.op(0x10); // allowed < amount
+    a.jumpi("revert");
+    a.push_u64(0x44);
+    a.op(0x35); // amount
+    a.push_u64(0x120);
+    a.op(0x51); // allowed
+    a.op(0x03); // SUB: allowed - amount
+    a.push_u64(0x100);
+    a.op(0x51);
+    a.op(0x55);
 }
 
 fn emit_transfer_from_body(a: &mut Asm, label: &str, kind: TransferFromKind) {
@@ -1602,7 +1759,12 @@ fn emit_transfer_from_body(a: &mut Asm, label: &str, kind: TransferFromKind) {
     a.op(0x52); // mem[0xe0] = amount
 
     match kind {
-        TransferFromKind::Clean => {
+        TransferFromKind::Clean => emit_transfer_from_finite_decrement(a, 0, false),
+        TransferFromKind::CleanNotPush0 => emit_transfer_from_finite_decrement(a, 1, false),
+        TransferFromKind::CleanNotPush1Zero => emit_transfer_from_finite_decrement(a, 2, false),
+        TransferFromKind::CleanIsZeroNot => emit_transfer_from_finite_decrement(a, 3, false),
+        TransferFromKind::CleanVyper => emit_transfer_from_finite_decrement(a, 0, true),
+        TransferFromKind::InvertedMaxSkip => {
             emit_allowance_key_transfer_from(a);
             a.push_u64(0x100);
             a.op(0x52);
@@ -1615,26 +1777,9 @@ fn emit_transfer_from_body(a: &mut Asm, label: &str, kind: TransferFromKind) {
             a.op(0x51);
             a.push_word(MAX_WORD);
             a.op(0x14);
-            a.jumpi("balances");
-            a.push_u64(4);
-            a.op(0x35); // from
-            a.op(0x33); // CALLER
-            a.op(0x14);
-            a.jumpi("balances");
-            a.push_u64(0x44);
-            a.op(0x35); // amount
-            a.push_u64(0x120);
-            a.op(0x51); // allowed
-            a.op(0x10); // allowed < amount
-            a.jumpi("revert");
-            a.push_u64(0x44);
-            a.op(0x35); // amount
-            a.push_u64(0x120);
-            a.op(0x51); // allowed
-            a.op(0x03); // SUB: allowed - amount
-            a.push_u64(0x100);
-            a.op(0x51);
-            a.op(0x55);
+            a.op(0x15);
+            a.jumpi("balances"); // inverted: finite allowances skip decrement
+            a.jump("balances");
         }
         TransferFromKind::NoDecrement => {}
         TransferFromKind::CheckNoWrite => {
@@ -1739,16 +1884,49 @@ fn build_token(approve_trap: bool, transfer: TransferFromKind) -> Vec<u8> {
 
 // Consumer bytecode helpers.
 
-fn emit_store_approve_selector(a: &mut Asm, mem_off: u64) {
-    a.push4(SEL_APPROVE);
+fn emit_store_selector_word(a: &mut Asm, sel: [u8; 4], mem_off: u64) {
+    a.push4(sel);
     a.push_u64(0xe0);
     a.op(0x1b); // SHL -> selector in high 4 bytes
     a.push_u64(mem_off);
     a.op(0x52);
 }
 
+fn emit_store_approve_selector(a: &mut Asm, mem_off: u64) {
+    emit_store_selector_word(a, SEL_APPROVE, mem_off);
+}
+
+/// `MSTORE(argsOffset - 28, PUSH4 selector)` right-aligns the selector at `argsOffset`.
+fn emit_store_selector_packed_push4(a: &mut Asm, sel: [u8; 4], args_off: u64) {
+    a.push4(sel);
+    a.push_u64(args_off - 28);
+    a.op(0x52);
+}
+
+/// `MSTORE(argsOffset, PUSH32 selector || zeros)` left-aligns the selector at `argsOffset`.
+fn emit_store_selector_packed_word(a: &mut Asm, sel: [u8; 4], args_off: u64) {
+    let mut word = [0u8; 32];
+    word[..4].copy_from_slice(&sel);
+    emit_mstore_word(a, args_off, word);
+}
+
 fn emit_mstore_word(a: &mut Asm, mem_off: u64, word: [u8; 32]) {
     a.push_word(word);
+    a.push_u64(mem_off);
+    a.op(0x52);
+}
+
+fn emit_mstore_not_push0(a: &mut Asm, mem_off: u64) {
+    a.op(0x5f);
+    a.op(0x19); // NOT(PUSH0) == U256::MAX
+    a.push_u64(mem_off);
+    a.op(0x52);
+}
+
+fn emit_mstore_not_push1_zero(a: &mut Asm, mem_off: u64) {
+    a.op(0x60);
+    a.op(0x00);
+    a.op(0x19); // NOT(PUSH1 0) == U256::MAX
     a.push_u64(mem_off);
     a.op(0x52);
 }
@@ -1807,7 +1985,8 @@ fn emit_check_safe_erc20(a: &mut Asm, ret_off: u64, ok_label: &str, revert_label
 
 /// Consumer template: single external approve call.
 /// spender_source: Calldata(4) when true, else immutable ROUTER word.
-/// amount_kind: 0 => Calldata(36), 1 => U256::MAX, 2 => zero.
+/// amount_kind: 0 => Calldata(36), 1 => U256::MAX, 2 => zero, 3 => NOT(PUSH0),
+/// 4 => NOT(PUSH1 0), 5 => finite 100.
 fn build_single_approve_consumer(
     spender_from_calldata: bool,
     amount_kind: u8,
@@ -1844,6 +2023,10 @@ fn build_single_approve_consumer(
     match amount_kind {
         0 => emit_mstore_calldataload(&mut a, 0x24, 0xc0),
         1 => emit_mstore_word(&mut a, 0xc0, MAX_WORD),
+        2 => emit_mstore_word(&mut a, 0xc0, ZERO_WORD),
+        3 => emit_mstore_not_push0(&mut a, 0xc0),
+        4 => emit_mstore_not_push1_zero(&mut a, 0xc0),
+        5 => emit_mstore_word(&mut a, 0xc0, w_u64(100)),
         _ => emit_mstore_word(&mut a, 0xc0, ZERO_WORD),
     }
     match check_mode {
@@ -1912,6 +2095,111 @@ fn build_force_approve_consumer_with_spender(spender_from_calldata: bool) -> Vec
     emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0);
     emit_check_status(&mut a, "revert");
     emit_check_safe_erc20(&mut a, 0x100, "ok", "revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    a.finish()
+}
+
+/// Packed-ABI consumer with selector at argsOffset and spender/amount at +4/+36.
+fn build_packed_single_approve_consumer(
+    selector_style: u8, // 1 => MSTORE(args-28, PUSH4), 2 => MSTORE(args, PUSH32)
+    spender_from_calldata: bool,
+    amount_kind: u8,
+    guard: u8,
+) -> Vec<u8> {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    let args_off = 0x80u64;
+    if guard == 1 {
+        a.op(0x33);
+        a.push_word(addr_word(0x33));
+        a.op(0x14);
+        a.op(0x15);
+        a.jumpi("revert");
+    } else if guard == 2 {
+        emit_allowlist_key(&mut a);
+        a.op(0x54);
+        a.op(0x15);
+        a.jumpi("revert");
+    }
+    if selector_style == 1 {
+        emit_store_selector_packed_push4(&mut a, SEL_APPROVE, args_off);
+    } else {
+        emit_store_selector_packed_word(&mut a, SEL_APPROVE, args_off);
+    }
+    if spender_from_calldata {
+        emit_mstore_calldataload(&mut a, 4, args_off + 4);
+    } else {
+        emit_mstore_word(&mut a, args_off + 4, addr_word(0x22));
+    }
+    match amount_kind {
+        0 => emit_mstore_calldataload(&mut a, 0x24, args_off + 36),
+        1 => emit_mstore_word(&mut a, args_off + 36, MAX_WORD),
+        2 => emit_mstore_word(&mut a, args_off + 36, ZERO_WORD),
+        3 => emit_mstore_not_push0(&mut a, args_off + 36),
+        4 => emit_mstore_not_push1_zero(&mut a, args_off + 36),
+        5 => emit_mstore_word(&mut a, args_off + 36, w_u64(100)),
+        _ => emit_mstore_word(&mut a, args_off + 36, ZERO_WORD),
+    }
+    emit_call_token(&mut a, token, args_off, 0x44, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    a.finish()
+}
+
+fn build_packed_zero_revocation_consumer(selector_style: u8, use_push1_zero: bool) -> Vec<u8> {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    let args_off = 0x80u64;
+    if selector_style == 1 {
+        emit_store_selector_packed_push4(&mut a, SEL_APPROVE, args_off);
+    } else {
+        emit_store_selector_packed_word(&mut a, SEL_APPROVE, args_off);
+    }
+    emit_mstore_word(&mut a, args_off + 4, addr_word(0x22));
+    if use_push1_zero {
+        a.op(0x60);
+        a.op(0x00);
+        a.push_u64(args_off + 36);
+        a.op(0x52);
+    } else {
+        a.op(0x5f);
+        a.push_u64(args_off + 36);
+        a.op(0x52);
+    }
+    emit_call_token(&mut a, token, args_off, 0x44, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    a.finish()
+}
+
+/// Reversed forceApprove-like ordering: approve(spender, nonzero) then approve(spender, 0).
+fn build_packed_reversed_approve_consumer(selector_style: u8) -> Vec<u8> {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    let args_off = 0x80u64;
+    if selector_style == 1 {
+        emit_store_selector_packed_push4(&mut a, SEL_APPROVE, args_off);
+    } else {
+        emit_store_selector_packed_word(&mut a, SEL_APPROVE, args_off);
+    }
+    emit_mstore_word(&mut a, args_off + 4, addr_word(0x22));
+    // First approve(spender, calldata amount)
+    emit_mstore_calldataload(&mut a, 0x24, args_off + 36);
+    emit_call_token(&mut a, token, args_off, 0x44, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    // Then approve(spender, 0)
+    a.op(0x5f);
+    a.push_u64(args_off + 36);
+    a.op(0x52);
+    emit_call_token(&mut a, token, args_off, 0x44, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
     emit_return_true(&mut a);
     emit_revert_block(&mut a, "revert");
     a.finish()
@@ -2425,4 +2713,292 @@ fn eval_shift_unary_is_documented_noop_wrapper() {
     // Ensure the helper used to document unary handling stays exercised.
     let e = eval_shift_unary(0x15, Expr::Const(ZERO_WORD));
     assert_eq!(e, Expr::Const(w_u64(1)));
+}
+
+#[test]
+fn transfer_from_max_sentinel_idioms_not_push0_not_push1_iszero_not_are_clean() {
+    for kind in [
+        TransferFromKind::CleanNotPush0,
+        TransferFromKind::CleanNotPush1Zero,
+        TransferFromKind::CleanIsZeroNot,
+    ] {
+        let report = analyze_contract(&build_token(false, kind));
+        assert!(
+            report.findings.is_empty(),
+            "unexpected findings for sentinel variant: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn transfer_from_vyper_nested_allowance_mapping_is_clean() {
+    let report = analyze_contract(&build_token(false, TransferFromKind::CleanVyper));
+    assert!(
+        !has_detector(&report, DET_MISSING_DECREMENT),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn transfer_from_inverted_max_polarity_flags_critical() {
+    let report = analyze_contract(&build_token(false, TransferFromKind::InvertedMaxSkip));
+    let f = findings_of(&report, DET_MISSING_DECREMENT);
+    assert!(!f.is_empty(), "{:?}", report.findings);
+    assert_eq!(f[0].severity, "Critical");
+}
+
+#[test]
+fn consumer_calling_external_transfer_from_is_not_flagged_as_token() {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    emit_dispatcher(&mut a, &[([0x12, 0x34, 0x56, 0x78], "swap")]);
+    emit_revert_block(&mut a, "fallback");
+    a.label("swap");
+    emit_store_selector_packed_word(&mut a, SEL_TRANSFER_FROM, 0x80);
+    emit_mstore_calldataload(&mut a, 4, 0x84);
+    emit_mstore_calldataload(&mut a, 0x24, 0xa4);
+    emit_mstore_calldataload(&mut a, 0x44, 0xc4);
+    emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0x20);
+    emit_check_status(&mut a, "fallback");
+    emit_check_bool_direct(&mut a, 0x100, "fallback");
+    emit_return_true(&mut a);
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn packed_selector_encodings_parse_zero_revocation_with_push0_and_push1() {
+    for selector_style in [1u8, 2] {
+        for use_push1_zero in [false, true] {
+            let code = build_packed_zero_revocation_consumer(selector_style, use_push1_zero);
+            let report = analyze_contract(&code);
+            assert!(
+                report.findings.is_empty(),
+                "style={selector_style} push1_zero={use_push1_zero}: {:?}",
+                report.findings
+            );
+        }
+    }
+}
+
+#[test]
+fn reversed_approve_amount_before_zero_still_flags_usdt_trap() {
+    for selector_style in [1u8, 2] {
+        let code = build_packed_reversed_approve_consumer(selector_style);
+        let report = analyze_contract(&code);
+        let f = findings_of(&report, DET_USDT_TRAP);
+        assert_eq!(f.len(), 1, "style={selector_style}: {:?}", report.findings);
+        assert_eq!(f[0].severity, "High");
+        assert_eq!(f[0].variant, "consumer");
+    }
+}
+
+#[test]
+fn safe_erc20_returndata_or_bool_clean_but_status_only_flags() {
+    let clean = build_single_approve_consumer(false, 0, 1, false, 0);
+    let clean_report = analyze_contract(&clean);
+    assert!(
+        !has_detector(&clean_report, DET_UNCHECKED_APPROVE),
+        "{:?}",
+        clean_report.findings
+    );
+
+    let status_only = build_single_approve_consumer(false, 0, 3, false, 0);
+    let status_only_report = analyze_contract(&status_only);
+    let f = findings_of(&status_only_report, DET_UNCHECKED_APPROVE);
+    assert!(!f.is_empty(), "{:?}", status_only_report.findings);
+    assert_eq!(f[0].severity, "High");
+}
+
+#[test]
+fn unchecked_approve_bool_only_mload_check_still_flags_high() {
+    let code = build_single_approve_consumer(false, 0, 2, false, 0);
+    let report = analyze_contract(&code);
+    let f = findings_of(&report, DET_UNCHECKED_APPROVE);
+    assert!(!f.is_empty(), "{:?}", report.findings);
+    assert_eq!(f[0].severity, "High");
+}
+
+#[test]
+fn infinite_approval_not_push0_and_not_push1_sentinels_to_calldata_spender_flag() {
+    for (selector_style, amount_kind) in [(1u8, 3u8), (2, 4)] {
+        let code = build_packed_single_approve_consumer(selector_style, true, amount_kind, 0);
+        let report = analyze_contract(&code);
+        let f = findings_of(&report, DET_INFINITE_UNTRUSTED);
+        assert_eq!(
+            f.len(),
+            1,
+            "style={selector_style} amount={amount_kind}: {:?}",
+            report.findings
+        );
+        assert_eq!(f[0].severity, "High");
+        assert_eq!(f[0].variant, "consumer");
+    }
+}
+
+#[test]
+fn infinite_approval_finite_100_to_calldata_spender_is_not_flagged() {
+    let code = build_single_approve_consumer(true, 5, 0, true, 0);
+    let report = analyze_contract(&code);
+    assert!(
+        !has_detector(&report, DET_INFINITE_UNTRUSTED),
+        "{:?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn infinite_approval_origin_owner_guard_is_rejected() {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    a.op(0x32); // ORIGIN
+    a.push_word(addr_word(0x33));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("revert");
+    emit_store_approve_selector(&mut a, 0x80);
+    emit_mstore_calldataload(&mut a, 4, 0xa0);
+    emit_mstore_word(&mut a, 0xc0, MAX_WORD);
+    emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    let report = analyze_contract(&a.finish());
+    assert!(
+        has_detector(&report, DET_INFINITE_UNTRUSTED),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn infinite_approval_inverted_owner_polarity_is_rejected() {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    a.op(0x33); // CALLER
+    a.push_word(addr_word(0x33));
+    a.op(0x14);
+    a.jumpi("revert"); // inverted: reverts for the owner, allows everyone else
+    emit_store_approve_selector(&mut a, 0x80);
+    emit_mstore_calldataload(&mut a, 4, 0xa0);
+    emit_mstore_word(&mut a, 0xc0, MAX_WORD);
+    emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    let report = analyze_contract(&a.finish());
+    assert!(
+        has_detector(&report, DET_INFINITE_UNTRUSTED),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn infinite_approval_unrelated_function_owner_guard_is_rejected() {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    emit_dispatcher(
+        &mut a,
+        &[
+            ([0xde, 0xad, 0xbe, 0xef], "other"),
+            ([0x12, 0x34, 0x56, 0x78], "spend"),
+        ],
+    );
+    emit_revert_block(&mut a, "fallback");
+    a.label("other");
+    a.op(0x33);
+    a.push_word(addr_word(0x33));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("fallback");
+    emit_return_true(&mut a);
+    a.label("spend");
+    emit_store_approve_selector(&mut a, 0x80);
+    emit_mstore_calldataload(&mut a, 4, 0xa0);
+    emit_mstore_word(&mut a, 0xc0, MAX_WORD);
+    emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0x20);
+    emit_check_status(&mut a, "fallback");
+    emit_check_bool_direct(&mut a, 0x100, "fallback");
+    emit_return_true(&mut a);
+    let report = analyze_contract(&a.finish());
+    assert!(
+        has_detector(&report, DET_INFINITE_UNTRUSTED),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unreachable_data_and_cbor_payload_allowance_selectors_never_flag() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&SEL_APPROVE);
+    data.extend_from_slice(&SEL_TRANSFER_FROM);
+    data.extend_from_slice(&[0xff; 32]);
+    let mut code = vec![0x5b, 0x00]; // JUMPDEST, STOP
+    code.extend_from_slice(&data);
+    code.extend_from_slice(&build_token(true, TransferFromKind::NoDecrement));
+    let report = analyze_contract(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+
+    let clean = build_token(false, TransferFromKind::Clean);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&SEL_APPROVE);
+    payload.extend_from_slice(&SEL_TRANSFER_FROM);
+    payload.extend_from_slice(&[0xff; 64]);
+    let with_meta = append_cbor_metadata(&clean, &payload);
+    let meta_report = analyze_contract(&with_meta);
+    assert!(meta_report.metadata_stripped);
+    assert!(
+        meta_report.findings.is_empty(),
+        "{:?}",
+        meta_report.findings
+    );
+}
+
+#[test]
+fn adversarial_24kib_data_section_allowance_selectors_ignored_within_latency_bound() {
+    let mut code = vec![0x5b, 0x00]; // JUMPDEST, STOP
+    while code.len() < 24 * 1024 {
+        code.extend_from_slice(&SEL_APPROVE);
+        code.extend_from_slice(&SEL_TRANSFER_FROM);
+        code.extend_from_slice(&[0xff; 24]);
+    }
+    let start = Instant::now();
+    let report = analyze_contract(&code);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_millis() < 1000, "elapsed={elapsed:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn infinite_approval_post_call_decoy_owner_guard_does_not_suppress() {
+    let mut a = Asm::new();
+    let token = addr_word(0x11);
+    emit_store_approve_selector(&mut a, 0x80);
+    emit_mstore_calldataload(&mut a, 4, 0xa0);
+    emit_mstore_word(&mut a, 0xc0, MAX_WORD);
+    emit_call_token(&mut a, token, 0x80, 0x64, 0x100, 0x20);
+    emit_check_status(&mut a, "revert");
+    emit_check_bool_direct(&mut a, 0x100, "revert");
+    // Owner check placed after the unguarded approve call.
+    a.op(0x33);
+    a.push_word(addr_word(0x33));
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi("revert");
+    emit_return_true(&mut a);
+    emit_revert_block(&mut a, "revert");
+    let report = analyze_contract(&a.finish());
+    assert!(
+        has_detector(&report, DET_INFINITE_UNTRUSTED),
+        "{:?}",
+        report.findings
+    );
 }
