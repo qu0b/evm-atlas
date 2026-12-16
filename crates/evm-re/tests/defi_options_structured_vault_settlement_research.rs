@@ -289,7 +289,7 @@ fn is_zero_const(val: &AVal) -> bool {
 fn value_is_nonzero(val: &AVal) -> bool {
     match val {
         AVal::Const(v) => *v != 0,
-        AVal::Unknown => false,
+        AVal::Unknown | AVal::StorageRead { .. } | AVal::Mem(_) | AVal::CallResult { .. } => false,
         _ => true,
     }
 }
@@ -476,6 +476,7 @@ const MAX_MEM_SLOTS: usize = 512;
 struct AbstractState {
     stack: Vec<AVal>,
     mem: BTreeMap<u64, AVal>,
+    returndata: BTreeMap<u64, AVal>,
 }
 
 fn push_stack(stack: &mut Vec<AVal>, value: AVal) {
@@ -519,7 +520,17 @@ fn join_state(old: &AbstractState, new: &AbstractState) -> AbstractState {
             mem.insert(*key, join_val(old_val, new_val));
         }
     }
-    AbstractState { stack, mem }
+    let mut returndata = BTreeMap::new();
+    for (key, old_val) in &old.returndata {
+        if let Some(new_val) = new.returndata.get(key) {
+            returndata.insert(*key, join_val(old_val, new_val));
+        }
+    }
+    AbstractState {
+        stack,
+        mem,
+        returndata,
+    }
 }
 
 fn make_binop(op: &'static str, lhs: AVal, rhs: AVal) -> AVal {
@@ -606,6 +617,7 @@ fn interpret_block(
 ) -> BlockExec {
     let mut stack = entry_state.stack.clone();
     let mut mem = entry_state.mem.clone();
+    let mut returndata = entry_state.returndata.clone();
     let mut out = BlockExec::default();
 
     for (idx, insn) in insns
@@ -826,6 +838,38 @@ fn interpret_block(
                     });
                 }
             }
+            0x3d => {
+                let size = returndata
+                    .keys()
+                    .next_back()
+                    .map(|last| last.saturating_add(0x20))
+                    .unwrap_or(u64::MAX);
+                if size == u64::MAX {
+                    push_stack(&mut stack, AVal::Unknown);
+                } else {
+                    push_stack(&mut stack, const_val(size));
+                }
+            }
+            0x3e => {
+                let dest = pop_stack(&mut stack);
+                let data_offset = pop_stack(&mut stack);
+                let size = pop_stack(&mut stack);
+                if let (Some(dest_off), Some(data_off), Some(copy_size)) =
+                    (dest.as_u64(), data_offset.as_u64(), size.as_u64())
+                {
+                    let copy_end = data_off.saturating_add(copy_size);
+                    for (field_off, value) in &returndata {
+                        let word_end = field_off.saturating_add(0x20);
+                        if *field_off >= data_off && word_end <= copy_end {
+                            let slot = dest_off.saturating_add(*field_off - data_off);
+                            if mem.len() >= MAX_MEM_SLOTS && !mem.contains_key(&slot) {
+                                mem.clear();
+                            }
+                            mem.insert(slot, value.clone());
+                        }
+                    }
+                }
+            }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {
                 // Terminators; stack effects are not needed after this point.
             }
@@ -834,6 +878,7 @@ fn interpret_block(
                 for _ in 0..inputs {
                     let _ = pop_stack(&mut stack);
                 }
+                returndata.clear();
                 push_stack(&mut stack, AVal::Unknown);
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
@@ -853,7 +898,7 @@ fn interpret_block(
                 let in_offset = pop_stack(&mut stack);
                 let _in_size = pop_stack(&mut stack);
                 let out_offset = pop_stack(&mut stack);
-                let _out_size = pop_stack(&mut stack);
+                let out_size = pop_stack(&mut stack);
                 let selector = in_offset
                     .as_u64()
                     .and_then(|slot| mem.get(&slot))
@@ -872,14 +917,34 @@ fn interpret_block(
                         value: value.clone(),
                     });
                 }
-                if selector == Some(SEL_LATEST_ROUND_DATA)
-                    && let Some(ret_off) = out_offset.as_u64()
-                {
-                    mem.insert(ret_off, const_val(0));
-                    mem.insert(ret_off + 0x20, AVal::OracleAnswer);
-                    mem.insert(ret_off + 0x40, const_val(0));
-                    mem.insert(ret_off + 0x60, AVal::OracleUpdatedAt);
-                    mem.insert(ret_off + 0x80, const_val(0));
+                returndata.clear();
+                if selector == Some(SEL_LATEST_ROUND_DATA) {
+                    let fields = [
+                        (0u64, const_val(0)),
+                        (0x20, AVal::OracleAnswer),
+                        (0x40, const_val(0)),
+                        (0x60, AVal::OracleUpdatedAt),
+                        (0x80, const_val(0)),
+                    ];
+                    for (field_off, field_val) in &fields {
+                        returndata.insert(*field_off, field_val.clone());
+                    }
+                    if let Some(ret_off) = out_offset.as_u64() {
+                        let out_size_val = out_size.as_u64();
+                        for (field_off, field_val) in &fields {
+                            let covered = match out_size_val {
+                                Some(size) => field_off.saturating_add(0x20) <= size,
+                                None => true,
+                            };
+                            if covered {
+                                let slot = ret_off.saturating_add(*field_off);
+                                if mem.len() >= MAX_MEM_SLOTS && !mem.contains_key(&slot) {
+                                    mem.clear();
+                                }
+                                mem.insert(slot, field_val.clone());
+                            }
+                        }
+                    }
                 }
                 push_stack(&mut stack, AVal::CallResult { id, selector, kind });
             }
@@ -903,7 +968,11 @@ fn interpret_block(
         }
     }
 
-    out.state = AbstractState { stack, mem };
+    out.state = AbstractState {
+        stack,
+        mem,
+        returndata,
+    };
     out
 }
 
@@ -1229,16 +1298,10 @@ fn is_calldata_positive_guard(pred: &Pred, offset: u64) -> bool {
     let rhs_const = pred.rhs.as_u64();
     match pred.op {
         PredOp::Ne => (lhs_target && rhs_const == Some(0)) || (rhs_target && lhs_const == Some(0)),
-        PredOp::Gt => (lhs_target && rhs_const.is_some()) || (rhs_target && lhs_const.is_some()),
-        PredOp::Ge => {
-            (lhs_target && rhs_const.map(|v| v >= 1).unwrap_or(false))
-                || (rhs_target && lhs_const.map(|v| v >= 1).unwrap_or(false))
-        }
-        PredOp::Lt => (lhs_const == Some(0) && rhs_target) || (rhs_const == Some(0) && lhs_target),
-        PredOp::Le => {
-            (lhs_target && rhs_const.map(|v| v >= 1).unwrap_or(false))
-                || (rhs_target && lhs_const.map(|v| v >= 1).unwrap_or(false))
-        }
+        PredOp::Gt => lhs_target && rhs_const.is_some(),
+        PredOp::Ge => lhs_target && rhs_const.map(|v| v >= 1).unwrap_or(false),
+        PredOp::Lt => lhs_const.is_some() && rhs_target,
+        PredOp::Le => rhs_target && lhs_const.map(|v| v >= 1).unwrap_or(false),
         PredOp::Eq => {
             (lhs_target && rhs_const.map(|v| v >= 1).unwrap_or(false))
                 || (rhs_target && lhs_const.map(|v| v >= 1).unwrap_or(false))
@@ -1254,12 +1317,9 @@ fn is_callvalue_positive_guard(pred: &Pred) -> bool {
     let rhs_const = pred.rhs.as_u64();
     match pred.op {
         PredOp::Ne => (lhs_cv && rhs_const == Some(0)) || (rhs_cv && lhs_const == Some(0)),
-        PredOp::Gt => lhs_cv,
-        PredOp::Ge => {
-            (lhs_cv && rhs_const.map(|v| v >= 1).unwrap_or(true))
-                || (rhs_cv && lhs_const.map(|v| v >= 1).unwrap_or(false))
-        }
-        PredOp::Lt => lhs_const == Some(0) && rhs_cv,
+        PredOp::Gt => lhs_cv && rhs_const.is_some(),
+        PredOp::Ge => lhs_cv && rhs_const.map(|v| v >= 1).unwrap_or(false),
+        PredOp::Lt => lhs_const.is_some() && rhs_cv,
         PredOp::Le => lhs_const.map(|v| v >= 1).unwrap_or(false) && rhs_cv,
         PredOp::Eq => {
             (lhs_cv && rhs_const.map(|v| v >= 1).unwrap_or(false))
@@ -1324,26 +1384,83 @@ fn is_auth_pred(pred: &Pred) -> bool {
     }
 }
 
+fn extract_flag_storage_ref(val: &AVal) -> Option<(&AVal, bool)> {
+    match val {
+        AVal::StorageRead { slot, transient } => Some((slot.as_ref(), *transient)),
+        AVal::BinOp { op, lhs, rhs }
+            if matches!(*op, "AND" | "OR" | "XOR" | "SHR" | "SHL" | "SAR") =>
+        {
+            extract_flag_storage_ref(lhs).or_else(|| extract_flag_storage_ref(rhs))
+        }
+        _ => None,
+    }
+}
+
 fn zero_check_slot(pred: &Pred) -> Option<&AVal> {
     if pred.op != PredOp::Eq {
         return None;
     }
-    let lhs_slot = match &pred.lhs {
-        AVal::StorageRead {
-            slot,
-            transient: false,
-        } if is_zero_const(&pred.rhs) => Some(slot.as_ref()),
-        _ => None,
+    let expr = if is_zero_const(&pred.rhs) {
+        &pred.lhs
+    } else if is_zero_const(&pred.lhs) {
+        &pred.rhs
+    } else {
+        return None;
     };
-    if lhs_slot.is_some() {
-        return lhs_slot;
-    }
-    match &pred.rhs {
-        AVal::StorageRead {
-            slot,
-            transient: false,
-        } if is_zero_const(&pred.lhs) => Some(slot.as_ref()),
-        _ => None,
+    let (slot, transient) = extract_flag_storage_ref(expr)?;
+    if transient { None } else { Some(slot) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockRule {
+    MustEqual(u64),
+    MustNotEqual(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LockCheck {
+    slot: AVal,
+    transient: bool,
+    rule: LockRule,
+}
+
+fn collect_lock_checks(pred: &Pred, out: &mut Vec<LockCheck>) {
+    let (expr, const_val) = match pred.op {
+        PredOp::Eq => {
+            if let Some(v) = pred.rhs.as_u64() {
+                (&pred.lhs, v)
+            } else if let Some(v) = pred.lhs.as_u64() {
+                (&pred.rhs, v)
+            } else {
+                return;
+            }
+        }
+        PredOp::Ne => {
+            if let Some(v) = pred.rhs.as_u64() {
+                (&pred.lhs, v)
+            } else if let Some(v) = pred.lhs.as_u64() {
+                (&pred.rhs, v)
+            } else {
+                return;
+            }
+        }
+        _ => return,
+    };
+    let Some((slot, transient)) = extract_flag_storage_ref(expr) else {
+        return;
+    };
+    let rule = if pred.op == PredOp::Eq {
+        LockRule::MustEqual(const_val)
+    } else {
+        LockRule::MustNotEqual(const_val)
+    };
+    let candidate = LockCheck {
+        slot: slot.clone(),
+        transient,
+        rule,
+    };
+    if !out.contains(&candidate) {
+        out.push(candidate);
     }
 }
 
@@ -1358,6 +1475,7 @@ fn is_call_success_pred(pred: &Pred, id: CallId) -> bool {
         PredOp::Eq => (lhs_result && rhs_const == Some(1)) || (rhs_result && lhs_const == Some(1)),
         PredOp::Gt => lhs_result && rhs_const == Some(0),
         PredOp::Ge => lhs_result && rhs_const.map(|v| v >= 1).unwrap_or(false),
+        PredOp::Lt => rhs_result && lhs_const == Some(0),
         _ => false,
     }
 }
@@ -1370,14 +1488,8 @@ fn is_oracle_answer_positive(pred: &Pred) -> bool {
     let small_positive = |v: u64| (1..(1u64 << 63)).contains(&v);
     let nonnegative_signed = |v: u64| v < (1u64 << 63);
     match pred.op {
-        PredOp::Sgt => {
-            (lhs_answer && rhs_const.map(nonnegative_signed).unwrap_or(false))
-                || (rhs_answer && lhs_const == Some(0))
-        }
-        PredOp::Sge => {
-            (lhs_answer && rhs_const.map(small_positive).unwrap_or(false))
-                || (rhs_answer && lhs_const.map(|v| v >= 1).unwrap_or(false))
-        }
+        PredOp::Sgt => lhs_answer && rhs_const.map(nonnegative_signed).unwrap_or(false),
+        PredOp::Sge => lhs_answer && rhs_const.map(small_positive).unwrap_or(false),
         PredOp::Slt => rhs_answer && lhs_const == Some(0),
         PredOp::Sle => rhs_answer && lhs_const.map(small_positive).unwrap_or(false),
         _ => false,
@@ -1466,6 +1578,39 @@ fn call_before_write(call: &CallEvent, write: &StorageOpEvent, facts: &FunctionF
     }
 }
 
+fn lock_is_valid(facts: &FunctionFacts, call: &CallEvent, check: &LockCheck) -> bool {
+    let writes: Vec<&StorageOpEvent> = facts
+        .storage
+        .iter()
+        .filter(|op| {
+            op.write
+                && ((check.transient && !op.persistent) || (!check.transient && op.persistent))
+                && op.slot == check.slot
+        })
+        .collect();
+    let mut pre_values: Vec<u64> = Vec::new();
+    let mut post_values: Vec<u64> = Vec::new();
+    for op in writes {
+        let Some(value) = op.value.as_ref().and_then(AVal::as_u64) else {
+            continue;
+        };
+        if storage_before_call(op, call, facts) {
+            pre_values.push(value);
+        }
+        if storage_after_call(op, call, facts) {
+            post_values.push(value);
+        }
+    }
+    match check.rule {
+        LockRule::MustEqual(unlocked) => {
+            pre_values.iter().any(|v| *v != unlocked) && post_values.contains(&unlocked)
+        }
+        LockRule::MustNotEqual(entered) => {
+            pre_values.contains(&entered) && post_values.iter().any(|v| *v != entered)
+        }
+    }
+}
+
 fn analyze_double_exercise(facts: &FunctionFacts, name: &str, findings: &mut Vec<Finding>) {
     let payout_calls: Vec<&CallEvent> = facts.calls.iter().filter(|c| is_payout_call(c)).collect();
     if payout_calls.is_empty() {
@@ -1474,12 +1619,14 @@ fn analyze_double_exercise(facts: &FunctionFacts, name: &str, findings: &mut Vec
     for call in payout_calls {
         let dominating = facts.dominating_preds(call.block_pc);
         let mut checked_slots: Vec<AVal> = Vec::new();
+        let mut lock_checks: Vec<LockCheck> = Vec::new();
         for (_, pred) in &dominating {
             if let Some(slot) = zero_check_slot(pred)
                 && !checked_slots.contains(slot)
             {
                 checked_slots.push(slot.clone());
             }
+            collect_lock_checks(pred, &mut lock_checks);
         }
         if checked_slots.is_empty() {
             findings.push(Finding {
@@ -1494,7 +1641,9 @@ fn analyze_double_exercise(facts: &FunctionFacts, name: &str, findings: &mut Vec
         }
         let mut state_mark_found = false;
         let mut pre_call_state_mark = false;
-        let mut reentrancy_lock_ok = false;
+        let reentrancy_lock_ok = lock_checks
+            .iter()
+            .any(|check| lock_is_valid(facts, call, check));
         for slot in &checked_slots {
             let writes: Vec<&StorageOpEvent> = facts
                 .storage
@@ -1506,33 +1655,24 @@ fn analyze_double_exercise(facts: &FunctionFacts, name: &str, findings: &mut Vec
                 .copied()
                 .filter(|op| op.value.as_ref().map(value_is_nonzero).unwrap_or(false))
                 .collect();
-            let zero_after: Vec<&StorageOpEvent> = writes
-                .iter()
-                .copied()
-                .filter(|op| {
-                    op.value.as_ref().map(is_zero_const).unwrap_or(false)
-                        && storage_after_call(op, call, facts)
-                })
-                .collect();
             if nonzero_writes.is_empty() {
                 continue;
             }
-            let looks_like_lock = !zero_after.is_empty();
-            if looks_like_lock {
-                let pre_lock = nonzero_writes
-                    .iter()
-                    .any(|op| storage_before_call(op, call, facts));
-                if pre_lock {
-                    reentrancy_lock_ok = true;
-                }
-            } else {
-                state_mark_found = true;
-                if nonzero_writes
-                    .iter()
-                    .any(|op| storage_before_call(op, call, facts))
-                {
-                    pre_call_state_mark = true;
-                }
+            let is_valid_eq_lock = lock_checks.iter().any(|check| {
+                !check.transient
+                    && &check.slot == slot
+                    && matches!(check.rule, LockRule::MustEqual(_))
+                    && lock_is_valid(facts, call, check)
+            });
+            if is_valid_eq_lock {
+                continue;
+            }
+            state_mark_found = true;
+            if nonzero_writes
+                .iter()
+                .any(|op| storage_before_call(op, call, facts))
+            {
+                pre_call_state_mark = true;
             }
         }
         if !state_mark_found {
@@ -1566,17 +1706,22 @@ fn analyze_oracle_reads(facts: &FunctionFacts, name: &str, findings: &mut Vec<Fi
     for call in oracle_calls {
         let mut targets = BTreeSet::new();
         for op in &facts.storage {
-            if op.write
-                && (op.block_pc == call.block_pc || facts.can_reach(call.block_pc, op.block_pc))
-            {
+            let after_call = if op.block_pc == call.block_pc {
+                op.insn_idx > call.insn_idx
+            } else {
+                facts.can_reach(call.block_pc, op.block_pc)
+            };
+            if op.write && after_call {
                 targets.insert(op.block_pc);
             }
         }
         for other in &facts.calls {
-            if other.id != call.id
-                && (other.block_pc == call.block_pc
-                    || facts.can_reach(call.block_pc, other.block_pc))
-            {
+            let after_call = if other.block_pc == call.block_pc {
+                other.insn_idx > call.insn_idx
+            } else {
+                facts.can_reach(call.block_pc, other.block_pc)
+            };
+            if other.id != call.id && after_call {
                 targets.insert(other.block_pc);
             }
         }
@@ -1729,7 +1874,7 @@ fn analyze_function_findings(facts: &FunctionFacts, findings: &mut Vec<Finding>)
         }
     }
 
-    if facts.selector == SEL_EXERCISE || facts.selector == SEL_CLAIM_PAYOUT {
+    if (facts.selector == SEL_EXERCISE || facts.selector == SEL_CLAIM_PAYOUT) && stateful {
         for op in &facts.ops {
             if op.op != "SUB" {
                 continue;
@@ -2158,6 +2303,35 @@ impl Asm {
         } else {
             self.op(0x50);
         }
+    }
+
+    fn emit_latest_round_data_call(&mut self, out_size: u8) {
+        self.emit_call(
+            CallKind::StaticCall,
+            Some(SEL_LATEST_ROUND_DATA),
+            0,
+            0x00,
+            out_size,
+            0x04,
+        );
+    }
+
+    fn emit_sgt_answer_positive(&mut self, revert_label: &str) {
+        self.push1(0);
+        self.push1(0x20);
+        self.op(0x51);
+        self.op(0x13);
+        self.require_top(revert_label);
+    }
+
+    fn emit_oracle_freshness_check(&mut self, revert_label: &str) {
+        self.push2(3600);
+        self.push1(0x60);
+        self.op(0x51);
+        self.op(0x42);
+        self.op(0x03);
+        self.op(0x10);
+        self.require_top(revert_label);
     }
 
     fn emit_latest_round_data(
@@ -3199,4 +3373,751 @@ fn adversarial_24kib_dup_add_latency_under_one_second() {
     );
     assert!(report.to_json().starts_with('{'));
     assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regressions: expiry/window polarity and operand forms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exercise_iszero_gt_expiry_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    // require(!(TIMESTAMP > expiry)) => TIMESTAMP <= expiry
+    a.push1(1);
+    a.op(0x54);
+    a.op(0x42);
+    a.op(0x11);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_exercised_check_and_mark(3, MappingKey::CalldataArg(4), false, false, "rev");
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn exercise_iszero_lt_expiry_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    // require(!(expiry < TIMESTAMP)) => expiry >= TIMESTAMP
+    a.op(0x42);
+    a.push1(1);
+    a.op(0x54);
+    a.op(0x10);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_exercised_check_and_mark(3, MappingKey::CalldataArg(4), false, false, "rev");
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn settle_iszero_lt_maturity_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    // require(!(TIMESTAMP < expiry)) => TIMESTAMP >= expiry
+    a.push1(1);
+    a.op(0x54);
+    a.op(0x42);
+    a.op(0x10);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_latest_round_data(true, true, true, false, false, "rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn settle_reversed_gt_maturity_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    // revert when expiry > TIMESTAMP => TIMESTAMP >= expiry on success
+    a.op(0x42);
+    a.push1(1);
+    a.op(0x54);
+    a.op(0x11);
+    a.push_label("rev");
+    a.op(0x57);
+    a.emit_latest_round_data(true, true, true, false, false, "rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regressions: double exercise, packed flags, locks, and CEI
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exercise_packed_bitmap_flag_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    // require((SLOAD(5) & 0x0f) == 0)
+    a.push1(5);
+    a.op(0x54);
+    a.push1(0x0f);
+    a.op(0x16);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // SSTORE(5, SLOAD(5) | 1)
+    a.push1(5);
+    a.op(0x54);
+    a.push1(1);
+    a.op(0x17);
+    a.push1(5);
+    a.op(0x55);
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn claim_payout_shifted_bitmap_flag_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_CLAIM_PAYOUT, "claimPayout")]);
+    a.label("claimPayout");
+    // require((((SLOAD(5) >> 2) & 1)) == 0)
+    a.push1(5);
+    a.op(0x54);
+    a.push1(2);
+    a.op(0x1c);
+    a.push1(1);
+    a.op(0x16);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // SSTORE(5, SLOAD(5) | 4)
+    a.push1(5);
+    a.op(0x54);
+    a.push1(4);
+    a.op(0x17);
+    a.push1(5);
+    a.op(0x55);
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn exercise_oz_lock_post_call_mark_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // require(status != 2): OZ ReentrancyGuard
+    a.push1(9);
+    a.op(0x54);
+    a.push1(2);
+    a.op(0x14);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_sstore_const(9, 2);
+    a.emit_transfer(true, "rev");
+    a.emit_sstore_const(9, 1);
+    a.push1(1);
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn exercise_transient_lock_post_call_mark_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // require(TLOAD(8) == 0)
+    a.push1(8);
+    a.op(0x5c);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // TSTORE(8, 1)
+    a.push1(1);
+    a.push1(8);
+    a.op(0x5d);
+    a.emit_transfer(true, "rev");
+    // TSTORE(8, 0)
+    a.push1(0);
+    a.push1(8);
+    a.op(0x5d);
+    a.push1(1);
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn exercise_inverted_oz_lock_decoy_cei_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    // require(status == 2) is not a reentrancy lock
+    a.push1(9);
+    a.op(0x54);
+    a.push1(2);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_sstore_const(9, 2);
+    a.emit_transfer(true, "rev");
+    a.emit_sstore_const(9, 1);
+    a.push1(1);
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "CEI"));
+}
+
+#[test]
+fn exercise_mismatched_lock_decoy_cei_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.push1(8);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_sstore_const(9, 1);
+    a.emit_transfer(true, "rev");
+    a.emit_sstore_const(9, 0);
+    a.push1(1);
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "CEI"));
+}
+
+#[test]
+fn exercise_write_only_lock_decoy_cei_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.push1(8);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_transfer(true, "rev");
+    a.emit_sstore_const(8, 0);
+    a.push1(1);
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "CEI"));
+}
+
+#[test]
+fn exercise_unrelated_slot_mark_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_mapping_slot(3, MappingKey::CalldataArg(4), false);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_sstore_const(7, 1);
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "missing persistent"));
+}
+
+#[test]
+fn exercise_missing_precheck_with_mark_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_sstore_const(3, 1);
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "check-and-mark"));
+}
+
+#[test]
+fn exercise_inverted_precheck_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    // require(SLOAD(3) != 0) is not a fresh-exercise check
+    a.push1(3);
+    a.op(0x54);
+    a.push1(0);
+    a.op(0x14);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_sstore_const(3, 1);
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_DOUBLE));
+    assert!(report.detail_contains(DET_DOUBLE, "check-and-mark"));
+}
+
+#[test]
+fn exercise_burn_before_transfer_cei_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.emit_exercised_check_and_mark(3, MappingKey::CalldataArg(4), false, false, "rev");
+    a.emit_transfer(true, "rev");
+    a.emit_transfer(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regressions: oracle signedness, returndata, auth, and spoofing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oracle_reversed_sgt_answer_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0xa0);
+    a.require_top("rev");
+    a.push1(0);
+    a.push1(0x20);
+    a.op(0x51);
+    a.push1(0);
+    a.op(0x13);
+    a.require_top("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_ORACLE, "signed answer"));
+    assert!(!report.detail_contains(DET_ORACLE, "staleness"));
+}
+
+#[test]
+fn oracle_reversed_sge_answer_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0xa0);
+    a.require_top("rev");
+    // require(!(1 < answer)) => 1 >= answer
+    a.push1(0);
+    a.push1(0x20);
+    a.op(0x51);
+    a.push1(1);
+    a.op(0x12);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_ORACLE, "signed answer"));
+    assert!(!report.detail_contains(DET_ORACLE, "staleness"));
+}
+
+#[test]
+fn oracle_iszero_slt_answer_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0xa0);
+    a.require_top("rev");
+    // require(!(answer < 1)) => answer >= 1
+    a.push1(1);
+    a.push1(0x20);
+    a.op(0x51);
+    a.op(0x12);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn oracle_slt_zero_answer_guard_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0xa0);
+    a.require_top("rev");
+    a.push1(0);
+    a.push1(0x20);
+    a.op(0x51);
+    a.push1(0);
+    a.op(0x12);
+    a.require_top("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn oracle_returndatacopy_clean_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0x00);
+    a.require_top("rev");
+    a.op(0x3d);
+    a.push1(0);
+    a.push1(0);
+    a.op(0x3e);
+    a.emit_sgt_answer_positive("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn oracle_returndatacopy_missing_freshness_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    a.emit_latest_round_data_call(0x00);
+    a.require_top("rev");
+    a.op(0x3d);
+    a.push1(0);
+    a.push1(0);
+    a.op(0x3e);
+    a.emit_sgt_answer_positive("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_ORACLE, "staleness"));
+}
+
+#[test]
+fn oracle_small_output_window_missing_updated_at_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SETTLE, "settle")]);
+    a.label("settle");
+    a.emit_expiry_lower_slot(1, "rev");
+    // Only roundId and answer words are copied into memory; updatedAt is not.
+    a.emit_latest_round_data_call(0x40);
+    a.require_top("rev");
+    a.emit_sgt_answer_positive("rev");
+    a.emit_oracle_freshness_check("rev");
+    a.emit_sstore_mload(2, 0x20);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_ORACLE, "staleness"));
+}
+
+#[test]
+fn set_settlement_price_leading_zero_push20_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SET_SETTLEMENT_PRICE, "setSettlementPrice")]);
+    a.label("setSettlementPrice");
+    a.op(0x33);
+    a.push_bytes(&[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x44,
+    ]);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_sstore_calldata(2, 4);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn set_settlement_price_origin_key_role_mapping_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_SET_SETTLEMENT_PRICE, "setSettlementPrice")]);
+    a.label("setSettlementPrice");
+    // mapping keyed by ORIGIN must not count as msg.sender authorization
+    a.op(0x32);
+    a.push1(0);
+    a.op(0x52);
+    a.push1(5);
+    a.push1(0x20);
+    a.op(0x52);
+    a.push1(0x40);
+    a.push1(0);
+    a.op(0x20);
+    a.op(0x54);
+    a.require_top("rev");
+    a.emit_sstore_calldata(2, 4);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.has_detector(DET_ORACLE));
+    assert!(report.detail_contains(DET_ORACLE, "authorization"));
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regressions: collateral guards, ITM order, and view getters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_option_reversed_gt_amount_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    // GT(10, amount) allows amount == 0
+    a.push1(4);
+    a.op(0x35);
+    a.push1(10);
+    a.op(0x11);
+    a.require_top("rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_transfer_from(true, "rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "amount > 0 / strike > 0"));
+}
+
+#[test]
+fn write_option_reversed_lt_amount_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    // LT(amount, 0) is always false, not a positive lower bound
+    a.push1(0);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x10);
+    a.require_top("rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_transfer_from(true, "rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "amount > 0 / strike > 0"));
+}
+
+#[test]
+fn write_option_reversed_ge_amount_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    // require(!(1 < amount)) => 1 >= amount, which allows amount == 0
+    a.push1(4);
+    a.op(0x35);
+    a.push1(1);
+    a.op(0x10);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_transfer_from(true, "rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "amount > 0 / strike > 0"));
+}
+
+#[test]
+fn write_option_upper_bound_le_amount_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    // require(!(amount > 1)) => amount <= 1, which allows amount == 0
+    a.push1(1);
+    a.push1(4);
+    a.op(0x35);
+    a.op(0x11);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_transfer_from(true, "rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "amount > 0 / strike > 0"));
+}
+
+#[test]
+fn write_option_reversed_callvalue_ge_guard_rejected() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    a.emit_require_calldata_positive(4, "rev");
+    a.emit_require_calldata_positive(36, "rev");
+    // require(!(1 < CALLVALUE)) => 1 >= CALLVALUE, allows zero value
+    a.op(0x34);
+    a.push1(1);
+    a.op(0x10);
+    a.op(0x15);
+    a.require_top("rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "collateral"));
+}
+
+#[test]
+fn write_option_transfer_from_after_mint_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    a.emit_require_calldata_positive(4, "rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_transfer_from(true, "rev");
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "collateral"));
+}
+
+#[test]
+fn write_option_transfer_from_inverted_success_guard_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_WRITE_OPTION, "writeOption")]);
+    a.label("writeOption");
+    a.emit_require_calldata_positive(4, "rev");
+    a.emit_require_calldata_positive(36, "rev");
+    a.emit_call(CallKind::Call, Some(SEL_TRANSFER_FROM), 0, 0, 0, 0x64);
+    // require(success == 0) accepts failed transferFrom
+    a.push1(0);
+    a.op(0x14);
+    a.require_top("rev");
+    a.emit_sstore_const(2, 1);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "collateral"));
+}
+
+#[test]
+fn exercise_read_only_view_sub_has_zero_findings() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.push1(8);
+    a.op(0x54);
+    a.push1(7);
+    a.op(0x54);
+    a.op(0x03);
+    a.push1(0);
+    a.op(0x52);
+    a.push1(0x20);
+    a.push1(0);
+    a.op(0xf3);
+    let report = analyze_contract(&a.finish());
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn exercise_unguarded_sub_reversed_operands_flags() {
+    let mut a = Asm::new();
+    a.emit_dispatch(&[(SEL_EXERCISE, "exercise")]);
+    a.label("exercise");
+    a.emit_expiry_upper_slot(1, "rev");
+    a.push1(7);
+    a.op(0x54);
+    a.push1(8);
+    a.op(0x54);
+    a.op(0x03);
+    a.push1(9);
+    a.op(0x55);
+    a.emit_stop();
+    a.emit_revert_block("rev");
+    let report = analyze_contract(&a.finish());
+    assert!(report.detail_contains(DET_COLLATERAL, "ITM"));
+    assert!(!report.has_detector(DET_EXPIRY));
 }
