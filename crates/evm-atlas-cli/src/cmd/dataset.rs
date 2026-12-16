@@ -1,0 +1,209 @@
+use anyhow::Result;
+use evm_store::AtlasStore;
+use evm_store::dataset::{
+    ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
+    promote_staging, verify_segment_file,
+};
+use evm_store::progress::{SegmentKind, render_progress_summary};
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+#[derive(clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    pub action: DatasetAction,
+}
+
+#[derive(clap::Subcommand)]
+pub enum DatasetAction {
+    /// Export zero-duplication IndexedContractRef rows (Xatu/Sourcify/RPC) from SQLite to .ndjson[.zst].
+    ExportIndexed(ExportIndexedArgs),
+    /// Export zero-source-duplication SourcifyRef rows from SQLite verified_ground_truth to .ndjson[.zst].
+    ExportSourcifyRefs(ExportSourcifyRefsArgs),
+    /// Deterministically verify a segment file's hashes and row schemas.
+    VerifySegment(VerifySegmentArgs),
+    /// Verify staged segments & submission bundles, promote into segments/, and roll up index/.
+    Promote(PromoteArgs),
+}
+
+#[derive(clap::Args)]
+pub struct ExportIndexedArgs {
+    #[arg(long, default_value = "data/atlas.db")]
+    pub db: PathBuf,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    pub chain_id: u64,
+    /// Reference kind override: auto | xatu | sourcify | rpc.
+    #[arg(long, default_value = "auto")]
+    pub ref_kind: String,
+    #[arg(long, default_value = "mainnet")]
+    pub xatu_network: String,
+    #[arg(long, default_value = "canonical_execution_contracts")]
+    pub xatu_table: String,
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct ExportSourcifyRefsArgs {
+    #[arg(long, default_value = "data/atlas.db")]
+    pub db: PathBuf,
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    pub chain_id: u64,
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+pub enum CliSegmentKind {
+    Indexed,
+    SourcifyRefs,
+    Submissions,
+}
+
+impl From<CliSegmentKind> for SegmentKind {
+    fn from(value: CliSegmentKind) -> Self {
+        match value {
+            CliSegmentKind::Indexed => SegmentKind::Indexed,
+            CliSegmentKind::SourcifyRefs => SegmentKind::SourcifyRefs,
+            CliSegmentKind::Submissions => SegmentKind::Submissions,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct VerifySegmentArgs {
+    #[arg(long, value_enum)]
+    pub kind: CliSegmentKind,
+    pub path: PathBuf,
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(clap::Args)]
+pub struct PromoteArgs {
+    /// Staging directory containing untrusted submissions/segments.
+    #[arg(long)]
+    pub staging: PathBuf,
+    /// Immutable promoted segments directory.
+    #[arg(long)]
+    pub segments: PathBuf,
+    /// Index directory where manifest.json and progress.json are written atomically.
+    #[arg(long)]
+    pub index: PathBuf,
+    /// Optional local SQLite DB used to look up target runtime bytecode for staged SubmissionBundles.
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Optional solc binary path for live deterministic recompilation of staged SubmissionBundles.
+    #[arg(long)]
+    pub solc: Option<PathBuf>,
+    #[arg(long, default_value_t = 1)]
+    pub chain_id: u64,
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+pub fn run(args: Args) -> Result<()> {
+    match args.action {
+        DatasetAction::ExportIndexed(a) => {
+            let store = AtlasStore::open(&a.db)?;
+            let entry = export_indexed_segment(
+                &store,
+                &a.out,
+                &ExportIndexedOptions {
+                    chain_id: a.chain_id,
+                    ref_kind: a.ref_kind,
+                    xatu_network: a.xatu_network,
+                    xatu_table: a.xatu_table,
+                },
+            )?;
+            let out = if a.json {
+                format!("{}\n", serde_json::to_string_pretty(&entry)?)
+            } else {
+                format!(
+                    "exported indexed segment: {}\n  rows={} unique_codehashes={} sha256={} content_sha256={}\n",
+                    entry.path,
+                    entry.row_count,
+                    entry.unique_codehashes,
+                    entry.sha256,
+                    entry.content_sha256
+                )
+            };
+            write_stdout_ignore_broken_pipe(&out)
+        }
+        DatasetAction::ExportSourcifyRefs(a) => {
+            let store = AtlasStore::open(&a.db)?;
+            let entry = export_sourcify_refs_segment(&store, &a.out, a.chain_id)?;
+            let out = if a.json {
+                format!("{}\n", serde_json::to_string_pretty(&entry)?)
+            } else {
+                format!(
+                    "exported sourcify-refs segment: {}\n  rows={} unique_codehashes={} sha256={} content_sha256={}\n",
+                    entry.path,
+                    entry.row_count,
+                    entry.unique_codehashes,
+                    entry.sha256,
+                    entry.content_sha256
+                )
+            };
+            write_stdout_ignore_broken_pipe(&out)
+        }
+        DatasetAction::VerifySegment(a) => {
+            let entry = verify_segment_file(&a.path, a.kind.into())?;
+            let out = if a.json {
+                format!("{}\n", serde_json::to_string_pretty(&entry)?)
+            } else {
+                format!(
+                    "verified {:?} segment: {}\n  rows={} unique_codehashes={} sha256={} content_sha256={}\n",
+                    entry.kind,
+                    entry.path,
+                    entry.row_count,
+                    entry.unique_codehashes,
+                    entry.sha256,
+                    entry.content_sha256
+                )
+            };
+            write_stdout_ignore_broken_pipe(&out)
+        }
+        DatasetAction::Promote(a) => {
+            let summary = promote_staging(&PromoteOptions {
+                staging_dir: a.staging,
+                segments_dir: a.segments,
+                index_dir: a.index,
+                db_path: a.db,
+                solc_bin: a.solc,
+                chain_id: a.chain_id,
+            })?;
+            let out = if a.json {
+                format!("{}\n", serde_json::to_string_pretty(&summary)?)
+            } else {
+                format!(
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} rejected={}\n  segments_promoted: {}\n  manifest: {}\n  progress: {}\n\n{}",
+                    summary.staged_bundles_checked,
+                    summary.bundles_accepted,
+                    summary.bundles_rejected,
+                    summary.segments_promoted,
+                    summary.manifest_path,
+                    summary.progress_path,
+                    render_progress_summary(&summary.progress)
+                )
+            };
+            write_stdout_ignore_broken_pipe(&out)
+        }
+    }
+}
+
+fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}

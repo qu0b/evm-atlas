@@ -2,7 +2,7 @@ use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::progress::VerifiedSubmissionRecord;
-use evm_store::verify::{SubmissionBundle, sha256_hex, verify_submission_bundle};
+use evm_store::verify::{SubmissionBundle, sha256_hex, verify_submission_with_compiler};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -21,6 +21,10 @@ pub struct Args {
     /// Optional contract address in --db (defaults to looking up submission.codehash directly).
     #[arg(long)]
     pub address: Option<String>,
+    /// Optional solc binary path; when set, deterministically compiles `submission.sources` via
+    /// `solc --standard-json` instead of trusting `compiled_runtime_hex`.
+    #[arg(long)]
+    pub solc: Option<PathBuf>,
     /// Optional path to write a VerifiedSubmissionRecord JSON line when accepted.
     #[arg(long)]
     pub record_out: Option<PathBuf>,
@@ -63,7 +67,8 @@ pub fn run(args: Args) -> Result<()> {
         (None, None) => bail!("must specify either --bytecode or --db to resolve target bytecode"),
     };
 
-    let report = verify_submission_bundle(&submission, &target_runtime)?;
+    let report =
+        verify_submission_with_compiler(&submission, &target_runtime, args.solc.as_deref())?;
 
     if report.accepted
         && let (Some(tier), Some(record_out)) = (report.tier, &args.record_out)

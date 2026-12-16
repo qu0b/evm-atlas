@@ -182,13 +182,27 @@ The rollup command (`evm-atlas progress rollup`) merges all verified segments us
 ### CLI Workflow
 
 ```bash
-# 1. Deterministically verify a submission against target runtime bytecode (hex or SQLite DB)
+# 1. Deterministically verify a submission (offline precompiled hex OR live `solc --standard-json`)
 evm-atlas verify-submission \
   --submission submission.json \
   --db data/atlas.db \
+  --solc solc \
   --json
 
-# 2. Roll up Xatu indexed refs + Sourcify refs + verified submissions into progress.json & manifest.json
+# 2. Export zero-duplication Xatu/RPC indexed refs & Sourcify refs from local SQLite
+evm-atlas dataset export-indexed --db data/atlas.db --ref-kind xatu --out staging/indexed/batch.ndjson.zst
+evm-atlas dataset export-sourcify-refs --db data/atlas.db --out staging/sourcify-refs/sourcify.ndjson.zst
+evm-atlas dataset verify-segment --kind indexed staging/indexed/batch.ndjson.zst
+
+# 3. Run the promoter: verify staging/ -> promote content-addressed segments/ -> write index/progress.json
+evm-atlas dataset promote \
+  --staging staging/ \
+  --segments segments/ \
+  --index index/ \
+  --db data/atlas.db \
+  --solc solc
+
+# 4. Or roll up verified segments directly into progress.json & manifest.json
 evm-atlas progress rollup \
   --indexed segments/indexed/ \
   --sourcify segments/sourcify-refs/ \
@@ -196,7 +210,7 @@ evm-atlas progress rollup \
   --out index/progress.json \
   --manifest-out index/manifest.json
 
-# 3. Render the overarching progress bar from local SQLite, local progress.json, or a public bucket URL
+# 5. Render the overarching progress bar from local SQLite, local progress.json, or a public bucket URL
 evm-atlas progress show --db data/atlas.db
 evm-atlas progress show --file index/progress.json
 evm-atlas progress show --url https://example-bucket.org/index/progress.json

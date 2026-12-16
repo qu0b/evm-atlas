@@ -1,3 +1,4 @@
+pub mod dataset;
 pub mod progress;
 pub mod sigs;
 pub mod verify;
