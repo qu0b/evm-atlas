@@ -565,7 +565,10 @@ impl LiftedProgram {
                     }
                 }
                 "mod" => {
-                    if cb == Some(U256::one()) || ca == Some(U256::zero()) {
+                    if cb == Some(U256::one())
+                        || cb == Some(U256::zero())
+                        || ca == Some(U256::zero())
+                    {
                         return Some(self.new_const(U256::zero(), block_pc, pos));
                     }
                 }
@@ -665,6 +668,7 @@ struct Lifter<'a> {
     config: LiftConfig,
     program: LiftedProgram,
     incoming: BTreeMap<usize, Vec<usize>>,
+    input_counts: BTreeMap<usize, usize>,
     truncated: bool,
 }
 
@@ -692,6 +696,7 @@ impl<'a> Lifter<'a> {
             },
             config,
             incoming: BTreeMap::new(),
+            input_counts: BTreeMap::new(),
             truncated: false,
         }
     }
@@ -700,13 +705,13 @@ impl<'a> Lifter<'a> {
         stack.pop()
     }
 
-    fn stack_input(&mut self, stack: &mut Vec<usize>, block_pc: usize, pos: usize) -> usize {
-        let idx = self
-            .program
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.expr, NodeExpr::Input { block_pc: bp, .. } if bp == block_pc))
-            .count();
+    fn make_stack_input(&mut self, block_pc: usize, pos: usize) -> usize {
+        let idx = {
+            let counter = self.input_counts.entry(block_pc).or_insert(0);
+            let idx = *counter;
+            *counter += 1;
+            idx
+        };
         let id = self.program.nodes.len();
         self.program.nodes.push(SsaNode {
             expr: NodeExpr::Input {
@@ -722,6 +727,11 @@ impl<'a> Lifter<'a> {
             will_inline: false,
             inline_depth: 0,
         });
+        id
+    }
+
+    fn stack_input(&mut self, stack: &mut Vec<usize>, block_pc: usize, pos: usize) -> usize {
+        let id = self.make_stack_input(block_pc, pos);
         // Synthetic inputs are materialized as zero bindings by the emitter.
         stack.push(id);
         id
@@ -731,8 +741,29 @@ impl<'a> Lifter<'a> {
         if let Some(v) = Self::raw_pop(stack) {
             v
         } else {
-            self.stack_input(stack, block_pc, pos)
+            // A missing stack operand contributes a fresh unknown input without
+            // perturbing the depth of the remaining stack.
+            self.make_stack_input(block_pc, pos)
         }
+    }
+
+    fn lift_value_def(
+        &mut self,
+        name: &'static str,
+        args: Vec<usize>,
+        class: OpClass,
+        pc: usize,
+        pos: usize,
+        order: &mut Vec<OrderItem>,
+    ) -> usize {
+        let before = self.program.nodes.len();
+        let id = self.program.lift_value_op(name, args, class, pc, pos);
+        // Fold/identity rewriting may alias an existing SSA value; only emit a
+        // new definition when a fresh node was actually materialized.
+        if self.program.nodes.len() > before {
+            order.push(OrderItem::Def(id));
+        }
+        id
     }
 
     fn lift_block(&mut self, block: &BasicBlock) -> LiftedBlock {
@@ -800,18 +831,14 @@ impl<'a> Lifter<'a> {
                 for _ in 0..arity {
                     args.push(self.pop_or_input(&mut stack, pc, pos));
                 }
-                let id = self.program.lift_value_op(name, args, class, pc, pos);
-                order.push(OrderItem::Def(id));
+                let id = self.lift_value_def(name, args, class, pc, pos, &mut order);
                 stack.push(id);
                 continue;
             }
             if let Some(name) = yul_unary_op(b) {
                 let pos = order.len();
                 let a = self.pop_or_input(&mut stack, pc, pos);
-                let id = self
-                    .program
-                    .lift_value_op(name, vec![a], OpClass::Pure, pc, pos);
-                order.push(OrderItem::Def(id));
+                let id = self.lift_value_def(name, vec![a], OpClass::Pure, pc, pos, &mut order);
                 stack.push(id);
                 continue;
             }
@@ -826,73 +853,93 @@ impl<'a> Lifter<'a> {
                     // KECCAK256(offset, size)
                     let off = self.pop_or_input(&mut stack, pc, pos);
                     let size = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "keccak256",
                         vec![off, size],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x30 => {
-                    let id =
-                        self.program
-                            .lift_value_op("address", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "address",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x31 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id =
-                        self.program
-                            .lift_value_op("balance", vec![a], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "balance",
+                        vec![a],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x32 => {
-                    let id =
-                        self.program
-                            .lift_value_op("origin", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "origin",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x33 => {
-                    let id =
-                        self.program
-                            .lift_value_op("caller", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "caller",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x34 => {
-                    let id =
-                        self.program
-                            .lift_value_op("callvalue", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "callvalue",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x35 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "calldataload",
                         vec![a],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x36 => {
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "calldatasize",
                         vec![],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x37 | 0x39 | 0x3e => {
@@ -914,29 +961,37 @@ impl<'a> Lifter<'a> {
                     }));
                 }
                 0x38 => {
-                    let id =
-                        self.program
-                            .lift_value_op("codesize", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "codesize",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x3a => {
-                    let id =
-                        self.program
-                            .lift_value_op("gasprice", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "gasprice",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x3b => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "extcodesize",
                         vec![a],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x3c => {
@@ -954,129 +1009,161 @@ impl<'a> Lifter<'a> {
                     }));
                 }
                 0x3d => {
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "returndatasize",
                         vec![],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x3f => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "extcodehash",
                         vec![a],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x40 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "blockhash",
                         vec![a],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x41 => {
-                    let id =
-                        self.program
-                            .lift_value_op("coinbase", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "coinbase",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x42 => {
-                    let id =
-                        self.program
-                            .lift_value_op("timestamp", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "timestamp",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x43 => {
-                    let id =
-                        self.program
-                            .lift_value_op("number", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "number",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x44 => {
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "prevrandao",
                         vec![],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x45 => {
-                    let id =
-                        self.program
-                            .lift_value_op("gaslimit", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "gaslimit",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x46 => {
-                    let id =
-                        self.program
-                            .lift_value_op("chainid", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "chainid",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x47 => {
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "selfbalance",
                         vec![],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x48 => {
-                    let id =
-                        self.program
-                            .lift_value_op("basefee", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "basefee",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x49 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id =
-                        self.program
-                            .lift_value_op("blobhash", vec![a], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "blobhash",
+                        vec![a],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x4a => {
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "blobbasefee",
                         vec![],
                         OpClass::ReadOnly,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0x51 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id =
-                        self.program
-                            .lift_value_op("mload", vec![a], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "mload",
+                        vec![a],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x52 => {
@@ -1105,10 +1192,14 @@ impl<'a> Lifter<'a> {
                 }
                 0x54 => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id =
-                        self.program
-                            .lift_value_op("sload", vec![a], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "sload",
+                        vec![a],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x55 => {
@@ -1142,33 +1233,37 @@ impl<'a> Lifter<'a> {
                     };
                 }
                 0x58 => {
-                    let id = self
-                        .program
-                        .lift_value_op("pc", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id =
+                        self.lift_value_def("pc", vec![], OpClass::ReadOnly, pc, pos, &mut order);
                     stack.push(id);
                 }
                 0x59 => {
-                    let id =
-                        self.program
-                            .lift_value_op("msize", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "msize",
+                        vec![],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x5a => {
-                    let id = self
-                        .program
-                        .lift_value_op("gas", vec![], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id =
+                        self.lift_value_def("gas", vec![], OpClass::ReadOnly, pc, pos, &mut order);
                     stack.push(id);
                 }
                 0x5b => {}
                 0x5c => {
                     let a = self.pop_or_input(&mut stack, pc, pos);
-                    let id =
-                        self.program
-                            .lift_value_op("tload", vec![a], OpClass::ReadOnly, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id = self.lift_value_def(
+                        "tload",
+                        vec![a],
+                        OpClass::ReadOnly,
+                        pc,
+                        pos,
+                        &mut order,
+                    );
                     stack.push(id);
                 }
                 0x5d => {
@@ -1224,14 +1319,14 @@ impl<'a> Lifter<'a> {
                     let v = self.pop_or_input(&mut stack, pc, pos);
                     let off = self.pop_or_input(&mut stack, pc, pos);
                     let size = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "create",
                         vec![v, off, size],
                         OpClass::Effectful,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0xf5 => {
@@ -1239,14 +1334,14 @@ impl<'a> Lifter<'a> {
                     let off = self.pop_or_input(&mut stack, pc, pos);
                     let size = self.pop_or_input(&mut stack, pc, pos);
                     let salt = self.pop_or_input(&mut stack, pc, pos);
-                    let id = self.program.lift_value_op(
+                    let id = self.lift_value_def(
                         "create2",
                         vec![v, off, size, salt],
                         OpClass::Effectful,
                         pc,
                         pos,
+                        &mut order,
                     );
-                    order.push(OrderItem::Def(id));
                     stack.push(id);
                 }
                 0xf1 | 0xf2 => {
@@ -1255,10 +1350,8 @@ impl<'a> Lifter<'a> {
                     for _ in 0..7 {
                         args.push(self.pop_or_input(&mut stack, pc, pos));
                     }
-                    let id = self
-                        .program
-                        .lift_value_op(name, args, OpClass::Effectful, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id =
+                        self.lift_value_def(name, args, OpClass::Effectful, pc, pos, &mut order);
                     stack.push(id);
                 }
                 0xf4 | 0xfa => {
@@ -1271,10 +1364,8 @@ impl<'a> Lifter<'a> {
                     for _ in 0..6 {
                         args.push(self.pop_or_input(&mut stack, pc, pos));
                     }
-                    let id = self
-                        .program
-                        .lift_value_op(name, args, OpClass::Effectful, pc, pos);
-                    order.push(OrderItem::Def(id));
+                    let id =
+                        self.lift_value_def(name, args, OpClass::Effectful, pc, pos, &mut order);
                     stack.push(id);
                 }
                 0xf3 => {
@@ -1316,14 +1407,14 @@ impl<'a> Lifter<'a> {
                         self.program.add_use(arg, pc, pos);
                     }
                     if outs > 0 {
-                        let id = self.program.lift_value_op(
+                        let id = self.lift_value_def(
                             "verbatim",
                             args,
                             OpClass::ReadOnly,
                             pc,
                             pos,
+                            &mut order,
                         );
-                        order.push(OrderItem::Def(id));
                         stack.push(id);
                     } else if !args.is_empty() {
                         order.push(OrderItem::Effect(EffectStmt {
@@ -1448,10 +1539,23 @@ impl<'a> Lifter<'a> {
         }
         self.program.truncated = self.truncated;
 
-        // Decide bounded, order-safe inlining.
+        // Decide bounded, order-safe inlining. A node is read-sensitive when it
+        // reads state/environment or transitively contains a read-sensitive
+        // operand; inlining such a node must not float it across an intervening
+        // effect even when the outer operation itself is pure.
         let max_depth = self.program.config.max_inline_depth;
         let node_count = self.program.nodes.len();
-        for id in 0..node_count {
+        let mut read_sensitive = Vec::with_capacity(node_count);
+        for node in &self.program.nodes {
+            let child_reads = match &node.expr {
+                NodeExpr::Op { args, .. } => args
+                    .iter()
+                    .any(|&a| read_sensitive.get(a).copied().unwrap_or(true)),
+                _ => false,
+            };
+            read_sensitive.push(node.class == OpClass::ReadOnly || child_reads);
+        }
+        for (id, &is_read_sensitive) in read_sensitive.iter().enumerate() {
             let uses = self.program.nodes[id].uses;
             let class = self.program.nodes[id].class;
             let def_block = self.program.nodes[id].def_block;
@@ -1460,15 +1564,20 @@ impl<'a> Lifter<'a> {
             let use_pos = self.program.nodes[id].use_pos;
             let is_const = matches!(self.program.nodes[id].expr, NodeExpr::Const(_));
             let is_input = matches!(self.program.nodes[id].expr, NodeExpr::Input { .. });
+            let volatile_op = matches!(
+                &self.program.nodes[id].expr,
+                NodeExpr::Op { name, .. } if matches!(*name, "pc" | "gas" | "msize")
+            );
             if is_const
                 || is_input
+                || volatile_op
                 || class == OpClass::Effectful
                 || uses != 1
                 || use_block != Some(def_block)
             {
                 continue;
             }
-            if class == OpClass::ReadOnly {
+            if is_read_sensitive {
                 let mut barrier = false;
                 if let Some(block) = self.program.blocks.get(&def_block) {
                     let start = def_pos.saturating_add(1);
@@ -1622,11 +1731,9 @@ impl<'a> YulEmitter<'a> {
                         NodeExpr::Const(_) => {
                             // Constants are always folded into use sites.
                         }
-                        NodeExpr::Input { index, .. } => {
-                            if self.options.annotations {
-                                self.push_line(level, &format!("// unknown stack input #{index}"));
-                            }
-                            self.push_line(level, &format!("let v{id} := 0"));
+                        NodeExpr::Input { .. } => {
+                            // Synthetic inputs are pre-declared once at code entry.
+                            continue;
                         }
                         NodeExpr::Op { .. } => {
                             if node.will_inline {
@@ -1829,6 +1936,17 @@ impl<'a> YulEmitter<'a> {
         self.out
             .push_str(&format!("object \"{}\" {{\n", self.options.contract_name));
         self.out.push_str("    code {\n");
+
+        // Materialize every synthetic unknown stack input once at entry so
+        // definitions are in scope regardless of structured branch nesting.
+        for (id, node) in self.program.nodes.iter().enumerate() {
+            if let NodeExpr::Input { index, .. } = node.expr {
+                if self.options.annotations {
+                    self.push_line(2, &format!("// unknown stack input #{index}"));
+                }
+                self.push_line(2, &format!("let v{id} := 0"));
+            }
+        }
 
         let dispatch = detect_dispatch_from_program(self.program);
         if let Some(info) = dispatch {
@@ -2147,6 +2265,42 @@ enum YulLiteral {
     Str(String),
 }
 
+fn parse_yul_number(s: &str) -> Option<U256> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        let mut v = U256::zero();
+        for ch in hex.chars() {
+            let digit = ch.to_digit(16)? as u64;
+            v = v.shl_bits(4).add(U256::from_u64(digit));
+        }
+        Some(v)
+    } else {
+        if s.is_empty() {
+            return None;
+        }
+        let mut v = U256::zero();
+        for ch in s.chars() {
+            let digit = ch.to_digit(10)? as u64;
+            v = v.mul(U256::from_u64(10)).add(U256::from_u64(digit));
+        }
+        Some(v)
+    }
+}
+
+fn yul_literal_same(a: &YulLiteral, b: &YulLiteral) -> bool {
+    match (a, b) {
+        (YulLiteral::Number(x), YulLiteral::Number(y)) => {
+            match (parse_yul_number(x), parse_yul_number(y)) {
+                (Some(vx), Some(vy)) => vx == vy,
+                _ => x == y,
+            }
+        }
+        (YulLiteral::Str(x), YulLiteral::Str(y)) => x == y,
+        _ => false,
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum YulExpr {
     Literal(YulLiteral),
@@ -2347,6 +2501,9 @@ impl<'a> Parser<'a> {
                             Tok::Ident(k) if k == "case" => {
                                 self.next();
                                 let lit = self.parse_literal()?;
+                                if cases.iter().any(|(prev, _)| yul_literal_same(prev, &lit)) {
+                                    return self.err("duplicate switch case literal");
+                                }
                                 let body = self.parse_block_stmts()?;
                                 cases.push((lit, body));
                             }
@@ -2681,6 +2838,14 @@ impl ScopeChecker {
                 if let Some(e) = expr {
                     self.check_expr(e);
                 }
+                let existing = self.scopes.last().cloned().unwrap_or_default();
+                let mut local = BTreeSet::new();
+                for v in vars {
+                    if existing.contains(v) || !local.insert(v.clone()) {
+                        self.errors
+                            .push(format!("duplicate variable declaration `{v}`"));
+                    }
+                }
                 for v in vars {
                     self.define_var(v);
                 }
@@ -2987,6 +3152,18 @@ fn assert_valid_yul(yul: &str) -> YulVerifyReport {
         report
     );
     report
+}
+
+fn lift_and_emit_valid(code: &[u8]) -> (LiftedProgram, String) {
+    let program = lift_bytecode(code, LiftConfig::default());
+    let yul = emit_yul(&program, EmitOptions::default());
+    let report = verify_yul(&yul);
+    assert!(
+        report.ok,
+        "Yul verification failed: {:#?}\n--- yul ---\n{yul}",
+        report
+    );
+    (program, yul)
 }
 
 // ---------------------------------------------------------------------------
@@ -3583,8 +3760,15 @@ fn adversarial_24kib_bytecode_bounded_latency() {
         elapsed < Duration::from_secs(1),
         "24 KiB adversarial took {elapsed:?}"
     );
-    assert!(verify.parse_ok, "parse errors: {:?}", verify.parse_errors);
+    assert!(
+        verify.ok,
+        "24 KiB adversarial verification failed: {:#?}",
+        verify
+    );
     assert!(program.truncated || yul.len() < 2_000_000);
+    let program2 = lift_bytecode(&bytes, LiftConfig::default());
+    let yul2 = emit_yul(&program2, EmitOptions::default());
+    assert_eq!(yul, yul2, "adversarial emission must be deterministic");
 }
 
 #[test]
@@ -3694,4 +3878,473 @@ fn repeated_emission_across_annotation_modes_parses() {
     assert!(report.parse_ok, "{report:#?}\n{yul_empty}");
     assert!(yul_empty.contains("object \"Contract\""));
     assert!(yul_empty.contains("code {"));
+}
+
+#[test]
+fn sload_before_sstore_never_inlined_past_mutation() {
+    // PUSH1 0; SLOAD; PUSH1 1; PUSH1 0; SSTORE; PUSH1 0; MSTORE
+    // Even though sload(0) has a single use, it must be read before sstore(0, 1).
+    let mut a = Asm::new();
+    a.push(&[]).op(0x54);
+    a.push(&[1]).push(&[]).op(0x55);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_program, yul) = lift_and_emit_valid(&a.finish());
+    let sload = yul.find("sload(").expect("sload present");
+    let sstore = yul.find("sstore(").expect("sstore present");
+    let mstore = yul.find("mstore(").expect("mstore present");
+    assert!(sload < sstore, "sload must remain before sstore:\n{yul}");
+    assert!(
+        sstore < mstore,
+        "sstore must precede trailing mstore:\n{yul}"
+    );
+    assert_eq!(yul.matches("sload(").count(), 1);
+    assert!(
+        !yul[sstore..].contains("sload("),
+        "sload was floated past sstore:\n{yul}"
+    );
+}
+
+#[test]
+fn read_sensitive_pure_expression_never_crosses_sstore_barrier() {
+    // sload(0); add(1, sload); sstore(0, 1); mstore(0, add-result)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x54);
+    a.push(&[1]).op(0x01);
+    a.push(&[1]).push(&[]).op(0x55);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_program, yul) = lift_and_emit_valid(&a.finish());
+    let sload = yul.find("sload(").expect("sload present");
+    let add = yul.find("add(").expect("add present");
+    let sstore = yul.find("sstore(").expect("sstore present");
+    let mstore = yul.find("mstore(").expect("mstore present");
+    assert!(sload < sstore, "sload must remain before sstore:\n{yul}");
+    assert!(
+        add < sstore,
+        "read-sensitive add must not float past sstore:\n{yul}"
+    );
+    assert!(sstore < mstore);
+    assert!(
+        !yul[sstore..].contains("sload("),
+        "pure wrapper floated sload past sstore:\n{yul}"
+    );
+}
+
+#[test]
+fn memory_transient_and_env_reads_never_cross_barriers() {
+    // mload across mstore
+    let mut a = Asm::new();
+    a.push(&[]).op(0x51);
+    a.push(&[7]).push(&[]).op(0x52);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    let mload = yul.find("mload(").expect("mload present");
+    let first_mstore = yul.find("mstore(").expect("mstore present");
+    assert!(mload < first_mstore, "mload before mstore:\n{yul}");
+    assert!(!yul[first_mstore..].contains("mload("), "{yul}");
+
+    // tload across tstore
+    let mut a = Asm::new();
+    a.push(&[]).op(0x5c);
+    a.push(&[9]).push(&[]).op(0x5d);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    let tload = yul.find("tload(").expect("tload present");
+    let tstore = yul.find("tstore(").expect("tstore present");
+    let mstore = yul.find("mstore(").expect("mstore present");
+    assert!(tload < tstore && tstore < mstore, "{yul}");
+    assert!(!yul[tstore..].contains("tload("), "{yul}");
+
+    // returndatasize, balance, extcodesize, selfbalance across call
+    let mut a = Asm::new();
+    a.op(0x3d);
+    a.push(&[0xab]).op(0x31);
+    a.push(&[0xcd]).op(0x3b);
+    a.op(0x47);
+    a.push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[2])
+        .push(&[1])
+        .op(0xf1);
+    a.op(0x50);
+    for _ in 0..4 {
+        a.push(&[]).op(0x52);
+    }
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    let call = yul.find("call(").expect("call present");
+    for needle in [
+        "returndatasize(",
+        "balance(",
+        "extcodesize(",
+        "selfbalance(",
+    ] {
+        let pos = yul
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle}\n{yul}"));
+        assert!(pos < call, "{needle} must stay before call:\n{yul}");
+        assert!(
+            !yul[call..].contains(needle),
+            "{needle} floated past call:\n{yul}"
+        );
+    }
+}
+
+#[test]
+fn noncommutative_operand_order_is_exact() {
+    let binary_ops = [
+        (0x03u8, "sub"),
+        (0x04, "div"),
+        (0x05, "sdiv"),
+        (0x06, "mod"),
+        (0x07, "smod"),
+        (0x0a, "exp"),
+        (0x0b, "signextend"),
+        (0x10, "lt"),
+        (0x11, "gt"),
+        (0x12, "slt"),
+        (0x13, "sgt"),
+        (0x1a, "byte"),
+        (0x1b, "shl"),
+        (0x1c, "shr"),
+        (0x1d, "sar"),
+    ];
+    for (byte, name) in binary_ops {
+        // x = calldataload(0); push 3 (top); OP => name(0x3, x)
+        let mut a = Asm::new();
+        a.push(&[]).op(0x35).push(&[3]).op(byte);
+        a.push(&[]).op(0x52);
+        a.op(0x00);
+        let (_p, yul) = lift_and_emit_valid(&a.finish());
+        let expected = format!("{name}(0x3, calldataload(0x0))");
+        assert!(
+            yul.contains(&expected),
+            "expected `{expected}` for opcode 0x{byte:02x}:\n{yul}"
+        );
+    }
+    for (byte, name) in [(0x08u8, "addmod"), (0x09, "mulmod")] {
+        // x = calldataload(0); push 2; push 3 (top); OP => name(3, 2, x)
+        let mut a = Asm::new();
+        a.push(&[]).op(0x35).push(&[2]).push(&[3]).op(byte);
+        a.push(&[]).op(0x52);
+        a.op(0x00);
+        let (_p, yul) = lift_and_emit_valid(&a.finish());
+        let expected = format!("{name}(0x3, 0x2, calldataload(0x0))");
+        assert!(yul.contains(&expected), "{expected}\n{yul}");
+    }
+    // mstore(offset, value)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).push(&[0x40]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(yul.contains("mstore(0x40, calldataload(0x0))"), "{yul}");
+    // sstore(key, value)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).push(&[0x55]).op(0x55);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(yul.contains("sstore(0x55, calldataload(0x0))"), "{yul}");
+    // tstore(key, value)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).push(&[0x66]).op(0x5d);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(yul.contains("tstore(0x66, calldataload(0x0))"), "{yul}");
+    // call(gas, addr, value, inOff, inLen, outOff, outLen)
+    let mut a = Asm::new();
+    a.push(&[7])
+        .push(&[6])
+        .push(&[5])
+        .push(&[4])
+        .push(&[3])
+        .push(&[2])
+        .push(&[1])
+        .op(0xf1);
+    a.op(0x50);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(
+        yul.contains("call(0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7)"),
+        "{yul}"
+    );
+}
+
+#[test]
+fn double_iszero_not_folded_for_non_boolean() {
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).op(0x15).op(0x15);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(
+        yul.contains("mstore(0x0, iszero(iszero(calldataload(0x0))))"),
+        "double iszero must not collapse to its operand:\n{yul}"
+    );
+}
+
+#[test]
+fn zero_div_mod_and_overshift_fold_to_zero() {
+    // div(x, 0)
+    let mut a = Asm::new();
+    a.push(&[]).push(&[]).op(0x35).op(0x04);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(!yul.contains("div("), "{yul}");
+    assert!(yul.contains("mstore(0x0, 0x0)"), "{yul}");
+
+    // mod(x, 0)
+    let mut a = Asm::new();
+    a.push(&[]).push(&[]).op(0x35).op(0x06);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(!yul.contains("mod("), "mod by zero must fold:\n{yul}");
+    assert!(yul.contains("mstore(0x0, 0x0)"), "{yul}");
+
+    // shl(256, x)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).push(&[0x01, 0x00]).op(0x1b);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(!yul.contains("shl("), "overshift shl must fold:\n{yul}");
+    assert!(yul.contains("mstore(0x0, 0x0)"), "{yul}");
+
+    // shr(256, x)
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35).push(&[0x01, 0x00]).op(0x1c);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(!yul.contains("shr("), "overshift shr must fold:\n{yul}");
+    assert!(yul.contains("mstore(0x0, 0x0)"), "{yul}");
+}
+
+#[test]
+fn yul_parser_and_scope_negative_cases_are_rejected() {
+    let syntax_bad = [
+        "object \"C\" { code { if 0x1 { stop() } }",
+        "object \"C\" { code { if 0x1 { stop() } } } }",
+        "object \"C\" { code { mstore(0x0, 0x1 stop() } }",
+        "object \"C\" { code { mstore(0x0, 0x1)) stop() } }",
+        "object \"C\" { code ( stop() ) }",
+        "object \"C\" { stop() }",
+        "object \"C\" { code stop() }",
+        "code { stop() }",
+        "",
+    ];
+    for src in syntax_bad {
+        let report = verify_yul(src);
+        assert!(!report.ok, "malformed Yul accepted: {src}");
+        assert!(
+            !report.parse_ok,
+            "malformed Yul should fail parser: {src}\n{report:#?}"
+        );
+    }
+
+    let undefined = "object \"C\" { code { let v1 := add(v99, 0x1) stop() } }";
+    let report = verify_yul(undefined);
+    assert!(!report.ok);
+    assert!(
+        report
+            .scope_errors
+            .iter()
+            .any(|e| e.contains("undefined variable `v99`")),
+        "{report:#?}"
+    );
+
+    let duplicate_let = "object \"C\" { code { let v0 := 0x1 let v0 := 0x2 stop() } }";
+    let report = verify_yul(duplicate_let);
+    assert!(!report.ok, "duplicate let accepted");
+    assert!(
+        report
+            .scope_errors
+            .iter()
+            .any(|e| e.contains("duplicate variable declaration `v0`")),
+        "{report:#?}"
+    );
+
+    let duplicate_case = [
+        "object \"C\" { code { switch 0x1 case 0x1 { stop() } case 0x1 { stop() } } }",
+        "object \"C\" { code { switch 0x1 case 0x01 { stop() } case 1 { stop() } } }",
+    ];
+    for src in duplicate_case {
+        let report = verify_yul(src);
+        assert!(!report.ok, "duplicate switch case accepted: {src}");
+        assert!(
+            report
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("duplicate switch case literal")),
+            "{report:#?}"
+        );
+    }
+
+    let duplicate_default =
+        "object \"C\" { code { switch 0x1 default { stop() } default { stop() } } }";
+    assert!(!verify_yul(duplicate_default).ok);
+
+    for (src, leak) in [
+        (
+            "object \"C\" { code { let v0 := Some(0x1) stop() } }",
+            "Some(",
+        ),
+        (
+            "object \"C\" { code { let v0 := U256(0x1) stop() } }",
+            "U256(",
+        ),
+    ] {
+        let report = verify_yul(src);
+        assert!(!report.ok, "Rust Debug leak accepted: {src}");
+        assert!(report.debug_leaks.iter().any(|l| l == leak), "{report:#?}");
+    }
+}
+
+#[test]
+fn deep_dup_add_and_mul_add_dags_stay_linear_and_bounded() {
+    // DUP1; ADD chain length 50
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35);
+    for _ in 0..50 {
+        a.op(0x80).op(0x01);
+    }
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let code = a.finish();
+    let (program, yul) = lift_and_emit_valid(&code);
+    let add_count = yul.matches("add(").count();
+    assert!(
+        (45..=55).contains(&add_count),
+        "unexpected add count {add_count}\n{yul}"
+    );
+    assert!(yul.len() < 12_000, "linear output expected: {}", yul.len());
+    assert!(
+        program.nodes.iter().all(|n| n.inline_depth <= 3),
+        "inline depth exceeded"
+    );
+    let yul_again = emit_yul(&program, EmitOptions::default());
+    assert_eq!(yul, yul_again);
+
+    // DUP1; DUP1; MUL; ADD chain length 50
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35);
+    for _ in 0..50 {
+        a.op(0x80).op(0x80).op(0x02).op(0x01);
+    }
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let code = a.finish();
+    let (program, yul) = lift_and_emit_valid(&code);
+    let mul_count = yul.matches("mul(").count();
+    let add_count = yul.matches("add(").count();
+    assert!(
+        (45..=55).contains(&mul_count),
+        "unexpected mul count {mul_count}\n{yul}"
+    );
+    assert!(
+        (45..=55).contains(&add_count),
+        "unexpected add count {add_count}\n{yul}"
+    );
+    assert!(yul.len() < 20_000, "linear output expected: {}", yul.len());
+    assert!(
+        program.nodes.iter().all(|n| n.inline_depth <= 3),
+        "inline depth exceeded"
+    );
+    let program2 = lift_bytecode(&code, LiftConfig::default());
+    let yul2 = emit_yul(&program2, EmitOptions::default());
+    assert_eq!(yul, yul2);
+}
+
+#[test]
+fn edge_cases_empty_truncated_push32_irreducible_loop_and_underflow() {
+    // empty bytecode
+    let (_p, yul_empty) = lift_and_emit_valid(&[]);
+    assert!(yul_empty.contains("object \"Contract\""));
+    assert!(yul_empty.contains("stop()"));
+    let (_p, yul_empty2) = lift_and_emit_valid(&[]);
+    assert_eq!(yul_empty, yul_empty2);
+
+    // truncated PUSH32 at EOF
+    for truncated in [vec![0x7fu8], vec![0x7f, 0xaa, 0xbb]] {
+        let program = lift_bytecode(&truncated, LiftConfig::default());
+        let yul = emit_yul(&program, EmitOptions::default());
+        let report = verify_yul(&yul);
+        assert!(report.ok, "{report:#?}\n{yul}");
+        let yul2 = emit_yul(
+            &lift_bytecode(&truncated, LiftConfig::default()),
+            EmitOptions::default(),
+        );
+        assert_eq!(yul, yul2);
+    }
+
+    // irreducible 2-entry loop: entry jumps to B or falls through to A, A->B, B->A
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35);
+    a.push_label("B").op(0x57);
+    a.label("A");
+    a.push(&[1]).push(&[]).op(0x52);
+    a.push_label("B").op(0x56);
+    a.label("B");
+    a.push(&[]).op(0x35);
+    a.push_label("A").op(0x57);
+    a.op(0x00);
+    let code = a.finish();
+    let (_p, yul) = lift_and_emit_valid(&code);
+    assert!(
+        yul.contains("for { }") || yul.contains("if "),
+        "expected structured control flow:\n{yul}"
+    );
+    let yul2 = emit_yul(
+        &lift_bytecode(&code, LiftConfig::default()),
+        EmitOptions::default(),
+    );
+    assert_eq!(yul, yul2);
+
+    // stack underflow synthesizes a zero binding in scope
+    let mut a = Asm::new();
+    a.push(&[1]).op(0x01);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert!(yul.contains("// unknown stack input"), "{yul}");
+    assert!(yul.contains("let v"), "{yul}");
+}
+
+#[test]
+fn identity_alias_emits_single_definition_and_effect() {
+    // ReadOnly value used twice with an identity add in between.
+    let mut a = Asm::new();
+    a.push(&[]).op(0x35);
+    a.op(0x80);
+    a.push(&[]).op(0x01);
+    a.push(&[]).op(0x52);
+    a.push(&[]).op(0x52);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert_eq!(yul.matches("let v").count(), 1, "{yul}");
+    assert_eq!(yul.matches("calldataload(").count(), 1, "{yul}");
+    assert_eq!(yul.matches("mstore(").count(), 2, "{yul}");
+
+    // Effectful CALL result aliased through identity mul must execute once.
+    let mut a = Asm::new();
+    a.push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[])
+        .push(&[2])
+        .push(&[1])
+        .op(0xf1);
+    a.op(0x80).push(&[1]).op(0x02);
+    a.op(0x50).op(0x50);
+    a.op(0x00);
+    let (_p, yul) = lift_and_emit_valid(&a.finish());
+    assert_eq!(yul.matches("call(").count(), 1, "{yul}");
 }
