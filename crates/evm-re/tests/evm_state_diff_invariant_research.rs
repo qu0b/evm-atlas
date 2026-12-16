@@ -99,6 +99,21 @@ enum GuardFact {
     NeZero {
         slot: StorageLocation,
     },
+    FieldEq {
+        slot: StorageLocation,
+        shift: u32,
+        mask: [u8; 32],
+        value: [u8; 32],
+    },
+    FieldNeZero {
+        slot: StorageLocation,
+        shift: u32,
+        mask: [u8; 32],
+    },
+    CallerEqSlot {
+        slot: StorageLocation,
+    },
+    CallerEqConst([u8; 32]),
 }
 
 type PathFacts = BTreeSet<GuardFact>;
@@ -107,7 +122,20 @@ type PathFacts = BTreeSet<GuardFact>;
 enum Abs {
     Const([u8; 32]),
     SLoad(StorageLocation),
-    MappingSlot { base: [u8; 32], order: MappingOrder },
+    SLoadBits {
+        slot: StorageLocation,
+        shift: u32,
+        mask: [u8; 32],
+    },
+    SlotUpdate {
+        slot: StorageLocation,
+        retained_mask: [u8; 32],
+        set_bits: [u8; 32],
+    },
+    MappingSlot {
+        base: [u8; 32],
+        order: MappingOrder,
+    },
     IsZero(Box<Abs>),
     Eq(Box<Abs>, Box<Abs>),
     Caller,
@@ -161,6 +189,12 @@ struct StateWrite {
 }
 
 #[derive(Clone, Debug)]
+struct BoolWrite {
+    slot: StorageLocation,
+    value: u8,
+}
+
+#[derive(Clone, Debug)]
 struct FunctionAnalysis {
     selector: String,
     entry_pc: usize,
@@ -172,6 +206,7 @@ struct FunctionAnalysis {
     state_checks: BTreeMap<StorageLocation, BTreeSet<u8>>,
     zero_checked_slots: BTreeSet<StorageLocation>,
     state_writes: Vec<StateWrite>,
+    bool_writes: Vec<BoolWrite>,
     bounded: bool,
 }
 
@@ -299,6 +334,77 @@ fn word_is_zero(word: &[u8; 32]) -> bool {
     word.iter().all(|&b| b == 0)
 }
 
+fn and_word(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = a[i] & b[i];
+    }
+    out
+}
+
+fn or_word(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = a[i] | b[i];
+    }
+    out
+}
+
+fn not_word(a: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = !a[i];
+    }
+    out
+}
+
+fn shr_word(word: &[u8; 32], shift: u32) -> [u8; 32] {
+    if shift >= 256 {
+        return [0u8; 32];
+    }
+    let byte_shift = (shift / 8) as usize;
+    let bit_shift = shift % 8;
+    let mut out = [0u8; 32];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let src = i + byte_shift;
+        if src >= 32 {
+            break;
+        }
+        let mut value = word[src] >> bit_shift;
+        if bit_shift != 0 && src + 1 < 32 {
+            value |= word[src + 1] << (8 - bit_shift);
+        }
+        *dst = value;
+    }
+    out
+}
+
+fn word_bit(word: &[u8; 32], bit: u32) -> bool {
+    if bit >= 256 {
+        return false;
+    }
+    let byte = 31 - (bit / 8) as usize;
+    let shift = bit % 8;
+    ((word[byte] >> shift) & 1) != 0
+}
+
+fn word_lowest_bit(word: &[u8; 32]) -> Option<u32> {
+    (0..256u32).find(|&bit| word_bit(word, bit))
+}
+
+fn word_count_ones(word: &[u8; 32]) -> u32 {
+    word.iter().map(|byte| byte.count_ones()).sum()
+}
+
+fn word_run_mask(low: u32, width: u32) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for bit in low..low.saturating_add(width).min(256) {
+        let byte = 31 - (bit / 8) as usize;
+        out[byte] |= 1 << (bit % 8);
+    }
+    out
+}
+
 fn format_word(word: &[u8; 32]) -> String {
     match word.iter().position(|&b| b != 0) {
         Some(first) => {
@@ -349,6 +455,8 @@ fn push_stack(stack: &mut Vec<Abs>, value: Abs) {
 fn facts_consistent(facts: &PathFacts) -> bool {
     let mut eq: BTreeMap<StorageLocation, [u8; 32]> = BTreeMap::new();
     let mut ne_zero: BTreeSet<StorageLocation> = BTreeSet::new();
+    let mut field_eq: BTreeMap<(StorageLocation, u32, [u8; 32]), [u8; 32]> = BTreeMap::new();
+    let mut field_ne_zero: BTreeSet<(StorageLocation, u32, [u8; 32])> = BTreeSet::new();
     for fact in facts {
         match fact {
             GuardFact::Eq { slot, value } => {
@@ -363,10 +471,36 @@ fn facts_consistent(facts: &PathFacts) -> bool {
             GuardFact::NeZero { slot } => {
                 ne_zero.insert(slot.clone());
             }
+            GuardFact::FieldEq {
+                slot,
+                shift,
+                mask,
+                value,
+            } => {
+                let key = (slot.clone(), *shift, *mask);
+                if let Some(previous) = field_eq.get(&key) {
+                    if previous != value {
+                        return false;
+                    }
+                } else {
+                    field_eq.insert(key, *value);
+                }
+            }
+            GuardFact::FieldNeZero { slot, shift, mask } => {
+                field_ne_zero.insert((slot.clone(), *shift, *mask));
+            }
+            GuardFact::CallerEqSlot { .. } | GuardFact::CallerEqConst(_) => {}
         }
     }
     for slot in ne_zero {
         if let Some(value) = eq.get(&slot)
+            && word_is_zero(value)
+        {
+            return false;
+        }
+    }
+    for key in field_ne_zero {
+        if let Some(value) = field_eq.get(&key)
             && word_is_zero(value)
         {
             return false;
@@ -400,6 +534,22 @@ fn collect_condition_facts(condition: &Abs, truth: bool, out: &mut Vec<GuardFact
                 });
             }
         }
+        Abs::SLoadBits { slot, shift, mask } => {
+            if truth {
+                out.push(GuardFact::FieldNeZero {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                });
+            } else {
+                out.push(GuardFact::FieldEq {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                    value: [0u8; 32],
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -418,27 +568,66 @@ fn collect_result_zero_facts(expr: &Abs, want_zero: bool, out: &mut Vec<GuardFac
                 out.push(GuardFact::NeZero { slot: slot.clone() });
             }
         }
+        Abs::SLoadBits { slot, shift, mask } => {
+            if want_zero {
+                out.push(GuardFact::FieldEq {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                    value: [0u8; 32],
+                });
+            } else {
+                out.push(GuardFact::FieldNeZero {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                });
+            }
+        }
         _ => {}
     }
 }
 
 fn collect_eq_facts(a: &Abs, b: &Abs, truth: bool, out: &mut Vec<GuardFact>) {
-    let slot_const = match (a, b) {
+    match (a, b) {
         (Abs::SLoad(slot), Abs::Const(word)) | (Abs::Const(word), Abs::SLoad(slot)) => {
-            Some((slot, *word))
+            if truth {
+                out.push(GuardFact::Eq {
+                    slot: slot.clone(),
+                    value: *word,
+                });
+            } else if word_is_zero(word) {
+                out.push(GuardFact::NeZero { slot: slot.clone() });
+            }
         }
-        _ => None,
-    };
-    let Some((slot, word)) = slot_const else {
-        return;
-    };
-    if truth {
-        out.push(GuardFact::Eq {
-            slot: slot.clone(),
-            value: word,
-        });
-    } else if word_is_zero(&word) {
-        out.push(GuardFact::NeZero { slot: slot.clone() });
+        (Abs::SLoadBits { slot, shift, mask }, Abs::Const(word))
+        | (Abs::Const(word), Abs::SLoadBits { slot, shift, mask }) => {
+            if truth {
+                out.push(GuardFact::FieldEq {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                    value: and_word(word, mask),
+                });
+            } else if word_is_zero(word) {
+                out.push(GuardFact::FieldNeZero {
+                    slot: slot.clone(),
+                    shift: *shift,
+                    mask: *mask,
+                });
+            }
+        }
+        (Abs::Caller, Abs::SLoad(slot)) | (Abs::SLoad(slot), Abs::Caller) => {
+            if truth {
+                out.push(GuardFact::CallerEqSlot { slot: slot.clone() });
+            }
+        }
+        (Abs::Caller, Abs::Const(word)) | (Abs::Const(word), Abs::Caller)
+            if truth && !word_is_zero(word) =>
+        {
+            out.push(GuardFact::CallerEqConst(*word));
+        }
+        _ => {}
     }
 }
 
@@ -446,8 +635,92 @@ fn facts_guard_slot_zero(facts: &PathFacts, slot: &StorageLocation) -> bool {
     let target = slot.identity();
     facts.iter().any(|fact| match fact {
         GuardFact::Eq { slot: s, value } => s.identity() == target && word_is_zero(value),
-        GuardFact::NeZero { .. } => false,
+        GuardFact::FieldEq { slot: s, value, .. } => s.identity() == target && word_is_zero(value),
+        GuardFact::NeZero { .. }
+        | GuardFact::FieldNeZero { .. }
+        | GuardFact::CallerEqSlot { .. }
+        | GuardFact::CallerEqConst(_) => false,
     })
+}
+
+fn facts_have_caller_auth(facts: &PathFacts) -> bool {
+    facts.iter().any(|fact| {
+        matches!(
+            fact,
+            GuardFact::CallerEqSlot { .. } | GuardFact::CallerEqConst(_)
+        )
+    })
+}
+
+fn facts_without_slot(facts: &PathFacts, slot: &StorageLocation) -> PathFacts {
+    let target = slot.identity();
+    facts
+        .iter()
+        .filter(|fact| match fact {
+            GuardFact::Eq { slot: s, .. }
+            | GuardFact::NeZero { slot: s }
+            | GuardFact::FieldEq { slot: s, .. }
+            | GuardFact::FieldNeZero { slot: s, .. }
+            | GuardFact::CallerEqSlot { slot: s } => s.identity() != target,
+            GuardFact::CallerEqConst(_) => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn classify_bool_write(slot: &StorageLocation, value: &Abs) -> Option<u8> {
+    match value {
+        Abs::Const(word) => {
+            let value = word_as_u64(word)?;
+            (value <= 7).then_some(value as u8)
+        }
+        Abs::SLoadBits {
+            slot: source,
+            shift: 0,
+            mask,
+        } => {
+            if source.identity() != slot.identity() {
+                return None;
+            }
+            let fixed_mask = not_word(mask);
+            let width = word_count_ones(&fixed_mask);
+            if width == 0 || width > 8 {
+                return None;
+            }
+            let low = word_lowest_bit(&fixed_mask)?;
+            if word_run_mask(low, width) != fixed_mask {
+                return None;
+            }
+            Some(0)
+        }
+        Abs::SlotUpdate {
+            slot: source,
+            retained_mask,
+            set_bits,
+        } => {
+            if source.identity() != slot.identity() {
+                return None;
+            }
+            let fixed_mask = not_word(retained_mask);
+            let width = word_count_ones(&fixed_mask);
+            if width == 0 || width > 8 {
+                return None;
+            }
+            let low = word_lowest_bit(&fixed_mask)?;
+            if word_run_mask(low, width) != fixed_mask {
+                return None;
+            }
+            let fixed_bits = and_word(set_bits, &fixed_mask);
+            if word_is_zero(&fixed_bits) {
+                Some(0)
+            } else if word_count_ones(&fixed_bits) == 1 && word_bit(&fixed_bits, low) {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn hash_state(pc: usize, state: &AbsState) -> u64 {
@@ -496,6 +769,7 @@ fn analyze_function(
     let mut state_checks: BTreeMap<StorageLocation, BTreeSet<u8>> = BTreeMap::new();
     let mut zero_checked_slots = BTreeSet::new();
     let mut state_writes = Vec::new();
+    let mut bool_writes = Vec::new();
     let mut saw_reading = false;
     let mut saw_modifying = false;
     let mut bounded = false;
@@ -601,12 +875,140 @@ fn analyze_function(
                         },
                     }
                 }
-                0x02..=0x0b | 0x10..=0x13 | 0x16..=0x18 | 0x1a..=0x1d => {
+                0x02..=0x0b | 0x10..=0x13 | 0x1a..=0x1b | 0x1d => {
                     let a = pop_stack(&mut state.stack);
                     let b = pop_stack(&mut state.stack);
                     let result = match (as_const(&a), as_const(&b)) {
                         (Some(x), Some(y)) => fold_binary_const(insn.opcode.byte, &x, &y)
                             .map_or(Abs::Unknown, Abs::Const),
+                        _ => Abs::Unknown,
+                    };
+                    push_stack(&mut state.stack, result);
+                }
+                0x16 => {
+                    let a = pop_stack(&mut state.stack);
+                    let b = pop_stack(&mut state.stack);
+                    let result = match (&a, &b) {
+                        (Abs::Const(x), Abs::Const(y)) => Abs::Const(and_word(x, y)),
+                        (Abs::SLoad(slot), Abs::Const(mask))
+                        | (Abs::Const(mask), Abs::SLoad(slot)) => Abs::SLoadBits {
+                            slot: slot.clone(),
+                            shift: 0,
+                            mask: *mask,
+                        },
+                        (Abs::SLoadBits { slot, shift, mask }, Abs::Const(operand))
+                        | (Abs::Const(operand), Abs::SLoadBits { slot, shift, mask }) => {
+                            Abs::SLoadBits {
+                                slot: slot.clone(),
+                                shift: *shift,
+                                mask: and_word(mask, operand),
+                            }
+                        }
+                        (
+                            Abs::SlotUpdate {
+                                slot,
+                                retained_mask,
+                                set_bits,
+                            },
+                            Abs::Const(operand),
+                        )
+                        | (
+                            Abs::Const(operand),
+                            Abs::SlotUpdate {
+                                slot,
+                                retained_mask,
+                                set_bits,
+                            },
+                        ) => Abs::SlotUpdate {
+                            slot: slot.clone(),
+                            retained_mask: and_word(retained_mask, operand),
+                            set_bits: and_word(set_bits, operand),
+                        },
+                        _ => Abs::Unknown,
+                    };
+                    push_stack(&mut state.stack, result);
+                }
+                0x17 => {
+                    let a = pop_stack(&mut state.stack);
+                    let b = pop_stack(&mut state.stack);
+                    let result = match (&a, &b) {
+                        (Abs::Const(x), Abs::Const(y)) => Abs::Const(or_word(x, y)),
+                        (
+                            Abs::SLoadBits {
+                                slot,
+                                shift: 0,
+                                mask,
+                            },
+                            Abs::Const(bits),
+                        )
+                        | (
+                            Abs::Const(bits),
+                            Abs::SLoadBits {
+                                slot,
+                                shift: 0,
+                                mask,
+                            },
+                        ) => Abs::SlotUpdate {
+                            slot: slot.clone(),
+                            retained_mask: *mask,
+                            set_bits: *bits,
+                        },
+                        (
+                            Abs::SlotUpdate {
+                                slot,
+                                retained_mask,
+                                set_bits,
+                            },
+                            Abs::Const(bits),
+                        )
+                        | (
+                            Abs::Const(bits),
+                            Abs::SlotUpdate {
+                                slot,
+                                retained_mask,
+                                set_bits,
+                            },
+                        ) => Abs::SlotUpdate {
+                            slot: slot.clone(),
+                            retained_mask: *retained_mask,
+                            set_bits: or_word(set_bits, bits),
+                        },
+                        _ => Abs::Unknown,
+                    };
+                    push_stack(&mut state.stack, result);
+                }
+                0x1c => {
+                    let a = pop_stack(&mut state.stack);
+                    let b = pop_stack(&mut state.stack);
+                    let result = match (&a, &b) {
+                        (Abs::Const(x), Abs::Const(y)) => {
+                            fold_binary_const(0x1c, x, y).map_or(Abs::Unknown, Abs::Const)
+                        }
+                        (Abs::Const(shift), Abs::SLoad(slot)) => match word_as_u64(shift) {
+                            Some(value) if value < 256 => Abs::SLoadBits {
+                                slot: slot.clone(),
+                                shift: value as u32,
+                                mask: [0xff; 32],
+                            },
+                            Some(_) => Abs::Const([0u8; 32]),
+                            None => Abs::Unknown,
+                        },
+                        (
+                            Abs::Const(shift),
+                            Abs::SLoadBits {
+                                slot,
+                                shift: base,
+                                mask,
+                            },
+                        ) => match word_as_u64(shift) {
+                            Some(value) if u64::from(*base) + value < 256 => Abs::SLoadBits {
+                                slot: slot.clone(),
+                                shift: base + value as u32,
+                                mask: shr_word(mask, value as u32),
+                            },
+                            Some(value) if u64::from(*base) + value < 512 => Abs::Const([0u8; 32]),
+                            _ => Abs::Unknown,
+                        },
                         _ => Abs::Unknown,
                     };
                     push_stack(&mut state.stack, result);
@@ -760,6 +1162,17 @@ fn analyze_function(
                                 facts: state.facts.clone(),
                             });
                         }
+                        if matches!(location, StorageLocation::Direct(_))
+                            && let Some(value) = classify_bool_write(&location, &value_expr)
+                        {
+                            bool_writes.push(BoolWrite {
+                                slot: location.clone(),
+                                value,
+                            });
+                        }
+                        // The write changes the slot, so any value/field fact about it no longer
+                        // holds on later instructions along this path.
+                        state.facts = facts_without_slot(&state.facts, &location);
                     }
                 }
                 0x5c => {
@@ -947,6 +1360,7 @@ fn analyze_function(
         state_checks,
         zero_checked_slots,
         state_writes,
+        bool_writes,
         bounded,
     }
 }
@@ -1038,23 +1452,59 @@ fn function_fully_guarded(function: &FunctionAnalysis, pause_slot: &StorageLocat
     saw_guardable
 }
 
-fn detect_active_pause_slot(functions: &[FunctionAnalysis]) -> Option<StorageLocation> {
-    let one = word_from_u64(1);
-    let zero = [0u8; 32];
-    let mut writes_by_slot: BTreeMap<StorageLocation, BTreeSet<[u8; 32]>> = BTreeMap::new();
+fn function_owner_guarded(function: &FunctionAnalysis, pause_slot: &StorageLocation) -> bool {
+    let mut saw_guardable = false;
+    for event in &function.mutation_events {
+        if is_guardable_mutation(event, pause_slot) {
+            saw_guardable = true;
+            if !facts_have_caller_auth(event.facts()) {
+                return false;
+            }
+        }
+    }
+    saw_guardable
+}
+
+fn self_restoring_slots(functions: &[FunctionAnalysis]) -> BTreeSet<StorageLocation> {
+    let mut slots = BTreeSet::new();
     for function in functions {
-        for write in &function.state_writes {
+        let mut per_function: BTreeMap<StorageLocation, BTreeSet<u8>> = BTreeMap::new();
+        for write in &function.bool_writes {
+            if matches!(write.slot, StorageLocation::Direct(_)) {
+                per_function
+                    .entry(write.slot.clone())
+                    .or_default()
+                    .insert(write.value);
+            }
+        }
+        for (slot, values) in per_function {
+            if values.contains(&0) && values.contains(&1) {
+                slots.insert(slot);
+            }
+        }
+    }
+    slots
+}
+
+fn detect_active_pause_slot(functions: &[FunctionAnalysis]) -> Option<StorageLocation> {
+    let self_restoring = self_restoring_slots(functions);
+    let mut writes_by_slot: BTreeMap<StorageLocation, BTreeSet<u8>> = BTreeMap::new();
+    for function in functions {
+        for write in &function.bool_writes {
             if matches!(write.slot, StorageLocation::Direct(_)) {
                 writes_by_slot
                     .entry(write.slot.clone())
                     .or_default()
-                    .insert(word_from_u64(u64::from(write.value)));
+                    .insert(write.value);
             }
         }
     }
     let mut candidates: Vec<(usize, StorageLocation)> = Vec::new();
     for (slot, values) in writes_by_slot {
-        if values.contains(&one) && values.contains(&zero) {
+        if self_restoring.contains(&slot) {
+            continue;
+        }
+        if values.contains(&0) && values.contains(&1) {
             let guarded_count = functions
                 .iter()
                 .filter(|function| function_fully_guarded(function, &slot))
@@ -1077,7 +1527,9 @@ fn pause_guard_findings(
     };
     let mut findings = Vec::new();
     for function in functions {
-        if is_exempt_exit_selector(&function.selector) {
+        if is_exempt_exit_selector(&function.selector)
+            || function_owner_guarded(function, pause_slot)
+        {
             continue;
         }
         let guardable: Vec<&MutationEvent> = function
@@ -1129,6 +1581,7 @@ fn build_fsm(
     let mut values_by_slot: BTreeMap<StorageLocation, BTreeSet<u8>> = BTreeMap::new();
     let mut writes_by_slot_words: BTreeMap<StorageLocation, BTreeSet<[u8; 32]>> = BTreeMap::new();
     let mut pause_written_slots: BTreeSet<StorageLocation> = BTreeSet::new();
+    let self_restoring = self_restoring_slots(functions);
 
     for function in functions {
         for (slot, states) in &function.state_checks {
@@ -1176,7 +1629,7 @@ fn build_fsm(
         pause_like_slots.insert(slot.clone());
     }
     for (slot, words) in &writes_by_slot_words {
-        if words.contains(&one) && words.contains(&zero) {
+        if words.contains(&one) && words.contains(&zero) && !self_restoring.contains(slot) {
             pause_like_slots.insert(slot.clone());
         }
     }
@@ -1873,6 +2326,156 @@ fn emit_sload_word(asm: &mut Asm, slot_word: [u8; 32]) {
     asm.push_word(slot_word);
     asm.op(0x54);
     asm.op(0x50);
+}
+
+fn emit_when_not_paused_packed_low_byte(asm: &mut Asm, pause_slot: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, pause_slot);
+    asm.push_u8(0xff);
+    asm.op(0x16); // AND
+    asm.op(0x15); // ISZERO
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_when_not_paused_packed_low_byte_eq(asm: &mut Asm, pause_slot: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, pause_slot);
+    asm.push_u8(0xff);
+    asm.op(0x16); // AND
+    asm.push0();
+    asm.op(0x14); // EQ zero
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_require_packed_low_byte_eq(asm: &mut Asm, pause_slot: u8, expected: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, pause_slot);
+    asm.push_u8(0xff);
+    asm.op(0x16); // AND
+    asm.push_u64(u64::from(expected));
+    asm.op(0x14); // EQ
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_packed_low_byte_bool_write(asm: &mut Asm, pause_slot: u8, set: bool) {
+    let clear_mask = not_word(&word_from_u64(0xff));
+    emit_sload(asm, pause_slot);
+    asm.push_word(clear_mask);
+    asm.op(0x16); // AND -> clear low byte, keep packed owner bits
+    if set {
+        asm.push_u8(1);
+        asm.op(0x17); // OR -> set low byte bool
+    }
+    asm.push_u8(pause_slot);
+    asm.op(0x55);
+}
+
+fn shifted_bool_field_mask() -> [u8; 32] {
+    let mut mask = [0u8; 32];
+    mask[11] = 0xff; // byte 20 from the least significant byte (bit 160..167)
+    mask
+}
+
+fn shifted_bool_field_bit() -> [u8; 32] {
+    let mut bit = [0u8; 32];
+    bit[11] = 0x01;
+    bit
+}
+
+fn emit_when_not_paused_shifted_low_byte(asm: &mut Asm, pause_slot: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, pause_slot);
+    asm.push_u8(160);
+    asm.op(0x1c); // SHR
+    asm.push_u8(0xff);
+    asm.op(0x16); // AND
+    asm.op(0x15); // ISZERO
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_require_shifted_low_byte_eq(asm: &mut Asm, pause_slot: u8, expected: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, pause_slot);
+    asm.push_u8(160);
+    asm.op(0x1c); // SHR
+    asm.push_u8(0xff);
+    asm.op(0x16); // AND
+    asm.push_u64(u64::from(expected));
+    asm.op(0x14); // EQ
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_packed_shifted_bool_write(asm: &mut Asm, pause_slot: u8, set: bool) {
+    let field_mask = shifted_bool_field_mask();
+    let clear_mask = not_word(&field_mask);
+    emit_sload(asm, pause_slot);
+    asm.push_word(clear_mask);
+    asm.op(0x16); // AND -> clear shifted bool byte
+    if set {
+        asm.push_word(shifted_bool_field_bit());
+        asm.op(0x17); // OR -> set shifted bool bit
+    }
+    asm.push_u8(pause_slot);
+    asm.op(0x55);
+}
+
+fn emit_require_ne(asm: &mut Asm, slot: u8, value: u8) {
+    let ok = asm.new_label();
+    emit_sload(asm, slot);
+    asm.push_u64(u64::from(value));
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO -> != value
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
+}
+
+fn emit_only_owner(asm: &mut Asm, owner_slot: u8) {
+    let ok = asm.new_label();
+    asm.op(0x33); // CALLER
+    emit_sload(asm, owner_slot);
+    asm.op(0x14); // EQ
+    asm.push_label(ok);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.bind(ok);
+    asm.op(0x5b);
 }
 
 // ---------------------------------------------------------------------------
@@ -3001,4 +3604,704 @@ fn adversarial_24kib_contract_completes_under_one_second() {
             .iter()
             .all(|finding| { !matches!(finding.kind, FindingKind::PauseGuardCoverageGap) })
     );
+}
+
+#[test]
+fn packed_low_byte_and_mask_pause_guard_is_precise() {
+    let entries = vec![
+        (
+            "pause()",
+            body_fn(|asm| {
+                emit_when_not_paused_packed_low_byte(asm, 0);
+                emit_packed_low_byte_bool_write(asm, 0, true);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "unpause()",
+            body_fn(|asm| {
+                emit_require_packed_low_byte_eq(asm, 0, 1);
+                emit_packed_low_byte_bool_write(asm, 0, false);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "paused()",
+            body_fn(|asm| {
+                emit_sload(asm, 0);
+                asm.push_u8(0xff);
+                asm.op(0x16);
+                asm.op(0x50);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "deposit()",
+            body_fn(|asm| {
+                emit_when_not_paused_packed_low_byte(asm, 0);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "withdraw(uint256)",
+            body_fn(|asm| {
+                emit_when_not_paused_packed_low_byte_eq(asm, 0);
+                emit_mapping_read(asm, BALANCE_BASE, MappingOrder::Solidity, true);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 0);
+                end_stop(asm);
+            }),
+        ),
+        ("balanceOf(address)", body_balance_of()),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    assert!(
+        report.findings.is_empty(),
+        "packed pausable false positive: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.function_row(SEL_PAUSE).unwrap().writes,
+        vec!["0x0".to_string()]
+    );
+    assert!(report.function_row(SEL_UNPAUSE).unwrap().deletes.is_empty());
+    assert_eq!(
+        report.function_row(SEL_UNPAUSE).unwrap().writes,
+        vec!["0x0".to_string()]
+    );
+}
+
+#[test]
+fn packed_shifted_and_shift_mask_pause_guard_is_precise() {
+    let entries = vec![
+        (
+            "pause()",
+            body_fn(|asm| {
+                emit_when_not_paused_shifted_low_byte(asm, 0);
+                emit_packed_shifted_bool_write(asm, 0, true);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "unpause()",
+            body_fn(|asm| {
+                emit_require_shifted_low_byte_eq(asm, 0, 1);
+                emit_packed_shifted_bool_write(asm, 0, false);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "paused()",
+            body_fn(|asm| {
+                emit_sload(asm, 0);
+                asm.push_u8(160);
+                asm.op(0x1c);
+                asm.push_u8(0xff);
+                asm.op(0x16);
+                asm.op(0x50);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "deposit()",
+            body_fn(|asm| {
+                emit_when_not_paused_shifted_low_byte(asm, 0);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "withdraw(uint256)",
+            body_fn(|asm| {
+                emit_require_shifted_low_byte_eq(asm, 0, 0);
+                emit_mapping_read(asm, BALANCE_BASE, MappingOrder::Solidity, true);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 0);
+                end_stop(asm);
+            }),
+        ),
+        ("balanceOf(address)", body_balance_of()),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    assert!(
+        report.findings.is_empty(),
+        "shifted packed pausable false positive: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.function_row(SEL_PAUSE).unwrap().writes,
+        vec!["0x0".to_string()]
+    );
+    assert_eq!(
+        report.function_row(SEL_UNPAUSE).unwrap().writes,
+        vec!["0x0".to_string()]
+    );
+}
+
+#[test]
+fn reentrancy_locks_do_not_look_like_pausable_slots() {
+    let lock_zero_one = vec![
+        (
+            "deposit()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 9, 0);
+                emit_sstore(asm, 9, 1);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                emit_sstore(asm, 9, 0);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "withdraw(uint256)",
+            body_fn(|asm| {
+                emit_require_eq(asm, 9, 0);
+                emit_sstore(asm, 9, 1);
+                emit_mapping_read(asm, BALANCE_BASE, MappingOrder::Solidity, true);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 0);
+                emit_sstore(asm, 9, 0);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "setFee(uint256)",
+            body_fn(|asm| {
+                emit_sstore_calldata(asm, 3, 4);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "fee()",
+            body_fn(|asm| {
+                emit_sload(asm, 3);
+                end_stop(asm);
+            }),
+        ),
+        ("balanceOf(address)", body_balance_of()),
+    ];
+    let report_zero_one = analyze_contract(&build_contract(lock_zero_one));
+    assert!(
+        report_zero_one.findings.is_empty(),
+        "0/1 reentrancy lock false positive: {:?}",
+        report_zero_one.findings
+    );
+
+    let lock_two_one = vec![
+        (
+            "deposit()",
+            body_fn(|asm| {
+                emit_require_ne(asm, 9, 2);
+                emit_sstore(asm, 9, 2);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                emit_sstore(asm, 9, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "withdraw(uint256)",
+            body_fn(|asm| {
+                emit_require_ne(asm, 9, 2);
+                emit_sstore(asm, 9, 2);
+                emit_mapping_read(asm, BALANCE_BASE, MappingOrder::Solidity, true);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 0);
+                emit_sstore(asm, 9, 1);
+                end_stop(asm);
+            }),
+        ),
+        ("balanceOf(address)", body_balance_of()),
+    ];
+    let report_two_one = analyze_contract(&build_contract(lock_two_one));
+    assert!(
+        report_two_one.findings.is_empty(),
+        "2/1 reentrancy lock false positive: {:?}",
+        report_two_one.findings
+    );
+}
+
+#[test]
+fn push0_sstore_is_delete_not_write() {
+    let entries = vec![
+        (
+            "clearSlot()",
+            body_fn(|asm| {
+                asm.push0();
+                asm.push_u8(0);
+                asm.op(0x55);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "writeSlot()",
+            body_fn(|asm| {
+                asm.push_u8(1);
+                asm.push_u8(0);
+                asm.op(0x55);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "readSlot7()",
+            body_fn(|asm| {
+                emit_sload(asm, 0);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    let clear = report.function_row("0x33caf303").unwrap();
+    assert_eq!(clear.deletes, vec!["0x0".to_string()]);
+    assert!(clear.writes.is_empty());
+    let write = report.function_row("0xc782f2e4").unwrap();
+    assert_eq!(write.writes, vec!["0x0".to_string()]);
+    assert!(write.deletes.is_empty());
+    assert!(
+        report
+            .findings_of(FindingKind::WriteOnlyDeadStorageSlot)
+            .is_empty()
+    );
+}
+
+#[test]
+fn three_hop_fsm_reachability_and_disconnected_state_precision() {
+    let valid_entries = vec![
+        (
+            "stateA()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 0);
+                emit_sstore(asm, 0, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateB()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 1);
+                emit_sstore(asm, 0, 2);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateC()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 2);
+                emit_sstore(asm, 0, 3);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "reset()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 3);
+                emit_sstore(asm, 0, 0);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let valid = analyze_contract(&build_contract(valid_entries));
+    assert!(
+        valid.findings.is_empty(),
+        "3-hop reachable FSM false positive: {:?}",
+        valid.findings
+    );
+    let fsm = valid
+        .fsm
+        .iter()
+        .find(|summary| summary.slot == "0x0")
+        .expect("state slot FSM");
+    assert_eq!(fsm.declared_states, vec![0, 1, 2, 3]);
+    let edges: Vec<(u8, u8)> = fsm
+        .transitions
+        .iter()
+        .map(|transition| (transition.from, transition.to))
+        .collect();
+    for edge in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        assert!(edges.contains(&edge), "missing edge {edge:?}: {edges:?}");
+    }
+
+    let with_dead = vec![
+        (
+            "stateA()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 0);
+                emit_sstore(asm, 0, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateB()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 1);
+                emit_sstore(asm, 0, 2);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateC()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 2);
+                emit_sstore(asm, 0, 3);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "reset()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 3);
+                emit_sstore(asm, 0, 0);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateDead()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 4);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let disconnected = analyze_contract(&build_contract(with_dead));
+    let findings = disconnected.findings_of(FindingKind::IrreversibleOrUnreachableFsmState);
+    assert_eq!(findings.len(), 1, "findings: {:?}", disconnected.findings);
+    assert_eq!(findings[0].slot.as_deref(), Some("0x0"));
+    assert_eq!(findings[0].state, Some(4));
+}
+
+#[test]
+fn terminal_settlement_is_clean_while_irreversible_pause_is_flagged() {
+    let settlement = vec![
+        (
+            "stateA()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 0);
+                emit_sstore(asm, 0, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "stateB()",
+            body_fn(|asm| {
+                emit_require_eq(asm, 0, 1);
+                emit_sstore(asm, 0, 2);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let settlement_report = analyze_contract(&build_contract(settlement));
+    assert!(
+        settlement_report.findings.is_empty(),
+        "terminal settlement false positive: {:?}",
+        settlement_report.findings
+    );
+    let settlement_fsm = settlement_report
+        .fsm
+        .iter()
+        .find(|summary| summary.slot == "0x0")
+        .expect("settlement FSM");
+    assert_eq!(settlement_fsm.declared_states, vec![0, 1, 2]);
+
+    let irreversible = vec![
+        ("pause()", body_pause(true)),
+        ("deposit()", body_deposit(PauseGuardKind::WhenNotPaused)),
+        ("withdraw(uint256)", body_withdraw()),
+        ("balanceOf(address)", body_balance_of()),
+    ];
+    let pause_report = analyze_contract(&build_contract(irreversible));
+    let findings = pause_report.findings_of(FindingKind::IrreversibleOrUnreachableFsmState);
+    assert_eq!(findings.len(), 1, "findings: {:?}", pause_report.findings);
+    assert_eq!(findings[0].slot.as_deref(), Some("0x1"));
+    assert_eq!(findings[0].selector.as_deref(), Some(SEL_PAUSE));
+    assert_eq!(findings[0].state, Some(1));
+}
+
+#[test]
+fn inverted_and_nondominating_pause_guards_are_true_positives() {
+    let fork_selector = selector_string("forkMutator()");
+    let entries = vec![
+        ("pause()", body_pause(true)),
+        ("unpause()", body_unpause()),
+        ("deposit()", body_deposit(PauseGuardKind::WhenNotPaused)),
+        ("withdraw(uint256)", body_withdraw()),
+        ("balanceOf(address)", body_balance_of()),
+        (
+            "invertedMutator()",
+            body_fn(|asm| {
+                emit_inverted_pause_guard(asm, PAUSE_SLOT);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "postStoreMutator()",
+            body_fn(|asm| {
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                emit_when_not_paused(asm, PAUSE_SLOT);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "forkMutator()",
+            body_fn(|asm| {
+                let guarded = asm.new_label();
+                let end = asm.new_label();
+                asm.push_u8(4);
+                asm.op(0x35); // CALLDATALOAD(4)
+                asm.push_label(guarded);
+                asm.op(0x57);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                asm.jump(end);
+                asm.bind(guarded);
+                asm.op(0x5b);
+                emit_when_not_paused(asm, PAUSE_SLOT);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                asm.bind(end);
+                asm.op(0x5b);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    let mut flagged: Vec<String> = report
+        .findings_of(FindingKind::PauseGuardCoverageGap)
+        .into_iter()
+        .filter_map(|finding| finding.selector.clone())
+        .collect();
+    flagged.sort();
+    let mut expected = vec![
+        "0x2f83b80f".to_string(),
+        "0x108348a7".to_string(),
+        fork_selector,
+    ];
+    expected.sort();
+    assert_eq!(flagged, expected, "findings: {:?}", report.findings);
+}
+
+#[test]
+fn vyper_and_solidity_mapping_read_write_are_not_dead_and_interfere() {
+    let entries = vec![
+        (
+            "deposit()",
+            body_fn(|asm| {
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+            }),
+        ),
+        ("balanceOf(address)", body_balance_of()),
+        (
+            "writeMapped()",
+            body_fn(|asm| {
+                emit_mapping_write_const(asm, 4, MappingOrder::Vyper, false, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "readMapped()",
+            body_fn(|asm| {
+                emit_mapping_read(asm, 4, MappingOrder::Vyper, false);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "writeDead()",
+            body_fn(|asm| {
+                emit_mapping_write_const(asm, 5, MappingOrder::Vyper, false, 1);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    assert!(
+        report
+            .function_row("0x4148bcce")
+            .unwrap()
+            .writes
+            .contains(&"mapping:vyper:0x4".to_string())
+    );
+    assert!(
+        report
+            .function_row("0xae3ee8af")
+            .unwrap()
+            .reads
+            .contains(&"mapping:vyper:0x4".to_string())
+    );
+
+    let dead = report.findings_of(FindingKind::WriteOnlyDeadStorageSlot);
+    assert_eq!(dead.len(), 1, "dead findings: {dead:?}");
+    assert_eq!(dead[0].slot.as_deref(), Some("mapping:0x5"));
+
+    let solidity_pair = report
+        .conflicts
+        .iter()
+        .find(|pair| {
+            (pair.a == "0xd0e30db0" && pair.b == "0x70a08231")
+                || (pair.a == "0x70a08231" && pair.b == "0xd0e30db0")
+        })
+        .expect("Solidity mapping read/write conflict");
+    assert!(solidity_pair.read_write);
+    assert!(!solidity_pair.write_write);
+    assert!(
+        solidity_pair
+            .read_write_slots
+            .contains(&"mapping:0x2".to_string())
+    );
+
+    let vyper_pair = report
+        .conflicts
+        .iter()
+        .find(|pair| {
+            (pair.a == "0x4148bcce" && pair.b == "0xae3ee8af")
+                || (pair.a == "0xae3ee8af" && pair.b == "0x4148bcce")
+        })
+        .expect("Vyper mapping read/write conflict");
+    assert!(vyper_pair.read_write);
+    assert!(!vyper_pair.write_write);
+    assert!(
+        vyper_pair
+            .read_write_slots
+            .contains(&"mapping:0x4".to_string())
+    );
+
+    let index = |selector: &str| {
+        report
+            .matrix
+            .functions
+            .iter()
+            .position(|candidate| candidate == selector)
+            .unwrap()
+    };
+    assert!(report.matrix.cells[index("0x4148bcce")][index("0xae3ee8af")].read_write);
+}
+
+#[test]
+fn tstore_only_function_is_not_dead_persistent_storage() {
+    let entries = vec![
+        (
+            "writeTransient()",
+            body_fn(|asm| {
+                emit_tstore(asm, 9, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "writeSlot()",
+            body_fn(|asm| {
+                emit_sstore(asm, 0, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "readTransient()",
+            body_fn(|asm| {
+                emit_tload_pop(asm, 0);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    let dead = report.findings_of(FindingKind::WriteOnlyDeadStorageSlot);
+    assert_eq!(dead.len(), 1, "dead findings: {dead:?}");
+    assert_eq!(dead[0].slot.as_deref(), Some("0x0"));
+    assert!(report.function_row("0x3ae6e931").unwrap().writes.is_empty());
+    assert!(report.function_row("0xee412300").unwrap().reads.is_empty());
+}
+
+#[test]
+fn only_owner_admin_recovery_is_exempt_but_unprotected_mutator_is_flagged() {
+    let rescue_selector = selector_string("rescueTokens()");
+    let sweep_selector = selector_string("publicSweep()");
+    let entries = vec![
+        ("pause()", body_pause(true)),
+        ("unpause()", body_unpause()),
+        ("deposit()", body_deposit(PauseGuardKind::WhenNotPaused)),
+        ("withdraw(uint256)", body_withdraw()),
+        ("balanceOf(address)", body_balance_of()),
+        (
+            "rescueTokens()",
+            body_fn(|asm| {
+                emit_only_owner(asm, 8);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, false, 1);
+                end_stop(asm);
+            }),
+        ),
+        (
+            "publicSweep()",
+            body_fn(|asm| {
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, false, 1);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let report = analyze_contract(&build_contract(entries));
+    let gaps = report.findings_of(FindingKind::PauseGuardCoverageGap);
+    assert_eq!(gaps.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(gaps[0].selector.as_deref(), Some(sweep_selector.as_str()));
+    assert_ne!(gaps[0].selector.as_deref(), Some(rescue_selector.as_str()));
+    assert_eq!(
+        report.function_row(&rescue_selector).unwrap().mutability,
+        EffectiveMutability::Mutating
+    );
+    assert_eq!(
+        report.function_row(&sweep_selector).unwrap().mutability,
+        EffectiveMutability::Mutating
+    );
+}
+
+#[test]
+fn direct_sload_jumpi_revert_guard_polarity_is_precise() {
+    let accepted_entries = vec![
+        ("pause()", body_pause(true)),
+        ("unpause()", body_unpause()),
+        ("deposit()", body_deposit(PauseGuardKind::WhenNotPaused)),
+        ("withdraw(uint256)", body_withdraw()),
+        ("balanceOf(address)", body_balance_of()),
+        (
+            "guardCall()",
+            body_fn(|asm| {
+                let revert = asm.new_label();
+                emit_sload(asm, PAUSE_SLOT);
+                asm.push_label(revert);
+                asm.op(0x57); // SLOAD != 0 -> revert; fallthrough is whenNotPaused
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+                asm.bind(revert);
+                asm.op(0x5b);
+                asm.push0();
+                asm.push0();
+                asm.op(0xfd);
+            }),
+        ),
+    ];
+    let accepted = analyze_contract(&build_contract(accepted_entries));
+    assert!(
+        accepted
+            .findings_of(FindingKind::PauseGuardCoverageGap)
+            .is_empty(),
+        "direct SLOAD JUMPI revert guard false positive: {:?}",
+        accepted.findings
+    );
+
+    let inverted_entries = vec![
+        ("pause()", body_pause(true)),
+        ("unpause()", body_unpause()),
+        ("deposit()", body_deposit(PauseGuardKind::WhenNotPaused)),
+        ("withdraw(uint256)", body_withdraw()),
+        ("balanceOf(address)", body_balance_of()),
+        (
+            "guardCall()",
+            body_fn(|asm| {
+                let ok = asm.new_label();
+                emit_sload(asm, PAUSE_SLOT);
+                asm.push_label(ok);
+                asm.op(0x57); // SLOAD != 0 -> jump to mutation (inverted polarity)
+                asm.push0();
+                asm.push0();
+                asm.op(0xfd);
+                asm.bind(ok);
+                asm.op(0x5b);
+                emit_mapping_write_const(asm, BALANCE_BASE, MappingOrder::Solidity, true, 1);
+                end_stop(asm);
+            }),
+        ),
+    ];
+    let inverted = analyze_contract(&build_contract(inverted_entries));
+    let gaps = inverted.findings_of(FindingKind::PauseGuardCoverageGap);
+    assert_eq!(gaps.len(), 1, "findings: {:?}", inverted.findings);
+    assert_eq!(gaps[0].selector.as_deref(), Some("0x17e9a736"));
 }
