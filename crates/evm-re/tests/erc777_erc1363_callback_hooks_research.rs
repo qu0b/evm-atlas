@@ -444,8 +444,9 @@ fn is_allowlist_mapping_read(v: &Val) -> bool {
 }
 
 fn is_expected_authority_value(v: &Val) -> bool {
-    // Immutable PUSH20 address or a storage-loaded owner/token address.
-    matches!(v, Val::Address(_) | Val::SLoad(_))
+    // Immutable address (PUSH20 or a shorter leading-zero PUSH15..19 / padded
+    // PUSH32 constant) or a storage-loaded owner/token address.
+    matches!(v, Val::SLoad(_)) || v.as_address().is_some()
 }
 
 fn caller_authorization_polarity(cond: &Val) -> Option<AuthPolarity> {
@@ -512,6 +513,96 @@ fn extract_lock_checks(v: &Val, out: &mut BTreeSet<(LockKind, u64)>) {
     }
 }
 
+/// Evaluate a symbolic guard expression with one lock slot substituted by a
+/// concrete 32-byte value. Returns `None` when the expression still depends on
+/// unknown values.
+fn eval_lock_word(v: &Val, kind: LockKind, slot: u64, value: [u8; 32]) -> Option<[u8; 32]> {
+    match v {
+        Val::Const(w) => Some(*w),
+        Val::Address(a) => {
+            let mut w = [0u8; 32];
+            w[12..32].copy_from_slice(a);
+            Some(w)
+        }
+        Val::SLoad(inner) => {
+            if kind == LockKind::Storage && inner.as_u64() == Some(slot) {
+                Some(value)
+            } else {
+                None
+            }
+        }
+        Val::TLoad(inner) => {
+            if kind == LockKind::Transient && inner.as_u64() == Some(slot) {
+                Some(value)
+            } else {
+                None
+            }
+        }
+        Val::Unary(UnaryOp::IsZero, inner) => {
+            let w = eval_lock_word(inner, kind, slot, value)?;
+            Some(if word_is_zero(&w) {
+                bool_word(true)
+            } else {
+                bool_word(false)
+            })
+        }
+        Val::Unary(UnaryOp::Not, inner) => {
+            let w = eval_lock_word(inner, kind, slot, value)?;
+            Some(word_not(&w))
+        }
+        Val::Bin(op, a, b) => {
+            if *op == BinOp::And {
+                let wa = eval_lock_word(a, kind, slot, value);
+                let wb = eval_lock_word(b, kind, slot, value);
+                if wa.as_ref().is_some_and(word_is_zero) || wb.as_ref().is_some_and(word_is_zero) {
+                    return Some([0u8; 32]);
+                }
+                let wa = wa?;
+                let wb = wb?;
+                return Some(word_bit_op(&wa, &wb, BinOp::And));
+            }
+            let wa = eval_lock_word(a, kind, slot, value)?;
+            let wb = eval_lock_word(b, kind, slot, value)?;
+            let folded = fold_binop(0, *op, &Val::Const(wa), &Val::Const(wb));
+            folded.as_word()
+        }
+        _ => None,
+    }
+}
+
+fn bool_word(b: bool) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[31] = u8::from(b);
+    w
+}
+
+fn eval_lock_truth(v: &Val, kind: LockKind, slot: u64, value: [u8; 32]) -> Option<bool> {
+    eval_lock_word(v, kind, slot, value).map(|w| !word_is_zero(&w))
+}
+
+/// A real reentrancy lock guard must reject the locked value and accept the
+/// released value. Inverted guards (e.g. `require(lock != 0)` or
+/// `require(lock == lockedVal)`) fail this check.
+fn lock_guard_is_valid(
+    guard_pass: &Val,
+    kind: LockKind,
+    slot: u64,
+    acquire: [u8; 32],
+    release: [u8; 32],
+) -> bool {
+    if acquire == release {
+        return false;
+    }
+    let acquire_ok = eval_lock_truth(guard_pass, kind, slot, acquire);
+    let release_ok = eval_lock_truth(guard_pass, kind, slot, release);
+    match (acquire_ok, release_ok) {
+        (Some(true), _) | (_, Some(false)) => false,
+        (Some(false), Some(true)) => true,
+        // Undecidable combined predicates: do not introduce false positives.
+        _ => true,
+    }
+}
+
 fn block_is_revert_sink(cfg: &ControlFlowGraph, pc: usize, depth: usize) -> bool {
     let Some(blk) = cfg.blocks.get(&pc) else {
         return false;
@@ -569,6 +660,9 @@ struct ActiveLock {
     kind: LockKind,
     slot: u64,
     acquire_val: [u8; 32],
+    /// Truthiness predicate for the guard's non-reverting path, expressed over
+    /// the lock slot read. Used to validate lock polarity on release.
+    guard_pass: Val,
     token_call_pc: Option<usize>,
     post_call_sstore_pc: Option<usize>,
 }
@@ -579,8 +673,8 @@ struct PathState {
     mem: BTreeMap<u64, u8>,
     mem_sym: BTreeMap<u64, Val>,
     caller_authorized: bool,
-    checked_storage_slots: BTreeSet<u64>,
-    checked_transient_slots: BTreeSet<u64>,
+    storage_checks: BTreeMap<u64, Val>,
+    transient_checks: BTreeMap<u64, Val>,
     active_lock: Option<ActiveLock>,
     unlocked_token_call: Option<usize>,
     saw_transfer_selector: bool,
@@ -594,8 +688,8 @@ impl PathState {
             mem: BTreeMap::new(),
             mem_sym: BTreeMap::new(),
             caller_authorized: false,
-            checked_storage_slots: BTreeSet::new(),
-            checked_transient_slots: BTreeSet::new(),
+            storage_checks: BTreeMap::new(),
+            transient_checks: BTreeMap::new(),
             active_lock: None,
             unlocked_token_call: None,
             saw_transfer_selector: false,
@@ -789,18 +883,29 @@ impl<'a> FuncAnalyzer<'a> {
         let true_reverts = true_pc.is_some_and(|pc| block_is_revert_sink(self.cfg, pc, 3));
         let false_reverts = false_pc.is_some_and(|pc| block_is_revert_sink(self.cfg, pc, 3));
         if true_reverts != false_reverts {
-            let pass = if true_reverts {
-                &mut false_state
-            } else {
+            let pass_branch_true = !true_reverts;
+            let pass = if pass_branch_true {
                 &mut true_state
+            } else {
+                &mut false_state
+            };
+            // The non-reverting branch continues when this predicate is truthy.
+            let pass_expr = if pass_branch_true {
+                cond.clone()
+            } else {
+                Val::Unary(UnaryOp::IsZero, Box::new(cond.clone()))
             };
             for (kind, slot) in checks {
                 match kind {
                     LockKind::Storage => {
-                        pass.checked_storage_slots.insert(slot);
+                        pass.storage_checks
+                            .entry(slot)
+                            .or_insert_with(|| pass_expr.clone());
                     }
                     LockKind::Transient => {
-                        pass.checked_transient_slots.insert(slot);
+                        pass.transient_checks
+                            .entry(slot)
+                            .or_insert_with(|| pass_expr.clone());
                     }
                 }
             }
@@ -915,10 +1020,24 @@ impl<'a> FuncAnalyzer<'a> {
                     let key0 = state.mem_sym.get(&0).cloned();
                     let val1 = state.mem_sym.get(&0x20).cloned();
                     match (key0, val1) {
-                        (Some(key), Some(base_val)) => base_val.as_u64().map(|base| Val::Mapping {
-                            base,
-                            key: Box::new(key),
-                        }),
+                        // Solidity: keccak256(key, slot)
+                        (Some(key), Some(base_val))
+                            if matches!(key, Val::Caller) && base_val.as_u64().is_some() =>
+                        {
+                            base_val.as_u64().map(|base| Val::Mapping {
+                                base,
+                                key: Box::new(Val::Caller),
+                            })
+                        }
+                        // Vyper: keccak256(slot, key)
+                        (Some(base_val), Some(key))
+                            if matches!(key, Val::Caller) && base_val.as_u64().is_some() =>
+                        {
+                            base_val.as_u64().map(|base| Val::Mapping {
+                                base,
+                                key: Box::new(Val::Caller),
+                            })
+                        }
                         _ => None,
                     }
                 } else {
@@ -1049,45 +1168,8 @@ impl<'a> FuncAnalyzer<'a> {
     ) {
         let slot_u64 = slot.as_u64();
 
-        // Lock-slot write while lock is active: release or redundant write.
-        if let Some(lock) = state.active_lock.clone()
-            && lock.kind == kind
-            && slot_u64 == Some(lock.slot)
-        {
-            let val_word = val.as_word();
-            match val_word {
-                Some(w) if w == lock.acquire_val => {
-                    // Redundant acquisition write; not a user-state mutation.
-                }
-                _ => {
-                    state.active_lock = None;
-                }
-            }
-            return;
-        }
-
-        let is_const_nonzero = val.as_word().is_some_and(|w| !word_is_zero(&w));
-        let checked_slot = slot_u64.is_some_and(|s| match kind {
-            LockKind::Storage => state.checked_storage_slots.contains(&s),
-            LockKind::Transient => state.checked_transient_slots.contains(&s),
-        });
-
-        if let (Some(slot_num), true, true) = (slot_u64, checked_slot, is_const_nonzero) {
-            // Balanced lock acquisition candidate.
-            if let Some(call_pc) = state.unlocked_token_call {
-                self.outcome.record_reentrancy_hazard(call_pc, pc);
-            }
-            state.active_lock = Some(ActiveLock {
-                kind,
-                slot: slot_num,
-                acquire_val: val.as_word().unwrap_or([0u8; 32]),
-                token_call_pc: None,
-                post_call_sstore_pc: None,
-            });
-            return;
-        }
-
-        // User state mutation.
+        // Any storage/transient write inside an unguarded callback is a hazard,
+        // including lock bookkeeping writes.
         if self.callback_sel.is_some() && !state.caller_authorized {
             self.outcome.record_callback_hazard(
                 pc,
@@ -1098,6 +1180,76 @@ impl<'a> FuncAnalyzer<'a> {
                 },
             );
         }
+
+        // Lock-slot write while lock is active: release or redundant write.
+        if let Some(lock) = state.active_lock.clone()
+            && lock.kind == kind
+            && slot_u64 == Some(lock.slot)
+        {
+            match val.as_word() {
+                Some(w) if w == lock.acquire_val => {
+                    // Redundant acquisition write; not a user-state mutation.
+                }
+                Some(release_val) => {
+                    let valid = lock_guard_is_valid(
+                        &lock.guard_pass,
+                        lock.kind,
+                        lock.slot,
+                        lock.acquire_val,
+                        release_val,
+                    );
+                    if !valid {
+                        // Inverted/broken lock must not suppress the CEI hazard.
+                        if let Some(call_pc) = lock.token_call_pc {
+                            if let Some(sstore_pc) = lock.post_call_sstore_pc {
+                                self.outcome.record_reentrancy_hazard(call_pc, sstore_pc);
+                            } else if state.unlocked_token_call.is_none() {
+                                state.unlocked_token_call = Some(call_pc);
+                            }
+                        }
+                    }
+                    state.active_lock = None;
+                }
+                None => {
+                    // Non-constant release cannot validate lock polarity.
+                    if let Some(call_pc) = lock.token_call_pc {
+                        if let Some(sstore_pc) = lock.post_call_sstore_pc {
+                            self.outcome.record_reentrancy_hazard(call_pc, sstore_pc);
+                        } else if state.unlocked_token_call.is_none() {
+                            state.unlocked_token_call = Some(call_pc);
+                        }
+                    }
+                    state.active_lock = None;
+                }
+            }
+            return;
+        }
+
+        let acquire_word = val.as_word().filter(|w| !word_is_zero(w));
+        let checked_pass = slot_u64.and_then(|s| match kind {
+            LockKind::Storage => state.storage_checks.get(&s).cloned(),
+            LockKind::Transient => state.transient_checks.get(&s).cloned(),
+        });
+
+        if let (Some(slot_num), Some(guard_pass), Some(acquire_val)) =
+            (slot_u64, checked_pass, acquire_word)
+        {
+            // Balanced lock acquisition candidate.
+            if let Some(call_pc) = state.unlocked_token_call {
+                self.outcome.record_reentrancy_hazard(call_pc, pc);
+            }
+            state.active_lock = Some(ActiveLock {
+                kind,
+                slot: slot_num,
+                acquire_val,
+                guard_pass,
+                token_call_pc: None,
+                post_call_sstore_pc: None,
+            });
+            return;
+        }
+
+        // User state mutation.
         if let Some(call_pc) = state.unlocked_token_call {
             self.outcome.record_reentrancy_hazard(call_pc, pc);
         } else if let Some(lock) = &mut state.active_lock
@@ -1407,6 +1559,12 @@ impl Asm {
         self.code.extend_from_slice(&v);
     }
 
+    fn push_bytes(&mut self, v: &[u8]) {
+        assert!(!v.is_empty() && v.len() <= 32);
+        self.code.push(0x5f + v.len() as u8);
+        self.code.extend_from_slice(v);
+    }
+
     fn push_label(&mut self, label: &str) {
         self.code.push(0x61);
         let pos = self.code.len();
@@ -1517,6 +1675,53 @@ fn emit_mapping_allowlist_guard(asm: &mut Asm, base_slot: u8) {
     asm.op(0x57); // revert if zero
 }
 
+fn emit_mapping_allowlist_guard_vyper(asm: &mut Asm, base_slot: u8) {
+    // Vyper mapping key order: keccak256(slot, CALLER)
+    asm.push1(base_slot);
+    asm.push0();
+    asm.op(0x52); // MSTORE(0, slot)
+    asm.op(0x33); // CALLER
+    asm.push1(0x20);
+    asm.op(0x52); // MSTORE(0x20, caller)
+    asm.push1(0x40);
+    asm.push0();
+    asm.op(0x20); // KECCAK256(0, 0x40)
+    asm.op(0x54); // SLOAD
+    asm.op(0x15); // ISZERO (allowlist[caller] == 0?)
+    asm.push_label("revert");
+    asm.op(0x57);
+}
+
+fn emit_storage_lock_check_ne(asm: &mut Asm, slot: u8, locked_val: u8) {
+    // require(sload(slot) != locked_val): JUMPI reverts when sload == locked_val.
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.push1(locked_val);
+    asm.op(0x14); // EQ
+    asm.push_label("revert");
+    asm.op(0x57);
+}
+
+fn emit_storage_lock_check_eq(asm: &mut Asm, slot: u8, unlocked_val: u8) {
+    // require(sload(slot) == unlocked_val): JUMPI reverts when sload != unlocked_val.
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.push1(unlocked_val);
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.push_label("revert");
+    asm.op(0x57);
+}
+
+fn emit_storage_lock_check_inverted_zero(asm: &mut Asm, slot: u8) {
+    // Inverted lock polarity: require(sload(slot) != 0), rejecting fresh state.
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.op(0x15); // sload == 0?
+    asm.push_label("revert");
+    asm.op(0x57);
+}
+
 fn emit_magic_return_push32(asm: &mut Asm, magic: [u8; 4]) {
     let mut word = [0u8; 32];
     word[..4].copy_from_slice(&magic);
@@ -1570,11 +1775,15 @@ fn emit_token_transfer_call(asm: &mut Asm, sel: [u8; 4], token: [u8; 20]) {
 }
 
 fn emit_staticcall(asm: &mut Asm, in_size: u8) {
+    emit_staticcall_to(asm, [0x11; 20], in_size);
+}
+
+fn emit_staticcall_to(asm: &mut Asm, target: [u8; 20], in_size: u8) {
     asm.push1(0x20); // out_size
     asm.push0(); // out_off
     asm.push1(in_size); // in_size
     asm.push0(); // in_off
-    asm.push20([0x11; 20]);
+    asm.push20(target);
     asm.op(0x5a);
     asm.op(0xfa); // STATICCALL
     asm.op(0x50);
@@ -1607,6 +1816,14 @@ fn emit_transient_lock_check(asm: &mut Asm, slot: u8) {
     asm.op(0x5c); // TLOAD
     asm.op(0x15);
     asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+}
+
+fn emit_transient_lock_check_inverted_zero(asm: &mut Asm, slot: u8) {
+    asm.push1(slot);
+    asm.op(0x5c); // TLOAD
+    asm.op(0x15); // tload == 0?
     asm.push_label("revert");
     asm.op(0x57);
 }
@@ -2296,6 +2513,391 @@ fn deterministic_json_report() {
     );
     assert_eq!(value["findings"][0]["severity"], "Critical");
     assert_eq!(value["truncated"], false);
+}
+
+#[test]
+fn leading_zero_push15_to_19_caller_token_guard_is_clean() {
+    for len in 15..=19usize {
+        let mut addr = [0u8; 20];
+        addr[20 - len..].fill(0xaa);
+        let imm = vec![0xaa; len];
+        let code = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+            asm.op(0x33); // CALLER
+            asm.push_bytes(&imm);
+            asm.op(0x14); // EQ
+            asm.op(0x15); // ISZERO
+            asm.push_label("revert");
+            asm.op(0x57);
+            emit_sstore(asm, 5, 1);
+            emit_magic_return_push32(asm, SEL_ON_TRANSFER_RECEIVED);
+        });
+        let report = analyze_token_callbacks(&code);
+        assert!(
+            report.findings.is_empty(),
+            "PUSH{len}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn vyper_mapping_allowlist_on_transfer_received_is_clean() {
+    let code = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+        emit_mapping_allowlist_guard_vyper(asm, 7);
+        emit_sstore(asm, 5, 1);
+        emit_magic_return_push32(asm, SEL_ON_TRANSFER_RECEIVED);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn passive_view_only_on_transfer_received_not_critical() {
+    // Pure return-magic stub, and a read-only variant with a STATICCALL.
+    for with_staticcall in [false, true] {
+        let code = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+            if with_staticcall {
+                emit_selector_to_memory(asm, [0x70, 0xa0, 0x82, 0x31], 0); // balanceOf
+                emit_staticcall(asm, 0x24);
+            }
+            emit_magic_return_push32(asm, SEL_ON_TRANSFER_RECEIVED);
+        });
+        let report = analyze_token_callbacks(&code);
+        assert!(
+            !has_detector(&report, Detector::UnprotectedTokenCallbackReceiver),
+            "{:?}",
+            report.findings
+        );
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn cross_block_transfer_from_status_check_then_sstore_flags_reentrancy() {
+    let code = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_selector_to_memory(asm, SEL_TRANSFER_FROM, 0);
+        asm.push1(0x20); // out_size
+        asm.push0(); // out_off
+        asm.push1(0x64); // in_size
+        asm.push0(); // in_off
+        asm.push0(); // value
+        asm.push20([0x77; 20]);
+        asm.op(0x5a); // GAS
+        asm.op(0xf1); // CALL leaves status on stack
+        asm.push_label("status_check");
+        asm.op(0x56); // JUMP to next block carrying status
+        asm.jumpdest("status_check");
+        asm.op(0x15); // ISZERO(status)
+        asm.push_label("revert");
+        asm.op(0x57); // JUMPI to revert when CALL failed
+        emit_sstore(asm, 5, 1); // next block: CEI violation
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn oz_1_2_lock_release_is_clean_and_not_stale_sstore() {
+    let code = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check_ne(asm, 0, 2);
+        emit_sstore(asm, 0, 2); // acquire (OZ _ENTERED = 2)
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1); // user state inside lock
+        emit_sstore(asm, 0, 1); // release (OZ _NOT_ENTERED = 1)
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn vyper_2_3_lock_is_clean() {
+    let code = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check_eq(asm, 0, 2);
+        emit_sstore(asm, 0, 3); // acquire (Vyper locked = 3)
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 0, 2); // release (Vyper unlocked = 2)
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn inverted_storage_lock_checks_still_flag_reentrancy() {
+    // Case 1: require(lock != 0) with legacy 1/0 lock.
+    let legacy_inverted = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check_inverted_zero(asm, 0);
+        emit_sstore(asm, 0, 1);
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 0, 0);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&legacy_inverted);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+
+    // Case 2: inverted OZ-style require(lock == 2) with 2/1 values.
+    let oz_inverted = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check_eq(asm, 0, 2);
+        emit_sstore(asm, 0, 2);
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 0, 1);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&oz_inverted);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn mismatched_lock_slots_still_flag_reentrancy() {
+    // Release on a different slot than the checked/acquired lock.
+    let mismatched_release = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check(asm, 0);
+        emit_sstore(asm, 0, 1);
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 1, 0);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&mismatched_release);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+
+    // Check on slot 0 but acquire on slot 1.
+    let mismatched_acquire = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_storage_lock_check(asm, 0);
+        emit_sstore(asm, 1, 1);
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 1, 0);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&mismatched_acquire);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn inverted_transient_lock_check_still_flags_reentrancy() {
+    let code = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_transient_lock_check_inverted_zero(asm, 3);
+        emit_transient_lock_acquire(asm, 3);
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_transient_lock_release(asm, 3);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn write_only_lock_without_sload_check_still_flags_reentrancy() {
+    let code = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_sstore(asm, 0, 1); // acquire without SLOAD/TLOAD guard
+        emit_token_transfer_call(asm, SEL_TRANSFER_FROM, [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        emit_sstore(asm, 0, 0);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert_eq!(
+        detect_all(&report, Detector::Erc777TokenCallbackReentrancy),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn non_erc20_call_and_staticcall_balance_before_sstore_not_flagged() {
+    let unrelated_call = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_token_transfer_call(asm, [0xde, 0xad, 0xbe, 0xef], [0x77; 20]);
+        emit_sstore(asm, 5, 1);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&unrelated_call);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+
+    let static_balance = single_function_contract([0x11, 0x22, 0x33, 0x44], |asm| {
+        emit_selector_to_memory(asm, [0x70, 0xa0, 0x82, 0x31], 0); // balanceOf
+        emit_staticcall(asm, 0x24);
+        emit_sstore(asm, 5, 1);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&static_balance);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc1820_get_interface_implementer_staticcall_not_flagged() {
+    let sel = [0xaa, 0xbb, 0xb8, 0xca];
+    let code = single_function_contract([0xaa, 0xbb, 0xcc, 0xdd], |asm| {
+        emit_selector_to_memory(asm, sel, 0);
+        emit_staticcall_to(asm, ERC1820_REGISTRY, 0x44);
+        emit_sstore(asm, 5, 1);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert!(!has_detector(
+        &report,
+        Detector::UnprotectedErc1820RegistryHookSet
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc1820_padded_push32_registry_target_is_detected() {
+    let code = single_function_contract([0xaa, 0xbb, 0xcc, 0xdd], |asm| {
+        emit_selector_to_memory(asm, SEL_SET_INTERFACE_IMPLEMENTER, 0);
+        asm.push1(0x20); // out_size
+        asm.push0(); // out_off
+        asm.push1(0x64); // in_size
+        asm.push0(); // in_off
+        asm.push0(); // value
+        let mut word = [0u8; 32];
+        word[12..].copy_from_slice(&ERC1820_REGISTRY);
+        asm.push32(word);
+        asm.op(0x5a);
+        asm.op(0xf1);
+        asm.op(0x50);
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&code);
+    assert_eq!(
+        detect_all(&report, Detector::UnprotectedErc1820RegistryHookSet),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn right_aligned_non_shifted_magic_return_flagged() {
+    let code = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+        emit_caller_eq_push20_guard(asm, [0xaa; 20]);
+        asm.push4(SEL_ON_TRANSFER_RECEIVED);
+        asm.push0();
+        asm.op(0x52); // MSTORE(0, right-aligned 0x88a7ca5c)
+        asm.push1(4);
+        asm.push0();
+        asm.op(0xf3); // RETURN(0, 4) -> memory[0..4] is zero
+    });
+    let report = analyze_token_callbacks(&code);
+    assert_eq!(detect_all(&report, Detector::Erc1363MagicReturnMismatch), 1);
+}
+
+#[test]
+fn swapped_magic_return_flagged_for_both_erc1363_callbacks() {
+    for (entry_sel, wrong_magic) in [
+        (SEL_ON_TRANSFER_RECEIVED, SEL_ON_APPROVAL_RECEIVED),
+        (SEL_ON_APPROVAL_RECEIVED, SEL_ON_TRANSFER_RECEIVED),
+    ] {
+        let code = single_function_contract(entry_sel, |asm| {
+            emit_caller_eq_push20_guard(asm, [0xaa; 20]);
+            emit_magic_return_push32(asm, wrong_magic);
+        });
+        let report = analyze_token_callbacks(&code);
+        assert_eq!(
+            detect_all(&report, Detector::Erc1363MagicReturnMismatch),
+            1,
+            "{:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn short_return_and_bool_true_return_flagged_as_magic_mismatch() {
+    // RETURN(0, 0)
+    let short = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+        emit_caller_eq_push20_guard(asm, [0xaa; 20]);
+        asm.push1(0);
+        asm.push0();
+        asm.op(0xf3);
+    });
+    let report = analyze_token_callbacks(&short);
+    assert_eq!(detect_all(&report, Detector::Erc1363MagicReturnMismatch), 1);
+
+    // Returning bool true (1) instead of bytes4 magic.
+    let bool_return = single_function_contract(SEL_ON_APPROVAL_RECEIVED, |asm| {
+        emit_caller_eq_push20_guard(asm, [0xaa; 20]);
+        asm.push1(1);
+        asm.push0();
+        asm.op(0x52); // MSTORE(0, 1)
+        asm.push1(0x20);
+        asm.push0();
+        asm.op(0xf3);
+    });
+    let report = analyze_token_callbacks(&bool_return);
+    assert_eq!(detect_all(&report, Detector::Erc1363MagicReturnMismatch), 1);
+}
+
+#[test]
+fn cbor_and_unreachable_callback_constants_never_fp() {
+    let mut payload = Vec::new();
+    for _ in 0..4 {
+        payload.extend_from_slice(&SEL_TOKENS_RECEIVED);
+        payload.extend_from_slice(&SEL_ON_TRANSFER_RECEIVED);
+        payload.extend_from_slice(&ERC1820_REGISTRY);
+        payload.extend_from_slice(&[0x60, 0x01, 0x60, 0x02, 0x55]);
+        payload.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52]);
+        payload.extend_from_slice(&SEL_TRANSFER_FROM);
+    }
+    let cbor_code = append_cbor_metadata(vec![0x00], &payload);
+    let report = analyze_token_callbacks(&cbor_code);
+    assert!(report.raw_len > report.exec_len);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+
+    // Dead block after RETURN inside an otherwise clean callback.
+    let dead_code = single_function_contract(SEL_ON_TRANSFER_RECEIVED, |asm| {
+        emit_caller_eq_push20_guard(asm, [0xaa; 20]);
+        emit_magic_return_push32(asm, SEL_ON_TRANSFER_RECEIVED);
+        // Unreachable new block after RETURN terminator.
+        emit_sstore(asm, 5, 1);
+        asm.push4(SEL_TOKENS_RECEIVED);
+        asm.push4(SEL_ON_APPROVAL_RECEIVED);
+        asm.push32({
+            let mut w = [0u8; 32];
+            w[12..].copy_from_slice(&ERC1820_REGISTRY);
+            w
+        });
+        asm.op(0x00);
+    });
+    let report = analyze_token_callbacks(&dead_code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
 #[test]
