@@ -106,6 +106,12 @@ impl Asm {
         self.code.extend_from_slice(value);
     }
 
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        assert!(!bytes.is_empty() && bytes.len() <= 32);
+        self.op(0x5f + bytes.len() as u8); // PUSH1..PUSH32
+        self.code.extend_from_slice(bytes);
+    }
+
     fn finish(mut self) -> Vec<u8> {
         for (pos, label) in &self.fixups {
             let target = *self
@@ -147,6 +153,7 @@ enum GuardMode {
     Valid,
     Missing,
     Inverted,
+    InvertedGt,
     NonDominating,
 }
 
@@ -197,7 +204,7 @@ fn emit_owner_guard(asm: &mut Asm, mode: GuardMode, prefix: &str) {
             asm.label(&ok_label);
             asm.op(0x5b);
         }
-        GuardMode::Inverted => {
+        GuardMode::Inverted | GuardMode::InvertedGt => {
             // Owner equality jumps to REVERT, non-owner falls through -> inverted.
             let ok_label = format!("{prefix}_ok");
             let revert_label = format!("{prefix}_rev");
@@ -218,6 +225,20 @@ fn emit_owner_guard(asm: &mut Asm, mode: GuardMode, prefix: &str) {
             asm.op(0x5b);
         }
     }
+}
+
+fn emit_const_owner_guard(asm: &mut Asm, owner_immediate: &[u8], prefix: &str) {
+    let ok_label = format!("{prefix}_ok");
+    asm.push_bytes(owner_immediate);
+    asm.op(0x33); // CALLER
+    asm.op(0x14); // EQ
+    asm.push2_label(&ok_label);
+    asm.op(0x57);
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.label(&ok_label);
+    asm.op(0x5b);
 }
 
 fn emit_origin_guard(asm: &mut Asm, prefix: &str) {
@@ -294,6 +315,26 @@ fn emit_extcodesize_guard(
             asm.op(0x15);
             asm.push2_label(&ok_label);
             asm.op(0x57);
+            asm.push0();
+            asm.push0();
+            asm.op(0xfd);
+            asm.label(&ok_label);
+            asm.op(0x5b);
+        }
+        GuardMode::InvertedGt => {
+            // GT(EXTCODESIZE(addr), 0) -> REVERT (rejects real code, allows EOA).
+            let ok_label = format!("{prefix}_ok");
+            let revert_label = format!("{prefix}_rev");
+            asm.push0();
+            emit_load_cd_word(asm, cd_offset);
+            asm.op(0x3b);
+            asm.op(0x11); // GT: top=size > second=0
+            asm.push2_label(&revert_label);
+            asm.op(0x57);
+            asm.push2_label(&ok_label);
+            asm.op(0x56);
+            asm.label(&revert_label);
+            asm.op(0x5b);
             asm.push0();
             asm.push0();
             asm.op(0xfd);
@@ -388,6 +429,10 @@ enum ZeroFacetMode {
     InvertedIsZero,
     ValidEqZero,
     ValidBareTruthy,
+    ValidPackedAndIsZero,
+    ValidPackedAndBareTruthy,
+    PackedAndMissing,
+    PackedAndInvertedIsZero,
 }
 
 fn emit_fallback(asm: &mut Asm, mode: ZeroFacetMode) {
@@ -420,11 +465,24 @@ fn emit_fallback(asm: &mut Asm, mode: ZeroFacetMode) {
     asm.push1(0x40);
     asm.push0();
     asm.op(0x20); // KECCAK256(offset=0, size=0x40)
-    asm.op(0x54); // SLOAD -> facet
+    asm.op(0x54); // SLOAD -> facet (possibly packed word)
+
+    let packed = matches!(
+        mode,
+        ZeroFacetMode::ValidPackedAndIsZero
+            | ZeroFacetMode::ValidPackedAndBareTruthy
+            | ZeroFacetMode::PackedAndMissing
+            | ZeroFacetMode::PackedAndInvertedIsZero
+    );
+    if packed {
+        // LibDiamond packs facetAddress in the low 160 bits of the mapping word.
+        asm.push_bytes(&[0xffu8; 20]);
+        asm.op(0x16); // AND(word, 0xffff...ffff) -> address
+    }
 
     match mode {
-        ZeroFacetMode::Missing => {}
-        ZeroFacetMode::ValidIsZero => {
+        ZeroFacetMode::Missing | ZeroFacetMode::PackedAndMissing => {}
+        ZeroFacetMode::ValidIsZero | ZeroFacetMode::ValidPackedAndIsZero => {
             let ok_label = "fb_zero_ok";
             asm.op(0x80); // DUP1 facet
             asm.op(0x15); // ISZERO
@@ -440,7 +498,7 @@ fn emit_fallback(asm: &mut Asm, mode: ZeroFacetMode) {
             asm.label(ok_label);
             asm.op(0x5b);
         }
-        ZeroFacetMode::InvertedIsZero => {
+        ZeroFacetMode::InvertedIsZero | ZeroFacetMode::PackedAndInvertedIsZero => {
             let ok_label = "fb_inv_ok";
             asm.op(0x80);
             asm.op(0x15);
@@ -469,7 +527,7 @@ fn emit_fallback(asm: &mut Asm, mode: ZeroFacetMode) {
             asm.label(ok_label);
             asm.op(0x5b);
         }
-        ZeroFacetMode::ValidBareTruthy => {
+        ZeroFacetMode::ValidBareTruthy | ZeroFacetMode::ValidPackedAndBareTruthy => {
             let ok_label = "fb_bare_ok";
             asm.op(0x80);
             asm.push2_label(ok_label);
@@ -493,8 +551,11 @@ struct DiamondConfig {
     owner: GuardMode,
     facet_check: GuardMode,
     facet_gt_zero: bool,
+    facet_check_after_sstore: bool,
+    owner_guard_after_sstore: bool,
     init_check: GuardMode,
     init_gt_zero: bool,
+    init_guard_on_nonzero_branch: bool,
     status: StatusMode,
     include_delegatecall: bool,
     include_sstore: bool,
@@ -510,8 +571,11 @@ impl Default for DiamondConfig {
             owner: GuardMode::Valid,
             facet_check: GuardMode::Valid,
             facet_gt_zero: false,
+            facet_check_after_sstore: false,
+            owner_guard_after_sstore: false,
             init_check: GuardMode::Valid,
             init_gt_zero: false,
+            init_guard_on_nonzero_branch: false,
             status: StatusMode::Valid,
             include_delegatecall: true,
             include_sstore: true,
@@ -544,18 +608,34 @@ fn build_diamond(cfg: &DiamondConfig) -> Vec<u8> {
 
     asm.label("diamondCut");
     asm.op(0x5b);
-    emit_owner_guard(&mut asm, cfg.owner, "dc_owner");
-    emit_extcodesize_guard(
-        &mut asm,
-        0x80,
-        cfg.facet_check,
-        "dc_facet",
-        cfg.facet_gt_zero,
-    );
+    if !cfg.owner_guard_after_sstore {
+        emit_owner_guard(&mut asm, cfg.owner, "dc_owner");
+    }
+    if !cfg.facet_check_after_sstore {
+        emit_extcodesize_guard(
+            &mut asm,
+            0x80,
+            cfg.facet_check,
+            "dc_facet",
+            cfg.facet_gt_zero,
+        );
+    }
     if cfg.include_sstore {
         emit_load_cd_word(&mut asm, 0x80);
         asm.push1(0x01);
         asm.op(0x55); // SSTORE
+    }
+    if cfg.owner_guard_after_sstore {
+        emit_owner_guard(&mut asm, cfg.owner, "dc_owner");
+    }
+    if cfg.facet_check_after_sstore {
+        emit_extcodesize_guard(
+            &mut asm,
+            0x80,
+            cfg.facet_check,
+            "dc_facet",
+            cfg.facet_gt_zero,
+        );
     }
     if cfg.emit_event {
         asm.push32(&keccak256(DIAMOND_CUT_EVENT_SIGNATURE.as_bytes()));
@@ -564,6 +644,13 @@ fn build_diamond(cfg: &DiamondConfig) -> Vec<u8> {
         asm.op(0xa1); // LOG1
     }
     if cfg.include_delegatecall {
+        if cfg.init_guard_on_nonzero_branch {
+            // if (_init == address(0)) skip the optional init DELEGATECALL entirely.
+            emit_load_cd_word(&mut asm, 0x24);
+            asm.op(0x15); // ISZERO(_init)
+            asm.push2_label("dc_init_skip");
+            asm.op(0x57);
+        }
         emit_extcodesize_guard(&mut asm, 0x24, cfg.init_check, "dc_init", cfg.init_gt_zero);
         asm.push0();
         asm.push0();
@@ -573,6 +660,10 @@ fn build_diamond(cfg: &DiamondConfig) -> Vec<u8> {
         asm.op(0x5a); // GAS
         asm.op(0xf4); // DELEGATECALL
         emit_delegatecall_status_check(&mut asm, cfg.status, "dc_status");
+        if cfg.init_guard_on_nonzero_branch {
+            asm.label("dc_init_skip");
+            asm.op(0x5b);
+        }
     }
     asm.op(0x00); // STOP
 
@@ -691,6 +782,14 @@ fn as_u64(e: &Expr) -> Option<u64> {
 
 fn is_zero_const(e: &Expr) -> bool {
     matches!(e, Expr::Const(b) if b.iter().all(|&x| x == 0))
+}
+
+/// Non-zero 160-bit address literal (PUSH15..PUSH20 and similar) usable as an immutable owner.
+fn is_valid_owner_const(e: &Expr) -> bool {
+    let Expr::Const(b) = e else {
+        return false;
+    };
+    b[..12].iter().all(|&x| x == 0) && b[12..].iter().any(|&x| x != 0)
 }
 
 fn mk_bin(
@@ -877,9 +976,13 @@ fn extcodesize_kind(addr: &Expr) -> GuardKind {
 
 fn eq_args_kind(a: &Expr, b: &Expr) -> Option<(GuardKind, bool)> {
     // Returns (kind, equality_true_satisfies_guard).
-    if (contains_caller(a) && contains_sload(b) && !contains_origin(a) && !contains_origin(b))
-        || (contains_caller(b) && contains_sload(a) && !contains_origin(a) && !contains_origin(b))
-    {
+    let caller_owner_like = |caller_side: &Expr, owner_side: &Expr| {
+        contains_caller(caller_side)
+            && (contains_sload(owner_side) || is_valid_owner_const(owner_side))
+            && !contains_origin(caller_side)
+            && !contains_origin(owner_side)
+    };
+    if caller_owner_like(a, b) || caller_owner_like(b, a) {
         return Some((GuardKind::Owner, true));
     }
     if let Expr::ExtCodeSize(addr) = a
@@ -929,13 +1032,16 @@ fn classify_guard(expr: &Expr) -> Option<(GuardKind, bool)> {
             {
                 return Some((extcodesize_kind(addr), true));
             }
+            if is_zero_const(a) && is_facet_lookup(b) {
+                return Some((GuardKind::FacetNonZero, true));
+            }
             None
         }
         Expr::ExtCodeSize(addr) => Some((extcodesize_kind(addr), true)),
-        Expr::Sload(slot) if matches!(slot.as_ref(), Expr::KeccakSig) => {
-            Some((GuardKind::FacetNonZero, true))
-        }
         Expr::DelegateCallOk(pc) => Some((GuardKind::DelegateCallStatus(*pc), true)),
+        // Bare-truthy / ISZERO checks over a selector-indexed SLOAD, including the
+        // packed `AND(SLOAD(keccak(...)), 0xffff...ffff)` facet-address mask used by LibDiamond.
+        expr if is_facet_lookup(expr) => Some((GuardKind::FacetNonZero, true)),
         _ => None,
     }
 }
@@ -1514,16 +1620,50 @@ struct DiamondAuditReport {
     findings: Vec<Finding>,
 }
 
-fn selector_present(insns: &[Instruction], selector: [u8; 4]) -> bool {
-    insns
-        .iter()
-        .any(|i| i.opcode.byte == 0x63 && i.imm_as_selector4() == Some(selector))
+const MAX_REACHABLE_BLOCKS: usize = 32_768;
+
+fn reachable_instruction_pcs(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    dispatch: &DispatchAnalysis,
+) -> BTreeSet<usize> {
+    let mut reachable_blocks = cfg.reachable_from(0, MAX_REACHABLE_BLOCKS);
+    for f in &dispatch.functions {
+        reachable_blocks.extend(cfg.reachable_from(f.entry_pc, MAX_REACHABLE_BLOCKS));
+    }
+    for &pc in &dispatch.dispatcher_blocks {
+        reachable_blocks.extend(cfg.reachable_from(pc, MAX_REACHABLE_BLOCKS));
+    }
+    let mut pcs = BTreeSet::new();
+    for block_pc in reachable_blocks {
+        let Some(blk) = cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        for idx in blk.insn_start..blk.insn_end {
+            if let Some(insn) = insns.get(idx) {
+                pcs.insert(insn.pc);
+            }
+        }
+    }
+    pcs
 }
 
-fn word32_present(insns: &[Instruction], word: &[u8; 32]) -> bool {
+fn selector_present(
+    insns: &[Instruction],
+    reachable_pcs: &BTreeSet<usize>,
+    selector: [u8; 4],
+) -> bool {
+    insns.iter().any(|i| {
+        reachable_pcs.contains(&i.pc)
+            && i.opcode.byte == 0x63
+            && i.imm_as_selector4() == Some(selector)
+    })
+}
+
+fn word32_present(insns: &[Instruction], reachable_pcs: &BTreeSet<usize>, word: &[u8; 32]) -> bool {
     insns
         .iter()
-        .any(|i| i.opcode.byte == 0x7f && i.imm_word32_eq(word))
+        .any(|i| reachable_pcs.contains(&i.pc) && i.opcode.byte == 0x7f && i.imm_word32_eq(word))
 }
 
 trait ImmWord32Eq {
@@ -1541,12 +1681,15 @@ fn audit_diamond(raw: &[u8]) -> DiamondAuditReport {
     let insns = evm_re::disasm::disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
     let dispatch: DispatchAnalysis = analyze_dispatch_and_events(&insns, &cfg);
+    let reachable_pcs = reachable_instruction_pcs(&insns, &cfg, &dispatch);
 
-    let diamond_cut_selector_present = selector_present(&insns, SELECTOR_DIAMOND_CUT);
-    let facets = selector_present(&insns, SELECTOR_FACETS);
-    let facet_function_selectors = selector_present(&insns, SELECTOR_FACET_FUNCTION_SELECTORS);
-    let facet_addresses = selector_present(&insns, SELECTOR_FACET_ADDRESSES);
-    let facet_address = selector_present(&insns, SELECTOR_FACET_ADDRESS);
+    let diamond_cut_selector_present =
+        selector_present(&insns, &reachable_pcs, SELECTOR_DIAMOND_CUT);
+    let facets = selector_present(&insns, &reachable_pcs, SELECTOR_FACETS);
+    let facet_function_selectors =
+        selector_present(&insns, &reachable_pcs, SELECTOR_FACET_FUNCTION_SELECTORS);
+    let facet_addresses = selector_present(&insns, &reachable_pcs, SELECTOR_FACET_ADDRESSES);
+    let facet_address = selector_present(&insns, &reachable_pcs, SELECTOR_FACET_ADDRESS);
     let coverage_count = [
         facets,
         facet_function_selectors,
@@ -1561,9 +1704,10 @@ fn audit_diamond(raw: &[u8]) -> DiamondAuditReport {
     let diamond_cut_event_present = dispatch
         .events
         .iter()
-        .any(|e| e.topic0 == hex32(&event_topic))
-        || word32_present(&insns, &event_topic);
-    let libdiamond_storage_slot_referenced = word32_present(&insns, &diamond_storage_slot());
+        .any(|e| reachable_pcs.contains(&e.pc) && e.topic0 == hex32(&event_topic))
+        || word32_present(&insns, &reachable_pcs, &event_topic);
+    let libdiamond_storage_slot_referenced =
+        word32_present(&insns, &reachable_pcs, &diamond_storage_slot());
 
     let is_diamond =
         diamond_cut_selector_present || coverage_count > 0 || libdiamond_storage_slot_referenced;
@@ -2309,4 +2453,287 @@ fn adversarial_24kib_latency_bounded() {
         raw.len()
     );
     assert_no_findings(&report);
+}
+
+#[test]
+fn eip1967_proxy_fallback_is_not_flagged_as_missing_zero_facet() {
+    let mut eip1967_impl_slot = [0u8; 32];
+    eip1967_impl_slot.copy_from_slice(
+        &hex::decode("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc").unwrap(),
+    );
+    for masked in [false, true] {
+        let mut asm = Asm::new();
+        // Standard EIP-1967 proxy fallback: SLOAD(implSlot) -> DELEGATECALL, no selector lookup.
+        asm.push0();
+        asm.push0();
+        asm.push0();
+        asm.push0();
+        asm.push32(&eip1967_impl_slot);
+        asm.op(0x54); // SLOAD implementation
+        if masked {
+            asm.push_bytes(&[0xffu8; 20]);
+            asm.op(0x16); // AND(address mask)
+        }
+        asm.op(0x5a); // GAS
+        asm.op(0xf4); // DELEGATECALL
+        asm.op(0x50); // POP ok
+        asm.op(0x00); // STOP
+        let raw = asm.finish();
+        let report = audit_diamond(&raw);
+        assert_no_findings(&report);
+        assert!(!report.is_diamond);
+    }
+}
+
+#[test]
+fn packed_and_masked_fallback_zero_check_is_accepted() {
+    for mode in [
+        ZeroFacetMode::ValidPackedAndIsZero,
+        ZeroFacetMode::ValidPackedAndBareTruthy,
+    ] {
+        let code = build_diamond(&DiamondConfig {
+            fallback_zero: mode,
+            ..DiamondConfig::default()
+        });
+        let report = audit_diamond(&code);
+        assert_no_findings(&report);
+    }
+}
+
+#[test]
+fn packed_and_masked_fallback_missing_or_inverted_zero_check_still_flags() {
+    for mode in [
+        ZeroFacetMode::PackedAndMissing,
+        ZeroFacetMode::PackedAndInvertedIsZero,
+    ] {
+        let code = build_diamond(&DiamondConfig {
+            fallback_zero: mode,
+            ..DiamondConfig::default()
+        });
+        let report = audit_diamond(&code);
+        assert!(
+            finding_ids(&report).contains(&"DiamondFallbackMissingZeroFacetRevert"),
+            "mode {mode:?} should still flag: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn diamond_cut_init_zero_early_exit_clears() {
+    let code = build_diamond(&DiamondConfig {
+        init_guard_on_nonzero_branch: true,
+        ..DiamondConfig::default()
+    });
+    let report = audit_diamond(&code);
+    assert_no_findings(&report);
+}
+
+#[test]
+fn diamond_cut_init_zero_early_exit_still_flags_missing_init_or_status() {
+    for (cfg, expected_guard) in [
+        (
+            DiamondConfig {
+                init_guard_on_nonzero_branch: true,
+                init_check: GuardMode::Missing,
+                ..DiamondConfig::default()
+            },
+            "extcodesize_init_check",
+        ),
+        (
+            DiamondConfig {
+                init_guard_on_nonzero_branch: true,
+                status: StatusMode::Missing,
+                ..DiamondConfig::default()
+            },
+            "delegatecall_status_check",
+        ),
+    ] {
+        let report = audit_diamond(&build_diamond(&cfg));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.id == "ArbitraryDiamondInitDelegatecall")
+            .unwrap_or_else(|| panic!("expected init finding for {expected_guard}"));
+        assert!(
+            finding.missing_guards.iter().any(|g| g == expected_guard),
+            "missing_guards={:?} expected {expected_guard}",
+            finding.missing_guards
+        );
+    }
+}
+
+#[test]
+fn inverted_gt_init_extcodesize_check_is_rejected() {
+    let code = build_diamond(&DiamondConfig {
+        init_check: GuardMode::InvertedGt,
+        ..DiamondConfig::default()
+    });
+    let report = audit_diamond(&code);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.id == "ArbitraryDiamondInitDelegatecall")
+        .expect("init delegatecall finding");
+    assert!(
+        finding
+            .missing_guards
+            .iter()
+            .any(|g| g == "extcodesize_init_check")
+    );
+}
+
+#[test]
+fn inverted_gt_facet_extcodesize_check_is_rejected() {
+    let code = build_diamond(&DiamondConfig {
+        facet_check: GuardMode::InvertedGt,
+        ..DiamondConfig::default()
+    });
+    let report = audit_diamond(&code);
+    assert!(finding_ids(&report).contains(&"MissingFacetCodeExistenceCheck"));
+}
+
+#[test]
+fn facet_code_check_after_sstore_is_rejected() {
+    let code = build_diamond(&DiamondConfig {
+        facet_check_after_sstore: true,
+        ..DiamondConfig::default()
+    });
+    let report = audit_diamond(&code);
+    let ids = finding_ids(&report);
+    assert!(ids.contains(&"MissingFacetCodeExistenceCheck"));
+    assert!(!ids.contains(&"UnprotectedDiamondCutUpgrade"));
+}
+
+#[test]
+fn owner_guard_after_sstore_is_rejected() {
+    let code = build_diamond(&DiamondConfig {
+        owner_guard_after_sstore: true,
+        ..DiamondConfig::default()
+    });
+    let report = audit_diamond(&code);
+    assert!(finding_ids(&report).contains(&"UnprotectedDiamondCutUpgrade"));
+}
+
+#[test]
+fn push15_to_push20_constant_owner_guards_are_accepted() {
+    for len in 15usize..=20 {
+        let mut owner_addr = [0u8; 20];
+        for (i, b) in owner_addr[20 - len..].iter_mut().enumerate() {
+            *b = 0x11 + ((i + len) as u8);
+        }
+        let mut asm = Asm::new();
+        let entries = vec![(SELECTOR_DIAMOND_CUT, "diamondCut")];
+        emit_dispatcher(&mut asm, &entries, "fallback");
+        asm.label("diamondCut");
+        asm.op(0x5b);
+        emit_const_owner_guard(&mut asm, &owner_addr[20 - len..], "const_owner");
+        emit_extcodesize_guard(&mut asm, 0x80, GuardMode::Valid, "const_facet", false);
+        emit_load_cd_word(&mut asm, 0x80);
+        asm.push1(0x01);
+        asm.op(0x55);
+        asm.push0();
+        asm.push0();
+        asm.op(0xfd);
+        emit_fallback(&mut asm, ZeroFacetMode::ValidIsZero);
+        let raw = asm.finish();
+        let report = audit_diamond(&raw);
+        assert!(report.diamond_cut_selector_present);
+        assert!(
+            !finding_ids(&report).contains(&"UnprotectedDiamondCutUpgrade"),
+            "PUSH{len} owner guard should be accepted: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn diamond_cut_granular_tri_condition_guards() {
+    for (cfg, expected_guard) in [
+        (
+            DiamondConfig {
+                init_check: GuardMode::Missing,
+                ..DiamondConfig::default()
+            },
+            "extcodesize_init_check",
+        ),
+        (
+            DiamondConfig {
+                status: StatusMode::Missing,
+                ..DiamondConfig::default()
+            },
+            "delegatecall_status_check",
+        ),
+    ] {
+        let report = audit_diamond(&build_diamond(&cfg));
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.id == "ArbitraryDiamondInitDelegatecall")
+            .unwrap_or_else(|| panic!("expected init finding for {expected_guard}"));
+        assert_eq!(finding.missing_guards, vec![expected_guard.to_string()]);
+    }
+}
+
+#[test]
+fn cbor_metadata_anti_spoof_loupe_topic_and_slot() {
+    let exec = build_plain_erc20();
+    let mut fake = Vec::new();
+    for selector in [
+        SELECTOR_DIAMOND_CUT,
+        SELECTOR_FACETS,
+        SELECTOR_FACET_FUNCTION_SELECTORS,
+        SELECTOR_FACET_ADDRESSES,
+        SELECTOR_FACET_ADDRESS,
+    ] {
+        fake.push(0x63); // PUSH4
+        fake.extend_from_slice(&selector);
+    }
+    fake.push(0x7f);
+    fake.extend_from_slice(&keccak256(DIAMOND_CUT_EVENT_SIGNATURE.as_bytes()));
+    fake.push(0x7f);
+    fake.extend_from_slice(&diamond_storage_slot());
+    while fake.len() < 128 {
+        fake.push(0x00);
+    }
+    let raw = wrap_with_cbor_metadata(&exec, &fake);
+    assert!(raw.len() > exec.len());
+    let report = audit_diamond(&raw);
+    assert_no_findings(&report);
+    assert!(!report.is_diamond);
+    assert_eq!(report.loupe.coverage, "0/4");
+    assert_eq!(report.loupe.coverage_count, 0);
+    assert!(!report.diamond_cut_selector_present);
+    assert!(!report.diamond_cut_event_present);
+    assert!(!report.libdiamond_storage_slot_referenced);
+}
+
+#[test]
+fn unreachable_data_bytes_do_not_spoof_loupe_topic_or_slot() {
+    let mut raw = build_plain_erc20();
+    for selector in [
+        SELECTOR_DIAMOND_CUT,
+        SELECTOR_FACETS,
+        SELECTOR_FACET_FUNCTION_SELECTORS,
+        SELECTOR_FACET_ADDRESSES,
+        SELECTOR_FACET_ADDRESS,
+    ] {
+        raw.push(0x63); // PUSH4 selector in unreachable code after terminal REVERT.
+        raw.extend_from_slice(&selector);
+        raw.push(0x50); // POP
+    }
+    raw.push(0x7f);
+    raw.extend_from_slice(&keccak256(DIAMOND_CUT_EVENT_SIGNATURE.as_bytes()));
+    raw.push(0x7f);
+    raw.extend_from_slice(&diamond_storage_slot());
+    raw.push(0xa1); // unreachable LOG1
+    raw.push(0x00);
+    let report = audit_diamond(&raw);
+    assert_no_findings(&report);
+    assert!(!report.is_diamond);
+    assert_eq!(report.loupe.coverage, "0/4");
+    assert_eq!(report.loupe.coverage_count, 0);
+    assert!(!report.diamond_cut_selector_present);
+    assert!(!report.diamond_cut_event_present);
+    assert!(!report.libdiamond_storage_slot_referenced);
 }
