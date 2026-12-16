@@ -168,7 +168,9 @@ struct Expr {
     time_derived: bool,
     calldata_arg4: bool,
     calldata_any: bool,
+    calldata_offset: Option<u128>,
     is_sload: bool,
+    sload_fp: Option<String>,
     is_transfer_selector: bool,
     mapping_base: Option<u128>,
     keyed_by_caller: bool,
@@ -199,7 +201,7 @@ impl Expr {
     }
 
     fn staking_like(&self) -> bool {
-        self.is_sload || self.is_const_addr
+        (self.is_sload && !self.role_mapping) || self.is_const_addr
     }
 }
 
@@ -256,12 +258,31 @@ fn fold_const(opcode: u8, a: Option<u128>, b: Option<u128>) -> Option<u128> {
     Some(value)
 }
 
+fn structured_guard_pred(a: &Expr, b: &Expr) -> Option<Pred> {
+    let caller_auth = (a.is_caller && b.authority_like()) || (b.is_caller && a.authority_like());
+    let caller_origin = (a.is_caller && b.is_origin) || (b.is_caller && a.is_origin);
+    let origin_auth = (a.is_origin && b.authority_like()) || (b.is_origin && a.authority_like());
+    let token_guard =
+        (a.calldata_arg4 && b.staking_like()) || (b.calldata_arg4 && a.staking_like());
+    if caller_auth {
+        Some(Pred::CallerEqAuthority { valid: true })
+    } else if caller_origin || origin_auth {
+        Some(Pred::OriginAuth)
+    } else if token_guard {
+        Some(Pred::TokenEqStaking)
+    } else {
+        None
+    }
+}
+
 fn binary_expr(opcode: u8, a: Expr, b: Expr) -> Expr {
     let mut out = Expr {
         const_val: fold_const(opcode, a.const_val, b.const_val),
         time_derived: a.time_derived || b.time_derived,
         calldata_any: a.calldata_any || b.calldata_any,
         calldata_arg4: a.calldata_arg4 || b.calldata_arg4,
+        calldata_offset: a.calldata_offset.or(b.calldata_offset),
+        sload_fp: a.sload_fp.clone().or_else(|| b.sload_fp.clone()),
         reward_tainted: a.reward_tainted || b.reward_tainted,
         is_transfer_selector: a.is_transfer_selector || b.is_transfer_selector,
         scale_ge_1e12: a.scale_ge_1e12 || b.scale_ge_1e12,
@@ -271,6 +292,14 @@ fn binary_expr(opcode: u8, a: Expr, b: Expr) -> Expr {
         let squared = |v: Option<u128>| v.is_some_and(|n| n >= 1_000_000_000_000);
         if squared(a.const_val) || squared(b.const_val) {
             out.scale_ge_1e12 = true;
+        }
+    }
+    if matches!(opcode, 0x03 | 0x18) {
+        // SUB/XOR are zero iff the operands are equal, so truthiness is the inverted
+        // equality predicate.  This catches compiler-emitted equality guards that avoid EQ.
+        if let Some(pred) = structured_guard_pred(&a, &b) {
+            out.pred = Some(pred);
+            out.negated = true;
         }
     }
     out
@@ -285,22 +314,14 @@ fn equality_expr(a: Expr, b: Expr) -> Expr {
         time_derived: a.time_derived || b.time_derived,
         calldata_any: a.calldata_any || b.calldata_any,
         calldata_arg4: a.calldata_arg4 || b.calldata_arg4,
+        calldata_offset: a.calldata_offset.or(b.calldata_offset),
+        sload_fp: a.sload_fp.clone().or_else(|| b.sload_fp.clone()),
         reward_tainted: a.reward_tainted || b.reward_tainted,
         ..Expr::default()
     };
 
-    let caller_auth = (a.is_caller && b.authority_like()) || (b.is_caller && a.authority_like());
-    let caller_origin = (a.is_caller && b.is_origin) || (b.is_caller && a.is_origin);
-    let origin_auth = (a.is_origin && b.authority_like()) || (b.is_origin && a.authority_like());
-    let token_guard =
-        (a.calldata_arg4 && b.staking_like()) || (b.calldata_arg4 && a.staking_like());
-
-    if caller_auth {
-        out.pred = Some(Pred::CallerEqAuthority { valid: true });
-    } else if caller_origin || origin_auth {
-        out.pred = Some(Pred::OriginAuth);
-    } else if token_guard {
-        out.pred = Some(Pred::TokenEqStaking);
+    if let Some(pred) = structured_guard_pred(&a, &b) {
+        out.pred = Some(pred);
     } else if a.role_mapping || b.role_mapping {
         out.pred = Some(Pred::CallerRoleMapping);
     } else if (a.is_sload && b.const_val == Some(0)) || (b.is_sload && a.const_val == Some(0)) {
@@ -315,6 +336,8 @@ fn is_zero_expr(a: Expr) -> Expr {
         time_derived: a.time_derived,
         calldata_any: a.calldata_any,
         calldata_arg4: a.calldata_arg4,
+        calldata_offset: a.calldata_offset,
+        sload_fp: a.sload_fp.clone(),
         reward_tainted: a.reward_tainted,
         ..Expr::default()
     };
@@ -338,6 +361,7 @@ struct GuardDecision {
     block: usize,
     pred: Pred,
     pred_true: bool,
+    sload_fp: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +371,14 @@ struct SStoreEvent {
     value_calldata: bool,
     value_sload: bool,
     value_const: Option<u128>,
+    value_time_derived: bool,
+    slot_fp: String,
+}
+
+#[derive(Clone, Debug)]
+struct TStoreEvent {
+    pc: usize,
+    reward_write: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -354,12 +386,15 @@ struct DivEvent {
     pc: usize,
     dividend_scale: bool,
     divisor_sload: bool,
+    divisor_fp: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct CallEvent {
     pc: usize,
     to_token_arg: bool,
+    to_calldata: bool,
+    to_calldata_offset: Option<u128>,
     has_transfer_selector: bool,
 }
 
@@ -367,6 +402,7 @@ struct CallEvent {
 enum TraceEvent {
     Guard(GuardDecision),
     SStore(SStoreEvent),
+    TStore(TStoreEvent),
     Div(DivEvent),
     Call(CallEvent),
 }
@@ -650,6 +686,7 @@ fn execute_paths(
                                 block: guard_block,
                                 pred,
                                 pred_true,
+                                sload_fp: cond.sload_fp.clone(),
                             }));
                         }
                         taken.pc = target_pc;
@@ -664,6 +701,7 @@ fn execute_paths(
                                 block: guard_block,
                                 pred,
                                 pred_true,
+                                sload_fp: cond.sload_fp.clone(),
                             }));
                         }
                         fallthrough.pc = next_pc;
@@ -719,6 +757,7 @@ fn execute_paths(
                             pc: insn.pc,
                             dividend_scale,
                             divisor_sload,
+                            divisor_fp: b.sload_fp.clone(),
                         }));
                     }
                     let result = binary_expr(opcode, a, b);
@@ -749,10 +788,15 @@ fn execute_paths(
                             }
                             cursor += 32;
                         }
-                        let has_caller = words.iter().any(|word| word.is_caller);
+                        let has_caller = words
+                            .iter()
+                            .any(|word| word.is_caller || word.keyed_by_caller);
                         if has_caller {
                             result.keyed_by_caller = true;
-                            result.mapping_base = words.iter().find_map(|word| word.const_val);
+                            result.mapping_base = words
+                                .iter()
+                                .find_map(|word| word.const_val)
+                                .or_else(|| words.iter().find_map(|word| word.mapping_base));
                         }
                     }
                     state.stack.push(result);
@@ -772,9 +816,11 @@ fn execute_paths(
                 }
                 0x35 => {
                     let offset = pop_expr(&mut state.stack);
+                    let arg_offset = offset.const_val;
                     state.stack.push(Expr {
                         calldata_any: true,
-                        calldata_arg4: offset.const_val == Some(4),
+                        calldata_arg4: arg_offset == Some(4),
+                        calldata_offset: arg_offset,
                         ..Expr::default()
                     });
                 }
@@ -804,12 +850,16 @@ fn execute_paths(
                     let fp = slot_fingerprint(&key);
                     let mut result = Expr {
                         is_sload: true,
+                        sload_fp: Some(fp.clone()),
                         reward_tainted: key.reward_tainted || state.tainted_slots.contains(&fp),
+                        pred: Some(Pred::StorageEqZero),
+                        negated: true,
                         ..Expr::default()
                     };
                     if key.keyed_by_caller {
                         result.role_mapping = true;
                         result.pred = Some(Pred::CallerRoleMapping);
+                        result.negated = false;
                     }
                     state.stack.push(result);
                 }
@@ -819,7 +869,7 @@ fn execute_paths(
                     let reward_write = value.time_derived || value.reward_tainted;
                     let fp = slot_fingerprint(&key);
                     if reward_write {
-                        state.tainted_slots.insert(fp);
+                        state.tainted_slots.insert(fp.clone());
                     }
                     let event = SStoreEvent {
                         pc: insn.pc,
@@ -827,8 +877,19 @@ fn execute_paths(
                         value_calldata: value.calldata_any,
                         value_sload: value.is_sload,
                         value_const: value.const_val,
+                        value_time_derived: value.time_derived,
+                        slot_fp: fp,
                     };
                     state.trace.push(TraceEvent::SStore(event));
+                }
+                0x5d => {
+                    let _key = pop_expr(&mut state.stack);
+                    let value = pop_expr(&mut state.stack);
+                    let reward_write = value.time_derived || value.reward_tainted;
+                    state.trace.push(TraceEvent::TStore(TStoreEvent {
+                        pc: insn.pc,
+                        reward_write,
+                    }));
                 }
                 0xf1 => {
                     let _gas = pop_expr(&mut state.stack);
@@ -847,6 +908,8 @@ fn execute_paths(
                     state.trace.push(TraceEvent::Call(CallEvent {
                         pc: insn.pc,
                         to_token_arg: to.calldata_arg4,
+                        to_calldata: to.calldata_any,
+                        to_calldata_offset: to.calldata_offset,
                         has_transfer_selector: has_selector,
                     }));
                     state.stack.push(Expr::default());
@@ -945,10 +1008,52 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
             });
         };
 
+        if matches!(
+            name.as_str(),
+            "stake"
+                | "withdraw"
+                | "deposit"
+                | "exit"
+                | "getReward"
+                | "rewardPerToken"
+                | "updatePool"
+        ) {
+            for trace in &traces {
+                let has_persistent_reward_write = trace
+                    .iter()
+                    .any(|event| matches!(event, TraceEvent::SStore(store) if store.reward_write));
+                if !has_persistent_reward_write {
+                    for event in trace {
+                        if let TraceEvent::TStore(tstore) = event
+                            && tstore.reward_write
+                        {
+                            add_finding(
+                                "MissingRewardAccrualBeforeBalanceMutation",
+                                "Critical",
+                                tstore.pc,
+                                "transient_only_accrual_checkpoint",
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if matches!(name.as_str(), "stake" | "withdraw" | "deposit" | "exit") {
             for trace in &traces {
+                let has_persistent_reward_write = trace
+                    .iter()
+                    .any(|event| matches!(event, TraceEvent::SStore(store) if store.reward_write));
+                let has_tstore_only_reward = !has_persistent_reward_write
+                    && trace.iter().any(
+                        |event| matches!(event, TraceEvent::TStore(tstore) if tstore.reward_write),
+                    );
+                if has_tstore_only_reward {
+                    continue;
+                }
                 let mut accrued = false;
-                for event in trace {
+                for (idx, event) in trace.iter().enumerate() {
                     if let TraceEvent::SStore(store) = event {
                         if store.reward_write {
                             accrued = true;
@@ -957,7 +1062,25 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
                         let is_lock_write = store.value_const.is_some_and(|v| v == 1 || v == 2)
                             && !store.value_calldata
                             && !store.value_sload;
-                        if !is_lock_write && !accrued {
+                        if is_lock_write {
+                            continue;
+                        }
+                        if !accrued {
+                            add_finding(
+                                "MissingRewardAccrualBeforeBalanceMutation",
+                                "Critical",
+                                store.pc,
+                                "balance_mutated_before_reward_accrual",
+                            );
+                            break;
+                        }
+                        let has_later_accrual = trace[idx + 1..].iter().any(|later| {
+                            matches!(
+                                later,
+                                TraceEvent::SStore(s) if s.reward_write && s.value_time_derived
+                            )
+                        });
+                        if has_later_accrual {
                             add_finding(
                                 "MissingRewardAccrualBeforeBalanceMutation",
                                 "Critical",
@@ -971,12 +1094,43 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
             }
         }
 
-        if matches!(name.as_str(), "rewardPerToken" | "updatePool") {
+        if matches!(
+            name.as_str(),
+            "rewardPerToken" | "earned" | "updatePool" | "stake"
+        ) {
             let is_mutating = traces.iter().any(|trace| {
                 trace
                     .iter()
                     .any(|event| matches!(event, TraceEvent::SStore(_)))
             });
+            let supply_fps: BTreeSet<String> = traces
+                .iter()
+                .flat_map(|trace| trace.iter())
+                .filter_map(|event| match event {
+                    TraceEvent::Div(div) if div.divisor_sload => div.divisor_fp.clone(),
+                    _ => None,
+                })
+                .collect();
+            let checkpoint_slots: BTreeSet<String> = traces
+                .iter()
+                .filter(|trace| {
+                    !trace.iter().any(|event| {
+                        matches!(
+                            event,
+                            TraceEvent::Guard(guard)
+                                if guard.pred == Pred::StorageEqZero && guard.pred_true
+                        )
+                    })
+                })
+                .flat_map(|trace| trace.iter())
+                .filter_map(|event| match event {
+                    TraceEvent::SStore(store) if store.value_time_derived => {
+                        Some(store.slot_fp.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mutating_context = is_mutating || matches!(name.as_str(), "updatePool" | "stake");
             for trace in &traces {
                 for (idx, event) in trace.iter().enumerate() {
                     if let TraceEvent::Div(div) = event
@@ -989,6 +1143,11 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
                                 && guard.pred == Pred::StorageEqZero
                                 && guard_dominates(guard, div.pc, &block_of_pc, &doms)
                             {
+                                if let (Some(gfp), Some(dfp)) = (&guard.sload_fp, &div.divisor_fp)
+                                    && gfp != dfp
+                                {
+                                    continue;
+                                }
                                 if guard.pred_true {
                                     zero_branch_reaches_div = true;
                                 } else {
@@ -1020,15 +1179,27 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
                     }
                 }
 
-                if name == "updatePool" || is_mutating {
+                if mutating_context {
                     for (idx, event) in trace.iter().enumerate() {
                         if let TraceEvent::Guard(guard) = event
                             && guard.pred == Pred::StorageEqZero
                             && guard.pred_true
                         {
-                            let has_checkpoint = trace[idx + 1..]
-                                .iter()
-                                .any(|later| matches!(later, TraceEvent::SStore(_)));
+                            if let Some(gfp) = &guard.sload_fp
+                                && !supply_fps.is_empty()
+                                && !supply_fps.contains(gfp)
+                            {
+                                continue;
+                            }
+                            let has_checkpoint = trace[idx + 1..].iter().any(|later| {
+                                matches!(
+                                    later,
+                                    TraceEvent::SStore(store)
+                                        if store.value_time_derived
+                                            && (checkpoint_slots.is_empty()
+                                                || checkpoint_slots.contains(&store.slot_fp))
+                                )
+                            });
                             if !has_checkpoint {
                                 add_finding(
                                     "ZeroSupplyDivOrFirstStakerRewardTheft",
@@ -1052,6 +1223,12 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
                     let TraceEvent::SStore(store) = event else {
                         continue;
                     };
+                    let is_lock_write = store.value_const.is_some_and(|v| v == 1 || v == 2)
+                        && !store.value_calldata
+                        && !store.value_sload;
+                    if is_lock_write {
+                        continue;
+                    }
                     let mut protected = false;
                     let mut prior_inverted = false;
                     let mut prior_origin = false;
@@ -1110,7 +1287,22 @@ fn analyze_contract(raw: &[u8], label: &str) -> ContractReport {
                     let TraceEvent::Call(call) = event else {
                         continue;
                     };
-                    if !(call.to_token_arg && call.has_transfer_selector) {
+                    if !call.has_transfer_selector {
+                        continue;
+                    }
+                    if !call.to_token_arg {
+                        if call.to_calldata
+                            && call.to_calldata_offset.is_some()
+                            && call.to_calldata_offset != Some(4)
+                        {
+                            add_finding(
+                                "RecoverErc20StakingTokenRugpull",
+                                "High",
+                                call.pc,
+                                "wrong_token_arg_offset",
+                            );
+                            break;
+                        }
                         continue;
                     }
                     let mut protected = false;
@@ -1178,6 +1370,7 @@ const SUB: u8 = 0x03;
 const DIV: u8 = 0x04;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
+const XOR: u8 = 0x18;
 const SHL: u8 = 0x1b;
 const KECCAK256: u8 = 0x20;
 const ORIGIN: u8 = 0x32;
@@ -1190,6 +1383,7 @@ const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMPI: u8 = 0x57;
+const TSTORE: u8 = 0x5d;
 const DUP1: u8 = 0x80;
 const SWAP1: u8 = 0x90;
 const RETURN: u8 = 0xf3;
@@ -1514,6 +1708,110 @@ fn emit_recover_transfer_call(asm: &mut Asm) {
     asm.op(CALLDATALOAD); // caller-supplied token address
     asm.push2(0xffff); // gas
     asm.op(CALL);
+}
+
+fn emit_recover_transfer_call_to_offset(asm: &mut Asm, to_offset: u8) {
+    asm.push4(0xa905_9cbb);
+    asm.push1(0xe0);
+    asm.op(SHL);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x44);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(to_offset);
+    asm.op(CALLDATALOAD);
+    asm.push2(0xffff);
+    asm.op(CALL);
+}
+
+fn emit_mapping_key_vyper(asm: &mut Asm, base: u8) {
+    // key on stack -> keccak256(base || key) Vyper mapping slot order.
+    asm.push1(0x20);
+    asm.op(MSTORE);
+    asm.push1(base);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x40);
+    asm.push1(0x00);
+    asm.op(KECCAK256);
+}
+
+fn emit_mapping_key_nested(asm: &mut Asm, inner_base: u8, outer_base: u8) {
+    // key on stack -> keccak256(keccak256(key || inner_base) || outer_base).
+    emit_mapping_key(asm, inner_base);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(outer_base);
+    asm.push1(0x20);
+    asm.op(MSTORE);
+    asm.push1(0x40);
+    asm.push1(0x00);
+    asm.op(KECCAK256);
+}
+
+fn emit_balance_increase_vyper(asm: &mut Asm, base: u8, amount_offset: u8) {
+    asm.op(CALLER);
+    emit_mapping_key_vyper(asm, base);
+    asm.op(DUP1);
+    asm.op(SLOAD);
+    asm.push1(amount_offset);
+    asm.op(CALLDATALOAD);
+    asm.op(ADD);
+    asm.op(SWAP1);
+    asm.op(SSTORE);
+}
+
+fn emit_balance_decrease_vyper(asm: &mut Asm, base: u8, amount_offset: u8) {
+    asm.op(CALLER);
+    emit_mapping_key_vyper(asm, base);
+    asm.op(DUP1);
+    asm.op(SLOAD);
+    asm.push1(amount_offset);
+    asm.op(CALLDATALOAD);
+    asm.op(SWAP1);
+    asm.op(SUB);
+    asm.op(SWAP1);
+    asm.op(SSTORE);
+}
+
+fn emit_masterchef_user_debt_vyper(asm: &mut Asm) {
+    asm.op(CALLER);
+    emit_mapping_key_vyper(asm, BASE_USER_AMOUNT);
+    asm.op(SLOAD);
+    emit_sload_slot(asm, SLOT_ACC_REWARD_PER_SHARE);
+    asm.op(MUL);
+    asm.push_u128(SCALE_1E12);
+    asm.op(SWAP1);
+    asm.op(DIV);
+    asm.op(CALLER);
+    emit_mapping_key_vyper(asm, BASE_USER_REWARD_DEBT);
+    asm.op(SSTORE);
+}
+
+fn emit_store_tstore_slot(asm: &mut Asm, slot: u8) {
+    asm.push1(slot);
+    asm.op(TSTORE);
+}
+
+fn emit_token_not_staking_xor_require(asm: &mut Asm, fail_label: &str) {
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    emit_sload_slot(asm, SLOT_STAKING_TOKEN);
+    asm.op(XOR);
+    asm.op(ISZERO);
+    asm.jumpi(fail_label);
+}
+
+fn emit_token_not_staking_sub_immutable_require(asm: &mut Asm, fail_label: &str) {
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    asm.push_slice(&[0x33; 15]);
+    asm.op(SUB);
+    asm.op(ISZERO);
+    asm.jumpi(fail_label);
 }
 
 fn emit_notify_stores(asm: &mut Asm) {
@@ -1882,6 +2180,334 @@ fn body_rescue_clean(asm: &mut Asm) {
     emit_recover_transfer_call(asm);
     asm.op(STOP);
     asm.label("rescue_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+// --- Additional red-team regression bodies --------------------------------
+
+fn body_withdraw_balance_then_masterchef_accrual(asm: &mut Asm) {
+    emit_balance_decrease(asm, BASE_USER_AMOUNT, 0x24);
+    emit_supply_decrease(asm, 0x24);
+    emit_masterchef_accrual_and_debt(asm);
+}
+
+fn body_partial_checkpoint_then_balance_then_accrual(asm: &mut Asm) {
+    asm.op(TIMESTAMP);
+    emit_store_slot(asm, SLOT_LAST_UPDATE);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    asm.op(TIMESTAMP);
+    emit_store_slot(asm, SLOT_REWARD_PER_TOKEN);
+}
+
+fn body_stake_tstore_only_accrual(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_LAST_UPDATE);
+    asm.op(TIMESTAMP);
+    asm.op(SUB);
+    asm.push_u128(SCALE_1E18);
+    asm.op(MUL);
+    emit_sload_slot(asm, SLOT_REWARD_PER_TOKEN);
+    asm.op(ADD);
+    emit_store_tstore_slot(asm, SLOT_REWARD_PER_TOKEN);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    emit_supply_increase(asm, 0x04);
+}
+
+fn body_get_reward_tstore_only(asm: &mut Asm) {
+    asm.op(TIMESTAMP);
+    emit_store_tstore_slot(asm, SLOT_LAST_UPDATE);
+}
+
+fn body_deposit_masterchef_vyper_clean(asm: &mut Asm) {
+    emit_masterchef_accrual(asm);
+    emit_balance_increase_vyper(asm, BASE_USER_AMOUNT, 0x24);
+    emit_supply_increase(asm, 0x24);
+    emit_masterchef_user_debt_vyper(asm);
+}
+
+fn body_withdraw_masterchef_vyper_clean(asm: &mut Asm) {
+    emit_masterchef_accrual(asm);
+    emit_balance_decrease_vyper(asm, BASE_USER_AMOUNT, 0x24);
+    emit_supply_decrease(asm, 0x24);
+    emit_masterchef_user_debt_vyper(asm);
+}
+
+fn body_stake_clean_with_zero_checkpoint(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.op(ISZERO);
+    asm.jumpi("stake_zero_ckpt");
+    emit_update_reward(asm);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    emit_supply_increase(asm, 0x04);
+    asm.op(STOP);
+    asm.label("stake_zero_ckpt");
+    asm.op(TIMESTAMP);
+    emit_store_slot(asm, SLOT_LAST_UPDATE);
+    asm.op(STOP);
+}
+
+fn body_reward_per_token_inverted_zero_guard(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.op(ISZERO);
+    asm.jumpi("rpt_inv_div");
+    emit_reward_stored_return(asm);
+    asm.label("rpt_inv_div");
+    emit_reward_per_token_compute(asm, SCALE_1E18);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(RETURN);
+}
+
+fn body_reward_per_token_wrong_slot_guard(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_LAST_UPDATE);
+    asm.op(ISZERO);
+    asm.jumpi("rpt_wrong_slot_skip");
+    emit_reward_per_token_compute(asm, SCALE_1E18);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(RETURN);
+    asm.label("rpt_wrong_slot_skip");
+    emit_reward_stored_return(asm);
+}
+
+fn body_stake_skip_checkpoint_zero_supply(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.op(ISZERO);
+    asm.jumpi("stake_zero_skip");
+    emit_update_reward(asm);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    emit_supply_increase(asm, 0x04);
+    asm.op(STOP);
+    asm.label("stake_zero_skip");
+    asm.op(STOP);
+}
+
+fn body_stake_unguarded_masterchef_accrual(asm: &mut Asm) {
+    emit_masterchef_accrual_and_debt(asm);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    emit_supply_increase(asm, 0x04);
+}
+
+fn body_updatepool_zero_writes_unrelated_timestamp(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.op(ISZERO);
+    asm.jumpi("up_zero_wrong_slot");
+    emit_masterchef_accrual(asm);
+    asm.op(STOP);
+    asm.label("up_zero_wrong_slot");
+    asm.op(TIMESTAMP);
+    emit_store_slot(asm, SLOT_TOTAL_ALLOC);
+    asm.op(STOP);
+}
+
+fn body_reward_per_token_direct_nonzero_jump(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.jumpi("rpt_direct_nonzero");
+    emit_reward_stored_return(asm);
+    asm.label("rpt_direct_nonzero");
+    emit_reward_per_token_compute(asm, SCALE_1E18);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(RETURN);
+}
+
+fn body_stake_skip_checkpoint_direct_jump(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.jumpi("stake_direct_body");
+    asm.op(STOP);
+    asm.label("stake_direct_body");
+    emit_update_reward(asm);
+    emit_balance_increase(asm, BASE_BALANCES, 0x04);
+    emit_supply_increase(asm, 0x04);
+    asm.op(STOP);
+}
+
+fn body_earned_guarded_div_view(asm: &mut Asm) {
+    emit_sload_slot(asm, SLOT_TOTAL_SUPPLY);
+    asm.op(ISZERO);
+    asm.jumpi("earned_zero");
+    emit_reward_per_token_compute(asm, SCALE_1E18);
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(RETURN);
+    asm.label("earned_zero");
+    asm.push1(0x00);
+    asm.op(MSTORE);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(RETURN);
+}
+
+fn body_notify_push20_leading_zero(asm: &mut Asm) {
+    asm.op(CALLER);
+    asm.push_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+        0x22, 0x22, 0x22, 0x22, 0x22,
+    ]);
+    asm.op(EQ);
+    asm.op(ISZERO);
+    asm.jumpi("notify_push20_fail");
+    emit_notify_stores(asm);
+    asm.op(STOP);
+    asm.label("notify_push20_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_notify_rewards_distribution_storage(asm: &mut Asm) {
+    asm.op(CALLER);
+    emit_sload_slot(asm, SLOT_ADMIN);
+    asm.op(EQ);
+    asm.op(ISZERO);
+    asm.jumpi("notify_rewards_dist_fail");
+    emit_notify_stores(asm);
+    asm.op(STOP);
+    asm.label("notify_rewards_dist_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_notify_role_mapping_vyper(asm: &mut Asm) {
+    asm.op(CALLER);
+    emit_mapping_key_vyper(asm, SLOT_ROLES_BASE);
+    asm.op(SLOAD);
+    asm.op(ISZERO);
+    asm.jumpi("notify_vyper_role_fail");
+    emit_notify_stores(asm);
+    asm.op(STOP);
+    asm.label("notify_vyper_role_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_notify_role_mapping_nested(asm: &mut Asm) {
+    asm.op(CALLER);
+    emit_mapping_key_nested(asm, SLOT_ROLES_BASE, SLOT_ADMIN);
+    asm.op(SLOAD);
+    asm.op(ISZERO);
+    asm.jumpi("notify_nested_role_fail");
+    emit_notify_stores(asm);
+    asm.op(STOP);
+    asm.label("notify_nested_role_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_setreward_origin(asm: &mut Asm) {
+    asm.op(ORIGIN);
+    asm.push20();
+    asm.op(EQ);
+    asm.op(ISZERO);
+    asm.jumpi("setreward_origin_fail");
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    emit_store_slot(asm, SLOT_REWARD_RATE);
+    asm.op(STOP);
+    asm.label("setreward_origin_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_add_post_sstore(asm: &mut Asm) {
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    emit_store_slot(asm, SLOT_TOTAL_ALLOC);
+    emit_push20_auth_require(asm, "add_post_fail");
+    asm.op(STOP);
+    asm.label("add_post_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_xor_guard_clean(asm: &mut Asm) {
+    emit_token_not_staking_xor_require(asm, "recover_xor_fail");
+    emit_recover_transfer_call(asm);
+    asm.op(STOP);
+    asm.label("recover_xor_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_sub_immutable_clean(asm: &mut Asm) {
+    emit_token_not_staking_sub_immutable_require(asm, "recover_sub_fail");
+    emit_recover_transfer_call(asm);
+    asm.op(STOP);
+    asm.label("recover_sub_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_eq_push20_immutable_clean(asm: &mut Asm) {
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    asm.push_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x33, 0x33, 0x33, 0x33, 0x33,
+    ]);
+    asm.op(EQ);
+    asm.op(ISZERO);
+    asm.op(ISZERO);
+    asm.jumpi("recover_push20_fail");
+    emit_recover_transfer_call(asm);
+    asm.op(STOP);
+    asm.label("recover_push20_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_wrong_guard_arg_offset(asm: &mut Asm) {
+    asm.push1(0x24);
+    asm.op(CALLDATALOAD);
+    emit_sload_slot(asm, SLOT_STAKING_TOKEN);
+    asm.op(EQ);
+    asm.op(ISZERO);
+    asm.op(ISZERO);
+    asm.jumpi("recover_wrong_guard_fail");
+    emit_recover_transfer_call(asm);
+    asm.op(STOP);
+    asm.label("recover_wrong_guard_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_wrong_call_arg_offset(asm: &mut Asm) {
+    emit_token_not_staking_require(asm, "recover_wrong_call_fail");
+    emit_recover_transfer_call_to_offset(asm, 0x24);
+    asm.op(STOP);
+    asm.label("recover_wrong_call_fail");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(REVERT);
+}
+
+fn body_recover_inverted_xor_guard(asm: &mut Asm) {
+    asm.push1(0x04);
+    asm.op(CALLDATALOAD);
+    emit_sload_slot(asm, SLOT_STAKING_TOKEN);
+    asm.op(XOR);
+    asm.jumpi("recover_xor_inv_fail");
+    emit_recover_transfer_call(asm);
+    asm.op(STOP);
+    asm.label("recover_xor_inv_fail");
     asm.push1(0x00);
     asm.push1(0x00);
     asm.op(REVERT);
@@ -2833,4 +3459,374 @@ fn empty_bytecode_is_clean_and_deterministic() {
     let report = analyze(&[]);
     assert!(report.functions.is_empty());
     assert_clean(&report);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression suite (adversarial ordering, polarity, slots, offsets).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detects_masterchef_post_mutation_accrual_on_withdraw() {
+    let code = single_contract(
+        selector_u32("withdraw(uint256)"),
+        "withdraw",
+        body_withdraw_balance_then_masterchef_accrual,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "MissingRewardAccrualBeforeBalanceMutation",
+        "balance_mutated_before_reward_accrual",
+    );
+}
+
+#[test]
+fn detects_partial_checkpoint_before_balance_with_accrual_after() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_partial_checkpoint_then_balance_then_accrual,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "MissingRewardAccrualBeforeBalanceMutation",
+        "balance_mutated_before_reward_accrual",
+    );
+}
+
+#[test]
+fn detects_exit_skips_accrual_while_stake_and_withdraw_update() {
+    let code = build_contract(&[
+        (selector_u32("stake(uint256)"), "stake", body_stake_clean),
+        (
+            selector_u32("withdraw(uint256)"),
+            "withdraw",
+            body_withdraw_clean,
+        ),
+        (selector_u32("exit()"), "exit", body_exit_missing_accrual),
+    ]);
+    let report = analyze(&code);
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.detector == "MissingRewardAccrualBeforeBalanceMutation")
+        .collect();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].function, "exit");
+}
+
+#[test]
+fn detects_tstore_only_accrual_checkpoint_on_stake() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_stake_tstore_only_accrual,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "MissingRewardAccrualBeforeBalanceMutation",
+        "transient_only_accrual_checkpoint",
+    );
+}
+
+#[test]
+fn detects_tstore_only_accrual_checkpoint_on_get_reward() {
+    let code = single_contract(
+        selector_u32("getReward()"),
+        "getReward",
+        body_get_reward_tstore_only,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "MissingRewardAccrualBeforeBalanceMutation",
+        "transient_only_accrual_checkpoint",
+    );
+}
+
+#[test]
+fn clean_masterchef_vyper_mapping_order_with_post_balance_debt() {
+    let code = build_contract(&[
+        (
+            selector_u32("deposit(uint256,uint256)"),
+            "deposit",
+            body_deposit_masterchef_vyper_clean,
+        ),
+        (
+            selector_u32("withdraw(uint256)"),
+            "withdraw",
+            body_withdraw_masterchef_vyper_clean,
+        ),
+    ]);
+    let report = analyze(&code);
+    assert_eq!(report.functions.len(), 2);
+    assert_clean(&report);
+}
+
+#[test]
+fn clean_stake_zero_supply_guard_writes_checkpoint() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_stake_clean_with_zero_checkpoint,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn detects_inverted_zero_supply_polarity_reaches_div() {
+    let code = single_contract(
+        selector_u32("rewardPerToken()"),
+        "rewardPerToken",
+        body_reward_per_token_inverted_zero_guard,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "zero_supply_branch_reaches_div",
+    );
+}
+
+#[test]
+fn detects_zero_guard_on_wrong_storage_slot_does_not_protect_div() {
+    let code = single_contract(
+        selector_u32("rewardPerToken()"),
+        "rewardPerToken",
+        body_reward_per_token_wrong_slot_guard,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "div_without_zero_supply_guard",
+    );
+}
+
+#[test]
+fn detects_stake_skips_checkpoint_on_zero_supply() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_stake_skip_checkpoint_zero_supply,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "zero_supply_checkpoint_skipped",
+    );
+}
+
+#[test]
+fn detects_updatepool_zero_branch_writes_non_checkpoint_store() {
+    let code = single_contract(
+        selector_u32("updatePool(uint256)"),
+        "updatePool",
+        body_updatepool_zero_writes_unrelated_timestamp,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "zero_supply_checkpoint_skipped",
+    );
+}
+
+#[test]
+fn detects_stake_unguarded_masterchef_div() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_stake_unguarded_masterchef_accrual,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "div_without_zero_supply_guard",
+    );
+}
+
+#[test]
+fn clean_earned_view_with_zero_guard_and_scale() {
+    let code = single_contract(
+        selector_u32("earned(address)"),
+        "earned",
+        body_earned_guarded_div_view,
+    );
+    let report = analyze(&code);
+    assert_clean(&report);
+}
+
+#[test]
+fn detects_origin_auth_on_set_reward_rate() {
+    let code = single_contract(
+        selector_u32("setRewardRate(uint256)"),
+        "setRewardRate",
+        body_setreward_origin,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "UnauthenticatedRewardRateOrAllocPointInflation",
+        "origin_auth_rejected",
+    );
+}
+
+#[test]
+fn detects_post_sstore_auth_check_on_add_pool() {
+    let code = single_contract(
+        selector_u32("add(uint256,address,bool)"),
+        "add",
+        body_add_post_sstore,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "UnauthenticatedRewardRateOrAllocPointInflation",
+        "auth_check_after_sstore",
+    );
+}
+
+#[test]
+fn clean_vyper_mapping_order_role_mapping_notify() {
+    let code = single_contract(
+        selector_u32("notifyRewardAmount(uint256)"),
+        "notifyRewardAmount",
+        body_notify_role_mapping_vyper,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_nested_role_mapping_notify() {
+    let code = single_contract(
+        selector_u32("notifyRewardAmount(uint256)"),
+        "notifyRewardAmount",
+        body_notify_role_mapping_nested,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_only_rewards_distribution_storage_notify() {
+    let code = single_contract(
+        selector_u32("notifyRewardAmount(uint256)"),
+        "notifyRewardAmount",
+        body_notify_rewards_distribution_storage,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_leading_zero_push20_authority_notify() {
+    let code = single_contract(
+        selector_u32("notifyRewardAmount(uint256)"),
+        "notifyRewardAmount",
+        body_notify_push20_leading_zero,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_recover_xor_guard_against_staking_slot() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_xor_guard_clean,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_recover_sub_guard_against_immutable_push15() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_sub_immutable_clean,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn clean_recover_eq_guard_against_leading_zero_push20_immutable() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_eq_push20_immutable_clean,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn detects_recover_wrong_guard_arg_offset_0x24() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_wrong_guard_arg_offset,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "RecoverErc20StakingTokenRugpull",
+        "missing_token_guard",
+    );
+}
+
+#[test]
+fn detects_recover_wrong_call_arg_offset_0x24() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_wrong_call_arg_offset,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "RecoverErc20StakingTokenRugpull",
+        "wrong_token_arg_offset",
+    );
+}
+
+#[test]
+fn detects_recover_inverted_xor_guard_polarity() {
+    let code = single_contract(
+        selector_u32("recoverERC20(address,uint256)"),
+        "recoverERC20",
+        body_recover_inverted_xor_guard,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "RecoverErc20StakingTokenRugpull",
+        "inverted_token_guard_polarity",
+    );
+}
+
+#[test]
+fn clean_reward_per_token_direct_nonzero_jump_guard() {
+    let code = single_contract(
+        selector_u32("rewardPerToken()"),
+        "rewardPerToken",
+        body_reward_per_token_direct_nonzero_jump,
+    );
+    assert_clean(&analyze(&code));
+}
+
+#[test]
+fn detects_direct_nonzero_jump_skipping_zero_supply_checkpoint_on_stake() {
+    let code = single_contract(
+        selector_u32("stake(uint256)"),
+        "stake",
+        body_stake_skip_checkpoint_direct_jump,
+    );
+    let report = analyze(&code);
+    assert_finding(
+        &report,
+        "ZeroSupplyDivOrFirstStakerRewardTheft",
+        "zero_supply_checkpoint_skipped",
+    );
 }
