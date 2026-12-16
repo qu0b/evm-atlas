@@ -15,7 +15,7 @@ use evm_re::ir::StorageAccessKind;
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{ContractAnalysis, analyze_bytecode};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -51,19 +51,23 @@ pub enum RegressionKind {
     NewDelegatecall,
     NewEip1967SlotWrite,
     NewSelfdestruct,
+    PayabilityEscalation,
     RemovedSelector,
+    TxOriginDowngrade,
 }
 
 impl RegressionKind {
     fn severity(self) -> Severity {
         match self {
-            Self::AccessControlRegression | Self::NewDelegatecall | Self::NewSelfdestruct => {
-                Severity::Critical
-            }
+            Self::AccessControlRegression
+            | Self::NewDelegatecall
+            | Self::NewEip1967SlotWrite
+            | Self::NewSelfdestruct
+            | Self::TxOriginDowngrade => Severity::Critical,
             Self::MutabilityEscalation
             | Self::NewCreate
             | Self::NewCreate2
-            | Self::NewEip1967SlotWrite
+            | Self::PayabilityEscalation
             | Self::RemovedSelector => Severity::Elevated,
         }
     }
@@ -337,12 +341,17 @@ fn regression_kind_for_sink(sink: DangerousSink) -> RegressionKind {
     }
 }
 
-fn mutability_rank(m: Mutability) -> u8 {
-    match m {
-        Mutability::Pure => 0,
-        Mutability::View => 1,
-        Mutability::Nonpayable => 2,
-        Mutability::Payable => 3,
+fn mutability_escalation_kind(from: Mutability, to: Mutability) -> Option<RegressionKind> {
+    use Mutability::{Nonpayable, Payable, Pure, View};
+    match (from, to) {
+        // Pure -> view only adds read capability; it is informational, not a security regression.
+        (Pure, View) => None,
+        (Pure | View, Nonpayable) => Some(RegressionKind::MutabilityEscalation),
+        (Nonpayable, Payable) => Some(RegressionKind::PayabilityEscalation),
+        // View/pure -> payable is still reported as a mutability escalation (also payable adds
+        // value acceptance). Both are elevated, never critical.
+        (Pure | View, Payable) => Some(RegressionKind::MutabilityEscalation),
+        _ => None,
     }
 }
 
@@ -386,27 +395,49 @@ pub fn diff_runtime_bytecodes(v1: &[u8], v2: &[u8]) -> UpgradeDiffReport {
         let tokens2 = normalized_tokens(&insns2, &cfg2, &blocks2);
         let (similarity, similarity_score_bps) = compare_tokens(&tokens1, &tokens2);
 
-        let guarded1 = has_caller_guard(&insns1, &cfg1, &blocks1);
-        let guarded2 = has_caller_guard(&insns2, &cfg2, &blocks2);
-        let access_control_regression = guarded1 && !guarded2;
+        let guard1 = analyze_access_guard(&insns1, &cfg1, f1.entry_pc, &blocks1);
+        let guard2 = analyze_access_guard(&insns2, &cfg2, f2.entry_pc, &blocks2);
+        let guarded1 = guard1.has_valid_caller;
+        let guarded2 = guard2.has_valid_caller;
+        let guard_moved_after_state =
+            guarded1 && guarded2 && guard1.protected_state && !guard2.protected_state;
+        let access_control_regression = (guarded1 && !guarded2) || guard_moved_after_state;
 
-        let mutability_escalated = mutability_rank(f2.mutability) > mutability_rank(f1.mutability);
+        let mutability_escalation = mutability_escalation_kind(f1.mutability, f2.mutability);
+        let mutability_escalated = mutability_escalation.is_some();
 
         let sinks1 = detect_sinks(&insns1, &cfg1, &blocks1);
         let sinks2 = detect_sinks(&insns2, &cfg2, &blocks2);
         let new_sinks: Vec<DangerousSink> = sinks2.difference(&sinks1).copied().collect();
 
         if access_control_regression {
+            let detail = if guard_moved_after_state {
+                "CALLER guard in v2 executes after a state-modifying operation".to_string()
+            } else if guard2.has_origin && !guard2.has_inverted_caller {
+                "CALLER guard in v1 was downgraded to tx.origin in v2".to_string()
+            } else if guard2.has_inverted_caller {
+                "CALLER guard polarity was inverted in v2".to_string()
+            } else {
+                "CALLER guard present in v1 is missing in v2".to_string()
+            };
             let kind = RegressionKind::AccessControlRegression;
             regressions.push(Regression {
                 kind,
                 severity: kind.severity(),
                 selector: Some(selector.clone()),
-                detail: "CALLER guard present in v1 is missing in v2".to_string(),
+                detail,
             });
+            if guarded1 && !guarded2 && guard2.has_origin {
+                let kind = RegressionKind::TxOriginDowngrade;
+                regressions.push(Regression {
+                    kind,
+                    severity: kind.severity(),
+                    selector: Some(selector.clone()),
+                    detail: "valid CALLER guard was replaced by a tx.origin guard".to_string(),
+                });
+            }
         }
-        if mutability_escalated {
-            let kind = RegressionKind::MutabilityEscalation;
+        if let Some(kind) = mutability_escalation {
             regressions.push(Regression {
                 kind,
                 severity: kind.severity(),
@@ -456,11 +487,13 @@ pub fn diff_runtime_bytecodes(v1: &[u8], v2: &[u8]) -> UpgradeDiffReport {
     }
 
     // Contract-wide fallback catches newly introduced sinks outside recovered selector bodies
-    // (fallback/receive paths or malformed dispatchers).
-    let all_blocks1: BTreeSet<usize> = cfg1.blocks.keys().copied().collect();
-    let all_blocks2: BTreeSet<usize> = cfg2.blocks.keys().copied().collect();
-    let global_sinks1 = detect_sinks(&insns1, &cfg1, &all_blocks1);
-    let global_sinks2 = detect_sinks(&insns2, &cfg2, &all_blocks2);
+    // (fallback/receive paths or malformed dispatchers). Only statically reachable executable
+    // blocks from PC 0 are considered; bytes after STOP/RETURN/REVERT (data sections, trailers)
+    // are deliberately excluded so embedded 0xf4/0xff data never creates a false sink.
+    let entry_blocks1 = reachable_blocks(&insns1, &cfg1, 0);
+    let entry_blocks2 = reachable_blocks(&insns2, &cfg2, 0);
+    let global_sinks1 = detect_sinks(&insns1, &cfg1, &entry_blocks1);
+    let global_sinks2 = detect_sinks(&insns2, &cfg2, &entry_blocks2);
     for sink in global_sinks2.difference(&global_sinks1) {
         let kind = regression_kind_for_sink(*sink);
         if !regressions.iter().any(|r| r.kind == kind) {
@@ -473,11 +506,48 @@ pub fn diff_runtime_bytecodes(v1: &[u8], v2: &[u8]) -> UpgradeDiffReport {
         }
     }
 
+    let events = diff_events(&a1, &a2);
+    let storage = diff_storage(&a1, &a2);
+
+    // A newly added (or newly writable) EIP-1967 reserved storage slot is a critical takeover
+    // signal even when the stack simulation could not associate it with a selector body.
+    let mut suspicious_slots: Vec<(String, &'static str)> = Vec::new();
+    for slot in &storage.added {
+        if matches!(
+            slot.access,
+            StorageAccessKind::Write | StorageAccessKind::ReadWrite
+        ) && let Some(sink) = eip1967_sink_for_slot_hex(&slot.slot)
+        {
+            suspicious_slots.push((slot.slot.clone(), sink_label(sink)));
+        }
+    }
+    for change in &storage.changed_access {
+        if matches!(
+            change.access_v2,
+            StorageAccessKind::Write | StorageAccessKind::ReadWrite
+        ) && let Some(sink) = eip1967_sink_for_slot_hex(&change.slot)
+        {
+            suspicious_slots.push((change.slot.clone(), sink_label(sink)));
+        }
+    }
+    for (slot, label) in suspicious_slots {
+        if !regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::NewEip1967SlotWrite)
+        {
+            let kind = RegressionKind::NewEip1967SlotWrite;
+            regressions.push(Regression {
+                kind,
+                severity: kind.severity(),
+                selector: None,
+                detail: format!("newly added/touched storage slot {slot} collides with {label}"),
+            });
+        }
+    }
+
     regressions.sort();
     regressions.dedup();
 
-    let events = diff_events(&a1, &a2);
-    let storage = diff_storage(&a1, &a2);
     let executable_equal = v1[..a1.exec_len] == v2[..a2.exec_len];
     let metadata = diff_metadata(&a1, &a2, executable_equal);
 
@@ -600,27 +670,173 @@ fn compare_tokens(a: &[String], b: &[String]) -> (Similarity, u16) {
     (similarity, score)
 }
 
-fn has_caller_guard(
+#[derive(Debug, Default, Clone, Copy)]
+struct AccessGuardAnalysis {
+    has_valid_caller: bool,
+    has_inverted_caller: bool,
+    has_origin: bool,
+    protected_state: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardVerdict {
+    ValidCaller,
+    InvertedCaller,
+    ValidOrigin,
+    InvertedOrigin,
+}
+
+fn analyze_access_guard(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
+    entry_pc: usize,
     blocks: &BTreeSet<usize>,
-) -> bool {
+) -> AccessGuardAnalysis {
+    let mut result = AccessGuardAnalysis::default();
+    let mut guard_blocks = BTreeSet::new();
     for &pc in blocks {
+        if let Some(verdict) = classify_guard_block(insns, cfg, pc) {
+            match verdict {
+                GuardVerdict::ValidCaller => {
+                    result.has_valid_caller = true;
+                    guard_blocks.insert(pc);
+                }
+                GuardVerdict::InvertedCaller => result.has_inverted_caller = true,
+                GuardVerdict::ValidOrigin | GuardVerdict::InvertedOrigin => {
+                    result.has_origin = true;
+                }
+            }
+        }
+    }
+    if result.has_valid_caller {
+        result.protected_state =
+            guard_dominates_state_writes(insns, cfg, entry_pc, blocks, &guard_blocks);
+    }
+    result
+}
+
+fn classify_guard_block(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    pc: usize,
+) -> Option<GuardVerdict> {
+    let blk = cfg.blocks.get(&pc)?;
+    let slice = &insns[blk.insn_start..blk.insn_end];
+    if slice.last().is_none_or(|i| i.opcode.byte != 0x57) {
+        return None;
+    }
+    let is_caller = slice.iter().any(|i| i.opcode.byte == 0x33);
+    let is_origin = slice.iter().any(|i| i.opcode.byte == 0x32);
+    if !is_caller && !is_origin {
+        return None;
+    }
+
+    // Locate the comparison driving the JUMPI and any following boolean negation.
+    let last_jumpi_idx = slice.len() - 1;
+    let cmp_idx = (0..last_jumpi_idx).rev().find(|&idx| {
+        matches!(
+            slice[idx].opcode.byte,
+            0x14 | 0x03 | 0x18 // EQ, SUB, XOR
+        )
+    })?;
+    let cmp_byte = slice[cmp_idx].opcode.byte;
+    let negated = slice[cmp_idx + 1..last_jumpi_idx]
+        .iter()
+        .filter(|i| matches!(i.opcode.byte, 0x15 | 0x19)) // ISZERO, NOT
+        .count()
+        % 2
+        == 1;
+    // `condition_true_when_equal` describes the boolean fed to JUMPI:
+    // - EQ yields 1 on equality
+    // - XOR/SUB yields 0 on equality (nonzero when different)
+    // - ISZERO/NOT flips the polarity
+    let condition_true_when_equal = (cmp_byte == 0x14) != negated;
+
+    let true_reverts = blk
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+        .any(|e| leads_to_revert(cfg, e.target_pc));
+    let false_reverts = blk
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::ConditionalJumpFalse)
+        .any(|e| leads_to_revert(cfg, e.target_pc));
+
+    let valid = if condition_true_when_equal {
+        // JUMPI condition true means caller == owner: it must continue, false branch reverts.
+        !true_reverts && false_reverts
+    } else {
+        // JUMPI condition true means caller != owner: it must jump to revert.
+        true_reverts && !false_reverts
+    };
+    let inverted = if condition_true_when_equal {
+        true_reverts && !false_reverts
+    } else {
+        false_reverts && !true_reverts
+    };
+    if !valid && !inverted {
+        return None;
+    }
+    Some(match (is_caller, valid) {
+        (true, true) => GuardVerdict::ValidCaller,
+        (true, false) => GuardVerdict::InvertedCaller,
+        (false, true) => GuardVerdict::ValidOrigin,
+        (false, false) => GuardVerdict::InvertedOrigin,
+    })
+}
+
+fn is_state_modifying_opcode(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x55 // SSTORE
+            | 0x5d // TSTORE
+            | 0xf0 // CREATE
+            | 0xf1 // CALL
+            | 0xf2 // CALLCODE
+            | 0xf4 // DELEGATECALL
+            | 0xf5 // CREATE2
+            | 0xfa // STATICCALL
+            | 0xff // SELFDESTRUCT
+    )
+}
+
+fn guard_dominates_state_writes(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry_pc: usize,
+    blocks: &BTreeSet<usize>,
+    guard_blocks: &BTreeSet<usize>,
+) -> bool {
+    if !blocks.contains(&entry_pc) {
+        return false;
+    }
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(entry_pc);
+    queue.push_back(entry_pc);
+    while let Some(pc) = queue.pop_front() {
         let Some(blk) = cfg.blocks.get(&pc) else {
             continue;
         };
         let slice = &insns[blk.insn_start..blk.insn_end];
-        if !slice.iter().any(|i| i.opcode.byte == 0x33) {
+        if slice
+            .iter()
+            .any(|i| is_state_modifying_opcode(i.opcode.byte))
+        {
+            return false;
+        }
+        if guard_blocks.contains(&pc) {
+            // The guard terminates the protected path; body blocks only execute after passing it.
             continue;
         }
-        if slice.last().is_none_or(|i| i.opcode.byte != 0x57) {
-            continue;
-        }
-        if blk.edges.iter().any(|e| leads_to_revert(cfg, e.target_pc)) {
-            return true;
+        for edge in &blk.edges {
+            if blocks.contains(&edge.target_pc) && visited.insert(edge.target_pc) {
+                queue.push_back(edge.target_pc);
+            }
         }
     }
-    false
+    true
 }
 
 fn leads_to_revert(cfg: &ControlFlowGraph, pc: usize) -> bool {
@@ -712,7 +928,20 @@ fn consume_generic_stack(stack: &mut Vec<Option<[u8; 32]>>, insn: &Instruction) 
 }
 
 fn eip1967_sink_for_word(word: &[u8; 32]) -> Option<DangerousSink> {
-    match to_hex(word).as_str() {
+    eip1967_sink_for_hex(&to_hex(word))
+}
+
+fn eip1967_sink_for_slot_hex(slot: &str) -> Option<DangerousSink> {
+    let raw = slot.strip_prefix("0x").unwrap_or(slot);
+    if raw.is_empty() || raw.len() > 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let normalized = format!("{raw:0>64}").to_ascii_lowercase();
+    eip1967_sink_for_hex(&normalized)
+}
+
+fn eip1967_sink_for_hex(hex_word: &str) -> Option<DangerousSink> {
+    match hex_word {
         "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc" => {
             Some(DangerousSink::Eip1967ImplementationWrite)
         }
@@ -914,10 +1143,19 @@ impl Program {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardStyle {
+    None,
+    CallerEqIsZero,
+    InvertedCaller,
+    TxOrigin,
+    CallerAfterStore,
+}
+
 struct FunctionSpec {
     selector: [u8; 4],
     body: Vec<u8>,
-    access_guarded: bool,
+    guard: GuardStyle,
     payable: bool,
 }
 
@@ -926,13 +1164,23 @@ impl FunctionSpec {
         Self {
             selector,
             body,
-            access_guarded: false,
+            guard: GuardStyle::None,
             payable: false,
         }
     }
 
     fn with_access_guard(mut self) -> Self {
-        self.access_guarded = true;
+        self.guard = GuardStyle::CallerEqIsZero;
+        self
+    }
+
+    fn with_guard(mut self, guard: GuardStyle) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    fn payable(mut self) -> Self {
+        self.payable = true;
         self
     }
 }
@@ -971,12 +1219,23 @@ fn build_contract(functions: Vec<FunctionSpec>) -> Vec<u8> {
         }
         p.label(&format!("fn_{idx}_cont"));
         p.emit(0x5b); // JUMPDEST
-        if f.access_guarded {
-            p.emit(0x33); // CALLER
-            p.push1(0x42);
-            p.emit(0x14); // EQ
-            p.emit(0x15); // ISZERO
-            p.jumpi("revert");
+        match f.guard {
+            GuardStyle::None => {}
+            GuardStyle::CallerEqIsZero => {
+                emit_guard(&mut p, 0x33, true);
+            }
+            GuardStyle::InvertedCaller => {
+                emit_guard(&mut p, 0x33, false);
+            }
+            GuardStyle::TxOrigin => {
+                emit_guard(&mut p, 0x32, true);
+            }
+            GuardStyle::CallerAfterStore => {
+                p.push1(1);
+                p.push1(0);
+                p.emit(0x55); // SSTORE before the guard
+                emit_guard(&mut p, 0x33, true);
+            }
         }
         p.emit_bytes(&f.body);
     }
@@ -987,6 +1246,16 @@ fn build_contract(functions: Vec<FunctionSpec>) -> Vec<u8> {
     p.emit(0x5f);
     p.emit(0xfd); // REVERT
     p.finish()
+}
+
+fn emit_guard(p: &mut Program, principal_opcode: u8, negated: bool) {
+    p.emit(principal_opcode); // CALLER (0x33) or ORIGIN (0x32)
+    p.push1(0x42);
+    p.emit(0x14); // EQ
+    if negated {
+        p.emit(0x15); // ISZERO -> revert when principal != owner
+    }
+    p.jumpi("revert");
 }
 
 fn append_solc_metadata(mut exec: Vec<u8>, ipfs_fill: u8, version: [u8; 3]) -> Vec<u8> {
@@ -1001,6 +1270,50 @@ fn append_solc_metadata(mut exec: Vec<u8>, ipfs_fill: u8, version: [u8; 3]) -> V
     exec.extend_from_slice(&cbor);
     exec.extend_from_slice(&len.to_be_bytes());
     exec
+}
+
+fn append_vyper_metadata(
+    mut exec: Vec<u8>,
+    version: [u8; 3],
+    immutables: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut cbor = Vec::new();
+    cbor.push(0xa1); // map(1)
+    cbor.push(0x65); // text(5)
+    cbor.extend_from_slice(b"vyper");
+    cbor.push(0x83); // array(3)
+    cbor.push(version[0]);
+    cbor.push(version[1]);
+    cbor.push(version[2]);
+    let len = cbor.len() as u16;
+    exec.extend_from_slice(&cbor);
+    exec.extend_from_slice(&len.to_be_bytes());
+    if let Some(tail) = immutables {
+        exec.extend_from_slice(&tail);
+    }
+    exec
+}
+
+fn pad_unreachable_data_to(mut code: Vec<u8>, target_len: usize) -> Vec<u8> {
+    assert!(code.len() + 2 <= target_len);
+    let pattern = [
+        0xf4, 0xff, 0x7f, 0xf4, 0xff, 0xf0, 0xf5, 0x55, 0x33, 0x32, 0x00, 0xfd, 0xfe, 0x5b, 0x56,
+        0x57, 0x14, 0x15, 0x10, 0x11, 0x18, 0x03, 0x20, 0x35, 0x36, 0x34, 0x54, 0x52, 0x51, 0x80,
+        0x90, 0xff,
+    ];
+    let mut remaining = target_len - code.len();
+    while remaining >= 35 {
+        code.push(0x7f); // unreachable PUSH32 containing 0xf4/0xff bytes
+        code.extend_from_slice(&pattern);
+        remaining -= 33;
+    }
+    while remaining > 0 {
+        code.push(0x00); // STOP padding; trailing bytes form an invalid CBOR length
+        remaining -= 1;
+    }
+    assert_eq!(code.len(), target_len);
+    assert_eq!(&code[code.len() - 2..], &[0x00, 0x00]);
+    code
 }
 
 fn body_view_sload(slot: u8) -> Vec<u8> {
@@ -1272,7 +1585,7 @@ fn new_create2_and_eip1967_slot_write_are_detected() {
     let v2 = build_contract(vec![FunctionSpec::new(SEL_TRANSFER, v2_body)]);
 
     let report = diff_runtime_bytecodes(&v1, &v2);
-    assert_eq!(report.risk_tier, RiskTier::ElevatedRisk);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
     let sinks = &report.functions[0].new_sinks;
     assert!(sinks.contains(&DangerousSink::Create2));
     assert!(sinks.contains(&DangerousSink::Eip1967ImplementationWrite));
@@ -1563,4 +1876,419 @@ fn report_json_and_markdown_are_deterministic_and_sorted() {
     assert!(md.contains("## Event Topics"));
     assert!(md.contains("## Storage Slots"));
     assert!(md.contains("## Metadata"));
+}
+
+// ---------------------------------------------------------------------------
+// Red-team hardening regressions (added during PR #142 audit)
+// ---------------------------------------------------------------------------
+
+fn body_delegatecall() -> Vec<u8> {
+    vec![
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, // six PUSH0 call arguments
+        0xf4, // DELEGATECALL
+        0x00, // STOP
+    ]
+}
+
+fn body_selfdestruct() -> Vec<u8> {
+    vec![0x60, 0x01, 0xff] // PUSH1 1 SELFDESTRUCT
+}
+
+fn eip1967_impl_slot_bytes() -> [u8; 32] {
+    [
+        0x36, 0x08, 0x94, 0xa1, 0x3b, 0xa1, 0xa3, 0x21, 0x06, 0x67, 0xc8, 0x28, 0x49, 0x2d, 0xb9,
+        0x8d, 0xca, 0x3e, 0x20, 0x76, 0xcc, 0x37, 0x35, 0xa9, 0x20, 0xa3, 0xca, 0x50, 0x5d, 0x38,
+        0x2b, 0xbc,
+    ]
+}
+
+fn eip1967_impl_slot_hex() -> String {
+    format!("0x{}", to_hex(&eip1967_impl_slot_bytes()))
+}
+
+#[test]
+fn backdoor_sinks_in_brand_new_selectors_are_critical() {
+    let v1 = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TOTAL_SUPPLY, body_view_sload(0)),
+        FunctionSpec::new(SEL_BALANCE_OF, body_delegatecall()),
+        FunctionSpec::new(SEL_TRANSFER, body_selfdestruct()),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    assert_eq!(report.selectors.retained, vec![sel_hex(SEL_TOTAL_SUPPLY)]);
+    assert_eq!(
+        report.selectors.added,
+        vec![sel_hex(SEL_BALANCE_OF), sel_hex(SEL_TRANSFER)]
+    );
+    // Retained getter itself stays clean; the backdoors live in the brand-new selectors.
+    assert_eq!(report.functions.len(), 1);
+    assert!(report.functions[0].new_sinks.is_empty());
+
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::NewDelegatecall
+            && r.severity == Severity::Critical
+            && r.selector.as_deref() == Some(sel_hex(SEL_BALANCE_OF).as_str())
+    }));
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::NewSelfdestruct
+            && r.severity == Severity::Critical
+            && r.selector.as_deref() == Some(sel_hex(SEL_TRANSFER).as_str())
+    }));
+}
+
+#[test]
+fn caller_guard_downgraded_to_tx_origin_is_critical() {
+    let v1 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_access_guard(),
+    ]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_guard(GuardStyle::TxOrigin),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    let f = &report.functions[0];
+    assert!(f.guarded_v1);
+    assert!(!f.guarded_v2);
+    assert!(f.access_control_regression);
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::AccessControlRegression
+            && r.severity == Severity::Critical
+            && r.detail.to_ascii_lowercase().contains("origin")
+    }));
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::TxOriginDowngrade
+            && r.severity == Severity::Critical
+            && r.selector.as_deref() == Some(sel_hex(SEL_TRANSFER).as_str())
+    }));
+}
+
+#[test]
+fn inverted_caller_guard_is_critical() {
+    let v1 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_access_guard(),
+    ]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_guard(GuardStyle::InvertedCaller),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    let f = &report.functions[0];
+    assert!(f.guarded_v1);
+    assert!(!f.guarded_v2);
+    assert!(f.access_control_regression);
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::AccessControlRegression
+            && r.severity == Severity::Critical
+            && r.detail.to_ascii_lowercase().contains("inverted")
+    }));
+    assert!(
+        !report
+            .regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::TxOriginDowngrade)
+    );
+}
+
+#[test]
+fn adding_only_owner_guard_is_not_a_regression() {
+    let v1 = build_contract(vec![FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1))]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_access_guard(),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::FeatureAddition);
+    assert!(report.regressions.is_empty());
+    let f = &report.functions[0];
+    assert!(!f.guarded_v1);
+    assert!(f.guarded_v2);
+    assert!(!f.access_control_regression);
+    assert!(
+        !report
+            .regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::AccessControlRegression)
+    );
+}
+
+#[test]
+fn guard_moved_after_state_write_is_critical() {
+    let v1 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_access_guard(),
+    ]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, vec![0x00]).with_guard(GuardStyle::CallerAfterStore),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    let f = &report.functions[0];
+    assert!(f.guarded_v1);
+    assert!(f.guarded_v2);
+    assert!(f.access_control_regression);
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::AccessControlRegression
+            && r.severity == Severity::Critical
+            && r.detail
+                .to_ascii_lowercase()
+                .contains("after a state-modifying")
+    }));
+}
+
+#[test]
+fn nonpayable_to_payable_escalation_is_payability_regression() {
+    let v1 = build_contract(vec![FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1))]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).payable(),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::ElevatedRisk);
+    let f = &report.functions[0];
+    assert_eq!(f.mutability_v1, Mutability::Nonpayable);
+    assert_eq!(f.mutability_v2, Mutability::Payable);
+    assert!(f.mutability_escalated);
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::PayabilityEscalation
+            && r.severity == Severity::Elevated
+            && r.selector.as_deref() == Some(sel_hex(SEL_TRANSFER).as_str())
+    }));
+    assert!(
+        !report
+            .regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::MutabilityEscalation)
+    );
+}
+
+#[test]
+fn pure_to_view_is_informational_not_regression() {
+    let v1 = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        vec![0x60, 0x01, 0x60, 0x02, 0x01, 0x00], // pure arithmetic
+    )]);
+    let v2 = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::FeatureAddition);
+    assert!(report.regressions.is_empty());
+    let f = &report.functions[0];
+    assert_eq!(f.mutability_v1, Mutability::Pure);
+    assert_eq!(f.mutability_v2, Mutability::View);
+    assert!(!f.mutability_escalated);
+    assert!(
+        !report
+            .regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::MutabilityEscalation)
+    );
+}
+
+#[test]
+fn data_section_f4_ff_after_stop_never_trigger_false_sinks() {
+    let exec = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+    let mut v1 = exec.clone();
+    v1.extend_from_slice(&[0x00, 0xf4, 0xff, 0xf4, 0xff, 0x00, 0x00]);
+    let mut v2 = exec;
+    v2.extend_from_slice(&[0x00, 0xff, 0xf4, 0xff, 0xf4, 0x00, 0x00]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::SafeRefactor);
+    assert!(report.regressions.is_empty());
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].similarity, Similarity::Unchanged);
+    assert!(!report.regressions.iter().any(|r| matches!(
+        r.kind,
+        RegressionKind::NewDelegatecall | RegressionKind::NewSelfdestruct
+    )));
+}
+
+#[test]
+fn metadata_f4_ff_bytes_and_patched_immutables_do_not_trigger_sinks() {
+    let exec = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+    let v1 = append_solc_metadata(exec.clone(), 0xf4, [0, 8, 20]);
+    let v2 = append_solc_metadata(exec, 0xff, [0, 8, 20]);
+    let meta_report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(meta_report.risk_tier, RiskTier::SafeRefactor);
+    assert!(meta_report.regressions.is_empty());
+    assert!(meta_report.metadata.executable_equal);
+    assert!(meta_report.metadata.metadata_hash_changed);
+
+    // Constructor-patched immutable PUSH32 payloads containing 0xf4/0xff are immediates.
+    let mut imm1 = vec![0x7f];
+    imm1.extend_from_slice(&[0xf4; 32]);
+    imm1.extend_from_slice(&[0x50, 0x00]); // POP STOP
+    let mut imm2 = vec![0x7f];
+    imm2.extend_from_slice(&[0xff; 32]);
+    imm2.extend_from_slice(&[0x50, 0x00]);
+    let imm_v1 = build_contract(vec![FunctionSpec::new(SEL_TOTAL_SUPPLY, imm1)]);
+    let imm_v2 = build_contract(vec![FunctionSpec::new(SEL_TOTAL_SUPPLY, imm2)]);
+    let imm_report = diff_runtime_bytecodes(&imm_v1, &imm_v2);
+    assert_eq!(imm_report.risk_tier, RiskTier::SafeRefactor);
+    assert!(imm_report.regressions.is_empty());
+    assert_eq!(imm_report.functions[0].similarity, Similarity::Unchanged);
+}
+
+#[test]
+fn vyper_metadata_and_immutable_tail_variants_are_safe() {
+    let exec = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+    let v1 = append_vyper_metadata(exec.clone(), [0, 3, 10], Some([0x11; 32]));
+    let v2 = append_vyper_metadata(exec, [0, 3, 10], Some([0xf4; 32]));
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::SafeRefactor);
+    assert!(report.regressions.is_empty());
+    assert_eq!(report.metadata.compiler_v1.as_deref(), Some("vyper"));
+    assert_eq!(report.metadata.compiler_v2.as_deref(), Some("vyper"));
+    assert_eq!(
+        report.metadata.compiler_version_v1.as_deref(),
+        Some("0.3.10")
+    );
+    assert!(report.metadata.executable_equal);
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].similarity, Similarity::Unchanged);
+}
+
+#[test]
+fn reordered_selector_table_and_jump_offsets_are_safe_refactor() {
+    let v1 = build_contract(vec![
+        FunctionSpec::new(SEL_TOTAL_SUPPLY, body_view_sload(0)),
+        FunctionSpec::new(SEL_BALANCE_OF, body_view_sload(1)),
+    ]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_BALANCE_OF, body_view_sload(1)),
+        FunctionSpec::new(SEL_TOTAL_SUPPLY, body_view_sload(0)),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::SafeRefactor);
+    assert!(report.regressions.is_empty());
+    assert_eq!(report.selectors.retained.len(), 2);
+    assert!(report.selectors.added.is_empty());
+    assert!(report.selectors.removed.is_empty());
+    assert!(
+        report
+            .functions
+            .iter()
+            .all(|f| f.similarity == Similarity::Unchanged)
+    );
+}
+
+#[test]
+fn eip1967_storage_slot_collision_is_critical() {
+    let impl_slot = eip1967_impl_slot_bytes();
+    let v1 = build_contract(vec![FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1))]);
+    let mut v2_body = vec![0x60, 0x01, 0x7f];
+    v2_body.extend_from_slice(&impl_slot);
+    v2_body.extend_from_slice(&[0x55, 0x00]); // SSTORE to EIP-1967 implementation slot, STOP
+    let v2 = build_contract(vec![FunctionSpec::new(SEL_TRANSFER, v2_body)]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    assert!(
+        report
+            .storage
+            .added
+            .iter()
+            .any(|slot| slot.slot == eip1967_impl_slot_hex())
+    );
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::NewEip1967SlotWrite && r.severity == Severity::Critical
+    }));
+}
+
+#[test]
+fn critical_regression_is_not_downgraded_by_benign_additions() {
+    let v1 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)).with_access_guard(),
+    ]);
+    let v2 = build_contract(vec![
+        FunctionSpec::new(SEL_TRANSFER, body_sstore(0, 1)),
+        FunctionSpec::new(SEL_TOTAL_SUPPLY, body_view_sload(0)),
+        FunctionSpec::new(SEL_BALANCE_OF, body_view_sload(1)),
+    ]);
+
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report.risk_tier, RiskTier::CriticalRegression);
+    assert_eq!(report.selectors.added.len(), 2);
+    assert!(report.regressions.iter().any(|r| {
+        r.kind == RegressionKind::AccessControlRegression && r.severity == Severity::Critical
+    }));
+}
+
+#[test]
+fn empty_v2_from_contract_is_elevated_and_panic_free() {
+    let v1 = build_contract(vec![FunctionSpec::new(
+        SEL_TOTAL_SUPPLY,
+        body_view_sload(0),
+    )]);
+    let report = diff_runtime_bytecodes(&v1, &[]);
+    assert_eq!(report.risk_tier, RiskTier::ElevatedRisk);
+    assert_eq!(report.selectors.removed, vec![sel_hex(SEL_TOTAL_SUPPLY)]);
+    assert!(report.selectors.added.is_empty());
+    assert!(report.functions.is_empty());
+    assert!(
+        report
+            .regressions
+            .iter()
+            .any(|r| r.kind == RegressionKind::RemovedSelector)
+    );
+}
+
+#[test]
+fn adversarial_300_selector_24kib_bytecodes_are_bounded_and_deterministic() {
+    let make_contract = |patch_first: bool| {
+        let functions = (0u32..300)
+            .map(|idx| {
+                let selector = idx.to_be_bytes();
+                let mut body = body_view_sload((idx % 256) as u8);
+                if patch_first && idx == 0 {
+                    body.extend_from_slice(&[0x60, 0x07, 0x50]); // PUSH1 7 POP
+                }
+                FunctionSpec::new(selector, body)
+            })
+            .collect();
+        pad_unreachable_data_to(build_contract(functions), 24 * 1024)
+    };
+    let v1 = make_contract(false);
+    let v2 = make_contract(true);
+    assert_eq!(v1.len(), 24 * 1024);
+    assert_eq!(v2.len(), 24 * 1024);
+
+    let start = Instant::now();
+    let report = diff_runtime_bytecodes(&v1, &v2);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "300-selector 24 KiB diff took too long: {elapsed:?}"
+    );
+    assert_eq!(report.selectors.retained.len(), 300);
+    assert!(report.selectors.added.is_empty());
+    assert!(report.selectors.removed.is_empty());
+    assert_eq!(report.functions.len(), 300);
+    assert!(report.regressions.is_empty());
+
+    let repeat = diff_runtime_bytecodes(&v1, &v2);
+    assert_eq!(report, repeat);
+    assert_eq!(report.to_json(), repeat.to_json());
+    assert_eq!(report.to_markdown(), repeat.to_markdown());
 }
