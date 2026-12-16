@@ -530,7 +530,9 @@ struct ConsumerEvent {
     kind: &'static str,
 }
 
-#[derive(Debug, Clone)]
+const MAX_MEM_CELLS: usize = 128;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MemoryState {
     taint: u16,
     prng: bool,
@@ -543,16 +545,145 @@ impl MemoryState {
             prng: false,
         }
     }
-    fn merge(&mut self, other: &Self) {
+    fn is_empty(&self) -> bool {
+        self.taint == 0 && !self.prng
+    }
+    fn merge(&mut self, other: &Self) -> bool {
+        let old_taint = self.taint;
+        let old_prng = self.prng;
         self.taint |= other.taint;
         self.prng |= other.prng;
+        self.taint != old_taint || self.prng != old_prng
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MemoryCell {
+    len: u64,
+    state: MemoryState,
+}
+
+/// Offset-aware memory provenance. Storing `block.timestamp` at one offset
+/// must not taint an unrelated mapping `KECCAK256` over a different offset.
+#[derive(Debug, Clone, Default)]
+struct Memory {
+    cells: BTreeMap<u64, MemoryCell>,
+    shared: MemoryState,
+}
+
+impl Memory {
+    fn empty() -> Self {
+        Self::default()
+    }
+
+    fn collapse(&mut self) {
+        let cells = std::mem::take(&mut self.cells);
+        for (_, cell) in cells {
+            self.shared.merge(&cell.state);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) -> bool {
+        let mut changed = self.shared.merge(&other.shared);
+        for (&off, cell) in &other.cells {
+            match self.cells.get_mut(&off) {
+                Some(existing) => {
+                    if cell.len > existing.len {
+                        existing.len = cell.len;
+                        changed = true;
+                    }
+                    changed |= existing.state.merge(&cell.state);
+                }
+                None => {
+                    self.cells.insert(off, cell.clone());
+                    changed = true;
+                }
+            }
+        }
+        if self.cells.len() > MAX_MEM_CELLS {
+            self.collapse();
+            changed = true;
+        }
+        changed
+    }
+
+    fn store(&mut self, offset: Option<u64>, len: u64, state: &MemoryState) {
+        if len == 0 {
+            return;
+        }
+        let Some(off) = offset else {
+            self.shared.merge(state);
+            return;
+        };
+        let end = off.saturating_add(len);
+        let overlapping: Vec<u64> = self
+            .cells
+            .iter()
+            .filter(|(o, cell)| {
+                let o = **o;
+                let ce = o.saturating_add(cell.len);
+                o < end && off < ce
+            })
+            .map(|(&o, _)| o)
+            .collect();
+        for o in overlapping {
+            if let Some(old) = self.cells.remove(&o) {
+                let old_end = o.saturating_add(old.len);
+                // Fully overwritten bytes drop their old provenance; partial
+                // overwrites conservatively keep old taint in `shared`.
+                if !(o >= off && old_end <= end) {
+                    self.shared.merge(&old.state);
+                }
+            }
+        }
+        if !state.is_empty() {
+            self.cells.insert(
+                off,
+                MemoryCell {
+                    len,
+                    state: state.clone(),
+                },
+            );
+        }
+        if self.cells.len() > MAX_MEM_CELLS {
+            self.collapse();
+        }
+    }
+
+    fn load(&self, offset: Option<u64>, len: Option<u64>) -> MemoryState {
+        let mut out = MemoryState::empty();
+        let Some(len) = len else {
+            out.merge(&self.shared);
+            for cell in self.cells.values() {
+                out.merge(&cell.state);
+            }
+            return out;
+        };
+        if len == 0 {
+            return out;
+        }
+        out.merge(&self.shared);
+        let Some(off) = offset else {
+            for cell in self.cells.values() {
+                out.merge(&cell.state);
+            }
+            return out;
+        };
+        let end = off.saturating_add(len);
+        for (&co, cell) in &self.cells {
+            let ce = co.saturating_add(cell.len);
+            if co < end && off < ce {
+                out.merge(&cell.state);
+            }
+        }
+        out
     }
 }
 
 #[derive(Debug, Clone)]
 struct State {
     stack: Vec<Val>,
-    memory: MemoryState,
+    memory: Memory,
     control_prng: bool,
 }
 
@@ -560,7 +691,7 @@ impl State {
     fn empty() -> Self {
         Self {
             stack: Vec::new(),
-            memory: MemoryState::empty(),
+            memory: Memory::empty(),
             control_prng: false,
         }
     }
@@ -612,10 +743,9 @@ impl State {
                 changed = true;
             }
         }
-        let old_taint = self.memory.taint;
-        let old_prng = self.memory.prng;
-        self.memory.merge(&other.memory);
-        changed |= self.memory.taint != old_taint || self.memory.prng != old_prng;
+        if self.memory.merge_from(&other.memory) {
+            changed = true;
+        }
         if other.control_prng && !self.control_prng {
             self.control_prng = true;
             changed = true;
@@ -926,8 +1056,9 @@ fn step_instruction(
             // KECCAK256
             let offset = state.pop();
             let size = state.pop();
-            let mem_taint = state.memory.taint;
-            let mem_prng = state.memory.prng;
+            let mem = state.memory.load(offset.as_u64(), size.as_u64());
+            let mem_taint = mem.taint;
+            let mem_prng = mem.prng;
             let taint = offset.taint | size.taint | mem_taint;
             let entropy_taint = taint & T_ENTROPY;
             let prng = offset.prng || size.prng || mem_prng || (entropy_taint != 0);
@@ -1043,18 +1174,26 @@ fn step_instruction(
         0x4a => state.push(Val::simple(Kind::Other, 0)),
         0x51 => {
             // MLOAD
-            let _off = state.pop();
-            let mem_taint = state.memory.taint;
-            let mem_prng = state.memory.prng;
+            let off = state.pop();
+            let mem = state.memory.load(off.as_u64(), Some(32));
+            let mem_taint = mem.taint;
+            let mem_prng = mem.prng;
             let depth = 1;
             state.push(Val::wrap(Kind::Other, mem_taint, mem_prng, depth));
         }
         0x52 | 0x53 => {
             // MSTORE / MSTORE8
-            let _off = state.pop();
+            let off = state.pop();
             let value = state.pop();
-            state.memory.taint |= value.taint;
-            state.memory.prng |= value.prng;
+            let len = if b == 0x52 { 32 } else { 1 };
+            state.memory.store(
+                off.as_u64(),
+                len,
+                &MemoryState {
+                    taint: value.taint,
+                    prng: value.prng,
+                },
+            );
             let key = (block_pc, local_idx);
             if consumer_seen.insert(key) {
                 facts.consumers.push(ConsumerEvent {
@@ -1257,6 +1396,21 @@ fn step_instruction(
 fn step_arith(insn: &Instruction, state: &mut State) {
     let b = insn.opcode.byte;
     match b {
+        0x01 => {
+            // ADD (kept distinct from other binary ops so strict
+            // commitBlock + k block-number guards can be recognized).
+            let a = state.pop();
+            let c = state.pop();
+            let depth = a.depth.max(c.depth).saturating_add(1);
+            state.push(Val::bin(
+                Kind::Arith("ADD", Box::new(a.clone()), Box::new(c.clone())),
+                &a,
+                &c,
+                0,
+                false,
+                depth,
+            ));
+        }
         0x15 => {
             // ISZERO
             let a = state.pop();
@@ -1435,7 +1589,9 @@ fn is_caller_val(v: &Val) -> bool {
 
 fn is_coordinator_val(v: &Val) -> bool {
     match &v.kind {
-        Kind::Const(word, len) => word.iter().any(|&b| b != 0) && (*len == 20 || *len == 32),
+        // Solidity optimizes leading-zero 20-byte addresses down to PUSH15..PUSH20
+        // (or PUSH32 in unoptimized/data contexts), so any nonzero constant works.
+        Kind::Const(word, _) => word.iter().any(|&b| b != 0),
         Kind::SLoad(_) => true,
         _ => false,
     }
@@ -1471,6 +1627,80 @@ fn predicate_implies_caller_eq_coordinator(pred: PredKind, expr: &Val) -> bool {
     }
 }
 
+/// Match `SLOAD(...) + k` for a constant `k` (either ADD operand order).
+fn add_sload_const(v: &Val) -> Option<(Val, u64)> {
+    match &v.kind {
+        Kind::Arith("ADD", a, b) => {
+            if let Some(k) = a.as_u64()
+                && is_sload_val(b)
+            {
+                return Some(((**b).clone(), k));
+            }
+            if let Some(k) = b.as_u64()
+                && is_sload_val(a)
+            {
+                return Some(((**a).clone(), k));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn strict_commit_from_gt(pred: PredKind, a: &Val, b: &Val) -> Option<Val> {
+    match pred {
+        PredKind::NonZero => {
+            // condition `a > b` holds
+            if is_number_val(a) {
+                if is_sload_val(b) {
+                    return Some(b.clone());
+                }
+                if let Some((commit, _k)) = add_sload_const(b) {
+                    return Some(commit);
+                }
+            }
+            None
+        }
+        PredKind::Zero => {
+            // condition `a > b` is false: `a <= b`
+            if is_number_val(b)
+                && let Some((commit, k)) = add_sload_const(a)
+                && k >= 1
+            {
+                return Some(commit);
+            }
+            None
+        }
+    }
+}
+
+fn strict_commit_from_lt(pred: PredKind, a: &Val, b: &Val) -> Option<Val> {
+    match pred {
+        PredKind::NonZero => {
+            // condition `a < b` holds
+            if is_number_val(b) {
+                if is_sload_val(a) {
+                    return Some(a.clone());
+                }
+                if let Some((commit, _k)) = add_sload_const(a) {
+                    return Some(commit);
+                }
+            }
+            None
+        }
+        PredKind::Zero => {
+            // condition `a < b` is false: `a >= b`
+            if is_number_val(a)
+                && let Some((commit, k)) = add_sload_const(b)
+                && k >= 1
+            {
+                return Some(commit);
+            }
+            None
+        }
+    }
+}
+
 /// If the continuation predicate enforces strict `block.number > commitBlock`,
 /// return the `commitBlock` expression (an `SLOAD` value).
 fn number_gt_commit_guard(pred: PredKind, expr: &Val) -> Option<Val> {
@@ -1478,20 +1708,8 @@ fn number_gt_commit_guard(pred: PredKind, expr: &Val) -> Option<Val> {
         Kind::IsZero(inner) => number_gt_commit_guard(flip(pred), inner),
         Kind::Cmp(CmpOp::Eq, a, b) if a.is_zero_const() => number_gt_commit_guard(flip(pred), b),
         Kind::Cmp(CmpOp::Eq, a, b) if b.is_zero_const() => number_gt_commit_guard(flip(pred), a),
-        Kind::Cmp(CmpOp::Gt, a, b) => {
-            if pred == PredKind::NonZero && is_number_val(a) && is_sload_val(b) {
-                Some((**b).clone())
-            } else {
-                None
-            }
-        }
-        Kind::Cmp(CmpOp::Lt, a, b) => {
-            if pred == PredKind::NonZero && is_sload_val(a) && is_number_val(b) {
-                Some((**a).clone())
-            } else {
-                None
-            }
-        }
+        Kind::Cmp(CmpOp::Gt, a, b) => strict_commit_from_gt(pred, a, b),
+        Kind::Cmp(CmpOp::Lt, a, b) => strict_commit_from_lt(pred, a, b),
         _ => None,
     }
 }
@@ -2648,6 +2866,438 @@ mod tests {
             a.op(0x55);
         });
         let report = analyze_onchain_randomness(&code);
+        assert_no_findings(&report);
+    }
+
+    // -----------------------------------------------------------------------
+    // Red-team provenance / precision regression tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn clean_defi_timestamp_deadline_mapping_keccak_calldata_mod_no_finding() {
+        let code = single_function_body(sel("deposit()"), |a| {
+            // require(block.timestamp <= deadline)
+            a.push2(0x0200);
+            a.op(0x42); // TIMESTAMP
+            a.op(0x11); // GT: timestamp > deadline
+            a.op(0x15); // ISZERO
+            a.push_label("revert");
+            a.op(0x57);
+            // balances[msg.sender] = val -> KECCAK256(caller @ 0, slot 5 @ 32)
+            a.op(0x33); // CALLER
+            a.push1(0);
+            a.op(0x52); // MSTORE(0, caller)
+            a.push1(5);
+            a.push1(0x20);
+            a.op(0x52); // MSTORE(0x20, slot)
+            a.push1(0x40);
+            a.push1(0);
+            a.op(0x20); // KECCAK256(0, 64)
+            a.push1(4);
+            a.op(0x35); // CALLDATALOAD(4)
+            a.op(0x90); // SWAP1 -> [value, key]
+            a.op(0x55); // SSTORE(key, value)
+            // fee = amount % 100 on calldata, never timestamp
+            a.push1(100);
+            a.push1(4);
+            a.op(0x35);
+            a.op(0x06); // MOD
+            a.push1(1);
+            a.op(0x55); // SSTORE(1, fee)
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code));
+    }
+
+    #[test]
+    fn clean_timestamp_mstore_unrelated_offset_mapping_keccak_no_finding() {
+        let code = single_function_body(sel("deposit()"), |a| {
+            // Store timestamp at an unrelated memory offset (0x80).
+            a.op(0x42); // TIMESTAMP
+            a.push1(0x80);
+            a.op(0x52); // MSTORE(0x80, timestamp)
+            // Mapping slot hash only reads mem[0..64] (caller + slot).
+            a.op(0x33); // CALLER
+            a.push1(0);
+            a.op(0x52); // MSTORE(0, caller)
+            a.push1(5);
+            a.push1(0x20);
+            a.op(0x52); // MSTORE(0x20, slot)
+            a.push1(0x40);
+            a.push1(0);
+            a.op(0x20); // KECCAK256(0, 64)
+            a.push1(0);
+            a.op(0x55); // SSTORE(0, mapping_slot)
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code));
+    }
+
+    #[test]
+    fn clean_timestamp_div_86400_epoch_no_finding() {
+        let code = single_function_body(sel("day()"), |a| {
+            a.push_imm(&[0x01, 0x51, 0x80]); // 86400
+            a.op(0x42); // TIMESTAMP
+            a.op(0x04); // DIV -> timestamp / 86400 (arithmetic epoch, not PRNG)
+            a.push1(0);
+            a.op(0x55); // SSTORE(0, epoch)
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code));
+    }
+
+    #[test]
+    fn clean_expired_freshness_bound_lt_256_ok_no_finding() {
+        let code = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80); // [commit, commit]
+            a.op(0x43); // NUMBER
+            a.op(0x11); // GT(number, commit)
+            a.op(0x15); // ISZERO
+            a.push_label("revert");
+            a.op(0x57); // require strict number > commit
+            a.op(0x80);
+            a.op(0x43);
+            a.op(0x03); // SUB -> age = number - commit
+            a.push2(0x0100);
+            a.op(0x90); // SWAP1 -> [commit, 256, age]
+            a.op(0x10); // LT(age, 256)
+            a.push_label("ok");
+            a.op(0x57); // jump to ok when age < 256
+            a.push1(0);
+            a.push1(0);
+            a.op(0xfd); // revert when age >= 256
+            a.label("ok");
+            a.op(0x40); // BLOCKHASH(commit)
+            a.push1(0);
+            a.op(0x55); // SSTORE(0, hash)
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code));
+    }
+
+    #[test]
+    fn expired_freshness_bound_500_too_loose_still_high() {
+        // GT(age, 500) -> REVERT only enforces age <= 500, but BLOCKHASH
+        // expires above 256, so this must still flag.
+        let code_gt = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80);
+            a.op(0x43);
+            a.op(0x03); // [commit, age]
+            a.push2(500);
+            a.op(0x90); // [commit, 500, age]
+            a.op(0x11); // GT(age, 500)
+            a.push_label("revert");
+            a.op(0x57); // revert when age > 500
+            a.op(0x40); // BLOCKHASH(commit)
+            a.push1(0);
+            a.op(0x55);
+        });
+        assert!(has_detector(
+            &analyze_onchain_randomness(&code_gt),
+            "UncheckedExpiredBlockhashZero"
+        ));
+
+        // LT(age, 501) -> OK only enforces age <= 500. Also must flag.
+        let code_lt = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(4);
+            a.op(0x35); // calldata target
+            a.op(0x80);
+            a.op(0x43);
+            a.op(0x03); // [target, age]
+            a.push2(501);
+            a.op(0x90); // [target, 501, age]
+            a.op(0x10); // LT(age, 501)
+            a.push_label("ok");
+            a.op(0x57);
+            a.push1(0);
+            a.push1(0);
+            a.op(0xfd);
+            a.label("ok");
+            a.op(0x40); // BLOCKHASH target
+            a.push1(0);
+            a.op(0x55);
+        });
+        assert!(has_detector(
+            &analyze_onchain_randomness(&code_lt),
+            "UncheckedExpiredBlockhashZero"
+        ));
+    }
+
+    #[test]
+    fn blockhash_prev_256_not_expired_257_expired() {
+        let with_distance = |distance: u16| {
+            single_function_body(sel("play()"), |a| {
+                a.push2(distance);
+                a.op(0x43); // NUMBER
+                a.op(0x03); // SUB -> NUMBER - distance
+                a.op(0x40); // BLOCKHASH
+                a.push1(0);
+                a.op(0x55); // SSTORE
+            })
+        };
+        let report_256 = analyze_onchain_randomness(&with_distance(256));
+        assert_eq!(
+            count_detector(&report_256, "UncheckedExpiredBlockhashZero"),
+            0
+        );
+        let report_257 = analyze_onchain_randomness(&with_distance(257));
+        assert_eq!(
+            count_detector(&report_257, "UncheckedExpiredBlockhashZero"),
+            1
+        );
+    }
+
+    #[test]
+    fn clean_sameblock_strict_gt_and_lt_commit_number_guards_no_finding() {
+        // Variant 1: GT(NUMBER, commitBlock) -> JUMPI ok.
+        let code_gt_ok = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80);
+            a.op(0x43);
+            a.op(0x11); // GT(number, commit)
+            a.push_label("ok");
+            a.op(0x57);
+            a.push1(0);
+            a.push1(0);
+            a.op(0xfd);
+            a.label("ok");
+            a.op(0x40); // BLOCKHASH(commit)
+            a.op(0x80);
+            a.op(0x15);
+            a.push_label("revert");
+            a.op(0x57);
+            a.push1(0);
+            a.op(0x55);
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code_gt_ok));
+
+        // Variant 2: LT(commitBlock, NUMBER) -> JUMPI ok.
+        let code_lt_ok = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80); // [commit, commit]
+            a.op(0x43); // [commit, commit, number]
+            a.op(0x90); // [commit, number, commit]
+            a.op(0x10); // LT(commit, number)
+            a.push_label("ok");
+            a.op(0x57);
+            a.push1(0);
+            a.push1(0);
+            a.op(0xfd);
+            a.label("ok");
+            a.op(0x40); // BLOCKHASH(commit)
+            a.op(0x80);
+            a.op(0x15);
+            a.push_label("revert");
+            a.op(0x57);
+            a.push1(0);
+            a.op(0x55);
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code_lt_ok));
+    }
+
+    #[test]
+    fn clean_sameblock_lt_number_commit_plus_k_revert_no_finding() {
+        // require(block.number >= commitBlock + k) for k = 1 and 2 is strict.
+        for k in [1u8, 2u8] {
+            let code = single_function_body(sel("reveal(bytes32)"), |a| {
+                a.push1(1);
+                a.op(0x54); // [commit]
+                a.op(0x80); // [commit, commit]
+                a.push1(k);
+                a.op(0x01); // ADD -> commitBlock + k
+                a.op(0x43); // NUMBER
+                a.op(0x10); // LT(NUMBER, commitBlock + k)
+                a.push_label("revert");
+                a.op(0x57); // revert when number < commitBlock + k
+                a.op(0x40); // BLOCKHASH(commitBlock)
+                a.op(0x80);
+                a.op(0x15);
+                a.push_label("revert");
+                a.op(0x57);
+                a.push1(0);
+                a.op(0x55);
+            });
+            let report = analyze_onchain_randomness(&code);
+            assert_eq!(
+                count_detector(&report, "SameBlockCommitRevealBypass"),
+                0,
+                "k={k}: {:?}",
+                report.findings
+            );
+            assert_no_findings(&report);
+        }
+    }
+
+    #[test]
+    fn sameblock_lt_number_commit_only_ge_guard_still_high() {
+        // require(block.number >= commitBlock) allows same-block reveal.
+        let code = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80); // [commit, commit]
+            a.op(0x43); // [commit, commit, number]
+            a.op(0x10); // LT(number, commit)
+            a.push_label("revert");
+            a.op(0x57); // revert when number < commit; allows number == commit
+            a.op(0x40); // BLOCKHASH(commit)
+            a.op(0x80);
+            a.op(0x15);
+            a.push_label("revert");
+            a.op(0x57);
+            a.push1(0);
+            a.op(0x55);
+        });
+        let report = analyze_onchain_randomness(&code);
+        assert_eq!(count_detector(&report, "SameBlockCommitRevealBypass"), 1);
+        assert_eq!(count_detector(&report, "UncheckedExpiredBlockhashZero"), 0);
+    }
+
+    #[test]
+    fn sameblock_strict_guard_after_blockhash_still_high() {
+        let code = single_function_body(sel("reveal(bytes32)"), |a| {
+            a.push1(1);
+            a.op(0x54); // [commit]
+            a.op(0x80); // [commit, commit]
+            a.op(0x40); // BLOCKHASH(commit) -> [commit, hash]
+            a.op(0x90); // SWAP1 -> [hash, commit]
+            a.op(0x80); // [hash, commit, commit]
+            a.op(0x43); // NUMBER
+            a.op(0x11); // GT(number, commit)
+            a.op(0x15);
+            a.push_label("revert");
+            a.op(0x57); // strict guard placed AFTER BLOCKHASH in same block
+            a.op(0x50); // POP commit
+            a.push1(0);
+            a.op(0x55); // SSTORE(0, hash)
+        });
+        let report = analyze_onchain_randomness(&code);
+        assert!(has_detector(&report, "SameBlockCommitRevealBypass"));
+    }
+
+    fn guarded_vrf_with_push_imm(imm: &[u8], reverse: bool, jump_ok: bool) -> Vec<u8> {
+        single_function_body(SEL_RAW_FULFILL_RANDOM_WORDS, |a| {
+            if reverse {
+                a.push_imm(imm);
+                a.op(0x33); // CALLER
+            } else {
+                a.op(0x33); // CALLER
+                a.push_imm(imm);
+            }
+            a.op(0x14); // EQ
+            if jump_ok {
+                a.push_label("ok");
+                a.op(0x57); // jump to ok when caller == coordinator
+                a.push1(0);
+                a.push1(0);
+                a.op(0xfd);
+                a.label("ok");
+            } else {
+                a.op(0x15); // ISZERO
+                a.push_label("revert");
+                a.op(0x57);
+            }
+            a.push1(1);
+            a.push1(0);
+            a.op(0x55);
+        })
+    }
+
+    fn guarded_vrf_with_sload(reverse: bool, jump_ok: bool) -> Vec<u8> {
+        single_function_body(SEL_RAW_FULFILL_RANDOM_WORDS, |a| {
+            if reverse {
+                a.push1(7);
+                a.op(0x54); // SLOAD coordinator
+                a.op(0x33); // CALLER
+            } else {
+                a.op(0x33); // CALLER
+                a.push1(7);
+                a.op(0x54); // SLOAD coordinator
+            }
+            a.op(0x14); // EQ
+            if jump_ok {
+                a.push_label("ok");
+                a.op(0x57);
+                a.push1(0);
+                a.push1(0);
+                a.op(0xfd);
+                a.label("ok");
+            } else {
+                a.op(0x15);
+                a.push_label("revert");
+                a.op(0x57);
+            }
+            a.push1(1);
+            a.push1(0);
+            a.op(0x55);
+        })
+    }
+
+    #[test]
+    fn clean_vrf_push15_to_push20_and_leading_zero_coordinators_no_finding() {
+        for n in 15usize..=20 {
+            let imm = vec![0xab; n];
+            let code = guarded_vrf_with_push_imm(&imm, false, false);
+            let report = analyze_onchain_randomness(&code);
+            assert_no_findings(&report);
+        }
+        // PUSH20 address with four leading zero bytes.
+        let mut leading_zero = vec![0u8; 4];
+        leading_zero.extend_from_slice(&[0xaa; 16]);
+        let report =
+            analyze_onchain_randomness(&guarded_vrf_with_push_imm(&leading_zero, false, false));
+        assert_no_findings(&report);
+    }
+
+    #[test]
+    fn clean_vrf_operand_order_and_jump_ok_polarity_no_finding() {
+        let imm = [0xaa; 16]; // PUSH16 leading-zero coordinator
+        for reverse in [false, true] {
+            for jump_ok in [false, true] {
+                let code = guarded_vrf_with_push_imm(&imm, reverse, jump_ok);
+                let report = analyze_onchain_randomness(&code);
+                assert_no_findings(&report);
+            }
+            for jump_ok in [false, true] {
+                let code = guarded_vrf_with_sload(reverse, jump_ok);
+                let report = analyze_onchain_randomness(&code);
+                assert_no_findings(&report);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_vrf_guarded_raw_fulfill_mod_calldata_word_no_finding() {
+        let code = single_function_body(SEL_RAW_FULFILL_RANDOM_WORDS, |a| {
+            a.op(0x33); // CALLER
+            a.push_imm(&[0xaa; 16]); // PUSH16 leading-zero coordinator
+            a.op(0x14); // EQ
+            a.op(0x15); // ISZERO
+            a.push_label("revert");
+            a.op(0x57);
+            // MOD(calldataRandomWord, N) is not on-chain entropy.
+            a.push1(100);
+            a.push1(4);
+            a.op(0x35); // CALLDATALOAD random word
+            a.op(0x06); // MOD
+            a.push1(0);
+            a.op(0x55); // SSTORE winner
+        });
+        assert_no_findings(&analyze_onchain_randomness(&code));
+    }
+
+    #[test]
+    fn cbor_and_unreachable_blockhash_prevrandao_bytes_never_fire() {
+        let mut code = clean_timelock_code();
+        // Unreachable bytes after the terminating STOP containing 0x40, 0x44 and a VRF selector.
+        code.extend_from_slice(&[0x5b, 0x40, 0x44, 0x1f, 0xe5, 0x43, 0xe3, 0x60, 0x00, 0x55]);
+        let payload = [
+            0x40, 0x44, 0x1f, 0xe5, 0x43, 0xe3, 0x42, 0x60, 0x0a, 0x06, 0x60, 0x00, 0x55,
+        ];
+        code.extend_from_slice(&cbor_ipfs_tail(&payload));
+        let report = analyze_onchain_randomness(&code);
+        assert!(report.metadata_stripped);
         assert_no_findings(&report);
     }
 
