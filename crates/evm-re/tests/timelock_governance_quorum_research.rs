@@ -252,6 +252,7 @@ enum Slot {
 enum Expr {
     Const(u64),
     Sload(Slot),
+    Tload(Slot),
     Caller,
     Origin,
     Address,
@@ -261,6 +262,8 @@ enum Expr {
     Calldata(u64),
     IsZero(Box<Expr>),
     Add(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
     Le(Box<Expr>, Box<Expr>),
     Gt(Box<Expr>, Box<Expr>),
@@ -294,6 +297,10 @@ fn emit_expr(asm: &mut Asm, expr: &Expr) {
             emit_slot(asm, slot);
             asm.op(0x54);
         }
+        Expr::Tload(slot) => {
+            emit_slot(asm, slot);
+            asm.op(0x5c);
+        }
         Expr::Caller => asm.op(0x33),
         Expr::Origin => asm.op(0x32),
         Expr::Address => asm.op(0x30),
@@ -316,11 +323,18 @@ fn emit_expr(asm: &mut Asm, expr: &Expr) {
             emit_expr(asm, &Expr::Lt(a.clone(), b.clone()));
             asm.op(0x15);
         }
-        Expr::Add(a, b) | Expr::Lt(a, b) | Expr::Gt(a, b) | Expr::Eq(a, b) => {
+        Expr::Add(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Eq(a, b) => {
             emit_expr(asm, b);
             emit_expr(asm, a);
             let opcode = match expr {
                 Expr::Add(..) => 0x01,
+                Expr::And(..) => 0x16,
+                Expr::Or(..) => 0x17,
                 Expr::Lt(..) => 0x10,
                 Expr::Gt(..) => 0x11,
                 Expr::Eq(..) => 0x14,
@@ -511,6 +525,8 @@ enum BinOp {
 enum Val {
     Unknown,
     Const(u64),
+    /// Non-zero 256-bit immediate that does not fit in `u64` (e.g. PUSH15..PUSH32 address).
+    BigConst,
     Caller,
     Origin,
     CallValue,
@@ -844,8 +860,10 @@ fn execute_insn(
         0x60..=0x7f => {
             if let Some(v) = insn.imm_as_u64() {
                 state.stack.push(Val::Const(v));
+            } else if insn.immediate.iter().any(|&b| b != 0) {
+                state.stack.push(Val::BigConst);
             } else {
-                state.stack.push(Val::Unknown);
+                state.stack.push(Val::Const(0));
             }
         }
         0x80..=0x8f => {
@@ -948,6 +966,18 @@ fn execute_insn(
         0x54 => {
             let slot = pop_val(&mut state.stack);
             state.stack.push(Val::Sload(Box::new(slot)));
+        }
+        0x5c => {
+            // Transient storage is discarded after the transaction. A TLOAD receipt cannot
+            // substitute for a persistent SLOAD receipt guard, so it stays opaque.
+            let _ = pop_val(&mut state.stack);
+            state.stack.push(Val::Unknown);
+        }
+        0x5d => {
+            // TSTORE is transaction-scoped (replayable in the next transaction). It is
+            // deliberately not recorded in `stores_seen` as a persistent receipt write.
+            let _ = pop_val(&mut state.stack);
+            let _ = pop_val(&mut state.stack);
         }
         0x55 => {
             let slot = pop_val(&mut state.stack);
@@ -1260,6 +1290,27 @@ fn detect_flash_loan_voting(
 // Detector 2: double-vote missing receipt guard
 // ---------------------------------------------------------------------------
 
+fn is_nonzero_mask(v: &Val) -> bool {
+    match v {
+        Val::Const(n) => *n != 0,
+        Val::BigConst => true,
+        _ => false,
+    }
+}
+
+/// Recognize a zero test on a packed storage field: `AND(SLOAD(slot), mask) == 0`.
+fn masked_zero_slot(v: &Val) -> Option<Val> {
+    if let Val::Bin(BinOp::And, a, b) = v {
+        match (&**a, &**b) {
+            (Val::Sload(slot), mask) if is_nonzero_mask(mask) => Some((**slot).clone()),
+            (mask, Val::Sload(slot)) if is_nonzero_mask(mask) => Some((**slot).clone()),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 fn collect_zero_slots(guards: &[Guard]) -> Vec<Val> {
     let mut out = Vec::new();
     for g in guards {
@@ -1270,12 +1321,23 @@ fn collect_zero_slots(guards: &[Guard]) -> Vec<Val> {
             }
             continue;
         }
+        if let Some(slot) = masked_zero_slot(&cond) {
+            if !truth {
+                out.push(slot);
+            }
+            continue;
+        }
         if let Some(rel) = normalize_rel(&g.cond, g.truth)
             && rel.op == RelOp::Eq
         {
             match (&rel.left, &rel.right) {
                 (Val::Sload(slot), Val::Const(0)) | (Val::Const(0), Val::Sload(slot)) => {
                     out.push((**slot).clone());
+                }
+                (other, Val::Const(0)) | (Val::Const(0), other) => {
+                    if let Some(slot) = masked_zero_slot(other) {
+                        out.push(slot);
+                    }
                 }
                 _ => {}
             }
@@ -1285,7 +1347,12 @@ fn collect_zero_slots(guards: &[Guard]) -> Vec<Val> {
 }
 
 fn is_nonzero_value(v: &Val) -> bool {
-    matches!(v, Val::Const(n) if *n != 0)
+    match v {
+        Val::Const(n) => *n != 0,
+        Val::BigConst => true,
+        Val::Bin(BinOp::Or, a, b) => is_nonzero_value(a) || is_nonzero_value(b),
+        _ => false,
+    }
 }
 
 fn detect_double_vote(selector: &str, entry_pc: usize, trace: &FunctionTrace) -> Option<Finding> {
@@ -1342,7 +1409,7 @@ fn is_vote_expr(v: &Val) -> bool {
 }
 
 fn is_vote_expr_or_const(v: &Val) -> bool {
-    is_vote_expr(v) || matches!(v, Val::Const(_))
+    is_vote_expr(v) || matches!(v, Val::Const(_) | Val::BigConst)
 }
 
 fn has_quorum_or_majority_guard(guards: &[Guard]) -> bool {
@@ -1364,7 +1431,7 @@ fn has_quorum_or_majority_guard(guards: &[Guard]) -> bool {
 }
 
 fn is_time_boundary(v: &Val) -> bool {
-    matches!(v, Val::Sload(_) | Val::Const(_))
+    matches!(v, Val::Sload(_) | Val::Const(_) | Val::BigConst)
 }
 
 fn has_time_maturity_guard(guards: &[Guard]) -> bool {
@@ -1372,11 +1439,15 @@ fn has_time_maturity_guard(guards: &[Guard]) -> bool {
         let Some(rel) = normalize_rel(&g.cond, g.truth) else {
             continue;
         };
-        if !matches!(rel.op, RelOp::Gt | RelOp::Ge) {
-            continue;
-        }
         let left_is_time = matches!(rel.left, Val::Number | Val::Timestamp);
-        if left_is_time && is_time_boundary(&rel.right) {
+        let right_is_time = matches!(rel.right, Val::Number | Val::Timestamp);
+        let valid = match rel.op {
+            RelOp::Gt | RelOp::Ge => left_is_time && is_time_boundary(&rel.right),
+            // Equivalent reversed operand order: `endBlock < NUMBER` == `NUMBER > endBlock`.
+            RelOp::Lt | RelOp::Le => right_is_time && is_time_boundary(&rel.left),
+            _ => false,
+        };
+        if valid {
             return true;
         }
     }
@@ -1436,7 +1507,7 @@ fn detect_execute_checks(selector: &str, entry_pc: usize, trace: &FunctionTrace)
 
 fn is_authority_value(v: &Val) -> bool {
     match v {
-        Val::Sload(_) | Val::Address => true,
+        Val::Sload(_) | Val::Address | Val::BigConst => true,
         Val::Const(n) => *n != 0,
         _ => false,
     }
@@ -1695,6 +1766,34 @@ fn body_cast_vote_inverted_lockup(asm: &mut Asm) {
     emit_tally_add_votes(asm);
 }
 
+fn body_cast_vote_locked_spot_balance_reversed(asm: &mut Asm) {
+    // Equivalent valid form: lockUntil > timestamp.
+    emit_require(
+        asm,
+        &Expr::Gt(
+            Box::new(Expr::Sload(lock_until_slot())),
+            Box::new(Expr::Timestamp),
+        ),
+    );
+    emit_receipt_guard_and_write_ok(asm);
+    emit_staticcall_query(asm, SEL_BALANCE_OF);
+    emit_tally_add_votes(asm);
+}
+
+fn body_cast_vote_inverted_lockup_reversed(asm: &mut Asm) {
+    // Expired-lock polarity: lockUntil < timestamp.
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Sload(lock_until_slot())),
+            Box::new(Expr::Timestamp),
+        ),
+    );
+    emit_receipt_guard_and_write_ok(asm);
+    emit_staticcall_query(asm, SEL_BALANCE_OF);
+    emit_tally_add_votes(asm);
+}
+
 fn body_double_vote_missing_guard(asm: &mut Asm) {
     emit_tally_add_votes(asm);
 }
@@ -1736,6 +1835,107 @@ fn body_double_vote_nondominating_check(asm: &mut Asm) {
 
 fn body_double_vote_clean(asm: &mut Asm) {
     emit_receipt_guard_and_write_ok(asm);
+    emit_tally_add_votes(asm);
+}
+
+fn emit_packed_receipt_guard_and_write(asm: &mut Asm, use_eq_zero: bool) {
+    let receipt = receipt_slot();
+    let masked = Expr::And(
+        Box::new(Expr::Sload(receipt.clone())),
+        Box::new(Expr::Const(0xff)),
+    );
+    let guard = if use_eq_zero {
+        Expr::Eq(Box::new(masked), Box::new(Expr::Const(0)))
+    } else {
+        Expr::IsZero(Box::new(masked))
+    };
+    emit_require(asm, &guard);
+    let packed = Expr::Or(
+        Box::new(Expr::And(
+            Box::new(Expr::Sload(receipt.clone())),
+            Box::new(Expr::Const(0xff00)),
+        )),
+        Box::new(Expr::Const(1)),
+    );
+    emit_sstore(asm, &receipt, &packed);
+}
+
+fn body_double_vote_packed_and_or_clean(asm: &mut Asm) {
+    emit_packed_receipt_guard_and_write(asm, false);
+    emit_tally_add_votes(asm);
+}
+
+fn body_double_vote_packed_and_or_eq_clean(asm: &mut Asm) {
+    emit_packed_receipt_guard_and_write(asm, true);
+    emit_tally_add_votes(asm);
+}
+
+fn body_double_vote_packed_inverted_polarity(asm: &mut Asm) {
+    let receipt = receipt_slot();
+    // Inverted: requires (receipt & 0xff) != 0, i.e. only already-voted accounts proceed.
+    emit_require(
+        asm,
+        &Expr::IsZero(Box::new(Expr::IsZero(Box::new(Expr::And(
+            Box::new(Expr::Sload(receipt.clone())),
+            Box::new(Expr::Const(0xff)),
+        ))))),
+    );
+    emit_sstore(
+        asm,
+        &receipt,
+        &Expr::Or(
+            Box::new(Expr::Sload(receipt.clone())),
+            Box::new(Expr::Const(1)),
+        ),
+    );
+    emit_tally_add_votes(asm);
+}
+
+fn body_double_vote_packed_zero_marker(asm: &mut Asm) {
+    let receipt = receipt_slot();
+    emit_require(
+        asm,
+        &Expr::IsZero(Box::new(Expr::And(
+            Box::new(Expr::Sload(receipt.clone())),
+            Box::new(Expr::Const(0xff)),
+        ))),
+    );
+    // OR with zero does not set the hasVoted marker.
+    emit_sstore(
+        asm,
+        &receipt,
+        &Expr::Or(
+            Box::new(Expr::Sload(receipt.clone())),
+            Box::new(Expr::Const(0)),
+        ),
+    );
+    emit_tally_add_votes(asm);
+}
+
+fn emit_tstore(asm: &mut Asm, slot: &Slot, value: &Expr) {
+    emit_expr(asm, value);
+    emit_slot(asm, slot);
+    asm.op(0x5d); // TSTORE
+}
+
+fn body_double_vote_transient_tload_tstore(asm: &mut Asm) {
+    let receipt = receipt_slot();
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Tload(receipt.clone()))));
+    emit_tstore(asm, &receipt, &Expr::Const(1));
+    emit_tally_add_votes(asm);
+}
+
+fn body_double_vote_persistent_guard_transient_write(asm: &mut Asm) {
+    let receipt = receipt_slot();
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(receipt.clone()))));
+    emit_tstore(asm, &receipt, &Expr::Const(1));
+    emit_tally_add_votes(asm);
+}
+
+fn body_double_vote_transient_guard_persistent_write(asm: &mut Asm) {
+    let receipt = receipt_slot();
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Tload(receipt.clone()))));
+    emit_sstore(asm, &receipt, &Expr::Const(1));
     emit_tally_add_votes(asm);
 }
 
@@ -1806,6 +2006,34 @@ fn body_execute_missing_timelock(asm: &mut Asm) {
 fn body_execute_missing_executed_flag(asm: &mut Asm) {
     emit_execute_quorum_ok(asm);
     emit_execute_block_maturity_ok(asm);
+    emit_governance_target_call_and_pop(asm);
+}
+
+fn body_execute_missing_only_executed_eta(asm: &mut Asm) {
+    emit_execute_quorum_ok(asm);
+    emit_execute_eta_maturity_ok(asm);
+    emit_governance_target_call_and_pop(asm);
+}
+
+fn body_execute_mismatched_executed_slot(asm: &mut Asm) {
+    emit_execute_quorum_ok(asm);
+    emit_execute_block_maturity_ok(asm);
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(executed_slot()))));
+    emit_sstore(asm, &canceled_slot(), &Expr::Const(1));
+    emit_governance_target_call_and_pop(asm);
+}
+
+fn body_execute_reversed_maturity_order(asm: &mut Asm) {
+    emit_execute_quorum_ok(asm);
+    // Equivalent to NUMBER > endBlock in reversed operand order.
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Sload(proposal_end_slot())),
+            Box::new(Expr::Number),
+        ),
+    );
+    emit_execute_replay_guard_and_write_ok(asm);
     emit_governance_target_call_and_pop(asm);
 }
 
@@ -1948,6 +2176,43 @@ fn body_params_self_governed(asm: &mut Asm) {
     emit_sstore(asm, &Slot::Const(SLOT_VOTING_DELAY), &Expr::Calldata(4));
 }
 
+fn body_params_self_governed_address_caller_eq(asm: &mut Asm) {
+    // Exact byte order: ADDRESS; CALLER; EQ (reversed operands of CALLER == ADDRESS).
+    asm.op(0x30);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert_tail");
+    emit_sstore(asm, &Slot::Const(SLOT_VOTING_DELAY), &Expr::Calldata(4));
+}
+
+fn body_params_self_governed_caller_address_eq(asm: &mut Asm) {
+    asm.op(0x33);
+    asm.op(0x30);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert_tail");
+    emit_sstore(asm, &Slot::Const(SLOT_VOTING_DELAY), &Expr::Calldata(4));
+}
+
+fn emit_caller_eq_pushed_word(asm: &mut Asm, word: &[u8]) {
+    asm.push_bytes(word);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert_tail");
+}
+
+fn body_cancel_guardian_push20(asm: &mut Asm) {
+    emit_caller_eq_pushed_word(asm, &[0xab; 20]);
+    emit_sstore(asm, &canceled_slot(), &Expr::Const(1));
+}
+
+fn body_params_timelock_push15(asm: &mut Asm) {
+    emit_caller_eq_pushed_word(asm, &[0xcd; 15]);
+    emit_sstore(asm, &Slot::Const(SLOT_VOTING_DELAY), &Expr::Calldata(4));
+}
+
 fn body_governance_noop(asm: &mut Asm) {
     asm.op(0x00);
 }
@@ -2040,6 +2305,18 @@ fn flash_loan_spot_balance_cast_vote_variants_detected() {
 }
 
 #[test]
+fn cast_vote_by_sig_spot_balance_is_critical() {
+    let code = build_contract(&[(
+        SEL_CAST_VOTE_BY_SIG,
+        "fn_cast_sig",
+        body_cast_vote_spot_balance,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_FLASH_LOAN, Severity::Critical);
+    assert_no_detector(&report, DETECTOR_DOUBLE_VOTE);
+}
+
+#[test]
 fn oz_governor_get_past_votes_is_clean() {
     let code = build_contract(&[(
         SEL_CAST_VOTE,
@@ -2080,6 +2357,25 @@ fn spot_balance_with_inverted_lockup_polarity_is_critical() {
         body_cast_vote_inverted_lockup,
     )]);
     let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_FLASH_LOAN, Severity::Critical);
+}
+
+#[test]
+fn spot_balance_reversed_lockup_is_clean_and_expired_reversed_flags() {
+    let clean = build_contract(&[(
+        SEL_CAST_VOTE,
+        "fn_cast_vote",
+        body_cast_vote_locked_spot_balance_reversed,
+    )]);
+    let report = analyze_governance_contract(&clean);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+
+    let expired = build_contract(&[(
+        SEL_CAST_VOTE,
+        "fn_cast_vote",
+        body_cast_vote_inverted_lockup_reversed,
+    )]);
+    let report = analyze_governance_contract(&expired);
     assert_finding(&report, DETECTOR_FLASH_LOAN, Severity::Critical);
 }
 
@@ -2155,6 +2451,57 @@ fn double_vote_same_slot_nested_receipt_guard_is_clean() {
     let code = build_contract(&[(SEL_CAST_VOTE, "fn_cast_vote", body_double_vote_clean)]);
     let report = analyze_governance_contract(&code);
     assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
+fn double_vote_packed_2d_nested_and_or_receipt_is_clean() {
+    let bodies: [FunctionBody; 2] = [
+        body_double_vote_packed_and_or_clean,
+        body_double_vote_packed_and_or_eq_clean,
+    ];
+    for body in bodies {
+        let code = build_contract(&[(SEL_CAST_VOTE, "fn_cast_vote", body)]);
+        let report = analyze_governance_contract(&code);
+        assert!(report.findings.is_empty(), "report: {report:#?}");
+    }
+}
+
+#[test]
+fn double_vote_packed_inverted_polarity_is_critical() {
+    let code = build_contract(&[(
+        SEL_CAST_VOTE,
+        "fn_cast_vote",
+        body_double_vote_packed_inverted_polarity,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_DOUBLE_VOTE, Severity::Critical);
+    assert!(report.findings[0].summary.contains("zero_receipt_guard"));
+}
+
+#[test]
+fn double_vote_packed_zero_marker_write_is_critical() {
+    let code = build_contract(&[(
+        SEL_CAST_VOTE,
+        "fn_cast_vote",
+        body_double_vote_packed_zero_marker,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_DOUBLE_VOTE, Severity::Critical);
+    assert!(report.findings[0].summary.contains("receipt_write"));
+}
+
+#[test]
+fn double_vote_transient_tload_tstore_receipt_is_critical() {
+    let bodies: [FunctionBody; 3] = [
+        body_double_vote_transient_tload_tstore,
+        body_double_vote_persistent_guard_transient_write,
+        body_double_vote_transient_guard_persistent_write,
+    ];
+    for body in bodies {
+        let code = build_contract(&[(SEL_CAST_VOTE, "fn_cast_vote", body)]);
+        let report = analyze_governance_contract(&code);
+        assert_finding(&report, DETECTOR_DOUBLE_VOTE, Severity::Critical);
+    }
 }
 
 #[test]
@@ -2239,6 +2586,66 @@ fn execute_clean_eta_guard_is_clean() {
 }
 
 #[test]
+fn execute_missing_only_quorum_reports_only_quorum() {
+    let code = build_contract(&[(SEL_EXECUTE, "fn_execute", body_execute_missing_quorum)]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_EXECUTE_CHECKS, Severity::High);
+    let summary = &report.findings[0].summary;
+    assert!(summary.contains("quorum_or_majority"), "{summary}");
+    assert!(!summary.contains("end_block_or_eta_maturity"), "{summary}");
+    assert!(!summary.contains("executed_replay_flag"), "{summary}");
+}
+
+#[test]
+fn execute_missing_only_maturity_reports_only_maturity() {
+    let code = build_contract(&[(SEL_EXECUTE, "fn_execute", body_execute_missing_timelock)]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_EXECUTE_CHECKS, Severity::High);
+    let summary = &report.findings[0].summary;
+    assert!(summary.contains("end_block_or_eta_maturity"), "{summary}");
+    assert!(!summary.contains("quorum_or_majority"), "{summary}");
+    assert!(!summary.contains("executed_replay_flag"), "{summary}");
+}
+
+#[test]
+fn execute_missing_only_executed_replay_flag_is_high() {
+    let code = build_contract(&[(
+        SEL_EXECUTE,
+        "fn_execute",
+        body_execute_missing_only_executed_eta,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_EXECUTE_CHECKS, Severity::High);
+    let summary = &report.findings[0].summary;
+    assert!(summary.contains("executed_replay_flag"), "{summary}");
+    assert!(!summary.contains("quorum_or_majority"), "{summary}");
+    assert!(!summary.contains("end_block_or_eta_maturity"), "{summary}");
+}
+
+#[test]
+fn execute_mismatched_executed_slot_write_is_high() {
+    let code = build_contract(&[(
+        SEL_EXECUTE,
+        "fn_execute",
+        body_execute_mismatched_executed_slot,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert_finding(&report, DETECTOR_EXECUTE_CHECKS, Severity::High);
+    assert!(report.findings[0].summary.contains("executed_replay_flag"));
+}
+
+#[test]
+fn execute_reversed_maturity_operand_order_is_clean() {
+    let code = build_contract(&[(
+        SEL_EXECUTE,
+        "fn_execute",
+        body_execute_reversed_maturity_order,
+    )]);
+    let report = analyze_governance_contract(&code);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
 fn cancel_missing_caller_guard_is_high() {
     let code = build_contract(&[(SEL_CANCEL, "fn_cancel", body_cancel_missing_auth)]);
     let report = analyze_governance_contract(&code);
@@ -2304,6 +2711,58 @@ fn parameter_setter_self_governed_caller_is_address_clean() {
 }
 
 #[test]
+fn parameter_setter_reversed_address_caller_eq_is_clean() {
+    let bodies: [FunctionBody; 2] = [
+        body_params_self_governed_address_caller_eq,
+        body_params_self_governed_caller_address_eq,
+    ];
+    for body in bodies {
+        let code = build_contract(&[(SEL_SET_VOTING_DELAY, "fn_set_delay", body)]);
+        let report = analyze_governance_contract(&code);
+        assert!(report.findings.is_empty(), "report: {report:#?}");
+    }
+}
+
+#[test]
+fn parameter_setter_push15_and_push20_authority_guards_are_clean() {
+    let push20 = build_contract(&[(SEL_CANCEL, "fn_cancel", body_cancel_guardian_push20)]);
+    let report = analyze_governance_contract(&push20);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+
+    let push15 = build_contract(&[(
+        SEL_SET_VOTING_DELAY,
+        "fn_set_delay",
+        body_params_timelock_push15,
+    )]);
+    let report = analyze_governance_contract(&push15);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
+fn cancel_with_decoy_guard_in_another_function_is_high() {
+    let code = build_contract(&[
+        (
+            SEL_SET_VOTING_PERIOD,
+            "fn_set_period_guarded",
+            body_cancel_guardian_auth,
+        ),
+        (
+            SEL_CANCEL,
+            "fn_cancel_unprotected",
+            body_cancel_missing_auth,
+        ),
+    ]);
+    let report = analyze_governance_contract(&code);
+    let findings: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.detector == DETECTOR_UNPROTECTED_MUTATION)
+        .collect();
+    assert_eq!(findings.len(), 1, "report: {report:#?}");
+    assert_eq!(findings[0].selector, "0x40e58ee5");
+}
+
+#[test]
 fn propose_and_queue_are_not_misflagged() {
     let code = build_contract(&[
         (SEL_PROPOSE, "fn_propose", body_governance_noop),
@@ -2350,6 +2809,41 @@ fn cbor_metadata_anti_spoof_is_stripped() {
     cbor.extend_from_slice(&[0x64, b'd', b'a', b't', b'a']);
     let mut spoof = SEL_BALANCE_OF.to_be_bytes().to_vec();
     spoof.extend_from_slice(&[0x34, 0x5f, 0xfd, 0x60, 0x00, 0x51, 0x56, 0x5b, 0x5b, 0x00]);
+    cbor.extend_from_slice(&cbor_bytes(&spoof));
+    let cbor_len = cbor.len() as u16;
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&cbor_len.to_be_bytes());
+
+    let report = analyze_governance_contract(&raw);
+    assert_eq!(report.exec_len, clean_len);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+    assert!(report.raw_len > clean_len);
+}
+
+#[test]
+fn cbor_data_section_with_all_governance_selectors_is_isolated() {
+    let mut raw = build_contract(&[(
+        SEL_CAST_VOTE,
+        "fn_cast_vote",
+        body_cast_vote_checkpointed_past_votes,
+    )]);
+    let clean_len = raw.len();
+    let mut cbor = Vec::new();
+    cbor.push(0xa2);
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c']);
+    cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x14]);
+    cbor.extend_from_slice(&[0x64, b'd', b'a', b't', b'a']);
+    let mut spoof = Vec::new();
+    for selector in [
+        SEL_CAST_VOTE,
+        SEL_CAST_VOTE_WITH_REASON,
+        SEL_CAST_VOTE_BY_SIG,
+        SEL_EXECUTE,
+        SEL_BALANCE_OF,
+    ] {
+        spoof.extend_from_slice(&selector.to_be_bytes());
+    }
+    spoof.extend_from_slice(&[0x60, 0x00, 0x51, 0x56, 0x5b, 0x5b, 0x00]);
     cbor.extend_from_slice(&cbor_bytes(&spoof));
     let cbor_len = cbor.len() as u16;
     raw.extend_from_slice(&cbor);
