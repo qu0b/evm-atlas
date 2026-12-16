@@ -12,4 +12,5 @@ redb.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tiny-keccak.workspace = true
 zstd.workspace = true

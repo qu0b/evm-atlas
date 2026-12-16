@@ -32,6 +32,10 @@ enum Command {
     Stats(cmd::stats::Args),
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
+    /// Deterministically verify a source/decompilation submission against target runtime bytecode.
+    VerifySubmission(cmd::verify_submission::Args),
+    /// Roll up or display overarching decompilation progress across indexed contracts.
+    Progress(cmd::progress::Args),
 }
 
 fn main() -> Result<()> {
@@ -45,5 +49,7 @@ fn main() -> Result<()> {
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),
+        Command::VerifySubmission(args) => cmd::verify_submission::run(args),
+        Command::Progress(args) => cmd::progress::run(args),
     }
 }

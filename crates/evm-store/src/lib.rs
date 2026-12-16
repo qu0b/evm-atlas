@@ -1,4 +1,6 @@
+pub mod progress;
 pub mod sigs;
+pub mod verify;
 
 use anyhow::{Context, Result};
 use evm_re::ContractAnalysis;

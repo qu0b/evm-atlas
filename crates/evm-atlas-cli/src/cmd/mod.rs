@@ -3,6 +3,8 @@ pub mod disasm;
 pub mod emit;
 pub mod fetch;
 pub mod ingest_jsonl;
+pub mod progress;
 pub mod query_selector;
 pub mod reanalyze;
 pub mod stats;
+pub mod verify_submission;
