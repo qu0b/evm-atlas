@@ -141,6 +141,8 @@ pub struct CallEdge {
     pub kind: CallKind,
     pub target: CallTarget,
     pub to_selector: Option<[u8; 4]>,
+    /// True only when a dominating `CALLER == owner` guard protects this delegate-family edge.
+    pub owner_guarded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub struct ContractNode {
     pub exec_len: usize,
     pub implemented_selectors: Vec<[u8; 4]>,
     pub has_fallback: bool,
+    pub is_proxy: bool,
     pub has_owner_guard: bool,
     pub has_selfdestruct: bool,
     pub outbound: Vec<CallEdge>,
@@ -511,6 +514,11 @@ pub fn address_hex(address: &Address) -> String {
     format!("0x{}", hex::encode(address))
 }
 
+/// EVM precompile addresses `0x01..=0x11` (ecrecover through BLS12-381).
+fn is_precompile_address(address: &Address) -> bool {
+    address[..18].iter().all(|&b| b == 0) && address[18] == 0 && (1..=0x11).contains(&address[19])
+}
+
 pub fn selector_hex(selector: &[u8; 4]) -> String {
     format!("0x{}", hex::encode(selector))
 }
@@ -608,6 +616,13 @@ impl Word {
             Word::Address(addr) => Some(CallTarget::Address(*addr)),
             Word::Storage(slot) => Some(CallTarget::Dynamic(DynamicTarget::Storage(*slot))),
             Word::Calldata => Some(CallTarget::Dynamic(DynamicTarget::Calldata)),
+            // Small constants (notably precompiles 0x01..0x11) and full words with 12
+            // leading zero bytes are valid 160-bit call targets.
+            Word::Const(word) if word[..12].iter().all(|&b| b == 0) => {
+                let mut addr = [0u8; 20];
+                addr.copy_from_slice(&word[12..]);
+                Some(CallTarget::Address(addr))
+            }
             Word::Const(_) | Word::Caller | Word::Unknown => None,
         }
     }
@@ -678,6 +693,7 @@ struct RawCall {
     target: CallTarget,
     to_selector: Option<[u8; 4]>,
     block_pc: usize,
+    call_pc: usize,
 }
 
 /// Extract reachable outbound call edges and selector info for a single contract.
@@ -701,7 +717,7 @@ pub fn analyze_contract(contract: &EcosystemContract) -> ContractNode {
     implemented_selectors.dedup();
 
     let has_fallback = analysis.dispatch.has_fallback_or_receive;
-    let has_owner_guard = detect_owner_guard(&reachable, &cfg, &insns);
+    let guards = detect_owner_guards(&reachable, &cfg, &insns);
 
     let mut has_selfdestruct = false;
     let mut raw_calls: Vec<RawCall> = Vec::new();
@@ -719,6 +735,9 @@ pub fn analyze_contract(contract: &EcosystemContract) -> ContractNode {
             break;
         }
     }
+    let is_proxy = analysis.proxy.kind != evm_re::proxy::ProxyKind::None
+        && (analysis.proxy.kind == evm_re::proxy::ProxyKind::Eip7702Delegation
+            || raw_calls.iter().any(|call| call.kind.is_delegate_family()));
 
     let function_reachability: Vec<([u8; 4], BTreeSet<usize>)> = analysis
         .dispatch
@@ -732,21 +751,53 @@ pub fn analyze_contract(contract: &EcosystemContract) -> ContractNode {
         })
         .collect();
 
-    let mut edge_set: BTreeSet<CallEdge> = BTreeSet::new();
+    type EdgeKey = (
+        Address,
+        Option<[u8; 4]>,
+        CallKind,
+        CallTarget,
+        Option<[u8; 4]>,
+    );
+    let mut edge_map: BTreeMap<EdgeKey, bool> = BTreeMap::new();
+    let mut has_owner_guard = false;
     for raw in raw_calls {
         let from_selector = function_reachability
             .iter()
             .filter(|(_, reach)| reach.contains(&raw.block_pc))
             .map(|(selector, _)| *selector)
             .min();
-        edge_set.insert(CallEdge {
-            from: contract.address,
+        let dominated = guards
+            .iter()
+            .any(|guard| guard_dominates_call(&cfg, guard, raw.block_pc, raw.call_pc));
+        if dominated {
+            has_owner_guard = true;
+        }
+        let owner_guarded = raw.kind.is_delegate_family() && dominated;
+        let key = (
+            contract.address,
             from_selector,
-            kind: raw.kind,
-            target: raw.target,
-            to_selector: raw.to_selector,
-        });
+            raw.kind,
+            raw.target,
+            raw.to_selector,
+        );
+        edge_map
+            .entry(key)
+            .and_modify(|guarded| *guarded &= owner_guarded)
+            .or_insert(owner_guarded);
     }
+    let outbound: Vec<CallEdge> = edge_map
+        .into_iter()
+        .map(
+            |((from, from_selector, kind, target, to_selector), owner_guarded)| CallEdge {
+                from,
+                from_selector,
+                kind,
+                target,
+                to_selector,
+                owner_guarded,
+            },
+        )
+        .collect();
 
     ContractNode {
         label: contract.label.clone(),
@@ -755,53 +806,246 @@ pub fn analyze_contract(contract: &EcosystemContract) -> ContractNode {
         exec_len: analysis.exec_len,
         implemented_selectors,
         has_fallback,
+        is_proxy,
         has_owner_guard,
         has_selfdestruct,
-        outbound: edge_set.into_iter().collect(),
+        outbound,
     }
 }
 
-fn detect_owner_guard(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnerGuardSite {
+    block_pc: usize,
+    jumpi_pc: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JumpCondition {
+    CallerEq,
+    CallerNeq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardVal {
+    Caller,
+    Origin,
+    Const,
+    Storage,
+    Other,
+    CallerEq,
+    CallerNeq,
+    OriginEq,
+    OriginNeq,
+}
+
+trait PopGuardVal {
+    fn pop_or_other(&mut self) -> GuardVal;
+}
+
+impl PopGuardVal for Vec<GuardVal> {
+    fn pop_or_other(&mut self) -> GuardVal {
+        self.pop().unwrap_or(GuardVal::Other)
+    }
+}
+
+fn eval_guard_condition(block_insns: &[Instruction]) -> Option<JumpCondition> {
+    let mut stack: Vec<GuardVal> = Vec::new();
+    let mut condition = None;
+    for insn in block_insns {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f..=0x7f => stack.push(GuardVal::Const),
+            0x80..=0x8f => {
+                let depth = (byte - 0x80) as usize;
+                if stack.len() > depth {
+                    let value = stack[stack.len() - 1 - depth];
+                    stack.push(value);
+                } else {
+                    stack.push(GuardVal::Other);
+                }
+            }
+            0x90..=0x9f => {
+                let depth = (byte - 0x90 + 1) as usize;
+                if stack.len() > depth {
+                    let top = stack.len() - 1;
+                    stack.swap(top, top - depth);
+                }
+            }
+            0x50 => {
+                stack.pop_or_other();
+            }
+            0x32 => stack.push(GuardVal::Origin),
+            0x33 => stack.push(GuardVal::Caller),
+            0x54 => {
+                stack.pop_or_other();
+                stack.push(GuardVal::Storage);
+            }
+            0x14 => {
+                let a = stack.pop_or_other();
+                let b = stack.pop_or_other();
+                stack.push(match (a, b) {
+                    (GuardVal::Caller, GuardVal::Const | GuardVal::Storage)
+                    | (GuardVal::Const | GuardVal::Storage, GuardVal::Caller) => GuardVal::CallerEq,
+                    (GuardVal::Origin, GuardVal::Const | GuardVal::Storage)
+                    | (GuardVal::Const | GuardVal::Storage, GuardVal::Origin) => GuardVal::OriginEq,
+                    _ => GuardVal::Other,
+                });
+            }
+            0x15 => {
+                let value = stack.pop_or_other();
+                stack.push(match value {
+                    GuardVal::CallerEq => GuardVal::CallerNeq,
+                    GuardVal::CallerNeq => GuardVal::CallerEq,
+                    GuardVal::OriginEq => GuardVal::OriginNeq,
+                    GuardVal::OriginNeq => GuardVal::OriginEq,
+                    _ => GuardVal::Other,
+                });
+            }
+            0x18 | 0x03 => {
+                let a = stack.pop_or_other();
+                let b = stack.pop_or_other();
+                stack.push(match (a, b) {
+                    (GuardVal::Caller, GuardVal::Const | GuardVal::Storage)
+                    | (GuardVal::Const | GuardVal::Storage, GuardVal::Caller) => {
+                        GuardVal::CallerNeq
+                    }
+                    (GuardVal::Origin, GuardVal::Const | GuardVal::Storage)
+                    | (GuardVal::Const | GuardVal::Storage, GuardVal::Origin) => {
+                        GuardVal::OriginNeq
+                    }
+                    _ => GuardVal::Other,
+                });
+            }
+            0x57 => {
+                stack.pop_or_other(); // jump destination
+                condition = Some(stack.pop_or_other());
+                break;
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    stack.pop_or_other();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(GuardVal::Other);
+                }
+            }
+        }
+    }
+    match condition? {
+        GuardVal::CallerEq => Some(JumpCondition::CallerEq),
+        GuardVal::CallerNeq => Some(JumpCondition::CallerNeq),
+        _ => None,
+    }
+}
+
+fn detect_owner_guards(
     reachable: &BTreeSet<usize>,
     cfg: &ControlFlowGraph,
     insns: &[Instruction],
-) -> bool {
+) -> Vec<OwnerGuardSite> {
+    let mut guards = Vec::new();
     for &block_pc in reachable {
         let Some(block) = cfg.blocks.get(&block_pc) else {
             continue;
         };
         let block_insns = &insns[block.insn_start..block.insn_end];
-        for (idx, insn) in block_insns.iter().enumerate() {
-            if insn.opcode.byte != 0x57 {
-                continue;
+        let Some(last) = block_insns.last() else {
+            continue;
+        };
+        if last.opcode.byte != 0x57 {
+            continue;
+        }
+        let Some(condition) = eval_guard_condition(block_insns) else {
+            continue;
+        };
+        let true_pc = block
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+            .map(|e| e.target_pc);
+        let false_pc = block
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
+            .map(|e| e.target_pc);
+        let (true_pc, false_pc) = match (true_pc, false_pc) {
+            (Some(t), Some(f)) => (t, f),
+            _ => continue,
+        };
+        let valid = match condition {
+            // `CALLER != owner` taken => revert; fallthrough is the guarded continuation.
+            JumpCondition::CallerNeq => {
+                is_revert_sink(cfg, true_pc, 0) && !is_revert_sink(cfg, false_pc, 0)
             }
-            let start = idx.saturating_sub(16);
-            let window = &block_insns[start..idx];
-            let has_caller = window.iter().any(|i| i.opcode.byte == 0x33);
-            let has_comparison = window
-                .iter()
-                .any(|i| matches!(i.opcode.byte, 0x14 | 0x18 | 0x03));
-            if !(has_caller && has_comparison) {
-                continue;
+            // `CALLER == owner` taken => guarded continuation; fallthrough reverts.
+            JumpCondition::CallerEq => {
+                is_revert_sink(cfg, false_pc, 0) && !is_revert_sink(cfg, true_pc, 0)
             }
-            let jumps_to_revert = block.edges.iter().any(|edge| {
-                let Some(target) = cfg.blocks.get(&edge.target_pc) else {
-                    return false;
-                };
-                target.ends_with_revert
-                    || (target.edges.len() == 1
-                        && target.edges[0].kind == EdgeKind::Jump
-                        && cfg
-                            .blocks
-                            .get(&target.edges[0].target_pc)
-                            .is_some_and(|next| next.ends_with_revert))
+        };
+        if valid {
+            guards.push(OwnerGuardSite {
+                block_pc,
+                jumpi_pc: last.pc,
             });
-            if jumps_to_revert {
-                return true;
+        }
+    }
+    guards
+}
+
+fn is_revert_sink(cfg: &ControlFlowGraph, block_pc: usize, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Some(block) = cfg.blocks.get(&block_pc) else {
+        return false;
+    };
+    if block.ends_with_revert {
+        return true;
+    }
+    if block.edges.len() == 1
+        && matches!(block.edges[0].kind, EdgeKind::Jump | EdgeKind::Fallthrough)
+    {
+        return is_revert_sink(cfg, block.edges[0].target_pc, depth + 1);
+    }
+    false
+}
+
+fn guard_dominates_call(
+    cfg: &ControlFlowGraph,
+    guard: &OwnerGuardSite,
+    call_block_pc: usize,
+    call_pc: usize,
+) -> bool {
+    if guard.block_pc == call_block_pc {
+        return guard.jumpi_pc < call_pc;
+    }
+    if guard.block_pc == 0 {
+        return true;
+    }
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    visited.insert(0);
+    queue.push_back(0);
+    while let Some(pc) = queue.pop_front() {
+        if pc == call_block_pc {
+            return false;
+        }
+        if visited.len() > MAX_REACHABLE_BLOCKS {
+            return false;
+        }
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        for edge in &block.edges {
+            if edge.target_pc == guard.block_pc {
+                continue;
+            }
+            if visited.insert(edge.target_pc) {
+                queue.push_back(edge.target_pc);
             }
         }
     }
-    false
+    true
 }
 
 fn simulate_block(
@@ -913,10 +1157,21 @@ fn simulate_block(
                 let to = pop_word(&mut stack);
                 let _value = pop_word(&mut stack);
                 let args_offset = pop_word(&mut stack);
-                let _args_size = pop_word(&mut stack);
+                let args_size = pop_word(&mut stack);
                 let _ret_offset = pop_word(&mut stack);
                 let _ret_size = pop_word(&mut stack);
-                record_call(out, CallKind::Call, &to, &args_offset, &memory, block_pc);
+                record_call(
+                    out,
+                    CallKind::Call,
+                    &to,
+                    &args_offset,
+                    &args_size,
+                    &memory,
+                    CallSite {
+                        block_pc,
+                        call_pc: insn.pc,
+                    },
+                );
                 stack.push(Word::Unknown);
             }
             0xf2 => {
@@ -925,7 +1180,7 @@ fn simulate_block(
                 let to = pop_word(&mut stack);
                 let _value = pop_word(&mut stack);
                 let args_offset = pop_word(&mut stack);
-                let _args_size = pop_word(&mut stack);
+                let args_size = pop_word(&mut stack);
                 let _ret_offset = pop_word(&mut stack);
                 let _ret_size = pop_word(&mut stack);
                 record_call(
@@ -933,8 +1188,12 @@ fn simulate_block(
                     CallKind::CallCode,
                     &to,
                     &args_offset,
+                    &args_size,
                     &memory,
-                    block_pc,
+                    CallSite {
+                        block_pc,
+                        call_pc: insn.pc,
+                    },
                 );
                 stack.push(Word::Unknown);
             }
@@ -943,7 +1202,7 @@ fn simulate_block(
                 let _gas = pop_word(&mut stack);
                 let to = pop_word(&mut stack);
                 let args_offset = pop_word(&mut stack);
-                let _args_size = pop_word(&mut stack);
+                let args_size = pop_word(&mut stack);
                 let _ret_offset = pop_word(&mut stack);
                 let _ret_size = pop_word(&mut stack);
                 record_call(
@@ -951,8 +1210,12 @@ fn simulate_block(
                     CallKind::DelegateCall,
                     &to,
                     &args_offset,
+                    &args_size,
                     &memory,
-                    block_pc,
+                    CallSite {
+                        block_pc,
+                        call_pc: insn.pc,
+                    },
                 );
                 stack.push(Word::Unknown);
             }
@@ -961,7 +1224,7 @@ fn simulate_block(
                 let _gas = pop_word(&mut stack);
                 let to = pop_word(&mut stack);
                 let args_offset = pop_word(&mut stack);
-                let _args_size = pop_word(&mut stack);
+                let args_size = pop_word(&mut stack);
                 let _ret_offset = pop_word(&mut stack);
                 let _ret_size = pop_word(&mut stack);
                 record_call(
@@ -969,8 +1232,12 @@ fn simulate_block(
                     CallKind::StaticCall,
                     &to,
                     &args_offset,
+                    &args_size,
                     &memory,
-                    block_pc,
+                    CallSite {
+                        block_pc,
+                        call_pc: insn.pc,
+                    },
                 );
                 stack.push(Word::Unknown);
             }
@@ -986,13 +1253,20 @@ fn simulate_block(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CallSite {
+    block_pc: usize,
+    call_pc: usize,
+}
+
 fn record_call(
     out: &mut Vec<RawCall>,
     kind: CallKind,
     to: &Word,
     args_offset: &Word,
+    args_size: &Word,
     memory: &AbstractMemory,
-    block_pc: usize,
+    site: CallSite,
 ) {
     if out.len() >= MAX_EDGES_PER_CONTRACT {
         return;
@@ -1000,14 +1274,22 @@ fn record_call(
     let Some(target) = to.as_target() else {
         return;
     };
-    let to_selector = args_offset
-        .as_usize()
-        .and_then(|offset| memory.selector_at(offset));
+    // A calldata payload shorter than 4 bytes cannot carry a function selector.
+    // In particular `CALL(..., argsSize = 0)` must not read stale scratch memory.
+    let has_selector_space = args_size.as_usize().is_some_and(|size| size >= 4);
+    let to_selector = if has_selector_space {
+        args_offset
+            .as_usize()
+            .and_then(|offset| memory.selector_at(offset))
+    } else {
+        None
+    };
     out.push(RawCall {
         kind,
         target,
         to_selector,
-        block_pc,
+        block_pc: site.block_pc,
+        call_pc: site.call_pc,
     });
 }
 
@@ -1309,13 +1591,19 @@ pub fn analyze_ecosystem(bundle: &EcosystemBundle) -> EcosystemReport {
         let CallTarget::Address(to) = edge.target else {
             continue;
         };
+        if is_precompile_address(&to) {
+            continue;
+        }
         let Some(target_node) = node_index.get(&to) else {
             continue;
         };
         let Some(to_selector) = edge.to_selector else {
             continue;
         };
-        if target_node.has_fallback || target_node.implemented_selectors.contains(&to_selector) {
+        if target_node.has_fallback
+            || target_node.is_proxy
+            || target_node.implemented_selectors.contains(&to_selector)
+        {
             continue;
         }
         let detail = format!(
@@ -1335,11 +1623,11 @@ pub fn analyze_ecosystem(bundle: &EcosystemBundle) -> EcosystemReport {
 
     // --- Unrestricted calldata-controlled DELEGATECALL ----------------------------------
     for node in &nodes {
-        if node.has_owner_guard {
-            continue;
-        }
         for edge in &edges {
             if edge.from != node.address || !edge.kind.is_delegate_family() {
+                continue;
+            }
+            if edge.owner_guarded {
                 continue;
             }
             if matches!(edge.target, CallTarget::Dynamic(DynamicTarget::Calldata)) {
@@ -1805,12 +2093,43 @@ fn delegatecall_only_contract(
     address: Address,
     target_address: Address,
 ) -> EcosystemContract {
+    call_only_contract(label, address, CallKind::DelegateCall, target_address)
+}
+
+fn call_only_contract(
+    label: &str,
+    address: Address,
+    kind: CallKind,
+    target_address: Address,
+) -> EcosystemContract {
     let mut asm = Asm::new();
-    emit_call(&mut asm, CallKind::DelegateCall, 0x80, 0x24, None, |asm| {
+    emit_call(&mut asm, kind, 0x80, 0x00, None, |asm| {
         asm.push_address(&target_address)
     });
     asm.op(0x00);
     EcosystemContract::new(label, address, asm.finish())
+}
+
+fn multi_delegate_contract(
+    label: &str,
+    address: Address,
+    targets: &[Address],
+) -> EcosystemContract {
+    let mut asm = Asm::new();
+    for target in targets {
+        emit_call(&mut asm, CallKind::DelegateCall, 0x80, 0x00, None, |asm| {
+            asm.push_address(target)
+        });
+    }
+    asm.op(0x00);
+    EcosystemContract::new(label, address, asm.finish())
+}
+
+fn emit_dynamic_delegate(asm: &mut Asm) {
+    emit_call(asm, CallKind::DelegateCall, 0x80, 0x24, None, |asm| {
+        asm.push_data(&[0x04]);
+        asm.op(0x35); // CALLDATALOAD(4) -> arbitrary target
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2709,4 +3028,499 @@ fn indirect_delegate_cycle_with_three_contracts_is_flagged() {
     let findings = report.findings_of_kind(FindingKind::DelegatecallCycle);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].chain, vec![a, b, c]);
+}
+
+#[test]
+fn call_arity_and_args_size_gate_outbound_selector_extraction() {
+    let a = test_address(70);
+    let b = test_address(71);
+    let c = test_address(72);
+    let implemented = selector_from_signature("implemented()");
+    let missing = selector_from_signature("missing()");
+
+    let body = body_emit(|asm| {
+        // CALL with argsSize == 0: stale scratch memory must not be read as a selector.
+        write_outbound_selector(asm, 0x80, missing, SelectorPattern::Shl224);
+        emit_call(asm, CallKind::Call, 0x80, 0x00, None, |asm| {
+            asm.push_address(&b)
+        });
+        // STATICCALL with argsSize < 4: still too short to carry a selector.
+        write_outbound_selector(asm, 0x80, missing, SelectorPattern::Shl224);
+        emit_call(asm, CallKind::StaticCall, 0x80, 0x03, None, |asm| {
+            asm.push_address(&c)
+        });
+        // Positive control: 4-byte argsSize at a distinct argsOffset is extracted exactly.
+        emit_call(
+            asm,
+            CallKind::Call,
+            0xa0,
+            0x04,
+            Some((implemented, SelectorPattern::Shl224)),
+            |asm| asm.push_address(&b),
+        );
+    });
+    let caller = contract_with_dispatcher("Caller", a, &[([1, 2, 3, 4], body)], None);
+    let target_b = make_selector_node("TargetB", b, &[implemented], false);
+    let target_c = make_selector_node("TargetC", c, &[selector_from_signature("other()")], false);
+
+    let node = analyze_contract(&caller);
+    assert!(node.outbound.iter().any(|e| {
+        e.kind == CallKind::Call && e.target == CallTarget::Address(b) && e.to_selector.is_none()
+    }));
+    assert!(node.outbound.iter().any(|e| {
+        e.kind == CallKind::StaticCall
+            && e.target == CallTarget::Address(c)
+            && e.to_selector.is_none()
+    }));
+    assert!(node.outbound.iter().any(|e| {
+        e.kind == CallKind::Call
+            && e.target == CallTarget::Address(b)
+            && e.to_selector == Some(implemented)
+    }));
+
+    let report = EcosystemBundle::new(vec![caller, target_b, target_c]).analyze();
+    assert!(
+        report
+            .findings_of_kind(FindingKind::MissingTargetSelector)
+            .is_empty(),
+        "stale memory below argsSize 4 produced a phantom selector: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn regular_call_and_staticcall_to_selfdestruct_are_not_delegate_fp() {
+    let a = test_address(73);
+    let b = test_address(74);
+    let c = test_address(75);
+    let killer = minimal_selfdestruct_contract("Killer", b);
+    let caller = call_only_contract("Caller", a, CallKind::Call, b);
+    let static_caller = call_only_contract("StaticCaller", c, CallKind::StaticCall, b);
+    let report = EcosystemBundle::new(vec![caller, static_caller, killer]).analyze();
+
+    assert!(report.edges.iter().any(|e| {
+        e.from == a && e.kind == CallKind::Call && e.target == CallTarget::Address(b)
+    }));
+    assert!(report.edges.iter().any(|e| {
+        e.from == c && e.kind == CallKind::StaticCall && e.target == CallTarget::Address(b)
+    }));
+    assert!(report.node(&b).unwrap().has_selfdestruct);
+    assert!(
+        report
+            .findings_of_kind(FindingKind::TransitiveDelegatecallSelfdestruct)
+            .is_empty(),
+        "regular CALL/STATICCALL to a selfdestructing contract must not be transitive delegate FPs"
+    );
+}
+
+#[test]
+fn callcode_delegate_family_chain_to_selfdestruct_is_flagged() {
+    let x = test_address(76);
+    let y = test_address(77);
+    let z = test_address(78);
+    let cx = delegatecall_only_contract("X", x, y);
+    let cy = call_only_contract("Y", y, CallKind::CallCode, z);
+    let cz = minimal_selfdestruct_contract("Z", z);
+    let report = EcosystemBundle::new(vec![cx, cy, cz]).analyze();
+    let findings = report.findings_of_kind(FindingKind::TransitiveDelegatecallSelfdestruct);
+    assert_eq!(findings.len(), 2);
+    assert_eq!(
+        findings
+            .iter()
+            .find(|f| f.chain.first() == Some(&x))
+            .unwrap()
+            .chain,
+        vec![x, y, z]
+    );
+    assert_eq!(
+        findings
+            .iter()
+            .find(|f| f.chain.first() == Some(&y))
+            .unwrap()
+            .chain,
+        vec![y, z]
+    );
+}
+
+#[test]
+fn cyclic_delegate_chain_to_selfdestruct_is_bounded_and_shortest() {
+    let a = test_address(80);
+    let b = test_address(81);
+    let c = test_address(82);
+    let d = test_address(83);
+    let e = test_address(84);
+    let ca = multi_delegate_contract("A", a, &[b, d]);
+    let cb = multi_delegate_contract("B", b, &[a, c]);
+    let cc = minimal_selfdestruct_contract("C", c);
+    let cd = multi_delegate_contract("D", d, &[e]);
+    let ce = multi_delegate_contract("E", e, &[c]);
+    let report = EcosystemBundle::new(vec![ca, cb, cc, cd, ce]).analyze();
+
+    let findings = report.findings_of_kind(FindingKind::TransitiveDelegatecallSelfdestruct);
+    assert_eq!(findings.len(), 4);
+    let chain_of = |start: Address| {
+        findings
+            .iter()
+            .find(|f| f.chain.first() == Some(&start))
+            .unwrap_or_else(|| panic!("missing finding for {start:?}"))
+            .chain
+            .clone()
+    };
+    // BFS picks the 2-hop A -> B -> C witness over the longer A -> D -> E -> C branch.
+    assert_eq!(chain_of(a), vec![a, b, c]);
+    assert_eq!(chain_of(b), vec![b, c]);
+    assert_eq!(chain_of(d), vec![d, e, c]);
+    assert_eq!(chain_of(e), vec![e, c]);
+
+    let cycles = report.findings_of_kind(FindingKind::DelegatecallCycle);
+    assert_eq!(cycles.len(), 1);
+    assert_eq!(cycles[0].chain, vec![a, b]);
+
+    // Different input orderings must keep the same shortest witness chains and output bytes.
+    let ca = multi_delegate_contract("A", a, &[b, d]);
+    let cb = multi_delegate_contract("B", b, &[a, c]);
+    let cc = minimal_selfdestruct_contract("C", c);
+    let cd = multi_delegate_contract("D", d, &[e]);
+    let ce = multi_delegate_contract("E", e, &[c]);
+    let shuffled = EcosystemBundle::new(vec![ce, cc, cb, ca, cd]).analyze();
+    assert_eq!(report.findings, shuffled.findings);
+    assert_eq!(report.to_dot(), shuffled.to_dot());
+    assert_eq!(report.to_json(), shuffled.to_json());
+}
+
+#[test]
+fn eip1967_proxy_delegatecall_target_not_missing_selector_fp() {
+    let caller_addr = test_address(85);
+    let proxy_addr = test_address(86);
+    let impl_addr = test_address(87);
+    let missing = selector_from_signature("proxiedMissing()");
+    let caller_body = single_call_body(
+        CallKind::Call,
+        proxy_addr,
+        0x80,
+        missing,
+        SelectorPattern::Shl224,
+    );
+    let caller =
+        contract_with_dispatcher("Caller", caller_addr, &[([9, 9, 9, 9], caller_body)], None);
+
+    // EIP-1967 proxy that forwards every call via an unconditional DELEGATECALL
+    // (no CALLDATASIZE<4 branch, so has_fallback stays false).
+    let impl_slot = parse_hex_32(EIP1967_IMPL_SLOT_HEX);
+    let mut proxy_asm = Asm::new();
+    emit_call(
+        &mut proxy_asm,
+        CallKind::DelegateCall,
+        0x80,
+        0x24,
+        None,
+        |asm| {
+            asm.push_word(&impl_slot);
+            asm.op(0x54);
+        },
+    );
+    proxy_asm.op(0x00);
+    let proxy = EcosystemContract::new("Proxy", proxy_addr, proxy_asm.finish())
+        .with_storage_address(impl_slot, impl_addr);
+    let implementation = make_selector_node("Impl", impl_addr, &[missing], false);
+
+    let report = EcosystemBundle::new(vec![caller, proxy, implementation]).analyze();
+    let proxy_node = report.node(&proxy_addr).unwrap();
+    assert!(proxy_node.is_proxy);
+    assert!(!proxy_node.has_fallback);
+    assert!(report.edges.iter().any(|e| {
+        e.from == caller_addr
+            && e.kind == CallKind::Call
+            && e.target == CallTarget::Address(proxy_addr)
+            && e.to_selector == Some(missing)
+    }));
+    assert!(
+        report
+            .findings_of_kind(FindingKind::MissingTargetSelector)
+            .is_empty(),
+        "delegatecall proxy should not be flagged as missing selector: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn precompile_calls_do_not_flag_missing_target_selector() {
+    let caller_addr = test_address(88);
+    let ecrecover_addr = parse_hex_address("0000000000000000000000000000000000000001");
+    let kzg_addr = parse_hex_address("000000000000000000000000000000000000000a");
+    let ecrecover_sel = selector_from_signature("ecrecover(bytes32,uint8,bytes32,bytes32)");
+    let kzg_sel = selector_from_signature("verifyKzgProof()");
+    let body = body_emit(|asm| {
+        emit_call(
+            asm,
+            CallKind::StaticCall,
+            0x80,
+            0x24,
+            Some((ecrecover_sel, SelectorPattern::Shl224)),
+            |asm| asm.push_address(&ecrecover_addr),
+        );
+        // Precompile 0x0a is a small constant pushed as PUSH1 0x0a.
+        emit_call(
+            asm,
+            CallKind::StaticCall,
+            0xa0,
+            0x24,
+            Some((kzg_sel, SelectorPattern::Shl224)),
+            |asm| asm.push_data(&[0x0a]),
+        );
+    });
+    let caller = contract_with_dispatcher(
+        "PrecompileCaller",
+        caller_addr,
+        &[([1, 2, 3, 4], body)],
+        None,
+    );
+    let ecrecover = EcosystemContract::new("Ecrecover", ecrecover_addr, Vec::new());
+    let kzg = EcosystemContract::new("KZG", kzg_addr, Vec::new());
+    let report = EcosystemBundle::new(vec![caller, ecrecover, kzg]).analyze();
+
+    assert_eq!(report.edges.len(), 2);
+    assert!(report.edges.iter().any(|e| {
+        e.kind == CallKind::StaticCall
+            && e.target == CallTarget::Address(ecrecover_addr)
+            && e.to_selector == Some(ecrecover_sel)
+    }));
+    assert!(report.edges.iter().any(|e| {
+        e.kind == CallKind::StaticCall
+            && e.target == CallTarget::Address(kzg_addr)
+            && e.to_selector == Some(kzg_sel)
+    }));
+    assert!(
+        report
+            .findings_of_kind(FindingKind::MissingTargetSelector)
+            .is_empty(),
+        "precompile calls must not flag MissingTargetSelector: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn origin_equality_guard_does_not_suppress_delegatecall_finding() {
+    let a = test_address(89);
+    let owner = test_address(90);
+    let mut asm = Asm::new();
+    asm.op(0x32); // ORIGIN
+    asm.push_address(&owner);
+    asm.op(0x14); // EQ
+    asm.push_label("guard_ok");
+    asm.op(0x57); // JUMPI
+    asm.push_data(&[0x00]);
+    asm.push_data(&[0x00]);
+    asm.op(0xfd); // REVERT
+    asm.label("guard_ok");
+    emit_dynamic_delegate(&mut asm);
+    asm.op(0x00);
+    let contract = EcosystemContract::new("OriginGated", a, asm.finish());
+    let node = analyze_contract(&contract);
+    assert!(!node.has_owner_guard);
+    let report = EcosystemBundle::new(vec![contract]).analyze();
+    assert_eq!(report.edges.len(), 1);
+    assert_eq!(
+        report
+            .findings_of_kind(FindingKind::UnrestrictedExternalDelegateTarget)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn inverted_caller_neq_owner_guard_is_rejected() {
+    let a = test_address(91);
+    let owner = test_address(92);
+    let mut asm = Asm::new();
+    asm.op(0x33); // CALLER
+    asm.push_address(&owner);
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO => CALLER != owner
+    asm.push_label("allow_non_owner");
+    asm.op(0x57); // jump to delegatecall when CALLER != owner (inverted)
+    asm.push_data(&[0x00]);
+    asm.push_data(&[0x00]);
+    asm.op(0xfd); // owner reverts
+    asm.label("allow_non_owner");
+    emit_dynamic_delegate(&mut asm);
+    asm.op(0x00);
+    let contract = EcosystemContract::new("InvertedGuard", a, asm.finish());
+    let node = analyze_contract(&contract);
+    assert!(!node.has_owner_guard);
+    let report = EcosystemBundle::new(vec![contract]).analyze();
+    assert_eq!(report.edges.len(), 1);
+    assert_eq!(
+        report
+            .findings_of_kind(FindingKind::UnrestrictedExternalDelegateTarget)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn non_dominating_guard_after_delegatecall_does_not_suppress_finding() {
+    let a = test_address(93);
+    let owner = test_address(94);
+    let mut asm = Asm::new();
+    emit_dynamic_delegate(&mut asm);
+    asm.op(0x33); // CALLER
+    asm.push_address(&owner);
+    asm.op(0x14); // EQ
+    asm.push_label("guard_ok");
+    asm.op(0x57); // guard only checked AFTER the delegatecall
+    asm.push_data(&[0x00]);
+    asm.push_data(&[0x00]);
+    asm.op(0xfd);
+    asm.label("guard_ok");
+    asm.op(0x00);
+    let contract = EcosystemContract::new("PostCallGuard", a, asm.finish());
+    let node = analyze_contract(&contract);
+    assert!(!node.has_owner_guard);
+    let report = EcosystemBundle::new(vec![contract]).analyze();
+    assert_eq!(report.edges.len(), 1);
+    assert!(!report.edges[0].owner_guarded);
+    assert_eq!(
+        report
+            .findings_of_kind(FindingKind::UnrestrictedExternalDelegateTarget)
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn dominating_iszero_owner_guard_suppresses_delegatecall_finding() {
+    let a = test_address(95);
+    let owner = test_address(96);
+    let mut asm = Asm::new();
+    asm.op(0x33); // CALLER
+    asm.push_address(&owner);
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO => CALLER != owner
+    asm.push_label("revert_branch");
+    asm.op(0x57); // if CALLER != owner -> revert
+    emit_dynamic_delegate(&mut asm);
+    asm.op(0x00);
+    asm.label("revert_branch");
+    asm.push_data(&[0x00]);
+    asm.push_data(&[0x00]);
+    asm.op(0xfd);
+    let contract = EcosystemContract::new("SolidityStyleOwnerGuard", a, asm.finish());
+    let node = analyze_contract(&contract);
+    assert!(node.has_owner_guard);
+    assert!(node.outbound[0].owner_guarded);
+    let report = EcosystemBundle::new(vec![contract]).analyze();
+    assert_eq!(report.edges.len(), 1);
+    assert!(
+        report
+            .findings_of_kind(FindingKind::UnrestrictedExternalDelegateTarget)
+            .is_empty()
+    );
+}
+
+#[test]
+fn adversarial_dot_labels_escape_quotes_backslashes_semicolons_and_brackets() {
+    fn unescaped_quote_count(line: &str) -> usize {
+        let mut count = 0usize;
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => count += 1,
+                _ => {}
+            }
+        }
+        count
+    }
+
+    let a = test_address(97);
+    let external = test_address(98);
+    let evil = "Evil\"];\n  rankdir=TB; [bold]; \\ }\n\"x\" <> { }";
+    let body = body_emit(|asm| {
+        emit_call(asm, CallKind::Call, 0x80, 0x00, None, |asm| {
+            asm.push_address(&external)
+        });
+    });
+    let contract = contract_with_dispatcher(evil, a, &[([5, 5, 5, 5], body)], None);
+    let report = EcosystemBundle::new(vec![contract]).analyze();
+    let dot = report.to_dot();
+
+    assert!(!dot.lines().any(|line| line.trim() == "rankdir=TB;"));
+    assert!(dot.contains("\\\""));
+    assert!(dot.contains("\\\\"));
+    assert!(dot.contains("\\n  rankdir=TB; [bold]; \\\\"));
+    assert!(!dot.contains('\u{0000}'));
+
+    let lines: Vec<&str> = dot.lines().collect();
+    assert_eq!(lines.len(), 6, "label escaped into extra DOT lines:\n{dot}");
+    assert_eq!(lines[0], "digraph ecosystem {");
+    assert_eq!(lines[1], "  rankdir=LR;");
+    assert_eq!(lines[5], "}");
+    let mut saw_edge = false;
+    for line in &lines[2..5] {
+        let quotes = unescaped_quote_count(line);
+        assert!(
+            quotes == 4 || quotes == 6,
+            "malformed quoted strings ({quotes} quotes): {line}"
+        );
+        assert!(line.ends_with("];"), "unterminated DOT statement: {line}");
+        if line.contains("->") {
+            saw_edge = true;
+        }
+    }
+    assert!(saw_edge);
+}
+
+#[test]
+fn cbor_and_unreachable_data_spoof_no_phantom_edges_or_selfdestruct() {
+    let a = test_address(130);
+    let b = test_address(131);
+    let c = test_address(132);
+    let spoof_target = test_address(133);
+    let killer = minimal_selfdestruct_contract("Killer", b);
+
+    // Valid CBOR metadata tail whose bzzr0 bytes contain PUSH20 + GAS + DELEGATECALL + STOP + SELFDESTRUCT.
+    let mut fake = vec![0x73];
+    fake.extend_from_slice(&spoof_target);
+    fake.extend_from_slice(&[0x5a, 0xf4, 0x00, 0xff]);
+    let mut cbor = Vec::new();
+    cbor.push(0xa1); // map(1)
+    cbor.push(0x65); // text(5)
+    cbor.extend_from_slice(b"bzzr0");
+    cbor.push(0x58); // byte string, 1-byte length follows
+    cbor.push(fake.len() as u8);
+    cbor.extend_from_slice(&fake);
+    let mut cbor_code = vec![0x00]; // executable STOP only
+    cbor_code.extend_from_slice(&cbor);
+    cbor_code.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+    let cbor_spoof = EcosystemContract::new("CborSpoof", a, cbor_code);
+
+    // Unrecognized unreachable data-section bytes after STOP (no valid metadata tail).
+    let mut data_code = vec![0x00, 0x73];
+    data_code.extend_from_slice(&spoof_target);
+    data_code.extend_from_slice(&[0x5a, 0xf4, 0x00, 0xff]);
+    let data_spoof = EcosystemContract::new("DataSpoof", c, data_code);
+
+    let report = EcosystemBundle::new(vec![cbor_spoof, data_spoof, killer]).analyze();
+    assert!(
+        report.edges.is_empty(),
+        "unreachable bytes produced phantom edges: {:?}",
+        report.edges
+    );
+    let cbor_node = report.node(&a).unwrap();
+    assert_eq!(cbor_node.exec_len, 1);
+    assert!(!cbor_node.has_selfdestruct);
+    assert!(!cbor_node.is_proxy);
+    let data_node = report.node(&c).unwrap();
+    assert!(data_node.outbound.is_empty());
+    assert!(!data_node.has_selfdestruct);
+    assert!(!data_node.is_proxy);
+    assert!(report.node(&b).unwrap().has_selfdestruct);
+    assert!(
+        report
+            .findings_of_kind(FindingKind::TransitiveDelegatecallSelfdestruct)
+            .is_empty()
+    );
 }
