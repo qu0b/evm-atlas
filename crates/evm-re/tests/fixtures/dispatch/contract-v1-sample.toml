@@ -1,0 +1,13 @@
+id = "dispatch/contract-v1-sample"
+description = """
+The CLI contract v1 sample: a one-function dispatcher behind a CALLDATASIZE < 4 check, where
+totalSupply() reads slot 0 after a CALLVALUE guard. Kept as raw hex to cover the hex input path.
+"""
+hex = "0x366004106026575f3560e01c806318160ddd146019576026565b34156022575f5ffd5b5f54005b5f5ffd"
+
+[expect]
+selectors = ["0x18160ddd"]
+functions = [{ selector = "0x18160ddd", mutability = "view", nonpayable_guard = true }]
+events = []
+has_metadata = false
+proxy_kind = "none"

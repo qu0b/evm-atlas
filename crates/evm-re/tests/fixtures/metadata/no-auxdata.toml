@@ -1,0 +1,16 @@
+id = "metadata/no-auxdata"
+description = """
+Plain code whose last two bytes do not form a plausible auxdata length, so nothing is stripped.
+"""
+asm = """
+    PUSH1 0x2a
+    PUSH0
+    MSTORE
+    PUSH1 0x20
+    PUSH0
+    RETURN
+"""
+
+[expect]
+has_metadata = false
+exec_len = 8

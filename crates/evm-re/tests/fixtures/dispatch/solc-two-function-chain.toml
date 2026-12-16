@@ -1,0 +1,88 @@
+id = "dispatch/solc-two-function-chain"
+description = """
+Legacy solc-style dispatcher: shift the selector out of calldata word 0, then a DUP1/PUSH4/EQ/JUMPI
+chain over two functions. balanceOf(address) reads a mapping slot; transfer(address,uint256)
+writes storage. Unmatched selectors revert, so there is no fallback.
+"""
+asm = """
+    PUSH1 0x80
+    PUSH1 0x40
+    MSTORE
+    CALLDATASIZE
+    PUSH1 0x04
+    LT
+    PUSH @revert
+    JUMPI
+    PUSH0
+    CALLDATALOAD
+    PUSH1 0xe0
+    SHR
+    DUP1
+    PUSH4 0x70a08231          ; balanceOf(address)
+    EQ
+    PUSH @balance_of
+    JUMPI
+    DUP1
+    PUSH4 0xa9059cbb          ; transfer(address,uint256)
+    EQ
+    PUSH @transfer
+    JUMPI
+revert: JUMPDEST
+    PUSH0
+    DUP1
+    REVERT
+
+balance_of: JUMPDEST
+    CALLVALUE
+    DUP1
+    ISZERO
+    PUSH @balance_of_body
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+balance_of_body: JUMPDEST
+    POP
+    PUSH1 0x04
+    CALLDATALOAD
+    PUSH0
+    MSTORE
+    PUSH0
+    PUSH1 0x20
+    MSTORE
+    PUSH1 0x40
+    PUSH0
+    KECCAK256
+    SLOAD
+    PUSH0
+    MSTORE
+    PUSH1 0x20
+    PUSH0
+    RETURN
+
+transfer: JUMPDEST
+    CALLVALUE
+    DUP1
+    ISZERO
+    PUSH @transfer_body
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+transfer_body: JUMPDEST
+    POP
+    PUSH1 0x24
+    CALLDATALOAD
+    PUSH1 0x04
+    CALLDATALOAD
+    SSTORE
+    STOP
+"""
+
+[expect]
+selectors = ["0x70a08231", "0xa9059cbb"]
+functions = [
+    { selector = "0x70a08231", mutability = "view", nonpayable_guard = true },
+    { selector = "0xa9059cbb", mutability = "nonpayable", nonpayable_guard = true },
+]
+has_fallback_or_receive = false

@@ -1,0 +1,49 @@
+id = "events/erc20-transfer-and-approval-logs"
+description = """
+One guarded function emits LOG3 with the ERC-20 Transfer topic and LOG3 with the Approval topic,
+both pushed as PUSH32 immediates. Emitting logs makes the function nonpayable rather than view.
+"""
+asm = """
+    PUSH0
+    CALLDATALOAD
+    PUSH1 0xe0
+    SHR
+    PUSH4 0xa9059cbb          ; transfer(address,uint256)
+    EQ
+    PUSH @f
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+f: JUMPDEST
+    CALLVALUE
+    ISZERO
+    PUSH @body
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+body: JUMPDEST
+    PUSH1 0x04
+    CALLDATALOAD              ; topic2: to
+    CALLER                    ; topic1: from
+    PUSH32 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
+    PUSH1 0x20
+    PUSH0
+    LOG3
+    PUSH1 0x04
+    CALLDATALOAD              ; topic2: spender
+    CALLER                    ; topic1: owner
+    PUSH32 0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925
+    PUSH1 0x20
+    PUSH0
+    LOG3
+    STOP
+"""
+
+[expect]
+events = [
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+]
+functions = [{ selector = "0xa9059cbb", mutability = "nonpayable" }]
