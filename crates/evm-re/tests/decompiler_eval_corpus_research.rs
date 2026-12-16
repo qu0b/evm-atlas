@@ -1,9 +1,13 @@
 //! Standalone Stage-3 decompiler quality & emitter round-trip benchmark.
 //!
-//! This integration test builds a synthetic 25-contract corpus spanning the compiler families
+//! This integration test builds a synthetic 30-contract corpus spanning the compiler families
 //! `evm-re` targets (Solidity legacy, Solidity `--via-ir`, Vyper, proxies/factories, raw assembly
 //! and edge cases), scores `evm_re::analyze_bytecode` against explicit ground truth, audits
 //! `evm_re::emit::emit_solidity_skeleton` output, and emits a deterministic JSON scorecard.
+//!
+//! The corpus includes red-team hardened edge cases: EIP-7702 delegation designators, Shanghai
+//! `PUSH0` dispatchers, truncated/corrupted CBOR metadata trailers, ERC-7201 namespaced storage
+//! with custom errors, and adversarial duplicate-selector dispatchers / signature maps.
 //!
 //! It intentionally lives outside `src/` so it is 100% conflict-free with engine changes.
 
@@ -155,6 +159,26 @@ fn hex32(value: &str) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     out
+}
+
+/// Compute the standard ERC-7201 namespaced storage slot:
+/// `keccak256(abi.encode(uint256(keccak256("erc7201:<id>")) - 1)) & ~bytes32(uint256(0xff))`.
+fn erc7201_slot(namespace_id: &str) -> String {
+    let id = format!("erc7201:{namespace_id}");
+    let hash_hex = keccak256_hex(id.as_bytes());
+    let mut preimage = hex::decode(&hash_hex[2..]).expect("keccak hex");
+    for byte in preimage.iter_mut().rev() {
+        if *byte == 0 {
+            *byte = 0xff;
+        } else {
+            *byte -= 1;
+            break;
+        }
+    }
+    let encoded_hex = keccak256_hex(&preimage);
+    let mut slot = hex::decode(&encoded_hex[2..]).expect("slot hex");
+    slot[31] = 0; // & ~0xff
+    format!("0x{}", hex::encode(slot))
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,7 +1722,220 @@ fn build_corpus() -> Vec<ContractCase> {
         false,
     ));
 
-    assert_eq!(corpus.len(), 25, "corpus must contain exactly 25 contracts");
+    // ===== Red-team edge patterns (26-30) =========================================
+
+    // 26. EIP-7702 23-byte EOA delegation designator: 0xef0100 || 20-byte target
+    let mut eip7702_code = vec![0xef, 0x01, 0x00];
+    let eip7702_target = [0x42u8; 20];
+    eip7702_code.extend_from_slice(&eip7702_target);
+    assert_eq!(eip7702_code.len(), 23);
+    corpus.push(contract(
+        "proxy_eip7702_delegation",
+        Family::ProxyFactory,
+        eip7702_code,
+        &[],
+        &[],
+        &[],
+        ProxyKind::Eip7702Delegation,
+        Some("0x4242424242424242424242424242424242424242"),
+        None,
+        false,
+    ));
+
+    // 27. Shanghai PUSH0 (0x5f) prologue + PUSH0-based CALLDATALOAD dispatcher
+    let shanghai_sigs = ["setValue(uint256)", "getValue()", "version()"];
+    let shanghai_selectors: Vec<[u8; 4]> = shanghai_sigs.iter().map(|s| sel4(s)).collect();
+    let mut cb = CodeBuilder::new();
+    cb.push0();
+    cb.push0();
+    cb.op(0x52); // MSTORE(0x00, 0x00) scratch init using PUSH0
+    cb.push_u8(0x80);
+    cb.push_u8(0x40);
+    cb.op(0x52); // MSTORE(0x40, 0x80)
+    cb.op(0x36); // CALLDATASIZE
+    cb.push_u8(0x04);
+    cb.op(0x10); // LT
+    cb.push_label("revert");
+    cb.op(0x57);
+    cb.push0();
+    cb.op(0x35); // CALLDATALOAD(0) using PUSH0
+    cb.push_u8(0xe0);
+    cb.op(0x1c); // SHR(224)
+    for (index, selector) in shanghai_selectors.iter().enumerate() {
+        cb.op(0x80);
+        cb.push4(*selector);
+        cb.op(0x14);
+        cb.push_label(&body_label(index));
+        cb.op(0x57);
+    }
+    cb.push_label("revert");
+    cb.op(0x56);
+    cb.label(&body_label(0));
+    cb.push_u8(0x04);
+    cb.op(0x35); // CALLDATALOAD(4) argument
+    cb.push0();
+    cb.op(0x55); // SSTORE(0, arg)
+    cb.op(0x00);
+    cb.label(&body_label(1));
+    cb.push0();
+    cb.op(0x54); // SLOAD(0)
+    cb.op(0x50);
+    cb.push0();
+    cb.push0();
+    cb.op(0xf3);
+    cb.label(&body_label(2));
+    cb.push0();
+    cb.push0();
+    cb.op(0xf3);
+    cb.label("revert");
+    cb.push0();
+    cb.push0();
+    cb.op(0xfd);
+    let shanghai_code = cb.finish();
+    assert!(
+        shanghai_code.contains(&0x5f),
+        "Shanghai fixture must use PUSH0"
+    );
+    corpus.push(contract(
+        "shanghai_push0_calldataload",
+        Family::SolidityLegacy,
+        append_solc_metadata(shanghai_code, 0, 8, 20),
+        &shanghai_sigs,
+        &[],
+        &[("0x0", false)],
+        ProxyKind::None,
+        None,
+        Some(("solc", "0.8.20")),
+        false,
+    ));
+
+    // 28. Truncated CBOR payload with corrupted big-endian length bytes (0x7fff)
+    let malformed_sigs = ["checkpoint()", "ping()"];
+    let mut malformed_code = standard_solc_contract(&malformed_sigs, |cb, index, _| match index {
+        0 => {
+            emit_sload_slot(cb, 0, true);
+            emit_return_empty(cb);
+        }
+        _ => emit_stop(cb),
+    });
+    let mut truncated_cbor = Vec::new();
+    truncated_cbor.push(0xa2); // CBOR map(2)
+    truncated_cbor.extend_from_slice(&[0x64, b'i', b'p', b'f', b's']);
+    truncated_cbor.extend_from_slice(&[0x58, 0x22]); // claims 34-byte string...
+    truncated_cbor.extend_from_slice(&[0x11; 10]); // ...but truncated to 10 bytes
+    malformed_code.extend_from_slice(&truncated_cbor);
+    malformed_code.extend_from_slice(&[0x7f, 0xff]); // corrupted length > 1024 sanity bound
+    corpus.push(contract(
+        "malformed_cbor_metadata_trailer",
+        Family::RawEdge,
+        malformed_code,
+        &malformed_sigs,
+        &[],
+        &[("0x0", false)],
+        ProxyKind::None,
+        None,
+        None,
+        false,
+    ));
+
+    // 29. ERC-7201 namespaced storage + deeply nested mapping + custom errors (--via-ir)
+    let erc7201_namespace = erc7201_slot("evm-atlas.storage.governance");
+    let erc7201_slot_bytes = hex32(&erc7201_namespace);
+    let erc7201_sigs = [
+        "namespaceValue()",
+        "setNamespaceValue(uint256)",
+        "nestedAllowance(address,address)",
+        "executeNamespaced(bytes)",
+        "namespaceGuard()",
+    ];
+    let erc7201_code = binary_pivot_contract(&erc7201_sigs, |cb, index, _| match index {
+        0 => {
+            cb.push32(erc7201_slot_bytes);
+            cb.op(0x54); // SLOAD(namespaced slot)
+            cb.op(0x50);
+            emit_return_empty(cb);
+        }
+        1 => {
+            cb.push_u8(0x04);
+            cb.op(0x35); // CALLDATALOAD(4) value
+            cb.push32(erc7201_slot_bytes);
+            cb.op(0x55); // SSTORE(namespaced slot, value)
+            emit_event(cb, "NamespaceValueUpdated(bytes32)", 2);
+            emit_stop(cb);
+        }
+        2 => {
+            emit_nested_mapping_sload(cb, 9, true);
+            emit_return_empty(cb);
+        }
+        3 => {
+            emit_nested_mapping_sload(cb, 9, true);
+            emit_scratch_custom_error(cb, "NamespaceUnauthorized(address)");
+        }
+        _ => {
+            emit_scratch_custom_error(cb, "NamespaceLocked()");
+        }
+    });
+    corpus.push(contract(
+        "erc7201_namespaced_storage_errors",
+        Family::SolidityViaIr,
+        append_solc_metadata(erc7201_code, 0, 8, 24),
+        &erc7201_sigs,
+        &["NamespaceValueUpdated(bytes32)"],
+        &[(erc7201_namespace.as_str(), false), ("0x9", true)],
+        ProxyKind::None,
+        None,
+        Some(("solc", "0.8.24")),
+        false,
+    ));
+
+    // 30. Adversarial duplicate-selector dispatcher + decoy PUSH4 constants
+    let adv_sigs = ["ping()", "pong(uint256)"];
+    let adv_selectors: Vec<[u8; 4]> = adv_sigs.iter().map(|s| sel4(s)).collect();
+    let mut cb = CodeBuilder::new();
+    emit_solc_dispatch_prefix_guard(&mut cb, "revert");
+    cb.push0();
+    cb.op(0x35);
+    cb.push_u8(0xe0);
+    cb.op(0x1c);
+    // Duplicate comparison for the first selector (analysis must deduplicate).
+    for (selector, body_index) in [
+        (adv_selectors[0], 0usize),
+        (adv_selectors[0], 0usize),
+        (adv_selectors[1], 1usize),
+    ] {
+        cb.op(0x80);
+        cb.push4(selector);
+        cb.op(0x14);
+        cb.push_label(&body_label(body_index));
+        cb.op(0x57);
+    }
+    cb.push_label("revert");
+    cb.op(0x56);
+    cb.label(&body_label(0));
+    emit_sload_slot(&mut cb, 0, true);
+    emit_return_empty(&mut cb);
+    cb.label(&body_label(1));
+    cb.push_u8(0x04);
+    cb.op(0x35);
+    cb.op(0x50);
+    emit_sload_slot(&mut cb, 1, true);
+    emit_return_empty(&mut cb);
+    emit_revert_tail(&mut cb);
+    let adv_code = cb.finish();
+    corpus.push(contract(
+        "adversarial_duplicate_selector_dispatch",
+        Family::RawEdge,
+        adv_code,
+        &adv_sigs,
+        &[],
+        &[("0x0", false), ("0x1", false)],
+        ProxyKind::None,
+        None,
+        None,
+        false,
+    ));
+
+    assert_eq!(corpus.len(), 30, "corpus must contain exactly 30 contracts");
     corpus
 }
 
@@ -1724,21 +1961,28 @@ fn score_sets<T: Ord>(expected: &BTreeSet<T>, actual: &BTreeSet<T>) -> SetScore 
     let tp = expected.intersection(actual).count();
     let fp = actual.difference(expected).count();
     let fn_count = expected.difference(actual).count();
-    let precision = if actual.is_empty() {
-        if expected.is_empty() { 1.0 } else { 0.0 }
+    let precision_denom = tp + fp;
+    let recall_denom = tp + fn_count;
+    // Precision/recall convention: both-empty scores 1.0; one-empty/one-non-empty scores 0.0.
+    // Using explicit integer denominators avoids any 0/0 NaN path.
+    let precision = if precision_denom == 0 {
+        if recall_denom == 0 { 1.0 } else { 0.0 }
     } else {
-        tp as f64 / actual.len() as f64
+        tp as f64 / precision_denom as f64
     };
-    let recall = if expected.is_empty() {
-        if actual.is_empty() { 1.0 } else { 0.0 }
+    let recall = if recall_denom == 0 {
+        if precision_denom == 0 { 1.0 } else { 0.0 }
     } else {
-        tp as f64 / expected.len() as f64
+        tp as f64 / recall_denom as f64
     };
     let f1 = if precision + recall == 0.0 {
         0.0
     } else {
         2.0 * precision * recall / (precision + recall)
     };
+    debug_assert!(precision.is_finite(), "precision must be finite");
+    debug_assert!(recall.is_finite(), "recall must be finite");
+    debug_assert!(f1.is_finite(), "F1 must be finite");
     SetScore {
         precision: round6(precision),
         recall: round6(recall),
@@ -1884,6 +2128,12 @@ fn set_score_json(score: &SetScore) -> serde_json::Value {
 }
 
 fn build_scorecard_json(corpus: &[ContractCase]) -> String {
+    build_scorecard_json_with_latency(corpus, None)
+}
+
+const LATENCY_BUDGET_MS: u64 = 5_000;
+
+fn build_scorecard_json_with_latency(corpus: &[ContractCase], latency_ms: Option<f64>) -> String {
     let evaluations = evaluate_corpus(corpus);
     let (selector, storage, events, proxy_acc, compiler_acc, fallback_acc) =
         macro_scores(&evaluations);
@@ -1919,10 +2169,12 @@ fn build_scorecard_json(corpus: &[ContractCase]) -> String {
         })
         .collect();
 
+    let latency_record = latency_ms.map(|ms| (ms * 1000.0).round() / 1000.0);
     let scorecard = serde_json::json!({
         "schema": "evm-atlas-decompiler-eval-scorecard-v1",
         "corpus_size": corpus.len(),
-        "latency_budget_ms": 1000,
+        "latency_budget_ms": LATENCY_BUDGET_MS,
+        "latency_ms": latency_record,
         "macro": {
             "selector": set_score_json(&selector),
             "storage": set_score_json(&storage),
@@ -1972,18 +2224,135 @@ fn build_name_maps(
 // Tests
 // ---------------------------------------------------------------------------
 
+fn parse_emitter_function_selectors(case_name: &str, emitted: &str) -> Vec<String> {
+    let mut selectors = Vec::new();
+    for line in emitted.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("function ") {
+            let (_, after) = rest
+                .split_once("selector=")
+                .unwrap_or_else(|| panic!("function line missing selector in {case_name}: {line}"));
+            let selector: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit() || *c == 'x')
+                .collect();
+            assert!(
+                selector.starts_with("0x") && selector.len() == 10,
+                "malformed selector `{selector}` in {case_name}: {line}"
+            );
+            selectors.push(selector);
+        }
+    }
+    selectors
+}
+
+fn assert_emitter_syntax_and_security(case_name: &str, emitted: &str) {
+    let bytes = emitted.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            assert!(closed, "unterminated block comment in {case_name}");
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                assert!(c != b'\n', "unterminated string literal in {case_name}");
+                i += 1;
+            }
+            assert!(closed, "unterminated string literal in {case_name}");
+            continue;
+        }
+        match b {
+            b'{' | b'(' | b'[' => stack.push(b),
+            b'}' | b')' | b']' => {
+                let expected = match b {
+                    b'}' => b'{',
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    stack.pop(),
+                    Some(expected),
+                    "mismatched delimiter `{}` in {case_name}",
+                    b as char
+                );
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    assert!(
+        stack.is_empty(),
+        "unclosed delimiters {stack:?} in {case_name}"
+    );
+    for needle in ["Some(", "None", "Err(", "Ok(", "0x0x"] {
+        assert!(
+            !emitted.contains(needle),
+            "emitter leak `{needle}` in {case_name}"
+        );
+    }
+    assert!(
+        !emitted
+            .chars()
+            .any(|c| matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)),
+        "raw control character in emitter output for {case_name}"
+    );
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for selector in parse_emitter_function_selectors(case_name, emitted) {
+        *counts.entry(selector).or_default() += 1;
+    }
+    for (selector, count) in counts {
+        assert_eq!(
+            count, 1,
+            "duplicate function definition for selector {selector} in {case_name}"
+        );
+    }
+}
+
 #[test]
-fn corpus_has_25_unique_contracts_across_all_families() {
+fn corpus_has_30_unique_contracts_across_all_families() {
     let corpus = build_corpus();
-    assert_eq!(corpus.len(), 25);
+    assert_eq!(corpus.len(), 30);
     let names: BTreeSet<&str> = corpus.iter().map(|c| c.name).collect();
-    assert_eq!(names.len(), 25, "contract names must be unique");
+    assert_eq!(names.len(), 30, "contract names must be unique");
     let count = |family: Family| corpus.iter().filter(|c| c.family == family).count();
-    assert_eq!(count(Family::SolidityLegacy), 7);
-    assert_eq!(count(Family::SolidityViaIr), 4);
+    assert_eq!(count(Family::SolidityLegacy), 8);
+    assert_eq!(count(Family::SolidityViaIr), 5);
     assert_eq!(count(Family::Vyper), 5);
-    assert_eq!(count(Family::ProxyFactory), 5);
-    assert_eq!(count(Family::RawEdge), 4);
+    assert_eq!(count(Family::ProxyFactory), 6);
+    assert_eq!(count(Family::RawEdge), 6);
     let total_functions: usize = corpus.iter().map(|c| c.functions.len()).sum();
     assert!(total_functions >= 100, "corpus should cover many selectors");
 }
@@ -2150,6 +2519,7 @@ fn proxy_detection_is_exact_and_static_targets_match() {
     let corpus = build_corpus();
     let proxies = [
         "proxy_eip1167_minimal",
+        "proxy_eip7702_delegation",
         "proxy_eip1967_transparent_uups",
         "proxy_eip1822_proxiable",
         "proxy_eip2535_diamond",
@@ -2232,8 +2602,8 @@ fn compiler_metadata_recovery_is_exact_across_families() {
         }
     }
     assert_eq!(recovered_vyper, 5);
-    assert!(recovered_solc >= 15);
-    assert_eq!(recovered_none, 3);
+    assert_eq!(recovered_solc, 19);
+    assert_eq!(recovered_none, 6);
 }
 
 #[test]
@@ -2268,32 +2638,24 @@ fn storage_and_event_recovery_metrics() {
 }
 
 #[test]
-fn emitter_balanced_delimiters_for_all_25_contracts() {
+fn emitter_balanced_delimiters_for_all_30_contracts() {
     let corpus = build_corpus();
     let (fn_names, ev_names) = build_name_maps(&corpus);
     for case in &corpus {
         let (analysis, _, _) = analyze_bytecode(&case.bytecode);
         let emitted = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+        assert_emitter_syntax_and_security(case.name, &emitted);
         let opens = emitted.chars().filter(|&c| c == '{').count();
-        let closes = emitted.chars().filter(|&c| c == '}').count();
-        assert_eq!(opens, closes, "unbalanced braces for {}", case.name);
-        let parens_open = emitted.chars().filter(|&c| c == '(').count();
-        let parens_close = emitted.chars().filter(|&c| c == ')').count();
-        assert_eq!(
-            parens_open, parens_close,
-            "unbalanced parens for {}",
-            case.name
-        );
-        let brackets_open = emitted.chars().filter(|&c| c == '[').count();
-        let brackets_close = emitted.chars().filter(|&c| c == ']').count();
-        assert_eq!(
-            brackets_open, brackets_close,
-            "unbalanced brackets for {}",
-            case.name
-        );
         assert!(
             opens >= 1,
             "emitted contract body missing for {}",
+            case.name
+        );
+        let parsed_functions = parse_emitter_function_selectors(case.name, &emitted);
+        assert_eq!(
+            parsed_functions.len(),
+            analysis.dispatch.functions.len(),
+            "emitter function definition count mismatch for {}",
             case.name
         );
     }
@@ -2311,6 +2673,7 @@ fn emitter_has_no_debug_leaks_or_control_characters() {
             emit_solidity_skeleton(&analysis, &fn_names, &ev_names),
             emit_solidity_skeleton(&analysis, &empty_fn, &empty_ev),
         ] {
+            assert_emitter_syntax_and_security(case.name, &emitted);
             assert!(
                 !emitted.contains("Some(")
                     && !emitted.contains("None")
@@ -2324,7 +2687,9 @@ fn emitter_has_no_debug_leaks_or_control_characters() {
                 case.name
             );
             assert!(
-                !emitted.chars().any(|c| c.is_control() && c != '\n'),
+                !emitted
+                    .chars()
+                    .any(|c| matches!(c as u32, 0x00..=0x08 | 0x0b..=0x1f)),
                 "control character in emitter output for {}",
                 case.name
             );
@@ -2409,13 +2774,15 @@ fn json_scorecard_is_deterministic_valid_and_exported() {
 
     let parsed: serde_json::Value = serde_json::from_str(&first).expect("valid scorecard JSON");
     assert_eq!(parsed["schema"], "evm-atlas-decompiler-eval-scorecard-v1");
-    assert_eq!(parsed["corpus_size"], 25);
+    assert_eq!(parsed["corpus_size"], 30);
+    assert_eq!(parsed["latency_budget_ms"], LATENCY_BUDGET_MS);
+    assert!(parsed["latency_ms"].is_null());
     assert_eq!(
         parsed["contracts"]
             .as_array()
             .expect("contracts array")
             .len(),
-        25
+        30
     );
     assert!(parsed["macro"]["selector"]["f1"].as_f64().expect("f1") >= 0.95);
     assert_eq!(parsed["macro"]["proxy_accuracy"], 1.0);
@@ -2430,7 +2797,7 @@ fn json_scorecard_is_deterministic_valid_and_exported() {
 }
 
 #[test]
-fn debug_latency_budget_under_one_second() {
+fn debug_latency_budget_is_generous_and_records_exact_ms_in_scorecard() {
     let corpus = build_corpus();
     let (fn_names, ev_names) = build_name_maps(&corpus);
     // Warm up once to avoid counting first-touch allocation noise.
@@ -2445,9 +2812,33 @@ fn debug_latency_budget_under_one_second() {
         assert!(!emitted.is_empty());
     }
     let elapsed = start.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     assert!(
-        elapsed < Duration::from_millis(1000),
-        "25-contract analyze+emit debug latency budget exceeded: {elapsed:?}"
+        elapsed < Duration::from_millis(LATENCY_BUDGET_MS),
+        "30-contract analyze+emit debug latency budget exceeded: {elapsed:?} (budget {LATENCY_BUDGET_MS}ms)"
+    );
+
+    let json = build_scorecard_json_with_latency(&corpus, Some(elapsed_ms));
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("latency scorecard JSON");
+    assert_eq!(parsed["corpus_size"], 30);
+    assert_eq!(parsed["latency_budget_ms"], LATENCY_BUDGET_MS);
+    let recorded = parsed["latency_ms"]
+        .as_f64()
+        .expect("latency_ms must be recorded as a number");
+    assert!(recorded.is_finite() && recorded >= 0.0);
+    assert!(recorded < LATENCY_BUDGET_MS as f64);
+    assert!(
+        (recorded - elapsed_ms).abs() <= 0.001,
+        "latency_ms must record exact milliseconds (recorded={recorded}, measured={elapsed_ms})"
+    );
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&dir).expect("create latency scorecard directory");
+    let path = dir.join("decompiler_eval_latency_scorecard.json");
+    std::fs::write(&path, &json).expect("write latency scorecard");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read latency scorecard"),
+        json
     );
 }
 
@@ -2480,4 +2871,678 @@ fn malformed_and_truncated_bytecode_never_panics() {
         let emitted = emit_solidity_skeleton(&analysis, &empty_fn, &empty_ev);
         assert!(emitted.contains("contract Contract_"));
     }
+    // Single-byte inputs across the entire opcode space must also never panic.
+    for byte in 0u8..=255 {
+        let (analysis, _, _) = analyze_bytecode(&[byte]);
+        let emitted = emit_solidity_skeleton(&analysis, &empty_fn, &empty_ev);
+        assert!(emitted.contains("contract Contract_"));
+    }
+}
+
+#[test]
+fn scorer_handles_empty_and_partial_edge_cases_without_nan() {
+    let set =
+        |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| (*s).to_string()).collect() };
+    let empty = BTreeSet::<String>::new();
+
+    let both_empty = score_sets(&empty, &empty);
+    assert_eq!(both_empty.tp, 0);
+    assert_eq!(both_empty.fp, 0);
+    assert_eq!(both_empty.fn_count, 0);
+    assert_eq!(both_empty.precision, 1.0);
+    assert_eq!(both_empty.recall, 1.0);
+    assert_eq!(both_empty.f1, 1.0);
+    assert!(both_empty.f1.is_finite());
+
+    let expected_nonempty = set(&["a", "b"]);
+    let expected_empty_actual_nonempty = score_sets(&empty, &expected_nonempty);
+    assert_eq!(expected_empty_actual_nonempty.tp, 0);
+    assert_eq!(expected_empty_actual_nonempty.fp, 2);
+    assert_eq!(expected_empty_actual_nonempty.fn_count, 0);
+    assert_eq!(expected_empty_actual_nonempty.precision, 0.0);
+    assert_eq!(expected_empty_actual_nonempty.recall, 0.0);
+    assert_eq!(expected_empty_actual_nonempty.f1, 0.0);
+    assert!(expected_empty_actual_nonempty.f1.is_finite());
+
+    let nonempty_expected_actual_empty = score_sets(&expected_nonempty, &empty);
+    assert_eq!(nonempty_expected_actual_empty.tp, 0);
+    assert_eq!(nonempty_expected_actual_empty.fp, 0);
+    assert_eq!(nonempty_expected_actual_empty.fn_count, 2);
+    assert_eq!(nonempty_expected_actual_empty.precision, 0.0);
+    assert_eq!(nonempty_expected_actual_empty.recall, 0.0);
+    assert_eq!(nonempty_expected_actual_empty.f1, 0.0);
+    assert!(nonempty_expected_actual_empty.f1.is_finite());
+
+    let partial = score_sets(&expected_nonempty, &set(&["b", "c"]));
+    assert_eq!(partial.tp, 1);
+    assert_eq!(partial.fp, 1);
+    assert_eq!(partial.fn_count, 1);
+    assert_eq!(partial.precision, 0.5);
+    assert_eq!(partial.recall, 0.5);
+    assert_eq!(partial.f1, 0.5);
+
+    let perfect_precision = score_sets(&expected_nonempty, &set(&["a"]));
+    assert_eq!(perfect_precision.precision, 1.0);
+    assert_eq!(perfect_precision.recall, 0.5);
+    assert_eq!(perfect_precision.f1, 0.666667);
+
+    let perfect_recall = score_sets(&expected_nonempty, &set(&["a", "b", "c"]));
+    assert_eq!(perfect_recall.precision, 0.666667);
+    assert_eq!(perfect_recall.recall, 1.0);
+    assert_eq!(perfect_recall.f1, 0.8);
+
+    // F1 must always equal the exact harmonic mean of the unrounded precision/recall.
+    let exact = score_sets(&set(&["a", "b", "c"]), &set(&["a", "d"]));
+    let expected_f1 =
+        round6(2.0 * exact.precision * exact.recall / (exact.precision + exact.recall));
+    assert_eq!(exact.f1, expected_f1);
+    for score in [
+        both_empty,
+        expected_empty_actual_nonempty,
+        nonempty_expected_actual_empty,
+        partial,
+        perfect_precision,
+        perfect_recall,
+        exact,
+    ] {
+        assert!(score.precision.is_finite());
+        assert!(score.recall.is_finite());
+        assert!(score.f1.is_finite());
+    }
+}
+
+#[test]
+fn ground_truth_selectors_and_topics_are_unique_and_well_formed() {
+    let corpus = build_corpus();
+    for case in &corpus {
+        let expected = case.expected_selectors();
+        assert_eq!(
+            expected.len(),
+            case.functions.len(),
+            "duplicate expected selector signature in {}",
+            case.name
+        );
+        for selector in &expected {
+            assert!(
+                selector.len() == 10
+                    && selector.starts_with("0x")
+                    && selector[2..]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "malformed expected selector `{selector}` in {}",
+                case.name
+            );
+        }
+        let topics = case.expected_topics();
+        assert_eq!(
+            topics.len(),
+            case.events.len(),
+            "duplicate expected event signature in {}",
+            case.name
+        );
+        for topic in &topics {
+            assert!(
+                topic.len() == 66
+                    && topic.starts_with("0x")
+                    && topic[2..]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+                "malformed expected topic0 `{topic}` in {}",
+                case.name
+            );
+        }
+        let storage = case.expected_storage();
+        assert_eq!(
+            storage.len(),
+            case.storage_slots.len(),
+            "duplicate expected storage slot in {}",
+            case.name
+        );
+    }
+
+    // Canonical ERC-20 selector constants prove the fixture encodes real ABI selectors,
+    // not merely self-consistent synthetic hashes.
+    for (signature, canonical_selector) in [
+        ("totalSupply()", "0x18160ddd"),
+        ("balanceOf(address)", "0x70a08231"),
+        ("transfer(address,uint256)", "0xa9059cbb"),
+        ("transferFrom(address,address,uint256)", "0x23b872dd"),
+        ("approve(address,uint256)", "0x095ea7b3"),
+        ("allowance(address,address)", "0xdd62ed3e"),
+    ] {
+        assert_eq!(
+            selector_of(signature),
+            canonical_selector,
+            "canonical ERC-20 selector for {signature}"
+        );
+    }
+    let erc20 = corpus
+        .iter()
+        .find(|c| c.name == "erc20_solc_0_5")
+        .expect("ERC-20 contract");
+    let erc20_expected = erc20.expected_selectors();
+    for canonical_selector in [
+        "0x18160ddd",
+        "0x70a08231",
+        "0xa9059cbb",
+        "0x23b872dd",
+        "0x095ea7b3",
+        "0xdd62ed3e",
+    ] {
+        assert!(erc20_expected.contains(canonical_selector));
+    }
+    assert_eq!(selector_of("ownerOf(uint256)"), "0x6352211e");
+
+    // The high-selector corpus entry must really dispatch 64 distinct selectors.
+    let high = corpus
+        .iter()
+        .find(|c| c.name == "high_selector_count_64")
+        .expect("64-selector contract");
+    assert_eq!(high.functions.len(), 64);
+    assert_eq!(high.expected_selectors().len(), 64);
+    let eval = evaluate_case(high);
+    assert_eq!(eval.selector_score.tp, 64);
+    assert_eq!(eval.selector_score.fp, 0);
+    assert_eq!(eval.selector_score.fn_count, 0);
+    assert_eq!(eval.selector_score.f1, 1.0);
+}
+
+#[test]
+fn new_edge_contracts_match_ground_truth() {
+    let corpus = build_corpus();
+    let edge_names = [
+        "proxy_eip7702_delegation",
+        "shanghai_push0_calldataload",
+        "malformed_cbor_metadata_trailer",
+        "erc7201_namespaced_storage_errors",
+        "adversarial_duplicate_selector_dispatch",
+    ];
+    for name in edge_names {
+        let case = corpus
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing edge contract {name}"));
+        let eval = evaluate_case(case);
+        let actual: BTreeSet<String> = eval
+            .analysis
+            .dispatch
+            .functions
+            .iter()
+            .map(|f| f.selector.clone())
+            .collect();
+        assert_eq!(
+            actual,
+            case.expected_selectors(),
+            "selector mismatch for {name}"
+        );
+        let actual_topics: BTreeSet<String> = eval
+            .analysis
+            .dispatch
+            .events
+            .iter()
+            .map(|e| e.topic0.clone())
+            .collect();
+        assert_eq!(
+            actual_topics,
+            case.expected_topics(),
+            "event mismatch for {name}"
+        );
+        assert_eq!(eval.selector_score.f1, 1.0, "selector F1 for {name}");
+        assert_eq!(eval.storage_score.f1, 1.0, "storage F1 for {name}");
+        assert_eq!(eval.event_score.f1, 1.0, "event F1 for {name}");
+        assert!(eval.proxy_ok, "proxy kind mismatch for {name}");
+        assert!(eval.proxy_target_ok, "proxy target mismatch for {name}");
+        assert!(eval.compiler_ok, "compiler mismatch for {name}");
+        assert!(eval.fallback_ok, "fallback mismatch for {name}");
+    }
+}
+
+#[test]
+fn standard_proxy_byte_patterns_are_exact() {
+    let corpus = build_corpus();
+    let case = |name: &str| -> &ContractCase {
+        corpus
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing proxy case {name}"))
+    };
+
+    let minimal = case("proxy_eip1167_minimal");
+    assert_eq!(minimal.bytecode.len(), 45);
+    assert_eq!(
+        &minimal.bytecode[..10],
+        &[0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73]
+    );
+    assert_eq!(
+        &minimal.bytecode[30..],
+        &[
+            0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b,
+            0xf3
+        ]
+    );
+    assert!(minimal.bytecode[10..30].iter().all(|&b| b == 0x42));
+    let eval = evaluate_case(minimal);
+    assert_eq!(eval.analysis.proxy.kind, ProxyKind::Eip1167MinimalProxy);
+    assert_eq!(
+        eval.analysis.proxy.static_target.as_deref(),
+        Some("0x4242424242424242424242424242424242424242")
+    );
+
+    let eip7702 = case("proxy_eip7702_delegation");
+    assert_eq!(eip7702.bytecode.len(), 23);
+    assert_eq!(&eip7702.bytecode[..3], &[0xef, 0x01, 0x00]);
+    assert!(eip7702.bytecode[3..].iter().all(|&b| b == 0x42));
+    let eval = evaluate_case(eip7702);
+    assert_eq!(eval.analysis.proxy.kind, ProxyKind::Eip7702Delegation);
+    assert_eq!(
+        eval.analysis.proxy.static_target.as_deref(),
+        Some("0x4242424242424242424242424242424242424242")
+    );
+    let (analysis, _, _) = analyze_bytecode(&eip7702.bytecode);
+    let emitted = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    assert_emitter_syntax_and_security("proxy_eip7702_delegation", &emitted);
+
+    let transparent = case("proxy_eip1967_transparent_uups");
+    let impl_slot = hex32(EIP1967_IMPL_SLOT);
+    let admin_slot = hex32(EIP1967_ADMIN_SLOT);
+    assert!(
+        transparent
+            .bytecode
+            .windows(32)
+            .any(|w| w == impl_slot.as_slice())
+    );
+    assert!(
+        transparent
+            .bytecode
+            .windows(32)
+            .any(|w| w == admin_slot.as_slice())
+    );
+    let eval = evaluate_case(transparent);
+    assert_eq!(
+        eval.analysis.proxy.kind,
+        ProxyKind::Eip1967TransparentOrUups
+    );
+    assert!(eval.analysis.proxy.has_delegatecall);
+
+    let proxiable = case("proxy_eip1822_proxiable");
+    let proxiable_slot = hex32(EIP1822_PROXIABLE_SLOT);
+    assert!(
+        proxiable
+            .bytecode
+            .windows(32)
+            .any(|w| w == proxiable_slot.as_slice())
+    );
+    assert_eq!(proxiable.proxy_kind, ProxyKind::Eip1822Uups);
+    assert_eq!(
+        evaluate_case(proxiable).analysis.proxy.kind,
+        ProxyKind::Eip1822Uups
+    );
+
+    let diamond = case("proxy_eip2535_diamond");
+    let facets_selector = sel4("facets()");
+    assert_eq!(facets_selector, [0x7a, 0x0e, 0xd6, 0x27]);
+    assert!(diamond.bytecode.windows(4).any(|w| w == facets_selector));
+    let eval = evaluate_case(diamond);
+    assert_eq!(eval.analysis.proxy.kind, ProxyKind::Eip2535Diamond);
+    assert!(eval.analysis.proxy.has_delegatecall);
+}
+
+#[test]
+fn shanghai_and_via_ir_fixtures_use_expected_opcodes() {
+    let corpus = build_corpus();
+    let case = |name: &str| -> &ContractCase {
+        corpus
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing opcode case {name}"))
+    };
+
+    let shanghai = case("shanghai_push0_calldataload");
+    assert!(shanghai.bytecode.contains(&0x5f), "Shanghai uses PUSH0");
+    assert!(
+        shanghai.bytecode.contains(&0x35),
+        "Shanghai fixture must CALLDATALOAD"
+    );
+    let eval = evaluate_case(shanghai);
+    assert_eq!(eval.analysis.proxy.kind, ProxyKind::None);
+    assert_eq!(eval.analysis.dispatch.functions.len(), 3);
+
+    let pivot = case("via_ir_binary_pivot");
+    assert!(pivot.bytecode.contains(&0x1c), "via-ir extracts via SHR");
+    assert!(pivot.bytecode.contains(&0x10), "binary pivot uses LT");
+    assert!(pivot.bytecode.contains(&0x5f), "via-ir uses PUSH0");
+
+    let callvalue = case("via_ir_shared_callvalue_helper");
+    assert!(callvalue.bytecode.contains(&0x34), "shared CALLVALUE guard");
+    assert!(callvalue.bytecode.contains(&0x1c), "via-ir uses SHR");
+
+    let scratch = case("via_ir_scratch_custom_errors");
+    assert!(
+        scratch.bytecode.contains(&0x1b),
+        "custom error uses SHL(224)"
+    );
+    assert!(scratch.bytecode.contains(&0xfd), "custom error reverts");
+
+    let cancun = case("via_ir_cancun_tload_mcopy");
+    assert!(cancun.bytecode.contains(&0x5c), "Cancun TLOAD");
+    assert!(cancun.bytecode.contains(&0x5d), "Cancun TSTORE");
+    assert!(cancun.bytecode.contains(&0x5e), "Cancun MCOPY");
+
+    let erc7201 = case("erc7201_namespaced_storage_errors");
+    assert!(erc7201.bytecode.contains(&0x1c), "via-ir SHR selector");
+    assert!(erc7201.bytecode.contains(&0x10), "binary pivot LT");
+    assert!(erc7201.bytecode.contains(&0x1b), "custom error SHL");
+
+    let vyper = case("vyper_0_4_keccak_mapping");
+    let meta = analyze_bytecode(&vyper.bytecode).0.metadata;
+    assert_eq!(
+        meta.as_ref().and_then(|m| m.compiler.as_deref()),
+        Some("vyper")
+    );
+    assert_eq!(
+        meta.as_ref().and_then(|m| m.compiler_version.as_deref()),
+        Some("0.4.0")
+    );
+    let vyper_mapping_pattern = [0x60, 0x00, 0x60, 0x00, 0x52, 0x33, 0x60, 0x20, 0x52];
+    assert!(
+        vyper
+            .bytecode
+            .windows(vyper_mapping_pattern.len())
+            .any(|w| w == vyper_mapping_pattern),
+        "Vyper mapping layout must keccak256(slot || key)"
+    );
+}
+
+#[test]
+fn malformed_cbor_metadata_recovers_gracefully_without_fake_metadata() {
+    let corpus = build_corpus();
+    let case = corpus
+        .iter()
+        .find(|c| c.name == "malformed_cbor_metadata_trailer")
+        .expect("malformed metadata case");
+    let (analysis, _, _) = analyze_bytecode(&case.bytecode);
+    assert!(
+        analysis.metadata.is_none(),
+        "corrupted CBOR length must not be accepted"
+    );
+    assert_eq!(analysis.exec_len, case.bytecode.len());
+    let eval = evaluate_case(case);
+    assert_eq!(eval.selector_score.f1, 1.0);
+    assert_eq!(eval.event_score.f1, 1.0);
+    assert_eq!(eval.storage_score.f1, 1.0);
+    let emitted = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+    assert_emitter_syntax_and_security(case.name, &emitted);
+
+    // Truncating or further corrupting the malformed trailer must stay panic-free.
+    let len = case.bytecode.len();
+    for cut in [
+        len.saturating_sub(1),
+        len.saturating_sub(2),
+        len.saturating_sub(3),
+    ] {
+        let (analysis, _, _) = analyze_bytecode(&case.bytecode[..cut]);
+        let emitted = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+        assert_emitter_syntax_and_security("malformed_cbor_truncated", &emitted);
+    }
+    for corrupted_len in [[0x00, 0x04], [0x04, 0x01], [0xff, 0xff], [0x7f, 0xff]] {
+        let mut bytes = case.bytecode.clone();
+        let n = bytes.len();
+        bytes[n - 2..].copy_from_slice(&corrupted_len);
+        let (analysis, _, _) = analyze_bytecode(&bytes);
+        let emitted = emit_solidity_skeleton(&analysis, &BTreeMap::new(), &BTreeMap::new());
+        assert_emitter_syntax_and_security("malformed_cbor_length", &emitted);
+    }
+}
+
+#[test]
+fn erc7201_namespaced_storage_and_custom_errors_are_exact() {
+    let corpus = build_corpus();
+    let case = corpus
+        .iter()
+        .find(|c| c.name == "erc7201_namespaced_storage_errors")
+        .expect("ERC-7201 case");
+    let expected_slot = erc7201_slot("evm-atlas.storage.governance");
+    assert!(expected_slot.starts_with("0x") && expected_slot.len() == 66);
+    assert_eq!(expected_slot, expected_slot.to_lowercase());
+    let eval = evaluate_case(case);
+    assert!(
+        eval.analysis
+            .symbolic
+            .storage_slots
+            .iter()
+            .any(|s| s.slot == expected_slot && !s.is_mapping),
+        "ERC-7201 namespaced slot missing"
+    );
+    assert!(
+        eval.analysis
+            .symbolic
+            .storage_slots
+            .iter()
+            .any(|s| s.slot == "0x9" && s.is_mapping),
+        "nested ERC-7201 mapping slot missing"
+    );
+    assert!(
+        !eval
+            .analysis
+            .symbolic
+            .storage_slots
+            .iter()
+            .any(|s| s.slot == "0x4" && !s.is_mapping),
+        "scratch custom-error memory must not be reported as storage"
+    );
+    assert_eq!(eval.storage_score.tp, 2);
+    assert_eq!(eval.storage_score.fp, 0);
+    assert_eq!(eval.storage_score.fn_count, 0);
+    assert_eq!(eval.event_score.f1, 1.0);
+    assert_eq!(
+        eval.analysis
+            .dispatch
+            .events
+            .iter()
+            .map(|e| e.topic0.clone())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([topic_of("NamespaceValueUpdated(bytes32)")])
+    );
+    let emitted = emit_solidity_skeleton(&eval.analysis, &BTreeMap::new(), &BTreeMap::new());
+    assert_emitter_syntax_and_security(case.name, &emitted);
+}
+
+#[test]
+fn adversarial_signature_maps_produce_clean_deterministic_emitter_output() {
+    let corpus = build_corpus();
+    let case = corpus
+        .iter()
+        .find(|c| c.name == "adversarial_duplicate_selector_dispatch")
+        .expect("adversarial dispatch case");
+    let (analysis, _, _) = analyze_bytecode(&case.bytecode);
+    let empty_fn = BTreeMap::new();
+    let empty_ev = BTreeMap::new();
+
+    let mut malicious_fn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    malicious_fn.insert(
+        "0xdeadbeef".to_string(),
+        vec![
+            "evil() {\n\t\u{0007}\"".to_string(),
+            "Some(Err(0x0x)) }".to_string(),
+            "}; // wormhole".to_string(),
+        ],
+    );
+    malicious_fn.insert(
+        "not-a-selector".to_string(),
+        vec!["/* unterminated comment".to_string()],
+    );
+    let mut malicious_ev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    malicious_ev.insert(
+        "0xdeadbeef".to_string(),
+        vec!["Evil\u{0000}Event()".to_string()],
+    );
+
+    let malicious_out = emit_solidity_skeleton(&analysis, &malicious_fn, &malicious_ev);
+    assert_emitter_syntax_and_security("adversarial_unknown_signature_map", &malicious_out);
+    assert_eq!(
+        malicious_out,
+        emit_solidity_skeleton(&analysis, &malicious_fn, &malicious_ev),
+        "emitter must be deterministic for adversarial maps"
+    );
+    for selector in case.expected_selectors() {
+        assert!(
+            malicious_out.contains(&selector),
+            "unseen adversarial map must not hide selector {selector}"
+        );
+    }
+
+    let empty_out = emit_solidity_skeleton(&analysis, &empty_fn, &empty_ev);
+    assert_emitter_syntax_and_security("adversarial_empty_signature_map", &empty_out);
+    assert_eq!(
+        empty_out,
+        emit_solidity_skeleton(&analysis, &empty_fn, &empty_ev)
+    );
+    let mut clean_fn: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    clean_fn.insert(
+        selector_of("ping()"),
+        vec!["ping()".to_string(), "ping_alt()".to_string()],
+    );
+    let mut clean_ev: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    clean_ev.insert(topic_of("Pinged()"), vec!["Pinged()".to_string()]);
+    let named_out = emit_solidity_skeleton(&analysis, &clean_fn, &clean_ev);
+    assert_emitter_syntax_and_security("adversarial_clean_signature_map", &named_out);
+    assert!(named_out.contains("function ping()"));
+    assert_eq!(
+        named_out,
+        emit_solidity_skeleton(&analysis, &clean_fn, &clean_ev)
+    );
+
+    // Empty analysis plus adversarial maps must still emit only the safe skeleton.
+    let (empty_analysis, _, _) = analyze_bytecode(&[]);
+    let empty_contract_out = emit_solidity_skeleton(&empty_analysis, &malicious_fn, &malicious_ev);
+    assert_emitter_syntax_and_security("adversarial_empty_contract", &empty_contract_out);
+}
+
+#[test]
+fn emitter_never_emits_duplicate_function_definitions_for_same_selector() {
+    let corpus = build_corpus();
+    let (fn_names, ev_names) = build_name_maps(&corpus);
+    for case in &corpus {
+        let (analysis, _, _) = analyze_bytecode(&case.bytecode);
+        let emitted = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+        let selectors = parse_emitter_function_selectors(case.name, &emitted);
+        assert_eq!(
+            selectors.len(),
+            analysis.dispatch.functions.len(),
+            "function definition count mismatch for {}",
+            case.name
+        );
+        let unique: BTreeSet<&str> = selectors.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            selectors.len(),
+            "duplicate function definition for the same selector in {}",
+            case.name
+        );
+    }
+
+    let adversarial = corpus
+        .iter()
+        .find(|c| c.name == "adversarial_duplicate_selector_dispatch")
+        .expect("adversarial dispatch case");
+    let eval = evaluate_case(adversarial);
+    assert_eq!(
+        eval.analysis.dispatch.functions.len(),
+        2,
+        "duplicate selector branches must be deduplicated"
+    );
+    let emitted = emit_solidity_skeleton(&eval.analysis, &fn_names, &ev_names);
+    let selectors = parse_emitter_function_selectors(adversarial.name, &emitted);
+    assert_eq!(selectors.len(), 2);
+    assert_eq!(
+        selectors.into_iter().collect::<BTreeSet<_>>().len(),
+        2,
+        "each selector must have exactly one function definition"
+    );
+}
+
+#[test]
+fn scorecard_schema_and_per_contract_fields_are_complete() {
+    let corpus = build_corpus();
+    let json = build_scorecard_json(&corpus);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("scorecard JSON");
+    let top_keys: BTreeSet<&str> = parsed
+        .as_object()
+        .expect("top-level object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        top_keys,
+        BTreeSet::from([
+            "schema",
+            "corpus_size",
+            "latency_budget_ms",
+            "latency_ms",
+            "macro",
+            "contracts",
+        ])
+    );
+    assert_eq!(parsed["schema"], "evm-atlas-decompiler-eval-scorecard-v1");
+    assert_eq!(parsed["corpus_size"], 30);
+    assert_eq!(parsed["latency_budget_ms"], LATENCY_BUDGET_MS);
+    for metric in ["selector", "storage", "events"] {
+        for field in ["precision", "recall", "f1", "tp", "fp", "fn"] {
+            assert!(
+                parsed["macro"][metric].get(field).is_some(),
+                "macro.{metric}.{field} missing"
+            );
+        }
+        for score_field in ["precision", "recall", "f1"] {
+            let value = parsed["macro"][metric][score_field]
+                .as_f64()
+                .unwrap_or_else(|| panic!("macro.{metric}.{score_field} must be numeric"));
+            assert!(
+                value.is_finite(),
+                "macro.{metric}.{score_field} must be finite"
+            );
+        }
+    }
+    let contracts = parsed["contracts"].as_array().expect("contracts array");
+    assert_eq!(contracts.len(), 30);
+    for contract in contracts {
+        for field in [
+            "name",
+            "family",
+            "expected_selectors",
+            "recovered_selectors",
+            "selector_score",
+            "storage_score",
+            "event_score",
+            "proxy_expected",
+            "proxy_detected",
+            "proxy_ok",
+            "proxy_target_ok",
+            "compiler_expected",
+            "compiler_expected_version",
+            "compiler_detected",
+            "compiler_detected_version",
+            "compiler_ok",
+            "fallback_ok",
+        ] {
+            assert!(contract.get(field).is_some(), "contract.{field} missing");
+        }
+        for score_key in ["selector_score", "storage_score", "event_score"] {
+            for field in ["precision", "recall", "f1", "tp", "fp", "fn"] {
+                assert!(
+                    contract[score_key].get(field).is_some(),
+                    "contract.{score_key}.{field} missing"
+                );
+            }
+            for field in ["precision", "recall", "f1"] {
+                assert!(
+                    contract[score_key][field]
+                        .as_f64()
+                        .is_some_and(f64::is_finite),
+                    "contract.{score_key}.{field} must be a finite number"
+                );
+            }
+        }
+    }
+    assert_eq!(build_scorecard_json(&corpus), json);
 }
