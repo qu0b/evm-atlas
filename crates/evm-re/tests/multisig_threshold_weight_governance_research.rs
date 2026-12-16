@@ -489,11 +489,19 @@ enum Val {
     Selector,
     Calldata(u128),
     Caller,
+    Origin,
     Address,
     ChainId,
     Signer,
-    SLoad { slot: Box<Val>, transient: bool },
-    Keccak { prov: u32, id: usize },
+    SLoad {
+        slot: Box<Val>,
+        transient: bool,
+    },
+    Keccak {
+        prov: u32,
+        id: usize,
+        persistent_sload_slots: Vec<Val>,
+    },
     Add(Box<Val>, Box<Val>),
     Sub(Box<Val>, Box<Val>),
     And(Box<Val>, Box<Val>),
@@ -508,6 +516,7 @@ fn prov_of(val: &Val) -> u32 {
         Val::Unknown | Val::Const(_) | Val::Selector => 0,
         Val::Calldata(_) => PROV_CALLDATA,
         Val::Caller => PROV_CALLER,
+        Val::Origin => 0,
         Val::Address => PROV_ADDRESS,
         Val::ChainId => PROV_CHAINID,
         Val::Signer => PROV_SIGNER,
@@ -640,6 +649,26 @@ struct HashEvent {
     prov: u32,
     offset: Option<u128>,
     size: Option<u128>,
+    persistent_sload_slots: Vec<Val>,
+}
+
+fn collect_persistent_sload_slots(val: &Val, out: &mut Vec<Val>) {
+    match val {
+        Val::SLoad {
+            slot,
+            transient: false,
+        } => out.push((**slot).clone()),
+        Val::Add(a, b) | Val::Sub(a, b) | Val::And(a, b) | Val::Shr(a, b) | Val::Cmp(_, a, b) => {
+            collect_persistent_sload_slots(a, out);
+            collect_persistent_sload_slots(b, out);
+        }
+        Val::Not(a) | Val::IsZero(a) => collect_persistent_sload_slots(a, out),
+        Val::Keccak {
+            persistent_sload_slots,
+            ..
+        } => out.extend(persistent_sload_slots.iter().cloned()),
+        _ => {}
+    }
 }
 
 #[derive(Default, Clone, Debug)]
@@ -761,10 +790,12 @@ fn run_block(
                 let off = pop_val(&mut state.stack);
                 let size = pop_val(&mut state.stack);
                 let mut prov = 0u32;
+                let mut persistent_sload_slots = Vec::new();
                 if let (Val::Const(o), Val::Const(s)) = (&off, &size) {
                     for (k, v) in &state.mem {
                         if *k >= *o && *k < o.saturating_add(*s) {
                             prov |= prov_of(v);
+                            collect_persistent_sload_slots(v, &mut persistent_sload_slots);
                         }
                     }
                 }
@@ -782,9 +813,14 @@ fn run_block(
                             Val::Const(c) => Some(c),
                             _ => None,
                         },
+                        persistent_sload_slots: persistent_sload_slots.clone(),
                     });
                 }
-                state.stack.push(Val::Keccak { prov, id: insn.pc });
+                state.stack.push(Val::Keccak {
+                    prov,
+                    id: insn.pc,
+                    persistent_sload_slots,
+                });
             }
             0x52 => {
                 let off = pop_val(&mut state.stack);
@@ -852,6 +888,7 @@ fn run_block(
                 }
             }
             0x30 => state.stack.push(Val::Address),
+            0x32 => state.stack.push(Val::Origin),
             0x33 => state.stack.push(Val::Caller),
             0x46 => state.stack.push(Val::ChainId),
             0x35 => {
@@ -872,7 +909,7 @@ fn run_block(
                 if addr == Val::Const(1) {
                     let hash = match args_off {
                         Val::Const(o) => match state.mem.get(&o) {
-                            Some(Val::Keccak { prov, id }) => Some((*prov, *id)),
+                            Some(Val::Keccak { prov, id, .. }) => Some((*prov, *id)),
                             _ => None,
                         },
                         _ => None,
@@ -949,7 +986,7 @@ fn run_block(
                 let _dest = pop_val(&mut state.stack);
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
-            op @ (0x31 | 0x32 | 0x34 | 0x36..=0x3f) => match op {
+            op @ (0x31 | 0x34 | 0x36..=0x3f) => match op {
                 0x31 | 0x3b | 0x3f => {
                     let _ = pop_val(&mut state.stack);
                     state.stack.push(Val::Unknown);
@@ -1338,24 +1375,39 @@ fn check_selector(sig: &str) -> u32 {
     selector_u32(sig)
 }
 
-fn is_increment_of_persistent_sload(val: &Val) -> bool {
-    match val {
-        Val::Add(a, b) => {
-            (is_persistent_sload(a) && **b == Val::Const(1))
-                || (is_persistent_sload(b) && **a == Val::Const(1))
-        }
+fn same_storage_slot(a: &Val, b: &Val) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Val::Keccak { prov: pa, .. }, Val::Keccak { prov: pb, .. }) => pa == pb,
         _ => false,
     }
 }
 
-fn is_persistent_sload(val: &Val) -> bool {
-    matches!(
-        val,
-        Val::SLoad {
-            transient: false,
-            ..
+fn incremented_persistent_sload_slot(val: &Val) -> Option<&Val> {
+    match val {
+        Val::Add(a, b) => {
+            if **b == Val::Const(1)
+                && let Val::SLoad {
+                    slot,
+                    transient: false,
+                } = a.as_ref()
+            {
+                return Some(slot.as_ref());
+            }
+            if **a == Val::Const(1)
+                && let Val::SLoad {
+                    slot,
+                    transient: false,
+                } = b.as_ref()
+            {
+                return Some(slot.as_ref());
+            }
+            None
         }
-    )
+        _ => None,
+    }
 }
 
 fn is_threshold_expr(val: &Val) -> bool {
@@ -1383,11 +1435,17 @@ fn is_auth_fact(fact: &Fact) -> bool {
         Fact::Eq(a, b) => {
             (a == &Val::Caller && b == &Val::Address)
                 || (a == &Val::Address && b == &Val::Caller)
-                || (a == &Val::Caller
-                    && matches!(b, Val::SLoad { .. } | Val::Const(_) | Val::Calldata(_)))
-                || (b == &Val::Caller
-                    && matches!(a, Val::SLoad { .. } | Val::Const(_) | Val::Calldata(_)))
+                || (a == &Val::Caller && is_admin_operand(b))
+                || (b == &Val::Caller && is_admin_operand(a))
         }
+        _ => false,
+    }
+}
+
+fn is_admin_operand(val: &Val) -> bool {
+    match val {
+        Val::SLoad { .. } | Val::Calldata(_) => true,
+        Val::Const(c) => *c != 0,
         _ => false,
     }
 }
@@ -1429,6 +1487,19 @@ enum OrderClass {
     Inverted,
 }
 
+fn is_order_counterpart(val: &Val) -> bool {
+    !matches!(
+        val,
+        Val::Const(_)
+            | Val::Caller
+            | Val::Origin
+            | Val::Address
+            | Val::ChainId
+            | Val::Selector
+            | Val::Calldata(_)
+    )
+}
+
 fn classify_order_fact(fact: &Fact) -> Option<OrderClass> {
     let signer_a =
         |a: &Val, b: &Val| prov_of(a) & PROV_SIGNER != 0 && prov_of(b) & PROV_SIGNER == 0;
@@ -1437,7 +1508,11 @@ fn classify_order_fact(fact: &Fact) -> Option<OrderClass> {
     match fact {
         Fact::Gt(a, b) => {
             if signer_a(a, b) {
-                Some(OrderClass::StrictAsc)
+                if is_order_counterpart(b) {
+                    Some(OrderClass::StrictAsc)
+                } else {
+                    None
+                }
             } else if signer_b(a, b) {
                 Some(OrderClass::Inverted)
             } else {
@@ -1446,7 +1521,11 @@ fn classify_order_fact(fact: &Fact) -> Option<OrderClass> {
         }
         Fact::Lt(a, b) => {
             if signer_b(a, b) {
-                Some(OrderClass::StrictAsc)
+                if is_order_counterpart(a) {
+                    Some(OrderClass::StrictAsc)
+                } else {
+                    None
+                }
             } else if signer_a(a, b) {
                 Some(OrderClass::Inverted)
             } else {
@@ -1455,7 +1534,11 @@ fn classify_order_fact(fact: &Fact) -> Option<OrderClass> {
         }
         Fact::Ge(a, b) => {
             if signer_a(a, b) {
-                Some(OrderClass::NonStrictAsc)
+                if is_order_counterpart(b) {
+                    Some(OrderClass::NonStrictAsc)
+                } else {
+                    None
+                }
             } else if signer_b(a, b) {
                 Some(OrderClass::Inverted)
             } else {
@@ -1464,7 +1547,11 @@ fn classify_order_fact(fact: &Fact) -> Option<OrderClass> {
         }
         Fact::Le(a, b) => {
             if signer_b(a, b) {
-                Some(OrderClass::NonStrictAsc)
+                if is_order_counterpart(a) {
+                    Some(OrderClass::NonStrictAsc)
+                } else {
+                    None
+                }
             } else if signer_a(a, b) {
                 Some(OrderClass::Inverted)
             } else {
@@ -1868,6 +1955,15 @@ fn analyze_security(code: &[u8]) -> SecurityReport {
             continue;
         }
         let hash_prov = ev.hash.map(|(p, _)| p).unwrap_or(0);
+        let hash_sload_slots: Vec<Val> = ev
+            .hash
+            .and_then(|(prov, id)| {
+                sink.hashes
+                    .iter()
+                    .find(|h| h.pc == id && h.prov == prov)
+                    .map(|h| h.persistent_sload_slots.clone())
+            })
+            .unwrap_or_default();
         let mut reasons = Vec::new();
         if hash_prov & PROV_CHAINID == 0 {
             reasons.push("missing_chainid_domain");
@@ -1890,7 +1986,14 @@ fn analyze_security(code: &[u8]) -> SecurityReport {
                 if !store_before_call(store, call, &dominators) {
                     continue;
                 }
-                let nonce_inc = is_increment_of_persistent_sload(&store.value);
+                let nonce_inc = incremented_persistent_sload_slot(&store.value)
+                    .map(|load_slot| {
+                        same_storage_slot(load_slot, &store.slot)
+                            && hash_sload_slots
+                                .iter()
+                                .any(|s| same_storage_slot(s, load_slot))
+                    })
+                    .unwrap_or(false);
                 let executed_mark = matches!(store.slot, Val::Keccak { .. })
                     && value_is_nonzero_constant(&store.value)
                     && sink.loads.iter().any(|l| {
@@ -2075,6 +2178,10 @@ fn snippet_caller() -> Vec<u8> {
     vec![0x33]
 }
 
+fn snippet_origin() -> Vec<u8> {
+    vec![0x32]
+}
+
 fn snippet_address() -> Vec<u8> {
     vec![0x30]
 }
@@ -2236,17 +2343,25 @@ enum OrderMode {
     StrictLtSwapped,
     Missing,
     NonStrictGe,
+    NonStrictGeSwapped,
     Inverted,
+    InvertedSwapped,
+    OnlyNonZeroGt,
+    OnlyNonZeroIsZero,
     SeenDedupe,
+    SeenDedupeVyper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuorumMode {
     Ge,
     GtSubOne,
+    IsZeroLt,
     Missing,
     OnlyNonZero,
+    NoopGeZero,
     Inverted,
+    InvertedSwapped,
     AfterCall,
 }
 
@@ -2270,6 +2385,7 @@ enum NonceConsumeMode {
     PersistentBefore,
     PersistentAfterCall,
     ExecutedMappingBefore,
+    UnrelatedIncrementBefore,
     TStoreBefore,
     Missing,
 }
@@ -2302,6 +2418,12 @@ impl Default for ExecOpts {
 fn emit_seen_key(asm: &mut Asm) {
     emit_mstore(asm, 0x200, &snippet_mload(0x80));
     emit_mstore(asm, 0x220, &snippet_const(0x07));
+    emit_keccak(asm, 0x200, 0x40);
+}
+
+fn emit_seen_key_vyper(asm: &mut Asm) {
+    emit_mstore(asm, 0x200, &snippet_const(0x07));
+    emit_mstore(asm, 0x220, &snippet_mload(0x80));
     emit_keccak(asm, 0x200, 0x40);
 }
 
@@ -2344,10 +2466,17 @@ fn emit_quorum_guard(asm: &mut Asm, mode: QuorumMode, revert_label: &str) {
         QuorumMode::OnlyNonZero => {
             emit_require(asm, 0x11, &count, &snippet_const(0), revert_label);
         }
+        QuorumMode::NoopGeZero => {
+            // Unsigned no-op guard: count >= 0 is always true.
+            emit_reject_if(asm, 0x10, &count, &snippet_const(0), revert_label);
+        }
         QuorumMode::Inverted => {
             emit_require(asm, 0x10, &count, &threshold, revert_label);
         }
-        QuorumMode::Missing | QuorumMode::AfterCall => {}
+        QuorumMode::InvertedSwapped => {
+            emit_require(asm, 0x11, &threshold, &count, revert_label);
+        }
+        QuorumMode::IsZeroLt | QuorumMode::Missing | QuorumMode::AfterCall => {}
     }
 }
 
@@ -2360,6 +2489,11 @@ fn emit_nonce_consume(asm: &mut Asm, mode: NonceConsumeMode) {
         NonceConsumeMode::TStoreBefore => {
             let inc = snippet_add(&snippet_tload(0x02), &snippet_const(1));
             emit_tstore_const_slot(asm, 0x02, &inc);
+        }
+        NonceConsumeMode::UnrelatedIncrementBefore => {
+            // Increments an unrelated storage counter; must not count as nonce consumption.
+            let inc = snippet_add(&snippet_sload(0x09), &snippet_const(1));
+            emit_sstore_const_slot(asm, 0x09, &inc);
         }
         NonceConsumeMode::ExecutedMappingBefore | NonceConsumeMode::Missing => {}
     }
@@ -2400,13 +2534,42 @@ fn emit_exec_function(asm: &mut Asm, opts: &ExecOpts, fn_label: &str, revert_lab
         OrderMode::StrictLtSwapped => emit_require(asm, 0x10, &last, &signer, revert_label),
         OrderMode::Missing => {}
         OrderMode::NonStrictGe => emit_reject_if(asm, 0x10, &signer, &last, revert_label),
+        OrderMode::NonStrictGeSwapped => {
+            // require(ISZERO(GT(lastSigner, signer))) == signer >= lastSigner
+            emit_cmp(asm, 0x11, &last, &signer);
+            asm.op(0x15);
+            asm.op(0x15);
+            asm.push_label(revert_label);
+            asm.op(0x57);
+        }
         OrderMode::Inverted => emit_require(asm, 0x10, &signer, &last, revert_label),
+        OrderMode::InvertedSwapped => emit_require(asm, 0x11, &last, &signer, revert_label),
+        OrderMode::OnlyNonZeroGt => {
+            emit_require(asm, 0x11, &signer, &snippet_const(0), revert_label)
+        }
+        OrderMode::OnlyNonZeroIsZero => {
+            // require(signer != 0): revert when signer == 0.
+            asm.raw(&signer);
+            asm.op(0x15);
+            asm.push_label(revert_label);
+            asm.op(0x57);
+        }
         OrderMode::SeenDedupe => {
             emit_seen_key(asm);
             asm.op(0x54);
             asm.push_label(revert_label);
             asm.op(0x57);
             emit_seen_key(asm);
+            asm.push_const(1);
+            asm.op(0x90);
+            asm.op(0x55);
+        }
+        OrderMode::SeenDedupeVyper => {
+            emit_seen_key_vyper(asm);
+            asm.op(0x54);
+            asm.push_label(revert_label);
+            asm.op(0x57);
+            emit_seen_key_vyper(asm);
             asm.push_const(1);
             asm.op(0x90);
             asm.op(0x55);
@@ -2425,12 +2588,24 @@ fn emit_exec_function(asm: &mut Asm, opts: &ExecOpts, fn_label: &str, revert_lab
     asm.push_label("loop");
     asm.op(0x57);
 
-    if opts.quorum != QuorumMode::AfterCall {
+    if opts.quorum == QuorumMode::IsZeroLt {
+        let count = snippet_mload(0x40);
+        let threshold = snippet_sload(0x01);
+        emit_cmp(asm, 0x10, &count, &threshold);
+        asm.op(0x15); // ISZERO(LT(count, threshold)) => count >= threshold
+        asm.push_label("quorum_ok");
+        asm.op(0x57); // jump to execution when quorum satisfied
+        asm.push_label(revert_label);
+        asm.op(0x56);
+        asm.mark("quorum_ok");
+    } else if opts.quorum != QuorumMode::AfterCall {
         emit_quorum_guard(asm, opts.quorum, revert_label);
     }
     if matches!(
         opts.nonce_consume,
-        NonceConsumeMode::PersistentBefore | NonceConsumeMode::TStoreBefore
+        NonceConsumeMode::PersistentBefore
+            | NonceConsumeMode::TStoreBefore
+            | NonceConsumeMode::UnrelatedIncrementBefore
     ) {
         emit_nonce_consume(asm, opts.nonce_consume);
     }
@@ -2570,6 +2745,146 @@ fn build_clean_remove_owner() -> Vec<u8> {
     );
     emit_sstore_const_slot(&mut asm, 0x01, &new_threshold);
     asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    asm.assemble()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThresholdAuthMode {
+    CallerAddress,
+    InvertedCallerNeAddress,
+    OriginAddress,
+    CallerZero,
+    Missing,
+    CallerAddressAfterStore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThresholdLowerMode {
+    GtZero,
+    NoopGeZero,
+    DoubleIsZero,
+    InvertedLtZero,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThresholdUpperMode {
+    LeOwnerCount,
+    IsZeroGtOwnerCount,
+    InvertedGeOwnerCount,
+    Missing,
+}
+
+fn emit_threshold_auth(asm: &mut Asm, auth: ThresholdAuthMode) {
+    match auth {
+        ThresholdAuthMode::CallerAddress => {
+            emit_require(asm, 0x14, &snippet_caller(), &snippet_address(), "revert")
+        }
+        ThresholdAuthMode::InvertedCallerNeAddress => {
+            emit_reject_if(asm, 0x14, &snippet_caller(), &snippet_address(), "revert")
+        }
+        ThresholdAuthMode::OriginAddress => {
+            emit_require(asm, 0x14, &snippet_origin(), &snippet_address(), "revert")
+        }
+        ThresholdAuthMode::CallerZero => {
+            emit_require(asm, 0x14, &snippet_caller(), &snippet_const(0), "revert")
+        }
+        ThresholdAuthMode::Missing | ThresholdAuthMode::CallerAddressAfterStore => {}
+    }
+}
+
+fn build_threshold_case(
+    auth: ThresholdAuthMode,
+    lower: ThresholdLowerMode,
+    upper: ThresholdUpperMode,
+) -> Vec<u8> {
+    let mut asm = Asm::new();
+    let sel = selector_u32(SIG_CHANGE_THRESHOLD);
+    emit_dispatcher(&mut asm, &[(sel, "entry")]);
+    asm.mark("entry");
+    asm.op(0x50);
+    let arg = snippet_calldata(4);
+    let owner_count = snippet_sload(0x03);
+    let slot = snippet_const(0x01);
+
+    emit_threshold_auth(&mut asm, auth);
+
+    match lower {
+        ThresholdLowerMode::GtZero => {
+            emit_require(&mut asm, 0x11, &arg, &snippet_const(0), "revert")
+        }
+        ThresholdLowerMode::NoopGeZero => {
+            emit_reject_if(&mut asm, 0x10, &arg, &snippet_const(0), "revert")
+        }
+        ThresholdLowerMode::DoubleIsZero => {
+            asm.raw(&arg);
+            asm.op(0x15);
+            asm.op(0x15);
+            asm.op(0x15);
+            asm.push_label("revert");
+            asm.op(0x57);
+        }
+        ThresholdLowerMode::InvertedLtZero => {
+            emit_require(&mut asm, 0x10, &arg, &snippet_const(0), "revert")
+        }
+        ThresholdLowerMode::Missing => {}
+    }
+
+    match upper {
+        ThresholdUpperMode::LeOwnerCount => {
+            emit_reject_if(&mut asm, 0x11, &arg, &owner_count, "revert")
+        }
+        ThresholdUpperMode::IsZeroGtOwnerCount => {
+            emit_cmp(&mut asm, 0x11, &arg, &owner_count);
+            asm.op(0x15);
+            asm.op(0x15);
+            asm.push_label("revert");
+            asm.op(0x57);
+        }
+        ThresholdUpperMode::InvertedGeOwnerCount => {
+            emit_reject_if(&mut asm, 0x10, &arg, &owner_count, "revert")
+        }
+        ThresholdUpperMode::Missing => {}
+    }
+
+    emit_sstore(&mut asm, &slot, &arg);
+    if auth == ThresholdAuthMode::CallerAddressAfterStore {
+        emit_threshold_auth(&mut asm, ThresholdAuthMode::CallerAddress);
+    }
+    asm.op(0x00);
+    emit_revert_block(&mut asm, "revert");
+    asm.assemble()
+}
+
+fn build_exact_n_loop_contract() -> Vec<u8> {
+    let sel = selector_u32(SIG_EXEC_TRANSACTION);
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[(sel, "exec")]);
+    asm.mark("exec");
+    asm.op(0x50);
+    emit_mstore(&mut asm, 0x20, &snippet_const(0));
+    emit_mstore(&mut asm, 0x60, &snippet_const(0));
+    emit_tx_hash(&mut asm, &ExecOpts::default());
+    asm.mark("loop");
+    let i = snippet_mload(0x20);
+    let threshold = snippet_sload(0x01);
+    emit_cmp(&mut asm, 0x10, &i, &threshold);
+    asm.push_label("body");
+    asm.op(0x57);
+    emit_nonce_consume(&mut asm, NonceConsumeMode::PersistentBefore);
+    emit_external_call(&mut asm, false);
+    asm.op(0x00);
+    asm.mark("body");
+    emit_ecrecover(&mut asm);
+    let signer = snippet_mload(0x80);
+    let last = snippet_mload(0x60);
+    emit_require(&mut asm, 0x11, &signer, &last, "revert");
+    emit_mstore(&mut asm, 0x60, &signer);
+    let next_i = snippet_add(&snippet_mload(0x20), &snippet_const(1));
+    emit_mstore(&mut asm, 0x20, &next_i);
+    asm.push_label("loop");
+    asm.op(0x56);
     emit_revert_block(&mut asm, "revert");
     asm.assemble()
 }
@@ -3356,4 +3671,368 @@ fn detector_severity_and_schema_shape() {
             other => panic!("unexpected detector {other}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Red-team adversarial regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_duplicate_only_nonzero_gt_signer_rejected() {
+    let opts = ExecOpts {
+        order: OrderMode::OnlyNonZeroGt,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == DET_DUP && f.reason == "missing_strict_order_or_seen_dedupe"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_duplicate_only_nonzero_iszero_rejected() {
+    let opts = ExecOpts {
+        order: OrderMode::OnlyNonZeroIsZero,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == DET_DUP && f.reason == "missing_strict_order_or_seen_dedupe"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_duplicate_non_strict_iszero_gt_swapped_rejected() {
+    let opts = ExecOpts {
+        order: OrderMode::NonStrictGeSwapped,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == DET_DUP
+                && f.reason == "non_strict_ge_allows_signature_duplication"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_duplicate_inverted_swapped_rejected() {
+    let opts = ExecOpts {
+        order: OrderMode::InvertedSwapped,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == DET_DUP && f.reason == "inverted_order_polarity"),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_duplicate_vyper_mapping_dedupe_clean() {
+    let opts = ExecOpts {
+        order: OrderMode::SeenDedupeVyper,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redteam_threshold_origin_phishing_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::OriginAddress,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_self_or_admin_auth")),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|r| !r.contains("missing_positive_threshold_bound")
+                && !r.contains("missing_threshold_upper_bound")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_inverted_auth_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::InvertedCallerNeAddress,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_self_or_admin_auth")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_caller_zero_is_not_auth() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerZero,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_self_or_admin_auth")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_auth_after_sstore_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddressAfterStore,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_self_or_admin_auth")),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|r| !r.contains("missing_positive_threshold_bound")
+                && !r.contains("missing_threshold_upper_bound")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_noop_unsigned_ge_zero_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddress,
+        ThresholdLowerMode::NoopGeZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_positive_threshold_bound")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_inverted_lower_bound_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddress,
+        ThresholdLowerMode::InvertedLtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_positive_threshold_bound")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_inverted_upper_bound_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddress,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::InvertedGeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_threshold_upper_bound")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_double_iszero_and_iszero_gt_clean() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddress,
+        ThresholdLowerMode::DoubleIsZero,
+        ThresholdUpperMode::IsZeroGtOwnerCount,
+    );
+    let report = analyze_security(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redteam_quorum_iszero_lt_clean() {
+    let opts = ExecOpts {
+        quorum: QuorumMode::IsZeroLt,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redteam_quorum_inverted_swapped_threshold_gt_count_rejected() {
+    let opts = ExecOpts {
+        quorum: QuorumMode::InvertedSwapped,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == DET_QUORUM && f.reason.contains("inverted")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_quorum_noop_unsigned_ge_zero_rejected() {
+    let opts = ExecOpts {
+        quorum: QuorumMode::NoopGeZero,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| { f.detector == DET_QUORUM && f.reason == "missing_quorum_check" }),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_quorum_exact_n_verified_signer_loop_clean() {
+    let report = analyze_security(&build_exact_n_loop_contract());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redteam_nonce_dead_block_domain_decoy_ignored() {
+    let mut code = build_exec_contract(&ExecOpts {
+        domain: DomainMode::Neither,
+        ..ExecOpts::default()
+    });
+    // Unreachable block after the terminal REVERT containing CHAINID/ADDRESS decoys.
+    code.extend_from_slice(&[
+        0x5b, 0x30, 0x46, 0x01, 0x60, 0x00, 0x52, 0x60, 0x40, 0x60, 0x00, 0x20, 0x50, 0x00,
+    ]);
+    let report = analyze_security(&code);
+    assert!(report.dead_blocks >= 1);
+    let reasons = reasons_for(&report, DET_NONCE);
+    assert!(reasons.iter().any(|r| r.contains("missing_chainid_domain")));
+    assert!(reasons.iter().any(|r| r.contains("missing_address_domain")));
+}
+
+#[test]
+fn redteam_nonce_unrelated_sstore_increment_is_not_consumption() {
+    let opts = ExecOpts {
+        nonce_consume: NonceConsumeMode::UnrelatedIncrementBefore,
+        ..ExecOpts::default()
+    };
+    let report = analyze_security(&build_exec_contract(&opts));
+    let reasons = reasons_for(&report, DET_NONCE);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_persistent_nonce_consumption")),
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|r| !r.contains("missing_persistent_nonce_in_signed_hash")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_missing_auth_generic_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::Missing,
+        ThresholdLowerMode::GtZero,
+        ThresholdUpperMode::LeOwnerCount,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("missing_self_or_admin_auth")),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn redteam_threshold_missing_bounds_generic_rejected() {
+    let code = build_threshold_case(
+        ThresholdAuthMode::CallerAddress,
+        ThresholdLowerMode::Missing,
+        ThresholdUpperMode::Missing,
+    );
+    let report = analyze_security(&code);
+    let reasons = reasons_for(&report, DET_THRESHOLD);
+    assert!(
+        reasons.iter().any(|r| {
+            r.contains("missing_positive_threshold_bound")
+                && r.contains("missing_threshold_upper_bound")
+        }),
+        "{:?}",
+        report.findings
+    );
 }
