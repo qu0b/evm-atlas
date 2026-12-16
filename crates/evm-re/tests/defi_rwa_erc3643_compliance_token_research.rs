@@ -181,6 +181,10 @@ impl Word {
         Self(out)
     }
 
+    fn all_ones() -> Self {
+        Self([0xff; 32])
+    }
+
     fn from_be_bytes(bytes: &[u8]) -> Self {
         let mut out = [0u8; 32];
         let n = bytes.len().min(32);
@@ -586,6 +590,65 @@ fn value_contains_role(v: &Value, role: Role) -> bool {
     }
 }
 
+fn value_contains_role_key(v: &Value, role: Role, key: &KeyTag) -> bool {
+    match v {
+        Value::SLoad {
+            role: r,
+            slot: SlotKey::Mapping { key: k, .. },
+        } => *r == role && k == key,
+        Value::Op { lhs, rhs, .. } => {
+            value_contains_role_key(lhs, role, key) || value_contains_role_key(rhs, role, key)
+        }
+        Value::UnOp { arg, .. } => value_contains_role_key(arg, role, key),
+        _ => false,
+    }
+}
+
+fn collect_role_keys(v: &Value, roles: &[Role], keys: &mut BTreeSet<KeyTag>) {
+    match v {
+        Value::SLoad {
+            role: r,
+            slot: SlotKey::Mapping { key, .. },
+        } => {
+            if roles.contains(r) {
+                keys.insert(key.clone());
+            }
+        }
+        Value::Op { lhs, rhs, .. } => {
+            collect_role_keys(lhs, roles, keys);
+            collect_role_keys(rhs, roles, keys);
+        }
+        Value::UnOp { arg, .. } => collect_role_keys(arg, roles, keys),
+        _ => {}
+    }
+}
+
+fn collect_const_words(v: &Value, out: &mut Vec<Word>) {
+    match v {
+        Value::Const(w) | Value::AddressConst(w) => out.push(*w),
+        Value::Op { lhs, rhs, .. } => {
+            collect_const_words(lhs, out);
+            collect_const_words(rhs, out);
+        }
+        Value::UnOp { arg, .. } => collect_const_words(arg, out),
+        _ => {}
+    }
+}
+
+fn value_contains_static_slot(v: &Value, slot: &Word) -> bool {
+    match v {
+        Value::SLoad {
+            slot: SlotKey::Static(s),
+            ..
+        } => s == slot,
+        Value::Op { lhs, rhs, .. } => {
+            value_contains_static_slot(lhs, slot) || value_contains_static_slot(rhs, slot)
+        }
+        Value::UnOp { arg, .. } => value_contains_static_slot(arg, slot),
+        _ => false,
+    }
+}
+
 fn value_contains_address_const(v: &Value) -> Option<Word> {
     match v {
         Value::AddressConst(w) => Some(*w),
@@ -716,12 +779,14 @@ fn join_state(a: &ExecState, b: &ExecState) -> ExecState {
 struct CallOp {
     pc: usize,
     selector: [u8; 4],
+    is_static: bool,
 }
 
 #[derive(Clone, Debug)]
 struct StoreOp {
     pc: usize,
     block_pc: usize,
+    slot: SlotKey,
 }
 
 #[derive(Clone, Debug)]
@@ -1076,6 +1141,7 @@ fn exec_block(
                     StoreOp {
                         pc: insn.pc,
                         block_pc: block.start_pc,
+                        slot,
                     },
                 );
             }
@@ -1146,7 +1212,14 @@ fn exec_block(
                 if out_size.as_const_u64().unwrap_or(0) > 0 {
                     st.set_mem(out_off.as_const_u64(), Value::CallReturn(site));
                 }
-                calls.insert(site, CallOp { pc: site, selector });
+                calls.insert(
+                    site,
+                    CallOp {
+                        pc: site,
+                        selector,
+                        is_static: op == 0xfa,
+                    },
+                );
                 st.push(Value::CallSuccess(site));
             }
             _ => {}
@@ -1381,6 +1454,7 @@ struct GuardRecord {
     block_pc: usize,
     pc: usize,
     polarity: Polarity,
+    keys: BTreeSet<KeyTag>,
 }
 
 const AUTH_ADDR: Word = Word([
@@ -1410,32 +1484,40 @@ fn classify_auth_guard(branch: &BranchOp) -> Option<(Option<usize>, Option<usize
     } else {
         ATTACKER_ADDR
     };
-    let env_safe = EvalEnv {
-        caller: Some(authority),
+    let env_unsafe = EvalEnv {
+        caller: Some(attacker),
         origin: Some(attacker),
         static_default: Some(authority),
-        mapping_caller_value: Some(Word::one()),
+        mapping_caller_value: Some(Word::zero()),
         ..EvalEnv::default()
     };
-    let mut env_unsafe = env_safe.clone();
-    env_unsafe.caller = Some(attacker);
-    env_unsafe.mapping_caller_value = Some(Word::zero());
-    let safe_val = eval_value(cond, &env_safe)?;
     let unsafe_val = eval_value(cond, &env_unsafe)?;
-    if safe_val == unsafe_val {
-        return None;
+    // Role mappings are not always booleans: `onlyAgent` can compare
+    // `roles[msg.sender]` against a role hash, a bit mask or an enum. Probe
+    // every constant in the condition (plus common truthy values) as the
+    // authorised caller's mapping value instead of assuming `1`.
+    let mut candidates = vec![Word::one(), Word::all_ones()];
+    collect_const_words(cond, &mut candidates);
+    candidates.sort();
+    candidates.dedup();
+    for candidate in candidates {
+        let env_safe = EvalEnv {
+            caller: Some(authority),
+            origin: Some(attacker),
+            static_default: Some(authority),
+            mapping_caller_value: Some(candidate),
+            ..EvalEnv::default()
+        };
+        let Some(safe_val) = eval_value(cond, &env_safe) else {
+            continue;
+        };
+        if safe_val == unsafe_val {
+            continue;
+        }
+        let (safe, bad) = branch_split(branch, &safe_val);
+        return Some((safe, bad));
     }
-    let safe = if !safe_val.is_zero() {
-        branch.true_pc
-    } else {
-        branch.false_pc
-    };
-    let bad = if !safe_val.is_zero() {
-        branch.false_pc
-    } else {
-        branch.true_pc
-    };
-    Some((safe, bad))
+    None
 }
 
 fn compliance_base_env(call_sites: &[usize]) -> EvalEnv {
@@ -1471,6 +1553,21 @@ struct RawGuard {
     category: GuardCategory,
     safe: Option<usize>,
     bad: Option<usize>,
+    keys: BTreeSet<KeyTag>,
+}
+
+fn eval_freeze_unsafe_probe(cond: &Value, base: &EvalEnv, base_val: &Word) -> bool {
+    for probe in [Word::one(), Word::all_ones()] {
+        let mut env = base.clone();
+        env.storage_role_default.insert(Role::Frozen, probe);
+        env.storage_role_default.insert(Role::Blacklist, probe);
+        if let Some(v) = eval_value(cond, &env)
+            && v != *base_val
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_branch(
@@ -1487,22 +1584,16 @@ fn classify_branch(
     let base = compliance_base_env(call_sites);
     if let Some(base_val) = eval_value(cond, &base) {
         let (safe, bad) = branch_split(branch, &base_val);
-        let mut freeze_unsafe = base.clone();
-        freeze_unsafe
-            .storage_role_default
-            .insert(Role::Frozen, Word::one());
-        freeze_unsafe
-            .storage_role_default
-            .insert(Role::Blacklist, Word::one());
-        if let Some(v) = eval_value(cond, &freeze_unsafe)
-            && v != base_val
-            && (value_contains_role(cond, Role::Frozen)
-                || value_contains_role(cond, Role::Blacklist))
-        {
+        let has_freeze_role =
+            value_contains_role(cond, Role::Frozen) || value_contains_role(cond, Role::Blacklist);
+        if has_freeze_role && eval_freeze_unsafe_probe(cond, &base, &base_val) {
+            let mut keys = BTreeSet::new();
+            collect_role_keys(cond, &[Role::Frozen, Role::Blacklist], &mut keys);
             out.push(RawGuard {
                 category: GuardCategory::FreezeStorage,
                 safe,
                 bad,
+                keys,
             });
         }
         let mut kyc_unsafe = base.clone();
@@ -1517,6 +1608,7 @@ fn classify_branch(
                 category: GuardCategory::KycStorage,
                 safe,
                 bad,
+                keys: BTreeSet::new(),
             });
         }
     }
@@ -1528,8 +1620,13 @@ fn classify_branch(
         } else {
             1
         };
-        if value_contains_role(cond, Role::Balance)
-            && value_contains_role(cond, Role::FrozenTokens)
+        let from_key = if fa.selector == sels.transfer_from {
+            KeyTag::Arg(0)
+        } else {
+            KeyTag::Caller
+        };
+        if value_contains_role_key(cond, Role::Balance, &from_key)
+            && value_contains_role_key(cond, Role::FrozenTokens, &from_key)
             && value_contains_arg(cond, amount_idx)
         {
             let mut env_safe = compliance_base_env(call_sites);
@@ -1556,6 +1653,7 @@ fn classify_branch(
                     category: GuardCategory::PartialTokens,
                     safe,
                     bad,
+                    keys: BTreeSet::new(),
                 });
             }
         }
@@ -1567,6 +1665,7 @@ fn classify_branch(
             category: GuardCategory::Auth,
             safe,
             bad,
+            keys: BTreeSet::new(),
         });
     }
 
@@ -1614,6 +1713,7 @@ fn classify_branch(
                     category,
                     safe,
                     bad,
+                    keys: BTreeSet::new(),
                 });
             }
         }
@@ -1724,6 +1824,7 @@ fn prepare_guards(
                 block_pc: branch.block_pc,
                 pc: branch.pc,
                 polarity,
+                keys: raw.keys,
             });
         }
     }
@@ -1757,37 +1858,64 @@ fn category_status(
     stores: &[StoreOp],
     dom: &BTreeMap<usize, BTreeSet<usize>>,
 ) -> GuardStatus {
+    category_status_keys(guards, category, stores, dom, &[])
+}
+
+fn category_status_keys(
+    guards: &[GuardRecord],
+    category: GuardCategory,
+    stores: &[StoreOp],
+    dom: &BTreeMap<usize, BTreeSet<usize>>,
+    required_keys: &[KeyTag],
+) -> GuardStatus {
     let matching: Vec<&GuardRecord> = guards.iter().filter(|g| g.category == category).collect();
     if matching.is_empty() {
         return GuardStatus::Missing;
     }
     let any_inverted = matching.iter().any(|g| g.polarity == Polarity::Inverted);
     let any_normal = matching.iter().any(|g| g.polarity == Polarity::Normal);
+    let every_key_guarded = required_keys.iter().all(|key| {
+        matching
+            .iter()
+            .any(|g| g.polarity == Polarity::Normal && g.keys.contains(key))
+    });
     if stores.is_empty() {
-        return if any_normal {
+        return if any_normal && every_key_guarded {
             GuardStatus::Valid
         } else if any_inverted {
             GuardStatus::Inverted
+        } else if any_normal {
+            GuardStatus::Missing
         } else {
             GuardStatus::Broken
         };
     }
-    let mut all_covered = true;
-    for store in stores {
-        let covered = matching
-            .iter()
-            .any(|g| g.polarity == Polarity::Normal && guard_dominates_store(g, store, dom));
-        if !covered {
-            all_covered = false;
-            break;
+    let store_covered = |store: &StoreOp| {
+        if required_keys.is_empty() {
+            matching
+                .iter()
+                .any(|g| g.polarity == Polarity::Normal && guard_dominates_store(g, store, dom))
+        } else {
+            required_keys.iter().all(|key| {
+                matching.iter().any(|g| {
+                    g.polarity == Polarity::Normal
+                        && g.keys.contains(key)
+                        && guard_dominates_store(g, store, dom)
+                })
+            })
         }
-    }
+    };
+    let all_covered = stores.iter().all(store_covered);
     if all_covered {
         GuardStatus::Valid
     } else if any_inverted {
         GuardStatus::Inverted
     } else if any_normal {
-        GuardStatus::NonDominating
+        if every_key_guarded {
+            GuardStatus::NonDominating
+        } else {
+            GuardStatus::Missing
+        }
     } else {
         GuardStatus::Broken
     }
@@ -1812,6 +1940,52 @@ struct PreparedFunction<'a> {
 // ---------------------------------------------------------------------------
 // Detectors and report generation
 // ---------------------------------------------------------------------------
+
+fn transfer_relevant_stores(fa: &FunctionAnalysis) -> Vec<StoreOp> {
+    let mapping: Vec<StoreOp> = fa
+        .stores
+        .iter()
+        .filter(|s| matches!(s.slot, SlotKey::Mapping { .. }))
+        .cloned()
+        .collect();
+    if mapping.is_empty() {
+        fa.stores.clone()
+    } else {
+        mapping
+    }
+}
+
+fn lock_acquire_store(fa: &FunctionAnalysis, call: &CallOp, store: &StoreOp) -> bool {
+    let SlotKey::Static(slot) = &store.slot else {
+        return false;
+    };
+    if store.pc >= call.pc {
+        return false;
+    }
+    let guarded = fa
+        .branches
+        .iter()
+        .any(|b| b.pc < call.pc && value_contains_static_slot(&b.cond, slot));
+    let released = fa
+        .stores
+        .iter()
+        .any(|o| o.pc > call.pc && o.slot == store.slot);
+    guarded && released
+}
+
+fn has_reentrancy_lock(fa: &FunctionAnalysis, call: &CallOp) -> bool {
+    fa.stores
+        .iter()
+        .any(|store| lock_acquire_store(fa, call, store))
+}
+
+fn relevant_call_stores(fa: &FunctionAnalysis, call: &CallOp) -> Vec<StoreOp> {
+    fa.stores
+        .iter()
+        .filter(|store| !lock_acquire_store(fa, call, store))
+        .cloned()
+        .collect()
+}
 
 fn make_finding(
     detector: &str,
@@ -1850,8 +2024,11 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
         pass1.push(analyze_function(*sel, *entry, &insns, &cfg, &empty_roles));
     }
     let roles = infer_roles(&pass1, &sels);
-    let has_partial_surface = roles.values().any(|r| *r == Role::FrozenTokens)
-        || functions.contains_key(&sels.freeze_partial_tokens);
+    // Read-only `getFrozenTokens` getters alone do not turn a full-freeze-only
+    // token into a partial-freeze token; require an actual partial-freeze
+    // mutator surface.
+    let has_partial_surface = functions.contains_key(&sels.freeze_partial_tokens)
+        || functions.contains_key(&sels.unfreeze_partial_tokens);
 
     // Pass 2: final analysis with inferred storage roles.
     let mut analyses = Vec::new();
@@ -1886,15 +2063,22 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
     for pf in &prepared {
         let fa = pf.fa;
         let is_transfer_like = fa.selector == sels.transfer || fa.selector == sels.transfer_from;
+        let transfer_stores = transfer_relevant_stores(fa);
 
         // ---- Detector 1: FrozenOrUnverifiedTransferBypass ----
         if is_transfer_like && (requires_freeze || requires_kyc) {
             if requires_freeze {
-                let status = category_status(
+                let required_keys: Vec<KeyTag> = if fa.selector == sels.transfer_from {
+                    vec![KeyTag::Arg(0), KeyTag::Arg(1)]
+                } else {
+                    vec![KeyTag::Caller, KeyTag::Arg(0)]
+                };
+                let status = category_status_keys(
                     &pf.guards,
                     GuardCategory::FreezeStorage,
-                    &fa.stores,
+                    &transfer_stores,
                     &pf.dom,
+                    &required_keys,
                 );
                 if status != GuardStatus::Valid {
                     findings.push(make_finding(
@@ -1911,11 +2095,40 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
                 }
             }
             if requires_kyc {
-                let storage_status =
-                    category_status(&pf.guards, GuardCategory::KycStorage, &fa.stores, &pf.dom);
-                let has_compliance_call =
-                    fa.calls.iter().any(|c| sels.is_compliance_call(c.selector));
-                if storage_status != GuardStatus::Valid && !has_compliance_call {
+                let storage_status = category_status(
+                    &pf.guards,
+                    GuardCategory::KycStorage,
+                    &transfer_stores,
+                    &pf.dom,
+                );
+                let has_valid_compliance_call = fa.calls.iter().any(|call| {
+                    if !sels.is_compliance_call(call.selector) {
+                        return false;
+                    }
+                    let call_stores = relevant_call_stores(fa, call);
+                    let success = category_status(
+                        &pf.guards,
+                        GuardCategory::CallSuccess(call.pc),
+                        &call_stores,
+                        &pf.dom,
+                    );
+                    let size = category_status(
+                        &pf.guards,
+                        GuardCategory::ReturnDataSize(call.pc),
+                        &call_stores,
+                        &pf.dom,
+                    );
+                    let ret = category_status(
+                        &pf.guards,
+                        GuardCategory::CallReturn(call.pc),
+                        &call_stores,
+                        &pf.dom,
+                    );
+                    success == GuardStatus::Valid
+                        && size == GuardStatus::Valid
+                        && ret == GuardStatus::Valid
+                });
+                if storage_status != GuardStatus::Valid && !has_valid_compliance_call {
                     findings.push(make_finding(
                         "FrozenOrUnverifiedTransferBypass",
                         "Critical",
@@ -1954,7 +2167,7 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
             let status = category_status(
                 &pf.guards,
                 GuardCategory::PartialTokens,
-                &fa.stores,
+                &transfer_stores,
                 &pf.dom,
             );
             if status != GuardStatus::Valid {
@@ -1985,12 +2198,16 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
                 ),
                 (GuardCategory::CallReturn(call.pc), "return_bool_nonzero"),
             ];
+            let call_stores = relevant_call_stores(fa, call);
             let mut failed = Vec::new();
             for (category, name) in required {
-                let status = category_status(&pf.guards, category, &fa.stores, &pf.dom);
+                let status = category_status(&pf.guards, category, &call_stores, &pf.dom);
                 if status != GuardStatus::Valid {
                     failed.push(format!("{name}_{}", status_suffix(status)));
                 }
+            }
+            if !call.is_static && !has_reentrancy_lock(fa, call) {
+                failed.push("mutable_call_without_lock".to_string());
             }
             if !failed.is_empty() {
                 findings.push(make_finding(
@@ -2000,7 +2217,7 @@ fn analyze_labeled(bytecode: &[u8], label: &str) -> Report {
                     call.pc,
                     failed.join("+"),
                     format!(
-                        "external compliance call {} at pc=0x{:x} lacks dominating success + returndatasize>=32 + return!=0 checks",
+                        "external compliance call {} at pc=0x{:x} lacks dominating success + returndatasize>=32 + return!=0 checks or uses a mutable CALL without a lock",
                         selector_hex(call.selector),
                         call.pc
                     ),
@@ -2059,6 +2276,7 @@ const SLOT_ROLE: u64 = 5;
 const SLOT_OWNER: u64 = 6;
 const SLOT_COMPLIANCE: u64 = 7;
 const SLOT_IDENTITY: u64 = 8;
+const SLOT_LOCK: u64 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MapOrder {
@@ -2084,6 +2302,8 @@ enum GuardMode {
     Missing,
     Inverted,
     PostSStore,
+    PackedAnd,
+    PackedShrAnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2091,7 +2311,9 @@ enum PartialMode {
     None,
     BalanceOnly,
     ValidSub,
+    ValidSubGt,
     ValidAdd,
+    ValidAddGt,
     Inverted,
     PostSStore,
 }
@@ -2107,18 +2329,22 @@ enum CallMode {
     WeakSizeZero,
     PostSStore,
     MissingAll,
+    SuccessOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AuthMode {
     RoleMapping,
+    RoleHash,
     Missing,
     InvertedRole,
     OwnerSlot,
     OwnerConst15,
+    OwnerConst18,
     OwnerConst20,
     PostSStore,
     OriginOnly,
+    OriginOrOwner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2159,6 +2385,12 @@ struct TokenConfig {
     transfer_from_call: CallMode,
     call_selector: [u8; 4],
     call_via_call: bool,
+    ret_via_copy: bool,
+    call_lock: bool,
+    transfer_freeze_keys: Option<Vec<KeyExpr>>,
+    transfer_from_freeze_keys: Option<Vec<KeyExpr>>,
+    transfer_partial_key: Option<KeyExpr>,
+    transfer_from_partial_key: Option<KeyExpr>,
 }
 
 fn base_config() -> TokenConfig {
@@ -2183,6 +2415,12 @@ fn base_config() -> TokenConfig {
         transfer_from_call: CallMode::None,
         call_selector: SEL_CAN_TRANSFER,
         call_via_call: false,
+        ret_via_copy: false,
+        call_lock: false,
+        transfer_freeze_keys: None,
+        transfer_from_freeze_keys: None,
+        transfer_partial_key: None,
+        transfer_from_partial_key: None,
     }
 }
 
@@ -2344,6 +2582,24 @@ impl Asm {
                     self.failure_jumpi(revert_label);
                 }
             }
+            GuardMode::PackedAnd => {
+                for &key in keys {
+                    self.emit_map_sload(freeze_slot, key, order);
+                    self.push_const(1);
+                    self.op(0x16); // AND 1
+                    self.failure_jumpi(revert_label);
+                }
+            }
+            GuardMode::PackedShrAnd => {
+                for &key in keys {
+                    self.emit_map_sload(freeze_slot, key, order);
+                    self.push_const(8);
+                    self.op(0x1c); // SHR 8
+                    self.push_const(1);
+                    self.op(0x16); // AND 1
+                    self.failure_jumpi(revert_label);
+                }
+            }
         }
     }
 
@@ -2377,6 +2633,15 @@ impl Asm {
                 }
                 self.failure_jumpi(revert_label);
             }
+            PartialMode::ValidSubGt => {
+                // failure = amount > (balance - frozenTokens)
+                self.emit_map_sload(SLOT_FROZEN_TOKENS, from, order);
+                self.emit_map_sload(SLOT_BALANCE, from, order);
+                self.op(0x03); // SUB: balance - frozen
+                self.emit_arg(amount_idx);
+                self.op(0x11); // GT: amount > available
+                self.failure_jumpi(revert_label);
+            }
             PartialMode::ValidAdd => {
                 // failure = balance < frozenTokens + amount
                 self.emit_arg(amount_idx);
@@ -2384,6 +2649,15 @@ impl Asm {
                 self.op(0x01); // ADD
                 self.emit_map_sload(SLOT_BALANCE, from, order);
                 self.op(0x10); // LT: balance < frozen + amount
+                self.failure_jumpi(revert_label);
+            }
+            PartialMode::ValidAddGt => {
+                // failure = (frozenTokens + amount) > balance
+                self.emit_map_sload(SLOT_BALANCE, from, order);
+                self.emit_arg(amount_idx);
+                self.emit_map_sload(SLOT_FROZEN_TOKENS, from, order);
+                self.op(0x01); // ADD: frozen + amount
+                self.op(0x11); // GT: frozen + amount > balance
                 self.failure_jumpi(revert_label);
             }
         }
@@ -2411,7 +2685,13 @@ impl Asm {
         }
     }
 
-    fn emit_staticcall_start(&mut self, sel: [u8; 4], args: &[CallArg], via_call: bool) {
+    fn emit_staticcall_start(
+        &mut self,
+        sel: [u8; 4],
+        args: &[CallArg],
+        via_call: bool,
+        inline_out: bool,
+    ) {
         // Memory layout: selector word at 0, ABI args at 4, 36, 68...
         self.push_selector4(sel);
         self.push_const(0xe0);
@@ -2425,7 +2705,7 @@ impl Asm {
         }
         let in_size = 4 + 32 * args.len() as u64;
         // STATICCALL(gas, addr, in_off, in_size, out_off, out_size)
-        self.push_const(0x20);
+        self.push_const(if inline_out { 0x20 } else { 0 });
         self.push_const(0x80);
         self.push_const(in_size);
         self.push_const(0);
@@ -2474,24 +2754,36 @@ impl Asm {
         self.failure_jumpi(revert_label);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_call_pre(
         &mut self,
         mode: CallMode,
         sel: [u8; 4],
         args: &[CallArg],
         via_call: bool,
+        ret_via_copy: bool,
         revert_label: &str,
     ) {
         if mode == CallMode::None {
             return;
         }
-        self.emit_staticcall_start(sel, args, via_call);
+        self.emit_staticcall_start(sel, args, via_call, !ret_via_copy);
+        if ret_via_copy {
+            // RETURNDATACOPY(destOffset=0x80, offset=0, size=0x20)
+            self.push_const(0x20);
+            self.push_const(0);
+            self.push_const(0x80);
+            self.op(0x3e);
+        }
         match mode {
             CallMode::None => {}
             CallMode::Valid => {
                 self.emit_success_guard(revert_label);
                 self.emit_size_guard(revert_label);
                 self.emit_ret_guard(revert_label);
+            }
+            CallMode::SuccessOnly => {
+                self.emit_success_guard(revert_label);
             }
             CallMode::MissingSuccess => {
                 self.op(0x50); // POP success
@@ -2547,6 +2839,13 @@ impl Asm {
                 self.op(0x15);
                 self.failure_jumpi(revert_label);
             }
+            AuthMode::RoleHash => {
+                self.emit_map_sload(SLOT_ROLE, KeyExpr::Caller, order);
+                self.push_const(0xdead_beef);
+                self.op(0x14); // EQ: roles[caller] == ROLE_HASH
+                self.op(0x15);
+                self.failure_jumpi(revert_label);
+            }
             AuthMode::InvertedRole => {
                 self.emit_map_sload(SLOT_ROLE, KeyExpr::Caller, order);
                 self.failure_jumpi(revert_label);
@@ -2566,6 +2865,13 @@ impl Asm {
                 self.op(0x15);
                 self.failure_jumpi(revert_label);
             }
+            AuthMode::OwnerConst18 => {
+                self.op(0x33);
+                self.push_raw_imm(&[0x11u8; 18]);
+                self.op(0x14);
+                self.op(0x15);
+                self.failure_jumpi(revert_label);
+            }
             AuthMode::OwnerConst20 => {
                 self.op(0x33);
                 self.push_raw_imm(&[0x22u8; 20]);
@@ -2578,6 +2884,19 @@ impl Asm {
                 self.push_const(SLOT_OWNER);
                 self.op(0x54);
                 self.op(0x14);
+                self.op(0x15);
+                self.failure_jumpi(revert_label);
+            }
+            AuthMode::OriginOrOwner => {
+                self.op(0x32); // ORIGIN == owner
+                self.push_const(SLOT_OWNER);
+                self.op(0x54);
+                self.op(0x14);
+                self.op(0x33); // CALLER == owner
+                self.push_const(SLOT_OWNER);
+                self.op(0x54);
+                self.op(0x14);
+                self.op(0x17); // OR
                 self.op(0x15);
                 self.failure_jumpi(revert_label);
             }
@@ -2610,10 +2929,19 @@ impl Asm {
                 cfg.transfer_call,
             )
         };
-        let freeze_keys = if is_transfer_from {
-            [KeyExpr::Arg(0), KeyExpr::Arg(1)]
+        let freeze_keys: Vec<KeyExpr> = if is_transfer_from {
+            cfg.transfer_from_freeze_keys
+                .clone()
+                .unwrap_or_else(|| vec![KeyExpr::Arg(0), KeyExpr::Arg(1)])
         } else {
-            [KeyExpr::Caller, KeyExpr::Arg(0)]
+            cfg.transfer_freeze_keys
+                .clone()
+                .unwrap_or_else(|| vec![KeyExpr::Caller, KeyExpr::Arg(0)])
+        };
+        let partial_from = if is_transfer_from {
+            cfg.transfer_from_partial_key.unwrap_or(from)
+        } else {
+            cfg.transfer_partial_key.unwrap_or(from)
         };
         if freeze_mode != GuardMode::PostSStore {
             self.emit_freeze_guard(
@@ -2625,9 +2953,18 @@ impl Asm {
             );
         }
         if partial_mode != PartialMode::PostSStore {
-            self.emit_partial_guard(from, amount_idx, order, partial_mode, revert_label);
+            self.emit_partial_guard(partial_from, amount_idx, order, partial_mode, revert_label);
         }
         if call_mode != CallMode::None {
+            if cfg.call_lock {
+                // require(lock == 0); lock = 1;
+                self.push_const(SLOT_LOCK);
+                self.op(0x54);
+                self.failure_jumpi(revert_label);
+                self.push_const(1);
+                self.push_const(SLOT_LOCK);
+                self.op(0x55);
+            }
             let args: Vec<CallArg> = if cfg.call_selector == SEL_IS_VERIFIED {
                 if is_transfer_from {
                     vec![CallArg::Arg(1)]
@@ -2644,6 +2981,7 @@ impl Asm {
                 cfg.call_selector,
                 &args,
                 cfg.call_via_call,
+                cfg.ret_via_copy,
                 revert_label,
             );
         }
@@ -2665,9 +3003,21 @@ impl Asm {
             );
         }
         if partial_mode == PartialMode::PostSStore {
-            self.emit_partial_guard(from, amount_idx, order, PartialMode::ValidSub, revert_label);
+            self.emit_partial_guard(
+                partial_from,
+                amount_idx,
+                order,
+                PartialMode::ValidSub,
+                revert_label,
+            );
         }
         self.emit_call_post_guards(call_mode, revert_label);
+        if cfg.call_lock && call_mode != CallMode::None {
+            // lock = 0;
+            self.push_const(0);
+            self.push_const(SLOT_LOCK);
+            self.op(0x55);
+        }
     }
 
     fn emit_privileged_body(
@@ -4046,4 +4396,417 @@ fn compliance_call_via_call_missing_return_check_high() {
     );
     assert!(!fs.is_empty());
     assert!(fs[0].reason.contains("return_bool"));
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial red-team regression suite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn freeze_bypass_transfer_from_checks_spender_not_from_critical() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.transfer_freeze = GuardMode::Valid;
+    cfg.transfer_from_freeze = GuardMode::Valid;
+    // transferFrom checks only isFrozen[msg.sender] (the spender), skipping
+    // both isFrozen[from] (calldataload(0x04)) and isFrozen[to].
+    cfg.transfer_from_freeze_keys = Some(vec![KeyExpr::Caller]);
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER_FROM
+    ));
+    assert!(!has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER
+    ));
+}
+
+#[test]
+fn freeze_bypass_transfer_checks_sender_not_recipient_critical() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.transfer_freeze = GuardMode::Valid;
+    cfg.transfer_from_freeze = GuardMode::Valid;
+    // transfer checks only isFrozen[msg.sender] and skips isFrozen[to].
+    cfg.transfer_freeze_keys = Some(vec![KeyExpr::Caller]);
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER
+    ));
+    assert!(!has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER_FROM
+    ));
+}
+
+#[test]
+fn freeze_bypass_packed_and1_flag_clean_control() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.transfer_freeze = GuardMode::PackedAnd;
+    cfg.transfer_from_freeze = GuardMode::PackedAnd;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "packed isFrozen & 1 guards produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn freeze_bypass_packed_shr_and1_flag_clean_control() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.transfer_freeze = GuardMode::PackedShrAnd;
+    cfg.transfer_from_freeze = GuardMode::PackedShrAnd;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "packed (isFrozen >> 8) & 1 guards produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn freeze_bypass_packed_shr_and1_flag_missing_on_transfer_from_critical() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.transfer_freeze = GuardMode::PackedShrAnd;
+    cfg.transfer_from_freeze = GuardMode::Missing;
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER_FROM
+    ));
+    assert!(!has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER
+    ));
+}
+
+#[test]
+fn auth_partial_protection_guarded_freeze_unguarded_forced_transfer() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.privileged = vec![
+        PrivSpec {
+            func: PrivFn::SetAddressFrozen,
+            auth: AuthMode::RoleMapping,
+        },
+        PrivSpec {
+            func: PrivFn::ForcedTransfer,
+            auth: AuthMode::Missing,
+        },
+    ];
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "UnauthenticatedFreezeOrForcedTransferSeizure",
+        SEL_FORCED_TRANSFER
+    ));
+    assert!(!has_finding(
+        &report,
+        "UnauthenticatedFreezeOrForcedTransferSeizure",
+        SEL_SET_ADDRESS_FROZEN
+    ));
+}
+
+#[test]
+fn auth_partial_protection_guarded_freeze_unguarded_freeze_partial() {
+    let mut cfg = config_with_partial_surface();
+    cfg.privileged = vec![
+        PrivSpec {
+            func: PrivFn::SetAddressFrozen,
+            auth: AuthMode::RoleMapping,
+        },
+        PrivSpec {
+            func: PrivFn::FreezePartialTokens,
+            auth: AuthMode::Missing,
+        },
+    ];
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "UnauthenticatedFreezeOrForcedTransferSeizure",
+        SEL_FREEZE_PARTIAL_TOKENS
+    ));
+    assert!(!has_finding(
+        &report,
+        "UnauthenticatedFreezeOrForcedTransferSeizure",
+        SEL_SET_ADDRESS_FROZEN
+    ));
+}
+
+#[test]
+fn auth_origin_phishing_mixed_with_owner_branch_rejected_critical() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.privileged = vec![PrivSpec {
+        func: PrivFn::SetAddressFrozen,
+        auth: AuthMode::OriginOrOwner,
+    }];
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "UnauthenticatedFreezeOrForcedTransferSeizure",
+        SEL_SET_ADDRESS_FROZEN
+    ));
+}
+
+#[test]
+fn auth_role_hash_mapping_accepted_clean_solidity_and_vyper() {
+    for order in [MapOrder::Solidity, MapOrder::Vyper] {
+        let mut cfg = config_with_valid_freeze_surface();
+        cfg.map_order = order;
+        cfg.privileged = vec![PrivSpec {
+            func: PrivFn::SetAddressFrozen,
+            auth: AuthMode::RoleHash,
+        }];
+        let report = analyze(&build_token(&cfg));
+        assert!(
+            report.findings.is_empty(),
+            "role-hash auth ({order:?}) produced FPs: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn auth_push18_leading_zero_owner_const_accepted_clean() {
+    let mut cfg = config_with_valid_freeze_surface();
+    cfg.privileged = vec![PrivSpec {
+        func: PrivFn::SetAddressFrozen,
+        auth: AuthMode::OwnerConst18,
+    }];
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "PUSH18 owner constant produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn partial_frozen_valid_gt_of_sub_form_clean_control() {
+    let mut cfg = config_with_partial_surface();
+    cfg.transfer_partial = PartialMode::ValidSubGt;
+    cfg.transfer_from_partial = PartialMode::ValidSubGt;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "GT(amount, balance - frozenTokens) produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn partial_frozen_valid_gt_of_add_form_clean_control() {
+    let mut cfg = config_with_partial_surface();
+    cfg.transfer_partial = PartialMode::ValidAddGt;
+    cfg.transfer_from_partial = PartialMode::ValidAddGt;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "GT(frozenTokens + amount, balance) produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn partial_frozen_full_freeze_only_with_getter_no_false_positive() {
+    let mut cfg = base_config();
+    cfg.include_is_frozen = true;
+    cfg.include_get_frozen_tokens = true;
+    cfg.privileged = vec![PrivSpec {
+        func: PrivFn::SetAddressFrozen,
+        auth: AuthMode::RoleMapping,
+    }];
+    cfg.transfer_freeze = GuardMode::Valid;
+    cfg.transfer_from_freeze = GuardMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "full-freeze-only token with getFrozenTokens getter produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn partial_frozen_wrong_account_key_bypass_high() {
+    let mut cfg = config_with_partial_surface();
+    cfg.transfer_partial = PartialMode::ValidSub;
+    cfg.transfer_from_partial = PartialMode::ValidSub;
+    // transfer checks balance/frozen of the recipient instead of msg.sender;
+    // transferFrom checks the spender instead of calldataload(0x04).
+    cfg.transfer_partial_key = Some(KeyExpr::Arg(0));
+    cfg.transfer_from_partial_key = Some(KeyExpr::Caller);
+    let report = analyze(&build_token(&cfg));
+    assert!(has_finding(
+        &report,
+        "FrozenPartialTokensUnderflowOrBypass",
+        SEL_TRANSFER
+    ));
+    assert!(has_finding(
+        &report,
+        "FrozenPartialTokensUnderflowOrBypass",
+        SEL_TRANSFER_FROM
+    ));
+}
+
+#[test]
+fn vyper_mapping_order_partial_frozen_valid_forms_clean_control() {
+    let mut cfg = config_with_partial_surface();
+    cfg.map_order = MapOrder::Vyper;
+    cfg.transfer_partial = PartialMode::ValidAddGt;
+    cfg.transfer_from_partial = PartialMode::ValidSubGt;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "Vyper-order partial-frozen forms produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn compliance_call_via_returndatacopy_valid_clean_control() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.ret_via_copy = true;
+    cfg.transfer_call = CallMode::Valid;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "RETURNDATACOPY + MLOAD checked compliance call produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn compliance_call_via_returndatacopy_missing_return_check_high() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.ret_via_copy = true;
+    cfg.transfer_call = CallMode::MissingRet;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    let fs = findings_for(
+        &report,
+        "ComplianceModuleCallUncheckedOrMutable",
+        SEL_TRANSFER,
+    );
+    assert!(!fs.is_empty());
+    assert!(fs[0].reason.contains("return_bool"));
+    // An unchecked compliance return also bypasses KYC verification.
+    assert!(has_finding(
+        &report,
+        "FrozenOrUnverifiedTransferBypass",
+        SEL_TRANSFER
+    ));
+}
+
+#[test]
+fn compliance_call_via_returndatacopy_inverted_return_polarity_high() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.ret_via_copy = true;
+    cfg.transfer_call = CallMode::InvertedRet;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    let fs = findings_for(
+        &report,
+        "ComplianceModuleCallUncheckedOrMutable",
+        SEL_TRANSFER,
+    );
+    assert!(!fs.is_empty());
+    assert!(fs[0].reason.contains("inverted"));
+}
+
+#[test]
+fn compliance_call_success_only_check_high() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.transfer_call = CallMode::SuccessOnly;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    let fs = findings_for(
+        &report,
+        "ComplianceModuleCallUncheckedOrMutable",
+        SEL_TRANSFER,
+    );
+    assert!(!fs.is_empty());
+    assert!(fs[0].reason.contains("returndatasize"));
+    assert!(fs[0].reason.contains("return_bool"));
+    assert!(!fs[0].reason.contains("call_success_missing"));
+}
+
+#[test]
+fn compliance_call_mutable_call_without_lock_high() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.call_via_call = true;
+    cfg.transfer_call = CallMode::Valid;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    let fs = findings_for(
+        &report,
+        "ComplianceModuleCallUncheckedOrMutable",
+        SEL_TRANSFER,
+    );
+    assert!(!fs.is_empty());
+    assert!(fs[0].reason.contains("mutable_call_without_lock"));
+}
+
+#[test]
+fn compliance_call_mutable_call_with_reentrancy_lock_clean_control() {
+    let mut cfg = base_config();
+    cfg.include_is_verified = true;
+    cfg.include_can_transfer = true;
+    cfg.call_selector = SEL_CAN_TRANSFER;
+    cfg.call_via_call = true;
+    cfg.call_lock = true;
+    cfg.transfer_call = CallMode::Valid;
+    cfg.transfer_from_call = CallMode::Valid;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "locked mutable compliance call produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn locked_mutable_compliance_call_in_full_trex_clean_control() {
+    let mut cfg = trex_clean_config(MapOrder::Solidity);
+    cfg.call_via_call = true;
+    cfg.call_lock = true;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "locked mutable compliance call in clean T-REX produced FPs: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn compliance_call_vyper_order_returndatacopy_clean_control() {
+    let mut cfg = trex_clean_config(MapOrder::Vyper);
+    cfg.ret_via_copy = true;
+    let report = analyze(&build_token(&cfg));
+    assert!(
+        report.findings.is_empty(),
+        "Vyper-order RETURNDATACOPY compliance call produced FPs: {:?}",
+        report.findings
+    );
 }
