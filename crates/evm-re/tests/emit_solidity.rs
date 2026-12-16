@@ -42,6 +42,8 @@ fn base_analysis() -> ContractAnalysis {
             delegatecall_count: 0,
             create_count: 0,
             selfdestruct_count: 0,
+            revert_selectors: Vec::new(),
+            erc7201_slots: Vec::new(),
         },
     }
 }
