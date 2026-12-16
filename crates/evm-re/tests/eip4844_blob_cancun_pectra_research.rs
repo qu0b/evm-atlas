@@ -125,6 +125,10 @@ enum CmpOp {
     Gt,
     Le,
     Ge,
+    Slt,
+    Sgt,
+    Sle,
+    Sge,
 }
 
 impl CmpOp {
@@ -136,6 +140,10 @@ impl CmpOp {
             Self::Ge => Self::Lt,
             Self::Gt => Self::Le,
             Self::Le => Self::Gt,
+            Self::Slt => Self::Sge,
+            Self::Sge => Self::Slt,
+            Self::Sgt => Self::Sle,
+            Self::Sle => Self::Sgt,
         }
     }
 }
@@ -143,6 +151,7 @@ impl CmpOp {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Var {
     BlobHash(usize),
+    BlobHashVersion(usize),
     CallStatus(usize),
     ReturnWord(usize, u8),
     BlobBaseFee,
@@ -267,12 +276,20 @@ impl<'a> Analyzer<'a> {
                             .iter()
                             .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
                             .map(|e| e.target_pc);
-                        if let Some(pc) = true_pc {
+                        let const_truth = match &cond {
+                            Val::Const(w) => Some(!word_is_zero(w)),
+                            _ => None,
+                        };
+                        if const_truth != Some(false)
+                            && let Some(pc) = true_pc
+                        {
                             let mut tstate = state.clone();
                             apply_condition_facts(&cond, true, &mut tstate);
                             work.push((pc, tstate));
                         }
-                        if let Some(pc) = false_pc {
+                        if const_truth != Some(true)
+                            && let Some(pc) = false_pc
+                        {
                             let mut fstate = state.clone();
                             apply_condition_facts(&cond, false, &mut fstate);
                             work.push((pc, fstate));
@@ -340,24 +357,36 @@ impl<'a> Analyzer<'a> {
                 let _ = pop_val(&mut state.stack);
             }
             0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x16 | 0x17 | 0x18 | 0x1b | 0x1c => {
-                let a = pop_val(&mut state.stack);
-                let c = pop_val(&mut state.stack);
-                let plumbing = matches!(b, 0x03 | 0x18) && (val_is_zero(&a) || val_is_zero(&c));
-                if plumbing {
-                    self.note_hash_use_opt(&a, pc, state);
-                    self.note_hash_use_opt(&c, pc, state);
-                } else {
-                    self.note_hash_use(&a, pc, state);
-                    self.note_hash_use(&c, pc, state);
+                // EVM binary ops pop `top` first, then `second`. For SUB/DIV/MOD
+                // the result is `top op second`; for SHL/SHR the shift is `top`.
+                let top = pop_val(&mut state.stack);
+                let second = pop_val(&mut state.stack);
+                // EIP-4844 versioned hash byte extraction via SHR(248, hash).
+                if b == 0x1c
+                    && const_u64(&top) == Some(248)
+                    && let Some(hash_pc) = direct_blobhash_pc(&second)
+                {
+                    push_val(&mut state.stack, Val::Var(Var::BlobHashVersion(hash_pc)));
+                    return;
                 }
-                if b == OP_DIV && is_blobbasefee(&c) && !state.proven_nonzero.contains(&c) {
+                let plumbing =
+                    matches!(b, 0x03 | 0x18) && (val_is_zero(&top) || val_is_zero(&second));
+                if plumbing {
+                    self.note_hash_use_opt(&top, pc, state);
+                    self.note_hash_use_opt(&second, pc, state);
+                } else {
+                    self.note_hash_use(&top, pc, state);
+                    self.note_hash_use(&second, pc, state);
+                }
+                if b == OP_DIV && is_blobbasefee(&second) && !state.proven_nonzero.contains(&second)
+                {
                     self.record(
                         Detector::UnboundedMcopyOrBlobFeeAssumptions,
                         pc,
                         "division by BLOBBASEFEE without a dominating non-zero/floor guard",
                     );
                 }
-                let folded = fold_arith(b, &a, &c);
+                let folded = fold_arith(b, &top, &second);
                 push_val(&mut state.stack, folded);
             }
             0x05 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b => {
@@ -376,8 +405,10 @@ impl<'a> Analyzer<'a> {
                 self.note_hash_use(&a, pc, state);
                 self.note_hash_use(&c, pc, state);
                 let op = match b {
-                    0x10 | 0x12 => CmpOp::Lt,
-                    0x11 | 0x13 => CmpOp::Gt,
+                    0x10 => CmpOp::Lt,
+                    0x11 => CmpOp::Gt,
+                    0x12 => CmpOp::Slt,
+                    0x13 => CmpOp::Sgt,
                     _ => CmpOp::Eq,
                 };
                 push_val(&mut state.stack, make_eq_like(op, a, c));
@@ -391,7 +422,22 @@ impl<'a> Analyzer<'a> {
                 let a = pop_val(&mut state.stack);
                 push_val(&mut state.stack, make_iszero(a));
             }
-            0x19 | 0x1a | 0x1d => {
+            0x1a => {
+                // BYTE(index, word): index is on top.
+                let index = pop_val(&mut state.stack);
+                let word = pop_val(&mut state.stack);
+                self.note_hash_use(&index, pc, state);
+                if const_u64(&index) == Some(0)
+                    && let Some(hash_pc) = direct_blobhash_pc(&word)
+                {
+                    // EIP-4844 versioned hash byte extraction via BYTE(0, hash).
+                    push_val(&mut state.stack, Val::Var(Var::BlobHashVersion(hash_pc)));
+                } else {
+                    self.note_hash_use(&word, pc, state);
+                    push_val(&mut state.stack, Val::Unknown);
+                }
+            }
+            0x19 | 0x1d => {
                 let n = usize::from(insn.opcode.inputs);
                 for _ in 0..n {
                     let v = pop_val(&mut state.stack);
@@ -644,15 +690,21 @@ impl<'a> Analyzer<'a> {
         state.last_call = Some(pc);
 
         if is_point_eval {
-            let ret_too_small = ret_size_u64.is_some_and(|rs| rs < 64);
-            if ret_too_small {
+            let ret_size_ok = ret_size_u64.is_some_and(|rs| rs >= 64);
+            if ret_size_u64.is_some_and(|rs| rs < 64) {
                 self.record(
                     Detector::IncompleteKzgPrecompileCheck,
                     pc,
                     "Point Evaluation precompile call passes retSize < 64",
                 );
+            } else if ret_size_u64.is_none() {
+                self.record(
+                    Detector::IncompleteKzgPrecompileCheck,
+                    pc,
+                    "Point Evaluation precompile call passes retSize not proven >= 64",
+                );
             }
-            if !ret_too_small {
+            if ret_size_ok {
                 state.pending_kzg.insert(
                     pc,
                     KzgPending {
@@ -667,7 +719,7 @@ impl<'a> Analyzer<'a> {
             if let Some(off) = ret_off_u64 {
                 state.mem.insert(off, Val::Unknown);
                 state.mem.insert(off.saturating_add(32), Val::Unknown);
-                if ret_size_u64.is_none_or(|s| s >= 64) {
+                if ret_size_ok {
                     state.mem.insert(off, Val::Var(Var::ReturnWord(pc, 0)));
                     state
                         .mem
@@ -836,31 +888,38 @@ fn make_eq(a: Val, b: Val) -> Val {
 }
 
 fn make_eq_like(op: CmpOp, a: Val, b: Val) -> Val {
-    if matches!(a, Val::Const(_)) && matches!(b, Val::Const(_)) {
-        let ord = compare_const(&a, &b);
+    if let (Val::Const(wa), Val::Const(wb)) = (&a, &b) {
+        let ord = match op {
+            CmpOp::Slt | CmpOp::Sgt | CmpOp::Sle | CmpOp::Sge => compare_words_signed(wa, wb),
+            _ => wa.cmp(wb),
+        };
         let res = match op {
-            CmpOp::Lt => ord.is_lt(),
-            CmpOp::Gt => ord.is_gt(),
-            CmpOp::Le => ord.is_le(),
-            CmpOp::Ge => ord.is_ge(),
+            CmpOp::Lt | CmpOp::Slt => ord.is_lt(),
+            CmpOp::Gt | CmpOp::Sgt => ord.is_gt(),
+            CmpOp::Le | CmpOp::Sle => ord.is_le(),
+            CmpOp::Ge | CmpOp::Sge => ord.is_ge(),
             CmpOp::Eq => ord.is_eq(),
             CmpOp::Ne => ord.is_ne(),
         };
         return Val::Const(u64_word(u64::from(res)));
     }
-    // Keep operand order for ordered comparisons (LT/GT/LE/GE).
+    // Keep operand order for ordered comparisons (LT/GT/LE/GE/SLT/SGT).
     Val::Pred(op, Box::new(a), Box::new(b))
 }
 
-fn compare_const(a: &Val, b: &Val) -> std::cmp::Ordering {
-    match (a, b) {
-        (Val::Const(wa), Val::Const(wb)) => wa.cmp(wb),
-        _ => std::cmp::Ordering::Equal,
+fn compare_words_signed(a: &[u8; 32], b: &[u8; 32]) -> std::cmp::Ordering {
+    let neg_a = a[0] & 0x80 != 0;
+    let neg_b = b[0] & 0x80 != 0;
+    match (neg_a, neg_b) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
     }
 }
 
-fn fold_arith(op_byte: u8, a: &Val, b: &Val) -> Val {
-    if let (Some(x), Some(y)) = (const_u64(a), const_u64(b)) {
+/// `top` is the first popped operand, `second` the second popped operand.
+fn fold_arith(op_byte: u8, top: &Val, second: &Val) -> Val {
+    if let (Some(x), Some(y)) = (const_u64(top), const_u64(second)) {
         let value = match op_byte {
             0x01 => Some(x.wrapping_add(y)),
             0x02 => Some(x.wrapping_mul(y)),
@@ -870,8 +929,9 @@ fn fold_arith(op_byte: u8, a: &Val, b: &Val) -> Val {
             0x16 => Some(x & y),
             0x17 => Some(x | y),
             0x18 => Some(x ^ y),
-            0x1b => Some(if y >= 64 { 0 } else { x << y }),
-            0x1c => Some(if y >= 64 { 0 } else { x >> y }),
+            // SHL/SHR: top is shift, second is value (result = second << top).
+            0x1b => Some(if x >= 64 { 0 } else { y << x }),
+            0x1c => Some(if x >= 64 { 0 } else { y >> x }),
             _ => None,
         };
         if let Some(v) = value {
@@ -891,7 +951,18 @@ fn fold_arith(op_byte: u8, a: &Val, b: &Val) -> Val {
         0x1c => ArithOp::Shr,
         _ => return Val::Unknown,
     };
-    Val::Arith(op, Box::new(a.clone()), Box::new(b.clone()))
+    if matches!(op, ArithOp::Shl | ArithOp::Shr) {
+        Val::Arith(op, Box::new(second.clone()), Box::new(top.clone()))
+    } else {
+        Val::Arith(op, Box::new(top.clone()), Box::new(second.clone()))
+    }
+}
+
+fn direct_blobhash_pc(v: &Val) -> Option<usize> {
+    match v {
+        Val::Var(Var::BlobHash(pc)) => Some(*pc),
+        _ => None,
+    }
 }
 
 fn is_blobbasefee(v: &Val) -> bool {
@@ -900,7 +971,7 @@ fn is_blobbasefee(v: &Val) -> bool {
 
 fn find_unchecked_blobhash(v: &Val, guarded: &BTreeSet<usize>) -> Option<usize> {
     match v {
-        Val::Var(Var::BlobHash(pc)) => {
+        Val::Var(Var::BlobHash(pc)) | Val::Var(Var::BlobHashVersion(pc)) => {
             if guarded.contains(pc) {
                 None
             } else {
@@ -931,8 +1002,12 @@ fn is_calldata_tainted(v: &Val) -> bool {
 fn const_mask_upper_bound(v: &Val) -> Option<[u8; 32]> {
     match v {
         Val::Arith(ArithOp::And, a, b) => match (a.as_ref(), b.as_ref()) {
-            (tainted, Val::Const(mask)) if is_calldata_tainted(tainted) => Some(*mask),
-            (Val::Const(mask), tainted) if is_calldata_tainted(tainted) => Some(*mask),
+            (tainted, Val::Const(mask)) if is_calldata_tainted(tainted) && *mask != [0xff; 32] => {
+                Some(*mask)
+            }
+            (Val::Const(mask), tainted) if is_calldata_tainted(tainted) && *mask != [0xff; 32] => {
+                Some(*mask)
+            }
             _ => None,
         },
         _ => None,
@@ -956,6 +1031,9 @@ fn apply_condition_facts(cond: &Val, truth: bool, state: &mut State) {
         raw => {
             if truth {
                 fact_nonzero(raw, state);
+            } else if let Val::Arith(ArithOp::Sub | ArithOp::Xor, a, b) = raw {
+                // A zero Sub/Xor result means the two operands are equal.
+                apply_positive_relation(CmpOp::Eq, a, b, state);
             }
         }
     }
@@ -978,9 +1056,10 @@ fn apply_positive_relation(op: CmpOp, a: &Val, b: &Val, state: &mut State) {
             if is_positive_const(b) {
                 fact_nonzero(a, state);
             }
+            apply_eq_relation(a, b, state);
         }
         CmpOp::Gt => {
-            if matches!(a, Val::Var(_)) && is_positive_const(b) {
+            if matches!(a, Val::Var(_)) && (is_positive_const(b) || val_is_zero(b)) {
                 fact_nonzero(a, state);
             }
         }
@@ -990,31 +1069,20 @@ fn apply_positive_relation(op: CmpOp, a: &Val, b: &Val, state: &mut State) {
             }
         }
         CmpOp::Lt => {
-            if is_positive_const(a) && matches!(b, Val::Var(_)) {
+            if matches!(b, Val::Var(_)) && (is_positive_const(a) || val_is_zero(a)) {
                 fact_nonzero(b, state);
             }
         }
         CmpOp::Le => {
-            if is_positive_const(a) && matches!(b, Val::Var(_)) {
+            if matches!(b, Val::Var(_)) && is_positive_const(a) {
                 fact_nonzero(b, state);
             }
         }
+        CmpOp::Slt | CmpOp::Sgt | CmpOp::Sle | CmpOp::Sge => {}
     }
 
-    // Equality checks against the EIP-4844 Point Evaluation return constants.
-    if op == CmpOp::Eq
-        && let Some((var, expected)) = const_comparison(a, b)
-        && let Val::Var(Var::ReturnWord(call_pc, idx)) = var
-        && let Some(pending) = state.pending_kzg.get_mut(call_pc)
-    {
-        if *idx == 0 && expected == FIELD_ELEMENTS_PER_BLOB_WORD {
-            pending.word0_ok = true;
-        } else if *idx == 1 && expected == BLS_MODULUS_WORD {
-            pending.word1_ok = true;
-        }
-    }
-
-    // Upper-bound facts for MCOPY sizes.
+    // Upper-bound facts for MCOPY sizes. Signed comparisons never establish
+    // unsigned upper bounds.
     let tainted_a = is_calldata_tainted(a);
     let tainted_b = is_calldata_tainted(b);
     if tainted_a && is_bound_operand(b) {
@@ -1031,6 +1099,31 @@ fn apply_positive_relation(op: CmpOp, a: &Val, b: &Val, state: &mut State) {
     }
 }
 
+fn apply_eq_relation(a: &Val, b: &Val, state: &mut State) {
+    let Some((var, expected)) = const_comparison(a, b) else {
+        return;
+    };
+    match var {
+        // Equality checks against the EIP-4844 Point Evaluation return constants.
+        Val::Var(Var::ReturnWord(call_pc, idx)) => {
+            if let Some(pending) = state.pending_kzg.get_mut(call_pc) {
+                if *idx == 0 && expected == FIELD_ELEMENTS_PER_BLOB_WORD {
+                    pending.word0_ok = true;
+                } else if *idx == 1 && expected == BLS_MODULUS_WORD {
+                    pending.word1_ok = true;
+                }
+            }
+        }
+        // EIP-4844 version byte == 0x01 strictly rejects the all-zero hash as well.
+        Val::Var(Var::BlobHashVersion(hash_pc))
+            if expected == u64_word(u64::from(VERSIONED_HASH_VERSION_KZG)) =>
+        {
+            guard_blobhash(*hash_pc, state);
+        }
+        _ => {}
+    }
+}
+
 fn const_comparison<'a>(a: &'a Val, b: &'a Val) -> Option<(&'a Val, [u8; 32])> {
     match (a, b) {
         (v, Val::Const(w)) => Some((v, *w)),
@@ -1039,13 +1132,16 @@ fn const_comparison<'a>(a: &'a Val, b: &'a Val) -> Option<(&'a Val, [u8; 32])> {
     }
 }
 
+fn guard_blobhash(pc: usize, state: &mut State) {
+    state.guarded_blobhashes.insert(pc);
+    state.unchecked_blobhashes.remove(&pc);
+    state.proven_nonzero.insert(Val::Var(Var::BlobHash(pc)));
+}
+
 fn fact_nonzero(v: &Val, state: &mut State) {
     state.proven_nonzero.insert(v.clone());
     match v {
-        Val::Var(Var::BlobHash(pc)) => {
-            state.guarded_blobhashes.insert(*pc);
-            state.unchecked_blobhashes.remove(pc);
-        }
+        Val::Var(Var::BlobHash(pc)) => guard_blobhash(*pc, state),
         Val::Var(Var::CallStatus(call_pc)) => {
             if let Some(pending) = state.pending_kzg.get_mut(call_pc) {
                 pending.status_ok = true;
@@ -2029,4 +2125,346 @@ fn adversarial_24kib_latency_bound() {
     );
     assert!(report.exec_len >= target_len);
     assert_eq!(report, analyze(&code));
+}
+
+#[test]
+fn transient_revert_branch_then_push0_clear_is_clean() {
+    let mut a = Asm::new();
+    emit_tstore(&mut a, 0x21, 1);
+    a.push_u64(0).op(0x35); // callback / error condition
+    a.push_label("revert").op(0x57);
+    // PUSH0; PUSH1 slot; TSTORE clears the slot (slot is on top).
+    a.op(OP_PUSH0).push_u64(0x21).op(OP_TSTORE);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn transient_push0_clear_without_branch_is_clean() {
+    let mut a = Asm::new();
+    emit_tstore(&mut a, 0x30, 1);
+    a.op(OP_PUSH0).push_u64(0x30).op(OP_TSTORE);
+    a.op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn transient_wrong_slot_clear_still_flags() {
+    let mut a = Asm::new();
+    emit_tstore(&mut a, 0x11, 1);
+    emit_tstore(&mut a, 0x22, 0);
+    a.op(0x00);
+    let report = assert_finding(&a.finish(), Detector::UncleanedTransientAuthOrCallbackSlot);
+    assert!(
+        report.findings[0]
+            .message
+            .contains(&hex::encode(u64_word(0x11)))
+    );
+}
+
+#[test]
+fn transient_zero_only_store_is_clean() {
+    let mut a = Asm::new();
+    a.op(OP_PUSH0).push_u64(0x33).op(OP_TSTORE);
+    a.op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn blobhash_version_byte_via_byte_eq_one_is_clean() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(OP_BLOBHASH);
+    a.op(OP_PUSH0).op(0x1a); // BYTE(0, hash) -> version byte
+    a.push_u64(1).op(0x14).op(0x15);
+    a.push_label("revert").op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn blobhash_version_byte_via_shr248_eq_one_is_clean() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(OP_BLOBHASH);
+    a.push_u64(248).op(0x1c); // SHR(248, hash) -> version byte
+    a.push_u64(1).op(0x14).op(0x15);
+    a.push_label("revert").op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn blobhash_version_byte_eq_zero_is_flagged() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(OP_BLOBHASH);
+    a.op(OP_PUSH0).op(0x1a);
+    a.push_u64(0).op(0x14).push_label("revert").op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_finding(&a.finish(), Detector::UncheckedBlobhashZero);
+}
+
+#[test]
+fn blobhash_version_byte_eq_one_inverted_polarity_is_flagged() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(OP_BLOBHASH);
+    a.op(OP_PUSH0).op(0x1a);
+    // Reverts when version == 1 (inverted): the continuing path is unchecked.
+    a.push_u64(1).op(0x14).push_label("revert").op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_finding(&a.finish(), Detector::UncheckedBlobhashZero);
+}
+
+#[test]
+fn blobhash_version_byte_non_dominating_check_is_flagged() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(OP_BLOBHASH);
+    a.op(OP_PUSH0).op(0x1a); // [version]
+    a.push_u64(0).op(0x35); // calldata condition
+    a.push_label("checked").op(0x57);
+    a.op(0x50).op(0x00); // unchecked path
+    a.label("checked");
+    a.push_u64(1).op(0x14).op(0x15);
+    a.push_label("revert").op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_finding(&a.finish(), Detector::UncheckedBlobhashZero);
+}
+
+#[test]
+fn kzg_returndatasize_only_check_is_flagged() {
+    let mut a = Asm::new();
+    emit_call(&mut a, true, POINT_EVALUATION_PRECOMPILE, 0, 192, 0, 64);
+    a.op(0x15).push_label("revert").op(0x57); // status ok guard
+    a.op(0x3d) // RETURNDATASIZE
+        .push_u64(64)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    let report = assert_finding(&a.finish(), Detector::IncompleteKzgPrecompileCheck);
+    assert!(report.findings[0].message.contains("word0"));
+    assert!(report.findings[0].message.contains("word1"));
+}
+
+#[test]
+fn kzg_inverted_status_polarity_is_flagged() {
+    let mut a = Asm::new();
+    emit_call(&mut a, true, POINT_EVALUATION_PRECOMPILE, 0, 192, 0, 64);
+    a.op(0x15).push_label("ok").op(0x57); // jumps to body when status == 0
+    emit_revert(&mut a);
+    a.label("ok");
+    a.push_u64(0)
+        .op(0x51)
+        .push_word(FIELD_ELEMENTS_PER_BLOB_WORD)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    a.push_u64(0x20)
+        .op(0x51)
+        .push_word(BLS_MODULUS_WORD)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    let report = assert_finding(&a.finish(), Detector::IncompleteKzgPrecompileCheck);
+    assert!(report.findings[0].message.contains("call success status"));
+}
+
+#[test]
+fn kzg_inverted_word0_polarity_is_flagged() {
+    let mut a = Asm::new();
+    emit_call(&mut a, true, POINT_EVALUATION_PRECOMPILE, 0, 192, 0, 64);
+    a.op(0x15).push_label("revert").op(0x57); // status ok guard
+    // Reverts when word0 == FIELD_ELEMENTS_PER_BLOB (inverted).
+    a.push_u64(0)
+        .op(0x51)
+        .push_word(FIELD_ELEMENTS_PER_BLOB_WORD)
+        .op(0x14)
+        .push_label("revert")
+        .op(0x57);
+    a.push_u64(0x20)
+        .op(0x51)
+        .push_word(BLS_MODULUS_WORD)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    let report = assert_finding(&a.finish(), Detector::IncompleteKzgPrecompileCheck);
+    assert!(report.findings[0].message.contains("word0"));
+}
+
+#[test]
+fn kzg_inverted_word1_polarity_is_flagged() {
+    let mut a = Asm::new();
+    emit_call(&mut a, true, POINT_EVALUATION_PRECOMPILE, 0, 192, 0, 64);
+    a.op(0x15).push_label("revert").op(0x57); // status ok guard
+    a.push_u64(0)
+        .op(0x51)
+        .push_word(FIELD_ELEMENTS_PER_BLOB_WORD)
+        .op(0x14)
+        .op(0x15)
+        .push_label("revert")
+        .op(0x57);
+    // Reverts when word1 == BLS_MODULUS (inverted).
+    a.push_u64(0x20)
+        .op(0x51)
+        .push_word(BLS_MODULUS_WORD)
+        .op(0x14)
+        .push_label("revert")
+        .op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    let report = assert_finding(&a.finish(), Detector::IncompleteKzgPrecompileCheck);
+    assert!(report.findings[0].message.contains("word1"));
+}
+
+#[test]
+fn kzg_constant_0x0a_arithmetic_is_not_a_precompile_call() {
+    let mut a = Asm::new();
+    a.push_u64(0x0a).push_u64(3).op(0x01).op(0x50).op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn kzg_dynamic_ret_size_is_flagged() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x35); // dynamic retSize from calldata
+    a.push_u64(0) // retOffset
+        .push_u64(192) // argsSize
+        .push_u64(0) // argsOffset
+        .push_u64(POINT_EVALUATION_PRECOMPILE)
+        .op(0x5a)
+        .op(0xfa);
+    a.op(0x50).op(0x00);
+    let report = assert_finding(&a.finish(), Detector::IncompleteKzgPrecompileCheck);
+    assert!(report.findings[0].message.contains("retSize"));
+}
+
+#[test]
+fn mcopy_constant_size_32_is_clean() {
+    let mut a = Asm::new();
+    emit_mcopy(&mut a, 0, 0, 32);
+    a.op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn mcopy_full_ones_mask_is_not_bounded() {
+    let mut a = Asm::new();
+    a.push_u64(0).op(0x35);
+    a.push_word([0xff; 32]).op(0x16);
+    a.push_u64(0).push_u64(0).op(OP_MCOPY);
+    a.op(0x00);
+    assert_finding(&a.finish(), Detector::UnboundedMcopyOrBlobFeeAssumptions);
+}
+
+#[test]
+fn blobbasefee_as_dividend_is_clean() {
+    let mut a = Asm::new();
+    // DIV(BLOBBASEFEE, 1000): top=BLOBBASEFEE, second=1000 -> BLOBBASEFEE / 1000.
+    a.push_u64(1000)
+        .op(OP_BLOBBASEFEE)
+        .op(OP_DIV)
+        .op(0x50)
+        .op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn blobbasefee_as_divisor_with_calldata_dividend_is_flagged() {
+    let mut a = Asm::new();
+    // DIV(amount, BLOBBASEFEE): BLOBBASEFEE is the divisor.
+    a.op(OP_BLOBBASEFEE)
+        .push_u64(0)
+        .op(0x35)
+        .op(OP_DIV)
+        .op(0x50)
+        .op(0x00);
+    assert_finding(&a.finish(), Detector::UnboundedMcopyOrBlobFeeAssumptions);
+}
+
+#[test]
+fn blobbasefee_gt_zero_guard_is_clean() {
+    let mut a = Asm::new();
+    a.push_u64(0)
+        .op(OP_BLOBBASEFEE)
+        .op(0x11) // GT(BLOBBASEFEE, 0) => BLOBBASEFEE > 0
+        .push_label("ok")
+        .op(0x57);
+    emit_revert(&mut a);
+    a.label("ok");
+    a.op(OP_BLOBBASEFEE)
+        .push_u64(1)
+        .op(OP_DIV)
+        .op(0x50)
+        .op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn unreachable_data_section_hazard_bytes_are_clean() {
+    let mut code = vec![0x00]; // STOP; everything below is dead data
+    code.extend_from_slice(&[0x49, 0x4a, 0x5c, 0x5d, 0x5e, 0x49, 0x4a, 0x5d, 0x5e]);
+    let report = analyze(&code);
+    assert_eq!(report.exec_len, code.len());
+    assert_clean(&code);
+}
+
+#[test]
+fn constant_true_jumpi_dead_branch_is_clean() {
+    let mut a = Asm::new();
+    a.push_u64(1).push_label("live").op(0x57);
+    // False branch is statically unreachable and must not be analyzed.
+    a.push_u64(0).op(OP_BLOBHASH).op(0x50);
+    emit_tstore(&mut a, 7, 1);
+    a.op(OP_BLOBBASEFEE).push_u64(1).op(OP_DIV).op(0x50);
+    a.op(0x00);
+    a.label("live").op(0x00);
+    assert_clean(&a.finish());
+}
+
+#[test]
+fn kzg_xor_equality_verifier_is_clean() {
+    let mut a = Asm::new();
+    emit_call(&mut a, true, POINT_EVALUATION_PRECOMPILE, 0, 192, 0, 64);
+    a.op(0x15).push_label("revert").op(0x57);
+    // if (word0 ^ FIELD_ELEMENTS_PER_BLOB) != 0 -> revert
+    a.push_u64(0)
+        .op(0x51)
+        .push_word(FIELD_ELEMENTS_PER_BLOB_WORD)
+        .op(0x18)
+        .push_label("revert")
+        .op(0x57);
+    // if (word1 ^ BLS_MODULUS) != 0 -> revert
+    a.push_u64(0x20)
+        .op(0x51)
+        .push_word(BLS_MODULUS_WORD)
+        .op(0x18)
+        .push_label("revert")
+        .op(0x57);
+    a.op(0x00);
+    a.label("revert");
+    emit_revert(&mut a);
+    assert_clean(&a.finish());
 }
