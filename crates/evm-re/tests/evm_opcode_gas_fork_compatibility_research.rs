@@ -275,20 +275,19 @@ fn eval_binary(byte: u8, top: &SymVal, second: &SymVal) -> SymVal {
             fold_const_binary(top, second, |a, b| a.checked_mul(b))
         }
         0x03 => {
-            if let (SymVal::Gas, SymVal::Const(k)) | (SymVal::Const(k), SymVal::Gas) = (top, second)
-            {
+            // EVM SUB computes top - second; only GAS - k is a reserve expression.
+            if let (SymVal::Gas, SymVal::Const(k)) = (top, second) {
                 return SymVal::GasMinusConst(*k);
             }
             fold_const_binary(top, second, |a, b| a.checked_sub(b))
         }
         0x04 => {
-            if let (SymVal::GasTimes63, SymVal::Const(64))
-            | (SymVal::Const(64), SymVal::GasTimes63) = (top, second)
-            {
+            // EVM DIV computes top / second; only (GAS * 63) / 64 is EIP-150.
+            if let (SymVal::GasTimes63, SymVal::Const(64)) = (top, second) {
                 return SymVal::GasEip150;
             }
             match (top, second) {
-                (SymVal::Const(_), SymVal::Const(0)) => SymVal::Const(0),
+                (_, SymVal::Const(0)) => SymVal::Const(0),
                 _ => fold_const_binary(top, second, |a, b| a.checked_div(b)),
             }
         }
@@ -609,6 +608,7 @@ fn eof_v1_reason(byte: u8) -> Option<&'static str> {
         0x58 => Some("PC"),
         0xff => Some("SELFDESTRUCT"),
         0xf2 => Some("CALLCODE"),
+        0x39 => Some("CODECOPY"),
         0x3b => Some("EXTCODESIZE"),
         0x3c => Some("EXTCODECOPY"),
         0x3f => Some("EXTCODEHASH"),
@@ -641,6 +641,16 @@ fn target_max_hardfork(target: Target) -> Hardfork {
 
 fn is_pectra_bls_precompile(address: u64) -> bool {
     (0x0b..=0x11).contains(&address)
+}
+
+fn precompile_min_hardfork(address: u64) -> Option<Hardfork> {
+    match address {
+        0x05..=0x08 => Some(Hardfork::Byzantium),
+        0x09 => Some(Hardfork::Istanbul),
+        0x0a => Some(Hardfork::Cancun),
+        0x0b..=0x11 => Some(Hardfork::Pectra),
+        _ => None,
+    }
 }
 
 fn detect_number_timelock(insns: &[Insn], states: &[Option<Vec<SymVal>>]) -> bool {
@@ -800,16 +810,24 @@ fn analyze_with_kind(raw_bytecode: &[u8], kind: CodeKind) -> CompatibilityReport
         // Call-like analysis: hardcoded gas, precompile targets.
         let is_call_like = matches!(insn.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa);
         if is_call_like {
+            // EVM call argument order (top of stack first):
+            // gas, target, [value], argsOffset, argsSize, retOffset, retSize.
             let gas_arg = stack.last().cloned().unwrap_or(SymVal::Unknown);
             let addr_arg = if stack.len() >= 2 {
                 stack[stack.len() - 2].clone()
             } else {
                 SymVal::Unknown
             };
+            let value_is_provably_zero =
+                stack.len() >= 3 && matches!(stack[stack.len() - 3], SymVal::Const(0));
+            let has_nonzero_value =
+                matches!(insn.byte, 0xf1 | 0xf2) && stack.len() >= 3 && !value_is_provably_zero;
 
             if let SymVal::Const(address) = addr_arg {
+                if let Some(fork) = precompile_min_hardfork(address) {
+                    min_hardfork = max_hardfork(min_hardfork, fork);
+                }
                 if is_pectra_bls_precompile(address) {
-                    min_hardfork = max_hardfork(min_hardfork, Hardfork::Pectra);
                     let key = format!("Pectra precompile 0x{address:02x}");
                     if l2_findings_seen.insert(key) {
                         collector.add(
@@ -822,49 +840,42 @@ fn analyze_with_kind(raw_bytecode: &[u8], kind: CodeKind) -> CompatibilityReport
                             ),
                         );
                     }
-                } else if address == 0x0a {
-                    min_hardfork = max_hardfork(min_hardfork, Hardfork::Cancun);
                 }
             }
 
-            if matches!(insn.byte, 0xf1 | 0xf4 | 0xfa) {
-                match gas_arg {
-                    SymVal::Const(value) if value > 0 && value <= SMALL_GAS_LITERAL_MAX => {
-                        collector.add(
-                            HazardKind::HardcodedGasStipendOrEip1884Break,
-                            Severity::High,
-                            insn.pc,
-                            insn.name,
-                            format!(
-                                "hardcoded gas literal {value} is brittle across EIP-1884/EIP-2929/L2 schedules"
-                            ),
-                        );
-                    }
-                    SymVal::GasMinusConst(k) if k > 0 => {
-                        collector.add(
-                            HazardKind::HardcodedGasStipendOrEip1884Break,
-                            Severity::High,
-                            insn.pc,
-                            insn.name,
-                            format!(
-                                "GAS-{k} forwarding lacks EIP-150 63/64 and EIP-2929 cold-access headroom"
-                            ),
-                        );
-                    }
-                    SymVal::MulIsZeroConst(2300) => {
-                        // Solidity `.transfer` value-conditional stipend idiom: clean.
-                    }
-                    SymVal::MulIsZeroConst(k) if k > 0 && k <= SMALL_GAS_LITERAL_MAX => {
-                        collector.add(
-                            HazardKind::HardcodedGasStipendOrEip1884Break,
-                            Severity::High,
-                            insn.pc,
-                            insn.name,
-                            format!("value-conditional hardcoded gas idiom {k} is non-portable"),
-                        );
-                    }
-                    _ => {}
+            match gas_arg {
+                SymVal::Const(value) if value > 0 && value <= SMALL_GAS_LITERAL_MAX => {
+                    collector.add(
+                        HazardKind::HardcodedGasStipendOrEip1884Break,
+                        Severity::High,
+                        insn.pc,
+                        insn.name,
+                        format!(
+                            "hardcoded gas literal {value} is brittle across EIP-1884/EIP-2929/L2 schedules"
+                        ),
+                    );
                 }
+                SymVal::Const(0) if has_nonzero_value => {
+                    collector.add(
+                        HazardKind::HardcodedGasStipendOrEip1884Break,
+                        Severity::High,
+                        insn.pc,
+                        insn.name,
+                        "gas=0 with nonzero value relies on the implicit 2300 stipend and breaks under EIP-1884/EIP-2929".to_string(),
+                    );
+                }
+                SymVal::MulIsZeroConst(k) if k > 0 && k <= SMALL_GAS_LITERAL_MAX => {
+                    collector.add(
+                        HazardKind::HardcodedGasStipendOrEip1884Break,
+                        Severity::High,
+                        insn.pc,
+                        insn.name,
+                        format!(
+                            "value-conditional hardcoded gas idiom {k} embeds the 2300 stipend and is non-portable"
+                        ),
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -922,17 +933,6 @@ fn analyze_with_kind(raw_bytecode: &[u8], kind: CodeKind) -> CompatibilityReport
         {
             reasons
                 .insert("EIP-6780 changes SELFDESTRUCT to balance-only after Cancun".to_string());
-        }
-        if target == Target::PreShanghaiEvm {
-            for &idx in &reachable_indices {
-                let insn = &insns[idx];
-                if insn.byte == 0x44 {
-                    reasons.insert(
-                        "PREVRANDAO semantics require Paris/Merge (pre-Shanghai target)"
-                            .to_string(),
-                    );
-                }
-            }
         }
         if is_l2_target(target) {
             for &idx in &reachable_indices {
@@ -1108,6 +1108,8 @@ mod tests {
         assert!(report.metadata_present);
         assert!(report.executable_len < report.raw_len);
         assert!(!report.has_detector(HazardKind::Eip6780SelfdestructPostCancunBreak));
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(report.is_compatible(Target::EthereumMainnetCancun));
     }
 
     #[test]
@@ -1172,12 +1174,13 @@ mod tests {
 
     #[test]
     fn eip150_63_of_64_gas_is_clean() {
+        // True EVM stack order for (GAS * 63) / 64: push 64, push 63, GAS, MUL, DIV.
         let mut gas = Vec::new();
+        gas.extend_from_slice(&push_u64(64));
         gas.extend_from_slice(&push_u64(63));
         gas.push(0x5a);
-        gas.push(0x02); // MUL
-        gas.extend_from_slice(&push_u64(64));
-        gas.push(0x04); // DIV
+        gas.push(0x02); // MUL -> [64, GAS*63]
+        gas.push(0x04); // DIV -> (GAS*63)/64
         let mut code = call_sequence(0xf1, &gas, 0x01);
         code.push(0x00);
         let report = analyze_runtime(&code);
@@ -1185,21 +1188,24 @@ mod tests {
     }
 
     #[test]
-    fn gas_minus_small_constant_is_flagged() {
-        let mut gas = Vec::new();
-        gas.extend_from_slice(&push_u64(5_000));
-        gas.push(0x5a);
-        gas.push(0x03); // SUB
-        let mut code = call_sequence(0xf1, &gas, 0x01);
-        code.push(0x00);
-        let report = analyze_runtime(&code);
-        let findings = report.findings_for(HazardKind::HardcodedGasStipendOrEip1884Break);
-        assert!(!findings.is_empty());
-        assert!(findings.iter().any(|f| f.reason.contains("GAS-5000")));
+    fn gas_minus_small_reserve_is_clean() {
+        for reserve in [1u64, 100, 5_000] {
+            let mut gas = Vec::new();
+            gas.extend_from_slice(&push_u64(reserve));
+            gas.push(0x5a);
+            gas.push(0x03); // SUB -> GAS - reserve
+            let mut code = call_sequence(0xf1, &gas, 0x01);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            assert!(
+                !report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break),
+                "reserve {reserve} should be clean"
+            );
+        }
     }
 
     #[test]
-    fn solidity_mul_iszero_2300_transfer_idiom_is_clean() {
+    fn solidity_mul_iszero_2300_transfer_idiom_is_flagged() {
         let mut gas = Vec::new();
         gas.push(0x34); // CALLVALUE
         gas.push(0x15); // ISZERO
@@ -1208,7 +1214,9 @@ mod tests {
         let mut code = call_sequence(0xf1, &gas, 0x01);
         code.push(0x00);
         let report = analyze_runtime(&code);
-        assert!(!report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break));
+        let findings = report.findings_for(HazardKind::HardcodedGasStipendOrEip1884Break);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].reason.contains("2300"));
     }
 
     #[test]
@@ -1763,5 +1771,318 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed.as_secs_f64() < 1.0, "took {elapsed:?}");
         assert!(report.reachable_instruction_count <= MAX_STACK_DEPTH + 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Red-team regressions: stack order, precompile anti-spoofing, hardfork
+    // classification, EIP-6780 initcode/runtime and EOFv1 edge cases.
+    // -----------------------------------------------------------------------
+
+    fn call_with_value(call_opcode: u8, gas_bytes: &[u8], address: u64, value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        // CALL/CALLCODE args below target/gas: retSize, retOffset, argsSize, argsOffset, value.
+        for _ in 0..4 {
+            out.extend_from_slice(&push_u64(0));
+        }
+        out.extend_from_slice(&push_u64(value));
+        out.extend_from_slice(&push_u64(address));
+        out.extend_from_slice(gas_bytes);
+        out.push(call_opcode);
+        out
+    }
+
+    #[test]
+    fn callcode_2300_gas_and_zero_gas_nonzero_value_stipend_are_caught() {
+        let mut code = call_with_value(0xf2, &push_u64(2300), 0x01, 0);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        let findings = report.findings_for(HazardKind::HardcodedGasStipendOrEip1884Break);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].reason.contains("2300"));
+
+        for opcode in [0xf1u8, 0xf2u8] {
+            // gas=0 with nonzero value relies on the implicit 2300 stipend.
+            let mut code = call_with_value(opcode, &[0x60, 0x00], 0x01, 1);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            let findings = report.findings_for(HazardKind::HardcodedGasStipendOrEip1884Break);
+            assert_eq!(findings.len(), 1, "opcode {opcode:#x}");
+            assert!(findings[0].reason.contains("2300 stipend"));
+
+            // gas=0 with value=0 has no stipend and is clean.
+            let mut code = call_with_value(opcode, &[0x60, 0x00], 0x01, 0);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            assert!(
+                !report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break),
+                "opcode {opcode:#x}"
+            );
+        }
+
+        // gas=0 with CALLVALUE-derived value can be nonzero and trigger the stipend.
+        let mut code = Vec::new();
+        for _ in 0..4 {
+            code.extend_from_slice(&push_u64(0));
+        }
+        code.push(0x34); // CALLVALUE
+        code.extend_from_slice(&push_u64(0x01));
+        code.extend_from_slice(&[0x60, 0x00]);
+        code.push(0xf1);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert!(report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break));
+    }
+
+    #[test]
+    fn gas_literal_in_value_slot_is_not_misclassified_as_call_gas() {
+        let mut code = call_with_value(0xf1, &[0x5a], 0x01, 2300);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert!(!report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break));
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+    }
+
+    #[test]
+    fn call_target_not_spoofed_by_non_target_constant() {
+        let mut code = Vec::new();
+        for _ in 0..4 {
+            code.extend_from_slice(&push_u64(0));
+        }
+        code.extend_from_slice(&push_u64(0x0b)); // value slot, not target
+        code.extend_from_slice(&push_u64(0x01)); // target
+        code.push(0x5a);
+        code.push(0xf1);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+        assert!(!report.has_detector(HazardKind::HardcodedGasStipendOrEip1884Break));
+    }
+
+    #[test]
+    fn precompile_calls_bump_hardfork_by_family_across_call_kinds() {
+        let cases = [
+            (0x05u64, 0xf1u8, Hardfork::Byzantium),
+            (0x06, 0xf4, Hardfork::Byzantium),
+            (0x07, 0xfa, Hardfork::Byzantium),
+            (0x08, 0xf2, Hardfork::Byzantium),
+            (0x09, 0xf1, Hardfork::Istanbul),
+            (0x0a, 0xfa, Hardfork::Cancun),
+            (0x0b, 0xf2, Hardfork::Pectra),
+            (0x11, 0xf4, Hardfork::Pectra),
+        ];
+        for (address, opcode, expected) in cases {
+            let mut code = call_sequence(opcode, &[0x5a], address);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            assert_eq!(
+                report.min_hardfork, expected,
+                "address {address:#x} opcode {opcode:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn precompile_bare_push_and_arithmetic_constants_do_not_bump_hardfork() {
+        for value in [0x05u64, 0x08, 0x09, 0x0a, 0x0b, 0x11] {
+            let mut code = push_u64(value);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            assert_eq!(
+                report.min_hardfork,
+                Hardfork::Frontier,
+                "bare push {value:#x}"
+            );
+            assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+        }
+
+        let mut arithmetic = Vec::new();
+        arithmetic.extend_from_slice(&push_u64(0x0a));
+        arithmetic.extend_from_slice(&push_u64(1));
+        arithmetic.push(0x01); // ADD -> 0x0b, never a call target
+        arithmetic.push(0x00);
+        let report = analyze_runtime(&arithmetic);
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+    }
+
+    #[test]
+    fn precompile_address_inside_push_immediate_does_not_bump_hardfork() {
+        let mut code = push_bytes(&[0x0b; 32]);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+    }
+
+    #[test]
+    fn selfdestruct_push32_all_ff_is_not_flagged() {
+        let mut code = push_bytes(&[0xff; 32]);
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert!(!report.has_detector(HazardKind::Eip6780SelfdestructPostCancunBreak));
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(report.is_compatible(Target::EthereumMainnetCancun));
+    }
+
+    #[test]
+    fn dead_block_after_revert_and_invalid_does_not_bump_hardfork() {
+        let report = analyze_runtime(&[0xfd, 0x1e, 0x5f, 0xff]);
+        assert_eq!(report.min_hardfork, Hardfork::Byzantium);
+        assert!(!report.has_detector(HazardKind::Eip6780SelfdestructPostCancunBreak));
+        assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+    }
+
+    #[test]
+    fn dead_block_after_stop_with_pectra_precompile_call_does_not_bump() {
+        let mut code = vec![0x00];
+        code.extend_from_slice(&call_sequence(0xfa, &[0x5a], 0x0b));
+        code.push(0x00);
+        let report = analyze_runtime(&code);
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(!report.has_detector(HazardKind::L2DivergentOpcodeOrEnvAssumption));
+    }
+
+    #[test]
+    fn initcode_selfdestruct_does_not_block_cancun_target() {
+        let code = [0x60, 0x01, 0xff];
+        let report = analyze_initcode(&code);
+        assert!(!report.has_detector(HazardKind::Eip6780SelfdestructPostCancunBreak));
+        assert!(report.is_compatible(Target::EthereumMainnetCancun));
+        assert!(report.is_compatible(Target::EthereumMainnetPectra));
+        assert!(!report.is_compatible(Target::EofV1Strict));
+    }
+
+    #[test]
+    fn prevrandao_does_not_raise_min_hardfork_but_flags_l2() {
+        let report = analyze_runtime(&[0x44, 0x00]);
+        assert_eq!(report.min_hardfork, Hardfork::Frontier);
+        assert!(
+            report
+                .findings_for(HazardKind::L2DivergentOpcodeOrEnvAssumption)
+                .iter()
+                .any(|f| f.opcode == "PREVRANDAO")
+        );
+        assert!(report.is_compatible(Target::EthereumMainnetCancun));
+        assert!(report.is_compatible(Target::PreShanghaiEvm));
+        assert!(!report.is_compatible(Target::OptimismBedrock));
+        assert!(!report.is_compatible(Target::ArbitrumNitro));
+    }
+
+    #[test]
+    fn pre_shanghai_target_rejects_post_paris_and_accepts_london_istanbul() {
+        let london = analyze_runtime(&[0x48, 0x00]);
+        assert_eq!(london.min_hardfork, Hardfork::London);
+        assert!(london.is_compatible(Target::PreShanghaiEvm));
+
+        let istanbul = analyze_runtime(&[0x46, 0x00]);
+        assert_eq!(istanbul.min_hardfork, Hardfork::Istanbul);
+        assert!(istanbul.is_compatible(Target::PreShanghaiEvm));
+
+        let push0 = analyze_runtime(&[0x5f, 0x00]);
+        assert!(!push0.is_compatible(Target::PreShanghaiEvm));
+
+        let mcopy = analyze_runtime(&[0x5f, 0x5f, 0x5f, 0x5e, 0x00]);
+        assert_eq!(mcopy.min_hardfork, Hardfork::Cancun);
+        assert!(!mcopy.is_compatible(Target::PreShanghaiEvm));
+
+        let mut bls_code = call_sequence(0xfa, &[0x5a], 0x0b);
+        bls_code.push(0x00);
+        let bls = analyze_runtime(&bls_code);
+        assert_eq!(bls.min_hardfork, Hardfork::Pectra);
+        assert!(!bls.is_compatible(Target::PreShanghaiEvm));
+
+        let clz = analyze_runtime(&[0x1e, 0x00]);
+        assert_eq!(clz.min_hardfork, Hardfork::Osaka);
+        assert!(!clz.is_compatible(Target::PreShanghaiEvm));
+    }
+
+    #[test]
+    fn mainnet_cancun_rejects_pectra_bls_and_osaka_clz() {
+        for address in 0x0b..=0x11u64 {
+            let mut code = call_sequence(0xf4, &[0x5a], address);
+            code.push(0x00);
+            let report = analyze_runtime(&code);
+            assert_eq!(report.min_hardfork, Hardfork::Pectra);
+            assert!(
+                !report.is_compatible(Target::EthereumMainnetCancun),
+                "address {address:#x}"
+            );
+            assert!(report.is_compatible(Target::EthereumMainnetPectra));
+        }
+
+        let clz = analyze_runtime(&[0x1e, 0x00]);
+        assert!(!clz.is_compatible(Target::EthereumMainnetCancun));
+        assert!(!clz.is_compatible(Target::EthereumMainnetPectra));
+
+        let mcopy = analyze_runtime(&[0x5f, 0x5f, 0x5f, 0x5e, 0x00]);
+        assert_eq!(mcopy.min_hardfork, Hardfork::Cancun);
+        assert!(mcopy.is_compatible(Target::EthereumMainnetCancun));
+    }
+
+    #[test]
+    fn eof_v1_strict_flags_codecopy_and_jumpi_and_dynamic_jump() {
+        let codecopy = analyze_runtime(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x39, 0x00]);
+        assert!(
+            codecopy
+                .findings_for(HazardKind::EofV1IncompatibilityReport)
+                .iter()
+                .any(|f| f.opcode == "CODECOPY")
+        );
+        assert!(!codecopy.is_compatible(Target::EofV1Strict));
+
+        let dynamic_jump = analyze_runtime(&[0x36, 0x56]);
+        assert!(dynamic_jump.dynamic_jump_site_count >= 1);
+        assert!(
+            dynamic_jump
+                .findings_for(HazardKind::EofV1IncompatibilityReport)
+                .iter()
+                .any(|f| f.opcode == "JUMP")
+        );
+        assert!(!dynamic_jump.is_compatible(Target::EofV1Strict));
+
+        let dynamic_jumpi = analyze_runtime(&[0x36, 0x36, 0x57, 0x00]);
+        assert!(dynamic_jumpi.dynamic_jump_site_count >= 1);
+        assert!(
+            dynamic_jumpi
+                .findings_for(HazardKind::EofV1IncompatibilityReport)
+                .iter()
+                .any(|f| f.opcode == "JUMPI")
+        );
+        assert!(!dynamic_jumpi.is_compatible(Target::EofV1Strict));
+    }
+
+    #[test]
+    fn gas_expression_eval_is_order_sensitive() {
+        assert_eq!(
+            eval_binary(0x04, &SymVal::GasTimes63, &SymVal::Const(64)),
+            SymVal::GasEip150
+        );
+        assert_ne!(
+            eval_binary(0x04, &SymVal::Const(64), &SymVal::GasTimes63),
+            SymVal::GasEip150
+        );
+        assert_eq!(
+            eval_binary(0x03, &SymVal::Gas, &SymVal::Const(100)),
+            SymVal::GasMinusConst(100)
+        );
+        assert_ne!(
+            eval_binary(0x03, &SymVal::Const(100), &SymVal::Gas),
+            SymVal::GasMinusConst(100)
+        );
+    }
+
+    #[test]
+    fn adversarial_24kib_dynamic_jump_latency() {
+        let mut code = vec![0x36, 0x56]; // CALLDATASIZE (unknown), dynamic JUMP
+        while code.len() < 24 * 1024 {
+            code.push(0x5b); // JUMPDEST
+        }
+        let start = std::time::Instant::now();
+        let report = analyze_runtime(&code);
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_secs_f64() < 1.0, "took {elapsed:?}");
+        assert!(report.dynamic_jump_site_count >= 1);
+        assert!(report.reachable_instruction_count > 20_000);
     }
 }
