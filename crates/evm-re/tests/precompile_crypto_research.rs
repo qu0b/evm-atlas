@@ -430,6 +430,16 @@ fn simulate_block(
                     offset: off_const,
                 });
             }
+            0x52 => {
+                // MSTORE(offset, value): returning the loaded pairing word from a
+                // view function (MSTORE(0, MLOAD(retOffset)); RETURN(0, 32)) uses
+                // the output even without an explicit EQ/JUMPI comparison.
+                let _offset = pop_val(&mut stack);
+                let value = pop_val(&mut stack);
+                if let Val::OutputWord { mload_pc, .. } = value {
+                    mark_mload_checked(&mut mloads, mload_pc);
+                }
+            }
             0x56 => {
                 let _ = pop_val(&mut stack);
             }
@@ -437,8 +447,11 @@ fn simulate_block(
                 let _dest = pop_val(&mut stack);
                 let cond = pop_val(&mut stack);
                 match cond {
-                    Val::Status { call_pc, .. } => {
-                        if let Some(call) = calls.iter_mut().find(|c| c.pc == call_pc) {
+                    Val::Status { call_pc, negated } => {
+                        // A status check must branch on ISZERO(status) (failure)
+                        // rather than on the raw success flag. Branching directly
+                        // on status inverts the check and must not be certified.
+                        if negated && let Some(call) = calls.iter_mut().find(|c| c.pc == call_pc) {
                             call.status_checked = true;
                         }
                     }
@@ -480,6 +493,17 @@ fn simulate_block(
                         negated: false,
                     });
                 } else {
+                    stack.push(Val::Unknown);
+                }
+            }
+            0xf2 | 0xf4 => {
+                // CALLCODE/DELEGATECALL to a precompile are not CALL/STATICCALL
+                // call-sites and must not be misclassified as static precompile
+                // calls.
+                for _ in 0..insn.opcode.inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
                     stack.push(Val::Unknown);
                 }
             }
@@ -1420,4 +1444,285 @@ fn bn254_primes_and_verify_selector_classifier() {
             .profiles
             .contains(&"zk-snark-bn254".to_string())
     );
+}
+
+#[test]
+fn pectra_eip2537_exact_address_numbering_and_removed_legacy_slots() {
+    let expected = [
+        (0x0bu64, "bls12G1Add"),
+        (0x0c, "bls12G1Msm"),
+        (0x0d, "bls12G2Add"),
+        (0x0e, "bls12G2Msm"),
+        (0x0f, "bls12PairingCheck"),
+        (0x10, "bls12MapFpToG1"),
+        (0x11, "bls12MapFp2ToG2"),
+    ];
+    for (address, name) in expected {
+        let spec = lookup_precompile(address).expect("Pectra EIP-2537 precompile");
+        assert_eq!(spec.address, address);
+        assert_eq!(spec.name, name);
+        assert!(spec.high_risk);
+
+        let mut asm = Asm::new();
+        checked_precompile_call(&mut asm, address, 0x00, 0x20, spec.pairing, "revert");
+        finish_checked_call_fixture(&mut asm, "revert");
+        let report = analyze_precompile_crypto(&asm.finish());
+        assert_eq!(report.precompile_calls.len(), 1);
+        let call = &report.precompile_calls[0];
+        assert_eq!(call.selector, selector_hex(address));
+        assert_eq!(call.precompile, name);
+        assert_eq!(call.call_kind, "STATICCALL");
+        assert!(call.return_status_checked);
+        assert!(report.findings.is_empty(), "{name} fixture should be clean");
+        assert!(report.profile.bls12_381);
+    }
+
+    // Pectra removed G1Mul/G2Mul: legacy pre-Pectra slots 0x12/0x13 must not resolve.
+    assert!(lookup_precompile(0x12).is_none());
+    assert!(lookup_precompile(0x13).is_none());
+    let pairing = lookup_precompile(0x0f).expect("PairingCheck slot");
+    assert_eq!(pairing.name, "bls12PairingCheck");
+    assert!(pairing.pairing);
+    assert_eq!(
+        lookup_precompile(0x11).expect("MapFp2ToG2 slot").name,
+        "bls12MapFp2ToG2"
+    );
+
+    let mut asm = Asm::new();
+    emit_staticcall(&mut asm, 0x12, 0x00, 0x20, 0x00, 0x20);
+    asm.op(0x50);
+    emit_staticcall(&mut asm, 0x13, 0x00, 0x20, 0x00, 0x20);
+    asm.op(0x50);
+    finish_checked_call_fixture(&mut asm, "revert");
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert!(report.precompile_calls.is_empty());
+    assert!(report.findings.is_empty());
+    assert!(!report.profile.bls12_381);
+}
+
+#[test]
+fn call_and_staticcall_ret_offset_alignment_is_exact() {
+    // STATICCALL operands: gas, addr, argsOffset, argsSize, retOffset, retSize.
+    let mut asm = Asm::new();
+    emit_staticcall(&mut asm, 0x08, 0x11, 0x22, 0x33, 0x20);
+    add_status_check(&mut asm, "revert");
+    add_output_check(&mut asm, 0x33, "revert");
+    finish_checked_call_fixture(&mut asm, "revert");
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert_eq!(report.precompile_calls.len(), 1);
+    let call = &report.precompile_calls[0];
+    assert_eq!(call.call_kind, "STATICCALL");
+    assert_eq!(call.ret_offset, Some(0x33));
+    assert!(call.return_status_checked);
+    assert!(call.output_word_checked);
+    assert!(report.findings.is_empty());
+
+    // CALL adds the value operand after addr, shifting retOffset to operand index 5.
+    let mut asm = Asm::new();
+    emit_call(&mut asm, true, 0x08, 0x11, 0x22, 0x44, 0x20);
+    add_status_check(&mut asm, "revert");
+    add_output_check(&mut asm, 0x44, "revert");
+    finish_checked_call_fixture(&mut asm, "revert");
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert_eq!(report.precompile_calls.len(), 1);
+    let call = &report.precompile_calls[0];
+    assert_eq!(call.call_kind, "CALL");
+    assert_eq!(call.ret_offset, Some(0x44));
+    assert!(call.return_status_checked);
+    assert!(call.output_word_checked);
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+    assert_eq!(rules, vec!["LegacyCallToPrecompile"]);
+}
+
+#[test]
+fn view_verify_proof_returning_pairing_output_is_not_flagged() {
+    let mut asm = Asm::new();
+    asm.push4(selector_of("verifyProof(bytes)"));
+    asm.op(0x50);
+    emit_staticcall(&mut asm, 0x08, 0x00, 0x20, 0x80, 0x20);
+    add_status_check(&mut asm, "revert");
+    // return bool: mstore(0x00, mload(0x80)); return(0x00, 0x20)
+    asm.push_u64(0x80);
+    asm.op(0x51); // MLOAD(retOffset)
+    asm.push1(0x00);
+    asm.op(0x52); // MSTORE(0x00, value)
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(0xf3); // RETURN(0x00, 0x20)
+    asm.jumpdest("revert");
+    asm.push1(0);
+    asm.push1(0);
+    asm.op(0xfd);
+    let report = analyze_precompile_crypto(&asm.finish());
+
+    assert_eq!(report.precompile_calls.len(), 1);
+    let call = &report.precompile_calls[0];
+    assert_eq!(call.precompile, "ecPairing");
+    assert_eq!(call.ret_offset, Some(0x80));
+    assert!(call.return_status_checked);
+    assert!(call.output_word_checked);
+    assert!(
+        report.findings.is_empty(),
+        "view return of pairing output must not be flagged: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report.profile.verify_selectors,
+        vec![selector_to_hex(selector_of("verifyProof(bytes)"))]
+    );
+    assert!(report.profile.bn254_ec_pairing);
+}
+
+#[test]
+fn pairing_hardcoded_true_or_ignored_mload_is_flagged() {
+    // Hardcoded true without ever reading retOffset.
+    let mut asm = Asm::new();
+    emit_staticcall(&mut asm, 0x08, 0x00, 0x20, 0x80, 0x20);
+    add_status_check(&mut asm, "revert");
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x52); // MSTORE(0x00, 1)
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(0xf3); // RETURN hardcoded true
+    asm.jumpdest("revert");
+    asm.push1(0);
+    asm.push1(0);
+    asm.op(0xfd);
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert_eq!(report.precompile_calls.len(), 1);
+    let call = &report.precompile_calls[0];
+    assert!(call.return_status_checked);
+    assert!(!call.output_word_checked);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].rule, "MissingPairingOutputCheck");
+    assert_eq!(report.findings[0].severity, Severity::High);
+
+    // MLOAD(retOffset) immediately discarded still does not check the output.
+    let mut asm = Asm::new();
+    emit_staticcall(&mut asm, 0x08, 0x00, 0x20, 0x80, 0x20);
+    add_status_check(&mut asm, "revert");
+    asm.push_u64(0x80);
+    asm.op(0x51); // MLOAD(retOffset)
+    asm.op(0x50); // POP (ignored)
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x52);
+    asm.push1(0x20);
+    asm.push1(0x00);
+    asm.op(0xf3);
+    asm.jumpdest("revert");
+    asm.push1(0);
+    asm.push1(0);
+    asm.op(0xfd);
+    let report = analyze_precompile_crypto(&asm.finish());
+    let call = &report.precompile_calls[0];
+    assert!(call.return_status_checked);
+    assert!(!call.output_word_checked);
+    let high: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "MissingPairingOutputCheck")
+        .collect();
+    assert_eq!(high.len(), 1);
+    assert_eq!(high[0].severity, Severity::High);
+}
+
+#[test]
+fn inverted_status_check_is_not_certified_as_checked() {
+    let mut asm = Asm::new();
+    emit_staticcall(&mut asm, 0x05, 0x00, 0x20, 0x00, 0x20);
+    // Inverted: pushes the revert label and jumps on raw success instead of ISZERO.
+    asm.push_label("revert");
+    asm.op(0x57); // JUMPI
+    finish_checked_call_fixture(&mut asm, "revert");
+    let report = analyze_precompile_crypto(&asm.finish());
+
+    assert_eq!(report.precompile_calls.len(), 1);
+    assert_eq!(report.precompile_calls[0].precompile, "modexp");
+    assert!(!report.precompile_calls[0].return_status_checked);
+    let critical: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == "UncheckedPrecompileReturn")
+        .collect();
+    assert_eq!(critical.len(), 1);
+    assert_eq!(critical[0].severity, Severity::Critical);
+    assert_eq!(critical[0].precompile, "modexp");
+}
+
+#[test]
+fn bn254_prime_constants_are_exact_and_off_by_one_not_detected() {
+    assert_eq!(
+        BN254_R_HEX,
+        "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"
+    );
+    assert_eq!(
+        BN254_Q_HEX,
+        "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47"
+    );
+    let r = word32_from_hex(BN254_R_HEX);
+    let q = word32_from_hex(BN254_Q_HEX);
+    assert!(r < q, "BN254 scalar field r must be less than base field q");
+    assert_eq!(
+        &r[..16],
+        &[
+            0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81,
+            0x58, 0x5d
+        ]
+    );
+    assert_eq!(
+        &q[..16],
+        &[
+            0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81,
+            0x58, 0x5d
+        ]
+    );
+    assert_eq!(r[31], 0x01);
+    assert_eq!(q[31], 0x47);
+
+    let mut asm = Asm::new();
+    asm.push32(&r);
+    asm.op(0x50);
+    asm.push32(&q);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert!(report.profile.bn254_scalar_field_r);
+    assert!(report.profile.bn254_base_field_q);
+
+    let mut bad_r = r;
+    bad_r[31] = 0x02;
+    let mut bad_q = q;
+    bad_q[31] = 0x48;
+    let mut asm = Asm::new();
+    asm.push32(&bad_r);
+    asm.op(0x50);
+    asm.push32(&bad_q);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_precompile_crypto(&asm.finish());
+    assert!(!report.profile.bn254_scalar_field_r);
+    assert!(!report.profile.bn254_base_field_q);
+    assert!(!report.profile.zk_snark_bn254);
+}
+
+#[test]
+fn delegatecall_to_precompile_is_not_misclassified_as_staticcall() {
+    let mut asm = Asm::new();
+    asm.push_u64(0x20);
+    asm.push_u64(0x40);
+    asm.push_u64(0x20);
+    asm.push_u64(0x00);
+    asm.push_u64(0x08);
+    asm.op(0x5a); // GAS
+    asm.op(0xf4); // DELEGATECALL
+    add_status_check(&mut asm, "revert");
+    finish_checked_call_fixture(&mut asm, "revert");
+    let report = analyze_precompile_crypto(&asm.finish());
+
+    assert!(report.precompile_calls.is_empty());
+    assert!(report.findings.is_empty());
+    assert!(!report.profile.bn254_ec_pairing);
+    assert!(report.profile.profiles.is_empty());
 }
