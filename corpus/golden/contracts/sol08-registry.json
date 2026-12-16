@@ -1,0 +1,57 @@
+{
+  "name": "SimpleRegistry",
+  "bytecode": "0x3660041061002f5760003560e01c80638eaa6ac014610035578063ba44593c146100415780638da5cb5b14610076575b60006000fd5b341561002f5760005450005b341561002f57600060005560007fcb7d4455895001415186ba044ea427ef1c6519bc61551c1c4aafb423828a5e0460006000a2005b341561002f576000545000",
+  "abi": [
+    {
+      "type": "function",
+      "name": "get",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "set",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32"
+        },
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "owner",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "Updated",
+      "inputs": [
+        {
+          "name": "",
+          "type": "bytes32",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}
