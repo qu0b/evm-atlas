@@ -182,6 +182,8 @@ enum ValKind {
         includes_caller: bool,
         includes_calldata: bool,
         includes_code: bool,
+        offset: Option<u64>,
+        size: Option<u64>,
     },
     Deployed(usize),
     Pred(Pred),
@@ -197,8 +199,14 @@ enum Pred {
     /// deployed != 0.
     DeployedZero { site: usize, negated: bool },
     /// When `negated` is false, true iff hash == allowed target; when true,
-    /// true iff hash != allowed target.
-    HashEq { negated: bool },
+    /// true iff hash != allowed target. `offset`/`size` track the exact
+    /// memory region whose keccak digest was checked so an unrelated
+    /// comparison cannot pin a different initcode buffer.
+    HashEq {
+        negated: bool,
+        offset: Option<u64>,
+        size: Option<u64>,
+    },
 }
 
 impl Pred {
@@ -213,7 +221,15 @@ impl Pred {
                 site: *site,
                 negated: !negated,
             },
-            Pred::HashEq { negated } => Pred::HashEq { negated: !negated },
+            Pred::HashEq {
+                negated,
+                offset,
+                size,
+            } => Pred::HashEq {
+                negated: !negated,
+                offset: *offset,
+                size: *size,
+            },
         }
     }
 }
@@ -283,14 +299,10 @@ impl Val {
     }
 
     fn is_caller_bound_salt(&self) -> bool {
-        matches!(
-            &self.kind,
-            ValKind::Caller
-                | ValKind::Hash {
-                    includes_caller: true,
-                    ..
-                }
-        )
+        // Any salt operand that depends on CALLER (raw CALLER, CALLER inside a
+        // KECCAK256 preimage, or arithmetic such as XOR/ADD/SUB mixing CALLER
+        // with calldata) cannot be reproduced by a frontrunner.
+        self.caller_dep
     }
 
     fn deps(&self) -> (bool, bool) {
@@ -329,8 +341,35 @@ struct MemTags {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Guards {
     caller_authorized: bool,
-    hash_allowlist_checked: bool,
+    hash_allowlist_ranges: BTreeSet<(Option<u64>, Option<u64>)>,
     salt_registry: bool,
+}
+
+impl Guards {
+    fn hash_allowlist_covers(&self, offset: Option<u64>, size: Option<u64>) -> bool {
+        self.hash_allowlist_ranges
+            .iter()
+            .any(|&(ho, hs)| allowlist_range_covers((ho, hs), (offset, size)))
+    }
+}
+
+fn allowlist_range_covers(
+    hashed: (Option<u64>, Option<u64>),
+    target: (Option<u64>, Option<u64>),
+) -> bool {
+    match (hashed.0, hashed.1, target.0, target.1) {
+        (Some(ho), Some(hs), Some(to), Some(ts)) => {
+            let Some(he) = ho.checked_add(hs) else {
+                return false;
+            };
+            let Some(te) = to.checked_add(ts) else {
+                return false;
+            };
+            ho <= to && te <= he
+        }
+        // Unknown dynamic ranges preserve the conservative allowlist binding.
+        _ => true,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,8 +409,12 @@ fn join_state(a: &State, b: &State) -> State {
         mem,
         guards: Guards {
             caller_authorized: a.guards.caller_authorized && b.guards.caller_authorized,
-            hash_allowlist_checked: a.guards.hash_allowlist_checked
-                && b.guards.hash_allowlist_checked,
+            hash_allowlist_ranges: a
+                .guards
+                .hash_allowlist_ranges
+                .intersection(&b.guards.hash_allowlist_ranges)
+                .copied()
+                .collect(),
             salt_registry: a.guards.salt_registry && b.guards.salt_registry,
         },
         unchecked_deploys: unchecked,
@@ -432,6 +475,18 @@ fn pop_n(state: &mut State, n: usize) -> Option<Vec<Val>> {
 fn write_memory(state: &mut State, write: MemWrite) {
     let start = write.offset;
     let end = start.saturating_add(write.size);
+    // Modifying an allowlist-checked memory range after the check invalidates
+    // it: the bytes that will be deployed are no longer the checked bytes.
+    state
+        .guards
+        .hash_allowlist_ranges
+        .retain(|(o, s)| match (o, s) {
+            (Some(o), Some(s)) => {
+                let wend = o.saturating_add(*s);
+                !(*o < end && start < wend)
+            }
+            _ => false,
+        });
     state.mem.retain(|w| {
         let wend = w.offset.saturating_add(w.size);
         !(w.offset < end && start < wend)
@@ -554,13 +609,31 @@ fn make_eq(a: Val, b: Val) -> Val {
         });
     }
 
-    let hash_eq = |hash: &Val, other: &Val| {
-        matches!(hash.kind, ValKind::Hash { .. })
-            && (matches!(other.kind, ValKind::Storage(_))
-                || matches!(&other.kind, ValKind::Const(bytes) if !bytes.is_empty()))
+    let is_hash_target = |v: &Val| {
+        matches!(v.kind, ValKind::Storage(_))
+            || matches!(&v.kind, ValKind::Const(bytes) if !bytes.is_empty())
     };
-    if hash_eq(&a, &b) || hash_eq(&b, &a) {
-        return Val::pred(Pred::HashEq { negated: false });
+    let hash_prov = |v: &Val| match &v.kind {
+        ValKind::Hash { offset, size, .. } => Some((*offset, *size)),
+        _ => None,
+    };
+    if let Some((offset, size)) = hash_prov(&a)
+        && is_hash_target(&b)
+    {
+        return Val::pred(Pred::HashEq {
+            negated: false,
+            offset,
+            size,
+        });
+    }
+    if let Some((offset, size)) = hash_prov(&b)
+        && is_hash_target(&a)
+    {
+        return Val::pred(Pred::HashEq {
+            negated: false,
+            offset,
+            size,
+        });
     }
 
     if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
@@ -590,14 +663,18 @@ fn apply_branch_pred(mut state: State, pred: &Pred, condition_true: bool) -> Sta
                 state.unchecked_deploys.remove(site);
             }
         }
-        Pred::HashEq { negated } => {
+        Pred::HashEq {
+            negated,
+            offset,
+            size,
+        } => {
             let means_equal = if *negated {
                 !condition_true
             } else {
                 condition_true
             };
             if means_equal {
-                state.guards.hash_allowlist_checked = true;
+                state.guards.hash_allowlist_ranges.insert((*offset, *size));
             }
         }
     }
@@ -735,8 +812,9 @@ impl<'a> Engine<'a> {
 
         let offset_u64 = offset.as_u64();
         let size_u64 = size.as_u64();
+        let allowlist_covers = guard.hash_allowlist_covers(offset_u64, size_u64);
         let initcode_calldata = mem_overlaps_calldata(&state.mem, offset_u64, size_u64);
-        if initcode_calldata && !guard.caller_authorized && !guard.hash_allowlist_checked {
+        if initcode_calldata && !guard.caller_authorized && !allowlist_covers {
             self.add_finding(
                 Rule::UnboundInitcodeCreate2Deploy,
                 pc,
@@ -778,7 +856,7 @@ impl<'a> Engine<'a> {
             );
         }
         if initcode_calldata
-            && !guard.hash_allowlist_checked
+            && !allowlist_covers
             && !guard.caller_authorized
             && !guard.salt_registry
         {
@@ -789,7 +867,7 @@ impl<'a> Engine<'a> {
             );
         }
 
-        let initcode_pinned = !initcode_calldata || guard.hash_allowlist_checked;
+        let initcode_pinned = !initcode_calldata || allowlist_covers;
         self.record_create_site(pc, "CREATE2", salt_caller_bound, initcode_pinned);
 
         state.unchecked_deploys.insert(pc);
@@ -813,8 +891,9 @@ impl<'a> Engine<'a> {
         let size = args[2].clone();
         let offset_u64 = offset.as_u64();
         let size_u64 = size.as_u64();
+        let allowlist_covers = state.guards.hash_allowlist_covers(offset_u64, size_u64);
         let initcode_calldata = mem_overlaps_calldata(&state.mem, offset_u64, size_u64);
-        let initcode_pinned = !initcode_calldata || state.guards.hash_allowlist_checked;
+        let initcode_pinned = !initcode_calldata || allowlist_covers;
         self.record_create_site(pc, "CREATE", true, initcode_pinned);
         state.unchecked_deploys.insert(pc);
         if !push_stack(
@@ -948,12 +1027,16 @@ impl<'a> Engine<'a> {
     fn handle_keccak(&mut self, mut state: State) -> Option<State> {
         let offset = pop_stack(&mut state)?;
         let size = pop_stack(&mut state)?;
-        let tags = tags_in_range(&state.mem, offset.as_u64(), size.as_u64());
+        let offset_u64 = offset.as_u64();
+        let size_u64 = size.as_u64();
+        let tags = tags_in_range(&state.mem, offset_u64, size_u64);
         let val = Val {
             kind: ValKind::Hash {
                 includes_caller: tags.caller,
                 includes_calldata: tags.calldata,
                 includes_code: tags.code,
+                offset: offset_u64,
+                size: size_u64,
             },
             caller_dep: tags.caller,
             calldata_dep: tags.calldata,
@@ -2440,5 +2523,399 @@ fn create_instruction_unchecked_return_is_detected() {
     assert_eq!(
         rules(&report),
         vec![Rule::UncheckedCreate2ZeroAddressReturn]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: provenance precision, disassembly traps,
+// branch dominance, allowlist scoping and complete EIP-1014 / CREATE3 vectors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decoy_unrelated_keccak_caller_does_not_silence_raw_calldata_salt() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    // Unrelated balances[msg.sender] mapping key: mstore(0, CALLER);
+    // keccak256(mem[0..32]); SSTORE(key, 1).
+    asm.op(0x33);
+    asm.push_u64(0);
+    asm.op(0x52);
+    emit_keccak_range(&mut asm, 0, 0x20);
+    asm.push_u64(1);
+    asm.op(0x90); // SWAP1: key on top
+    asm.op(0x55); // SSTORE(key, 1)
+    // CREATE2 still uses raw CALLDATALOAD(4) as its salt operand.
+    asm.push_u64(4);
+    asm.op(0x35);
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert_eq!(rules(&report), vec![Rule::FrontrunnableCreate2Salt]);
+    assert_eq!(report.create_sites.len(), 1);
+    assert!(report.create_sites[0].opcode == "CREATE2");
+    assert!(!report.create_sites[0].salt_caller_bound);
+}
+
+#[test]
+fn push1_0xff_eip1014_prefix_is_not_a_selfdestruct() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    emit_caller_bound_salt(&mut asm, 0);
+    // EIP-1014 address preimage prefix byte written with PUSH1 0xff + MSTORE8.
+    asm.push_u64(0xff);
+    asm.push_u64(0);
+    asm.op(0x53); // MSTORE8
+    emit_keccak_range(&mut asm, 0, 1);
+    asm.op(0x50); // discard hash
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {report:?}"
+    );
+}
+
+#[test]
+fn push1_0xff_inside_initcode_is_not_embedded_selfdestruct() {
+    let initcode = [0x60, 0xff, 0x00]; // PUSH1 0xff; STOP
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &initcode);
+    emit_caller_bound_salt(&mut asm, 0);
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {report:?}"
+    );
+}
+
+#[test]
+fn create_opcode_never_reports_frontrunnable_salt_and_catches_unchecked_zero() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    // Calldata-derived value in the instruction stream must not be confused
+    // with a CREATE2 salt operand.
+    asm.push_u64(0);
+    asm.op(0x35);
+    asm.op(0x50);
+    asm.push_u64(size);
+    asm.push_u64(offset);
+    asm.push0();
+    asm.op(0xf0); // CREATE
+    asm.op(0x00); // STOP without checking the returned address
+
+    let report = audit_create2_factory(&asm.finish());
+    assert_eq!(
+        rules(&report),
+        vec![Rule::UncheckedCreate2ZeroAddressReturn]
+    );
+    assert!(!rules(&report).contains(&Rule::FrontrunnableCreate2Salt));
+    assert_eq!(report.create_sites.len(), 1);
+    assert_eq!(report.create_sites[0].opcode, "CREATE");
+}
+
+#[test]
+fn checked_create_zero_return_is_clean() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    asm.push_u64(0);
+    asm.op(0x35);
+    asm.op(0x50);
+    asm.push_u64(size);
+    asm.push_u64(offset);
+    asm.push0();
+    asm.op(0xf0); // CREATE
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {report:?}"
+    );
+    assert_eq!(report.create_sites.len(), 1);
+    assert_eq!(report.create_sites[0].opcode, "CREATE");
+}
+
+#[test]
+fn caller_mixed_calldata_salt_via_xor_or_add_is_clean() {
+    for op in [0x18u8, 0x01u8] {
+        // XOR or ADD of CALLER with calldata salt.
+        let mut asm = Asm::new();
+        let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+        asm.op(0x33); // CALLER
+        asm.push_u64(0);
+        asm.op(0x35); // CALLDATALOAD(0)
+        asm.op(op);
+        emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+        emit_iszero_revert_check(&mut asm, "revert");
+        asm.op(0x00);
+        emit_revert_target(&mut asm, "revert");
+
+        let report = audit_create2_factory(&asm.finish());
+        assert!(
+            report.findings.is_empty(),
+            "unexpected findings for opcode 0x{op:02x}: {report:?}"
+        );
+        assert_eq!(report.create_sites.len(), 1);
+        assert!(report.create_sites[0].salt_caller_bound);
+    }
+}
+
+#[test]
+fn inverted_hash_allowlist_polarity_without_onlyowner_is_flagged() {
+    let allowed_hash = [0xa5u8; 32];
+    let mut asm = Asm::new();
+    emit_calldatacopy(&mut asm, 0x80, 0, 0x20);
+    emit_keccak_range(&mut asm, 0x80, 0x20);
+    asm.push_bytes(&allowed_hash);
+    asm.op(0x14); // EQ -> hash == allowed
+    asm.op(0x15); // ISZERO -> hash != allowed
+    asm.push_label("deploy");
+    asm.op(0x57); // jumps to deploy when hash != allowed (inverted)
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd); // REVERT when hash == allowed
+    asm.label("deploy");
+    emit_create2_with_const_salt(&mut asm, 0x42, 0x80, 0x20, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    let found = rules(&report);
+    assert!(found.contains(&Rule::UnboundInitcodeCreate2Deploy));
+    assert!(found.contains(&Rule::MetamorphicCreate2FactoryRisk));
+}
+
+#[test]
+fn hash_allowlist_for_unrelated_memory_does_not_pin_initcode() {
+    let allowed_hash = [0xa5u8; 32];
+    let mut asm = Asm::new();
+    emit_calldatacopy(&mut asm, 0x80, 0, 0x20); // actual initcode buffer
+    emit_calldatacopy(&mut asm, 0x100, 0x20, 0x20); // unrelated buffer
+    emit_keccak_range(&mut asm, 0x100, 0x20); // checks the unrelated buffer
+    asm.push_bytes(&allowed_hash);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    emit_create2_with_const_salt(&mut asm, 0x42, 0x80, 0x20, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    let found = rules(&report);
+    assert!(found.contains(&Rule::UnboundInitcodeCreate2Deploy));
+    assert!(found.contains(&Rule::MetamorphicCreate2FactoryRisk));
+}
+
+#[test]
+fn hash_allowlist_check_before_calldatacopy_is_invalidated() {
+    let allowed_hash = [0xa5u8; 32];
+    let mut asm = Asm::new();
+    // Check a zeroed buffer before the attacker-controlled initcode is copied
+    // into that same memory range.
+    emit_keccak_range(&mut asm, 0x80, 0x20);
+    asm.push_bytes(&allowed_hash);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    emit_calldatacopy(&mut asm, 0x80, 0, 0x20);
+    emit_create2_with_const_salt(&mut asm, 0x42, 0x80, 0x20, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    let found = rules(&report);
+    assert!(found.contains(&Rule::UnboundInitcodeCreate2Deploy));
+    assert!(found.contains(&Rule::MetamorphicCreate2FactoryRisk));
+}
+
+#[test]
+fn hash_allowlist_against_storage_slot_is_clean() {
+    let mut asm = Asm::new();
+    emit_calldatacopy(&mut asm, 0x80, 0, 0x20);
+    emit_keccak_range(&mut asm, 0x80, 0x20);
+    asm.push_u64(0);
+    asm.op(0x54); // SLOAD(0) -> allowed hash from storage
+    asm.op(0x14); // EQ
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    emit_create2_with_const_salt(&mut asm, 0x42, 0x80, 0x20, 0);
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "unexpected findings: {report:?}"
+    );
+}
+
+#[test]
+fn zero_address_check_after_sstore_does_not_dominate() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    emit_caller_bound_salt(&mut asm, 0);
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    asm.push_u64(1);
+    asm.push_u64(0);
+    asm.op(0x55); // SSTORE before the zero check
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert_eq!(
+        rules(&report),
+        vec![Rule::UncheckedCreate2ZeroAddressReturn]
+    );
+}
+
+#[test]
+fn zero_address_check_after_return_does_not_dominate() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    emit_caller_bound_salt(&mut asm, 0);
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    asm.push0();
+    asm.push0();
+    asm.op(0xf3); // RETURN before any zero check
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert_eq!(
+        rules(&report),
+        vec![Rule::UncheckedCreate2ZeroAddressReturn]
+    );
+}
+
+#[test]
+fn zero_check_on_only_one_branch_does_not_dominate() {
+    let mut asm = Asm::new();
+    let (offset, size) = emit_pinned_initcode(&mut asm, &simple_runtime_initcode());
+    emit_caller_bound_salt(&mut asm, 0);
+    emit_create2_from_salt_on_stack(&mut asm, offset, size, 0);
+    asm.op(0x36); // CALLDATASIZE as unknown branch condition
+    asm.push_label("after_check");
+    asm.op(0x57); // one path skips the zero check
+    emit_iszero_revert_check(&mut asm, "revert");
+    asm.label("after_check");
+    asm.push_u64(1);
+    asm.push_u64(0);
+    asm.op(0x55); // SSTORE on both paths
+    asm.op(0x00);
+    emit_revert_target(&mut asm, "revert");
+
+    let report = audit_create2_factory(&asm.finish());
+    assert_eq!(
+        rules(&report),
+        vec![Rule::UncheckedCreate2ZeroAddressReturn]
+    );
+}
+
+#[test]
+fn eip1014_official_vectors_complete() {
+    let zero = [0u8; 20];
+    let zero_salt = [0u8; 32];
+    let deadbeef_deployer = parse_fixed_hex::<20>("deadbeef00000000000000000000000000000000");
+    let feed_salt =
+        parse_fixed_hex::<32>("000000000000000000000000feed000000000000000000000000000000000000");
+    let cafebabe_deployer = parse_fixed_hex::<20>("00000000000000000000000000000000deadbeef");
+    let cafebabe_salt =
+        parse_fixed_hex::<32>("00000000000000000000000000000000000000000000000000000000cafebabe");
+    let deadbeef_initcode = [0xde, 0xad, 0xbe, 0xef];
+    let long_initcode = deadbeef_initcode.repeat(11);
+
+    assert_eq!(
+        hex0x(&create2_address(&zero, &zero_salt, &[0x00])),
+        "0x4d1a2e2bb4f88f0250f26ffff098b0b30b26bf38"
+    );
+    assert_eq!(
+        hex0x(&create2_address(&deadbeef_deployer, &zero_salt, &[0x00])),
+        "0xb928f69bb1d91cd65274e3c79d8986362984fda3"
+    );
+    assert_eq!(
+        hex0x(&create2_address(&deadbeef_deployer, &feed_salt, &[0x00])),
+        "0xd04116cdd17bebe565eb2422f2497e06cc1c9833"
+    );
+    assert_eq!(
+        hex0x(&create2_address(&zero, &zero_salt, &deadbeef_initcode)),
+        "0x70f2b2914a2a4b783faefb75f459a580616fcb5e"
+    );
+    assert_eq!(
+        hex0x(&create2_address(
+            &cafebabe_deployer,
+            &cafebabe_salt,
+            &deadbeef_initcode
+        )),
+        "0x60f3f640a8508fc6a86d45df051962668e1e8ac7"
+    );
+    assert_eq!(
+        hex0x(&create2_address(
+            &cafebabe_deployer,
+            &cafebabe_salt,
+            &long_initcode
+        )),
+        "0x1d8bfdc5d46dc4f61d6b6115972536ebe6a8854c"
+    );
+    assert_eq!(
+        hex0x(&create2_address(&zero, &zero_salt, &[])),
+        "0xe33c0c7f7df4809055c3eba6c09cfe4baf1bd9e0"
+    );
+}
+
+#[test]
+fn canonical_erc2470_address_and_create3_rlp_nonce_one_are_exact() {
+    assert_eq!(
+        hex0x(&ERC2470_DEPLOYER),
+        "0x4e59b44847b379578588920ca78fbf26c0b4956c"
+    );
+    assert_eq!(
+        CREATE3_PROXY_INITCODE,
+        [
+            0x67, 0x36, 0x3d, 0x3d, 0x37, 0x36, 0x3d, 0x34, 0xf0, 0x3d, 0x52, 0x60, 0x08, 0x60,
+            0x18, 0xf3
+        ]
+    );
+    let factory = parse_fixed_hex::<20>("deadbeef00000000000000000000000000000000");
+    let salt =
+        parse_fixed_hex::<32>("000000000000000000000000feed000000000000000000000000000000000000");
+    let derived = derive_create3(&factory, &salt);
+    assert_eq!(
+        hex0x(&derived.proxy),
+        "0xf944f8902a7d54737321198f4e1bba3eea29b9a4"
+    );
+    // RLP([proxy, nonce=1]) = 0xd6 || 0x94 || proxy || 0x01
+    let mut rlp = [0u8; 23];
+    rlp[0] = 0xd6;
+    rlp[1] = 0x94;
+    rlp[2..22].copy_from_slice(&derived.proxy);
+    rlp[22] = 0x01;
+    let hash = keccak256(&rlp);
+    assert_eq!(&derived.final_address[..], &hash[12..]);
+    assert_eq!(
+        hex0x(&derived.final_address),
+        "0x086e087a621828d86916fa89d0ad0dd4f0585545"
     );
 }
