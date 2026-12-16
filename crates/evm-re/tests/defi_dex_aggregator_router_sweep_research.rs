@@ -289,6 +289,17 @@ impl Asm {
         }
     }
 
+    /// Emit an exact PUSHn immediate (preserving explicit leading zero bytes).
+    fn push_raw(&mut self, bytes: &[u8]) -> &mut Self {
+        assert!(
+            !bytes.is_empty() && bytes.len() <= 32,
+            "PUSH immediate fits"
+        );
+        self.op(0x60 + (bytes.len() as u8 - 1));
+        self.items.push(AsmItem::Raw(bytes.to_vec()));
+        self
+    }
+
     fn label(&mut self, name: &str) -> &mut Self {
         self.items.push(AsmItem::Label(name.to_string()));
         self
@@ -546,6 +557,171 @@ fn emit_checked_refund_eth(asm: &mut Asm, revert: &str) {
     emit_checked_call_result(asm, revert);
 }
 
+fn emit_call_success_ne_zero_guard(asm: &mut Asm, revert: &str) {
+    // require(success != 0): EQ(success, 0) -> jumpi revert on failure.
+    asm.push_u64(0).op(0x14).jumpi(revert);
+}
+
+fn emit_inverted_allowlist_guard(asm: &mut Asm, target_off: u64, base_slot: u64, revert: &str) {
+    // Inverted polarity: revert when allowed[target] != 0, pass when zero.
+    asm.push_u64(target_off).op(0x35);
+    asm.push_u64(0).op(0x52);
+    asm.push_u64(base_slot).push_u64(0x20).op(0x52);
+    asm.push_u64(0x40).push_u64(0).op(0x20);
+    asm.op(0x54); // sload allowed[target]
+    asm.jumpi(revert);
+}
+
+fn emit_vyper_allowlist_guard(asm: &mut Asm, target_off: u64, base_slot: u64, revert: &str) {
+    // Vyper mapping order: keccak256(slot . key), slot at mem[0], key at mem[0x20].
+    asm.push_u64(base_slot).push_u64(0).op(0x52);
+    asm.push_u64(target_off).op(0x35).push_u64(0x20).op(0x52);
+    asm.push_u64(0x40).push_u64(0).op(0x20);
+    asm.op(0x54).op(0x15).jumpi(revert);
+}
+
+fn emit_vyper_role_guard(asm: &mut Asm, base_slot: u64, revert: &str) {
+    // Vyper role mapping: roles[msg.sender] != 0.
+    asm.push_u64(base_slot).push_u64(0).op(0x52);
+    asm.op(0x33).push_u64(0x20).op(0x52);
+    asm.push_u64(0x40).push_u64(0).op(0x20);
+    asm.op(0x54).op(0x15).jumpi(revert);
+}
+
+fn emit_constant_target_allowlist(asm: &mut Asm, target_off: u64, imm: &[u8], revert: &str) {
+    // require(calldata[target] == hardcoded address constant).
+    asm.push_u64(target_off).op(0x35);
+    asm.push_raw(imm);
+    asm.op(0x14).op(0x15).jumpi(revert);
+}
+
+fn emit_deadline_success_iszero_gt(asm: &mut Asm, deadline_off: u64, ok: &str) {
+    // cond = ISZERO(GT(TIMESTAMP, deadline)); jump to ok when valid.
+    asm.push_u64(deadline_off)
+        .op(0x35)
+        .op(0x42)
+        .op(0x11)
+        .op(0x15)
+        .jumpi(ok);
+    asm.push_u64(0).push_u64(0).op(0xfd);
+    asm.label(ok).op(0x5b);
+}
+
+fn emit_deadline_success_iszero_lt(asm: &mut Asm, deadline_off: u64, ok: &str) {
+    // cond = ISZERO(LT(deadline, TIMESTAMP)); jump to ok when valid.
+    asm.op(0x42)
+        .push_u64(deadline_off)
+        .op(0x35)
+        .op(0x10)
+        .op(0x15)
+        .jumpi(ok);
+    asm.push_u64(0).push_u64(0).op(0xfd);
+    asm.label(ok).op(0x5b);
+}
+
+fn emit_minout_success_iszero_lt(asm: &mut Asm, minout_off: u64, ok: &str) {
+    // cond = ISZERO(LT(received, minOut)); jump to ok when valid.
+    asm.push_u64(32).push_u64(0).push_u64(0).op(0x3e);
+    asm.push_u64(minout_off).op(0x35);
+    asm.push_u64(0).op(0x51);
+    asm.op(0x10).op(0x15).jumpi(ok);
+    asm.push_u64(0).push_u64(0).op(0xfd);
+    asm.label(ok).op(0x5b);
+}
+
+fn emit_minout_success_gt_sub_one(asm: &mut Asm, minout_off: u64, ok: &str) {
+    // cond = GT(received, SUB(minOut, 1)); jump to ok when valid.
+    asm.push_u64(32).push_u64(0).push_u64(0).op(0x3e);
+    asm.push_u64(1);
+    asm.push_u64(minout_off).op(0x35);
+    asm.op(0x03);
+    asm.push_u64(0).op(0x51);
+    asm.op(0x11).jumpi(ok);
+    asm.push_u64(0).push_u64(0).op(0xfd);
+    asm.label(ok).op(0x5b);
+}
+
+fn emit_self_pull_or_tainted_transfer_from(
+    asm: &mut Asm,
+    sels: &SelectorSet,
+    token_off: u64,
+    from_is_caller: bool,
+    from_off: u64,
+    recipient_off: u64,
+    amount_off: u64,
+) {
+    // mem[0..4] = transferFrom selector; mem[4..36] = from; mem[36..68] = to;
+    // mem[68..100] = amount.
+    asm.push_selector(sels.transfer_from)
+        .push_u64(0xe0)
+        .op(0x1b)
+        .push_u64(0)
+        .op(0x52);
+    if from_is_caller {
+        asm.op(0x33);
+    } else {
+        asm.push_u64(from_off).op(0x35);
+    }
+    asm.push_u64(4).op(0x52);
+    asm.push_u64(recipient_off).op(0x35).push_u64(36).op(0x52);
+    asm.push_u64(amount_off).op(0x35).push_u64(68).op(0x52);
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(100)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(token_off)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xf1);
+}
+
+fn emit_sweep_transfer_to_treasury(
+    asm: &mut Asm,
+    sels: &SelectorSet,
+    token_off: u64,
+    treasury_imm: &[u8],
+    revert: &str,
+) {
+    emit_balance_of_this_call(asm, sels);
+    asm.push_selector(sels.transfer)
+        .push_u64(0xe0)
+        .op(0x1b)
+        .push_u64(0)
+        .op(0x52);
+    asm.push_raw(treasury_imm).push_u64(4).op(0x52);
+    asm.push_u64(36).op(0x52);
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(68)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(token_off)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xf1);
+    emit_checked_call_result(asm, revert);
+}
+
+fn emit_staticcall_caller_target(asm: &mut Asm, target_off: u64) {
+    // STATICCALL(gas, calldata[target], 0, CALLDATASIZE, 0, 0)
+    asm.op(0x36).push_u64(0).push_u64(0).op(0x37);
+    asm.push_u64(0)
+        .push_u64(0)
+        .op(0x36)
+        .push_u64(0)
+        .push_u64(target_off)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xfa);
+    asm.op(0x50);
+}
+
+fn emit_in_swap_storage_lock_guard(asm: &mut Asm, slot: u64, revert: &str) {
+    // require SLOAD(slot) != 0 (active swap execution flag)
+    asm.push_u64(slot).op(0x54).op(0x15).jumpi(revert);
+}
+
 // ---------------------------------------------------------------------------
 // Symbolic values, predicates, and memory taint model
 // ---------------------------------------------------------------------------
@@ -616,12 +792,12 @@ fn const_shl(value: &[u8; 32], shift: u64) -> [u8; 32] {
     }
     let s = shift as usize;
     let mut out = [0u8; 32];
-    for bit in 0..256usize {
-        let src = bit.saturating_sub(s);
+    for bit in s..256usize {
+        let src = bit - s;
         let src_byte = 31 - src / 8;
         let src_bit = 7 - src % 8;
         let bit_val = (value[src_byte] >> src_bit) & 1;
-        if bit_val != 0 && bit < 256 {
+        if bit_val != 0 {
             let dst_byte = 31 - bit / 8;
             let dst_bit = 7 - bit % 8;
             out[dst_byte] |= 1 << dst_bit;
@@ -664,6 +840,49 @@ fn const_bitop(op: u8, a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
         };
     }
     out
+}
+
+const MAX_SYM_NODES: usize = 96;
+
+/// Iteratively measure whether a symbolic expression fits within a node budget.
+/// Bounding expression size prevents `DUP; <binop>` chains from building
+/// exponential trees that could exhaust memory or the native stack.
+fn sym_size_within(s: &Sym, limit: usize) -> bool {
+    let mut stack = vec![s];
+    let mut count = 0usize;
+    while let Some(node) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return false;
+        }
+        match node {
+            Sym::SelectorValue(a) | Sym::TransientLoad(a) | Sym::Unary { a, .. } => stack.push(a),
+            Sym::StorageLoad { slot, key } => {
+                stack.push(slot);
+                if let Some(k) = key {
+                    stack.push(k);
+                }
+            }
+            Sym::MappingSlot { base, key } => {
+                stack.push(base);
+                stack.push(key);
+            }
+            Sym::Bin { a, b, .. } => {
+                stack.push(a);
+                stack.push(b);
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn bound_sym(s: Sym) -> Sym {
+    if sym_size_within(&s, MAX_SYM_NODES) {
+        s
+    } else {
+        Sym::Unknown
+    }
 }
 
 fn sym_bin(op: &'static str, a: Sym, b: Sym) -> Sym {
@@ -713,11 +932,11 @@ fn sym_bin(op: &'static str, a: Sym, b: Sym) -> Sym {
             _ => {}
         }
     }
-    Sym::Bin {
+    bound_sym(Sym::Bin {
         op,
         a: Box::new(a),
         b: Box::new(b),
-    }
+    })
 }
 
 fn sym_unary(op: &'static str, a: Sym) -> Sym {
@@ -726,7 +945,7 @@ fn sym_unary(op: &'static str, a: Sym) -> Sym {
     {
         return Sym::Const(const_from_u64(u64::from(const_is_zero(x))));
     }
-    Sym::Unary { op, a: Box::new(a) }
+    bound_sym(Sym::Unary { op, a: Box::new(a) })
 }
 
 impl Sym {
@@ -834,6 +1053,9 @@ struct MemRange {
 #[derive(Clone, Debug, Default)]
 struct MemState {
     words: BTreeMap<u64, Sym>,
+    /// Concrete bytes written by MSTORE/MSTORE8 (used for selector bytes that
+    /// may be partially overwritten by adjacent ABI argument stores).
+    bytes: BTreeMap<u64, u8>,
     ranges: Vec<MemRange>,
     any_calldata_payload: bool,
     any_swap_output: bool,
@@ -851,6 +1073,48 @@ impl MemState {
         if self.ranges.len() > 128 {
             self.ranges.remove(0);
         }
+    }
+
+    fn clear_words_overlapping(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.words
+            .retain(|&o, _| !(o < end && start < o.saturating_add(32)));
+    }
+
+    fn clear_bytes_in_range(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.bytes.retain(|&o, _| o < start || o >= end);
+    }
+
+    fn write_const_bytes(&mut self, start: u64, word: &[u8; 32]) {
+        for (i, &byte) in word.iter().enumerate() {
+            self.bytes.insert(start.saturating_add(i as u64), byte);
+        }
+        while self.bytes.len() > 8192 {
+            let Some(first) = self.bytes.keys().next().copied() else {
+                break;
+            };
+            self.bytes.remove(&first);
+        }
+    }
+
+    fn insert_word(&mut self, offset: u64, value: Sym) {
+        self.words.insert(offset, value);
+        while self.words.len() > 4096 {
+            let Some(first) = self.words.keys().next().copied() else {
+                break;
+            };
+            self.words.remove(&first);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.words.clear();
+        self.bytes.clear();
     }
 
     fn range_has(&self, start: u64, end: u64, kind: &MemTaint) -> bool {
@@ -880,11 +1144,11 @@ impl MemState {
     }
 
     fn selector_at(&self, offset: u64) -> Option<[u8; 4]> {
-        let sym = self.words.get(&offset)?;
-        match sym {
-            Sym::Const(w) => Some([w[0], w[1], w[2], w[3]]),
-            _ => None,
-        }
+        let b0 = *self.bytes.get(&offset)?;
+        let b1 = *self.bytes.get(&offset.saturating_add(1))?;
+        let b2 = *self.bytes.get(&offset.saturating_add(2))?;
+        let b3 = *self.bytes.get(&offset.saturating_add(3))?;
+        Some([b0, b1, b2, b3])
     }
 
     fn word_contains_address_in_range(&self, start: u64, end: u64) -> bool {
@@ -892,6 +1156,12 @@ impl MemState {
             .iter()
             .any(|(off, sym)| *off >= start && *off < end && matches!(sym, Sym::Address))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LockGuard {
+    slot: Sym,
+    unlocked: Option<Sym>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -902,8 +1172,8 @@ struct Facts {
     in_swap_lock: bool,
     deadline_checked: bool,
     min_out_checked: bool,
-    reentrancy_locked: bool,
-    lock_guard_slots: Vec<Sym>,
+    active_locks: Vec<Sym>,
+    lock_guard_slots: Vec<LockGuard>,
 }
 
 #[derive(Clone, Debug)]
@@ -1015,8 +1285,22 @@ fn pred_allowlist_key(pred: &Pred) -> Option<Sym> {
         {
             Some((**k).clone())
         }
+        // Direct equality against a hardcoded allowed target address/constant.
+        // Positive equality only: an inverted `target != allowed` guard must not
+        // be credited as an allowlist.
+        Pred::Eq(a, Sym::Const(w)) | Pred::Eq(Sym::Const(w), a)
+            if !const_is_zero(w)
+                && a.contains_calldata()
+                && !matches!(a, Sym::StorageLoad { .. } | Sym::SelectorValue(_)) =>
+        {
+            Some(a.clone())
+        }
         _ => None,
     }
+}
+
+fn role_key_is_caller(k: &Sym) -> bool {
+    k.contains_caller() && !k.contains_origin() && !k.contains_calldata()
 }
 
 fn pred_is_admin_auth(pred: &Pred) -> bool {
@@ -1029,13 +1313,29 @@ fn pred_is_admin_auth(pred: &Pred) -> bool {
                 if other.contains_origin() || other.contains_calldata() {
                     return false;
                 }
-                matches!(other, Sym::StorageLoad { .. } | Sym::Const(_))
-            } else {
-                false
+                if let Sym::StorageLoad { key: Some(k), .. } = other {
+                    if k.contains_origin() || k.contains_calldata() {
+                        return false;
+                    }
+                    return true;
+                }
+                if matches!(other, Sym::StorageLoad { .. } | Sym::Const(_)) {
+                    return true;
+                }
+            }
+            // Role mapping equality: roles[msg.sender] == 1 / != 0.
+            match (a, b) {
+                (Sym::StorageLoad { key: Some(k), .. }, Sym::Const(w))
+                | (Sym::Const(w), Sym::StorageLoad { key: Some(k), .. }) => {
+                    role_key_is_caller(k) && !const_is_zero(w)
+                }
+                _ => false,
             }
         }
-        Pred::NonZero(Sym::StorageLoad { key: Some(k), .. }) => {
-            k.contains_caller() && !k.contains_origin() && !k.contains_calldata()
+        Pred::NonZero(Sym::StorageLoad { key: Some(k), .. }) => role_key_is_caller(k),
+        Pred::Ne(Sym::StorageLoad { key: Some(k), .. }, Sym::Const(w))
+        | Pred::Ne(Sym::Const(w), Sym::StorageLoad { key: Some(k), .. }) => {
+            const_is_zero(w) && role_key_is_caller(k)
         }
         _ => false,
     }
@@ -1066,24 +1366,77 @@ fn pred_selector_blocked(pred: &Pred, sels: &SelectorSet) -> Option<[u8; 4]> {
     }
 }
 
-fn extract_guard_slot(pred: &Pred) -> Option<Sym> {
+/// Recognize only positive "unlocked" guards for a reentrancy lock slot.
+/// Inverted (`!= unlocked`), comparison-only, or cross-slot guards do not count.
+fn extract_lock_guard(pred: &Pred) -> Option<LockGuard> {
+    let zero = Sym::Const([0u8; 32]);
     match pred {
-        Pred::Zero(s @ (Sym::StorageLoad { .. } | Sym::TransientLoad(_)))
-        | Pred::NonZero(s @ (Sym::StorageLoad { .. } | Sym::TransientLoad(_))) => Some(s.clone()),
-        Pred::Eq(a, b)
-        | Pred::Ne(a, b)
-        | Pred::Lt(a, b)
-        | Pred::Le(a, b)
-        | Pred::Gt(a, b)
-        | Pred::Ge(a, b) => {
-            let pick = |s: &Sym| match s {
-                Sym::StorageLoad { slot, key: None } => Some((**slot).clone()),
-                Sym::TransientLoad(slot) => Some((**slot).clone()),
-                _ => None,
+        Pred::Zero(Sym::StorageLoad { slot, key: None }) => Some(LockGuard {
+            slot: (**slot).clone(),
+            unlocked: Some(zero),
+        }),
+        Pred::Zero(Sym::TransientLoad(slot)) => Some(LockGuard {
+            slot: (**slot).clone(),
+            unlocked: Some(zero),
+        }),
+        Pred::Eq(a, b) => {
+            let pair = |s: &Sym, c: &Sym| -> Option<LockGuard> {
+                let (slot, value) = match (s, c) {
+                    (Sym::StorageLoad { slot, key: None }, Sym::Const(w))
+                    | (Sym::Const(w), Sym::StorageLoad { slot, key: None }) => {
+                        ((**slot).clone(), *w)
+                    }
+                    (Sym::TransientLoad(slot), Sym::Const(w))
+                    | (Sym::Const(w), Sym::TransientLoad(slot)) => ((**slot).clone(), *w),
+                    _ => return None,
+                };
+                Some(LockGuard {
+                    slot,
+                    unlocked: Some(Sym::Const(value)),
+                })
             };
-            pick(a).or_else(|| pick(b))
+            pair(a, b).or_else(|| pair(b, a))
         }
         _ => None,
+    }
+}
+
+fn lock_slots_equal(a: &Sym, b: &Sym) -> bool {
+    a == b
+}
+
+fn update_lock_state(facts: &mut Facts, slot: &Sym, value: &Sym) {
+    let Some(guard) = facts
+        .lock_guard_slots
+        .iter()
+        .find(|g| lock_slots_equal(&g.slot, slot))
+        .cloned()
+    else {
+        return;
+    };
+    let matches_unlocked = match &guard.unlocked {
+        Some(unlocked) => unlocked == value,
+        None => sym_is_const_zero(value),
+    };
+    if matches_unlocked {
+        facts.active_locks.retain(|s| !lock_slots_equal(s, slot));
+        return;
+    }
+    if sym_is_const_zero(value) {
+        facts.active_locks.retain(|s| !lock_slots_equal(s, slot));
+        return;
+    }
+    // A lock write must be a concrete nonzero constant different from the
+    // guard's unlocked value; attacker-controlled symbolic writes do not lock.
+    let Sym::Const(w) = value else {
+        return;
+    };
+    if const_is_zero(w) {
+        facts.active_locks.retain(|s| !lock_slots_equal(s, slot));
+        return;
+    }
+    if !facts.active_locks.iter().any(|s| lock_slots_equal(s, slot)) {
+        facts.active_locks.push(slot.clone());
     }
 }
 
@@ -1096,7 +1449,19 @@ fn pred_call_success_id(pred: &Pred) -> Option<u64> {
         {
             Some(*id)
         }
+        Pred::Ne(Sym::CallResult(id), Sym::Const(w))
+        | Pred::Ne(Sym::Const(w), Sym::CallResult(id))
+            if const_is_zero(w) =>
+        {
+            Some(*id)
+        }
         Pred::Gt(Sym::CallResult(id), Sym::Const(w)) if const_is_zero(w) => Some(*id),
+        Pred::Ge(Sym::CallResult(id), Sym::Const(w)) if const_to_u64(w).is_some_and(|v| v <= 1) => {
+            Some(*id)
+        }
+        Pred::Lt(Sym::Const(w), Sym::CallResult(id)) if const_to_u64(w).is_some_and(|v| v <= 1) => {
+            Some(*id)
+        }
         _ => None,
     }
 }
@@ -1322,15 +1687,60 @@ fn apply_predicates(state: &mut PathState, preds: &[Pred], sels: &SelectorSet) {
         if pred_is_swap_context_lock(pred) {
             state.facts.in_swap_lock = true;
         }
-        if let Some(slot) = extract_guard_slot(pred)
-            && !state.facts.lock_guard_slots.contains(&slot)
+        if let Some(guard) = extract_lock_guard(pred)
+            && !state.facts.lock_guard_slots.contains(&guard)
         {
-            state.facts.lock_guard_slots.push(slot);
+            state.facts.lock_guard_slots.push(guard);
         }
         if let Some(id) = pred_call_success_id(pred) {
             state.pending_calls.remove(&id);
         }
     }
+}
+
+fn payload_is_self_pull_transfer_from(
+    state: &PathState,
+    in_off: Option<u64>,
+    in_size: Option<u64>,
+    sels: &SelectorSet,
+) -> bool {
+    let Some(off) = in_off else {
+        return false;
+    };
+    if in_size.is_some_and(|size| size < 36) {
+        return false;
+    }
+    if state.mem.selector_at(off) != Some(sels.transfer_from) {
+        return false;
+    }
+    matches!(
+        state.mem.words.get(&off.saturating_add(4)),
+        Some(from)
+            if from.contains_caller()
+                && !from.contains_origin()
+                && !from.contains_calldata()
+    )
+}
+
+fn token_transfer_to_fixed_recipient(
+    state: &PathState,
+    in_off: Option<u64>,
+    in_size: Option<u64>,
+    sels: &SelectorSet,
+) -> bool {
+    let Some(off) = in_off else {
+        return false;
+    };
+    if in_size.is_some_and(|size| size < 36) {
+        return false;
+    }
+    if state.mem.selector_at(off) != Some(sels.transfer) {
+        return false;
+    }
+    matches!(
+        state.mem.words.get(&off.saturating_add(4)),
+        Some(Sym::Const(w)) if !const_is_zero(w)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1350,22 +1760,30 @@ fn call_event_findings(
     let in_size_u64 = sym_const_u64(in_size);
     let (payload_tainted, balance_transfer) =
         if let (Some(off), Some(size)) = (in_off_u64, in_size_u64) {
+            let range_end = off.saturating_add(size);
             (
                 state
                     .mem
-                    .range_has(off, off.saturating_add(size), &MemTaint::CalldataPayload),
-                state.mem.range_has_balance(off, off.saturating_add(size))
-                    || state
-                        .mem
-                        .range_has_swap_output(off, off.saturating_add(size)),
+                    .range_has(off, range_end, &MemTaint::CalldataPayload)
+                    || state.mem.range_has(off, range_end, &MemTaint::CalldataArg),
+                state.mem.range_has_balance(off, range_end)
+                    || state.mem.range_has_swap_output(off, range_end),
             )
         } else {
             // Symbolic input sizes (e.g. CALLDATASIZE) conservatively inherit the
-            // corresponding memory taint; only strong CALLDATACOPY payload taint
-            // qualifies as an arbitrary calldata call.
+            // corresponding memory taint.
             (
-                state.mem.any_calldata_payload,
-                state.mem.ranges.iter().any(|r| r.kind == MemTaint::Balance),
+                state.mem.any_calldata_payload
+                    || state
+                        .mem
+                        .ranges
+                        .iter()
+                        .any(|r| r.kind == MemTaint::CalldataArg),
+                state
+                    .mem
+                    .ranges
+                    .iter()
+                    .any(|r| matches!(r.kind, MemTaint::Balance | MemTaint::SwapOutput)),
             )
         };
     let target_tainted = target.contains_calldata();
@@ -1387,7 +1805,8 @@ fn call_event_findings(
         let blocked_all = dangerous
             .iter()
             .all(|sel| state.facts.blocked_selectors.contains(sel));
-        if !allowed && !blocked_all {
+        let self_pull = payload_is_self_pull_transfer_from(state, in_off_u64, in_size_u64, sels);
+        if !allowed && !blocked_all && !self_pull {
             findings.insert(Finding {
                 severity: "critical".into(),
                 detector: "ArbitraryCallApprovalDrain".into(),
@@ -1400,10 +1819,13 @@ fn call_event_findings(
     }
 
     // 2. UnguardedSweepOrRefundTheft (High)
+    let fixed_treasury_transfer =
+        token_transfer_to_fixed_recipient(state, in_off_u64, in_size_u64, sels);
     if func.kind == FunctionKind::Sweep
         && transfers_balance
         && !state.facts.admin_auth
         && !state.facts.in_swap_lock
+        && !fixed_treasury_transfer
     {
         findings.insert(Finding {
             severity: "high".into(),
@@ -1421,12 +1843,15 @@ fn call_event_findings(
     }
 
     // 4. UncheckedSwapCallOrEthRefundReentrancy (High): ETH refund must be lock-protected.
+    let to_caller = target.contains_caller() && !target.contains_origin();
     let eth_refund = !sym_is_const_zero(value)
-        && (matches!(target, Sym::Caller) || target.contains_calldata())
-        && (value.contains_balance() || matches!(value, Sym::CallValue | Sym::Unknown));
+        && (to_caller || target.contains_calldata())
+        && (value.contains_balance()
+            || value.contains_calldata()
+            || matches!(value, Sym::CallValue | Sym::Unknown));
     if matches!(func.kind, FunctionKind::Swap | FunctionKind::Sweep)
         && eth_refund
-        && !state.facts.reentrancy_locked
+        && state.facts.active_locks.is_empty()
     {
         findings.insert(Finding {
             severity: "high".into(),
@@ -1540,7 +1965,9 @@ fn execute_step(
             let shift = pop_sym(&mut state.stack);
             let value = pop_sym(&mut state.stack);
             if b == 0x1c && sym_const_u64(&shift) == Some(224) && value.contains_calldata() {
-                state.stack.push(Sym::SelectorValue(Box::new(value)));
+                state
+                    .stack
+                    .push(bound_sym(Sym::SelectorValue(Box::new(value))));
             } else {
                 let op = match b {
                     0x1b => "SHL",
@@ -1555,14 +1982,26 @@ fn execute_step(
             let size = pop_sym(&mut state.stack);
             let mapping = if sym_const_u64(&off) == Some(0)
                 && sym_const_u64(&size) == Some(0x40)
-                && let (Some(key), Some(base)) = (
+                && let (Some(first), Some(second)) = (
                     state.mem.words.get(&0).cloned(),
                     state.mem.words.get(&0x20).cloned(),
                 ) {
-                Some(Sym::MappingSlot {
+                // Solidity: keccak256(key . slot)  -> key at 0, slot at 0x20.
+                // Vyper:    keccak256(slot . key)  -> slot at 0, key at 0x20.
+                let dynamic_first =
+                    first.contains_calldata() || first.contains_caller() || first.contains_origin();
+                let dynamic_second = second.contains_calldata()
+                    || second.contains_caller()
+                    || second.contains_origin();
+                let (key, base) = if !dynamic_first && dynamic_second {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                Some(bound_sym(Sym::MappingSlot {
                     base: Box::new(base),
                     key: Box::new(key),
-                })
+                }))
             } else {
                 None
             };
@@ -1597,12 +2036,14 @@ fn execute_step(
             let size = pop_sym(&mut state.stack);
             match (sym_const_u64(&dest), sym_const_u64(&size)) {
                 (Some(d), Some(sz)) => {
-                    state
-                        .mem
-                        .add_range(d, d.saturating_add(sz), MemTaint::CalldataPayload);
+                    let end = d.saturating_add(sz);
+                    state.mem.clear_words_overlapping(d, end);
+                    state.mem.clear_bytes_in_range(d, end);
+                    state.mem.add_range(d, end, MemTaint::CalldataPayload);
                 }
                 _ => {
                     state.mem.any_calldata_payload = true;
+                    state.mem.invalidate_all();
                 }
             }
         }
@@ -1623,15 +2064,17 @@ fn execute_step(
             let size = pop_sym(&mut state.stack);
             match (sym_const_u64(&dest), sym_const_u64(&size)) {
                 (Some(d), Some(sz)) => {
+                    let end = d.saturating_add(sz);
+                    state.mem.clear_words_overlapping(d, end);
+                    state.mem.clear_bytes_in_range(d, end);
                     if sz >= 32 {
-                        state.mem.words.insert(d, Sym::SwapOutput);
+                        state.mem.insert_word(d, Sym::SwapOutput);
                     }
-                    state
-                        .mem
-                        .add_range(d, d.saturating_add(sz), MemTaint::SwapOutput);
+                    state.mem.add_range(d, end, MemTaint::SwapOutput);
                 }
                 _ => {
                     state.mem.any_swap_output = true;
+                    state.mem.invalidate_all();
                 }
             }
         }
@@ -1650,31 +2093,27 @@ fn execute_step(
             let off = pop_sym(&mut state.stack);
             let val = pop_sym(&mut state.stack);
             if let Some(o) = sym_const_u64(&off) {
-                state.mem.words.insert(o, val.clone());
-                state
-                    .mem
-                    .add_range(o, o.saturating_add(32), MemTaint::CalldataArg);
+                let end = o.saturating_add(32);
+                state.mem.clear_words_overlapping(o, end);
+                state.mem.clear_bytes_in_range(o, end);
+                if let Sym::Const(w) = &val {
+                    state.mem.write_const_bytes(o, w);
+                }
+                state.mem.insert_word(o, val.clone());
+                state.mem.add_range(o, end, MemTaint::CalldataArg);
                 if val.contains_calldata() {
-                    state
-                        .mem
-                        .add_range(o, o.saturating_add(32), MemTaint::CalldataArg);
+                    state.mem.add_range(o, end, MemTaint::CalldataArg);
                 }
                 if val.contains_balance() {
-                    state
-                        .mem
-                        .add_range(o, o.saturating_add(32), MemTaint::Balance);
+                    state.mem.add_range(o, end, MemTaint::Balance);
                 }
                 if matches!(val, Sym::SwapOutput) || val.contains_output() {
-                    state
-                        .mem
-                        .add_range(o, o.saturating_add(32), MemTaint::SwapOutput);
+                    state.mem.add_range(o, end, MemTaint::SwapOutput);
                 }
                 // Only overwrite/add CalldataArg when actual calldata is present.
                 if !val.contains_calldata() {
                     state.mem.ranges.retain(|r| {
-                        !(r.kind == MemTaint::CalldataArg
-                            && r.start < o.saturating_add(32)
-                            && o < r.end)
+                        !(r.kind == MemTaint::CalldataArg && r.start < end && o < r.end)
                     });
                 }
             }
@@ -1683,6 +2122,11 @@ fn execute_step(
             let off = pop_sym(&mut state.stack);
             let val = pop_sym(&mut state.stack);
             if let Some(o) = sym_const_u64(&off) {
+                state.mem.clear_words_overlapping(o, o.saturating_add(1));
+                state.mem.clear_bytes_in_range(o, o.saturating_add(1));
+                if let Sym::Const(w) = &val {
+                    state.mem.bytes.insert(o, w[31]);
+                }
                 if val.contains_calldata() {
                     state
                         .mem
@@ -1701,54 +2145,26 @@ fn execute_step(
                 Sym::MappingSlot { key, .. } => Some(key.clone()),
                 _ => None,
             };
-            state.stack.push(Sym::StorageLoad {
+            state.stack.push(bound_sym(Sym::StorageLoad {
                 slot: Box::new(slot),
                 key,
-            });
+            }));
         }
         0x55 => {
             let slot = pop_sym(&mut state.stack);
             let value = pop_sym(&mut state.stack);
-            let slot_key = match &slot {
-                Sym::StorageLoad { .. } => None,
-                _ => Some(slot.clone()),
-            };
-            if !sym_is_const_zero(&value) {
-                let matches_guard = state.facts.lock_guard_slots.iter().any(|g| {
-                    let guard_slot = match g {
-                        Sym::StorageLoad { slot, .. } => (**slot).clone(),
-                        Sym::TransientLoad(slot) => (**slot).clone(),
-                        other => other.clone(),
-                    };
-                    guard_slot == slot
-                        || slot_key.as_ref().is_some_and(|s| s == &guard_slot)
-                        || matches!((&guard_slot, &slot), (Sym::Const(a), Sym::Const(b)) if a == b)
-                });
-                if matches_guard {
-                    state.facts.reentrancy_locked = true;
-                }
-            }
+            update_lock_state(&mut state.facts, &slot, &value);
         }
         0x5c => {
             let slot = pop_sym(&mut state.stack);
-            state.stack.push(Sym::TransientLoad(Box::new(slot)));
+            state
+                .stack
+                .push(bound_sym(Sym::TransientLoad(Box::new(slot))));
         }
         0x5d => {
             let slot = pop_sym(&mut state.stack);
             let value = pop_sym(&mut state.stack);
-            if !sym_is_const_zero(&value) {
-                let matches_guard = state.facts.lock_guard_slots.iter().any(|g| {
-                    let guard_slot = match g {
-                        Sym::StorageLoad { slot, .. } => (**slot).clone(),
-                        Sym::TransientLoad(slot) => (**slot).clone(),
-                        other => other.clone(),
-                    };
-                    guard_slot == slot
-                });
-                if matches_guard {
-                    state.facts.reentrancy_locked = true;
-                }
-            }
+            update_lock_state(&mut state.facts, &slot, &value);
         }
         0x5e => {
             let dest = pop_sym(&mut state.stack);
@@ -1759,14 +2175,18 @@ fn execute_step(
                 sym_const_u64(&src),
                 sym_const_u64(&size),
             ) {
+                let src_end = s.saturating_add(sz);
+                let dst_end = d.saturating_add(sz);
+                state.mem.clear_words_overlapping(d, dst_end);
+                state.mem.clear_bytes_in_range(d, dst_end);
                 let copied: Vec<MemRange> = state
                     .mem
                     .ranges
                     .iter()
-                    .filter(|r| r.start < s + sz && s < r.end)
+                    .filter(|r| r.start < src_end && s < r.end)
                     .map(|r| MemRange {
-                        start: d + r.start.saturating_sub(s),
-                        end: d + r.end.saturating_sub(s),
+                        start: d.saturating_add(r.start.saturating_sub(s)),
+                        end: d.saturating_add(r.end.saturating_sub(s)),
                         kind: r.kind.clone(),
                     })
                     .collect();
@@ -1774,6 +2194,8 @@ fn execute_step(
                     let kind = range.kind.clone();
                     state.mem.add_range(range.start, range.end, kind);
                 }
+            } else {
+                state.mem.invalidate_all();
             }
         }
         0xf1 => {
@@ -3044,4 +3466,775 @@ fn hardened_router_json_roundtrip_has_no_findings() {
     assert!(parsed.findings.is_empty());
     assert!(parsed.metadata.is_none());
     assert_eq!(parsed.schema, "evm-atlas.stage3.dex-router-security.v1");
+}
+
+// ---------------------------------------------------------------------------
+// Red-team adversarial regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn staticcall_caller_target_quote_has_no_approval_drain() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    emit_staticcall_caller_target(&mut asm, 4);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(findings_for(&report, "ArbitraryCallApprovalDrain").is_empty());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn inverted_allowlist_polarity_flags_arbitrary_call() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_inverted_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert_eq!(findings_for(&report, "ArbitraryCallApprovalDrain").len(), 1);
+}
+
+#[test]
+fn partial_selector_blocklists_missing_any_dangerous_selector_flag() {
+    let sels = SelectorSet::new();
+    let combinations = [
+        [sels.transfer_from, sels.approve], // permit open
+        [sels.transfer_from, sels.permit],  // approve open
+        [sels.approve, sels.permit],        // transferFrom open
+    ];
+    for blocked in combinations {
+        let mut asm = Asm::new();
+        emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+        emit_body(&mut asm, "execute");
+        emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+        emit_deadline_guard(&mut asm, 68, "revert");
+        asm.push_u64(0).op(0x35).push_u64(0xe0).op(0x1c);
+        for bad in blocked {
+            asm.op(0x80).push_selector(bad).op(0x14).jumpi("revert");
+        }
+        asm.op(0x50);
+        emit_arbitrary_call(&mut asm, 4);
+        emit_checked_call_result(&mut asm, "revert");
+        emit_swap_minout_check(&mut asm, 36, "revert", false);
+        asm.push_u64(0).push_u64(0).op(0xf3);
+        emit_revert_sink(&mut asm, "revert");
+        let report = analyze_security(&asm.finish());
+        assert_eq!(
+            findings_for(&report, "ArbitraryCallApprovalDrain").len(),
+            1,
+            "blocked set {blocked:?} must be insufficient"
+        );
+    }
+}
+
+#[test]
+fn vyper_order_allowlist_mapping_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.exact_input_single, "exact")]);
+    emit_body(&mut asm, "exact");
+    emit_storage_reentrancy_lock(&mut asm, 6, 2, 3, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_vyper_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn leading_zero_push15_20_target_allowlist_is_clean() {
+    let sels = SelectorSet::new();
+    let immediates: [&[u8]; 2] = [
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3], // PUSH15 with leading zeros
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44,
+        ], // PUSH20
+    ];
+    for imm in immediates {
+        let mut asm = Asm::new();
+        emit_dispatch(&mut asm, &[(sels.swap_exact_tokens_for_tokens, "swap")]);
+        emit_body(&mut asm, "swap");
+        emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+        emit_deadline_guard(&mut asm, 68, "revert");
+        emit_constant_target_allowlist(&mut asm, 4, imm, "revert");
+        emit_arbitrary_call(&mut asm, 4);
+        emit_checked_call_result(&mut asm, "revert");
+        emit_swap_minout_check(&mut asm, 36, "revert", false);
+        asm.push_u64(0).push_u64(0).op(0xf3);
+        emit_revert_sink(&mut asm, "revert");
+        let report = analyze_security(&asm.finish());
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn transfer_from_caller_self_pull_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_self_pull_or_tainted_transfer_from(&mut asm, &sels, 4, true, 0, 100, 132);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(findings_for(&report, "ArbitraryCallApprovalDrain").is_empty());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn transfer_from_non_caller_mstore_payload_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    // Build the payload with MSTORE (not CALLDATACOPY) and a calldata-chosen `from`.
+    emit_self_pull_or_tainted_transfer_from(&mut asm, &sels, 4, false, 164, 100, 132);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert_eq!(findings_for(&report, "ArbitraryCallApprovalDrain").len(), 1);
+}
+
+#[test]
+fn vyper_role_mapping_sweep_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.sweep_token, "sweep")]);
+    emit_body(&mut asm, "sweep");
+    emit_vyper_role_guard(&mut asm, 3, "revert");
+    emit_balance_of_this_call(&mut asm, &sels);
+    emit_token_transfer_call(&mut asm, &sels, 4, 36, true, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn leading_zero_push15_20_treasury_sweep_is_clean() {
+    let sels = SelectorSet::new();
+    let treasuries: [&[u8]; 2] = [
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa], // PUSH15 with leading zeros
+        &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef,
+        ],
+    ];
+    for imm in treasuries {
+        let mut asm = Asm::new();
+        emit_dispatch(&mut asm, &[(sels.sweep_token, "sweep")]);
+        emit_body(&mut asm, "sweep");
+        emit_sweep_transfer_to_treasury(&mut asm, &sels, 4, imm, "revert");
+        asm.push_u64(0).push_u64(0).op(0xf3);
+        emit_revert_sink(&mut asm, "revert");
+        let report = analyze_security(&asm.finish());
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn in_swap_storage_context_lock_sweep_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.sweep_token, "sweep")]);
+    emit_body(&mut asm, "sweep");
+    emit_in_swap_storage_lock_guard(&mut asm, 9, "revert");
+    emit_balance_of_this_call(&mut asm, &sels);
+    emit_token_transfer_call(&mut asm, &sels, 4, 36, true, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn in_swap_lock_after_sweep_transfer_is_non_dominating() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.sweep_token, "sweep")]);
+    emit_body(&mut asm, "sweep");
+    emit_balance_of_this_call(&mut asm, &sels);
+    emit_token_transfer_call(&mut asm, &sels, 4, 36, true, "revert");
+    emit_in_swap_storage_lock_guard(&mut asm, 9, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert_eq!(
+        findings_for(&report, "UnguardedSweepOrRefundTheft").len(),
+        1
+    );
+}
+
+#[test]
+fn swap_success_style_deadline_iszero_gt_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap_exact_tokens_for_tokens, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_success_iszero_gt(&mut asm, 68, "ok_deadline");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn swap_success_style_deadline_iszero_lt_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_success_iszero_lt(&mut asm, 68, "ok_deadline");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn swap_success_style_minout_iszero_lt_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_minout_success_iszero_lt(&mut asm, 36, "ok_minout");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn swap_success_style_minout_gt_sub_one_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_minout_success_gt_sub_one(&mut asm, 36, "ok_minout");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn deadline_guard_after_swap_call_is_non_dominating() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let hits = findings_for(&report, "SwapMissingMinOutOrDeadline");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].detail.contains("deadline"));
+    assert!(!hits[0].detail.contains("min_out"));
+}
+
+#[test]
+fn post_return_minout_check_is_not_credited() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    // Decoy minOut check after RETURN is unreachable.
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let hits = findings_for(&report, "SwapMissingMinOutOrDeadline");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].detail.contains("min_out"));
+    assert!(!hits[0].detail.contains("deadline"));
+}
+
+#[test]
+fn decoy_dead_block_timestamp_guard_is_not_credited() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    asm.label("dead_decoy").op(0x5b);
+    emit_deadline_success_iszero_gt(&mut asm, 68, "dead_ok");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let hits = findings_for(&report, "SwapMissingMinOutOrDeadline");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].detail.contains("deadline"));
+    assert!(!hits[0].detail.contains("min_out"));
+}
+
+#[test]
+fn inverted_storage_lock_polarity_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    // Inverted: revert when SLOAD(5) == 1, pass when != 1.
+    asm.push_u64(5)
+        .op(0x54)
+        .push_u64(1)
+        .op(0x14)
+        .jumpi("revert");
+    asm.push_u64(2).push_u64(5).op(0x55);
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn mismatched_slot_lock_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    // Valid unlocked guard on slot 5, but lock write goes to slot 6.
+    asm.push_u64(5)
+        .op(0x54)
+        .push_u64(1)
+        .op(0x14)
+        .op(0x15)
+        .jumpi("revert");
+    asm.push_u64(2).push_u64(6).op(0x55);
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn write_only_sstore_decoy_lock_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    // Write a lock value without any unlocked guard.
+    asm.push_u64(2).push_u64(5).op(0x55);
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn same_value_storage_lock_write_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    // Guard SLOAD(5) == 1 then write the same unlocked value 1: no lock acquired.
+    emit_storage_reentrancy_lock(&mut asm, 5, 1, 1, "revert");
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn released_transient_lock_before_refund_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    emit_transient_reentrancy_lock(&mut asm, 5, "revert");
+    // Release before the ETH refund.
+    asm.push_u64(0).push_u64(5).op(0x5d);
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn legacy_zero_one_storage_lock_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    emit_storage_reentrancy_lock(&mut asm, 5, 0, 1, "revert");
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn call_success_ne_zero_guard_is_clean() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.swap, "swap")]);
+    emit_body(&mut asm, "swap");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    emit_allowlist_guard(&mut asm, 4, 7, "revert");
+    emit_arbitrary_call(&mut asm, 4);
+    emit_call_success_ne_zero_guard(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn unchecked_refund_eth_call_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    emit_transient_reentrancy_lock(&mut asm, 5, "revert");
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(0)
+        .op(0x47)
+        .op(0x33)
+        .op(0x5a)
+        .op(0xf1);
+    asm.op(0x50); // POP unchecked success
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let hits: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy"
+                && f.detail.contains("success result")
+        })
+        .collect();
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn masked_caller_eth_refund_without_lock_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(0)
+        .op(0x47)
+        .push_raw(&[0xff; 20])
+        .op(0x33)
+        .op(0x16)
+        .op(0x5a)
+        .op(0xf1);
+    emit_checked_call_result(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
+}
+
+#[test]
+fn const_shift_left_and_right_are_exact() {
+    let mut selector_word = [0u8; 32];
+    selector_word[28..].copy_from_slice(&[0x70, 0xa0, 0x82, 0x31]);
+    let shifted = const_shl(&selector_word, 224);
+    assert_eq!(&shifted[0..4], &selector_word[28..32]);
+    assert!(shifted[4..].iter().all(|&b| b == 0));
+    let value = const_from_u64(0x1234_5678);
+    assert_eq!(const_shr(&const_shl(&value, 32), 32), value);
+    assert_eq!(const_shl(&const_from_u64(u64::MAX), 256), [0u8; 32]);
+    assert_eq!(const_shr(&const_from_u64(u64::MAX), 256), [0u8; 32]);
+}
+
+#[test]
+fn mcopy_with_huge_offsets_does_not_panic() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    let max = 0xffff_ffff_ffff_ffffu64;
+    asm.push_u64(max).push_u64(max).push_u64(max).op(0x5e); // MCOPY
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn deep_symbolic_expression_does_not_blow_up() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    asm.push_u64(0).op(0x35); // CALLDATALOAD(0)
+    for _ in 0..80 {
+        asm.op(0x80).op(0x01); // DUP1 ADD
+    }
+    asm.op(0x50); // POP
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let code = asm.finish();
+    let start = Instant::now();
+    let report = analyze_security(&code);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn adversarial_24kib_symbolic_chain_latency_under_one_second() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    asm.push_u64(0).op(0x35); // CALLDATALOAD(0)
+    for _ in 0..12_400 {
+        asm.op(0x80).op(0x01); // DUP1 ADD
+    }
+    asm.op(0x50).op(0x00);
+    emit_revert_sink(&mut asm, "revert");
+    let code = asm.finish();
+    assert!(code.len() >= 24 * 1024, "code len {}", code.len());
+    let start = Instant::now();
+    let report = analyze_security(&code);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn malformed_cbor_tail_preserves_executable_len() {
+    let sels = SelectorSet::new();
+    let mut code = build_clean_view_quote(&sels);
+    let original_len = code.len();
+    let bogus = [0xff, 0xfe, 0xfd, 0x11, 0x22, 0x33];
+    code.extend_from_slice(&bogus);
+    code.extend_from_slice(&(bogus.len() as u16).to_be_bytes());
+    let report = analyze_security(&code);
+    assert_eq!(report.executable_len, code.len());
+    assert!(report.metadata.is_none());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(original_len < report.executable_len);
+}
+
+#[test]
+fn calldatacopy_overwriting_self_pull_payload_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.execute, "execute")]);
+    emit_body(&mut asm, "execute");
+    emit_transient_reentrancy_lock(&mut asm, 0, "revert");
+    emit_deadline_guard(&mut asm, 68, "revert");
+    // Build a supposedly safe transferFrom(CALLER, ...) payload ...
+    asm.push_selector(sels.transfer_from)
+        .push_u64(0xe0)
+        .op(0x1b)
+        .push_u64(0)
+        .op(0x52);
+    asm.op(0x33).push_u64(4).op(0x52);
+    asm.push_u64(100).op(0x35).push_u64(36).op(0x52);
+    asm.push_u64(132).op(0x35).push_u64(68).op(0x52);
+    // ... then overwrite it with attacker-controlled calldata before the CALL.
+    asm.push_u64(100).push_u64(0).push_u64(0).op(0x37);
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(100)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(4)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xf1);
+    emit_checked_call_result(&mut asm, "revert");
+    emit_swap_minout_check(&mut asm, 36, "revert", false);
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert_eq!(
+        findings_for(&report, "ArbitraryCallApprovalDrain").len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn calldatacopy_overwriting_fixed_treasury_recipient_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.sweep_token, "sweep")]);
+    emit_body(&mut asm, "sweep");
+    emit_balance_of_this_call(&mut asm, &sels);
+    asm.push_selector(sels.transfer)
+        .push_u64(0xe0)
+        .op(0x1b)
+        .push_u64(0)
+        .op(0x52);
+    asm.push_raw(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xde])
+        .push_u64(4)
+        .op(0x52);
+    // Overwrite the recipient with attacker-controlled calldata.
+    asm.push_u64(32).push_u64(0).push_u64(4).op(0x37);
+    asm.push_u64(36).op(0x52); // amount = balanceOf(this)
+    asm.push_u64(0)
+        .push_u64(0)
+        .push_u64(68)
+        .push_u64(0)
+        .push_u64(0)
+        .push_u64(4)
+        .op(0x35)
+        .op(0x5a)
+        .op(0xf1);
+    emit_checked_call_result(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    assert_eq!(
+        findings_for(&report, "UnguardedSweepOrRefundTheft").len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn symbolic_lock_value_write_is_detected() {
+    let sels = SelectorSet::new();
+    let mut asm = Asm::new();
+    emit_dispatch(&mut asm, &[(sels.refund_eth, "refund")]);
+    emit_body(&mut asm, "refund");
+    emit_in_swap_lock_guard(&mut asm, 9, "revert");
+    // Valid unlocked guard on slot 5, but attacker controls the written lock value.
+    asm.push_u64(5)
+        .op(0x54)
+        .push_u64(1)
+        .op(0x14)
+        .op(0x15)
+        .jumpi("revert");
+    asm.push_u64(4).op(0x35).push_u64(5).op(0x55);
+    emit_checked_refund_eth(&mut asm, "revert");
+    asm.push_u64(0).push_u64(0).op(0xf3);
+    emit_revert_sink(&mut asm, "revert");
+    let report = analyze_security(&asm.finish());
+    let cei: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.detector == "UncheckedSwapCallOrEthRefundReentrancy" && f.detail.contains("CEI")
+        })
+        .collect();
+    assert_eq!(cei.len(), 1, "{:?}", report.findings);
 }
