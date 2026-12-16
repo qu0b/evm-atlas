@@ -5,7 +5,7 @@
 //! core `evm-re` library while the Stage-1/2 pass pipeline is still evolving.
 
 use evm_re::cfa::CfaResult;
-use evm_re::cfg::ControlFlowGraph;
+use evm_re::cfg::{ControlFlowGraph, EdgeKind};
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::metadata::strip_metadata;
 use evm_re::selector::analyze_dispatch_and_events;
@@ -176,48 +176,156 @@ const T_TIMESTAMP: u16 = 1 << 1;
 const T_CALLDATA: u16 = 1 << 2;
 const T_SLOAD: u16 = 1 << 3;
 const T_CONST: u16 = 1 << 4;
+const T_ADDRESS: u16 = 1 << 5;
+const T_HASH: u16 = 1 << 6;
+const T_MAP_SLOAD: u16 = 1 << 7;
+
+const GK_CALLER: u16 = 1 << 0;
+const GK_SELF_CALL: u16 = 1 << 1;
+const GK_TIMESTAMP_DELAY: u16 = 1 << 2;
+const GK_READY_NONZERO: u16 = 1 << 3;
+const GK_TRUSTED_REMOTE: u16 = 1 << 4;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Pred {
+    kinds: u16,
+    negated: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Val {
+    taint: u16,
+    pred: Option<Pred>,
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct BlockGuards {
     caller_guard: bool,
-    timestamp_guard: bool,
+    self_call_guard: bool,
+    timestamp_delay_guard: bool,
+    ready_nonzero_guard: bool,
     trusted_remote_guard: bool,
 }
 
-fn caller_pair(a: u16, b: u16) -> bool {
-    ((a & T_CALLER) != 0 && (b & (T_SLOAD | T_CONST)) != 0)
-        || ((b & T_CALLER) != 0 && (a & (T_SLOAD | T_CONST)) != 0)
+fn is_plain_calldata(taint: u16) -> bool {
+    (taint & T_CALLDATA) != 0 && (taint & T_SLOAD) == 0
 }
 
-fn timestamp_pair(a: u16, b: u16) -> bool {
-    let other = T_SLOAD | T_CONST | T_CALLDATA | T_TIMESTAMP;
-    ((a & T_TIMESTAMP) != 0 && (b & other) != 0) || ((b & T_TIMESTAMP) != 0 && (a & other) != 0)
+fn is_plain_const(taint: u16) -> bool {
+    (taint & T_CONST) != 0
+        && (taint & (T_SLOAD | T_CALLDATA | T_CALLER | T_TIMESTAMP | T_ADDRESS)) == 0
 }
 
-fn remote_pair(a: u16, b: u16) -> bool {
-    ((a & T_CALLDATA) != 0 && (b & (T_SLOAD | T_CONST)) != 0)
-        || ((b & T_CALLDATA) != 0 && (a & (T_SLOAD | T_CONST)) != 0)
+fn map_keyed_by_calldata(taint: u16) -> bool {
+    (taint & T_MAP_SLOAD) != 0 && (taint & T_CALLDATA) != 0
 }
 
-/// Simulate operand taint inside one basic block. Guards only count when the block contains a
-/// conditional `JUMPI`, so a comparison result that is merely discarded does not become a guard.
-fn analyze_block_guards(slice: &[Instruction]) -> BlockGuards {
-    let has_jumpi = slice.iter().any(|i| i.opcode.byte == 0x57);
-    let mut stack: Vec<u16> = Vec::new();
+fn ready_sload_pair(a: u16, b: u16) -> bool {
+    let ready_side = |sload: u16, other: u16| {
+        (sload & T_SLOAD) != 0
+            && (sload & (T_CALLER | T_TIMESTAMP)) == 0
+            && (other & T_CONST) != 0
+            && (other & (T_SLOAD | T_CALLER | T_TIMESTAMP)) == 0
+    };
+    ready_side(a, b) || ready_side(b, a)
+}
+
+fn classify_comparison(a: u16, b: u16) -> u16 {
+    let mut kinds = 0u16;
+
+    if ((a & T_CALLER) != 0 && (b & T_ADDRESS) != 0)
+        || ((b & T_CALLER) != 0 && (a & T_ADDRESS) != 0)
+    {
+        kinds |= GK_SELF_CALL;
+    }
+
+    let caller_other = T_SLOAD | T_CONST | T_ADDRESS;
+    if ((a & T_CALLER) != 0 && (b & caller_other) != 0)
+        || ((b & T_CALLER) != 0 && (a & caller_other) != 0)
+    {
+        kinds |= GK_CALLER;
+    }
+
+    if ((a & T_TIMESTAMP) != 0 && (b & T_SLOAD) != 0)
+        || ((b & T_TIMESTAMP) != 0 && (a & T_SLOAD) != 0)
+    {
+        kinds |= GK_TIMESTAMP_DELAY;
+    }
+
+    if ready_sload_pair(a, b) {
+        kinds |= GK_READY_NONZERO;
+    }
+
+    let map_vs_cd = (map_keyed_by_calldata(a) && is_plain_calldata(b))
+        || (map_keyed_by_calldata(b) && is_plain_calldata(a));
+    let cd_vs_const =
+        (is_plain_calldata(a) && is_plain_const(b)) || (is_plain_calldata(b) && is_plain_const(a));
+    if map_vs_cd || cd_vs_const {
+        kinds |= GK_TRUSTED_REMOTE;
+    }
+
+    kinds
+}
+
+fn classify_truthiness(taint: u16) -> u16 {
+    let mut kinds = 0u16;
+    if (taint & T_CALLER) != 0 && (taint & T_SLOAD) != 0 {
+        kinds |= GK_CALLER;
+    }
+    if (taint & T_CALLER) != 0 && (taint & T_ADDRESS) != 0 {
+        kinds |= GK_SELF_CALL;
+    }
+    if (taint & T_SLOAD) != 0 && (taint & (T_CALLER | T_TIMESTAMP)) == 0 {
+        kinds |= GK_READY_NONZERO;
+    }
+    kinds
+}
+
+fn block_leads_to_revert(cfg: &ControlFlowGraph, pc: usize, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(block) = cfg.blocks.get(&pc) else {
+        return false;
+    };
+    if block.ends_with_revert {
+        return true;
+    }
+    if block.edges.len() == 1 {
+        return block_leads_to_revert(cfg, block.edges[0].target_pc, depth - 1);
+    }
+    false
+}
+
+/// Simulate operand taint inside one basic block. A guard only counts when a comparison
+/// predicate (or a truthiness check) actually feeds a `JUMPI` whose polarity rejects the bad
+/// case and whose rejected edge leads to a revert block. Inverted guards
+/// (`EQ(CALLER, endpoint) -> JUMPI(revert)`) and comparisons that are merely discarded or only
+/// used in logs are therefore never certified as protected.
+fn analyze_block_guards(
+    slice: &[Instruction],
+    true_target_reverts: bool,
+    false_target_reverts: bool,
+) -> BlockGuards {
+    let mut stack: Vec<Val> = Vec::new();
     let mut raw = BlockGuards::default();
+    let mut mem_taint: u16 = 0;
 
-    let pop = |stack: &mut Vec<u16>| stack.pop().unwrap_or(0);
+    let pop = |stack: &mut Vec<Val>| stack.pop().unwrap_or_default();
 
     for insn in slice {
         let op_byte = insn.opcode.byte;
         match op_byte {
-            0x5f..=0x7f => stack.push(T_CONST),
+            0x5f..=0x7f => stack.push(Val {
+                taint: T_CONST,
+                pred: None,
+            }),
             0x80..=0x8f => {
                 let depth = (op_byte - 0x80) as usize;
                 let v = if stack.len() > depth {
                     stack[stack.len() - 1 - depth]
                 } else {
-                    0
+                    Val::default()
                 };
                 stack.push(v);
             }
@@ -228,62 +336,173 @@ fn analyze_block_guards(slice: &[Instruction]) -> BlockGuards {
                     stack.swap(top, top - depth);
                 }
             }
-            0x33 => stack.push(T_CALLER),
-            0x42 => stack.push(T_TIMESTAMP),
+            0x30 => stack.push(Val {
+                taint: T_ADDRESS,
+                pred: None,
+            }),
+            0x33 => stack.push(Val {
+                taint: T_CALLER,
+                pred: None,
+            }),
+            0x42 => stack.push(Val {
+                taint: T_TIMESTAMP,
+                pred: None,
+            }),
             0x35 => {
                 let _ = pop(&mut stack);
-                stack.push(T_CALLDATA);
+                stack.push(Val {
+                    taint: T_CALLDATA,
+                    pred: None,
+                });
+            }
+            0x36 => stack.push(Val {
+                taint: T_CONST,
+                pred: None,
+            }),
+            0x52 => {
+                // MSTORE(offset, value): remember what was written to scratch memory so
+                // mapping-key hashing can be recognized in either Solidity or Vyper order.
+                let _offset = pop(&mut stack);
+                let value = pop(&mut stack);
+                mem_taint |= value.taint;
+            }
+            0x51 => {
+                let _offset = pop(&mut stack);
+                stack.push(Val {
+                    taint: mem_taint,
+                    pred: None,
+                });
+            }
+            0x20 => {
+                // KECCAK256(offset, size): a mapping slot hash combines a calldata/caller key
+                // with a constant/storage base slot. Both field orders collapse to the same
+                // taint union, which accepts Solidity (key, slot) and Vyper (slot, key).
+                let _offset = pop(&mut stack);
+                let _size = pop(&mut stack);
+                let key = mem_taint & (T_CALLER | T_CALLDATA | T_ADDRESS);
+                let slot = mem_taint & (T_CONST | T_SLOAD);
+                let taint = if key != 0 && slot != 0 {
+                    (mem_taint & (T_CALLER | T_CALLDATA | T_ADDRESS | T_CONST | T_SLOAD)) | T_HASH
+                } else {
+                    0
+                };
+                stack.push(Val { taint, pred: None });
             }
             0x54 => {
-                let _ = pop(&mut stack);
-                stack.push(T_SLOAD);
+                let key = pop(&mut stack);
+                let mut taint = key.taint | T_SLOAD;
+                if (key.taint & T_HASH) != 0 {
+                    taint |= T_MAP_SLOAD;
+                }
+                stack.push(Val { taint, pred: None });
             }
-            0x01 | 0x02 | 0x03 | 0x16 | 0x17 | 0x1b | 0x1c => {
+            0x01..=0x07 | 0x0a | 0x0b | 0x16..=0x18 | 0x1a..=0x1d => {
                 let a = pop(&mut stack);
                 let b = pop(&mut stack);
-                if op_byte == 0x03 && timestamp_pair(a, b) {
-                    raw.timestamp_guard = true;
-                }
-                stack.push(a | b);
+                stack.push(Val {
+                    taint: a.taint | b.taint,
+                    pred: None,
+                });
             }
-            0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x18 => {
+            0x08 | 0x09 => {
                 let a = pop(&mut stack);
                 let b = pop(&mut stack);
-                if caller_pair(a, b) {
-                    raw.caller_guard = true;
-                }
-                if timestamp_pair(a, b) {
-                    raw.timestamp_guard = true;
-                }
-                if remote_pair(a, b) {
-                    raw.trusted_remote_guard = true;
-                }
-                stack.push(0);
+                let c = pop(&mut stack);
+                stack.push(Val {
+                    taint: a.taint | b.taint | c.taint,
+                    pred: None,
+                });
             }
-            0x15 | 0x19 => {
+            0x10..=0x14 => {
                 let a = pop(&mut stack);
-                stack.push(a);
+                let b = pop(&mut stack);
+                let kinds = classify_comparison(a.taint, b.taint);
+                stack.push(Val {
+                    taint: 0,
+                    pred: if kinds != 0 {
+                        Some(Pred {
+                            kinds,
+                            negated: false,
+                        })
+                    } else {
+                        None
+                    },
+                });
+            }
+            0x15 => {
+                let value = pop(&mut stack);
+                let pred = match value.pred {
+                    Some(mut pred) => {
+                        pred.negated = !pred.negated;
+                        Some(pred)
+                    }
+                    None => {
+                        let kinds = classify_truthiness(value.taint);
+                        if kinds != 0 {
+                            Some(Pred {
+                                kinds,
+                                negated: true,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+                stack.push(Val {
+                    taint: value.taint,
+                    pred,
+                });
+            }
+            0x19 => {
+                let value = pop(&mut stack);
+                stack.push(Val {
+                    taint: value.taint,
+                    pred: None,
+                });
             }
             0x50 => {
                 let _ = pop(&mut stack);
             }
             0x57 => {
-                let _ = pop(&mut stack);
-                let _ = pop(&mut stack);
+                let _dest = pop(&mut stack);
+                let cond = pop(&mut stack);
+                if let Some(pred) = cond.pred {
+                    let protected = if true_target_reverts && !false_target_reverts {
+                        pred.negated
+                    } else if false_target_reverts && !true_target_reverts {
+                        !pred.negated
+                    } else {
+                        false
+                    };
+                    if protected {
+                        if (pred.kinds & GK_CALLER) != 0 {
+                            raw.caller_guard = true;
+                        }
+                        if (pred.kinds & GK_SELF_CALL) != 0 {
+                            raw.self_call_guard = true;
+                        }
+                        if (pred.kinds & GK_TIMESTAMP_DELAY) != 0 {
+                            raw.timestamp_delay_guard = true;
+                        }
+                        if (pred.kinds & GK_READY_NONZERO) != 0 {
+                            raw.ready_nonzero_guard = true;
+                        }
+                        if (pred.kinds & GK_TRUSTED_REMOTE) != 0 {
+                            raw.trusted_remote_guard = true;
+                        }
+                    }
+                }
             }
             _ => {
                 for _ in 0..insn.opcode.inputs {
                     let _ = pop(&mut stack);
                 }
                 let new_len = stack.len() + insn.opcode.outputs as usize;
-                stack.resize(new_len, 0);
+                stack.resize(new_len, Val::default());
             }
         }
     }
 
-    if !has_jumpi {
-        return BlockGuards::default();
-    }
     raw
 }
 
@@ -295,7 +514,9 @@ struct FunctionFacts {
     has_call: bool,
     has_delegatecall: bool,
     caller_guard: bool,
-    timestamp_guard: bool,
+    self_call_guard: bool,
+    timestamp_delay_guard: bool,
+    ready_nonzero_guard: bool,
     trusted_remote_guard: bool,
 }
 
@@ -348,9 +569,23 @@ fn inspect_function(
             }
         }
 
-        let guards = analyze_block_guards(slice);
+        let true_target_reverts = blk
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+            .map(|e| block_leads_to_revert(cfg, e.target_pc, 4))
+            .unwrap_or(false);
+        let false_target_reverts = blk
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
+            .map(|e| block_leads_to_revert(cfg, e.target_pc, 4))
+            .unwrap_or(false);
+        let guards = analyze_block_guards(slice, true_target_reverts, false_target_reverts);
         facts.caller_guard |= guards.caller_guard;
-        facts.timestamp_guard |= guards.timestamp_guard;
+        facts.self_call_guard |= guards.self_call_guard;
+        facts.timestamp_delay_guard |= guards.timestamp_delay_guard;
+        facts.ready_nonzero_guard |= guards.ready_nonzero_guard;
         facts.trusted_remote_guard |= guards.trusted_remote_guard;
     }
 
@@ -416,12 +651,12 @@ fn analyze_safe(
 
     if let Some(&entry_pc) = functions.get(&SAFE_ENABLE_MODULE) {
         let facts = inspect_function(insns, cfg, entry_pc);
-        if !facts.caller_guard {
+        if !facts.self_call_guard {
             report.add_finding(
-                "UnprotectedModuleManagement",
+                "UnprotectedEnableModule",
                 Severity::High,
                 "enableModule",
-                "enableModule lacks a CALLER owner/guard check",
+                "enableModule lacks the required authorized self-call guard (CALLER == ADDRESS)",
             );
         }
     }
@@ -440,7 +675,17 @@ fn analyze_governance(
     ] {
         if let Some(&entry_pc) = functions.get(&selector) {
             let facts = inspect_function(insns, cfg, entry_pc);
-            if !facts.caller_guard {
+            let has_auth_guard = facts.caller_guard || facts.self_call_guard;
+            if selector == TIMELOCK_UPDATE_DELAY {
+                if !has_auth_guard {
+                    report.add_finding(
+                        "UnprotectedUpdateDelay",
+                        Severity::High,
+                        "updateDelay",
+                        "updateDelay lacks an authorized self-call (CALLER == ADDRESS) or role guard",
+                    );
+                }
+            } else if !has_auth_guard {
                 report.add_finding(
                     "MissingRoleGuard",
                     Severity::High,
@@ -448,12 +693,13 @@ fn analyze_governance(
                     format!("{name} lacks a CALLER role/proposer/executor guard"),
                 );
             }
-            if selector == TIMELOCK_EXECUTE && facts.has_call && !facts.timestamp_guard {
+            let delay_ok = facts.timestamp_delay_guard && facts.ready_nonzero_guard;
+            if selector == TIMELOCK_EXECUTE && facts.has_call && !delay_ok {
                 report.add_finding(
                     "MissingTimelockDelay",
                     Severity::Critical,
                     "execute",
-                    "timelock execute performs CALL without a TIMESTAMP delay check",
+                    "timelock execute performs CALL without both a TIMESTAMP-vs-queued-slot delay guard and a non-zero ready timestamp guard",
                 );
             }
         }
@@ -684,11 +930,10 @@ fn emit_ecrecover_call(asm: &mut Asm) {
     asm.op(0x50);
 }
 
-/// `require(modules[msg.sender] / owners[msg.sender])` style mapping guard:
-/// CALLER -> keccak256(CALLER, slot) -> SLOAD -> EQ -> JUMPI fail.
+/// `require(modules[msg.sender] != 0)` style mapping guard:
+/// SLOAD(keccak256(CALLER, slot)) -> ISZERO -> JUMPI fail.
 fn emit_caller_mapping_guard(asm: &mut Asm, slot: u8, fail_label: &str) {
     asm.op(0x33); // CALLER
-    asm.op(0x80); // DUP1
     asm.push0();
     asm.op(0x52); // MSTORE(0, caller)
     asm.push1(slot);
@@ -697,13 +942,31 @@ fn emit_caller_mapping_guard(asm: &mut Asm, slot: u8, fail_label: &str) {
     asm.push1(0x40);
     asm.push0();
     asm.op(0x20); // KECCAK256(0, 0x40)
-    asm.op(0x54); // SLOAD
-    asm.op(0x14); // EQ
+    asm.op(0x54); // SLOAD enabled/role
+    asm.op(0x15); // ISZERO
     asm.jumpi(fail_label);
 }
 
+/// Gnosis Safe `authorized` modifier: `require(CALLER == ADDRESS)`.
+fn emit_self_call_guard(asm: &mut Asm, fail_label: &str) {
+    asm.op(0x33); // CALLER
+    asm.op(0x30); // ADDRESS
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi(fail_label);
+}
+
+/// Inverted endpoint guard: `EQ(CALLER, endpoint) -> JUMPI(revert)` (no ISZERO).
+fn emit_inverted_caller_guard(asm: &mut Asm, endpoint: u8, fail_label: &str) {
+    asm.op(0x33); // CALLER
+    asm.push1(endpoint);
+    asm.op(0x14); // EQ: true when caller IS the endpoint
+    asm.jumpi(fail_label); // ...but this jumps to revert on true (inverted)
+}
+
 /// Trusted-remote guard: compare storage mapping keyed by a calldata chain-id word against
-/// another calldata sender word: `EQ(SLOAD(mapping[cd]), cd2)` -> JUMPI fail.
+/// another calldata sender word: `require(SLOAD(mapping[cd]) == cd2)` with Solidity mapping
+/// layout `keccak256(key, slot)`.
 fn emit_trusted_remote_guard(
     asm: &mut Asm,
     source_chain_offset: u8,
@@ -712,12 +975,12 @@ fn emit_trusted_remote_guard(
     fail_label: &str,
 ) {
     asm.push1(source_chain_offset);
-    asm.op(0x35); // CALLDATALOAD
+    asm.op(0x35); // CALLDATALOAD key
     asm.push0();
     asm.op(0x52); // MSTORE(0, chainId)
     asm.push1(map_slot);
     asm.push1(0x20);
-    asm.op(0x52); // MSTORE(0x20, map_slot)
+    asm.op(0x52); // MSTORE(0x20, map_slot) -- Solidity key||slot order
     asm.push1(0x40);
     asm.push0();
     asm.op(0x20); // KECCAK256
@@ -725,17 +988,76 @@ fn emit_trusted_remote_guard(
     asm.push1(sender_offset);
     asm.op(0x35); // CALLDATALOAD sender
     asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
     asm.jumpi(fail_label);
 }
 
-/// Timelock delay guard: `require(block.timestamp > queuedAt + delay)`.
+/// Vyper HashMap layout trusted-remote guard: `keccak256(slot, key)`.
+fn emit_vyper_trusted_remote_guard(
+    asm: &mut Asm,
+    source_chain_offset: u8,
+    sender_offset: u8,
+    map_slot: u8,
+    fail_label: &str,
+) {
+    asm.push1(map_slot);
+    asm.push0();
+    asm.op(0x52); // MSTORE(0, map_slot) -- Vyper slot||key order
+    asm.push1(source_chain_offset);
+    asm.op(0x35); // CALLDATALOAD key
+    asm.push1(0x20);
+    asm.op(0x52); // MSTORE(0x20, chainId)
+    asm.push1(0x40);
+    asm.push0();
+    asm.op(0x20); // KECCAK256
+    asm.op(0x54); // SLOAD trusted remote
+    asm.push1(sender_offset);
+    asm.op(0x35); // CALLDATALOAD sender
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi(fail_label);
+}
+
+/// Unrelated plain storage SLOAD compared to calldata: not a trusted-remote mapping lookup.
+fn emit_unrelated_sload_guard(asm: &mut Asm, slot: u8, sender_offset: u8, fail_label: &str) {
+    asm.push1(slot);
+    asm.op(0x54); // SLOAD unrelated slot
+    asm.push1(sender_offset);
+    asm.op(0x35); // CALLDATALOAD
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.jumpi(fail_label);
+}
+
+/// Timelock execute guard: requires BOTH a non-zero queued timestamp (`ready > 1`) and the
+/// actual timelock delay (`block.timestamp > ready + delay`), each with ISZERO -> JUMPI revert.
 fn emit_timestamp_guard(asm: &mut Asm, slot: u8, fail_label: &str) {
+    asm.push1(slot);
+    asm.op(0x54); // SLOAD queued timestamp
+    asm.push1(0x01);
+    asm.op(0x11); // GT: ready > 1 (rejects unscheduled/zero slot)
+    asm.op(0x15); // ISZERO
+    asm.jumpi(fail_label);
+
     asm.push1(slot);
     asm.op(0x54); // SLOAD queued timestamp
     asm.push1(0x01);
     asm.op(0x01); // ADD delay
     asm.op(0x42); // TIMESTAMP
-    asm.op(0x11); // GT
+    asm.op(0x11); // GT: timestamp > ready + delay
+    asm.op(0x15); // ISZERO
+    asm.jumpi(fail_label);
+}
+
+/// Delay-only guard (missing the non-zero ready timestamp check).
+fn emit_delay_only_guard(asm: &mut Asm, slot: u8, fail_label: &str) {
+    asm.push1(slot);
+    asm.op(0x54);
+    asm.push1(0x01);
+    asm.op(0x01);
+    asm.op(0x42);
+    asm.op(0x11);
+    asm.op(0x15);
     asm.jumpi(fail_label);
 }
 
@@ -765,6 +1087,7 @@ fn safe_contract(module_guard: bool, enable_guard: bool, threshold_ok: bool) -> 
             asm.push1(0x00);
             asm.op(0x35); // CALLDATALOAD signatures word
             asm.op(0x10); // LT comparison
+            asm.op(0x15); // ISZERO
             asm.jumpi("fx_exec_fail");
             emit_call(asm);
             emit_delegatecall(asm);
@@ -787,7 +1110,7 @@ fn safe_contract(module_guard: bool, enable_guard: bool, threshold_ok: bool) -> 
 
         asm.label("fx_enable");
         if enable_guard {
-            emit_caller_mapping_guard(asm, 0x00, "fx_enable_fail");
+            emit_self_call_guard(asm, "fx_enable_fail");
         }
         asm.op(0x00);
         emit_fail_block(asm, "fx_enable_fail");
@@ -868,8 +1191,11 @@ fn governor_contract() -> Vec<u8> {
 #[derive(Clone, Copy)]
 enum BridgeGuardMode {
     Full,
+    VyperTrustedRemote,
     MissingEndpoint,
     MissingTrustedRemote,
+    InvertedEndpoint,
+    UnrelatedSload,
 }
 
 fn bridge_contract(selector: u32, mode: BridgeGuardMode) -> Vec<u8> {
@@ -881,11 +1207,23 @@ fn bridge_contract(selector: u32, mode: BridgeGuardMode) -> Vec<u8> {
                 emit_caller_mapping_guard(asm, 0x00, "receiver_fail");
                 emit_trusted_remote_guard(asm, 0x04, 0x24, 0x01, "receiver_fail");
             }
+            BridgeGuardMode::VyperTrustedRemote => {
+                emit_caller_mapping_guard(asm, 0x00, "receiver_fail");
+                emit_vyper_trusted_remote_guard(asm, 0x04, 0x24, 0x01, "receiver_fail");
+            }
             BridgeGuardMode::MissingEndpoint => {
                 emit_trusted_remote_guard(asm, 0x04, 0x24, 0x01, "receiver_fail");
             }
             BridgeGuardMode::MissingTrustedRemote => {
                 emit_caller_mapping_guard(asm, 0x00, "receiver_fail");
+            }
+            BridgeGuardMode::InvertedEndpoint => {
+                emit_inverted_caller_guard(asm, 0x11, "receiver_fail");
+                emit_trusted_remote_guard(asm, 0x04, 0x24, 0x01, "receiver_fail");
+            }
+            BridgeGuardMode::UnrelatedSload => {
+                emit_caller_mapping_guard(asm, 0x00, "receiver_fail");
+                emit_unrelated_sload_guard(asm, 0x09, 0x04, "receiver_fail");
             }
         }
         emit_call(asm);
@@ -1042,7 +1380,7 @@ fn gnosis_safe_missing_threshold_and_delegatecall() {
 #[test]
 fn gnosis_safe_unprotected_module_management_flagged() {
     let report = analyze_bridge_governance(&safe_contract(true, false, true));
-    let management = find_code(&report, "UnprotectedModuleManagement");
+    let management = find_code(&report, "UnprotectedEnableModule");
     assert_eq!(management.len(), 1);
     assert_eq!(management[0].severity, Severity::High);
     assert_eq!(management[0].function, "enableModule");
@@ -1077,15 +1415,16 @@ fn timelock_missing_delay_is_critical() {
 fn timelock_missing_role_guards_are_high() {
     let report = analyze_bridge_governance(&timelock_contract(false, true));
     let missing_roles = find_code(&report, "MissingRoleGuard");
-    assert_eq!(missing_roles.len(), 3);
+    assert_eq!(missing_roles.len(), 2);
     for finding in &missing_roles {
         assert_eq!(finding.severity, Severity::High);
     }
     let functions: BTreeSet<&str> = missing_roles.iter().map(|f| f.function.as_str()).collect();
-    assert_eq!(
-        functions,
-        BTreeSet::from(["execute", "schedule", "updateDelay"])
-    );
+    assert_eq!(functions, BTreeSet::from(["execute", "schedule"]));
+    let update_delay = find_code(&report, "UnprotectedUpdateDelay");
+    assert_eq!(update_delay.len(), 1);
+    assert_eq!(update_delay[0].severity, Severity::High);
+    assert_eq!(update_delay[0].function, "updateDelay");
     assert!(find_code(&report, "MissingTimelockDelay").is_empty());
 }
 
@@ -1292,4 +1631,200 @@ fn json_report_is_deterministic_and_severity_sorted() {
     assert!(json_one.contains("\"GnosisSafeMultisig\""));
     assert!(json_one.contains("\"UnprotectedModuleExecution\""));
     assert!(json_one.contains("\"MissingThresholdSignatureCheck\""));
+}
+
+#[test]
+fn verified_selector_hashes_match_canonical_constants() {
+    assert_eq!(SAFE_EXEC_TRANSACTION, 0x6a76_1202);
+    assert_eq!(SAFE_GET_THRESHOLD, 0xe752_35b8);
+    assert_eq!(SAFE_IS_OWNER, 0x2f54_bf6e);
+    assert_eq!(SAFE_NONCE, 0xaffe_d0e0);
+    assert_eq!(SAFE_ENABLE_MODULE, 0x610b_5925);
+    assert_eq!(SAFE_EXEC_TRANSACTION_FROM_MODULE, 0x4687_21a7);
+    assert_eq!(TIMELOCK_SCHEDULE, 0x01d5_062a);
+    assert_eq!(TIMELOCK_EXECUTE, 0x1340_08d3);
+    assert_eq!(TIMELOCK_GET_MIN_DELAY, 0xf27a_0c92);
+    assert_eq!(TIMELOCK_UPDATE_DELAY, 0x64d6_2353);
+    assert_eq!(LZ_V1_LZ_RECEIVE, 0x001d_3567);
+    assert_eq!(LZ_V2_LZ_RECEIVE, 0x1313_7d65);
+    assert_eq!(CCIP_RECEIVE, 0x8557_2ffb);
+    assert_eq!(WORMHOLE_RECEIVE, 0x529d_ca32);
+    assert_eq!(HYPERLANE_HANDLE, 0x56d5_d475);
+}
+
+#[test]
+fn inverted_endpoint_guard_is_not_certified_as_protected() {
+    for &(selector, name) in BRIDGE_RECEIVERS {
+        let report = analyze_bridge_governance(&bridge_contract(
+            selector,
+            BridgeGuardMode::InvertedEndpoint,
+        ));
+        assert_eq!(report.protocol, ProtocolKind::CrossChainBridgeReceiver);
+        let unprotected = find_code(&report, "UnprotectedBridgeReceiver");
+        assert_eq!(unprotected.len(), 1, "{name}");
+        assert_eq!(unprotected[0].severity, Severity::Critical, "{name}");
+        assert!(
+            find_code(&report, "MissingTrustedRemoteCheck").is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn safe_enable_module_mapping_guard_is_not_a_self_call() {
+    let entries = [
+        (SAFE_ENABLE_MODULE, "fx_enable"),
+        (SAFE_GET_THRESHOLD, "fx_threshold"),
+    ];
+    let code = build_contract(&entries, |asm| {
+        asm.label("fx_enable");
+        emit_caller_mapping_guard(asm, 0x00, "fx_enable_fail");
+        asm.op(0x00);
+        emit_fail_block(asm, "fx_enable_fail");
+        asm.label("fx_threshold");
+        asm.push0();
+        asm.op(0x54);
+        asm.op(0x00);
+    });
+    let report = analyze_bridge_governance(&code);
+    assert_eq!(report.protocol, ProtocolKind::GnosisSafeMultisig);
+    let findings = find_code(&report, "UnprotectedEnableModule");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].severity, Severity::High);
+    assert_eq!(findings[0].function, "enableModule");
+}
+
+#[test]
+fn timelock_update_delay_requires_self_call_or_role_guard() {
+    let report = analyze_bridge_governance(&timelock_contract(false, true));
+    let findings = find_code(&report, "UnprotectedUpdateDelay");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].severity, Severity::High);
+    assert_eq!(findings[0].function, "updateDelay");
+
+    let entries = [
+        (TIMELOCK_UPDATE_DELAY, "tl_update"),
+        (TIMELOCK_GET_MIN_DELAY, "tl_get"),
+    ];
+    let code = build_contract(&entries, |asm| {
+        asm.label("tl_update");
+        emit_self_call_guard(asm, "tl_update_fail");
+        asm.op(0x00);
+        emit_fail_block(asm, "tl_update_fail");
+        asm.label("tl_get");
+        asm.push1(0x02);
+        asm.op(0x54);
+        asm.op(0x00);
+    });
+    let report = analyze_bridge_governance(&code);
+    assert_eq!(report.protocol, ProtocolKind::GovernanceTimelock);
+    assert!(find_code(&report, "UnprotectedUpdateDelay").is_empty());
+    assert!(find_code(&report, "MissingRoleGuard").is_empty());
+}
+
+#[test]
+fn timelock_execute_timestamp_only_in_event_still_missing_delay() {
+    let entries = [
+        (TIMELOCK_EXECUTE, "tl_execute"),
+        (TIMELOCK_GET_MIN_DELAY, "tl_get"),
+    ];
+    let code = build_contract(&entries, |asm| {
+        asm.label("tl_execute");
+        emit_caller_mapping_guard(asm, 0x01, "tl_execute_fail");
+        // TIMESTAMP compared then discarded, then used in a LOG1 event, then an unrelated
+        // conditional revert branch. None of this is a timelock delay guard.
+        asm.op(0x42);
+        asm.push1(0x01);
+        asm.op(0x14);
+        asm.op(0x50);
+        asm.op(0x42);
+        asm.push0();
+        asm.push0();
+        asm.op(0xa1);
+        asm.op(0x34);
+        asm.op(0x15);
+        asm.jumpi("tl_execute_fail");
+        emit_call(asm);
+        asm.op(0x00);
+        emit_fail_block(asm, "tl_execute_fail");
+        asm.label("tl_get");
+        asm.push1(0x02);
+        asm.op(0x54);
+        asm.op(0x00);
+    });
+    let report = analyze_bridge_governance(&code);
+    assert_eq!(report.protocol, ProtocolKind::GovernanceTimelock);
+    assert!(find_code(&report, "MissingRoleGuard").is_empty());
+    let missing = find_code(&report, "MissingTimelockDelay");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].severity, Severity::Critical);
+}
+
+#[test]
+fn timelock_execute_delay_without_ready_nonzero_guard_is_flagged() {
+    let entries = [
+        (TIMELOCK_EXECUTE, "tl_execute"),
+        (TIMELOCK_GET_MIN_DELAY, "tl_get"),
+    ];
+    let code = build_contract(&entries, |asm| {
+        asm.label("tl_execute");
+        emit_caller_mapping_guard(asm, 0x01, "tl_execute_fail");
+        emit_delay_only_guard(asm, 0x02, "tl_execute_fail");
+        emit_call(asm);
+        asm.op(0x00);
+        emit_fail_block(asm, "tl_execute_fail");
+        asm.label("tl_get");
+        asm.push1(0x02);
+        asm.op(0x54);
+        asm.op(0x00);
+    });
+    let report = analyze_bridge_governance(&code);
+    let missing = find_code(&report, "MissingTimelockDelay");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].severity, Severity::Critical);
+}
+
+#[test]
+fn bridge_receiver_unrelated_sload_still_missing_trusted_remote() {
+    for &(selector, name) in BRIDGE_RECEIVERS {
+        let report =
+            analyze_bridge_governance(&bridge_contract(selector, BridgeGuardMode::UnrelatedSload));
+        assert_eq!(report.protocol, ProtocolKind::CrossChainBridgeReceiver);
+        let missing = find_code(&report, "MissingTrustedRemoteCheck");
+        assert_eq!(missing.len(), 1, "{name}");
+        assert_eq!(missing[0].severity, Severity::High, "{name}");
+        assert!(
+            find_code(&report, "UnprotectedBridgeReceiver").is_empty(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bridge_vyper_trusted_remote_mapping_is_supported() {
+    for selector in [
+        LZ_V1_LZ_RECEIVE,
+        LZ_V2_LZ_RECEIVE,
+        CCIP_RECEIVE,
+        WORMHOLE_RECEIVE,
+        HYPERLANE_HANDLE,
+    ] {
+        let report = analyze_bridge_governance(&bridge_contract(
+            selector,
+            BridgeGuardMode::VyperTrustedRemote,
+        ));
+        assert_eq!(report.protocol, ProtocolKind::CrossChainBridgeReceiver);
+        assert_eq!(report.findings, Vec::new(), "0x{selector:08x}");
+    }
+}
+
+#[test]
+fn layerzero_v2_and_hyperlane_trusted_remote_both_mapping_orders() {
+    for selector in [LZ_V2_LZ_RECEIVE, HYPERLANE_HANDLE] {
+        for mode in [BridgeGuardMode::Full, BridgeGuardMode::VyperTrustedRemote] {
+            let report = analyze_bridge_governance(&bridge_contract(selector, mode));
+            assert_eq!(report.protocol, ProtocolKind::CrossChainBridgeReceiver);
+            assert_eq!(report.findings, Vec::new(), "0x{selector:08x}");
+        }
+    }
 }
