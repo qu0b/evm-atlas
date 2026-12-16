@@ -525,26 +525,23 @@ fn expr_contains_origin(expr: &Expr) -> bool {
     }
 }
 
-fn expr_contains_calldata_selector(expr: &Expr) -> bool {
+fn expr_contains_sload(expr: &Expr) -> bool {
     match expr {
-        Expr::CallDataSelector => true,
+        Expr::SLoad(_) => true,
         Expr::Caller
         | Expr::Origin
         | Expr::Address
         | Expr::CallValue
         | Expr::CallDataSize
+        | Expr::CallDataSelector
         | Expr::Const(_)
         | Expr::CallResult(_)
         | Expr::Unknown(_) => false,
-        Expr::CallDataLoad(a) | Expr::SLoad(a) | Expr::IsZero(a) | Expr::Not(a) => {
-            expr_contains_calldata_selector(a)
-        }
+        Expr::CallDataLoad(a) | Expr::IsZero(a) | Expr::Not(a) => expr_contains_sload(a),
         Expr::MappingSlot { base, key, .. } => {
-            expr_contains_calldata_selector(base) || expr_contains_calldata_selector(key)
+            expr_contains_sload(base) || expr_contains_sload(key)
         }
-        Expr::Keccak { offset, size } => {
-            expr_contains_calldata_selector(offset) || expr_contains_calldata_selector(size)
-        }
+        Expr::Keccak { offset, size } => expr_contains_sload(offset) || expr_contains_sload(size),
         Expr::Eq(a, b)
         | Expr::And(a, b)
         | Expr::Or(a, b)
@@ -555,9 +552,7 @@ fn expr_contains_calldata_selector(expr: &Expr) -> bool {
         | Expr::Shl(a, b)
         | Expr::Add(a, b)
         | Expr::Sub(a, b)
-        | Expr::BinOp(_, a, b) => {
-            expr_contains_calldata_selector(a) || expr_contains_calldata_selector(b)
-        }
+        | Expr::BinOp(_, a, b) => expr_contains_sload(a) || expr_contains_sload(b),
     }
 }
 
@@ -591,6 +586,10 @@ fn is_any_sload(expr: &Expr) -> bool {
     matches!(expr, Expr::SLoad(_))
 }
 
+fn is_validator_guard_sload(expr: &Expr) -> bool {
+    is_any_sload(expr) && !is_executor_sload(expr) && !is_handler_sload(expr)
+}
+
 fn is_executor_sload(expr: &Expr) -> bool {
     let Expr::SLoad(inner) = expr else {
         return false;
@@ -598,7 +597,8 @@ fn is_executor_sload(expr: &Expr) -> bool {
     let Some(chain) = mapping_chain(inner) else {
         return false;
     };
-    if !expr_contains_caller(chain.key) || expr_contains_origin(chain.key) {
+    // The executor registry key must be exactly msg.sender (both Solidity and Vyper layouts).
+    if !matches!(chain.key, Expr::Caller) {
         return false;
     }
     // Nested module-type-keyed mappings must use type 2 (executor), not type 1/3/4.
@@ -623,7 +623,7 @@ fn is_handler_sload(expr: &Expr) -> bool {
     if expr_contains_caller(chain.key) || expr_contains_origin(chain.key) {
         return false;
     }
-    let key_ok = expr_contains_calldata_selector(chain.key)
+    let key_ok = matches!(chain.key, Expr::CallDataSelector)
         || const_of(chain.key).is_some_and(|v| !v.is_zero());
     if !key_ok {
         return false;
@@ -675,6 +675,12 @@ fn expr_implies_pred(expr: &Expr, truth: bool, pred: Pred) -> bool {
         (Expr::Or(a, b), true) => {
             return expr_implies_pred(a, true, pred) && expr_implies_pred(b, true, pred);
         }
+        (Expr::And(a, b), false) => {
+            return expr_implies_pred(a, false, pred) && expr_implies_pred(b, false, pred);
+        }
+        (Expr::Or(a, b), false) => {
+            return expr_implies_pred(a, false, pred) || expr_implies_pred(b, false, pred);
+        }
         _ => {}
     }
 
@@ -720,37 +726,59 @@ fn expr_implies_pred(expr: &Expr, truth: bool, pred: Pred) -> bool {
                     (is_guard(a) && is_nonzero_const(b)) || (is_guard(b) && is_nonzero_const(a))
                 }
                 (true, e) if is_guard(e) => true,
-                (true, Expr::Gt(a, b)) => {
-                    (is_guard(a) && is_zero_expr(b)) || (is_guard(b) && const_u64(a) == Some(0))
-                }
-                (true, Expr::Lt(a, b)) => {
-                    (const_u64(a) == Some(0) && is_guard(b))
-                        || (const_u64(b) == Some(0) && is_guard(a))
-                }
+                // guard > k or k < guard (with k a constant) implies guard != 0.
+                (true, Expr::Gt(a, b)) => is_guard(a) && const_of(b).is_some(),
+                (true, Expr::Lt(a, b)) => const_of(a).is_some() && is_guard(b),
+                // !(guard < k) with k >= 1, or !(k > guard) with k >= 1 => guard >= k != 0.
+                (false, Expr::Lt(a, b)) => is_guard(a) && const_u64(b).is_some_and(|k| k >= 1),
+                (false, Expr::Gt(a, b)) => const_u64(a).is_some_and(|k| k >= 1) && is_guard(b),
                 (false, Expr::Eq(a, b)) => {
                     (is_guard(a) && is_zero_expr(b)) || (is_guard(b) && is_zero_expr(a))
                 }
                 _ => false,
             }
         }
-        Pred::RemainingValidator => match (truth, expr) {
-            (true, Expr::Eq(a, b)) => {
-                (is_any_sload(a) && is_nonzero_const(b)) || (is_any_sload(b) && is_nonzero_const(a))
+        Pred::RemainingValidator => {
+            // Orient (storage-slot side, compared constant): true if the first item is the
+            // SLOAD and false if the constant is on the left.
+            let const_pair = |a: &Expr, b: &Expr| -> Option<(bool, u64)> {
+                if is_validator_guard_sload(a) {
+                    const_u64(b).map(|k| (true, k))
+                } else if is_validator_guard_sload(b) {
+                    const_u64(a).map(|k| (false, k))
+                } else {
+                    None
+                }
+            };
+            match (truth, expr) {
+                // S == k is safe only when k >= 2; count==1 or count==0 permits bricking.
+                (true, Expr::Eq(a, b)) => {
+                    matches!(const_pair(a, b), Some((_, k)) if k >= 2)
+                }
+                // S != 0 acts as a nonzero sentinel guard.
+                (false, Expr::Eq(a, b)) => {
+                    matches!(const_pair(a, b), Some((_, k)) if k == 0)
+                }
+                // S > k (k >= 1) => S >= 2.
+                (true, Expr::Gt(a, b)) => {
+                    matches!(const_pair(a, b), Some((true, k)) if k >= 1)
+                }
+                // !(k > S) => S >= k (k >= 2); !(S > k) does not guarantee a remaining validator.
+                (false, Expr::Gt(a, b)) => {
+                    matches!(const_pair(a, b), Some((false, k)) if k >= 2)
+                }
+                // k < S (k >= 1) => S >= 2; S < k does not guarantee a remaining validator.
+                (true, Expr::Lt(a, b)) => {
+                    matches!(const_pair(a, b), Some((false, k)) if k >= 1)
+                }
+                // !(S < k) => S >= k (k >= 2).
+                (false, Expr::Lt(a, b)) => {
+                    matches!(const_pair(a, b), Some((true, k)) if k >= 2)
+                }
+                (true, e) if is_validator_guard_sload(e) => true,
+                _ => false,
             }
-            (true, Expr::Gt(a, b)) => {
-                (is_any_sload(a) && const_u64(b).is_some())
-                    || (is_any_sload(b) && const_u64(a).is_some())
-            }
-            (true, Expr::Lt(a, b)) => {
-                (is_any_sload(a) && const_u64(b).is_some())
-                    || (is_any_sload(b) && const_u64(a).is_some())
-            }
-            (true, e) if is_any_sload(e) => true,
-            (false, Expr::Eq(a, b)) => {
-                (is_any_sload(a) && is_zero_expr(b)) || (is_any_sload(b) && is_zero_expr(a))
-            }
-            _ => false,
-        },
+        }
         Pred::CallSuccess(id) => match (truth, expr) {
             (true, Expr::CallResult(cid)) => *cid == id,
             (false, Expr::Eq(a, b)) => {
@@ -798,6 +826,61 @@ fn expr_implies_pred(expr: &Expr, truth: bool, pred: Pred) -> bool {
 fn ctx_implies(ctx: &[(Expr, bool)], pred: Pred) -> bool {
     ctx.iter()
         .any(|(expr, truth)| expr_implies_pred(expr, *truth, pred))
+}
+
+fn constraint_implies_nonzero(expr: &Expr, truth: bool, target: &Expr) -> bool {
+    match (expr, truth) {
+        (Expr::IsZero(inner), false) => {
+            if inner.as_ref() == target {
+                return true;
+            }
+            return constraint_implies_nonzero(inner, true, target);
+        }
+        (Expr::IsZero(_), true) => return false,
+        (Expr::Not(inner), true) => return constraint_implies_nonzero(inner, false, target),
+        (Expr::Not(inner), false) => return constraint_implies_nonzero(inner, true, target),
+        (Expr::And(a, b), true) => {
+            return constraint_implies_nonzero(a, true, target)
+                || constraint_implies_nonzero(b, true, target);
+        }
+        (Expr::Or(a, b), true) => {
+            return constraint_implies_nonzero(a, true, target)
+                && constraint_implies_nonzero(b, true, target);
+        }
+        (Expr::And(a, b), false) => {
+            return constraint_implies_nonzero(a, false, target)
+                && constraint_implies_nonzero(b, false, target);
+        }
+        (Expr::Or(a, b), false) => {
+            return constraint_implies_nonzero(a, false, target)
+                || constraint_implies_nonzero(b, false, target);
+        }
+        _ => {}
+    }
+    if truth && expr == target {
+        return true;
+    }
+    match (truth, expr) {
+        (true, Expr::Eq(a, b)) => {
+            (a.as_ref() == target && is_nonzero_const(b))
+                || (b.as_ref() == target && is_nonzero_const(a))
+        }
+        (false, Expr::Eq(a, b)) => {
+            (a.as_ref() == target && is_zero_expr(b)) || (b.as_ref() == target && is_zero_expr(a))
+        }
+        (true, Expr::Gt(a, b)) => a.as_ref() == target && const_of(b).is_some(),
+        (true, Expr::Lt(a, b)) => const_of(a).is_some() && b.as_ref() == target,
+        _ => false,
+    }
+}
+
+fn expr_is_provably_nonzero(expr: &Expr, constraints: &[(Expr, bool)]) -> bool {
+    if is_nonzero_const(expr) {
+        return true;
+    }
+    constraints
+        .iter()
+        .any(|(e, truth)| constraint_implies_nonzero(e, *truth, expr))
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +972,11 @@ impl Asm {
 fn push_entrypoint_v07_compact(a: &mut Asm) {
     // Canonical v0.7 EntryPoint has four leading zero bytes and is encoded as PUSH16.
     a.push_bytes(&ENTRYPOINT_V07[4..]);
+}
+
+fn push_entrypoint_v07_full(a: &mut Asm) {
+    // Full 20-byte PUSH20 encoding of the same canonical v0.7 EntryPoint.
+    a.push_bytes(&ENTRYPOINT_V07);
 }
 
 fn push_entrypoint_v06(a: &mut Asm) {
@@ -994,6 +1082,86 @@ fn emit_guard_caller_or_entrypoint_two_branch(a: &mut Asm, revert_label: &str, s
     a.jumpdest(skip_label);
 }
 
+fn emit_guard_caller_or_entrypoint_two_branch_v06(
+    a: &mut Asm,
+    revert_label: &str,
+    skip_label: &str,
+) {
+    a.op(0x33);
+    a.op(0x30);
+    a.op(0x14);
+    a.push_label(skip_label);
+    a.op(0x57);
+    a.op(0x33);
+    push_entrypoint_v06(a);
+    a.op(0x14);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+    a.jumpdest(skip_label);
+}
+
+fn emit_guard_caller_or_entrypoint_two_branch_v08(
+    a: &mut Asm,
+    revert_label: &str,
+    skip_label: &str,
+) {
+    a.op(0x33);
+    a.op(0x30);
+    a.op(0x14);
+    a.push_label(skip_label);
+    a.op(0x57);
+    a.op(0x33);
+    push_entrypoint_v08(a);
+    a.op(0x14);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+    a.jumpdest(skip_label);
+}
+
+fn emit_guard_caller_or_entrypoint_v07_full_reversed(a: &mut Asm, revert_label: &str) {
+    // require(msg.sender == ENTRYPOINT_V07 || msg.sender == address(this));
+    a.op(0x33);
+    push_entrypoint_v07_full(a);
+    a.op(0x14);
+    a.op(0x33);
+    a.op(0x30);
+    a.op(0x14);
+    a.op(0x17);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_origin_or_self_v08(a: &mut Asm, revert_label: &str) {
+    // BUGGY fixture: tx.origin == ENTRYPOINT_V08 || caller == address(this).
+    a.op(0x32);
+    push_entrypoint_v08(a);
+    a.op(0x14);
+    a.op(0x33);
+    a.op(0x30);
+    a.op(0x14);
+    a.op(0x17);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_caller_eq_caller_or_entrypoint(a: &mut Asm, revert_label: &str) {
+    // BUGGY fixture: always-true disjunct CALLER == CALLER || CALLER == ENTRYPOINT_V07.
+    a.op(0x33);
+    a.op(0x33);
+    a.op(0x14);
+    a.op(0x33);
+    push_entrypoint_v07_compact(a);
+    a.op(0x14);
+    a.op(0x17);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
 fn emit_guard_only_owner_sload(a: &mut Asm, owner_slot: u64, revert_label: &str) {
     a.op(0x33); // CALLER
     a.push_u64(owner_slot);
@@ -1089,11 +1257,37 @@ fn emit_nested_mapping_sload(a: &mut Asm, base_slot: u64, module_type: u64, key_
     a.op(0x54); // SLOAD
 }
 
+fn emit_mapping_tload(a: &mut Asm, base_slot: u64, key_kind: KeyEmitter, order: MappingOrder) {
+    match order {
+        MappingOrder::Solidity => {
+            key_kind.emit(a);
+            a.push_u64(0x00);
+            a.op(0x52);
+            a.push_u64(base_slot);
+            a.push_u64(0x20);
+            a.op(0x52);
+        }
+        MappingOrder::Vyper => {
+            a.push_u64(base_slot);
+            a.push_u64(0x00);
+            a.op(0x52);
+            key_kind.emit(a);
+            a.push_u64(0x20);
+            a.op(0x52);
+        }
+    }
+    a.push_u64(0x40);
+    a.push_u64(0x00);
+    a.op(0x20);
+    a.op(0x5c); // TLOAD
+}
+
 #[derive(Clone, Copy)]
 enum KeyEmitter {
     Caller,
     Origin,
     CallDataSelector,
+    CallDataArg,
 }
 
 impl KeyEmitter {
@@ -1106,6 +1300,10 @@ impl KeyEmitter {
                 a.op(0x35); // CALLDATALOAD
                 a.push_u64(0xe0);
                 a.op(0x1c); // SHR
+            }
+            KeyEmitter::CallDataArg => {
+                a.push_u64(0x04);
+                a.op(0x35); // CALLDATALOAD(4)
             }
         }
     }
@@ -1184,6 +1382,91 @@ fn emit_guard_remaining_validator_count(a: &mut Asm, count_slot: u64, revert_lab
     a.op(0x57);
 }
 
+fn emit_guard_remaining_validator_ge_two(a: &mut Asm, count_slot: u64, revert_label: &str) {
+    // require(validatorCount >= 2): revert when count < 2.
+    a.push_u64(0x02);
+    a.push_u64(count_slot);
+    a.op(0x54);
+    a.op(0x10); // LT (count < 2)
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_remaining_validator_iszero_lt_two(
+    a: &mut Asm,
+    count_slot: u64,
+    revert_label: &str,
+    ok_label: &str,
+) {
+    // if (ISZERO(LT(count, 2))) goto ok; revert;
+    a.push_u64(0x02);
+    a.push_u64(count_slot);
+    a.op(0x54);
+    a.op(0x10); // LT (count < 2)
+    a.op(0x15); // ISZERO -> count >= 2
+    a.push_label(ok_label);
+    a.op(0x57);
+    a.push_label(revert_label);
+    a.op(0x56);
+    a.jumpdest(ok_label);
+}
+
+fn emit_guard_remaining_validator_gt_zero(a: &mut Asm, count_slot: u64, revert_label: &str) {
+    // BUGGY fixture: require(validatorCount > 0) permits removing the only validator.
+    a.push_u64(0x00);
+    a.push_u64(count_slot);
+    a.op(0x54);
+    a.op(0x11); // GT (count > 0)
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_remaining_validator_lt_two(a: &mut Asm, count_slot: u64, revert_label: &str) {
+    // BUGGY fixture: require(validatorCount < 2) is inverted polarity.
+    a.push_u64(0x02);
+    a.push_u64(count_slot);
+    a.op(0x54);
+    a.op(0x10); // LT (count < 2)
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_remaining_validator_eq_const(
+    a: &mut Asm,
+    count_slot: u64,
+    value: u64,
+    revert_label: &str,
+) {
+    a.push_u64(value);
+    a.push_u64(count_slot);
+    a.op(0x54);
+    a.op(0x14); // EQ (count == value)
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_nonzero_sload(a: &mut Asm, slot: u64, revert_label: &str) {
+    // require(sload(slot) != 0);
+    a.push_u64(slot);
+    a.op(0x54);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
+fn emit_guard_inverted_nonzero_sload(a: &mut Asm, slot: u64, revert_label: &str) {
+    // BUGGY fixture: reverts when sload(slot) != 0 (inverted handler-nonzero polarity).
+    a.push_u64(slot);
+    a.op(0x54);
+    a.op(0x15);
+    a.op(0x15);
+    a.push_label(revert_label);
+    a.op(0x57);
+}
+
 fn emit_guard_remaining_validator_sentinel(a: &mut Asm, sentinel_slot: u64, revert_label: &str) {
     // require(validatorSentinel != 0);
     a.push_u64(sentinel_slot);
@@ -1250,10 +1533,48 @@ fn emit_delegatecall(a: &mut Asm, target_kind: KeyEmitter) {
             a.push_u64(0x04);
             a.op(0x35);
         }
+        KeyEmitter::CallDataArg => {
+            a.push_u64(0x04);
+            a.op(0x35);
+        }
     }
     a.op(0x5a); // GAS
     a.op(0xf4); // DELEGATECALL
     a.op(0x50); // POP success
+}
+
+fn emit_delegatecall_to_storage(a: &mut Asm, slot: u64) {
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(slot);
+    a.op(0x54); // SLOAD target
+    a.op(0x5a);
+    a.op(0xf4);
+    a.op(0x50);
+}
+
+fn emit_delegatecall_to_zero(a: &mut Asm) {
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00); // target == address(0)
+    a.op(0x5a);
+    a.op(0xf4);
+    a.op(0x50);
+}
+
+fn emit_delegatecall_to_const(a: &mut Asm, target: &[u8; 20]) {
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_u64(0x00);
+    a.push_bytes(target);
+    a.op(0x5a);
+    a.op(0xf4);
+    a.op(0x50);
 }
 
 fn emit_return_true(a: &mut Asm) {
@@ -1504,7 +1825,7 @@ enum TerminalKind {
     Invalid,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FuncFacts {
     bad: BTreeMap<(Detector, usize), String>,
 }
@@ -1768,9 +2089,12 @@ fn step_insn(
             } else {
                 6
             };
+            let mut call_operands = Vec::with_capacity(arg_count);
             for _ in 0..arg_count {
-                let _ = pop_expr(&mut state.stack);
+                call_operands.push(pop_expr(&mut state.stack));
             }
+            // EVM call stack order from top: gas, address, ...
+            let call_target = call_operands.get(1).cloned();
             let pc = insn.pc;
             let hint_hook = state.selector_hint.filter(|sel| ctx.hooks.contains(sel));
             let lifecycle_call = (ctx.is_install || ctx.is_uninstall)
@@ -1811,7 +2135,30 @@ fn step_insn(
                 let authority_ok = ctx_implies(&state.constraints, Pred::Auth)
                     || ctx_implies(&state.constraints, Pred::InstalledExecutor)
                     || ctx_implies(&state.constraints, Pred::InstalledHandler);
-                if (ctx.is_execute_entry || ctx.is_fallback_entry) && !authority_ok {
+                let target_is_zero = call_target.as_ref().is_some_and(is_zero_expr);
+                if ctx.is_fallback_entry {
+                    // An ERC-7579 fallback proxy must resolve a nonzero handler; DELEGATECALL(0)
+                    // succeeds silently and auth alone does not prevent an empty handler slot.
+                    let target_is_storage = call_target.as_ref().is_some_and(expr_contains_sload);
+                    let handler_nonzero = if target_is_storage {
+                        call_target.as_ref().is_some_and(|target| {
+                            expr_is_provably_nonzero(target, &state.constraints)
+                        })
+                    } else {
+                        ctx_implies(&state.constraints, Pred::InstalledHandler)
+                            || call_target.as_ref().is_some_and(|target| {
+                                expr_is_provably_nonzero(target, &state.constraints)
+                            })
+                    };
+                    if target_is_zero || !handler_nonzero {
+                        record_bad(
+                            facts,
+                            Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+                            pc,
+                            "fallback DELEGATECALL lacks handler != 0 guard",
+                        );
+                    }
+                } else if ctx.is_execute_entry && !authority_ok {
                     record_bad(
                         facts,
                         Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
@@ -1910,9 +2257,11 @@ fn analyze_function(
     }
     let mut work = vec![State::entry(entry_pc)];
     let mut explored_states = 0usize;
+    let mut total_steps = 0usize;
+    const MAX_TOTAL_STEPS: usize = 1_000_000;
     while let Some(mut state) = work.pop() {
         explored_states += 1;
-        if explored_states > 4096 {
+        if explored_states > 4096 || total_steps > MAX_TOTAL_STEPS {
             break;
         }
         let Some(block) = cfg.blocks.get(&state.block_pc) else {
@@ -1924,7 +2273,8 @@ fn analyze_function(
         let mut saw_jump = false;
         for (idx, insn) in slice.iter().enumerate() {
             state.steps += 1;
-            if state.steps > 20000 {
+            total_steps += 1;
+            if state.steps > 20000 || total_steps > MAX_TOTAL_STEPS {
                 break;
             }
             let is_last = idx + 1 == slice.len();
@@ -1945,6 +2295,9 @@ fn analyze_function(
             }
         }
 
+        if total_steps > MAX_TOTAL_STEPS {
+            break;
+        }
         if let Some(term) = terminal {
             finalize_calls_on_terminal(&state, term, &mut facts);
             continue;
@@ -2132,8 +2485,16 @@ fn analyze_bytecode(raw: &[u8]) -> Report {
     }
     all_targets.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
 
+    let mut analysis_cache: BTreeMap<(usize, &'static str), FuncFacts> = BTreeMap::new();
     for (name, selector_str, entry_pc) in all_targets {
-        let facts = analyze_function(&name, entry_pc, &insns, &cfg, &known_set, &hooks);
+        let cache_key = (entry_pc, function_role(&name));
+        let facts = if let Some(cached) = analysis_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let computed = analyze_function(&name, entry_pc, &insns, &cfg, &known_set, &hooks);
+            analysis_cache.insert(cache_key, computed.clone());
+            computed
+        };
         for ((detector, pc), detail) in facts.bad {
             findings.push(Finding {
                 detector: detector.id(),
@@ -2167,6 +2528,17 @@ fn analyze_bytecode(raw: &[u8]) -> Report {
 
 fn detector_present(report: &Report, detector: Detector) -> bool {
     report.findings.iter().any(|f| f.detector == detector.id())
+}
+
+fn function_role(name: &str) -> &'static str {
+    match name {
+        "installModule" => "install",
+        "uninstallModule" => "uninstall",
+        "executeFromExecutor" => "executor",
+        "execute" => "execute",
+        "fallback" => "fallback",
+        _ => "other",
+    }
 }
 
 // Tests are appended below after the analyzer core compiles.
@@ -3144,4 +3516,544 @@ fn metadata_does_not_inflate_dispatched_functions() {
     let report = analyze_bytecode(&code);
     assert_eq!(report.functions.len(), 1);
     assert!(report.metadata_stripped);
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial red-team regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn validate_userop_selector_matches_known_keccak_vector() {
+    assert_eq!(to_hex(&selector_of(SIG_VALIDATE_USER_OP)), "bc8e2a8e");
+    let known = all_known_selectors();
+    assert_eq!(known.len(), 13);
+    assert_eq!(known[&selector_of(SIG_VALIDATE_USER_OP)], "validateUserOp");
+}
+
+#[test]
+fn rejects_bogus_always_true_or_disjunct_caller_eq_caller() {
+    let code = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_caller_eq_caller_or_entrypoint(a, "revert");
+        emit_sstore(a, 0x01, 0x01);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::UnprotectedModuleLifecycleTakeover);
+}
+
+#[test]
+fn rejects_origin_or_self_compound_auth_v08() {
+    let code = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_origin_or_self_v08(a, "revert");
+        emit_sstore(a, 0x01, 0x01);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::UnprotectedModuleLifecycleTakeover);
+}
+
+#[test]
+fn rejects_unprotected_uninstall_when_install_is_guarded() {
+    let mut a = Asm::default();
+    let routes = [
+        (selector_of(SIG_INSTALL_MODULE), "install"),
+        (selector_of(SIG_UNINSTALL_MODULE), "uninstall"),
+    ];
+    emit_dispatch(&mut a, &routes, None);
+    a.jumpdest("install");
+    emit_guard_caller_or_entrypoint_v07(&mut a, "revert");
+    emit_sstore(&mut a, 0x01, 0x01);
+    a.op(0x00);
+    a.jumpdest("uninstall");
+    a.push_u64(0x04);
+    a.op(0x35);
+    a.push_u64(0x01);
+    a.op(0x14);
+    a.op(0x15);
+    a.push_label("uninstall_other");
+    a.op(0x57);
+    a.op(0x00);
+    a.jumpdest("uninstall_other");
+    emit_sstore(&mut a, 0x01, 0x00);
+    a.op(0x00);
+    emit_revert_block(&mut a, "revert");
+    let report = analyze_bytecode(&a.assemble());
+    assert_eq!(report.functions.len(), 2);
+    let lifecycle: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.detector == Detector::UnprotectedModuleLifecycleTakeover.id())
+        .collect();
+    assert!(!lifecycle.is_empty(), "{:?}", report.findings);
+    assert!(lifecycle.iter().all(|f| f.function == "uninstallModule"));
+}
+
+#[test]
+fn rejects_unprotected_install_when_uninstall_is_guarded() {
+    let mut a = Asm::default();
+    let routes = [
+        (selector_of(SIG_UNINSTALL_MODULE), "uninstall"),
+        (selector_of(SIG_INSTALL_MODULE), "install"),
+    ];
+    emit_dispatch(&mut a, &routes, None);
+    a.jumpdest("uninstall");
+    emit_guard_caller_or_entrypoint_v07(&mut a, "revert");
+    a.push_u64(0x04);
+    a.op(0x35);
+    a.push_u64(0x01);
+    a.op(0x14);
+    a.op(0x15);
+    a.push_label("uninstall_other");
+    a.op(0x57);
+    a.op(0x00);
+    a.jumpdest("uninstall_other");
+    emit_sstore(&mut a, 0x01, 0x00);
+    a.op(0x00);
+    a.jumpdest("install");
+    emit_sstore(&mut a, 0x01, 0x01);
+    a.op(0x00);
+    emit_revert_block(&mut a, "revert");
+    let report = analyze_bytecode(&a.assemble());
+    let lifecycle: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.detector == Detector::UnprotectedModuleLifecycleTakeover.id())
+        .collect();
+    assert!(!lifecycle.is_empty(), "{:?}", report.findings);
+    assert!(lifecycle.iter().all(|f| f.function == "installModule"));
+}
+
+#[test]
+fn install_module_reversed_or_full_push20_v07_guard_is_clean() {
+    let code = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07_full_reversed(a, "revert");
+        emit_sstore(a, 0x01, 0x01);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn install_module_two_branch_v06_and_v08_guards_are_clean() {
+    let code_v06 = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_two_branch_v06(a, "revert", "skip");
+        emit_sstore(a, 0x01, 0x01);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report_v06 = analyze_bytecode(&code_v06);
+    assert!(report_v06.findings.is_empty(), "{:?}", report_v06.findings);
+
+    let code_v08 = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_two_branch_v08(a, "revert", "skip");
+        emit_sstore(a, 0x01, 0x01);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report_v08 = analyze_bytecode(&code_v08);
+    assert!(report_v08.findings.is_empty(), "{:?}", report_v08.findings);
+}
+
+#[test]
+fn execute_from_executor_rejects_calldata_arg_mapping_key() {
+    let code = single_fn_bytecode(SIG_EXECUTE_FROM_EXECUTOR, |a| {
+        emit_guard_installed_executor_solidity_iszero(a, 0x05, KeyEmitter::CallDataArg, "revert");
+        emit_delegatecall(a, KeyEmitter::Caller);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::ExecuteFromExecutorMissingInstalledGuard);
+}
+
+#[test]
+fn execute_from_executor_rejects_tload_only_transient_registry() {
+    let code = single_fn_bytecode(SIG_EXECUTE_FROM_EXECUTOR, |a| {
+        emit_mapping_tload(a, 0x05, KeyEmitter::Caller, MappingOrder::Solidity);
+        a.op(0x15);
+        a.push_label("revert");
+        a.op(0x57);
+        emit_delegatecall(a, KeyEmitter::Caller);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::ExecuteFromExecutorMissingInstalledGuard);
+}
+
+#[test]
+fn execute_from_executor_rejects_vyper_origin_mapping_key() {
+    let code = single_fn_bytecode(SIG_EXECUTE_FROM_EXECUTOR, |a| {
+        emit_guard_installed_executor_vyper(a, 0x05, KeyEmitter::Origin, "revert");
+        emit_delegatecall(a, KeyEmitter::Caller);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::ExecuteFromExecutorMissingInstalledGuard);
+}
+
+#[test]
+fn execute_from_executor_call_without_installed_guard_is_flagged() {
+    let code = single_fn_bytecode(SIG_EXECUTE_FROM_EXECUTOR, |a| {
+        emit_hook_call(a, SIG_ACCOUNT_ID, true, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::ExecuteFromExecutorMissingInstalledGuard);
+}
+
+#[test]
+fn execute_from_executor_post_call_guard_on_call_is_rejected() {
+    let code = single_fn_bytecode(SIG_EXECUTE_FROM_EXECUTOR, |a| {
+        emit_hook_call(a, SIG_ACCOUNT_ID, true, "revert");
+        emit_guard_installed_executor_solidity_iszero(a, 0x05, KeyEmitter::Caller, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(&report, Detector::ExecuteFromExecutorMissingInstalledGuard);
+}
+
+#[test]
+fn flags_uninstall_validator_gt_zero_off_by_one_guard() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_remaining_validator_gt_zero(a, 0x03, "revert");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn flags_uninstall_validator_lt_two_inverted_guard() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_remaining_validator_lt_two(a, 0x03, "revert");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn flags_uninstall_validator_eq_one_guard() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_remaining_validator_eq_const(a, 0x03, 0x01, "revert");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn uninstall_validator_ge_two_lt_guard_is_clean() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_remaining_validator_ge_two(a, 0x03, "revert");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn uninstall_validator_iszero_lt_two_guard_is_clean() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_remaining_validator_iszero_lt_two(a, 0x03, "revert", "ok");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn flags_unchecked_onuninstall_hook_call() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        a.push_u64(0x04);
+        a.op(0x35);
+        a.push_u64(0x01);
+        a.op(0x14);
+        a.op(0x15);
+        a.push_label("non_validator");
+        a.op(0x57);
+        a.op(0x00);
+        a.jumpdest("non_validator");
+        emit_hook_call(a, SIG_ON_UNINSTALL, false, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn checked_onuninstall_hook_call_is_clean() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        a.push_u64(0x04);
+        a.op(0x35);
+        a.push_u64(0x01);
+        a.op(0x14);
+        a.op(0x15);
+        a.push_label("non_validator");
+        a.op(0x57);
+        a.op(0x00);
+        a.jumpdest("non_validator");
+        emit_hook_call(a, SIG_ON_UNINSTALL, true, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn flags_fallback_entrypoint_auth_without_handler_nonzero_guard() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_delegatecall(a, KeyEmitter::Caller);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded.id()
+            && f.function == "fallback"
+    }));
+}
+
+#[test]
+fn flags_fallback_delegatecall_to_zero_handler_even_with_auth() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_delegatecall_to_zero(a);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn flags_fallback_post_delegatecall_handler_guard() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_delegatecall_to_storage(a, 0x06);
+        emit_guard_nonzero_sload(a, 0x06, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn flags_fallback_inverted_handler_nonzero_guard() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_inverted_nonzero_sload(a, 0x06, "revert");
+        emit_delegatecall_to_storage(a, 0x06);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn fallback_plain_slot_handler_nonzero_guard_is_clean() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_nonzero_sload(a, 0x06, "revert");
+        emit_delegatecall_to_storage(a, 0x06);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn fallback_constant_nonzero_handler_is_clean() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_delegatecall_to_const(a, &[0x22; 20]);
+        a.op(0x00);
+    });
+    let report = analyze_bytecode(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn flags_execute_inverted_auth_polarity() {
+    let code = single_fn_bytecode(SIG_EXECUTE, |a| {
+        emit_guard_inverted_caller_entrypoint(a, "revert");
+        emit_delegatecall(a, KeyEmitter::Caller);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn flags_execute_post_delegatecall_auth_check() {
+    let code = single_fn_bytecode(SIG_EXECUTE, |a| {
+        emit_delegatecall(a, KeyEmitter::Caller);
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn flags_uninstall_validator_executor_mapping_guard_spoof() {
+    let code = single_fn_bytecode(SIG_UNINSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_guard_installed_executor_solidity_iszero(a, 0x05, KeyEmitter::Caller, "revert");
+        emit_sstore(a, 0x01, 0x00);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn flags_fallback_storage_target_with_different_plain_slot_guard() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_nonzero_sload(a, 0x06, "revert");
+        emit_delegatecall_to_storage(a, 0x07);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn flags_fallback_storage_target_with_mapping_handler_guard() {
+    let code = route_and_fallback_bytecode(SIG_ACCOUNT_ID, emit_return_true, |a| {
+        emit_guard_installed_handler(a, 0x06, KeyEmitter::CallDataSelector, "revert");
+        emit_delegatecall_to_storage(a, 0x07);
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::DelegatecallFallbackOrArbitraryExecutionModeUnguarded,
+    );
+}
+
+#[test]
+fn inverted_oninstall_hook_success_check_is_flagged() {
+    let code = single_fn_bytecode(SIG_INSTALL_MODULE, |a| {
+        emit_guard_caller_or_entrypoint_v07(a, "revert");
+        emit_sstore(a, 0x01, 0x01);
+        emit_hook_call_inverted_check(a, SIG_ON_INSTALL, "bad");
+        a.op(0x00);
+        a.jumpdest("bad");
+        a.op(0x00);
+        emit_revert_block(a, "revert");
+    });
+    let report = analyze_bytecode(&code);
+    assert_only_detector(
+        &report,
+        Detector::ModuleUninstallLastValidatorBrickingOrUncheckedHook,
+    );
+}
+
+#[test]
+fn adversarial_24kib_many_selector_dispatch_analyzes_under_one_second() {
+    let mut a = Asm::default();
+    let mut routes: Vec<([u8; 4], &str)> = Vec::new();
+    let count = 2400u32;
+    for i in 0..count {
+        let sel = (0x8000_0000u32.wrapping_add(i)).to_be_bytes();
+        routes.push((sel, "body"));
+    }
+    routes.push((selector_of(SIG_INSTALL_MODULE), "body"));
+    emit_dispatch(&mut a, &routes, None);
+    a.jumpdest("body");
+    // A handful of opaque conditional branches exercises path exploration caps.
+    for i in 0..12 {
+        let label = format!("branch_{i}");
+        a.op(0x33);
+        a.push_u64(0x00);
+        a.op(0x14);
+        a.push_label(&label);
+        a.op(0x57);
+        a.jumpdest(&label);
+    }
+    emit_sstore(&mut a, 0x01, 0x01);
+    a.op(0x00);
+    let mut code = a.assemble();
+    while code.len() < 24 * 1024 {
+        code.extend_from_slice(&[0x5f, 0x50]);
+    }
+    code.extend_from_slice(&solc_cbor_metadata(&[0xbb; 32]));
+    assert!(code.len() >= 24 * 1024);
+    let start = Instant::now();
+    let report = analyze_bytecode(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "analysis took {:?}",
+        elapsed
+    );
+    assert_eq!(report.functions.len(), count as usize + 1);
+    // The installModule route reaches the unprotected SSTORE; unknown routes share the body.
+    assert_only_detector(&report, Detector::UnprotectedModuleLifecycleTakeover);
 }
