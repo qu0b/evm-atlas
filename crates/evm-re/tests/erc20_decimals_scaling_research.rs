@@ -246,6 +246,10 @@ enum Val {
         constant: u128,
         pc: usize,
     },
+    SubDynMinusConst {
+        constant: u128,
+        pc: usize,
+    },
     DivTrunc {
         scale: u128,
         pc: usize,
@@ -273,11 +277,18 @@ struct ScaleArithEvent {
     op: &'static str,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnderflowDirection {
+    ConstMinusDyn,
+    DynMinusConst,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnderflowCandidate {
     exp_pc: usize,
     sub_pc: usize,
     sub_const: u128,
+    direction: UnderflowDirection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,10 +298,16 @@ struct PrecisionCandidate {
     scale: u128,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Bounds {
+    upper: Option<u64>,
+    lower: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct EdgeGuard {
     edge: EdgeKind,
-    upper_bound: Option<u64>,
+    bounds: Bounds,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -385,12 +402,19 @@ fn record_scale_event(features: &mut BlockFeatures, pc: usize, scale: ScaleKind,
     }
 }
 
-fn record_underflow(features: &mut BlockFeatures, exp_pc: usize, sub_pc: usize, sub_const: u128) {
+fn record_underflow(
+    features: &mut BlockFeatures,
+    exp_pc: usize,
+    sub_pc: usize,
+    sub_const: u128,
+    direction: UnderflowDirection,
+) {
     if features.underflow_candidates.len() < MAX_EVENTS_PER_BLOCK {
         features.underflow_candidates.push(UnderflowCandidate {
             exp_pc,
             sub_pc,
             sub_const,
+            direction,
         });
     }
 }
@@ -441,25 +465,42 @@ fn comparison_value(op: u8, a: &Val, b: &Val) -> Val {
     }
 }
 
-fn upper_bound_from_cmp(relation: CmpRelation, constant: u128, flipped: bool) -> Option<u64> {
-    let c = u64::try_from(constant).ok()?;
+fn bounds_from_cmp(relation: CmpRelation, constant: u128, flipped: bool) -> Bounds {
+    let Some(c) = u64::try_from(constant).ok() else {
+        return Bounds::default();
+    };
     if flipped {
         match relation {
             // !(dyn < c) => dyn >= c
-            CmpRelation::Lt => None,
+            CmpRelation::Lt => Bounds {
+                upper: None,
+                lower: Some(c),
+            },
             // !(dyn > c) => dyn <= c
-            CmpRelation::Gt => Some(c),
-            // dyn != c has no upper bound
-            CmpRelation::Eq => None,
+            CmpRelation::Gt => Bounds {
+                upper: Some(c),
+                lower: None,
+            },
+            // dyn != c has neither bound
+            CmpRelation::Eq => Bounds::default(),
         }
     } else {
         match relation {
             // dyn < c => dyn <= c - 1
-            CmpRelation::Lt => Some(c.saturating_sub(1)),
-            // dyn > c has no upper bound
-            CmpRelation::Gt => None,
+            CmpRelation::Lt => Bounds {
+                upper: Some(c.saturating_sub(1)),
+                lower: None,
+            },
+            // dyn > c => dyn >= c + 1
+            CmpRelation::Gt => Bounds {
+                upper: None,
+                lower: Some(c.saturating_add(1)),
+            },
             // dyn == c
-            CmpRelation::Eq => Some(c),
+            CmpRelation::Eq => Bounds {
+                upper: Some(c),
+                lower: Some(c),
+            },
         }
     }
 }
@@ -555,6 +596,10 @@ fn analyze_block(
                         constant: c,
                         pc: insn.pc,
                     },
+                    (None, Some(c)) => Val::SubDynMinusConst {
+                        constant: c,
+                        pc: insn.pc,
+                    },
                     _ => Val::Unknown,
                 };
                 push_val(&mut stack, result);
@@ -566,7 +611,25 @@ fn analyze_block(
                 let result = if base_is_ten {
                     match &b_val {
                         Val::SubConstMinusDyn { constant, pc } if *constant <= 1000 => {
-                            record_underflow(features, insn.pc, *pc, *constant);
+                            record_underflow(
+                                features,
+                                insn.pc,
+                                *pc,
+                                *constant,
+                                UnderflowDirection::ConstMinusDyn,
+                            );
+                            Val::Unknown
+                        }
+                        Val::SubDynMinusConst { constant, pc }
+                            if *constant > 0 && *constant <= 1000 =>
+                        {
+                            record_underflow(
+                                features,
+                                insn.pc,
+                                *pc,
+                                *constant,
+                                UnderflowDirection::DynMinusConst,
+                            );
                             Val::Unknown
                         }
                         _ => match as_const(&b_val) {
@@ -611,16 +674,16 @@ fn analyze_block(
                     negated,
                 } = cond
                 {
-                    let true_upper = upper_bound_from_cmp(relation, constant, negated);
-                    let false_upper = upper_bound_from_cmp(relation, constant, !negated);
-                    if true_upper.is_some() || false_upper.is_some() {
+                    let true_bounds = bounds_from_cmp(relation, constant, negated);
+                    let false_bounds = bounds_from_cmp(relation, constant, !negated);
+                    if true_bounds != Bounds::default() || false_bounds != Bounds::default() {
                         features.edge_guards.push(EdgeGuard {
                             edge: EdgeKind::ConditionalJumpTrue,
-                            upper_bound: true_upper,
+                            bounds: true_bounds,
                         });
                         features.edge_guards.push(EdgeGuard {
                             edge: EdgeKind::ConditionalJumpFalse,
-                            upper_bound: false_upper,
+                            bounds: false_bounds,
                         });
                     }
                 }
@@ -667,31 +730,44 @@ fn analyze_block(
     }
 }
 
-fn join_upper(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
+fn join_bounds(a: Bounds, b: Bounds) -> Bounds {
+    let upper = match (a.upper, b.upper) {
         (Some(x), Some(y)) => Some(x.max(y)),
         _ => None,
-    }
+    };
+    let lower = match (a.lower, b.lower) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        _ => None,
+    };
+    Bounds { upper, lower }
 }
 
-fn tighten_upper(current: Option<u64>, add: Option<u64>) -> Option<u64> {
-    match add {
-        None => current,
-        Some(c) => Some(match current {
+fn tighten_bounds(current: Bounds, add: Bounds) -> Bounds {
+    let upper = match add.upper {
+        None => current.upper,
+        Some(c) => Some(match current.upper {
             None => c,
             Some(cur) => cur.min(c),
         }),
-    }
+    };
+    let lower = match add.lower {
+        None => current.lower,
+        Some(c) => Some(match current.lower {
+            None => c,
+            Some(cur) => cur.max(c),
+        }),
+    };
+    Bounds { upper, lower }
 }
 
-fn compute_upper_bounds(
+fn compute_bounds(
     cfg: &ControlFlowGraph,
     features: &BTreeMap<usize, BlockFeatures>,
-) -> BTreeMap<usize, Option<u64>> {
-    let mut states: BTreeMap<usize, Option<u64>> = BTreeMap::new();
+) -> BTreeMap<usize, Bounds> {
+    let mut states: BTreeMap<usize, Bounds> = BTreeMap::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
     if cfg.blocks.contains_key(&0) {
-        states.insert(0, None);
+        states.insert(0, Bounds::default());
         queue.push_back(0);
     }
     let max_steps = MAX_REACHABLE_BLOCKS * 8;
@@ -705,13 +781,13 @@ fn compute_upper_bounds(
         let Some(block) = cfg.blocks.get(&pc) else {
             continue;
         };
-        let current = states.get(&pc).copied().flatten();
+        let current = states.get(&pc).copied().unwrap_or_default();
         for edge in &block.edges {
             let mut next = current;
             if let Some(feats) = features.get(&pc) {
                 for guard in &feats.edge_guards {
                     if guard.edge == edge.kind {
-                        next = tighten_upper(next, guard.upper_bound);
+                        next = tighten_bounds(next, guard.bounds);
                     }
                 }
             }
@@ -721,7 +797,7 @@ fn compute_upper_bounds(
                     queue.push_back(edge.target_pc);
                 }
                 Some(old) => {
-                    let merged = join_upper(old, next);
+                    let merged = join_bounds(old, next);
                     if merged != old {
                         states.insert(edge.target_pc, merged);
                         queue.push_back(edge.target_pc);
@@ -819,6 +895,9 @@ pub fn analyze_decimals_scaling(raw_bytecode: &[u8]) -> ScalingReport {
 
     let mut calls: Vec<DetectedCall> = Vec::new();
     'outer_calls: for (&block_pc, feats) in &features {
+        if !reachable.contains(&block_pc) {
+            continue;
+        }
         for &(call_pc, is_static) in &feats.call_ops {
             let selector = feats
                 .selector_pushes
@@ -888,7 +967,7 @@ pub fn analyze_decimals_scaling(raw_bytecode: &[u8]) -> ScalingReport {
         }
     }
 
-    let upper_bounds = compute_upper_bounds(&cfg, &features);
+    let bounds = compute_bounds(&cfg, &features);
     let mut coupling = Coupling::new(&cfg);
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -923,24 +1002,39 @@ pub fn analyze_decimals_scaling(raw_bytecode: &[u8]) -> ScalingReport {
         }
     }
 
-    // Detector 2: 10 ** (const - decimals) without a dominating decimals <= const guard.
+    // Detector 2: 10 ** SUB underflow without a dominating guard.
     for (block_pc, candidate) in &underflow_candidates {
         if !reachable.contains(block_pc) {
             continue;
         }
-        let bound = upper_bounds.get(block_pc).copied().flatten();
-        let guarded = bound.is_some_and(|upper| u128::from(upper) <= candidate.sub_const);
+        let bounds_at_block = bounds.get(block_pc).copied().unwrap_or_default();
+        let guarded = match candidate.direction {
+            UnderflowDirection::ConstMinusDyn => bounds_at_block
+                .upper
+                .is_some_and(|upper| u128::from(upper) <= candidate.sub_const),
+            UnderflowDirection::DynMinusConst => bounds_at_block
+                .lower
+                .is_some_and(|lower| u128::from(lower) >= candidate.sub_const),
+        };
         if !guarded {
+            let (expr, guard) = match candidate.direction {
+                UnderflowDirection::ConstMinusDyn => (
+                    format!("{}-decimals", candidate.sub_const),
+                    format!("decimals <= {}", candidate.sub_const),
+                ),
+                UnderflowDirection::DynMinusConst => (
+                    format!("decimals-{}", candidate.sub_const),
+                    format!("decimals >= {}", candidate.sub_const),
+                ),
+            };
             push_finding(
                 &mut findings,
                 DetectorKind::UncheckedDecimalsSubUnderflow,
                 candidate.exp_pc,
                 format!(
-                    "10 ** ({}-decimals) at {} subtracts at {} without dominating decimals <= {} guard",
-                    candidate.sub_const,
+                    "10 ** ({expr}) at {} subtracts at {} without dominating {guard} guard",
                     format_pc(candidate.exp_pc),
                     format_pc(candidate.sub_pc),
-                    candidate.sub_const,
                 ),
             );
         }
@@ -1717,7 +1811,7 @@ mod tests {
         assert!(first.finding_count <= MAX_TOTAL_FINDINGS);
         assert!(first.observations.external_call_count <= MAX_CALL_SITES);
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(1),
             "24 KiB adversarial input exceeded latency budget: {elapsed:?}"
         );
     }
@@ -1760,5 +1854,385 @@ mod tests {
         let report = analyze_decimals_scaling(&code);
         assert!(report.findings.is_empty());
         assert_eq!(report, analyze_decimals_scaling(&code));
+    }
+
+    fn dyn_minus_18_fixture(guard: Option<&str>) -> Vec<u8> {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_DECIMALS, true);
+        asm.push_u64(0x00);
+        asm.op(OP_MSTORE);
+
+        match guard {
+            Some("ge18") => {
+                // if decimals < 18 revert
+                asm.push_u64(18);
+                asm.push_u64(0x00);
+                asm.op(OP_MLOAD);
+                asm.op(OP_LT);
+                asm.jumpi(REVERT_LABEL);
+            }
+            Some("inverted_ge18") => {
+                // if decimals >= 18 revert (inverted guard)
+                asm.push_u64(18);
+                asm.push_u64(0x00);
+                asm.op(OP_MLOAD);
+                asm.op(OP_LT);
+                asm.op(OP_ISZERO);
+                asm.jumpi(REVERT_LABEL);
+            }
+            Some("loose_6") => {
+                // if decimals < 6 revert (does not cover 6/8-decimal underflow)
+                asm.push_u64(6);
+                asm.push_u64(0x00);
+                asm.op(OP_MLOAD);
+                asm.op(OP_LT);
+                asm.jumpi(REVERT_LABEL);
+            }
+            Some("late") => {}
+            None => {}
+            Some(_) => unreachable!(),
+        }
+
+        // 10 ** (decimals - 18): top = decimals, second = 18
+        asm.push_u64(18);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_SUB);
+        asm.push_u64(10);
+        asm.op(OP_EXP);
+
+        if guard == Some("late") {
+            // Non-dominating check placed after SUB/EXP in the same block.
+            asm.op(0x50);
+            asm.push_u64(18);
+            asm.push_u64(0x00);
+            asm.op(OP_MLOAD);
+            asm.op(OP_LT);
+            asm.jumpi(REVERT_LABEL);
+        }
+        asm.op(0x50);
+        asm.op(OP_STOP);
+
+        if guard.is_some() {
+            asm.label(REVERT_LABEL);
+            asm.push_u64(0x00);
+            asm.push_u64(0x00);
+            asm.op(OP_REVERT);
+        }
+        asm.finish()
+    }
+
+    fn dual_branch_normalization_fixture() -> Vec<u8> {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_DECIMALS, true);
+        asm.push_u64(0x00);
+        asm.op(OP_MSTORE);
+
+        // if decimals > 18 jump to the down-scaling branch
+        asm.push_u64(18);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_GT);
+        asm.jumpi("high");
+
+        // decimals <= 18: amount * 10 ** (18 - decimals)
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u64(18);
+        asm.op(OP_SUB);
+        asm.push_u64(10);
+        asm.op(OP_EXP);
+        asm.push_u64(0x20);
+        asm.op(OP_MLOAD);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+
+        // decimals > 18: amount / 10 ** (decimals - 18)
+        asm.label("high");
+        asm.push_u64(18);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_SUB);
+        asm.push_u64(10);
+        asm.op(OP_EXP);
+        asm.push_u64(0x20);
+        asm.op(OP_MLOAD);
+        asm.op(OP_DIV);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        asm.finish()
+    }
+
+    fn cbor_ipfs_metadata(payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 24);
+        let mut cbor = Vec::new();
+        cbor.push(0xa1); // map with 1 entry
+        cbor.push(0x64); // text string of length 4
+        cbor.extend_from_slice(b"ipfs");
+        cbor.push(0x40 + payload.len() as u8); // short byte string
+        cbor.extend_from_slice(payload);
+        let len = u16::try_from(cbor.len()).expect("metadata length");
+        cbor.extend_from_slice(&len.to_be_bytes());
+        cbor
+    }
+
+    #[test]
+    fn detects_sub_decimals_minus_18_underflow() {
+        let report = analyze_decimals_scaling(&dyn_minus_18_fixture(None));
+        let findings = selectors(&report, DetectorKind::UncheckedDecimalsSubUnderflow);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, RiskSeverity::High);
+        assert!(findings[0].summary.contains("decimals-18"));
+    }
+
+    #[test]
+    fn sub_decimals_minus_18_suppressed_by_dominating_ge_18_guard() {
+        let report = analyze_decimals_scaling(&dyn_minus_18_fixture(Some("ge18")));
+        assert!(selectors(&report, DetectorKind::UncheckedDecimalsSubUnderflow).is_empty());
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn sub_decimals_minus_18_flags_inverted_or_loose_guards() {
+        for guard in ["inverted_ge18", "loose_6", "late"] {
+            let report = analyze_decimals_scaling(&dyn_minus_18_fixture(Some(guard)));
+            assert_eq!(
+                selectors(&report, DetectorKind::UncheckedDecimalsSubUnderflow).len(),
+                1,
+                "guard={guard}"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_branch_le_18_gt_18_normalization_is_clean() {
+        let report = analyze_decimals_scaling(&dual_branch_normalization_fixture());
+        assert!(report.observations.decimals_query);
+        assert!(selectors(&report, DetectorKind::UncheckedDecimalsSubUnderflow).is_empty());
+        assert!(selectors(&report, DetectorKind::Hardcoded1e18TokenScaling).is_empty());
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn non_dominating_guard_after_exp_does_not_suppress_const_minus_dyn() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_DECIMALS, true);
+        asm.push_u64(0x00);
+        asm.op(OP_MSTORE);
+        // 10 ** (18 - decimals) before the guard
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u64(18);
+        asm.op(OP_SUB);
+        asm.push_u64(10);
+        asm.op(OP_EXP);
+        // late check: if decimals > 18 revert
+        asm.push_u64(18);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_GT);
+        asm.jumpi(REVERT_LABEL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        asm.label(REVERT_LABEL);
+        asm.push_u64(0x00);
+        asm.push_u64(0x00);
+        asm.op(OP_REVERT);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert_eq!(
+            selectors(&report, DetectorKind::UncheckedDecimalsSubUnderflow).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn oracle_mismatch_suppressed_by_1e8_division_normalization() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_LATEST_ROUND_DATA, true);
+        asm.op(0x50);
+        asm.push_u128(ONE_E8);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_DIV); // answer / 1e8
+        asm.op(0x50);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(report.observations.oracle_normalization_arithmetic);
+        assert!(selectors(&report, DetectorKind::OracleTokenDecimalMismatch).is_empty());
+    }
+
+    #[test]
+    fn oracle_mismatch_flags_latest_round_data_with_transfer_from_and_only_1e18() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_LATEST_ROUND_DATA, true);
+        asm.op(0x50);
+        emit_external_call(&mut asm, SEL_TRANSFER_FROM, false);
+        asm.op(0x50);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(!report.observations.decimals_query);
+        assert!(!report.observations.oracle_normalization_arithmetic);
+        assert!(!selectors(&report, DetectorKind::OracleTokenDecimalMismatch).is_empty());
+    }
+
+    #[test]
+    fn independent_div_and_mul_does_not_flag_precision_loss() {
+        let mut asm = Asm::new();
+        asm.push_u128(ONE_E18);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_DIV);
+        asm.op(0x50); // discard DIV result so no dataflow edge to the MUL
+        asm.push_u64(0x20);
+        asm.op(OP_MLOAD);
+        asm.push_u64(0x40);
+        asm.op(OP_MLOAD);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(selectors(&report, DetectorKind::PrecisionLossBeforeScaling).is_empty());
+    }
+
+    #[test]
+    fn precision_loss_flags_mul_of_div_by_1e6() {
+        let mut asm = Asm::new();
+        asm.push_u128(ONE_E6);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.op(OP_DIV);
+        asm.push_u64(0x20);
+        asm.op(OP_MLOAD);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert_eq!(
+            selectors(&report, DetectorKind::PrecisionLossBeforeScaling).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn internal_erc20_without_outbound_token_call_does_not_flag_hardcoded() {
+        let mut asm = Asm::new();
+        // Unrelated native-value CALL path with no token selector.
+        asm.op(OP_CALLVALUE);
+        asm.jumpi("withdraw");
+        // Internal ERC-20 dispatch selectors handled without outbound calls.
+        asm.push_selector(SEL_DECIMALS);
+        asm.op(0x50);
+        asm.push_selector(SEL_BALANCE_OF);
+        asm.op(0x50);
+        asm.push_selector(SEL_TRANSFER);
+        asm.op(0x50);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+
+        asm.label("withdraw");
+        // Raw CALL without any selector push in this block.
+        asm.push_u64(0x00);
+        asm.push_u64(0x00);
+        asm.push_u64(0x00);
+        asm.push_u64(0x00);
+        asm.push_u64(0x1234);
+        asm.push_u64(0x00);
+        asm.push_u64(0xffff);
+        asm.op(OP_CALL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(!report.observations.token_interaction);
+        assert!(selectors(&report, DetectorKind::Hardcoded1e18TokenScaling).is_empty());
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn unreachable_decimals_call_after_stop_does_not_suppress_hardcoded() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_BALANCE_OF, true);
+        asm.op(0x50);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        // Dead tail after STOP that decodes as a decimals() STATICCALL.
+        emit_external_call(&mut asm, SEL_DECIMALS, true);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(!report.observations.decimals_query);
+        assert_eq!(
+            selectors(&report, DetectorKind::Hardcoded1e18TokenScaling).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unreachable_scale_after_stop_does_not_trigger_finding() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_BALANCE_OF, true);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        // Dead tail after STOP: push 1e18, multiply.
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let report = analyze_decimals_scaling(&asm.finish());
+        assert!(report.observations.token_interaction);
+        assert!(report.observations.hardcoded_scale_constants.is_empty());
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn cbor_metadata_selectors_and_scale_constants_are_ignored() {
+        let mut asm = Asm::new();
+        emit_external_call(&mut asm, SEL_BALANCE_OF, true);
+        asm.op(0x50);
+        asm.push_u64(0x00);
+        asm.op(OP_MLOAD);
+        asm.push_u128(ONE_E18);
+        asm.op(OP_MUL);
+        asm.op(0x50);
+        asm.op(OP_STOP);
+        let base = asm.finish();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&SEL_DECIMALS);
+        payload.extend_from_slice(&ONE_E18.to_be_bytes()[8..]);
+        let mut code = base.clone();
+        code.extend_from_slice(&cbor_ipfs_metadata(&payload));
+
+        let report = analyze_decimals_scaling(&code);
+        assert!(!report.observations.decimals_query);
+        assert_eq!(report.observations.external_call_count, 1);
+        assert_eq!(
+            selectors(&report, DetectorKind::Hardcoded1e18TokenScaling).len(),
+            1
+        );
+        let base_report = analyze_decimals_scaling(&base);
+        assert_eq!(report.findings, base_report.findings);
+        assert_eq!(report.observations, base_report.observations);
+        assert_eq!(report.byte_length, code.len());
     }
 }
