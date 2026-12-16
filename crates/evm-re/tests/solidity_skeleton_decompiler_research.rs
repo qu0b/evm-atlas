@@ -23,6 +23,7 @@ const MAX_BLOCKS_PER_FN: usize = 512;
 const MAX_STMTS_PER_FN: usize = 192;
 const MAX_STRUCT_DEPTH: usize = 24;
 const MAX_EXPR_DEPTH: usize = 6;
+const MAX_SIGNATURE_LEN: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Public signature map & sanitization
@@ -76,22 +77,26 @@ fn normalize_hex_key(raw: &str) -> String {
 
 /// Strictly sanitize an untrusted function/event signature string.
 ///
-/// Control characters are stripped (newlines/CR terminate the candidate), any non-grammar
-/// character (including `*`, `/`, `{`, `}`, `;`, quotes, backslashes) terminates the candidate,
-/// and the remaining text is validated against a strict `name(type,...) [returns (type,...)]`
-/// grammar. Returns a canonical signature without whitespace, or `None` if invalid.
+/// Any control character (newlines, CR, tabs, NUL, ESC, ...), bidi/unicode control code point,
+/// or non-grammar character (including `*`, `/`, `{`, `}`, `;`, quotes, backslashes) terminates
+/// the candidate. Candidates longer than `MAX_SIGNATURE_LEN` bytes are rejected outright so a
+/// hostile signature map cannot inject megabyte identifiers into rendered Solidity. The remaining
+/// text is validated against a strict `name(type,...) [returns (type,...)]` grammar. Returns a
+/// canonical signature without whitespace, or `None` if invalid.
 pub fn sanitize_signature(raw: &str) -> Option<String> {
     let mut candidate = String::new();
     for ch in raw.chars() {
-        if ch == '\n' || ch == '\r' || ch == '\t' {
+        if ch.is_control() {
             break;
         }
-        if ch.is_control() {
-            continue;
-        }
         if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '(' | ')' | ',' | '[' | ']' | ' ') {
+            if candidate.len() + ch.len_utf8() > MAX_SIGNATURE_LEN {
+                return None;
+            }
             candidate.push(ch);
         } else {
+            // Rejects non-ASCII (including bidi overrides), comment delimiters, statement
+            // separators, braces and every other character outside the signature grammar.
             break;
         }
     }
@@ -270,6 +275,8 @@ pub struct DecompiledContract {
 pub struct StorageDecl {
     pub name: String,
     pub slot: u64,
+    /// Full 256-bit slot key for namespaced (e.g. ERC-7201) storage reads/writes.
+    pub slot_hex: Option<String>,
     pub ty: String,
     pub layout: String,
     pub read: bool,
@@ -539,7 +546,7 @@ fn render_expr(expr: &Expr) -> String {
         Expr::Slot(slot) => render_slot_ref(slot),
         Expr::SLoad(slot) => match slot {
             SlotRef::Static(n) => format!("slot_{n}"),
-            SlotRef::StaticHex(h) => format!("storage[{h}]"),
+            SlotRef::StaticHex(h) => format!("slot_{h}"),
             SlotRef::Mapping { base, keys, .. } => render_mapping_access(*base, keys),
             SlotRef::Unknown => "storage_unknown".to_string(),
         },
@@ -1950,6 +1957,7 @@ impl MappingAgg {
 struct StorageAgg {
     scalars: BTreeMap<u64, ScalarAgg>,
     mappings: BTreeMap<u64, MappingAgg>,
+    namespaced: BTreeMap<String, ScalarAgg>,
     packed: BTreeSet<u64>,
 }
 
@@ -2051,7 +2059,23 @@ impl StorageAgg {
                         }
                     }
                 }
-                SlotRef::StaticHex(_) | SlotRef::Unknown => {}
+                SlotRef::StaticHex(hex) => {
+                    let entry = self.namespaced.entry(hex.clone()).or_default();
+                    match obs.access {
+                        AccessKind::Read => entry.read = true,
+                        AccessKind::Write => {
+                            entry.write = true;
+                            if let Some(value) = &obs.value
+                                && let Some(hint) =
+                                    value_type_hint(value, &body.param_hints, &body.ctx.slot_hints)
+                                && (entry.hint.is_none() || hint == TypeHint::Address)
+                            {
+                                entry.hint = Some(hint);
+                            }
+                        }
+                    }
+                }
+                SlotRef::Unknown => {}
             }
         }
     }
@@ -2066,6 +2090,7 @@ impl StorageAgg {
             out.push(StorageDecl {
                 name: format!("slot_{slot}"),
                 slot: *slot,
+                slot_hex: None,
                 ty: ty.solidity().to_string(),
                 layout: "solc".to_string(),
                 read: agg.read,
@@ -2094,11 +2119,28 @@ impl StorageAgg {
             out.push(StorageDecl {
                 name: format!("mapping_{base}"),
                 slot: *base,
+                slot_hex: None,
                 ty,
                 layout: agg.layout.as_str().to_string(),
                 read: agg.read,
                 write: agg.write,
                 packed: self.packed.contains(base),
+            });
+        }
+        for (hex_key, agg) in &self.namespaced {
+            if out.len() >= MAX_SLOTS {
+                break;
+            }
+            let ty = agg.hint.unwrap_or(TypeHint::Uint256);
+            out.push(StorageDecl {
+                name: format!("slot_{hex_key}"),
+                slot: 0,
+                slot_hex: Some(hex_key.clone()),
+                ty: ty.solidity().to_string(),
+                layout: "namespaced".to_string(),
+                read: agg.read,
+                write: agg.write,
+                packed: false,
             });
         }
         out
@@ -2109,6 +2151,19 @@ impl StorageAgg {
 // Modifier inference
 // ---------------------------------------------------------------------------
 
+fn exact_equality_operands(condition: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = condition.split_once("==")?;
+    if lhs.contains("==") || rhs.contains("==") {
+        return None;
+    }
+    Some((lhs.trim(), rhs.trim()))
+}
+
+fn simple_storage_ref(s: &str) -> bool {
+    (s.starts_with("slot_") || s.starts_with("mapping_"))
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn detect_modifiers(statements: &[Statement]) -> Vec<String> {
     let mut modifiers = Vec::new();
     let mut only_owner = false;
@@ -2116,24 +2171,25 @@ fn detect_modifiers(statements: &[Statement]) -> Vec<String> {
     let mut saw_lock_set = false;
     let mut saw_lock_reset = false;
     for stmt in statements {
-        if let Statement::Require { condition } = stmt {
-            if condition.contains("msg.sender")
-                && condition.contains("==")
-                && let Some(rhs) = condition.split("==").nth(1)
-            {
-                let rhs = rhs.trim();
-                if rhs.starts_with("slot_") || rhs.contains("mapping_") {
-                    only_owner = true;
-                }
+        if let Statement::Require { condition } = stmt
+            && let Some((lhs, rhs)) = exact_equality_operands(condition)
+        {
+            // Only an exact `msg.sender == <storage>` equality is an ownership guard. Negated
+            // checks such as `msg.sender != slot_0` (blacklist style) and compound expressions
+            // must never be mislabeled `onlyOwner`.
+            let owner_cmp = (lhs == "msg.sender" && simple_storage_ref(rhs))
+                || (rhs == "msg.sender" && simple_storage_ref(lhs));
+            if owner_cmp {
+                only_owner = true;
             }
-            if condition.contains("== 0")
-                && condition.contains("slot_")
-                && let Some(lhs) = condition.split("==").next()
-            {
-                let lhs = lhs.trim();
-                if lhs.starts_with("slot_") {
-                    lock_slot = Some(lhs.to_string());
-                }
+            let lock_zero = (rhs == "0" && lhs.starts_with("slot_") && simple_storage_ref(lhs))
+                .then(|| lhs.to_string())
+                .or_else(|| {
+                    (lhs == "0" && rhs.starts_with("slot_") && simple_storage_ref(rhs))
+                        .then(|| rhs.to_string())
+                });
+            if let Some(lock) = lock_zero {
+                lock_slot = Some(lock);
             }
         }
         if let Statement::Assign { target, value } = stmt
@@ -2303,6 +2359,9 @@ fn render_contract(data: &ContractRender<'_>) -> String {
             let mut notes = Vec::new();
             if decl.layout == "vyper" {
                 notes.push("vyper keccak256(slot, key) layout");
+            }
+            if decl.slot_hex.is_some() {
+                notes.push("ERC-7201/namespaced 256-bit slot");
             }
             if decl.packed {
                 notes.push("packed slot bitfield");
@@ -2567,6 +2626,25 @@ pub fn decompile_to_solidity(bytecode: &[u8], sig_map: &SignatureMap) -> Decompi
     };
 
     let storage = storage_agg.declarations();
+
+    // Guarantee unique contract-level identifiers: untrusted signature maps may assign the same
+    // name to several selectors, or a name that collides with a storage/event declaration.
+    let mut used_names: BTreeSet<String> = storage.iter().map(|d| d.name.clone()).collect();
+    used_names.extend(events.iter().map(|e| e.name.clone()));
+    for f in &mut functions {
+        if used_names.insert(f.name.clone()) {
+            continue;
+        }
+        let base = f.name.clone();
+        let sel = f.selector.trim_start_matches("0x");
+        let mut candidate = format!("{base}_{sel}");
+        let mut salt = 1usize;
+        while !used_names.insert(candidate.clone()) {
+            candidate = format!("{base}_{sel}_{salt}");
+            salt += 1;
+        }
+        f.name = candidate;
+    }
 
     // 4. Deterministic Solidity + AST rendering
     let solidity = render_contract(&ContractRender {
@@ -3775,5 +3853,446 @@ mod tests {
         let (loop_code, loop_sigs) = while_fixture();
         let loop_out = decompile_to_solidity(&loop_code, &loop_sigs);
         assert!(loop_out.ast_json.contains("\"kind\": \"while\""));
+    }
+
+    // -----------------------------------------------------------------------
+    // Red-team hardening regression fixtures
+    // -----------------------------------------------------------------------
+
+    fn blacklist_fixture() -> (Vec<u8>, SignatureMap) {
+        let poke = selector("poke()");
+        let mut asm = Asm::new();
+        emit_dispatcher(&mut asm, &[("fn_poke", poke)], "revert_entry");
+        asm.label("fn_poke");
+        emit_guard(&mut asm, "poke_ok");
+        // Inverted blacklist: EQ(CALLER, banned) -> JUMPI(revert) => require(msg.sender != slot_0).
+        sload_static(&mut asm, 0);
+        asm.op(0x33);
+        asm.op(0x14);
+        asm.jumpi("poke_revert");
+        sstore_static(&mut asm, 1, |a| {
+            a.push_u8(1);
+        });
+        asm.op(0x00);
+        asm.label("poke_revert");
+        asm.op(0x5f);
+        asm.op(0x80);
+        asm.op(0xfd);
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(&selector_hex("poke()"), &["poke()"]);
+        (asm.finish(), sigs)
+    }
+
+    fn callvalue_guard_forms_fixture() -> (Vec<u8>, SignatureMap) {
+        let vyper_style = selector("vyper_style()");
+        let solidity_style = selector("solidity_style()");
+        let mut asm = Asm::new();
+        emit_dispatcher(
+            &mut asm,
+            &[
+                ("fn_vyper_style", vyper_style),
+                ("fn_solidity_style", solidity_style),
+            ],
+            "revert_entry",
+        );
+
+        asm.label("fn_vyper_style");
+        // CALLVALUE -> JUMPI(revert) (Vyper-style guard).
+        asm.op(0x34);
+        asm.jumpi("vs_revert");
+        sstore_static(&mut asm, 0, |a| {
+            a.push_u8(1);
+        });
+        asm.op(0x00);
+        asm.label("vs_revert");
+        asm.op(0x5f);
+        asm.op(0x5f);
+        asm.op(0xfd);
+
+        asm.label("fn_solidity_style");
+        // CALLVALUE -> ISZERO -> JUMPI(body); REVERT.
+        emit_guard(&mut asm, "ss_ok");
+        sstore_static(&mut asm, 1, |a| {
+            a.push_u8(1);
+        });
+        asm.op(0x00);
+
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(&selector_hex("vyper_style()"), &["vyper_style()"]);
+        sigs.insert_function(&selector_hex("solidity_style()"), &["solidity_style()"]);
+        (asm.finish(), sigs)
+    }
+
+    fn diamond_fixture(stages: usize) -> (Vec<u8>, SignatureMap) {
+        let diamond = selector("diamond(uint256)");
+        let mut asm = Asm::new();
+        emit_dispatcher(&mut asm, &[("fn_diamond", diamond)], "revert_entry");
+        asm.label("fn_diamond");
+        emit_guard(&mut asm, "dia_ok");
+        for i in 0..stages {
+            let then_label = format!("stage_{i}_then");
+            let join_label = format!("stage_{i}_join");
+            asm.push_u8(i as u8);
+            emit_calldata_arg(&mut asm, 0);
+            asm.op(0x11); // GT: arg0 > i
+            asm.jumpi(&then_label);
+            sstore_static(&mut asm, 0, |a| {
+                a.push_u8(0);
+            });
+            asm.jump(&join_label);
+            asm.label(&then_label);
+            sstore_static(&mut asm, 0, |a| {
+                a.push_u8(1);
+            });
+            asm.jump(&join_label);
+            asm.label(&join_label);
+        }
+        asm.op(0x00);
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(&selector_hex("diamond(uint256)"), &["diamond(uint256)"]);
+        (asm.finish(), sigs)
+    }
+
+    fn irreducible_loop_fixture() -> (Vec<u8>, SignatureMap) {
+        let spin = selector("spin(uint256)");
+        let mut asm = Asm::new();
+        emit_dispatcher(&mut asm, &[("fn_spin", spin)], "revert_entry");
+        asm.label("fn_spin");
+        emit_guard(&mut asm, "spin_ok");
+        emit_calldata_arg(&mut asm, 0);
+        asm.jumpi("spin_a");
+        asm.jump("spin_b");
+        asm.label("spin_a");
+        asm.jump("spin_b");
+        asm.label("spin_b");
+        asm.jump("spin_a");
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(&selector_hex("spin(uint256)"), &["spin(uint256)"]);
+        (asm.finish(), sigs)
+    }
+
+    fn namespaced_storage_fixture() -> (Vec<u8>, SignatureMap) {
+        let mix = selector("mix(address,uint256,uint256)");
+        let mut ns_slot = topic0("example.erc7201.namespaced.storage");
+        ns_slot[31] = 0x00;
+        let mut asm = Asm::new();
+        emit_dispatcher(&mut asm, &[("fn_mix", mix)], "revert_entry");
+        asm.label("fn_mix");
+        emit_guard(&mut asm, "mix_ok");
+        // mapping_2[msg.sender][arg0] = arg1 (nested 2D mapping write).
+        emit_mapping_slot2(
+            &mut asm,
+            2,
+            |a| {
+                a.op(0x33);
+            },
+            |a| emit_calldata_arg(a, 0),
+        );
+        emit_calldata_arg(&mut asm, 1);
+        asm.op(0x90).op(0x55);
+        // packed slot_0 field read then written to a namespaced 256-bit slot.
+        sload_static(&mut asm, 0);
+        asm.push_u8(0xff);
+        asm.op(0x16);
+        asm.push_topic(ns_slot);
+        asm.op(0x55);
+        asm.push_topic(ns_slot);
+        asm.op(0x54);
+        emit_return_value(&mut asm, |_| {});
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(
+            &selector_hex("mix(address,uint256,uint256)"),
+            &["mix(address,uint256,uint256)"],
+        );
+        (asm.finish(), sigs)
+    }
+
+    fn mutability_matrix_fixture() -> (Vec<u8>, SignatureMap) {
+        let stamp = selector("stamp()");
+        let who = selector("who()");
+        let math = selector("math()");
+        let mut asm = Asm::new();
+        emit_dispatcher(
+            &mut asm,
+            &[("fn_stamp", stamp), ("fn_who", who), ("fn_math", math)],
+            "revert_entry",
+        );
+
+        asm.label("fn_stamp");
+        emit_guard(&mut asm, "st_ok");
+        asm.op(0x42); // TIMESTAMP
+        emit_return_value(&mut asm, |_| {});
+
+        asm.label("fn_who");
+        emit_guard(&mut asm, "who_ok");
+        asm.op(0x33); // CALLER
+        emit_return_value(&mut asm, |_| {});
+
+        asm.label("fn_math");
+        emit_guard(&mut asm, "math_ok");
+        emit_return_value(&mut asm, |a| {
+            a.push_u8(2);
+            a.push_u8(3);
+            a.op(0x01);
+        });
+
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(&selector_hex("stamp()"), &["stamp()"]);
+        sigs.insert_function(&selector_hex("who()"), &["who()"]);
+        sigs.insert_function(&selector_hex("math()"), &["math()"]);
+        (asm.finish(), sigs)
+    }
+
+    #[test]
+    fn adversarial_signature_map_injection_is_contained() {
+        let long_name = format!("{}()", "a".repeat(10_000));
+        assert_eq!(
+            sanitize_signature("transfer(address,uint256) */ contract Evil { } /*").as_deref(),
+            Some("transfer(address,uint256)")
+        );
+        assert_eq!(sanitize_signature("foo(\n\r\t\0)"), None);
+        assert_eq!(
+            sanitize_signature("bar(uint256); selfdestruct(msg.sender);//").as_deref(),
+            Some("bar(uint256)")
+        );
+        assert_eq!(sanitize_signature(&long_name), None);
+        assert_eq!(sanitize_signature("bad((uint256"), None);
+        assert_eq!(sanitize_signature("bad((uint256))"), None);
+        assert_eq!(
+            sanitize_signature("transfer(address,uint256)\u{202e} contract Evil {}").as_deref(),
+            Some("transfer(address,uint256)")
+        );
+        assert_eq!(sanitize_signature("trans\u{202e}fer()"), None);
+
+        let (code, _) = counter_fixture();
+        let mut sigs = SignatureMap::default();
+        sigs.insert_function(
+            &selector_hex("increment()"),
+            &["increment() */ contract Evil { } /*"],
+        );
+        sigs.insert_function(
+            &selector_hex("count()"),
+            &[
+                "count()\n\r\t\u{0}\u{202e}",
+                &format!("{}(\u{202e})", "z".repeat(10_000)),
+                "bad((uint256",
+                "bar(uint256); selfdestruct(msg.sender);//",
+            ],
+        );
+        let first = decompile_to_solidity(&code, &sigs);
+        let second = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&first.solidity);
+        assert_eq!(first.solidity, second.solidity);
+        assert_eq!(first.ast_json, second.ast_json);
+        assert!(
+            first
+                .solidity
+                .contains("function increment() external nonpayable")
+        );
+        assert!(first.solidity.contains("function count() external view"));
+        for forbidden in [
+            "/*",
+            "*/",
+            "Evil",
+            "selfdestruct(msg.sender)",
+            "\u{202e}",
+            "\u{0}",
+            "\u{7}",
+        ] {
+            assert!(
+                !first.solidity.contains(forbidden),
+                "forbidden fragment leaked: {forbidden:?}"
+            );
+        }
+        assert!(
+            !first.solidity.contains(&"z".repeat(64)),
+            "oversized signature name leaked into output"
+        );
+        assert!(first.solidity.lines().all(|line| line.len() < 512));
+    }
+
+    #[test]
+    fn inverted_blacklist_requirement_does_not_get_only_owner_modifier() {
+        let (code, sigs) = blacklist_fixture();
+        let out = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&out.solidity);
+        assert!(out.solidity.contains("require(msg.sender != slot_0);"));
+        assert!(!out.solidity.contains("onlyOwner"));
+        let f = out
+            .functions
+            .iter()
+            .find(|f| f.name == "poke")
+            .expect("poke function");
+        assert!(!f.modifiers.iter().any(|m| m == "onlyOwner"));
+        assert_eq!(f.mutability, "nonpayable");
+    }
+
+    #[test]
+    fn callvalue_guard_forms_both_render_nonpayable() {
+        let (code, sigs) = callvalue_guard_forms_fixture();
+        let out = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&out.solidity);
+        assert_eq!(out.functions.len(), 2);
+        for name in ["vyper_style", "solidity_style"] {
+            let f = out
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing function {name}"));
+            assert_eq!(f.mutability, "nonpayable", "{name} mutability");
+            assert!(
+                out.solidity
+                    .contains(&format!("function {name}() external nonpayable")),
+                "missing nonpayable signature for {name}"
+            );
+        }
+        assert!(out.solidity.matches("require(msg.value == 0);").count() >= 2);
+    }
+
+    #[test]
+    fn deep_50_stage_diamond_output_is_linear_and_fast() {
+        let (code, sigs) = diamond_fixture(50);
+        let start = std::time::Instant::now();
+        let out = decompile_to_solidity(&code, &sigs);
+        let elapsed = start.elapsed();
+        assert_balanced(&out.solidity);
+        assert!(
+            elapsed.as_secs_f64() < 0.150,
+            "50-stage diamond took {elapsed:?}"
+        );
+        let line_count = out.solidity.lines().count();
+        assert!(
+            line_count < 1000,
+            "non-linear diamond output: {line_count} lines"
+        );
+        let if_count = out
+            .functions
+            .iter()
+            .flat_map(|f| f.statements.iter())
+            .filter(|s| matches!(s, Statement::If { .. }))
+            .count();
+        assert_eq!(
+            if_count, 50,
+            "diamond stages should structure to exactly 50 flat branches, got {if_count}"
+        );
+        let out2 = decompile_to_solidity(&code, &sigs);
+        assert_eq!(out.solidity, out2.solidity);
+        assert_eq!(out.ast_json, out2.ast_json);
+    }
+
+    #[test]
+    fn irreducible_loop_terminates_gracefully() {
+        let (code, sigs) = irreducible_loop_fixture();
+        let start = std::time::Instant::now();
+        let out = decompile_to_solidity(&code, &sigs);
+        let elapsed = start.elapsed();
+        assert_balanced(&out.solidity);
+        assert!(
+            elapsed.as_secs_f64() < 0.500,
+            "irreducible loop took {elapsed:?}"
+        );
+        assert_eq!(out.functions.len(), 1);
+        assert_eq!(out.functions[0].mutability, "pure");
+        assert!(
+            out.solidity
+                .contains("function spin(uint256 arg0) external pure")
+        );
+        assert!(out.solidity.len() < 200_000);
+        let out2 = decompile_to_solidity(&code, &sigs);
+        assert_eq!(out.solidity, out2.solidity);
+        assert_eq!(out.ast_json, out2.ast_json);
+    }
+
+    #[test]
+    fn nested_mapping_namespaced_packed_storage_names_are_unique() {
+        let (code, sigs) = namespaced_storage_fixture();
+        let out = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&out.solidity);
+
+        let nested = out
+            .storage
+            .iter()
+            .find(|s| s.name == "mapping_2")
+            .expect("nested mapping declaration");
+        assert_eq!(nested.ty, "mapping(address => mapping(address => uint256))");
+
+        let packed = out
+            .storage
+            .iter()
+            .find(|s| s.name == "slot_0")
+            .expect("packed scalar declaration");
+        assert!(packed.packed);
+
+        let namespaced = out
+            .storage
+            .iter()
+            .find(|s| s.slot_hex.is_some())
+            .expect("namespaced slot declaration");
+        assert_eq!(namespaced.layout, "namespaced");
+        assert!(namespaced.read && namespaced.write);
+        assert!(out.solidity.contains("ERC-7201/namespaced 256-bit slot"));
+
+        let unique: BTreeSet<&str> = out.storage.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            unique.len(),
+            out.storage.len(),
+            "duplicate state variable name"
+        );
+        for decl in &out.storage {
+            let needle = format!(" internal {};", decl.name);
+            assert_eq!(
+                out.solidity.matches(&needle).count(),
+                1,
+                "state declaration emitted more than once: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_and_state_colliding_function_names_are_disambiguated() {
+        let (code, _) = counter_fixture();
+        let mut sigs = SignatureMap::default();
+        let inc_sel = selector_hex("increment()");
+        let cnt_sel = selector_hex("count()");
+        sigs.insert_function(&inc_sel, &["slot_0()"]);
+        sigs.insert_function(&cnt_sel, &["slot_0()"]);
+        let out = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&out.solidity);
+        assert_eq!(out.functions.len(), 2);
+        let names: BTreeSet<String> = out.functions.iter().map(|f| f.name.clone()).collect();
+        assert_eq!(names.len(), 2, "duplicate function names emitted");
+        let storage_names: BTreeSet<&str> = out.storage.iter().map(|s| s.name.as_str()).collect();
+        for f in &out.functions {
+            assert_ne!(f.name, "slot_0");
+            assert!(!storage_names.contains(f.name.as_str()));
+            assert!(out.solidity.contains(&format!("function {}(", f.name)));
+        }
+        let out2 = decompile_to_solidity(&code, &sigs);
+        assert_eq!(out.solidity, out2.solidity);
+        assert_eq!(out.ast_json, out2.ast_json);
+    }
+
+    #[test]
+    fn mutability_distinguishes_view_reads_and_pure_math() {
+        let (code, sigs) = mutability_matrix_fixture();
+        let out = decompile_to_solidity(&code, &sigs);
+        assert_balanced(&out.solidity);
+        let by_name = |name: &str| {
+            out.functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert_eq!(by_name("stamp").mutability, "view");
+        assert_eq!(by_name("who").mutability, "view");
+        assert_eq!(by_name("math").mutability, "pure");
+        assert!(out.solidity.contains("function stamp() external view"));
+        assert!(out.solidity.contains("function who() external view"));
+        assert!(out.solidity.contains("function math() external pure"));
+        for line in out.solidity.lines() {
+            assert!(!line.contains("Some("), "debug leak: {line}");
+            assert!(!line.contains("None"), "debug leak: {line}");
+            assert!(!line.contains("0x0x"), "double 0x leak: {line}");
+        }
     }
 }
