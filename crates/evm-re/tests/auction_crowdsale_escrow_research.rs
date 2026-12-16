@@ -248,6 +248,7 @@ enum Expr {
     Gt(Box<Expr>, Box<Expr>),
     Ge(Box<Expr>, Box<Expr>),
     Eq(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
     IsZero(Box<Expr>),
 }
 
@@ -280,7 +281,8 @@ fn emit_expr(asm: &mut Asm, expr: &Expr) {
         | Expr::Mul(a, b)
         | Expr::Lt(a, b)
         | Expr::Gt(a, b)
-        | Expr::Eq(a, b) => {
+        | Expr::Eq(a, b)
+        | Expr::Or(a, b) => {
             // EVM binary ops pop the top of stack as the left-hand operand.
             // Push the right-hand side first, then the left-hand side.
             emit_expr(asm, b);
@@ -292,6 +294,7 @@ fn emit_expr(asm: &mut Asm, expr: &Expr) {
                 Expr::Lt(..) => 0x10,
                 Expr::Gt(..) => 0x11,
                 Expr::Eq(..) => 0x14,
+                Expr::Or(..) => 0x17,
                 _ => unreachable!(),
             };
             asm.op(opcode);
@@ -622,7 +625,6 @@ struct ExprEvent {
     #[allow(dead_code)]
     pc: usize,
     value: Val,
-    guards: Vec<Guard>,
 }
 
 #[derive(Default)]
@@ -756,11 +758,7 @@ fn execute_insn(
             let interesting = interesting_val(&value);
             state.stack.push(value.clone());
             if interesting && record_allowed(trace, budget, fn_events) {
-                trace.exprs.push(ExprEvent {
-                    pc: insn.pc,
-                    value,
-                    guards: state.guards.clone(),
-                });
+                trace.exprs.push(ExprEvent { pc: insn.pc, value });
             }
         }
         0x15 => {
@@ -1090,6 +1088,7 @@ struct DutchFormula {
     price: Val,
     start_price: Val,
     start_time: Val,
+    rate: Val,
     decay: Val,
 }
 
@@ -1108,12 +1107,13 @@ fn match_decay(v: &Val) -> Option<(Val, Val)> {
 
 fn match_dutch_price(v: &Val) -> Option<DutchFormula> {
     if let Val::Bin(BinOp::Sub, start_price, decay) = v
-        && let Some((start_time, _rate)) = match_decay(decay)
+        && let Some((start_time, rate)) = match_decay(decay)
     {
         return Some(DutchFormula {
             price: v.clone(),
             start_price: (**start_price).clone(),
             start_time,
+            rate,
             decay: (**decay).clone(),
         });
     }
@@ -1143,8 +1143,9 @@ fn terminal_has_value(values: &[&Val], target: &Val) -> bool {
 fn price_has_floor_clamp(
     formula: &DutchFormula,
     guards: &[Guard],
-    terminal_values: &[&Val],
+    terminal_uses: &[(&Val, &[Guard])],
 ) -> bool {
+    let terminal_values: Vec<&Val> = terminal_uses.iter().map(|(v, _)| *v).collect();
     for g in guards {
         let Some(rel) = normalize_rel(&g.cond, g.truth) else {
             continue;
@@ -1153,7 +1154,7 @@ fn price_has_floor_clamp(
         if let Some((op, other)) = rel_orient_to(&rel, &formula.price)
             && matches!(op, RelOp::Gt | RelOp::Ge)
             && is_reserve_expr(other)
-            && terminal_has_value(terminal_values, other)
+            && terminal_has_value(&terminal_values, other)
         {
             return true;
         }
@@ -1163,9 +1164,32 @@ fn price_has_floor_clamp(
             && let Val::Bin(BinOp::Sub, start, reserve) = other
             && **start == formula.start_price
             && is_reserve_expr(reserve)
-            && terminal_has_value(terminal_values, reserve)
+            && terminal_has_value(&terminal_values, reserve)
         {
             return true;
+        }
+        // Form C: end-time clamp. The decaying branch is bounded above by
+        // `timestamp < endTime` (or `<=`), and the complementary
+        // `timestamp >= endTime` branch pays a distinct reserve value, so the
+        // elapsed interval and therefore the decay are bounded.
+        if let Some((op, end_time)) = rel_orient_to(&rel, &Val::Timestamp)
+            && matches!(op, RelOp::Lt | RelOp::Le)
+            && end_time.is_sload()
+            && end_time != &formula.start_time
+            && end_time != &formula.start_price
+            && end_time != &formula.rate
+        {
+            for &(value, tguards) in terminal_uses {
+                if is_reserve_expr(value)
+                    && value != &formula.start_time
+                    && value != &formula.start_price
+                    && value != &formula.rate
+                    && value != end_time
+                    && guards_imply_ts_ge(tguards, end_time)
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1179,13 +1203,6 @@ fn detect_dutch(selector: &str, entry_pc: usize, trace: &FunctionTrace) -> Optio
         .collect();
     let (_, formula) = matches.first()?;
 
-    let mut start_guard_ok = true;
-    for (ev, _) in &matches {
-        if !guards_imply_ts_ge(&ev.guards, &formula.start_time) {
-            start_guard_ok = false;
-        }
-    }
-
     let mut terminal_uses: Vec<(&Val, &[Guard])> = Vec::new();
     for r in &trace.returns {
         terminal_uses.push((&r.value, &r.guards));
@@ -1196,14 +1213,17 @@ fn detect_dutch(selector: &str, entry_pc: usize, trace: &FunctionTrace) -> Optio
     for s in &trace.stores {
         terminal_uses.push((&s.value, &s.guards));
     }
-    let terminal_values: Vec<&Val> = terminal_uses.iter().map(|(v, _)| *v).collect();
 
     let mut price_uses = 0usize;
     let mut floor_ok = true;
+    let mut start_guard_ok = true;
     for (value, guards) in &terminal_uses {
         if **value == formula.price {
             price_uses += 1;
-            if !price_has_floor_clamp(formula, guards, &terminal_values) {
+            if !guards_imply_ts_ge(guards, &formula.start_time) {
+                start_guard_ok = false;
+            }
+            if !price_has_floor_clamp(formula, guards, &terminal_uses) {
                 floor_ok = false;
             }
         }
@@ -1236,6 +1256,35 @@ fn detect_dutch(selector: &str, entry_pc: usize, trace: &FunctionTrace) -> Optio
 // Detector 3: missing bid increment / end-time guard polarity
 // ---------------------------------------------------------------------------
 
+fn positive_increment(v: &Val) -> Option<u64> {
+    if let Val::Bin(BinOp::Add, a, b) = v {
+        let (slot, inc) = match (a.as_ref(), b.as_ref()) {
+            (Val::Sload(_), Val::Const(n)) | (Val::Const(n), Val::Sload(_)) => (true, *n),
+            _ => (false, 0),
+        };
+        if slot {
+            return Some(inc);
+        }
+    }
+    None
+}
+
+fn is_strict_bid_increment(op: RelOp, other: &Val) -> bool {
+    if other.is_sload() {
+        // CALLVALUE > highestBid is strict; CALLVALUE >= highestBid allows tie hijack.
+        return op == RelOp::Gt;
+    }
+    if let Some(inc) = positive_increment(other) {
+        // CALLVALUE >= highestBid + minInc with minInc >= 1 is strict.
+        return match op {
+            RelOp::Gt => true,
+            RelOp::Ge => inc >= 1,
+            _ => false,
+        };
+    }
+    false
+}
+
 fn store_guard_checks(guards: &[Guard]) -> (bool, bool) {
     let mut strict_increment = false;
     let mut valid_end_time = false;
@@ -1243,16 +1292,19 @@ fn store_guard_checks(guards: &[Guard]) -> (bool, bool) {
         let Some(rel) = normalize_rel(&g.cond, g.truth) else {
             continue;
         };
-        // CALLVALUE > highestBid (strictly greater; reject >= / tie hijack).
+        // CALLVALUE > highestBid, or CALLVALUE >= highestBid + minInc (minInc >= 1);
+        // reject >= highestBid / tie hijack.
         if !strict_increment {
-            let op = if rel.left == Val::CallValue && rel.right.is_sload() {
-                Some(rel.op)
-            } else if rel.left.is_sload() && rel.right == Val::CallValue {
-                Some(flip_op(rel.op))
+            let oriented = if rel.left == Val::CallValue {
+                Some((rel.op, &rel.right))
+            } else if rel.right == Val::CallValue {
+                Some((flip_op(rel.op), &rel.left))
             } else {
                 None
             };
-            if op == Some(RelOp::Gt) {
+            if let Some((op, other)) = oriented
+                && is_strict_bid_increment(op, other)
+            {
                 strict_increment = true;
             }
         }
@@ -1319,22 +1371,31 @@ fn auth_identity(v: &Val) -> bool {
     v.is_sload() || matches!(v, Val::Const(n) if *n != 0)
 }
 
-fn has_caller_authorization(guards: &[Guard]) -> bool {
-    for g in guards {
-        let Some(rel) = normalize_rel(&g.cond, g.truth) else {
-            continue;
-        };
-        if rel.op != RelOp::Eq {
-            continue;
+fn caller_eq_identity(a: &Val, b: &Val) -> bool {
+    (a == &Val::Caller && auth_identity(b)) || (b == &Val::Caller && auth_identity(a))
+}
+
+fn cond_authorizes_caller(cond: &Val, truth: bool) -> bool {
+    match cond {
+        Val::IsZero(inner) => cond_authorizes_caller(inner, !truth),
+        // OR is true when any disjunct holds, so every disjunct must itself
+        // authorize the caller for the compound guard to be safe.
+        Val::Bin(BinOp::Or, a, b) if truth => {
+            cond_authorizes_caller(a, true) && cond_authorizes_caller(b, true)
         }
-        if rel.left == Val::Caller && auth_identity(&rel.right) {
-            return true;
+        // AND is true only when both operands hold; one authorizing operand suffices.
+        Val::Bin(BinOp::And, a, b) if truth => {
+            cond_authorizes_caller(a, true) || cond_authorizes_caller(b, true)
         }
-        if rel.right == Val::Caller && auth_identity(&rel.left) {
-            return true;
-        }
+        Val::Bin(BinOp::Eq, a, b) if truth => caller_eq_identity(a, b),
+        _ => false,
     }
-    false
+}
+
+fn has_caller_authorization(guards: &[Guard]) -> bool {
+    guards
+        .iter()
+        .any(|g| cond_authorizes_caller(&g.cond, g.truth))
 }
 
 fn collect_zero_slots(guards: &[Guard]) -> Vec<Val> {
@@ -1573,19 +1634,39 @@ fn body_push_refund_bid(asm: &mut Asm) {
     emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
 }
 
+fn body_push_refund_iszero_prev_bidder_bid(asm: &mut Asm) {
+    emit_bid_increment_and_time_guards_ok(asm);
+    let prev = Expr::Sload(SLOT_HIGHEST_BIDDER);
+    // if (highestBidder == address(0)) skip the refund CALL.
+    emit_if_goto(
+        asm,
+        &Expr::IsZero(Box::new(prev.clone())),
+        "push_iszero_skip",
+    );
+    emit_call_expect_ok(asm, &Expr::Sload(SLOT_HIGHEST_BID), &prev);
+    asm.label("push_iszero_skip");
+    emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
+    emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
+}
+
 fn body_graceful_fallback_bid(asm: &mut Asm) {
     emit_bid_increment_and_time_guards_ok(asm);
     let prev = Expr::Sload(SLOT_HIGHEST_BIDDER);
-    emit_if_goto(
-        asm,
-        &Expr::Eq(Box::new(prev.clone()), Box::new(Expr::Const(0))),
-        "grace_done",
-    );
+    emit_if_goto(asm, &Expr::IsZero(Box::new(prev.clone())), "grace_done");
     emit_call(asm, &Expr::Sload(SLOT_HIGHEST_BID), &prev);
-    // On success skip the pendingReturns credit; on failure fall through and credit.
-    asm.jumpi("grace_done");
-    emit_sstore(asm, SLOT_PENDING, &Expr::Sload(SLOT_HIGHEST_BID));
+    // if (!success) { pendingReturns[prevBidder] += highestBid; }
+    asm.op(0x15); // ISZERO
+    asm.jumpi("grace_credit");
     asm.jump("grace_done");
+    asm.label("grace_credit");
+    emit_sstore(
+        asm,
+        SLOT_PENDING,
+        &Expr::Add(
+            Box::new(Expr::Sload(SLOT_PENDING)),
+            Box::new(Expr::Sload(SLOT_HIGHEST_BID)),
+        ),
+    );
     asm.label("grace_done");
     emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
     emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
@@ -1608,6 +1689,11 @@ fn body_pull_over_push_bid(asm: &mut Asm) {
 fn body_withdraw_cei(asm: &mut Asm) {
     emit_sstore(asm, SLOT_PENDING, &Expr::Const(0));
     emit_call_expect_ok(asm, &Expr::Sload(SLOT_PENDING), &Expr::Caller);
+}
+
+fn body_withdraw_to_caller(asm: &mut Asm) {
+    emit_sstore(asm, SLOT_PENDING, &Expr::Const(0));
+    emit_call_expect_ok(asm, &Expr::Sload(SLOT_ESCROW_AMOUNT), &Expr::Caller);
 }
 
 fn dutch_price_expr() -> Expr {
@@ -1762,6 +1848,69 @@ fn body_dutch_inverted_floor(asm: &mut Asm) {
     emit_return(asm, &Expr::Sload(SLOT_START_PRICE));
 }
 
+fn body_dutch_end_time_clamp_clean(asm: &mut Asm) {
+    emit_if_goto(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_START_TIME)),
+        ),
+        "dutch_end_early",
+    );
+    emit_if_goto(
+        asm,
+        &Expr::Ge(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+        "dutch_end_late",
+    );
+    emit_return(asm, &dutch_price_expr());
+    asm.label("dutch_end_late");
+    emit_return(asm, &Expr::Sload(SLOT_RESERVE_PRICE));
+    asm.label("dutch_end_early");
+    emit_return(asm, &Expr::Sload(SLOT_START_PRICE));
+}
+
+fn body_dutch_end_time_clamp_missing_start(asm: &mut Asm) {
+    emit_if_goto(
+        asm,
+        &Expr::Ge(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+        "dutch_nostart_end_late",
+    );
+    emit_return(asm, &dutch_price_expr());
+    asm.label("dutch_nostart_end_late");
+    emit_return(asm, &Expr::Sload(SLOT_RESERVE_PRICE));
+}
+
+fn body_dutch_inverted_end_time_clamp(asm: &mut Asm) {
+    emit_if_goto(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_START_TIME)),
+        ),
+        "dutch_invend_early",
+    );
+    // Inverted clamp: returns reserve before endTime and lets decay continue after.
+    emit_if_goto(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+        "dutch_invend_reserve",
+    );
+    emit_return(asm, &dutch_price_expr());
+    asm.label("dutch_invend_reserve");
+    emit_return(asm, &Expr::Sload(SLOT_RESERVE_PRICE));
+    asm.label("dutch_invend_early");
+    emit_return(asm, &Expr::Sload(SLOT_START_PRICE));
+}
+
 fn body_dutch_buy_clean(asm: &mut Asm) {
     // require(timestamp >= startTime)
     emit_require(
@@ -1803,6 +1952,96 @@ fn body_bid_missing_end_time(asm: &mut Asm) {
 }
 
 fn body_bid_missing_increment(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+    );
+    emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
+    emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
+}
+
+fn body_bid_add_increment_guard(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Ge(
+            Box::new(Expr::CallValue),
+            Box::new(Expr::Add(
+                Box::new(Expr::Sload(SLOT_HIGHEST_BID)),
+                Box::new(Expr::Const(100)),
+            )),
+        ),
+    );
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+    );
+    emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
+    emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
+}
+
+fn body_bid_reversed_add_increment_guard(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Le(
+            Box::new(Expr::Add(
+                Box::new(Expr::Const(100)),
+                Box::new(Expr::Sload(SLOT_HIGHEST_BID)),
+            )),
+            Box::new(Expr::CallValue),
+        ),
+    );
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+    );
+    emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
+    emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
+}
+
+fn body_bid_raw_lt_add_increment_guard(asm: &mut Asm) {
+    // if (msg.value < highestBid + 100) revert;
+    emit_if_goto(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::CallValue),
+            Box::new(Expr::Add(
+                Box::new(Expr::Sload(SLOT_HIGHEST_BID)),
+                Box::new(Expr::Const(100)),
+            )),
+        ),
+        "revert_tail",
+    );
+    emit_require(
+        asm,
+        &Expr::Lt(
+            Box::new(Expr::Timestamp),
+            Box::new(Expr::Sload(SLOT_END_TIME)),
+        ),
+    );
+    emit_sstore(asm, SLOT_HIGHEST_BIDDER, &Expr::Caller);
+    emit_sstore(asm, SLOT_HIGHEST_BID, &Expr::CallValue);
+}
+
+fn body_bid_zero_add_increment_tie_hijack(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Ge(
+            Box::new(Expr::CallValue),
+            Box::new(Expr::Add(
+                Box::new(Expr::Sload(SLOT_HIGHEST_BID)),
+                Box::new(Expr::Const(0)),
+            )),
+        ),
+    );
     emit_require(
         asm,
         &Expr::Lt(
@@ -1872,6 +2111,106 @@ fn body_bid_nondominating_time_check(asm: &mut Asm) {
             Box::new(Expr::Sload(SLOT_END_TIME)),
         ),
     );
+}
+
+fn body_escrow_compound_auth_clean(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Or(
+            Box::new(Expr::Eq(
+                Box::new(Expr::Caller),
+                Box::new(Expr::Sload(SLOT_BUYER)),
+            )),
+            Box::new(Expr::Eq(
+                Box::new(Expr::Caller),
+                Box::new(Expr::Sload(SLOT_ARBITER)),
+            )),
+        ),
+    );
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(SLOT_RELEASED))));
+    emit_sstore(asm, SLOT_RELEASED, &Expr::Const(1));
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+}
+
+fn body_escrow_compound_origin_branch(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Or(
+            Box::new(Expr::Eq(
+                Box::new(Expr::Caller),
+                Box::new(Expr::Sload(SLOT_BUYER)),
+            )),
+            Box::new(Expr::Eq(
+                Box::new(Expr::Origin),
+                Box::new(Expr::Sload(SLOT_ARBITER)),
+            )),
+        ),
+    );
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(SLOT_RELEASED))));
+    emit_sstore(asm, SLOT_RELEASED, &Expr::Const(1));
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+}
+
+fn body_escrow_check_only_release(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Eq(Box::new(Expr::Caller), Box::new(Expr::Sload(SLOT_ARBITER))),
+    );
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(SLOT_RELEASED))));
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+}
+
+fn body_escrow_write_only_release(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Eq(Box::new(Expr::Caller), Box::new(Expr::Sload(SLOT_ARBITER))),
+    );
+    emit_sstore(asm, SLOT_RELEASED, &Expr::Const(1));
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+}
+
+fn body_escrow_swapped_release_slots(asm: &mut Asm) {
+    emit_require(
+        asm,
+        &Expr::Eq(Box::new(Expr::Caller), Box::new(Expr::Sload(SLOT_ARBITER))),
+    );
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(SLOT_PENDING))));
+    emit_sstore(asm, SLOT_RELEASED, &Expr::Const(1));
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+}
+
+fn body_escrow_checks_after_call(asm: &mut Asm) {
+    emit_call_expect_ok(
+        asm,
+        &Expr::Sload(SLOT_ESCROW_AMOUNT),
+        &Expr::Sload(SLOT_BUYER),
+    );
+    emit_require(
+        asm,
+        &Expr::Eq(Box::new(Expr::Caller), Box::new(Expr::Sload(SLOT_ARBITER))),
+    );
+    emit_require(asm, &Expr::IsZero(Box::new(Expr::Sload(SLOT_RELEASED))));
+    emit_sstore(asm, SLOT_RELEASED, &Expr::Const(1));
 }
 
 fn body_escrow_clean(asm: &mut Asm) {
@@ -2021,6 +2360,14 @@ fn push_refund_bid_is_critical() {
 }
 
 #[test]
+fn push_refund_with_iszero_prev_bidder_conditional_is_critical() {
+    let code = build_contract(&[(SEL_BID, "fn_bid", body_push_refund_iszero_prev_bidder_bid)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_PUSH_REFUND, Severity::Critical);
+    assert_no_detector(&report, DETECTOR_BID_GUARDS);
+}
+
+#[test]
 fn push_refund_place_bid_and_bid_uint_selectors_are_detected() {
     for (selector, label) in [
         (SEL_PLACE_BID, "fn_place_bid"),
@@ -2040,6 +2387,17 @@ fn pull_over_push_english_auction_is_clean() {
         (SEL_WITHDRAW, "fn_withdraw", body_withdraw_cei),
     ]);
     let report = analyze_auction_contract(&code);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
+fn withdraw_pull_payment_to_caller_is_clean() {
+    let code = build_contract(&[
+        (SEL_BID, "fn_bid", body_pull_over_push_bid),
+        (SEL_WITHDRAW, "fn_withdraw", body_withdraw_to_caller),
+    ]);
+    let report = analyze_auction_contract(&code);
+    assert_no_detector(&report, DETECTOR_PUSH_REFUND);
     assert!(report.findings.is_empty(), "report: {report:#?}");
 }
 
@@ -2094,6 +2452,37 @@ fn dutch_decay_limit_clamp_is_clean() {
 }
 
 #[test]
+fn dutch_end_time_clamp_with_start_guard_is_clean() {
+    let code = build_contract(&[(SEL_GET_PRICE, "fn_price", body_dutch_end_time_clamp_clean)]);
+    let report = analyze_auction_contract(&code);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
+fn dutch_end_time_clamp_missing_start_time_is_high() {
+    let code = build_contract(&[(
+        SEL_GET_PRICE,
+        "fn_price",
+        body_dutch_end_time_clamp_missing_start,
+    )]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_DUTCH, Severity::High);
+    assert!(report.findings[0].summary.contains("start_time"));
+}
+
+#[test]
+fn dutch_inverted_end_time_clamp_is_high() {
+    let code = build_contract(&[(
+        SEL_GET_PRICE,
+        "fn_price",
+        body_dutch_inverted_end_time_clamp,
+    )]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_DUTCH, Severity::High);
+    assert!(report.findings[0].summary.contains("floor_clamp"));
+}
+
+#[test]
 fn dutch_buy_with_clamped_price_and_start_guard_is_clean() {
     let code = build_contract(&[(SEL_BUY, "fn_buy", body_dutch_buy_clean)]);
     let report = analyze_auction_contract(&code);
@@ -2114,6 +2503,27 @@ fn bid_missing_increment_guard_is_high() {
     let report = analyze_auction_contract(&code);
     assert_finding(&report, DETECTOR_BID_GUARDS, Severity::High);
     assert!(report.findings[0].summary.contains("bid_increment"));
+}
+
+#[test]
+fn bid_add_increment_guard_is_clean() {
+    for body in [
+        body_bid_add_increment_guard as FunctionBody,
+        body_bid_reversed_add_increment_guard as FunctionBody,
+        body_bid_raw_lt_add_increment_guard as FunctionBody,
+    ] {
+        let code = build_contract(&[(SEL_BID, "fn_bid", body)]);
+        let report = analyze_auction_contract(&code);
+        assert!(report.findings.is_empty(), "report: {report:#?}");
+    }
+}
+
+#[test]
+fn bid_zero_add_increment_tie_hijack_is_high() {
+    let code = build_contract(&[(SEL_BID, "fn_bid", body_bid_zero_add_increment_tie_hijack)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_BID_GUARDS, Severity::High);
+    assert!(report.findings[0].summary.contains("strict_bid_increment"));
 }
 
 #[test]
@@ -2187,6 +2597,59 @@ fn escrow_refund_selector_unprotected_is_detected() {
 }
 
 #[test]
+fn escrow_compound_buyer_or_arbiter_auth_is_clean() {
+    let code = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_compound_auth_clean)]);
+    let report = analyze_auction_contract(&code);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
+}
+
+#[test]
+fn escrow_compound_origin_or_branch_is_rejected() {
+    let code = build_contract(&[(
+        SEL_RELEASE,
+        "fn_release",
+        body_escrow_compound_origin_branch,
+    )]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_ESCROW, Severity::Critical);
+    assert!(report.findings[0].summary.contains("authorization"));
+}
+
+#[test]
+fn escrow_check_only_release_flag_is_rejected() {
+    let code = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_check_only_release)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_ESCROW, Severity::Critical);
+    assert!(report.findings[0].summary.contains("single_release"));
+}
+
+#[test]
+fn escrow_write_only_release_flag_is_rejected() {
+    let code = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_write_only_release)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_ESCROW, Severity::Critical);
+    assert!(report.findings[0].summary.contains("single_release"));
+}
+
+#[test]
+fn escrow_swapped_release_slots_are_rejected() {
+    let code = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_swapped_release_slots)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_ESCROW, Severity::Critical);
+    assert!(report.findings[0].summary.contains("single_release"));
+}
+
+#[test]
+fn escrow_checks_after_call_are_rejected() {
+    let code = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_checks_after_call)]);
+    let report = analyze_auction_contract(&code);
+    assert_finding(&report, DETECTOR_ESCROW, Severity::Critical);
+    let summary = &report.findings[0].summary;
+    assert!(summary.contains("authorization"), "summary: {summary}");
+    assert!(summary.contains("single_release"), "summary: {summary}");
+}
+
+#[test]
 fn arbiter_gated_single_release_escrow_is_clean() {
     let code = build_contract(&[
         (SEL_RELEASE, "fn_release", body_escrow_clean),
@@ -2217,6 +2680,30 @@ fn cbor_metadata_anti_spoof_is_stripped() {
     assert_eq!(report.exec_len, clean_len);
     assert!(report.findings.is_empty(), "report: {report:#?}");
     assert!(report.raw_len > clean_len);
+}
+
+#[test]
+fn cbor_and_dead_data_with_bid_and_release_selectors_do_not_trigger() {
+    let mut raw = build_contract(&[(SEL_RELEASE, "fn_release", body_escrow_clean)]);
+    let clean_len = raw.len();
+    let mut spoof = Vec::new();
+    spoof.extend_from_slice(&SEL_BID.to_be_bytes());
+    spoof.extend_from_slice(&[0x34, 0xf1, 0x15, 0x5f, 0xfd]);
+    spoof.extend_from_slice(&SEL_RELEASE.to_be_bytes());
+    spoof.extend_from_slice(&[0x33, 0x54, 0x60, 0x01, 0x55, 0xf1]);
+    let mut cbor = Vec::new();
+    cbor.push(0xa2); // map(2)
+    cbor.extend_from_slice(&[0x64, b's', b'o', b'l', b'c']);
+    cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x14]);
+    cbor.extend_from_slice(&[0x64, b'd', b'a', b't', b'a']);
+    cbor.extend_from_slice(&cbor_bytes(&spoof));
+    let cbor_len = cbor.len() as u16;
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&cbor_len.to_be_bytes());
+
+    let report = analyze_auction_contract(&raw);
+    assert_eq!(report.exec_len, clean_len);
+    assert!(report.findings.is_empty(), "report: {report:#?}");
 }
 
 #[test]
