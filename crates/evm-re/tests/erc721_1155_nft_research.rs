@@ -5,7 +5,7 @@
 //! APIs (`disasm`, `cfg`, `metadata`, `selector`, `keccak256_hex`) so it remains
 //! conflict-free with ongoing engine work.
 
-use evm_re::cfg::ControlFlowGraph;
+use evm_re::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::metadata::strip_metadata;
 use evm_re::selector::analyze_dispatch_and_events;
@@ -87,6 +87,8 @@ const ERC1155_ID: u32 = 0xd9b6_7a26;
 const ERC1155_METADATA_URI_ID: u32 = 0x0e89_341c;
 const ERC2981_ID: u32 = 0x2a55_205a;
 const ERC4906_ID: u32 = 0x4906_4906;
+/// ERC-165 requires `supportsInterface(0xffffffff)` to always return `false`.
+const ERC165_INVALID_ID: u32 = 0xffff_ffff;
 
 const INTERFACE_NAMES: &[(u32, &str)] = &[
     (ERC165_ID, "ERC165"),
@@ -269,8 +271,230 @@ fn required_selectors_for(id: u32) -> Option<(&'static str, &'static [u32])> {
     }
 }
 
+/// Solidity ABI-encodes `bytes4` left-aligned in a 32-byte word, so a PUSH32 constant
+/// such as `0x80ac58cd0000...0000` represents the same 4-byte value as `PUSH4 0x80ac58cd`.
+fn left_aligned_push32_word(insn: &Instruction) -> Option<u32> {
+    if insn.opcode.byte != 0x7f || insn.immediate.len() != 32 {
+        return None;
+    }
+    if insn.immediate[4..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut id = [0u8; 4];
+    id.copy_from_slice(&insn.immediate[..4]);
+    Some(u32::from_be_bytes(id))
+}
+
 fn push_matches_u32(insn: &Instruction, value: u32) -> bool {
-    insn.opcode.is_push() && insn.imm_as_u64() == Some(u64::from(value))
+    insn.opcode.is_push()
+        && (insn.imm_as_u64() == Some(u64::from(value))
+            || left_aligned_push32_word(insn) == Some(value))
+}
+
+/// Extract a known ERC-165 interface id from either a right-aligned `PUSH1..4`/`PUSH32`
+/// or a left-aligned ABI-encoded `PUSH32` constant.
+fn push_interface_id(insn: &Instruction) -> Option<u32> {
+    if !insn.opcode.is_push() {
+        return None;
+    }
+    let id = match insn.imm_as_u64() {
+        Some(v) => u32::try_from(v).ok()?,
+        None => left_aligned_push32_word(insn)?,
+    };
+    if id == ERC165_INVALID_ID {
+        return None;
+    }
+    interface_name(id)?;
+    Some(id)
+}
+
+fn block_at_pc(cfg: &ControlFlowGraph, pc: usize) -> Option<&BasicBlock> {
+    cfg.blocks
+        .range(..=pc)
+        .next_back()
+        .map(|(_, block)| block)
+        .filter(|block| pc >= block.start_pc && pc < block.end_pc)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticReturn {
+    False,
+    True,
+    Unknown,
+}
+
+/// Lightweight straight-line stack simulation to classify a RETURN block's result word as
+/// statically false (`0` / empty), statically true (non-zero), or unknown.
+fn classify_block_return(insns: &[Instruction], block: &BasicBlock) -> StaticReturn {
+    if !block.ends_with_return {
+        return StaticReturn::Unknown;
+    }
+    let mut stack: Vec<Option<u64>> = Vec::new();
+    let mut mem0: Option<u64> = None;
+    let mut return_word: Option<Option<u64>> = None;
+    for insn in &insns[block.insn_start..block.insn_end] {
+        let b = insn.opcode.byte;
+        match b {
+            0x5f => stack.push(Some(0)),
+            0x60..=0x7f => stack.push(insn.imm_as_u64()),
+            0x80..=0x8f => {
+                let n = usize::from(b - 0x80);
+                let val = stack
+                    .len()
+                    .checked_sub(1 + n)
+                    .and_then(|idx| stack.get(idx).copied())
+                    .flatten();
+                stack.push(val);
+            }
+            0x90..=0x9f => {
+                let n = usize::from(b - 0x90);
+                if let Some(top) = stack.len().checked_sub(1)
+                    && top >= n
+                {
+                    stack.swap(top, top - n);
+                }
+            }
+            0x50 => {
+                stack.pop();
+            }
+            0x52 => {
+                // MSTORE pops offset then value.
+                let offset = stack.pop().flatten();
+                let value = stack.pop().flatten();
+                if offset == Some(0) {
+                    mem0 = value;
+                }
+            }
+            0xf3 => {
+                // RETURN pops offset then size.
+                let offset = stack.pop().flatten();
+                let size = stack.pop().flatten();
+                return_word = match size {
+                    Some(0) => Some(Some(0)),
+                    Some(sz) if sz > 0 && offset == Some(0) => Some(mem0),
+                    _ => Some(None),
+                };
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    stack.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(None);
+                }
+            }
+        }
+    }
+    match return_word {
+        Some(Some(0)) => StaticReturn::False,
+        Some(Some(_)) => StaticReturn::True,
+        _ => StaticReturn::Unknown,
+    }
+}
+
+fn function_returns_static_false_only(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry_pc: usize,
+) -> bool {
+    let reachable = cfg.reachable_from(entry_pc, MAX_REACHABLE_BLOCKS);
+    let mut saw_return = false;
+    for pc in reachable {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        if !block.ends_with_return {
+            continue;
+        }
+        saw_return = true;
+        if classify_block_return(insns, block) != StaticReturn::False {
+            return false;
+        }
+    }
+    saw_return
+}
+
+fn path_returns_static_false(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    start_pc: usize,
+) -> bool {
+    let reachable = cfg.reachable_from(start_pc, 32);
+    if reachable.is_empty() {
+        return false;
+    }
+    let mut saw_return = false;
+    for pc in reachable {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue;
+        };
+        if block.ends_with_return {
+            saw_return = true;
+            if classify_block_return(insns, block) != StaticReturn::False {
+                return false;
+            }
+        } else if block.ends_with_stop || block.ends_with_revert {
+            return false;
+        }
+    }
+    saw_return
+}
+
+/// Return true when a pushed interface id takes a comparison branch whose matching path
+/// statically returns `false` (e.g. `if (id == 0x... ) return false; return true;`).
+fn id_is_rejected_by_branch(insns: &[Instruction], cfg: &ControlFlowGraph, push_pc: usize) -> bool {
+    let Some(block) = block_at_pc(cfg, push_pc) else {
+        return false;
+    };
+    let slice = &insns[block.insn_start..block.insn_end];
+    let Some(start) = slice.iter().position(|insn| insn.pc == push_pc) else {
+        return false;
+    };
+    for j in start + 1..slice.len() {
+        let b = slice[j].opcode.byte;
+        if slice[j].opcode.is_terminator && b != 0x57 {
+            break;
+        }
+        let compare = match b {
+            0x14 => Some(0x14),
+            0x18 | 0x03 => Some(0x18),
+            _ => None,
+        };
+        let Some(cmp) = compare else {
+            if b == 0x57 {
+                break;
+            }
+            continue;
+        };
+        let mut negated = false;
+        let mut k = j + 1;
+        while k < slice.len() && slice[k].opcode.byte != 0x57 {
+            if slice[k].opcode.byte == 0x15 {
+                negated = true;
+            }
+            k += 1;
+        }
+        if k >= slice.len() {
+            break;
+        }
+        let jumpi_pc = slice[k].pc;
+        let Some(jump_block) = block_at_pc(cfg, jumpi_pc) else {
+            break;
+        };
+        let match_kind = match (cmp, negated) {
+            (0x14, false) => EdgeKind::ConditionalJumpTrue,
+            (0x14, true) => EdgeKind::ConditionalJumpFalse,
+            (_, true) => EdgeKind::ConditionalJumpTrue,
+            (_, false) => EdgeKind::ConditionalJumpFalse,
+        };
+        if let Some(edge) = jump_block.edges.iter().find(|e| e.kind == match_kind)
+            && path_returns_static_false(insns, cfg, edge.target_pc)
+        {
+            return true;
+        }
+        break;
+    }
+    false
 }
 
 fn push_matches_any_callback(insn: &Instruction) -> bool {
@@ -306,17 +530,18 @@ fn extract_supported_interfaces(
     let Some(&entry_pc) = entries.get(&SEL_SUPPORTS_INTERFACE) else {
         return Vec::new();
     };
+    if function_returns_static_false_only(insns, cfg, entry_pc) {
+        return Vec::new();
+    }
     let mut ids = BTreeSet::new();
     for insn in reachable_insns(insns, cfg, entry_pc) {
-        if !insn.opcode.is_push() {
+        let Some(id) = push_interface_id(insn) else {
+            continue;
+        };
+        if id_is_rejected_by_branch(insns, cfg, insn.pc) {
             continue;
         }
-        if let Some(value) = insn.imm_as_u64()
-            && let Ok(id) = u32::try_from(value)
-            && interface_name(id).is_some()
-        {
-            ids.insert(id);
-        }
+        ids.insert(id);
     }
     ids.into_iter()
         .map(|id| SupportedInterface {
@@ -375,8 +600,8 @@ fn find_callback_call(insns: &[&Instruction], selector: u32) -> Option<(usize, u
     None
 }
 
-/// Return the nearest preceding static PUSH value (used to approximate a storage slot).
-fn previous_push_u64(insns: &[&Instruction], idx: usize) -> Option<u64> {
+/// Return the nearest preceding static PUSH value (used to approximate a storage key).
+fn nearest_push_u64(insns: &[&Instruction], idx: usize) -> Option<u64> {
     let start = idx.saturating_sub(3);
     for insn in insns[start..idx].iter().rev() {
         if insn.opcode.is_push() {
@@ -386,103 +611,215 @@ fn previous_push_u64(insns: &[&Instruction], idx: usize) -> Option<u64> {
     None
 }
 
-/// Heuristic reentrancy lock detection: transient `TLOAD`/`TSTORE` guard or the classic
-/// `SLOAD -> ISZERO -> JUMPI -> REVERT` storage guard with a matching pre-call `SSTORE`
-/// acquire of the same static slot.
-fn has_reentrancy_lock(insns: &[&Instruction], call_pc: usize) -> bool {
-    if insns
-        .iter()
-        .any(|insn| insn.pc < call_pc && matches!(insn.opcode.byte, 0x5c | 0x5d))
-    {
-        return true;
-    }
-
-    for (idx, insn) in insns.iter().enumerate() {
-        if insn.pc >= call_pc {
-            break;
-        }
-        if insn.opcode.byte != 0x54 {
-            // SLOAD
-            continue;
-        }
-        let sload_slot = previous_push_u64(insns, idx);
-
-        let iszero_idx = (idx + 1..(idx + 5).min(insns.len())).find(|&j| {
-            if insns[j].pc >= call_pc {
-                return false;
-            }
-            insns[j].opcode.byte == 0x15
-        });
-        let Some(zi) = iszero_idx else {
-            continue;
-        };
-
-        let jumpi_idx = (zi + 1..(zi + 5).min(insns.len())).find(|&j| {
-            if insns[j].pc >= call_pc {
-                return false;
-            }
-            insns[j].opcode.byte == 0x57
-        });
-        let Some(ji) = jumpi_idx else {
-            continue;
-        };
-
-        let revert_near = insns[ji + 1..(ji + 4).min(insns.len())]
-            .iter()
-            .any(|i| i.opcode.byte == 0xfd);
-        if !revert_near {
-            continue;
-        }
-
-        for (k, candidate) in insns.iter().enumerate() {
-            if candidate.pc >= call_pc {
+/// Approximate the stack operands of `SSTORE`/`TSTORE`: `(key, value)` where the code
+/// shape is `PUSH value; PUSH key; SSTORE/TSTORE`.
+fn write_operands(insns: &[&Instruction], idx: usize) -> (Option<u64>, Option<u64>) {
+    let start = idx.saturating_sub(4);
+    let mut pushes = Vec::new();
+    for j in (start..idx).rev() {
+        let insn = insns[j];
+        if insn.opcode.is_push() {
+            pushes.push(insn.imm_as_u64());
+            if pushes.len() == 2 {
                 break;
             }
-            if candidate.opcode.byte != 0x55 {
-                continue;
+        } else if matches!(insn.opcode.byte, 0x55 | 0x5d | 0x57 | 0x5b | 0xfd | 0xf3) {
+            break;
+        }
+    }
+    let key = pushes.first().copied().flatten();
+    let value = pushes.get(1).copied().flatten();
+    (key, value)
+}
+
+#[derive(Debug, Default)]
+struct PreWrites {
+    sstore: BTreeMap<u64, Option<u64>>,
+    tstore: BTreeMap<u64, Option<u64>>,
+}
+
+impl PreWrites {
+    fn record(&mut self, opcode: u8, key: Option<u64>, value: Option<u64>) {
+        let Some(slot) = key else {
+            return;
+        };
+        let map = if opcode == 0x55 {
+            &mut self.sstore
+        } else {
+            &mut self.tstore
+        };
+        map.insert(slot, value);
+    }
+}
+
+#[derive(Debug, Default)]
+struct LockInfo {
+    detected: bool,
+    pre_writes: PreWrites,
+}
+
+/// Recognize the guard shape after an `SLOAD`: a `JUMPI` whose taken/fallthrough path
+/// reaches a `REVERT`. Covers both `SLOAD -> ISZERO -> JUMPI` and the OZ-style
+/// `SLOAD -> PUSH ENTERED -> EQ -> JUMPI -> REVERT` comparison.
+fn sload_has_revert_guard(
+    insns: &[&Instruction],
+    cfg: &ControlFlowGraph,
+    sload_idx: usize,
+    call_pc: usize,
+) -> bool {
+    let limit = (sload_idx + 18).min(insns.len());
+    for j in sload_idx + 1..limit {
+        if insns[j].pc >= call_pc {
+            break;
+        }
+        match insns[j].opcode.byte {
+            0x57 => {
+                let jumpi_pc = insns[j].pc;
+                if let Some(block) = block_at_pc(cfg, jumpi_pc) {
+                    for edge in &block.edges {
+                        if let Some(target) = cfg.blocks.get(&edge.target_pc) {
+                            if target.ends_with_revert {
+                                return true;
+                            }
+                            if target.edges.len() == 1
+                                && cfg
+                                    .blocks
+                                    .get(&target.edges[0].target_pc)
+                                    .is_some_and(|b| b.ends_with_revert)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                let after = (j + 1..(j + 5).min(insns.len()))
+                    .take_while(|&k| insns[k].pc < call_pc)
+                    .any(|k| insns[k].opcode.byte == 0xfd);
+                return after;
             }
-            let sstore_slot = previous_push_u64(insns, k);
-            let slot_matches = match (sload_slot, sstore_slot) {
-                (Some(a), Some(b)) => a == b,
-                // Unknown stack-derived slot: still accept the guard pattern if an SSTORE
-                // acquisition occurs before the callback.
-                _ => true,
-            };
-            if slot_matches {
-                return true;
+            0x55 | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa | 0xfd | 0xfe | 0xf3 | 0x56 => {
+                return false;
             }
+            _ => {}
         }
     }
     false
 }
 
+/// Collect reentrancy-lock evidence before an outbound CALL: transient TLOAD/TSTORE
+/// guards, or a guarded SLOAD followed by a matching nonzero SSTORE acquire.
+fn collect_lock_info(insns: &[&Instruction], cfg: &ControlFlowGraph, call_pc: usize) -> LockInfo {
+    let mut info = LockInfo::default();
+    let mut transient_guard = false;
+    let mut guarded_sloads: Vec<Option<u64>> = Vec::new();
+
+    for (idx, insn) in insns.iter().enumerate() {
+        if insn.pc >= call_pc {
+            break;
+        }
+        match insn.opcode.byte {
+            0x5c => transient_guard = true,
+            0x5d => {
+                let (key, value) = write_operands(insns, idx);
+                info.pre_writes.record(0x5d, key, value);
+                if value != Some(0) {
+                    transient_guard = true;
+                }
+            }
+            0x55 => {
+                let (key, value) = write_operands(insns, idx);
+                info.pre_writes.record(0x55, key, value);
+            }
+            0x54 if sload_has_revert_guard(insns, cfg, idx, call_pc) => {
+                guarded_sloads.push(nearest_push_u64(insns, idx));
+            }
+            _ => {}
+        }
+    }
+
+    for sload_slot in guarded_sloads {
+        let acquired = match sload_slot {
+            Some(slot) => info
+                .pre_writes
+                .sstore
+                .iter()
+                .any(|(candidate, value)| *candidate == slot && *value != Some(0)),
+            // Unknown stack-derived slot: accept a pre-call SSTORE acquire shape.
+            None => info
+                .pre_writes
+                .sstore
+                .values()
+                .any(|value| *value != Some(0)),
+        };
+        if acquired {
+            info.detected = true;
+        }
+    }
+    if transient_guard {
+        info.detected = true;
+    }
+    info
+}
+
+/// True when a post-callback write is just releasing an already-acquired lock:
+/// e.g. `SSTORE(lock, 1)` (OZ NOT_ENTERED) or `TSTORE(lock, 0)` after acquiring the same
+/// slot with a different, non-zero value.
+fn is_lock_unlock_write(insns: &[&Instruction], idx: usize, lock: &LockInfo) -> bool {
+    let opcode = insns[idx].opcode.byte;
+    let (key, value) = write_operands(insns, idx);
+    let Some(slot) = key else {
+        return false;
+    };
+    let pre_value = match opcode {
+        0x55 => lock.pre_writes.sstore.get(&slot),
+        0x5d => lock.pre_writes.tstore.get(&slot),
+        _ => None,
+    };
+    let Some(&pre_value) = pre_value else {
+        return false;
+    };
+    let unlocked_value = matches!(value, Some(0) | Some(1));
+    let changed = pre_value != value;
+    let pre_locked = pre_value != Some(0);
+    unlocked_value && changed && pre_locked
+}
+
 fn analyze_callbacks(
     function_sel: u32,
     function_insns: &[&Instruction],
+    cfg: &ControlFlowGraph,
     findings: &mut Vec<Finding>,
 ) {
     for &(callback_sel, callback_name) in CALLBACKS {
         let Some((_selector_pc, call_pc)) = find_callback_call(function_insns, callback_sel) else {
             continue;
         };
-        let post_update = function_insns
-            .iter()
-            .find(|insn| insn.pc > call_pc && insn.opcode.byte == 0x55);
-        let Some(sstore) = post_update else {
-            continue;
-        };
-        if has_reentrancy_lock(function_insns, call_pc) {
+        let lock = collect_lock_info(function_insns, cfg, call_pc);
+        if lock.detected {
             continue;
         }
+        let mut post_update: Option<&Instruction> = None;
+        for (idx, insn) in function_insns.iter().enumerate() {
+            if insn.pc > call_pc
+                && matches!(insn.opcode.byte, 0x55 | 0x5d)
+                && !is_lock_unlock_write(function_insns, idx, &lock)
+            {
+                post_update = Some(*insn);
+                break;
+            }
+        }
+        let Some(post_update) = post_update else {
+            continue;
+        };
         findings.push(Finding {
             code: "CallbackBeforeStateUpdate".to_string(),
             severity: Severity::High,
             function: selector_hex(function_sel),
             detail: format!(
-                "outbound {callback_name} call at pc 0x{:x} precedes SSTORE at pc 0x{:x} without a reentrancy lock",
-                call_pc, sstore.pc
+                "outbound {callback_name} call at pc 0x{:x} precedes {} at pc 0x{:x} without a reentrancy lock",
+                call_pc, post_update.opcode.name, post_update.pc
             ),
-            evidence_pcs: vec![call_pc, sstore.pc],
+            evidence_pcs: vec![call_pc, post_update.pc],
         });
     }
 }
@@ -507,6 +844,9 @@ fn function_always_reverts(insns: &[Instruction], cfg: &ControlFlowGraph, entry_
             saw_revert = true;
         }
         if block.ends_with_return || block.ends_with_stop {
+            return false;
+        }
+        if slice.last().is_some_and(|insn| insn.opcode.byte == 0xff) {
             return false;
         }
         if block.edges.is_empty() && !block.ends_with_revert {
@@ -693,7 +1033,7 @@ pub fn analyze_nft_security(raw_bytecode: &[u8]) -> NftSecurityReport {
 
     for (&sel, &entry_pc) in &entries {
         let function_insns = reachable_insns(&insns, &cfg, entry_pc);
-        analyze_callbacks(sel, &function_insns, &mut findings);
+        analyze_callbacks(sel, &function_insns, &cfg, &mut findings);
     }
 
     let nft_context = standard != NftStandard::NonNft || erc721_markers || erc1155_markers;
@@ -998,6 +1338,110 @@ fn capped_royalty_setter_body() -> Asm {
     body.jumpdest("ok");
     body.push1(0x03).push1(0x00).op(0x55);
     body.push0().push0().op(0xf3);
+    body
+}
+
+fn left_aligned_supports_interface_body(ids: &[u32], include_invalid_sentinel: bool) -> Asm {
+    let mut body = Asm::new();
+    for id in ids {
+        body.op(0x7f)
+            .raw(&id.to_be_bytes())
+            .raw(&[0u8; 28])
+            .op(0x50);
+    }
+    if include_invalid_sentinel {
+        // Right-aligned AND left-aligned 0xffffffff plus the bytes4 mask 0xffffffff000..00.
+        body.push4(ERC165_INVALID_ID).op(0x50);
+        body.op(0x7f)
+            .raw(&ERC165_INVALID_ID.to_be_bytes())
+            .raw(&[0u8; 28])
+            .op(0x50);
+        body.op(0x7f)
+            .raw(&ERC165_INVALID_ID.to_be_bytes())
+            .raw(&[0xff; 28])
+            .op(0x50);
+    }
+    body.push1(0x01).push0().op(0x52);
+    body.push1(0x20).push0().op(0xf3);
+    body
+}
+
+/// `if (id == id) return false; return true;` encoded with the match path returning false.
+fn supports_interface_false_on_match_body(id: u32) -> Asm {
+    let mut body = Asm::new();
+    body.push4(id).push4(id).op(0x14); // EQ
+    body.op(0x15).push2_label("nonmatch").op(0x57); // if not equal jump
+    // match path: return false
+    body.push0().push0().op(0x52);
+    body.push1(0x20).push0().op(0xf3);
+    body.jumpdest("nonmatch");
+    // non-match path: return true
+    body.push1(0x01).push0().op(0x52);
+    body.push1(0x20).push0().op(0xf3);
+    body
+}
+
+/// OZ-style `@nonreentrant`: `SLOAD(lock) == 2 -> revert`, acquire `SSTORE(lock, 2)`,
+/// callback, then only the unlock `SSTORE(lock, 1)` after the callback.
+fn oz_locked_callback_body(callback_sel: u32) -> Asm {
+    let mut body = Asm::new();
+    body.push0().op(0x54); // SLOAD lock slot 0
+    body.push1(0x02).op(0x14); // EQ ENTERED
+    body.push2_label("reentrant").op(0x57);
+    body.push1(0x02).push0().op(0x55); // lock = 2 (acquire)
+    body.push4(callback_sel);
+    for _ in 0..7 {
+        body.push0();
+    }
+    body.op(0xf1).op(0x50);
+    body.push1(0x01).push0().op(0x55); // lock = 1 (unlock)
+    body.push0().push0().op(0xf3);
+    body.jumpdest("reentrant");
+    body.push0().push0().op(0xfd);
+    body
+}
+
+/// Transient `@nonreentrant`: acquire `TSTORE(lock, 1)`, callback, then only unlock
+/// `TSTORE(lock, 0)` after the callback.
+fn transient_lock_unlock_callback_body(callback_sel: u32) -> Asm {
+    let mut body = Asm::new();
+    body.push0().op(0x5c).op(0x15); // TLOAD lock slot 0; ISZERO
+    body.push2_label("unlocked").op(0x57);
+    body.push0().push0().op(0xfd);
+    body.jumpdest("unlocked");
+    body.push1(0x01).push0().op(0x5d); // TSTORE(0, 1) acquire
+    body.push4(callback_sel);
+    for _ in 0..7 {
+        body.push0();
+    }
+    body.op(0xf1).op(0x50);
+    body.push0().push0().op(0x5d); // TSTORE(0, 0) unlock
+    body.push0().push0().op(0xf3);
+    body
+}
+
+/// Normal transfer with an owner guard: `require(msg.sender == owner)` revert branch
+/// alongside a normal success path.
+fn guarded_transfer_body() -> Asm {
+    let mut body = Asm::new();
+    body.op(0x33); // CALLER
+    body.push0().op(0x54); // SLOAD owner slot 0
+    body.op(0x14); // EQ
+    body.op(0x15); // ISZERO
+    body.push2_label("deny").op(0x57);
+    // success path
+    body.push1(0x01).push1(0x05).op(0x55);
+    body.push0().push0().op(0xf3);
+    body.jumpdest("deny");
+    body.push0().push0().op(0xfd);
+    body
+}
+
+fn immutable_royalty_info_body() -> Asm {
+    let mut body = Asm::new();
+    // return fixed 500 basis-point royalty constant
+    body.push2(500).push0().op(0x52);
+    body.push1(0x20).push0().op(0xf3);
     body
 }
 
@@ -1652,6 +2096,194 @@ fn adversarial_24k_bytecode_is_bounded_and_deterministic() {
         serde_json::to_string(&report1).unwrap(),
         serde_json::to_string(&report2).unwrap()
     );
+}
+
+#[test]
+fn erc165_rejects_0xffffffff_and_extracts_left_aligned_push32_bytes4() {
+    let mut functions = full_erc721_functions();
+    functions.push((SEL_ROYALTY_INFO, simple_return()));
+    let idx = functions
+        .iter()
+        .position(|(sel, _)| *sel == SEL_SUPPORTS_INTERFACE)
+        .unwrap();
+    functions[idx].1 = left_aligned_supports_interface_body(
+        &[
+            ERC165_ID,
+            ERC721_ID,
+            ERC721_METADATA_ID,
+            ERC721_ENUMERABLE_ID,
+            ERC2981_ID,
+            ERC4906_ID,
+        ],
+        true,
+    );
+    let report = analyze_nft_security(&build_contract(&functions));
+    let ids: Vec<&str> = report
+        .supported_interfaces
+        .iter()
+        .map(|iface| iface.id.as_str())
+        .collect();
+    for expected in [
+        "0x01ffc9a7",
+        "0x80ac58cd",
+        "0x5b5e139f",
+        "0x780e9d63",
+        "0x2a55205a",
+        "0x49064906",
+    ] {
+        assert!(
+            ids.contains(&expected),
+            "left-aligned PUSH32 bytes4 comparison missed {expected}: {ids:?}"
+        );
+    }
+    assert!(
+        !ids.contains(&"0xffffffff"),
+        "ERC-165 0xffffffff sentinel must never be listed as supported: {ids:?}"
+    );
+    assert!(
+        report
+            .supported_interfaces
+            .iter()
+            .all(|iface| iface.id != "0xffffffff")
+    );
+    assert_eq!(count_code(&report, "SpoofedErc165Interface"), 0);
+}
+
+#[test]
+fn supports_interface_false_on_matched_id_is_not_listed_as_supported() {
+    let branch_false = analyze_nft_security(&build_contract(&[(
+        SEL_SUPPORTS_INTERFACE,
+        supports_interface_false_on_match_body(ERC721_ID),
+    )]));
+    assert!(
+        branch_false.supported_interfaces.is_empty(),
+        "matched id returning false must not be listed: {:?}",
+        branch_false.supported_interfaces
+    );
+
+    let mut false_body = Asm::new();
+    false_body.push4(ERC721_ID).op(0x50);
+    false_body.push0().push0().op(0x52);
+    false_body.push1(0x20).push0().op(0xf3);
+    let always_false =
+        analyze_nft_security(&build_contract(&[(SEL_SUPPORTS_INTERFACE, false_body)]));
+    assert!(always_false.supported_interfaces.is_empty());
+}
+
+#[test]
+fn oz_nonreentrant_storage_lock_unlock_after_callback_not_flagged() {
+    let functions = vec![
+        (SEL_OWNER_OF, simple_return()),
+        (
+            SEL_SAFE_MINT,
+            oz_locked_callback_body(SEL_ON_ERC721_RECEIVED),
+        ),
+    ];
+    let report = analyze_nft_security(&build_contract(&functions));
+    assert_eq!(
+        count_code(&report, "CallbackBeforeStateUpdate"),
+        0,
+        "OZ @nonreentrant unlock SSTORE(lock, 1) false positive: {:?}",
+        finding_codes(&report)
+    );
+}
+
+#[test]
+fn transient_lock_unlock_tstore_after_callbacks_not_flagged() {
+    let erc721 = analyze_nft_security(&build_contract(&[
+        (SEL_OWNER_OF, simple_return()),
+        (
+            SEL_SAFE_MINT,
+            transient_lock_unlock_callback_body(SEL_ON_ERC721_RECEIVED),
+        ),
+    ]));
+    assert_eq!(count_code(&erc721, "CallbackBeforeStateUpdate"), 0);
+
+    let mut erc1155_functions = full_erc1155_functions();
+    let idx = erc1155_functions
+        .iter()
+        .position(|(sel, _)| *sel == SEL_SAFE_TRANSFER_FROM_1155)
+        .unwrap();
+    erc1155_functions[idx].1 = transient_lock_unlock_callback_body(SEL_ON_ERC1155_RECEIVED);
+    let erc1155 = analyze_nft_security(&build_contract(&erc1155_functions));
+    assert_eq!(
+        count_code(&erc1155, "CallbackBeforeStateUpdate"),
+        0,
+        "transient unlock TSTORE(lock, 0) false positive: {:?}",
+        finding_codes(&erc1155)
+    );
+}
+
+#[test]
+fn guarded_normal_transfer_from_is_not_misclassified_as_soulbound() {
+    let mut functions = full_erc721_functions();
+    let idx = functions
+        .iter()
+        .position(|(sel, _)| *sel == SEL_TRANSFER_FROM)
+        .unwrap();
+    functions[idx].1 = guarded_transfer_body();
+    let report = analyze_nft_security(&build_contract(&functions));
+
+    assert_eq!(report.standard, NftStandard::Erc721);
+    assert_eq!(
+        count_code(&report, "SoulboundNonTransferable"),
+        0,
+        "guarded normal transferFrom with revert branch misclassified as soulbound: {:?}",
+        finding_codes(&report)
+    );
+}
+
+#[test]
+fn immutable_vs_mutable_erc2981_royalty_distinguished() {
+    let immutable = analyze_nft_security(&build_contract(&[
+        (SEL_OWNER_OF, simple_return()),
+        (SEL_ROYALTY_INFO, immutable_royalty_info_body()),
+    ]));
+    assert!(immutable.royalty_info_present);
+    assert_eq!(count_code(&immutable, "RoyaltyMutableSetter"), 0);
+    assert_eq!(count_code(&immutable, "RoyaltyUncapped"), 0);
+
+    let mut royalty_info_reads_storage = Asm::new();
+    royalty_info_reads_storage.push1(0x04).op(0x54); // SLOAD fee slot
+    royalty_info_reads_storage.push0().op(0x52);
+    royalty_info_reads_storage.push1(0x20).push0().op(0xf3);
+    let mutable = analyze_nft_security(&build_contract(&[
+        (SEL_ROYALTY_INFO, royalty_info_reads_storage),
+        (SEL_SET_DEFAULT_ROYALTY, capped_royalty_setter_body()),
+    ]));
+    assert!(mutable.royalty_info_present);
+    assert_eq!(count_code(&mutable, "RoyaltyMutableSetter"), 1);
+    assert_eq!(count_code(&mutable, "RoyaltyUncapped"), 0);
+    let setter = find_finding(&mutable, "RoyaltyMutableSetter").unwrap();
+    assert_eq!(setter.severity, Severity::Medium);
+    assert_eq!(setter.function, "0x04634d8d");
+}
+
+#[test]
+fn erc165_ids_xors_and_callback_constants_are_exact() {
+    let xor = |selectors: &[u32]| selectors.iter().fold(0u32, |acc, sel| acc ^ sel);
+    assert_eq!(ERC165_ID, SEL_SUPPORTS_INTERFACE);
+    assert_eq!(ERC2981_ID, SEL_ROYALTY_INFO);
+    assert_eq!(ERC1155_METADATA_URI_ID, SEL_URI);
+    assert_eq!(xor(ERC1155_REQUIRED), ERC1155_ID);
+    assert_eq!(ERC721_ID, 0x80ac_58cd);
+    assert_eq!(ERC721_METADATA_ID, 0x5b5e_139f);
+    assert_eq!(ERC721_ENUMERABLE_ID, 0x780e_9d63);
+    assert_eq!(ERC1155_ID, 0xd9b6_7a26);
+    assert_eq!(ERC4906_ID, 0x4906_4906);
+    assert_eq!(ERC165_INVALID_ID, 0xffff_ffff);
+    assert!(
+        INTERFACE_NAMES
+            .iter()
+            .all(|(id, _)| *id != ERC165_INVALID_ID),
+        "0xffffffff must never be a supported interface id"
+    );
+    assert_eq!(SEL_ON_ERC721_RECEIVED, 0x150b_7a02);
+    assert_eq!(SEL_ON_ERC1155_RECEIVED, 0xf23a_6e61);
+    assert_eq!(SEL_ON_ERC1155_BATCH_RECEIVED, 0xbc19_7c81);
+    assert_eq!(SEL_TBA_TOKEN, 0xfc0c_546a);
+    assert_eq!(SEL_TBA_STATE, 0xc19d_93fb);
+    assert_eq!(SEL_TBA_IS_VALID_SIGNER, 0x523e_3260);
 }
 
 #[test]
