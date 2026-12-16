@@ -635,8 +635,33 @@ fn caller_only_owner_guard(facts: &[Fact]) -> bool {
     false
 }
 
+fn val_contains_value(value: &Val, target: &Val) -> bool {
+    if value == target {
+        return true;
+    }
+    match value {
+        Val::Bin { a, b, .. } => val_contains_value(a, target) || val_contains_value(b, target),
+        Val::SLoad(v) | Val::TLoad(v) => val_contains_value(v, target),
+        Val::Mapping { key, .. } => val_contains_value(key, target),
+        Val::Pred(pred) => match pred.as_ref() {
+            Pred::Eq(a, b) | Pred::Lt(a, b) | Pred::Gt(a, b) => {
+                val_contains_value(a, target) || val_contains_value(b, target)
+            }
+            Pred::IsZero(v) | Pred::Truthy(v) => val_contains_value(v, target),
+            Pred::Not(inner) => match inner.as_ref() {
+                Pred::Eq(a, b) | Pred::Lt(a, b) | Pred::Gt(a, b) => {
+                    val_contains_value(a, target) || val_contains_value(b, target)
+                }
+                Pred::IsZero(v) | Pred::Truthy(v) => val_contains_value(v, target),
+                Pred::Not(_) => true,
+            },
+        },
+        _ => false,
+    }
+}
+
 fn is_bound_expr(value: &Val, royalty: &Val) -> bool {
-    !matches!(value, Val::Unknown) && value != royalty
+    !matches!(value, Val::Unknown) && !val_contains_value(value, royalty)
 }
 
 fn has_royalty_bound(facts: &[Fact], royalty: &Val) -> bool {
@@ -719,12 +744,14 @@ fn valid_persistent_invalidation(facts: &[Fact], slot: &Val, written: &Val) -> b
                     return true;
                 }
             }
-            Fact::Le(a, _) | Fact::Lt(a, _) if is_add_containing_sload(a, slot) => {
-                // `a <= b` (or strict): the smaller side is bounded by the larger.
+            Fact::Le(a, _) | Fact::Lt(a, _) if is_add_containing_sload(a, slot) && a == written => {
+                // `a <= b` (or strict): the smaller side is bounded by the larger,
+                // and the bounded accumulator must be the exact value persisted.
                 return true;
             }
-            Fact::Ge(_, b) | Fact::Gt(_, b) if is_add_containing_sload(b, slot) => {
-                // `a >= b` (or strict): the smaller right side is bounded by the left.
+            Fact::Ge(_, b) | Fact::Gt(_, b) if is_add_containing_sload(b, slot) && b == written => {
+                // `a >= b` (or strict): the smaller right side is bounded by the left,
+                // and the bounded accumulator must be the exact value persisted.
                 return true;
             }
             _ => {}
@@ -1204,13 +1231,20 @@ fn simulate_block(
                 let value = if let (Some(off), Some(sz)) = (const_u64(&offset), const_u64(&size))
                     && sz == 64
                 {
-                    let key = state.mem_get(off);
-                    let base = const_u64(&state.mem_get(off.saturating_add(32)));
-                    match base {
-                        Some(base_slot) if !matches!(key, Val::Unknown) => {
-                            mk_mapping(base_slot, key)
-                        }
-                        _ => Val::Unknown,
+                    let word0 = state.mem_get(off);
+                    let word1 = state.mem_get(off.saturating_add(32));
+                    // Solidity maps use keccak256(key, slot); Vyper maps use keccak256(slot, key).
+                    if let Some(base_slot) = const_u64(&word0)
+                        && !matches!(word1, Val::Const(_))
+                        && !matches!(word1, Val::Unknown)
+                    {
+                        mk_mapping(base_slot, word1)
+                    } else if let Some(base_slot) = const_u64(&word1)
+                        && !matches!(word0, Val::Unknown)
+                    {
+                        mk_mapping(base_slot, word0)
+                    } else {
+                        Val::Unknown
                     }
                 } else {
                     Val::Unknown
@@ -1989,6 +2023,139 @@ fn royalty_body_non_dominating(sale_cd: u8, ret_offset: u8) -> Asm {
         .op(0x00)
 }
 
+fn royalty_body_clamped_memory(sale_cd: u8, ret_offset: u8) -> Asm {
+    let royalty_mem = u16::from(ret_offset) + 32;
+    let mut asm = emit_royalty_staticcall(Asm::new(), sale_cd, ret_offset);
+    asm = asm
+        .push_u8(sale_cd)
+        .op(0x35) // [cap]
+        .push_u16(royalty_mem)
+        .op(0x51) // [cap, royalty]
+        .op(0x81) // [cap, royalty, cap]
+        .op(0x90) // [cap, cap, royalty]
+        .op(0x11) // GT(royalty, cap)
+        .jumpi("clamp")
+        .op(0x50) // POP cap on non-clamped path
+        .jump("after")
+        .label("clamp")
+        .op(0x5b)
+        .push_u16(royalty_mem)
+        .op(0x52) // MSTORE(royalty_mem, cap)
+        .label("after")
+        .op(0x5b)
+        .push_u16(royalty_mem)
+        .op(0x51)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03)
+        .op(0x00);
+    asm
+}
+
+fn royalty_body_clamped_stack(sale_cd: u8, ret_offset: u8) -> Asm {
+    let royalty_mem = u16::from(ret_offset) + 32;
+    emit_royalty_staticcall(Asm::new(), sale_cd, ret_offset)
+        .push_u16(royalty_mem)
+        .op(0x51) // [royalty]
+        .op(0x80) // [royalty, royalty]
+        .push_u8(sale_cd)
+        .op(0x35) // [royalty, royalty, cap]
+        .op(0x90) // [royalty, cap, royalty]
+        .op(0x11) // GT(royalty, cap)
+        .jumpi("clamp")
+        .jump("after")
+        .label("clamp")
+        .op(0x5b)
+        .op(0x50) // POP original royalty -> []
+        .push_u8(sale_cd)
+        .op(0x35) // [cap]
+        .label("after")
+        .op(0x5b)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03)
+        .op(0x00)
+}
+
+fn royalty_body_receiver_only_checked(sale_cd: u8, ret_offset: u8) -> Asm {
+    let royalty_mem = u16::from(ret_offset) + 32;
+    emit_royalty_staticcall(Asm::new(), sale_cd, ret_offset)
+        .push_u8(ret_offset)
+        .op(0x51) // [receiver]
+        .op(0x15) // ISZERO(receiver)
+        .jumpi("zero_receiver")
+        .push_u16(royalty_mem)
+        .op(0x51)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03)
+        .op(0x00)
+        .label("zero_receiver")
+        .op(0x5b)
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd)
+}
+
+fn royalty_body_returndatacopy_word1(sale_cd: u8) -> Asm {
+    emit_royalty_staticcall(Asm::new(), sale_cd, 0x80)
+        .push_u8(0x20) // size
+        .push_u8(0x20) // return-data offset (word 1)
+        .push_u16(0x0100) // destination
+        .op(0x3e)
+        .push_u16(0x0100)
+        .op(0x51)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03)
+        .op(0x00)
+}
+
+fn royalty_body_inverted_lt_revert(sale_cd: u8, ret_offset: u8) -> Asm {
+    let royalty_mem = u16::from(ret_offset) + 32;
+    emit_royalty_staticcall(Asm::new(), sale_cd, ret_offset)
+        .push_u8(sale_cd)
+        .op(0x35) // [cap]
+        .push_u16(royalty_mem)
+        .op(0x51) // [cap, royalty]
+        .op(0x10) // LT(royalty, cap)
+        .jumpi("lt_revert")
+        .push_u16(royalty_mem)
+        .op(0x51)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03)
+        .op(0x00)
+        .label("lt_revert")
+        .op(0x5b)
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd)
+}
+
+fn royalty_body_guard_after_sub(sale_cd: u8, ret_offset: u8) -> Asm {
+    let royalty_mem = u16::from(ret_offset) + 32;
+    emit_royalty_staticcall(Asm::new(), sale_cd, ret_offset)
+        .push_u16(royalty_mem)
+        .op(0x51)
+        .push_u8(sale_cd)
+        .op(0x35)
+        .op(0x03) // SUB executes before any bound is checked
+        .op(0x50) // POP result
+        .push_u8(sale_cd)
+        .op(0x35) // [cap]
+        .push_u16(royalty_mem)
+        .op(0x51) // [cap, royalty]
+        .op(0x11) // GT(royalty, cap)
+        .jumpi("late_revert")
+        .op(0x00)
+        .label("late_revert")
+        .op(0x5b)
+        .op(0x5f)
+        .op(0x5f)
+        .op(0xfd)
+}
+
 fn readonly_royalty_info_body() -> Asm {
     // Implements ERC-2981 royaltyInfo itself: no outbound STATICCALL to 0x2a55205a.
     Asm::new()
@@ -2119,6 +2286,34 @@ fn emit_partial_fill_inverted(
     asm.op(0x90).op(0x55)
 }
 
+fn emit_partial_fill_uncapped(asms: Asm, key_cd: u8, fill_cd: u8) -> Asm {
+    let mut asm = emit_mapping_slot(asms, key_cd, 0);
+    asm = asm.op(0x80).op(0x54); // [slot, filled]
+    asm = asm.push_u8(fill_cd).op(0x35).op(0x01); // [slot, sum]
+    asm.op(0x90).op(0x55) // SSTORE(slot, sum) with no totalAmt cap
+}
+
+fn emit_partial_fill_wrong_write(
+    asms: Asm,
+    prefix: &str,
+    key_cd: u8,
+    fill_cd: u8,
+    total_cd: u8,
+) -> Asm {
+    let mut asm = emit_mapping_slot(asms, key_cd, 0);
+    asm = asm.op(0x80).op(0x54); // [slot, filled]
+    asm = asm.push_u8(fill_cd).op(0x35).op(0x01); // [slot, sum]
+    asm = asm.push_u8(total_cd).op(0x35); // [slot, sum, total]
+    asm = asm.op(0x81).op(0x11); // GT(sum, total)
+    asm = asm.jumpi(&lname(prefix, "fill_rev"));
+    asm = asm.op(0x50); // POP sum -> [slot]
+    asm = asm.push_u8(0x01).op(0x90).op(0x55); // SSTORE(slot, 1), loses accumulated fill
+    asm = asm.jump(&lname(prefix, "fill_after"));
+    asm = asm.label(&lname(prefix, "fill_rev")).op(0x5b);
+    asm = asm.op(0x5f).op(0x5f).op(0xfd);
+    asm.label(&lname(prefix, "fill_after")).op(0x5b)
+}
+
 fn emit_nft_transfer_call(
     asms: Asm,
     selector: [u8; 4],
@@ -2220,6 +2415,12 @@ fn fulfill_body(prefix: &str, variant: &str, transfer_selector: [u8; 4]) -> Asm 
         "partial_inverted" => {
             asm = emit_partial_fill_inverted(asm, prefix, 4, 132, 164);
         }
+        "partial_uncapped" => {
+            asm = emit_partial_fill_uncapped(asm, 4, 132);
+        }
+        "partial_wrong_write" => {
+            asm = emit_partial_fill_wrong_write(asm, prefix, 4, 132, 164);
+        }
         _ => {}
     }
     asm = emit_nft_transfer_call(asm, transfer_selector, 36, Some(68), 68, 100);
@@ -2249,6 +2450,27 @@ fn emit_maker_guard(asms: Asm, prefix: &str, kind: &str, maker_cd: u8) -> Asm {
     asm.label(&lname(prefix, "maker_ok")).op(0x5b)
 }
 
+fn emit_vyper_mapping_slot(asms: Asm, key_cd: u8, base_slot: u8) -> Asm {
+    // Vyper storage layout: keccak256(slot, key).
+    let mut asm = if base_slot == 0 {
+        asms.op(0x5f).op(0x5f).op(0x52)
+    } else {
+        asms.push_u8(base_slot).op(0x5f).op(0x52)
+    };
+    asm = store_calldata_word(asm, key_cd, 0x20);
+    asm.push_u8(0x40).op(0x5f).op(0x20)
+}
+
+fn emit_vyper_mapping_slot_caller(asms: Asm, base_slot: u8) -> Asm {
+    let mut asm = if base_slot == 0 {
+        asms.op(0x5f).op(0x5f).op(0x52)
+    } else {
+        asms.push_u8(base_slot).op(0x5f).op(0x52)
+    };
+    asm = asm.op(0x33).push_u8(0x20).op(0x52);
+    asm.push_u8(0x40).op(0x5f).op(0x20)
+}
+
 fn cancel_body(prefix: &str, variant: &str, maker_cd: u8, base_slot: u8) -> Asm {
     let mut asm = Asm::new();
     match variant {
@@ -2270,12 +2492,20 @@ fn cancel_body(prefix: &str, variant: &str, maker_cd: u8, base_slot: u8) -> Asm 
         }
         _ => {}
     }
-    if variant == "caller_keyed" {
+    let vyper = variant == "vyper_caller_keyed" || variant == "vyper_unprotected";
+    if vyper && variant == "vyper_caller_keyed" {
+        asm = emit_vyper_mapping_slot_caller(asm, base_slot);
+    } else if vyper {
+        asm = emit_vyper_mapping_slot(asm, maker_cd, base_slot);
+    } else if variant == "caller_keyed" {
         asm = emit_mapping_slot_caller(asm, base_slot);
     } else {
         asm = emit_mapping_slot(asm, maker_cd, base_slot);
     }
     asm = asm.push_u8(0x01).op(0x90).op(0x55);
+    if variant == "guard_after_sstore" {
+        asm = emit_maker_guard(asm, prefix, "caller", maker_cd);
+    }
     asm.op(0x00)
 }
 
@@ -2283,10 +2513,22 @@ fn cancel_body(prefix: &str, variant: &str, maker_cd: u8, base_slot: u8) -> Asm 
 // Approval-hijack test bodies.
 // ---------------------------------------------------------------------------
 
+fn emit_recovered_nonzero_guard(asms: Asm, prefix: &str, ret_offset: u8) -> Asm {
+    let mut asm = asms
+        .push_u8(ret_offset)
+        .op(0x51)
+        .op(0x15)
+        .jumpi(&lname(prefix, "rec_zero"));
+    asm = asm.jump(&lname(prefix, "rec_ok"));
+    asm = asm.label(&lname(prefix, "rec_zero")).op(0x5b);
+    asm = asm.op(0x5f).op(0x5f).op(0xfd);
+    asm.label(&lname(prefix, "rec_ok")).op(0x5b)
+}
+
 fn approval_body(prefix: &str, variant: &str, selector: [u8; 4]) -> Asm {
     let mut asm = Asm::new();
     match variant {
-        "unverified" => {}
+        "unverified" | "ecrecover_uncompared" => {}
         "caller_guard" => {
             asm = asm
                 .push_u8(0x04)
@@ -2308,6 +2550,16 @@ fn approval_body(prefix: &str, variant: &str, selector: [u8; 4]) -> Asm {
             asm = asm.op(0x5f).op(0x5f).op(0xfd);
             asm = asm.label(&lname(prefix, "caller_bad")).op(0x5b);
         }
+        "origin_guard" => {
+            asm = asm
+                .push_u8(0x04)
+                .op(0x35)
+                .op(0x32)
+                .op(0x14)
+                .jumpi(&lname(prefix, "origin_ok"));
+            asm = asm.op(0x5f).op(0x5f).op(0xfd);
+            asm = asm.label(&lname(prefix, "origin_ok")).op(0x5b);
+        }
         "only_owner" => {
             asm = asm
                 .op(0x5f)
@@ -2324,7 +2576,19 @@ fn approval_body(prefix: &str, variant: &str, selector: [u8; 4]) -> Asm {
             asm = emit_signature_guard(asm, prefix, 0x04, 0x80);
             asm = emit_full_invalidation(asm, prefix, 0x04, 0, false);
         }
+        "recovered_nonzero" => {
+            asm = emit_chainid_binding(asm);
+            asm = emit_ecrecover(asm, 0x80);
+            asm = emit_recovered_nonzero_guard(asm, prefix, 0x80);
+            asm = emit_signature_guard(asm, prefix, 0x04, 0x80);
+            asm = emit_full_invalidation(asm, prefix, 0x04, 0, false);
+        }
         _ => {}
+    }
+    if variant == "ecrecover_uncompared" {
+        asm = emit_chainid_binding(asm);
+        asm = emit_ecrecover(asm, 0x80);
+        asm = emit_full_invalidation(asm, prefix, 0x04, 0, false);
     }
     asm = emit_nft_transfer_call(asm, selector, 0x04, Some(0x84), 0x64, 0x44);
     asm.op(0x00)
@@ -3006,6 +3270,279 @@ fn adversarial_branch_explosion_is_bounded_and_deterministic() {
         elapsed
     );
     assert_eq!(first, second);
+}
+
+#[test]
+fn royalty_clamping_memory_and_stack_are_safe() {
+    for body in [
+        royalty_body_clamped_memory(0x24, 0x80),
+        royalty_body_clamped_stack(0x24, 0x80),
+    ] {
+        let code = wrap_function(selector_bytes("execute(bytes)"), body);
+        let report = analyze(&code);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn royalty_receiver_only_word0_check_still_flags() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        royalty_body_receiver_only_checked(0x24, 0x80),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::RoyaltyExceedsSalePriceUnderflowOrGrief).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn royalty_returndatacopy_word1_only_is_high() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        royalty_body_returndatacopy_word1(0x24),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::RoyaltyExceedsSalePriceUnderflowOrGrief).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn royalty_inverted_lt_polarity_still_flags() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        royalty_body_inverted_lt_revert(0x24, 0x80),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::RoyaltyExceedsSalePriceUnderflowOrGrief).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn royalty_bound_guard_after_sub_still_flags() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        royalty_body_guard_after_sub(0x24, 0x80),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::RoyaltyExceedsSalePriceUnderflowOrGrief).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn order_replay_partial_fill_uncapped_is_critical() {
+    let code = wrap_function(
+        fulfill_order_selector(),
+        fulfill_body("f", "partial_uncapped", TRANSFER_FROM_SELECTOR),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::OrderReplayOrMissingNonceInvalidation).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn order_replay_partial_fill_wrong_write_is_critical() {
+    let code = wrap_function(
+        fulfill_order_selector(),
+        fulfill_body("f", "partial_wrong_write", TRANSFER_FROM_SELECTOR),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::OrderReplayOrMissingNonceInvalidation).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn validate_order_view_only_ecrecover_is_safe() {
+    let body = emit_ecrecover(Asm::new(), 0x80)
+        .push_u8(0x04)
+        .op(0x35)
+        .push_u8(0x80)
+        .op(0x51)
+        .op(0x14)
+        .op(0x5f)
+        .op(0x52)
+        .push_u8(0x20)
+        .op(0x5f)
+        .op(0xf3);
+    let code = wrap_function(selector_bytes("validateOrder(bytes)"), body);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn cancel_order_vyper_caller_keyed_is_safe() {
+    let code = wrap_function(
+        CANCEL_ORDER_SELECTOR,
+        cancel_body("v", "vyper_caller_keyed", 4, 0),
+    );
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn cancel_order_vyper_calldata_maker_unprotected_is_high() {
+    let code = wrap_function(
+        CANCEL_ORDER_SELECTOR,
+        cancel_body("v", "vyper_unprotected", 4, 0),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::UnprotectedCancelOrNonceIncrementHijack).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn cancel_order_decoy_guard_in_other_function_still_flags() {
+    let code = wrap_functions(&[
+        (
+            INCREMENT_NONCE_SELECTOR,
+            cancel_body("n", "caller_guard", 4, 2),
+        ),
+        (CANCEL_ORDER_SELECTOR, cancel_body("c", "unprotected", 4, 0)),
+    ]);
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::UnprotectedCancelOrNonceIncrementHijack).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn cancel_order_guard_after_sstore_still_flags() {
+    let code = wrap_function(
+        CANCEL_ORDER_SELECTOR,
+        cancel_body("c", "guard_after_sstore", 4, 0),
+    );
+    let report = analyze(&code);
+    assert_eq!(
+        findings_of(&report, Detector::UnprotectedCancelOrNonceIncrementHijack).len(),
+        1,
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn approval_hijack_unchecked_ecrecover_still_flags() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        approval_body("a", "ecrecover_uncompared", TRANSFER_FROM_SELECTOR),
+    );
+    let report = analyze(&code);
+    let hits = findings_of(
+        &report,
+        Detector::ArbitraryCollectionTransferFromApprovalHijack,
+    );
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, Severity::Critical);
+    assert!(
+        findings_of(&report, Detector::OrderReplayOrMissingNonceInvalidation).is_empty(),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn approval_hijack_origin_guard_is_critical() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        approval_body("a", "origin_guard", TRANSFER_FROM_SELECTOR),
+    );
+    let report = analyze(&code);
+    let hits = findings_of(
+        &report,
+        Detector::ArbitraryCollectionTransferFromApprovalHijack,
+    );
+    assert_eq!(hits.len(), 1, "{:?}", report.findings);
+    assert_eq!(hits[0].severity, Severity::Critical);
+}
+
+#[test]
+fn approval_hijack_recovered_with_nonzero_check_is_safe() {
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        approval_body("a", "recovered_nonzero", TRANSFER_FROM_SELECTOR),
+    );
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn cbor_and_unreachable_data_with_selectors_do_not_false_positive() {
+    let clean = wrap_function(
+        fulfill_order_selector(),
+        fulfill_body("f", "clean", TRANSFER_FROM_SELECTOR),
+    );
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&ROYALTY_INFO_SELECTOR);
+    payload.extend_from_slice(&TRANSFER_FROM_SELECTOR);
+    payload.extend_from_slice(&SAFE_TRANSFER_FROM_SELECTOR);
+    payload.extend_from_slice(&SAFE_TRANSFER_FROM_DATA_SELECTOR);
+    payload.extend_from_slice(&CANCEL_ORDER_SELECTOR);
+    payload.extend_from_slice(&INCREMENT_NONCE_SELECTOR);
+    payload.extend_from_slice(&CANCEL_ALL_ORDERS_SELECTOR);
+    let fake = wrap_function(
+        selector_bytes("execute(bytes)"),
+        royalty_body_unbounded(0x24, 0x80, false),
+    );
+    payload.extend_from_slice(&fake);
+    let with_meta = append_cbor(&clean, &payload);
+    let (exec, meta) = strip_metadata(&with_meta);
+    assert_eq!(exec.len(), clean.len());
+    assert!(meta.is_some());
+    let report = analyze(&with_meta);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.exec_len, clean.len());
+
+    let mut data = Vec::new();
+    while data.len() < 24 * 1024 {
+        data.extend_from_slice(&ROYALTY_INFO_SELECTOR);
+        data.extend_from_slice(&TRANSFER_FROM_SELECTOR);
+        data.extend_from_slice(&SAFE_TRANSFER_FROM_SELECTOR);
+    }
+    data.truncate(24 * 1024);
+    let code = wrap_function(
+        selector_bytes("execute(bytes)"),
+        Asm::new().op(0x00).raw(&data),
+    );
+    assert!(code.len() >= 24 * 1024);
+    let start = std::time::Instant::now();
+    let report = analyze(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "analysis took {:?}",
+        elapsed
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
 #[test]
