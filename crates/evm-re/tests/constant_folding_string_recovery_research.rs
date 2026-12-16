@@ -209,10 +209,34 @@ impl Default for MemByte {
 
 type Word = [u8; 32];
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AbsState {
     stack: Vec<Option<Word>>,
     memory: BTreeMap<usize, MemByte>,
+}
+
+impl Default for AbsState {
+    fn default() -> Self {
+        // Model Solidity's conventional initial free-memory pointer (`mem[0x40] = 0x80`).
+        // Runtime bytecode normally initializes it in the prologue, but seeding the abstract
+        // state keeps local fallback witnesses (and isolated function entries) precise when
+        // they read `MLOAD(0x40)`.
+        let mut memory = BTreeMap::new();
+        for (i, &value) in word_from_usize(0x80).iter().enumerate() {
+            memory.insert(
+                0x40 + i,
+                MemByte {
+                    value,
+                    origin: Origin::Zero,
+                    pc: 0,
+                },
+            );
+        }
+        Self {
+            stack: Vec::new(),
+            memory,
+        }
+    }
 }
 
 impl AbsState {
@@ -748,8 +772,10 @@ impl<'a> RecoveryEngine<'a> {
         let Some(decoded) = decode_abi_string_bytes(&values[4..]) else {
             return;
         };
-        let data_start_in_buf = 4 + 64;
-        let data_end = data_start_in_buf + decoded.byte_len;
+        let data_start_in_buf = 4usize + 64;
+        let Some(data_end) = data_start_in_buf.checked_add(decoded.byte_len) else {
+            return;
+        };
         let Some(data_mem) = buf.get(data_start_in_buf..data_end) else {
             return;
         };
@@ -781,31 +807,58 @@ impl<'a> RecoveryEngine<'a> {
         let Some(size) = size.and_then(|n| word_to_usize(&n)) else {
             return;
         };
-        if !(64..=MAX_SITE_BUFFER).contains(&size) || off.checked_add(size).is_none() {
+        if size == 0 || size > MAX_SITE_BUFFER || off.checked_add(size).is_none() {
             return;
         }
         let buf = read_memory_slice(state, off, size);
         let values: Vec<u8> = buf.iter().map(|b| b.value).collect();
-        let Some(decoded) = decode_abi_string_bytes(&values) else {
+        if size >= 64
+            && let Some(decoded) = decode_abi_string_bytes(&values)
+        {
+            let data_start = 64usize;
+            let Some(data_end) = data_start.checked_add(decoded.byte_len) else {
+                return;
+            };
+            let Some(data_mem) = buf.get(data_start..data_end) else {
+                return;
+            };
+            let (source, origin_pc) = classify_origin(data_mem);
+            self.add(
+                StringCategory::ConstantReturn,
+                RecoveredString {
+                    text: decoded.text,
+                    byte_len: decoded.byte_len,
+                    source: source.source_name().to_string(),
+                    site_pc: pc,
+                    origin_pc,
+                    selectors: self.selectors_for_pc(pc),
+                    offset: Some(off),
+                },
+            );
             return;
-        };
-        let data_end = 64 + decoded.byte_len;
-        let Some(data_mem) = buf.get(64..data_end) else {
-            return;
-        };
-        let (source, origin_pc) = classify_origin(data_mem);
-        self.add(
-            StringCategory::ConstantReturn,
-            RecoveredString {
-                text: decoded.text,
-                byte_len: decoded.byte_len,
-                source: source.source_name().to_string(),
-                site_pc: pc,
-                origin_pc,
-                selectors: self.selectors_for_pc(pc),
-                offset: Some(off),
-            },
-        );
+        }
+        // Legacy tokens (e.g. MakerDAO-style `name()`/`symbol()`) return a raw right-zero-padded
+        // `bytes32` instead of an ABI dynamic `string`.
+        if size == 32
+            && let Some(decoded) = decode_bytes32_string(&values)
+        {
+            let Some(data_mem) = buf.get(..decoded.byte_len) else {
+                return;
+            };
+            let (source, origin_pc) = classify_origin(data_mem);
+            self.add(
+                StringCategory::ConstantReturn,
+                RecoveredString {
+                    text: decoded.text,
+                    byte_len: decoded.byte_len,
+                    source: source.source_name().to_string(),
+                    site_pc: pc,
+                    origin_pc,
+                    selectors: self.selectors_for_pc(pc),
+                    offset: Some(off),
+                },
+            );
+        }
     }
 
     fn scan_push_literals(&mut self, insns: &[Instruction]) {
@@ -948,7 +1001,7 @@ fn decode_abi_string_bytes(payload: &[u8]) -> Option<DecodedAbiString> {
     }
     let length_word = read_word_at(payload, 32)?;
     let len = word_to_usize(&length_word)?;
-    if len == 0 || len > MAX_STRING_BYTES {
+    if len > MAX_STRING_BYTES {
         return None;
     }
     let data_start = 64usize;
@@ -957,10 +1010,58 @@ fn decode_abi_string_bytes(payload: &[u8]) -> Option<DecodedAbiString> {
         return None;
     }
     let raw = &payload[data_start..data_start + len];
-    let text = decode_utf8_abi_text(raw)?;
+    let text = if raw.is_empty() {
+        String::new()
+    } else {
+        decode_utf8_abi_text(raw)?
+    };
     Some(DecodedAbiString {
         text,
         byte_len: len,
+    })
+}
+
+/// Decode a legacy right-zero-padded raw `bytes32` return value (e.g. `"Maker\0\0..."`,
+/// `"MKR\0\0..."`) as a short UTF-8 string.
+fn decode_bytes32_string(raw: &[u8]) -> Option<DecodedAbiString> {
+    if raw.len() != 32 {
+        return None;
+    }
+    let trimmed = trim_trailing_zeros(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(trimmed).ok()?;
+    let char_count = text.chars().count();
+    if char_count < 2 {
+        return None;
+    }
+    let mut letters = 0usize;
+    let mut distinct = BTreeSet::new();
+    for ch in text.chars() {
+        if ch == '\0' || ch.is_control() || is_unsafe_format_char(ch) {
+            return None;
+        }
+        if (ch.is_whitespace() || ch.is_ascii()) && !ch.is_ascii_graphic() && ch != ' ' {
+            return None;
+        }
+        distinct.insert(ch);
+        if ch.is_alphabetic() {
+            letters += 1;
+        }
+    }
+    if letters == 0 || distinct.len() < 2 {
+        return None;
+    }
+    if char_count < 4 && !text.chars().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    if looks_like_hex_blob(text) {
+        return None;
+    }
+    Some(DecodedAbiString {
+        text: sanitize_control_chars(text),
+        byte_len: trimmed.len(),
     })
 }
 
@@ -1007,7 +1108,19 @@ fn decode_utf8_abi_text(raw: &[u8]) -> Option<String> {
     Some(sanitize_control_chars(text))
 }
 
-/// Escape control characters (never panics; input is already strict UTF-8).
+fn is_unsafe_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Escape control characters and bidi/format controls (never panics; input is strict UTF-8).
 pub fn sanitize_control_chars(text: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(text.len());
@@ -1017,7 +1130,7 @@ pub fn sanitize_control_chars(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
-            c if c.is_control() => {
+            c if c.is_control() || is_unsafe_format_char(c) => {
                 let code = c as u32;
                 if code <= 0xffff {
                     let _ = write!(&mut out, "\\u{code:04x}");
@@ -1405,31 +1518,65 @@ mod tests {
             .collect()
     }
 
-    fn emit_error_header(asm: &mut Asm, payload_len: usize) {
-        // selector at mem[0..4] via PUSH4 << 224
-        asm.push_bytes(&ERROR_STRING_SELECTOR);
-        asm.push_usize(0xe0);
-        asm.op(0x1b); // SHL
-        asm.push_usize(0);
-        asm.op(0x52); // MSTORE
-        // offset word 0x20 at mem[4..36]
+    #[derive(Clone, Copy, Debug)]
+    enum ErrorLayout {
+        Push32,
+        Shl224,
+        MstoreMinus28,
+    }
+
+    fn emit_error_selector_layout(asm: &mut Asm, layout: ErrorLayout, ptr: usize) {
+        match layout {
+            ErrorLayout::Push32 => {
+                let mut word = [0u8; 32];
+                word[..4].copy_from_slice(&ERROR_STRING_SELECTOR);
+                emit_mstore_word(asm, ptr, &word);
+            }
+            ErrorLayout::Shl224 => {
+                // Yul `--via-ir` form: shl(224, 0x08c379a0).
+                asm.push_bytes(&ERROR_STRING_SELECTOR);
+                asm.push_usize(0xe0);
+                asm.op(0x1b); // SHL
+                asm.push_usize(ptr);
+                asm.op(0x52); // MSTORE
+            }
+            ErrorLayout::MstoreMinus28 => {
+                // `MSTORE(ptr - 28, PUSH4 0x08c379a0)` right-aligns the selector.
+                asm.push_bytes(&ERROR_STRING_SELECTOR);
+                asm.push_usize(28);
+                asm.push_usize(ptr);
+                asm.op(0x03); // SUB: ptr - 28
+                asm.op(0x52); // MSTORE
+            }
+        }
+    }
+
+    fn emit_error_header_at(asm: &mut Asm, layout: ErrorLayout, ptr: usize, payload_len: usize) {
+        emit_error_selector_layout(asm, layout, ptr);
         let mut offset_word = [0u8; 32];
         offset_word[31] = 0x20;
-        emit_mstore_word(asm, 4, &offset_word);
-        // length word at mem[0x24..0x44]
-        emit_mstore_word(asm, 0x24, &word_from_usize(payload_len));
+        emit_mstore_word(asm, ptr + 4, &offset_word);
+        emit_mstore_word(asm, ptr + 36, &word_from_usize(payload_len));
+    }
+
+    fn emit_error_header(asm: &mut Asm, payload_len: usize) {
+        emit_error_header_at(asm, ErrorLayout::Shl224, 0, payload_len);
+    }
+
+    fn emit_revert_string_mstore_at(asm: &mut Asm, layout: ErrorLayout, ptr: usize, reason: &str) {
+        emit_error_header_at(asm, layout, ptr, reason.len());
+        let words = padded_words(reason.as_bytes());
+        for (i, word) in words.iter().enumerate() {
+            emit_mstore_word(asm, ptr + 68 + i * 32, word);
+        }
+        let total = 68 + words.len() * 32;
+        asm.push_usize(total);
+        asm.push_usize(ptr);
+        asm.op(0xfd);
     }
 
     fn emit_revert_string_mstore(asm: &mut Asm, reason: &str) {
-        emit_error_header(asm, reason.len());
-        let words = padded_words(reason.as_bytes());
-        for (i, word) in words.iter().enumerate() {
-            emit_mstore_word(asm, 0x44 + i * 32, word);
-        }
-        let total = 0x44 + words.len() * 32;
-        asm.push_usize(total);
-        asm.push_usize(0);
-        asm.op(0xfd);
+        emit_revert_string_mstore_at(asm, ErrorLayout::Shl224, 0, reason);
     }
 
     fn emit_revert_string_codecopy(asm: &mut Asm, reason: &str, data_label: &str) {
@@ -1445,19 +1592,41 @@ mod tests {
         asm.op(0xfd);
     }
 
-    fn emit_return_string(asm: &mut Asm, value: &str) {
+    fn emit_return_string_at(asm: &mut Asm, ptr: usize, value: &str) {
         let mut offset_word = [0u8; 32];
         offset_word[31] = 0x20;
-        emit_mstore_word(asm, 0, &offset_word);
-        emit_mstore_word(asm, 0x20, &word_from_usize(value.len()));
-        let words = padded_words(value.as_bytes());
+        emit_mstore_word(asm, ptr, &offset_word);
+        emit_mstore_word(asm, ptr + 32, &word_from_usize(value.len()));
+        let words = if value.is_empty() {
+            Vec::new()
+        } else {
+            padded_words(value.as_bytes())
+        };
         for (i, word) in words.iter().enumerate() {
-            emit_mstore_word(asm, 0x40 + i * 32, word);
+            emit_mstore_word(asm, ptr + 64 + i * 32, word);
         }
-        let total = 0x40 + words.len() * 32;
+        let total = 64 + words.len() * 32;
         asm.push_usize(total);
-        asm.push_usize(0);
+        asm.push_usize(ptr);
         asm.op(0xf3); // RETURN
+    }
+
+    fn emit_return_string(asm: &mut Asm, value: &str) {
+        emit_return_string_at(asm, 0, value);
+    }
+
+    fn abi_string_payload(value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offset_word = [0u8; 32];
+        offset_word[31] = 0x20;
+        out.extend_from_slice(&offset_word);
+        out.extend_from_slice(&word_from_usize(value.len()));
+        if !value.is_empty() {
+            for word in padded_words(value.as_bytes()) {
+                out.extend_from_slice(&word);
+            }
+        }
+        out
     }
 
     fn a2_solidity_metadata(ipfs_payload: &[u8; 34]) -> Vec<u8> {
@@ -1470,6 +1639,34 @@ mod tests {
         cbor.extend_from_slice(&[0x64]);
         cbor.extend_from_slice(b"solc");
         cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x1a]);
+        let len = cbor.len() as u16;
+        cbor.extend_from_slice(&len.to_be_bytes());
+        cbor
+    }
+
+    fn a2_solidity_bzzr_metadata(digest: &[u8; 32]) -> Vec<u8> {
+        let mut cbor = Vec::new();
+        cbor.push(0xa2); // map(2)
+        cbor.push(0x65);
+        cbor.extend_from_slice(b"bzzr1");
+        cbor.extend_from_slice(&[0x58, 0x20]);
+        cbor.extend_from_slice(digest);
+        cbor.push(0x64);
+        cbor.extend_from_slice(b"solc");
+        cbor.extend_from_slice(&[0x43, 0x00, 0x08, 0x1a]);
+        let len = cbor.len() as u16;
+        cbor.extend_from_slice(&len.to_be_bytes());
+        cbor
+    }
+
+    fn vyper_map_metadata(version: [u8; 3]) -> Vec<u8> {
+        assert!(version.iter().all(|&b| b < 24));
+        let mut cbor = Vec::new();
+        cbor.push(0xa1); // map(1)
+        cbor.push(0x65); // text(5)
+        cbor.extend_from_slice(b"vyper");
+        cbor.push(0x83); // array(3)
+        cbor.extend_from_slice(&version);
         let len = cbor.len() as u16;
         cbor.extend_from_slice(&len.to_be_bytes());
         cbor
@@ -1517,6 +1714,25 @@ mod tests {
     fn body_return_string(value: &str) -> Vec<u8> {
         let mut asm = Asm::new();
         emit_return_string(&mut asm, value);
+        asm.finish()
+    }
+
+    fn body_return_string_at(ptr: usize, value: &str) -> Vec<u8> {
+        let mut asm = Asm::new();
+        emit_return_string_at(&mut asm, ptr, value);
+        asm.finish()
+    }
+
+    fn body_return_bytes32(value: &str) -> Vec<u8> {
+        let bytes = value.as_bytes();
+        assert!(!bytes.is_empty() && bytes.len() <= 32);
+        let mut word = [0u8; 32];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let mut asm = Asm::new();
+        emit_mstore_word(&mut asm, 0x80, &word);
+        asm.push_usize(32);
+        asm.push_usize(0x80);
+        asm.op(0xf3);
         asm.finish()
     }
 
@@ -1931,5 +2147,352 @@ mod tests {
         let roundtrip: StringRecoveryReport =
             serde_json::from_str(&json_a).expect("roundtrip report JSON");
         assert_eq!(roundtrip, report_a);
+    }
+
+    #[test]
+    fn error_string_supports_all_selector_layouts_and_free_memory_pointer() {
+        for layout in [ErrorLayout::Push32, ErrorLayout::Shl224] {
+            for ptr in [0usize, 0x80usize] {
+                let reason = "Selector layout reason";
+                let mut asm = Asm::new();
+                emit_revert_string_mstore_at(&mut asm, layout, ptr, reason);
+                let report = recover_strings(&asm.finish());
+                let reasons = report.entries(StringCategory::RevertReason);
+                assert_eq!(
+                    reasons.len(),
+                    1,
+                    "layout={layout:?} ptr={ptr:#x} report={report:?}"
+                );
+                assert_eq!(reasons[0].text, reason);
+                assert_eq!(reasons[0].offset, Some(ptr));
+            }
+        }
+
+        let reason = "Mstore minus twenty eight selector layout";
+        let mut asm = Asm::new();
+        emit_revert_string_mstore_at(&mut asm, ErrorLayout::MstoreMinus28, 0x80, reason);
+        let report = recover_strings(&asm.finish());
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, reason);
+        assert_eq!(reasons[0].offset, Some(0x80));
+
+        // Solidity legacy resolves its revert buffer through `MLOAD(0x40)`.
+        let reason = "Solidity legacy free memory pointer revert";
+        for with_prologue in [false, true] {
+            let mut asm = Asm::new();
+            if with_prologue {
+                asm.push_usize(0x80);
+                asm.push_usize(0x40);
+                asm.op(0x52); // MSTORE(0x40, 0x80)
+            }
+            emit_error_header_at(&mut asm, ErrorLayout::Shl224, 0x80, reason.len());
+            let words = padded_words(reason.as_bytes());
+            for (i, word) in words.iter().enumerate() {
+                emit_mstore_word(&mut asm, 0x80 + 68 + i * 32, word);
+            }
+            let total = 68 + words.len() * 32;
+            asm.push_usize(total);
+            asm.push_usize(0x40);
+            asm.op(0x51); // MLOAD(0x40)
+            asm.op(0xfd);
+            let report = recover_strings(&asm.finish());
+            let reasons = report.entries(StringCategory::RevertReason);
+            assert_eq!(
+                reasons.len(),
+                1,
+                "prologue={with_prologue} report={report:?}"
+            );
+            assert_eq!(reasons[0].text, reason);
+            assert_eq!(reasons[0].offset, Some(0x80));
+        }
+    }
+
+    #[test]
+    fn empty_error_string_is_recovered_with_zero_length() {
+        let mut asm = Asm::new();
+        emit_error_header(&mut asm, 0);
+        asm.push_usize(0x44);
+        asm.push_usize(0);
+        asm.op(0xfd);
+        let report = recover_strings(&asm.finish());
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, "");
+        assert_eq!(reasons[0].byte_len, 0);
+        assert_eq!(reasons[0].offset, Some(0));
+    }
+
+    #[test]
+    fn legacy_bytes32_name_and_symbol_returns_are_decoded() {
+        for symbol in ["MKR", "DAI"] {
+            let code = make_dispatched_bytecode(
+                &[
+                    (u32::from_be_bytes(SELECTOR_NAME), "name_body"),
+                    (u32::from_be_bytes(SELECTOR_SYMBOL), "symbol_body"),
+                    (0xdeadbeef, "dynamic_body"),
+                ],
+                &[
+                    ("name_body", body_return_bytes32("Maker")),
+                    ("symbol_body", body_return_bytes32(symbol)),
+                    ("dynamic_body", body_return_string("Dynamic string return")),
+                ],
+                &[],
+            );
+            let report = recover_strings(&code);
+            let returns = report.entries(StringCategory::ConstantReturn);
+            let by_selector = |selector: &str| {
+                returns
+                    .iter()
+                    .find(|entry| entry.selectors == vec![selector.to_string()])
+                    .unwrap_or_else(|| panic!("missing {selector} in {returns:?}"))
+            };
+            let name = by_selector("0x06fdde03");
+            assert_eq!(name.text, "Maker");
+            assert_eq!(name.byte_len, "Maker".len());
+            let sym = by_selector("0x95d89b41");
+            assert_eq!(sym.text, symbol);
+            assert_eq!(sym.byte_len, symbol.len());
+            assert_eq!(by_selector("0xdeadbeef").text, "Dynamic string return");
+        }
+    }
+
+    #[test]
+    fn overlapping_mstore_before_revert_uses_latest_write() {
+        let stale = "Stale reason that should be overwritten";
+        let fresh = "Latest reason wins";
+        let mut asm = Asm::new();
+        emit_error_header(&mut asm, stale.len());
+        let stale_words = padded_words(stale.as_bytes());
+        for (i, word) in stale_words.iter().enumerate() {
+            emit_mstore_word(&mut asm, 0x44 + i * 32, word);
+        }
+        emit_mstore_word(&mut asm, 0x24, &word_from_usize(fresh.len()));
+        let fresh_words = padded_words(fresh.as_bytes());
+        for (i, word) in fresh_words.iter().enumerate() {
+            emit_mstore_word(&mut asm, 0x44 + i * 32, word);
+        }
+        let total = 0x44 + stale_words.len() * 32;
+        asm.push_usize(total);
+        asm.push_usize(0);
+        asm.op(0xfd);
+        let report = recover_strings(&asm.finish());
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, fresh);
+        assert_eq!(reasons[0].byte_len, fresh.len());
+    }
+
+    #[test]
+    fn constant_returns_at_free_memory_pointer_and_via_codecopy_are_decoded() {
+        let long_value = "A multi-word constant return stored at the free memory pointer with enough bytes to span more than one ABI word.";
+        assert!(long_value.len() > 64);
+        for value in ["WETH", long_value] {
+            let code = make_dispatched_bytecode(
+                &[(0xfeedface, "body")],
+                &[("body", body_return_string_at(0x80, value))],
+                &[],
+            );
+            let report = recover_strings(&code);
+            let returns = report.entries(StringCategory::ConstantReturn);
+            assert_eq!(returns.len(), 1, "report: {report:?}");
+            assert_eq!(returns[0].text, value);
+            assert_eq!(returns[0].offset, Some(0x80));
+            assert_eq!(returns[0].selectors, vec!["0xfeedface".to_string()]);
+        }
+
+        let payload = abi_string_payload(long_value);
+        let mut asm = Asm::new();
+        emit_standard_dispatcher(&mut asm, &[(0xcafebabe, "body")]);
+        asm.label("body");
+        asm.op(0x5b);
+        asm.push_usize(payload.len());
+        asm.push_label("return_data");
+        asm.push_usize(0x80);
+        asm.op(0x39); // CODECOPY
+        asm.push_usize(payload.len());
+        asm.push_usize(0x80);
+        asm.op(0xf3); // RETURN
+        asm.op(0x00);
+        asm.label("return_data");
+        asm.append_data(&payload);
+        let report = recover_strings(&asm.finish());
+        let returns = report.entries(StringCategory::ConstantReturn);
+        assert_eq!(returns.len(), 1, "report: {report:?}");
+        assert_eq!(returns[0].text, long_value);
+        assert_eq!(returns[0].source, "codecopy");
+        assert_eq!(returns[0].offset, Some(0x80));
+        assert_eq!(returns[0].selectors, vec!["0xcafebabe".to_string()]);
+    }
+
+    #[test]
+    fn vyper_and_bzzr_metadata_trailers_are_excluded() {
+        let vyper_meta = vyper_map_metadata([0, 3, 10]);
+        let mut asm = Asm::new();
+        emit_standard_dispatcher(&mut asm, &[(0x1234abcd, "body")]);
+        asm.label("body");
+        asm.op(0x5b);
+        emit_revert_string_codecopy(&mut asm, "Revert reason before trailer", "reason_data");
+        asm.op(0x00);
+        asm.label("reason_data");
+        asm.append_data(b"Revert reason before trailer");
+        let mut code = asm.finish();
+        code.extend_from_slice(&vyper_meta);
+        let report = recover_strings(&code);
+        assert!(report.metadata_stripped, "report: {report:?}");
+        assert!(report.executable_len < report.bytecode_len);
+        for entries in report.categories.values() {
+            for entry in entries {
+                assert!(
+                    !entry.text.to_ascii_lowercase().contains("vyper"),
+                    "metadata leaked: {entry:?}"
+                );
+            }
+        }
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, "Revert reason before trailer");
+
+        let bzzr_meta = a2_solidity_bzzr_metadata(&[0x33; 32]);
+        let mut asm = Asm::new();
+        emit_standard_dispatcher(&mut asm, &[(0x4321dcba, "body")]);
+        asm.label("body");
+        asm.op(0x5b);
+        emit_revert_string_codecopy(
+            &mut asm,
+            "Revert reason before digest trailer",
+            "reason_data",
+        );
+        asm.op(0x00);
+        asm.label("reason_data");
+        asm.append_data(b"Revert reason before digest trailer");
+        let mut code = asm.finish();
+        code.extend_from_slice(&bzzr_meta);
+        let report = recover_strings(&code);
+        assert!(report.metadata_stripped, "report: {report:?}");
+        for entries in report.categories.values() {
+            for entry in entries {
+                let lower = entry.text.to_ascii_lowercase();
+                assert!(!lower.contains("bzzr"), "metadata leaked: {entry:?}");
+                assert!(!lower.contains("solc"), "metadata leaked: {entry:?}");
+            }
+        }
+
+        // CODECOPY spanning the entire trailer must still clamp at executable length.
+        for metadata in [
+            vyper_map_metadata([0, 3, 10]),
+            a2_solidity_bzzr_metadata(&[0x44; 32]),
+        ] {
+            let prefix_len = 9usize;
+            let full_len = prefix_len + metadata.len();
+            let mut cross = Vec::new();
+            cross.push(0x61);
+            cross.extend_from_slice(&(full_len as u16).to_be_bytes());
+            cross.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x39, 0x00]);
+            cross.extend_from_slice(&metadata);
+            assert_eq!(cross.len(), full_len);
+            let report = recover_strings(&cross);
+            assert!(report.metadata_stripped, "report: {report:?}");
+            for entries in report.categories.values() {
+                for entry in entries {
+                    let lower = entry.text.to_ascii_lowercase();
+                    assert!(!lower.contains("vyper"), "metadata leaked: {entry:?}");
+                    assert!(!lower.contains("bzzr"), "metadata leaked: {entry:?}");
+                    assert!(!lower.contains("solc"), "metadata leaked: {entry:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn twenty_four_kib_bytecode_with_five_hundred_strings_is_bounded() {
+        let mut code = Vec::with_capacity(24 * 1024);
+        for i in 0..500u32 {
+            let label = format!("RecoveryString{i:04}");
+            let bytes = label.as_bytes();
+            assert!(bytes.len() <= 32);
+            let mut word = [0u8; 32];
+            word[..bytes.len()].copy_from_slice(bytes);
+            code.push(0x7f);
+            code.extend_from_slice(&word);
+        }
+        code.push(0x00);
+        code.resize(24 * 1024, 0x00);
+        assert_eq!(code.len(), 24 * 1024);
+
+        let start = Instant::now();
+        let report_a = recover_strings(&code);
+        let elapsed = start.elapsed();
+        let report_b = recover_strings(&code);
+        assert!(elapsed.as_secs() < 10, "analysis took {elapsed:?}");
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_json(&report_a), report_json(&report_b));
+        let literals = report_a.entries(StringCategory::PushLiteral);
+        assert_eq!(literals.len(), 500);
+        let mut distinct = BTreeSet::new();
+        for entry in literals {
+            assert!(entry.text.starts_with("RecoveryString"));
+            assert!(distinct.insert(entry.text.as_str()));
+        }
+        assert_eq!(distinct.len(), 500);
+    }
+
+    #[test]
+    fn bidi_controls_are_escaped_and_offset_length_overflow_is_safe() {
+        assert_eq!(
+            sanitize_control_chars("safe\u{202e}text"),
+            "safe\\u202etext"
+        );
+        assert_eq!(
+            sanitize_control_chars("a\u{2066}b\u{200f}c\u{feff}d"),
+            "a\\u2066b\\u200fc\\ufeffd"
+        );
+
+        let bidi = "safe\u{202e}text";
+        let mut asm = Asm::new();
+        emit_error_header(&mut asm, bidi.len());
+        let words = padded_words(bidi.as_bytes());
+        for (i, word) in words.iter().enumerate() {
+            emit_mstore_word(&mut asm, 0x44 + i * 32, word);
+        }
+        asm.push_usize(0x44 + words.len() * 32);
+        asm.push_usize(0);
+        asm.op(0xfd);
+        let report = recover_strings(&asm.finish());
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, "safe\\u202etext");
+        assert_eq!(reasons[0].byte_len, bidi.len());
+        assert!(!reasons[0].text.contains('\u{202e}'));
+
+        let unicode = "Rates €5 α-test";
+        let mut asm = Asm::new();
+        emit_revert_string_mstore(&mut asm, unicode);
+        let report = recover_strings(&asm.finish());
+        let reasons = report.entries(StringCategory::RevertReason);
+        assert_eq!(reasons.len(), 1, "report: {report:?}");
+        assert_eq!(reasons[0].text, unicode);
+
+        // `offset + size` must not wrap for REVERT or RETURN.
+        for op in [0xfd, 0xf3] {
+            let mut asm = Asm::new();
+            asm.push_usize(0x20);
+            asm.push_word(&word_from_usize(usize::MAX - 8));
+            asm.op(op);
+            let report = recover_strings(&asm.finish());
+            assert!(report.categories.values().all(|entries| entries.is_empty()));
+        }
+
+        // A length word near `usize::MAX` is rejected before any slicing/allocation.
+        let mut huge_len_word = [0u8; 32];
+        huge_len_word[24..].copy_from_slice(&(usize::MAX as u64).to_be_bytes());
+        let mut asm = Asm::new();
+        emit_error_header(&mut asm, 0);
+        emit_mstore_word(&mut asm, 0x24, &huge_len_word);
+        asm.push_usize(0x44);
+        asm.push_usize(0);
+        asm.op(0xfd);
+        let report = recover_strings(&asm.finish());
+        assert!(report.entries(StringCategory::RevertReason).is_empty());
     }
 }
