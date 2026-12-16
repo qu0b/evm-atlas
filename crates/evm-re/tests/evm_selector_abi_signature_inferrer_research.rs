@@ -380,6 +380,12 @@ static ERROR_CANDIDATES: LazyLock<Vec<ErrorCandidate>> = LazyLock::new(build_err
 const BUILTIN_ERROR_STRING: [u8; 4] = [0x08, 0xc3, 0x79, 0xa0];
 const BUILTIN_PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 
+/// Hard upper bound on inferred ABI words to keep adversarial calldata offsets/sizes bounded.
+const MAX_ABI_WORDS: usize = 256;
+
+/// Hard upper bound on return-tuple words to avoid huge allocations from malformed RETURN sizes.
+const MAX_RETURN_WORDS: usize = 256;
+
 // ---------------------------------------------------------------------------
 // 256-bit word helpers
 // ---------------------------------------------------------------------------
@@ -685,6 +691,13 @@ impl SymState {
         self.stack.push(e);
     }
 
+    fn store_mem(&mut self, offset: u64, value: Expr) {
+        if self.mem.len() >= 1024 && !self.mem.contains_key(&offset) {
+            return;
+        }
+        self.mem.insert(offset, value);
+    }
+
     fn dup(&mut self, depth: usize) {
         let len = self.stack.len();
         if len > depth {
@@ -750,8 +763,10 @@ fn infer_expr_type(expr: &Expr, data: &SimData) -> Option<SolType> {
 
 fn add_calldata_min(data: &mut SimData, expr: &Expr) {
     if let Some(v) = expr_u64(expr) {
-        let needed = usize::try_from(v).unwrap_or(usize::MAX);
-        if needed >= 4 {
+        let max_needed = 4 + 32 * MAX_ABI_WORDS;
+        if let Ok(needed) = usize::try_from(v)
+            && (4..=max_needed).contains(&needed)
+        {
             data.calldata_min_bytes = data.calldata_min_bytes.max(needed);
         }
     }
@@ -874,7 +889,7 @@ fn exec_block(slice: &[Instruction], state: &mut SymState, data: &mut SimData) {
                 let idx = state.pop();
                 let val = state.pop();
                 let bits = expr_u64(&idx)
-                    .map(|b| ((b + 1) * 8).min(256) as u16)
+                    .map(|b| ((b.min(31) + 1) * 8) as u16)
                     .unwrap_or(256);
                 let ty = SolType::Int(bits.max(8));
                 mark_from_expr(&val, data, ty.clone());
@@ -1079,7 +1094,10 @@ fn exec_block(slice: &[Instruction], state: &mut SymState, data: &mut SimData) {
                 match off {
                     Expr::Const(w) => {
                         let v = word_to_u64(&w).unwrap_or(u64::MAX);
-                        if v >= 4 && (v - 4).is_multiple_of(32) {
+                        if v >= 4
+                            && (v - 4).is_multiple_of(32)
+                            && ((v - 4) / 32) < MAX_ABI_WORDS as u64
+                        {
                             let slot = ((v - 4) / 32) as usize;
                             data.hint_mut(slot).used = true;
                             state.push(Expr::CalldataSlot(slot));
@@ -1165,7 +1183,7 @@ fn exec_block(slice: &[Instruction], state: &mut SymState, data: &mut SimData) {
                 let off = state.pop();
                 let val = state.pop();
                 if let Some(o) = expr_u64(&off) {
-                    state.mem.insert(o, val);
+                    state.store_mem(o, val);
                 }
             }
             0x53 => {
@@ -1201,29 +1219,31 @@ fn exec_block(slice: &[Instruction], state: &mut SymState, data: &mut SimData) {
             b if (0x80..=0x8f).contains(&b) => state.dup((b - 0x80) as usize),
             b if (0x90..=0x9f).contains(&b) => state.swap((b - 0x90 + 1) as usize),
             0xa0..=0xa4 => {
-                // LOGn(offset, size, topic0, [topic1..])
+                // LOGn(offset, size, topic0, [topic1..]); LOG0 has no topics and must be ignored.
                 let arity = b - 0xa0;
                 let off = state.pop();
                 let size = state.pop();
                 let _ = off;
-                let topic0_expr = state.pop();
-                for _ in 1..arity {
-                    let _ = state.pop();
-                }
-                if let Some(topic0) = expr_const(&topic0_expr)
-                    && !word_is_zero(&topic0)
-                {
-                    let data_words = expr_u64(&size)
-                        .filter(|s| s.is_multiple_of(32))
-                        .map(|s| (s / 32).min(255) as u8);
-                    data.events.insert(
-                        topic0,
-                        EventObs {
+                if arity >= 1 {
+                    let topic0_expr = state.pop();
+                    for _ in 1..arity {
+                        let _ = state.pop();
+                    }
+                    if let Some(topic0) = expr_const(&topic0_expr)
+                        && !word_is_zero(&topic0)
+                    {
+                        let data_words = expr_u64(&size)
+                            .filter(|s| s.is_multiple_of(32))
+                            .map(|s| (s / 32).min(255) as u8);
+                        data.events.insert(
                             topic0,
-                            log_arity: arity,
-                            data_words,
-                        },
-                    );
+                            EventObs {
+                                topic0,
+                                log_arity: arity,
+                                data_words,
+                            },
+                        );
+                    }
                 }
             }
             0xf0 | 0xf5 => {
@@ -1248,10 +1268,12 @@ fn exec_block(slice: &[Instruction], state: &mut SymState, data: &mut SimData) {
                 data.record_return(ret);
             }
             0xfd => {
-                // REVERT(offset, size)
+                // REVERT(offset, size): only treat it as a custom error when size >= 4.
                 let off = state.pop();
-                let _size = state.pop();
-                if let Some(o) = expr_u64(&off)
+                let size = state.pop();
+                let size_reveals_selector = expr_u64(&size).is_none_or(|s| s >= 4);
+                if size_reveals_selector
+                    && let Some(o) = expr_u64(&off)
                     && let Some(word_expr) = state.mem.get(&o)
                     && let Some(word) = expr_const(word_expr)
                 {
@@ -1294,7 +1316,11 @@ fn infer_return(off: &Expr, size: &Expr, state: &SymState, data: &SimData) -> Ve
             return Vec::new();
         }
         if size_u64 % 32 == 0 {
-            let words = (size_u64 / 32) as usize;
+            let words_u64 = size_u64 / 32;
+            if words_u64 > MAX_RETURN_WORDS as u64 {
+                return vec![InferredType::generic_dynamic()];
+            }
+            let words = words_u64 as usize;
             let base = expr_u64(off).unwrap_or(0);
             let mut out = Vec::with_capacity(words);
             for i in 0..words {
@@ -1596,6 +1622,108 @@ fn block_reaches_revert(cfg: &ControlFlowGraph, start_pc: usize, depth: usize) -
         .any(|e| block_reaches_revert(cfg, e.target_pc, depth - 1))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuardExpr {
+    Const(bool),
+    CallValue,
+    IsZero(Box<GuardExpr>),
+    Eq(Box<GuardExpr>, Box<GuardExpr>),
+    Other,
+}
+
+impl GuardExpr {
+    fn contains_callvalue(&self) -> bool {
+        match self {
+            GuardExpr::CallValue => true,
+            GuardExpr::Const(_) | GuardExpr::Other => false,
+            GuardExpr::IsZero(inner) => inner.contains_callvalue(),
+            GuardExpr::Eq(a, b) => a.contains_callvalue() || b.contains_callvalue(),
+        }
+    }
+
+    /// Evaluate truthiness of this expression for a zero / nonzero CALLVALUE.
+    /// Returns None when the expression cannot be reduced to a CALLVALUE predicate.
+    fn eval(&self, callvalue_is_zero: bool) -> Option<bool> {
+        match self {
+            GuardExpr::Const(b) => Some(*b),
+            GuardExpr::CallValue => Some(!callvalue_is_zero),
+            GuardExpr::IsZero(inner) => Some(!inner.eval(callvalue_is_zero)?),
+            GuardExpr::Eq(a, b) => match (a.as_ref(), b.as_ref()) {
+                (GuardExpr::CallValue, GuardExpr::Const(false))
+                | (GuardExpr::Const(false), GuardExpr::CallValue) => Some(callvalue_is_zero),
+                _ => {
+                    if a.contains_callvalue() || b.contains_callvalue() {
+                        return None;
+                    }
+                    let av = a.eval(callvalue_is_zero)?;
+                    let bv = b.eval(callvalue_is_zero)?;
+                    Some(av == bv)
+                }
+            },
+            GuardExpr::Other => None,
+        }
+    }
+}
+
+/// Symbolically evaluate the JUMPI condition of a block, tracking CALLVALUE,
+/// ISZERO, and EQ(CALLVALUE, 0) without mutating body analysis state.
+fn simulate_guard_condition(slice: &[Instruction]) -> Option<GuardExpr> {
+    let mut stack: Vec<GuardExpr> = Vec::new();
+    let mut condition = None;
+    for insn in slice {
+        let b = insn.opcode.byte;
+        match b {
+            _ if insn.opcode.is_push() => {
+                let truthy = insn.imm_as_u64().is_none_or(|v| v != 0);
+                stack.push(GuardExpr::Const(truthy));
+            }
+            0x34 => stack.push(GuardExpr::CallValue),
+            0x15 => {
+                let v = stack.pop().unwrap_or(GuardExpr::Other);
+                stack.push(match v {
+                    GuardExpr::Const(b) => GuardExpr::Const(!b),
+                    other => GuardExpr::IsZero(Box::new(other)),
+                });
+            }
+            0x14 => {
+                let a = stack.pop().unwrap_or(GuardExpr::Other);
+                let b = stack.pop().unwrap_or(GuardExpr::Other);
+                stack.push(GuardExpr::Eq(Box::new(a), Box::new(b)));
+            }
+            0x57 => {
+                let _dest = stack.pop().unwrap_or(GuardExpr::Other);
+                condition = Some(stack.pop().unwrap_or(GuardExpr::Other));
+            }
+            0x80..=0x8f => {
+                let depth = (b - 0x80) as usize;
+                let len = stack.len();
+                let v = if len > depth {
+                    stack[len - 1 - depth].clone()
+                } else {
+                    GuardExpr::Other
+                };
+                stack.push(v);
+            }
+            0x90..=0x9f => {
+                let depth = (b - 0x90 + 1) as usize;
+                let len = stack.len();
+                if len > depth {
+                    stack.swap(len - 1, len - 1 - depth);
+                }
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(GuardExpr::Other);
+                }
+            }
+        }
+    }
+    condition
+}
+
 fn has_nonpayable_guard(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -1612,6 +1740,18 @@ fn has_nonpayable_guard(
         if slice.last().is_none_or(|i| i.opcode.byte != 0x57) {
             continue;
         }
+        let Some(condition) = simulate_guard_condition(slice) else {
+            continue;
+        };
+        let (Some(zero_takes_true), Some(nonzero_takes_true)) =
+            (condition.eval(true), condition.eval(false))
+        else {
+            continue;
+        };
+        if zero_takes_true == nonzero_takes_true {
+            // The branch condition does not actually depend on CALLVALUE polarity.
+            continue;
+        }
         let true_pc = block
             .edges
             .iter()
@@ -1622,27 +1762,20 @@ fn has_nonpayable_guard(
             .iter()
             .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
             .map(|e| e.target_pc);
-        let cv_pos = slice.iter().position(|i| i.opcode.byte == 0x34);
-        let Some(cv_pos) = cv_pos else {
-            continue;
-        };
-        let tail = &slice[cv_pos + 1..slice.len().saturating_sub(2)];
-        let cond_is_zero = tail
-            .iter()
-            .take(3)
-            .any(|i| matches!(i.opcode.byte, 0x15 | 0x14));
         let true_reverts = true_pc.is_some_and(|p| block_reaches_revert(cfg, p, 2));
         let false_reverts = false_pc.is_some_and(|p| block_reaches_revert(cfg, p, 2));
-        if cond_is_zero {
-            // ISZERO(CALLVALUE) true => zero allowed; false => nonzero rejected.
-            if false_reverts && !true_reverts {
-                return true;
-            }
+        let zero_reverts = if zero_takes_true {
+            true_reverts
         } else {
-            // CALLVALUE directly (or non-zero polarity) rejecting on nonzero branch.
-            if true_reverts && !false_reverts {
-                return true;
-            }
+            false_reverts
+        };
+        let nonzero_reverts = if nonzero_takes_true {
+            true_reverts
+        } else {
+            false_reverts
+        };
+        if nonzero_reverts && !zero_reverts {
+            return true;
         }
     }
     false
@@ -2430,9 +2563,9 @@ impl Parser {
                 ParamKind::Function => {
                     location = self.parse_data_location();
                     if ty.is_dynamic() {
-                        if location.is_none() {
+                        if !matches!(location.as_deref(), Some("calldata" | "memory")) {
                             return Err(format!(
-                                "dynamic type '{}' requires a data location",
+                                "dynamic type '{}' requires calldata or memory location",
                                 ty.canonical()
                             ));
                         }
@@ -2468,9 +2601,9 @@ impl Parser {
                 ParamKind::Return => {
                     location = self.parse_data_location();
                     if ty.is_dynamic() {
-                        if !matches!(location.as_deref(), Some("memory" | "calldata")) {
+                        if location.as_deref() != Some("memory") {
                             return Err(format!(
-                                "dynamic return type '{}' requires memory or calldata",
+                                "dynamic return type '{}' requires memory location",
                                 ty.canonical()
                             ));
                         }
@@ -2617,6 +2750,13 @@ impl Parser {
                                 return Err(
                                     "'nonpayable' keyword is not valid Solidity".to_string()
                                 );
+                            }
+                            Tok::Ident(kw)
+                                if matches!(kw.as_str(), "public" | "internal" | "private") =>
+                            {
+                                return Err(format!(
+                                    "interface functions must be 'external', not '{kw}'"
+                                ));
                             }
                             Tok::Ident(kw) if kw == "returns" => break,
                             Tok::Punct(';') => break,
@@ -5080,4 +5220,844 @@ fn multiple_events_and_errors_in_same_reachable_body() {
     assert!(slugs.contains("Approval(address,address,uint256)"));
     assert!(slugs.contains("ApprovalForAll(address,address,bool)"));
     assert!(report.functions.len() >= 2);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests
+// ---------------------------------------------------------------------------
+
+fn build_single_selector_contract(
+    selector: [u8; 4],
+    with_default_guard: bool,
+    body: impl FnOnce(&mut Asm),
+) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.op(0x5f);
+    a.op(0x35);
+    a.push1(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push4_sel(selector);
+    a.op(0x14);
+    a.jumpi("rt_fn");
+    a.jump("rt_rev");
+    a.jumpdest("rt_rev");
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.jumpdest("rt_fn");
+    if with_default_guard {
+        a.emit_nonpayable_guard("rt_guard_ok");
+    }
+    body(&mut a);
+    a.finish()
+}
+
+#[test]
+fn redteam_mutability_both_nonpayable_guard_shapes() {
+    // solc 0.8 shape: CALLVALUE ISZERO JUMPI over a REVERT block.
+    let solc_raw =
+        build_single_selector_contract(signature_selector("mysteryViewSolc()"), true, |a| {
+            a.op(0x5f);
+            a.op(0x54); // SLOAD -> view
+            a.op(0x50);
+            a.op(0x5f);
+            a.op(0x5f);
+            a.op(0x55); // SSTORE -> state modifying
+            a.op(0x00);
+        });
+    let solc = synthesize(&solc_raw);
+    assert_eq!(solc.functions.len(), 1);
+    assert_eq!(solc.functions[0].mutability, Mutability::Nonpayable);
+    assert!(!solc.interface.contains("payable"));
+
+    // Direct shape: CALLVALUE PUSH dest JUMPI -> REVERT on nonzero callvalue.
+    let direct_raw =
+        build_single_selector_contract(signature_selector("mysteryViewDirect()"), false, |a| {
+            a.op(0x34); // CALLVALUE condition
+            a.push_label("rt_direct_rev");
+            a.op(0x57); // JUMPI nonzero -> revert
+            a.op(0x5f);
+            a.op(0x54); // SLOAD -> view
+            a.op(0x50);
+            a.op(0x5f);
+            a.op(0x5f);
+            a.op(0x55); // SSTORE -> state modifying
+            a.op(0x00);
+            a.jumpdest("rt_direct_rev");
+            a.op(0x5f);
+            a.op(0x5f);
+            a.op(0xfd);
+        });
+    let direct = synthesize(&direct_raw);
+    assert_eq!(direct.functions.len(), 1);
+    assert_eq!(direct.functions[0].mutability, Mutability::Nonpayable);
+    assert!(!direct.interface.contains("payable"));
+}
+
+#[test]
+fn redteam_deposit_callvalue_to_sstore_is_payable() {
+    // Reading CALLVALUE into SSTORE with no guard is payable, never nonpayable.
+    let raw = build_single_selector_contract(signature_selector("deposit()"), false, |a| {
+        a.op(0x34); // CALLVALUE
+        a.op(0x5f); // key 0
+        a.op(0x55); // SSTORE
+        a.op(0x00);
+    });
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].mutability, Mutability::Payable);
+    assert!(
+        report
+            .interface
+            .contains("function deposit() external payable;")
+    );
+
+    // Guard that rejects callvalue == 0 (require(msg.value > 0)) is still payable.
+    let zero_reject_raw =
+        build_single_selector_contract(signature_selector("depositMore()"), false, |a| {
+            a.op(0x34); // CALLVALUE
+            a.op(0x15); // ISZERO -> true when zero
+            a.push_label("rt_zero_rev");
+            a.op(0x57); // zero jumps to revert
+            a.op(0x34);
+            a.op(0x5f);
+            a.op(0x55);
+            a.op(0x00);
+            a.jumpdest("rt_zero_rev");
+            a.op(0x5f);
+            a.op(0x5f);
+            a.op(0xfd);
+        });
+    let zero_reject = synthesize(&zero_reject_raw);
+    assert_eq!(zero_reject.functions.len(), 1);
+    assert_eq!(
+        zero_reject.functions[0].mutability,
+        Mutability::Payable,
+        "rejecting zero callvalue must not become a nonpayable guard"
+    );
+}
+
+#[test]
+fn redteam_every_environment_read_opcode_promotes_to_view() {
+    // Opcodes that need a zero-supplied input before the read opcode.
+    let input_reads: &[(&str, u8)] = &[
+        ("SLOAD", 0x54),
+        ("TLOAD", 0x5c),
+        ("BALANCE", 0x31),
+        ("EXTCODESIZE", 0x3b),
+        ("BLOCKHASH", 0x40),
+        ("BLOBHASH", 0x49),
+        ("EXTCODEHASH", 0x3f),
+    ];
+    for (name, op) in input_reads {
+        let sel = signature_selector(&format!("read{name}()"));
+        let raw = build_single_selector_contract(sel, true, |a| {
+            a.op(0x5f);
+            a.op(*op);
+            a.op(0x50);
+            a.op(0x00);
+        });
+        let report = synthesize(&raw);
+        assert_eq!(report.functions.len(), 1);
+        assert_eq!(
+            report.functions[0].mutability,
+            Mutability::View,
+            "{name} must promote to view"
+        );
+    }
+
+    let nullary_reads: &[(&str, u8)] = &[
+        ("SELFBALANCE", 0x47),
+        ("TIMESTAMP", 0x42),
+        ("NUMBER", 0x43),
+        ("CALLER", 0x33),
+        ("ADDRESS", 0x30),
+        ("CHAINID", 0x46),
+        ("BLOBBASEFEE", 0x4a),
+        ("ORIGIN", 0x32),
+        ("GASPRICE", 0x3a),
+        ("COINBASE", 0x41),
+        ("PREVRANDAO", 0x44),
+        ("GASLIMIT", 0x45),
+        ("BASEFEE", 0x48),
+    ];
+    for (name, op) in nullary_reads {
+        let sel = signature_selector(&format!("read{name}()"));
+        let raw = build_single_selector_contract(sel, true, |a| {
+            a.op(*op);
+            a.op(0x50);
+            a.op(0x00);
+        });
+        let report = synthesize(&raw);
+        assert_eq!(report.functions.len(), 1);
+        assert_eq!(
+            report.functions[0].mutability,
+            Mutability::View,
+            "{name} must promote to view"
+        );
+    }
+
+    // STATICCALL reads external state and must force view (not pure).
+    let staticcall_raw =
+        build_single_selector_contract(signature_selector("readStaticcall()"), true, |a| {
+            for _ in 0..6 {
+                a.op(0x5f);
+            }
+            a.op(0xfa);
+            a.op(0x50);
+            a.op(0x00);
+        });
+    let staticcall = synthesize(&staticcall_raw);
+    assert_eq!(staticcall.functions[0].mutability, Mutability::View);
+
+    // Baseline pure arithmetic with a nonpayable guard remains pure.
+    let pure_raw = build_single_selector_contract(signature_selector("pureAdd()"), true, |a| {
+        a.push1(1);
+        a.push1(2);
+        a.op(0x01);
+        a.op(0x50);
+        a.op(0x00);
+    });
+    let pure = synthesize(&pure_raw);
+    assert_eq!(pure.functions[0].mutability, Mutability::Pure);
+}
+
+#[test]
+fn redteam_every_state_mutating_opcode_prevents_view_or_pure() {
+    let cases: &[(&str, u8, usize, bool)] = &[
+        ("SSTORE", 0x55, 2, false),
+        ("TSTORE", 0x5d, 2, false),
+        ("LOG0", 0xa0, 2, false),
+        ("LOG1", 0xa1, 3, false),
+        ("LOG2", 0xa2, 4, false),
+        ("LOG3", 0xa3, 5, false),
+        ("LOG4", 0xa4, 6, false),
+        ("CREATE", 0xf0, 3, true),
+        ("CREATE2", 0xf5, 4, true),
+        ("CALL", 0xf1, 7, true),
+        ("CALLCODE", 0xf2, 7, true),
+        ("DELEGATECALL", 0xf4, 6, true),
+        ("SELFDESTRUCT", 0xff, 1, false),
+    ];
+    for (name, op, inputs, has_output) in cases {
+        let sel = signature_selector(&format!("mutate{name}()"));
+        let raw = build_single_selector_contract(sel, true, |a| {
+            for _ in 0..*inputs {
+                a.op(0x5f);
+            }
+            a.op(*op);
+            if *has_output {
+                a.op(0x50);
+                a.op(0x00);
+            }
+        });
+        let report = synthesize(&raw);
+        assert_eq!(report.functions.len(), 1, "{name}");
+        assert_eq!(
+            report.functions[0].mutability,
+            Mutability::Nonpayable,
+            "{name} must prevent view/pure"
+        );
+        assert_valid_interface(&report.interface);
+    }
+}
+
+#[test]
+fn redteam_emitter_never_emits_illegal_payable_view_or_pure() {
+    let mutateness = [
+        Mutability::Pure,
+        Mutability::View,
+        Mutability::Nonpayable,
+        Mutability::Payable,
+    ];
+    for m in mutateness {
+        let fns = vec![FnReport {
+            selector: format!("0x{}", hex4(signature_selector("f(uint256)"))),
+            signature: "f(uint256)".to_string(),
+            name: "f".to_string(),
+            params: vec![SolType::Uint(256)],
+            returns: vec![SolType::Bytes],
+            mutability: m,
+            entry_pc: 0,
+            known: false,
+        }];
+        let events = vec![EventReport {
+            topic0: format!("0x{}", hex32(signature_topic("E(bytes,uint256)"))),
+            signature: "E(bytes,uint256)".to_string(),
+            name: "E".to_string(),
+            indexed_count: 0,
+            unindexed_count: 2,
+            log_arity: 1,
+            indexed_positions: Vec::new(),
+            types: vec![SolType::Bytes, SolType::Uint(256)],
+            known: false,
+        }];
+        let errors = vec![ErrorReport {
+            selector: format!("0x{}", hex4(signature_selector("E(bytes)"))),
+            signature: "E(bytes)".to_string(),
+            name: "E".to_string(),
+            params: vec![SolType::Bytes],
+            known: false,
+        }];
+        let iface = emit_interface(&fns, &events, &errors);
+        assert_valid_interface(&iface);
+        assert!(!iface.contains("payable view"));
+        assert!(!iface.contains("payable pure"));
+        // Dynamic event/error parameters must never carry data locations.
+        let ev_line = iface
+            .lines()
+            .find(|l| l.trim_start().starts_with("event "))
+            .expect("event line");
+        assert!(!ev_line.contains("calldata") && !ev_line.contains("memory"));
+        let err_line = iface
+            .lines()
+            .find(|l| l.trim_start().starts_with("error "))
+            .expect("error line");
+        assert!(!err_line.contains("calldata") && !err_line.contains("memory"));
+    }
+}
+
+#[test]
+fn redteam_dynamic_unknown_params_and_returns_have_data_locations() {
+    let dyn_in_raw =
+        build_single_selector_contract(signature_selector("mysteryDynInput(bytes)"), true, |a| {
+            emit_dynamic_param_marker(a, 0);
+            a.op(0x00);
+        });
+    let dyn_in = synthesize(&dyn_in_raw);
+    let f_in = &dyn_in.functions[0];
+    assert_eq!(f_in.params, vec![SolType::Bytes]);
+    assert!(
+        dyn_in.interface.contains("function fn_")
+            && dyn_in.interface.contains("bytes calldata arg0")
+    );
+    let parsed_in = assert_valid_interface(&dyn_in.interface);
+    assert_eq!(
+        parsed_in.functions[0].params[0].location.as_deref(),
+        Some("calldata")
+    );
+
+    let dyn_out_raw =
+        build_single_selector_contract(signature_selector("mysteryDynOutput()"), true, |a| {
+            emit_dynamic_return_no_param(a);
+        });
+    let dyn_out = synthesize(&dyn_out_raw);
+    assert_eq!(dyn_out.functions[0].returns, vec![SolType::Bytes]);
+    assert!(dyn_out.interface.contains("returns (bytes memory)"));
+    let parsed_out = assert_valid_interface(&dyn_out.interface);
+    assert_eq!(
+        parsed_out.functions[0].returns[0].location.as_deref(),
+        Some("memory")
+    );
+
+    let arr_raw =
+        build_single_selector_contract(signature_selector("mysteryArray(uint256[])"), true, |a| {
+            a.push1(4);
+            a.op(0x35);
+            a.push1(4);
+            a.op(0x01);
+            a.op(0x80);
+            a.op(0x35);
+            a.op(0x50);
+            a.push1(0x20);
+            a.op(0x01);
+            a.op(0x35);
+            a.push1(1);
+            a.op(0x01);
+            a.op(0x50);
+            a.op(0x00);
+        });
+    let arr = synthesize(&arr_raw);
+    assert_eq!(arr.functions[0].params, vec![SolType::UintArray]);
+    assert!(arr.interface.contains("uint256[] calldata arg0"));
+    let _ = assert_valid_interface(&arr.interface);
+}
+
+#[test]
+fn redteam_return_zero_zero_emits_no_returns() {
+    let raw = build_single_selector_contract(signature_selector("mysteryVoid()"), true, |a| {
+        a.op(0x5f);
+        a.op(0x5f);
+        a.op(0xf3); // RETURN(0, 0)
+    });
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    assert!(report.functions[0].returns.is_empty());
+    assert!(!report.interface.contains("returns ("));
+    let parsed = assert_valid_interface(&report.interface);
+    assert!(parsed.functions[0].returns.is_empty());
+}
+
+#[test]
+fn redteam_multiword_tuple_return_emits_all_words() {
+    let raw = build_single_selector_contract(signature_selector("mysteryTriple()"), true, |a| {
+        // mem[0] = address
+        a.op(0x5f);
+        a.op(0x54);
+        a.push_bytes(&[0xff; 20]);
+        a.op(0x16);
+        a.op(0x5f);
+        a.op(0x52);
+        // mem[32] = bool
+        a.push1(1);
+        a.push1(1);
+        a.op(0x14);
+        a.push1(0x20);
+        a.op(0x52);
+        // mem[64] = uint8
+        a.op(0x5f);
+        a.op(0x54);
+        a.push_bytes(&[0xff]);
+        a.op(0x16);
+        a.push1(0x40);
+        a.op(0x52);
+        a.push1(0x60);
+        a.op(0x5f);
+        a.op(0xf3);
+    });
+    let report = synthesize(&raw);
+    let f = &report.functions[0];
+    assert_eq!(
+        f.returns,
+        vec![SolType::Address, SolType::Bool, SolType::Uint(8)]
+    );
+    assert!(report.interface.contains("returns (address, bool, uint8)"));
+    let parsed = assert_valid_interface(&report.interface);
+    assert_eq!(parsed.functions[0].returns.len(), 3);
+}
+
+#[test]
+fn redteam_body_push4_outbound_selector_never_leaks_as_entry() {
+    let owner_sel = signature_selector("owner()");
+    let outbound_sel = signature_selector("transfer(address,uint256)");
+    let raw = build_single_selector_contract(owner_sel, true, |a| {
+        a.push4_sel(outbound_sel);
+        a.push1(0xe0);
+        a.op(0x1b);
+        a.op(0x5f);
+        a.op(0x52);
+        for _ in 0..7 {
+            a.op(0x5f);
+        }
+        a.op(0xf1); // CALL using body-local selector
+        a.op(0x50);
+        a.op(0x5f);
+        a.op(0x54);
+        a.push_bytes(&[0xff; 20]);
+        a.op(0x16);
+        a.op(0x5f);
+        a.op(0x52);
+        emit_static_return(a, 0);
+    });
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(
+        report.functions[0].selector,
+        format!("0x{}", hex4(owner_sel))
+    );
+    assert_eq!(report.functions[0].signature, "owner()");
+    assert!(
+        report
+            .functions
+            .iter()
+            .all(|f| f.signature != "transfer(address,uint256)")
+    );
+    assert!(!report.interface.contains(&hex4(outbound_sel)));
+}
+
+#[test]
+fn redteam_log0_and_non_log_push32_slot_ignored() {
+    let fake_topic = signature_topic("Transfer(address,address,uint256)");
+    let log0_raw = build_single_selector_contract(signature_selector("emitLog0()"), true, |a| {
+        a.push_word(fake_topic);
+        a.push1(0x20);
+        a.op(0x5f);
+        a.op(0xa0); // LOG0(0, 32) leaves stale topic constant below
+        a.op(0x00);
+    });
+    let log0 = synthesize(&log0_raw);
+    assert!(
+        log0.events.is_empty(),
+        "LOG0 must never synthesize an event"
+    );
+    assert_eq!(log0.functions[0].mutability, Mutability::Nonpayable);
+
+    let slot_bytes: [u8; 32] =
+        hex::decode("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc")
+            .expect("eip1967 slot hex")
+            .try_into()
+            .expect("32-byte slot");
+    let slot_raw = build_single_selector_contract(signature_selector("readSlot()"), true, |a| {
+        a.push_word(slot_bytes);
+        a.op(0x54);
+        a.op(0x50);
+        a.op(0x00);
+    });
+    let slot = synthesize(&slot_raw);
+    assert!(
+        slot.events.is_empty(),
+        "non-LOG PUSH32 must not be an event"
+    );
+    assert_eq!(slot.functions[0].mutability, Mutability::View);
+}
+
+#[test]
+fn redteam_log1_to_log4_stack_aware_topic0_and_arity() {
+    let specs: &[(u8, &str, usize, usize)] = &[
+        (1, "Paused(address)", 0, 1),
+        (2, "Minted(address,uint256)", 1, 1),
+        (3, "Transfer(address,address,uint256)", 2, 1),
+        (4, "Withdraw(address,address,address,uint256,uint256)", 3, 2),
+    ];
+    for (arity, event_sig, indexed_topics, data_words) in specs {
+        let topic0 = signature_topic(event_sig);
+        let sel = signature_selector(&format!("emitLog{arity}()"));
+        let raw = build_single_selector_contract(sel, true, |a| {
+            // Stack order: topics bottom..top with topic0 topmost among topics, then size, offset.
+            for idx in 0..*indexed_topics {
+                let fake = word_from_u64(0x1000 + idx as u64);
+                a.push_word(fake);
+            }
+            a.push_word(topic0);
+            a.push1((data_words * 32) as u8);
+            a.op(0x5f);
+            a.op(0xa0 + *arity);
+            a.op(0x00);
+        });
+        let report = synthesize(&raw);
+        assert_eq!(report.events.len(), 1, "LOG{arity}");
+        let ev = &report.events[0];
+        assert_eq!(ev.signature, *event_sig, "LOG{arity}");
+        assert_eq!(ev.log_arity, *arity, "LOG{arity}");
+        assert_eq!(ev.indexed_count as usize, *indexed_topics, "LOG{arity}");
+        assert_eq!(ev.unindexed_count as usize, *data_words, "LOG{arity}");
+        assert_eq!(
+            ev.topic0,
+            format!("0x{}", hex32(topic0)),
+            "LOG{arity} topic0"
+        );
+        let _ = assert_valid_interface(&report.interface);
+    }
+}
+
+#[test]
+fn redteam_revert_zero_size_with_stale_memory_ignored() {
+    let err_sel = signature_selector("Unauthorized(address)");
+    for size in [0u8, 1, 3] {
+        let raw = build_single_selector_contract(
+            signature_selector(&format!("staleRevert{size}()")),
+            true,
+            |a| {
+                a.push4_sel(err_sel);
+                a.push1(0xe0);
+                a.op(0x1b);
+                a.op(0x5f);
+                a.op(0x52);
+                a.push1(size);
+                a.op(0x5f);
+                a.op(0xfd); // REVERT(0, size < 4)
+            },
+        );
+        let report = synthesize(&raw);
+        assert!(
+            report.errors.is_empty(),
+            "REVERT with size {size} must not recover stale memory selector"
+        );
+    }
+
+    // A valid size >= 4 still recovers the memory-backed custom error.
+    let valid_raw = build_single_selector_contract(signature_selector("validError()"), true, |a| {
+        emit_revert_bytes(a, "Unauthorized(address)");
+    });
+    let valid = synthesize(&valid_raw);
+    assert_eq!(valid.errors.len(), 1);
+    assert_eq!(valid.errors[0].signature, "Unauthorized(address)");
+}
+
+#[test]
+fn redteam_parser_rejects_non_external_visibility() {
+    for vis in ["public", "internal", "private"] {
+        let src = format!(
+            "pragma solidity ^0.8.20;\ninterface IRecovered {{\n    function f() {vis};\n}}\n"
+        );
+        let err = parse_interface(&src).expect_err("non-external interface function must fail");
+        assert!(err.contains("external"), "{err}");
+    }
+    let double_vis =
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f() external public;\n}\n";
+    assert!(parse_interface(double_vis).is_err());
+}
+
+#[test]
+fn redteam_parser_rejects_storage_param_and_calldata_return_location() {
+    let bad_cases = [
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f(bytes storage a) external;\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f(string memory a) external returns (bytes calldata);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f() external returns (uint256[] calldata);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f() external returns (bytes storage);\n}\n",
+    ];
+    for bad in bad_cases {
+        assert!(
+            parse_interface(bad).is_err(),
+            "invalid data location must fail: {bad}"
+        );
+    }
+    let valid = "pragma solidity ^0.8.20;\ninterface IRecovered {\n    function f(bytes memory a) external returns (bytes memory);\n}\n";
+    let parsed = assert_valid_interface(valid);
+    assert_eq!(
+        parsed.functions[0].params[0].location.as_deref(),
+        Some("memory")
+    );
+    assert_eq!(
+        parsed.functions[0].returns[0].location.as_deref(),
+        Some("memory")
+    );
+}
+
+#[test]
+fn redteam_parser_rejects_memory_and_indexed_on_event_error_params() {
+    let bad_cases = [
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    event E(bytes memory x);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    event E(string calldata x);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    event E(uint256[] storage x);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    error E(bytes memory x);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    error E(bytes calldata x);\n}\n",
+        "pragma solidity ^0.8.20;\ninterface IRecovered {\n    error E(address indexed x);\n}\n",
+    ];
+    for bad in bad_cases {
+        assert!(
+            parse_interface(bad).is_err(),
+            "event/error location must fail: {bad}"
+        );
+    }
+    let valid = "pragma solidity ^0.8.20;\ninterface IRecovered {\n    event E(bytes x);\n    error D(string s);\n}\n";
+    let parsed = assert_valid_interface(valid);
+    assert_eq!(parsed.events.len(), 1);
+    assert_eq!(parsed.errors.len(), 1);
+}
+
+#[test]
+fn redteam_collision_explicit_type_mismatch_falls_back_not_known() {
+    let transfer_sel = signature_selector("transfer(address,uint256)");
+    let raw = build_single_selector_contract(transfer_sel, true, |a| {
+        emit_params_marker(a, &SolType::Uint(256), 0);
+        emit_params_marker(a, &SolType::Uint(256), 1);
+        a.op(0x00);
+    });
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    let f = &report.functions[0];
+    assert!(
+        !f.known,
+        "contradicting explicit types must not match transfer"
+    );
+    assert_eq!(f.params, vec![SolType::Uint(256), SolType::Uint(256)]);
+    assert_eq!(f.name, format!("fn_{}", hex4(transfer_sel)));
+
+    // Matching params but contradicting explicit return type also falls back.
+    let raw_ret = build_single_selector_contract(transfer_sel, true, |a| {
+        emit_params_marker(a, &SolType::Address, 0);
+        emit_params_marker(a, &SolType::Uint(256), 1);
+        asm_return_uint(a);
+    });
+    let report_ret = synthesize(&raw_ret);
+    let f_ret = &report_ret.functions[0];
+    assert!(
+        !f_ret.known,
+        "contradicting explicit return must not match transfer"
+    );
+    assert_eq!(f_ret.returns, vec![SolType::Uint(256)]);
+}
+
+#[test]
+fn redteam_collision_transfer_from_vs_gasprice_bit_ether_end_to_end() {
+    let sel = signature_selector("transferFrom(address,address,uint256)");
+    assert_eq!(sel, signature_selector("gasprice_bit_ether(int128)"));
+    let raw = build_single_selector_contract(sel, true, |a| {
+        emit_params_marker(a, &SolType::Int(128), 0);
+        emit_body_for_type(a, &SolType::Uint(256));
+    });
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    let f = &report.functions[0];
+    assert!(f.known);
+    assert_eq!(f.signature, "gasprice_bit_ether(int128)");
+    assert_eq!(f.params, vec![SolType::Int(128)]);
+    assert_eq!(f.returns, vec![SolType::Uint(256)]);
+    assert_eq!(f.mutability, Mutability::View);
+    let _ = assert_valid_interface(&report.interface);
+}
+
+#[test]
+fn redteam_anti_spoofing_cbor_tail_with_embedded_dispatcher_and_event() {
+    let base = build_single_selector_contract(signature_selector("owner()"), true, |a| {
+        a.op(0x5f);
+        a.op(0x54);
+        a.push_bytes(&[0xff; 20]);
+        a.op(0x16);
+        a.op(0x5f);
+        a.op(0x52);
+        emit_static_return(a, 0);
+    });
+    let fake_sel = signature_selector("transfer(address,uint256)");
+    let fake_topic = signature_topic("Transfer(address,address,uint256)");
+    let mut embedded = Vec::new();
+    embedded.extend_from_slice(&[0x63]);
+    embedded.extend_from_slice(&fake_sel);
+    embedded.extend_from_slice(&[0x14, 0x57, 0x7f]);
+    embedded.extend_from_slice(&fake_topic);
+    embedded.extend_from_slice(&[0xa2, 0x00]);
+    assert!(embedded.len() <= 64);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&[0xa3]); // map(3)
+    payload.extend_from_slice(&[0x64]);
+    payload.extend_from_slice(b"ipfs");
+    payload.extend_from_slice(&[0x58, 0x20]);
+    payload.extend_from_slice(&fake_topic);
+    payload.extend_from_slice(&[0x64]);
+    payload.extend_from_slice(b"solc");
+    payload.extend_from_slice(&[0x43, 0x00, 0x08, 0x14]);
+    payload.extend_from_slice(&[0x61]);
+    payload.extend_from_slice(b"x");
+    payload.extend_from_slice(&[0x58, 0x40]);
+    embedded.resize(64, 0);
+    payload.extend_from_slice(&embedded);
+    let cbor_len = u16::try_from(payload.len()).expect("small cbor");
+    let mut raw = base.clone();
+    raw.extend_from_slice(&payload);
+    raw.extend_from_slice(&cbor_len.to_be_bytes());
+    let (exec, meta) = strip_metadata(&raw);
+    assert!(meta.is_some());
+    assert_eq!(exec.len(), base.len());
+
+    let report = synthesize(&raw);
+    assert_eq!(report.functions.len(), 1);
+    assert_eq!(report.functions[0].signature, "owner()");
+    assert!(
+        report.events.is_empty(),
+        "spoofed event leaked: {:?}",
+        report.events
+    );
+    assert!(!report.interface.contains(&hex4(fake_sel)));
+}
+
+#[test]
+fn redteam_json_escaping_and_roundtrip_on_mixed_report() {
+    let report = synthesize(&build_events_and_errors_fixture());
+    let compact = serde_json::to_string(&report).expect("compact json");
+    assert!(!compact.contains('\n') && !compact.contains('\r'));
+    assert!(
+        compact.contains("\\n"),
+        "interface newlines must be escaped"
+    );
+    let value: serde_json::Value = serde_json::from_str(&compact).expect("valid json");
+    assert_eq!(value["interface"].as_str(), Some(report.interface.as_str()));
+    assert_eq!(
+        value["functions"].as_array().map(Vec::len),
+        Some(report.functions.len())
+    );
+    assert_eq!(
+        value["events"].as_array().map(Vec::len),
+        Some(report.events.len())
+    );
+    assert_eq!(
+        value["errors"].as_array().map(Vec::len),
+        Some(report.errors.len())
+    );
+}
+
+#[test]
+fn redteam_adversarial_huge_constants_malformed_jumpi_and_latency() {
+    let start = Instant::now();
+
+    // Huge RETURN size must not allocate an enormous tuple.
+    let huge_return =
+        build_single_selector_contract(signature_selector("hugeReturn()"), true, |a| {
+            a.push_word(word_from_u64(0xffff_ffff_ffff_ffe0));
+            a.op(0x5f);
+            a.op(0xf3);
+        });
+    let huge_ret_report = synthesize(&huge_return);
+    assert_eq!(huge_ret_report.functions.len(), 1);
+    let _ = assert_valid_interface(&huge_ret_report.interface);
+
+    // Huge CALLDATALOAD offset must not create billions of ABI parameters.
+    let huge_offset =
+        build_single_selector_contract(signature_selector("hugeOffset()"), true, |a| {
+            a.push_word(word_from_u64(4 + 32 * (MAX_ABI_WORDS as u64 + 100_000)));
+            a.op(0x35);
+            a.op(0x50);
+            a.op(0x00);
+        });
+    let huge_offset_report = synthesize(&huge_offset);
+    assert!(huge_offset_report.functions[0].params.is_empty());
+
+    // Huge CALLDATASIZE comparison constant must not inflate arity.
+    let huge_cmp = build_single_selector_contract(signature_selector("hugeCompare()"), true, |a| {
+        a.op(0x36);
+        a.push_bytes(&[0xff; 8]);
+        a.op(0x14);
+        a.op(0x50);
+        a.op(0x00);
+    });
+    let huge_cmp_report = synthesize(&huge_cmp);
+    assert!(huge_cmp_report.functions[0].params.is_empty());
+
+    // SIGNEXTEND with u64::MAX byte index must not overflow in debug builds.
+    let huge_signextend =
+        build_single_selector_contract(signature_selector("hugeSignextend()"), true, |a| {
+            a.op(0x5f);
+            a.push_bytes(&[0xff; 8]);
+            a.op(0x0b);
+            a.op(0x50);
+            a.op(0x00);
+        });
+    let _ = synthesize(&huge_signextend);
+
+    // Malformed block where CALLVALUE is the penultimate JUMPI instruction must not panic.
+    let malformed_jumpi =
+        build_single_selector_contract(signature_selector("malformedJumpi()"), true, |a| {
+            a.op(0x5f);
+            a.op(0x34);
+            a.op(0x57);
+            a.op(0x00);
+        });
+    let _ = synthesize(&malformed_jumpi);
+
+    // 24 KiB reachable body spam must remain bounded.
+    let mut spam = Asm::new();
+    spam.op(0x5f);
+    spam.op(0x35);
+    spam.push1(0xe0);
+    spam.op(0x1c);
+    spam.op(0x80);
+    spam.push4_sel(signature_selector("spam()"));
+    spam.op(0x14);
+    spam.jumpi("spam_fn");
+    spam.jump("spam_rev");
+    spam.jumpdest("spam_rev");
+    spam.op(0x5f);
+    spam.op(0x5f);
+    spam.op(0xfd);
+    spam.jumpdest("spam_fn");
+    spam.emit_nonpayable_guard("spam_ok");
+    for i in 0..4000u32 {
+        spam.push2((i * 32 % 60_000) as u16);
+        spam.op(0x5f);
+        spam.op(0x52); // MSTORE
+    }
+    spam.op(0x00);
+    let spam_raw = spam.finish();
+    assert!(spam_raw.len() >= 16 * 1024);
+    let spam_report = synthesize(&spam_raw);
+    assert_eq!(spam_report.functions.len(), 1);
+    let _ = assert_valid_interface(&spam_report.interface);
+
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "adversarial batch exceeded 1s: {:?}",
+        start.elapsed()
+    );
 }
