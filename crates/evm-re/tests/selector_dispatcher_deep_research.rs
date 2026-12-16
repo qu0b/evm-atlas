@@ -131,12 +131,12 @@ enum BranchMatch {
 #[derive(Debug, Clone, Copy)]
 enum CalldataGuard {
     Zero {
-        true_pc: Option<usize>,
-        false_pc: Option<usize>,
+        zero_pc: Option<usize>,
+        nonzero_pc: Option<usize>,
     },
     Short {
-        true_pc: Option<usize>,
-        false_pc: Option<usize>,
+        short_pc: Option<usize>,
+        not_short_pc: Option<usize>,
     },
 }
 
@@ -153,17 +153,23 @@ fn edge_target(block: &BasicBlock, kind: EdgeKind) -> Option<usize> {
 }
 
 fn block_is_revert_sink(cfg: &ControlFlowGraph, pc: usize) -> bool {
-    let Some(block) = cfg.blocks.get(&pc) else {
+    let mut current = pc;
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        if !seen.insert(current) {
+            return false;
+        }
+        let Some(block) = cfg.blocks.get(&current) else {
+            return false;
+        };
+        if block.ends_with_revert {
+            return true;
+        }
+        if block.edges.len() == 1 && block.edges[0].kind == EdgeKind::Jump {
+            current = block.edges[0].target_pc;
+            continue;
+        }
         return false;
-    };
-    if block.ends_with_revert {
-        return true;
-    }
-    if block.edges.len() == 1 && block.edges[0].kind == EdgeKind::Jump {
-        return cfg
-            .blocks
-            .get(&block.edges[0].target_pc)
-            .is_some_and(|target| target.ends_with_revert);
     }
     false
 }
@@ -224,16 +230,45 @@ fn is_left_aligned_mask(word: &[u8; 32]) -> bool {
     word[0..4].iter().all(|byte| *byte == 0xff) && word[4..].iter().all(|byte| *byte == 0)
 }
 
-/// Detect selector extraction operations in one basic block and return the push indices that
-/// belong to extraction constants (calldata offset, shift count, divisor, AND mask) so they are
-/// never mistaken for selector comparison immediates.
-fn detect_extraction(b: &[Instruction]) -> (ExtractionMode, BTreeSet<usize>) {
-    let mut constants = BTreeSet::new();
-    for (i, insn) in b.iter().enumerate() {
-        if insn.opcode.byte == 0x35 && i > 0 && b[i - 1].opcode.is_push() {
-            constants.insert(i - 1);
+/// Result of selector-extraction pattern detection within one basic block.
+#[derive(Debug, Clone)]
+struct ExtractionInfo {
+    mode: ExtractionMode,
+    /// Push indices that are extraction constants (calldata offset, shift count, divisor, mask)
+    /// and must never be mistaken for selector comparison immediates.
+    constants: BTreeSet<usize>,
+}
+
+/// Find a `PUSH0`/`PUSH1 0x00; CALLDATALOAD` immediately before `end_idx`.
+fn find_zero_calldataload_before(
+    b: &[Instruction],
+    end_idx: usize,
+    max_steps: usize,
+) -> Option<usize> {
+    let mut j = end_idx;
+    let floor = end_idx.saturating_sub(max_steps);
+    while j > floor {
+        j -= 1;
+        if b[j].opcode.byte == 0x35 {
+            if j > 0 && b[j - 1].opcode.is_push() && b[j - 1].imm_as_u64() == Some(0) {
+                return Some(j);
+            }
+            return None;
+        }
+        if !b[j].opcode.is_dup() && !b[j].opcode.is_swap() {
+            return None;
         }
     }
+    None
+}
+
+/// Detect selector extraction operations in one basic block and return the push indices that
+/// belong to extraction constants (calldata offset, shift count, divisor, AND mask) so they are
+/// never mistaken for selector comparison immediates. Extraction is only recognized when it is
+/// rooted in `CALLDATALOAD(0)` and uses the exact 224-bit shift/divisor or a left-aligned
+/// 4-byte AND mask; arbitrary body `PUSH32`/`AND` comparisons are not extraction.
+fn detect_extraction(b: &[Instruction]) -> ExtractionInfo {
+    let mut constants = BTreeSet::new();
     let mut saw_shr = false;
     let mut saw_div = false;
     let mut saw_and = false;
@@ -242,8 +277,10 @@ fn detect_extraction(b: &[Instruction]) -> (ExtractionMode, BTreeSet<usize>) {
             0x1c => {
                 if let Some(j) = find_push_before(b, i, 2)
                     && b[j].imm_as_u64() == Some(224)
+                    && let Some(call_idx) = find_zero_calldataload_before(b, j, 2)
                 {
                     constants.insert(j);
+                    constants.insert(call_idx.saturating_sub(1));
                     saw_shr = true;
                 }
             }
@@ -251,8 +288,10 @@ fn detect_extraction(b: &[Instruction]) -> (ExtractionMode, BTreeSet<usize>) {
                 if let Some(j) = find_push_before(b, i, 4)
                     && let Some(word) = b[j].imm_as_word32()
                     && is_two_pow_224(&word)
+                    && let Some(call_idx) = find_zero_calldataload_before(b, j, 2)
                 {
                     constants.insert(j);
+                    constants.insert(call_idx.saturating_sub(1));
                     saw_div = true;
                 }
             }
@@ -260,8 +299,10 @@ fn detect_extraction(b: &[Instruction]) -> (ExtractionMode, BTreeSet<usize>) {
                 if let Some(j) = find_push_before(b, i, 3)
                     && let Some(word) = b[j].imm_as_word32()
                     && is_left_aligned_mask(&word)
+                    && let Some(call_idx) = find_zero_calldataload_before(b, j, 2)
                 {
                     constants.insert(j);
+                    constants.insert(call_idx.saturating_sub(1));
                     saw_and = true;
                 }
             }
@@ -277,7 +318,144 @@ fn detect_extraction(b: &[Instruction]) -> (ExtractionMode, BTreeSet<usize>) {
     } else {
         ExtractionMode::Unknown
     };
-    (mode, constants)
+    ExtractionInfo { mode, constants }
+}
+
+/// Minimal abstract stack provenance used to prove that a comparison actually operates on the
+/// extracted selector rather than on some unrelated calldata word/body value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prov {
+    Selector,
+    CalldataWord,
+    ConstZero,
+    ConstShift224,
+    ConstPow224,
+    ConstLeftMask,
+    ConstOther,
+    Other,
+}
+
+impl Prov {
+    fn is_const(self) -> bool {
+        matches!(
+            self,
+            Prov::ConstZero
+                | Prov::ConstShift224
+                | Prov::ConstPow224
+                | Prov::ConstLeftMask
+                | Prov::ConstOther
+        )
+    }
+}
+
+fn push_prov(insn: &Instruction) -> Prov {
+    if insn.opcode.byte == 0x5f {
+        return Prov::ConstZero;
+    }
+    if let Some(value) = insn.imm_as_u64() {
+        if value == 0 {
+            return Prov::ConstZero;
+        }
+        if value == 224 {
+            return Prov::ConstShift224;
+        }
+    }
+    if let Some(word) = insn.imm_as_word32() {
+        if is_two_pow_224(&word) {
+            return Prov::ConstPow224;
+        }
+        if is_left_aligned_mask(&word) {
+            return Prov::ConstLeftMask;
+        }
+    }
+    Prov::ConstOther
+}
+
+fn pop_prov(stack: &mut Vec<Prov>) -> Prov {
+    stack.pop().unwrap_or(Prov::Other)
+}
+
+/// Simulate the abstract provenance stack up to (but not including) instruction index `upto`.
+/// For continuation dispatcher blocks the carried selector is seeded as the initial stack top.
+fn simulate_stack_before(b: &[Instruction], upto: usize, seed_selector: bool) -> Vec<Prov> {
+    let mut stack: Vec<Prov> = Vec::new();
+    if seed_selector {
+        stack.push(Prov::Selector);
+    }
+    let end = upto.min(b.len());
+    for insn in &b[..end] {
+        let op = insn.opcode.byte;
+        match op {
+            0x5f..=0x7f => stack.push(push_prov(insn)),
+            0x80..=0x8f => {
+                let depth = (op - 0x80) as usize;
+                let value = if stack.len() > depth {
+                    stack[stack.len() - 1 - depth]
+                } else {
+                    Prov::Other
+                };
+                stack.push(value);
+            }
+            0x90..=0x9f => {
+                let depth = (op - 0x90 + 1) as usize;
+                if stack.len() > depth {
+                    let top = stack.len() - 1;
+                    stack.swap(top, top - depth);
+                }
+            }
+            0x50 => {
+                let _ = stack.pop();
+            }
+            0x35 => {
+                let offset = pop_prov(&mut stack);
+                stack.push(if offset == Prov::ConstZero {
+                    Prov::CalldataWord
+                } else {
+                    Prov::Other
+                });
+            }
+            0x1c => {
+                // SHR pops the shift count first (top), then the value.
+                let shift = pop_prov(&mut stack);
+                let value = pop_prov(&mut stack);
+                stack.push(
+                    if shift == Prov::ConstShift224 && value == Prov::CalldataWord {
+                        Prov::Selector
+                    } else {
+                        Prov::Other
+                    },
+                );
+            }
+            0x04 => {
+                // DIV pops the dividend first (top), then the divisor.
+                let dividend = pop_prov(&mut stack);
+                let divisor = pop_prov(&mut stack);
+                stack.push(
+                    if dividend == Prov::CalldataWord && divisor == Prov::ConstPow224 {
+                        Prov::Selector
+                    } else {
+                        Prov::Other
+                    },
+                );
+            }
+            0x16 => {
+                let a = pop_prov(&mut stack);
+                let b = pop_prov(&mut stack);
+                let masked = (a == Prov::CalldataWord && b == Prov::ConstLeftMask)
+                    || (a == Prov::ConstLeftMask && b == Prov::CalldataWord);
+                stack.push(if masked { Prov::Selector } else { Prov::Other });
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    let _ = stack.pop();
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(Prov::Other);
+                }
+            }
+        }
+    }
+    stack
 }
 
 fn merge_mode(current: ExtractionMode, detected: ExtractionMode) -> ExtractionMode {
@@ -368,57 +546,84 @@ fn classify_calldatasize_guard(b: &[Instruction], block: &BasicBlock) -> Option<
                 pre -= 1;
             }
             if pre >= 1 && b[pre - 1].opcode.byte == 0x36 {
-                return Some(CalldataGuard::Zero { true_pc, false_pc });
+                return Some(CalldataGuard::Zero {
+                    zero_pc: true_pc,
+                    nonzero_pc: false_pc,
+                });
             }
             None
         }
         0x10 | 0x11 => {
-            let mut seen_push = false;
+            let mut call_idx = None;
+            let mut push_idx = None;
             let mut j = cmp_idx;
-            while j > 0 {
+            let floor = cmp_idx.saturating_sub(4);
+            while j > floor {
                 j -= 1;
-                if b[j].opcode.byte == 0x36 {
-                    if seen_push {
-                        return Some(CalldataGuard::Short { true_pc, false_pc });
+                let insn = &b[j];
+                if insn.opcode.byte == 0x36 {
+                    if call_idx.is_some() {
+                        return None;
                     }
+                    call_idx = Some(j);
+                } else if insn.opcode.is_push() {
+                    if push_idx.is_some()
+                        || !insn.imm_as_u64().is_some_and(|v| (1..=4).contains(&v))
+                    {
+                        return None;
+                    }
+                    push_idx = Some(j);
+                } else {
                     return None;
                 }
-                if b[j].opcode.is_push() {
-                    if b[j].imm_as_u64().is_some_and(|v| (1..=4).contains(&v)) {
-                        seen_push = true;
-                        continue;
-                    }
-                    return None;
+                if let (Some(c), Some(p)) = (call_idx, push_idx) {
+                    // The operand pushed later is the top of stack (first LT/GT operand).
+                    let call_is_top = c > p;
+                    let short_on_true = if b[cmp_idx].opcode.byte == 0x10 {
+                        call_is_top
+                    } else {
+                        !call_is_top
+                    };
+                    let (short_pc, not_short_pc) = if short_on_true {
+                        (true_pc, false_pc)
+                    } else {
+                        (false_pc, true_pc)
+                    };
+                    return Some(CalldataGuard::Short {
+                        short_pc,
+                        not_short_pc,
+                    });
                 }
-                if b[j].opcode.is_dup() || b[j].opcode.is_swap() {
-                    continue;
-                }
-                return None;
             }
             None
         }
         0x14 => {
-            let mut seen_zero = false;
+            let mut call_seen = false;
+            let mut zero_seen = false;
             let mut j = cmp_idx;
-            while j > 0 {
+            let floor = cmp_idx.saturating_sub(3);
+            while j > floor {
                 j -= 1;
-                if b[j].opcode.byte == 0x36 {
-                    if seen_zero {
-                        return Some(CalldataGuard::Zero { true_pc, false_pc });
+                let insn = &b[j];
+                if insn.opcode.byte == 0x36 {
+                    if call_seen {
+                        return None;
                     }
+                    call_seen = true;
+                } else if insn.opcode.is_push() {
+                    if zero_seen || insn.imm_as_u64() != Some(0) {
+                        return None;
+                    }
+                    zero_seen = true;
+                } else {
                     return None;
                 }
-                if b[j].opcode.is_push() {
-                    if b[j].imm_as_u64() == Some(0) {
-                        seen_zero = true;
-                        continue;
-                    }
-                    return None;
+                if call_seen && zero_seen {
+                    return Some(CalldataGuard::Zero {
+                        zero_pc: true_pc,
+                        nonzero_pc: false_pc,
+                    });
                 }
-                if b[j].opcode.is_dup() || b[j].opcode.is_swap() {
-                    continue;
-                }
-                return None;
             }
             None
         }
@@ -432,6 +637,7 @@ fn classify_selector_branch(
     mode: ExtractionMode,
     extraction_constants: &BTreeSet<usize>,
     flags: BlockFlags,
+    seed_selector: bool,
 ) -> Option<BranchMatch> {
     let n = b.len();
     if n < 3 || b[n - 1].opcode.byte != 0x57 || !b[n - 2].opcode.is_push() {
@@ -450,6 +656,10 @@ fn classify_selector_branch(
             && !flags.call_datasize
             && !flags.call_value
         {
+            let stack = simulate_stack_before(b, idx, seed_selector);
+            if stack.last() != Some(&Prov::Selector) {
+                return None;
+            }
             return Some(BranchMatch::Selector {
                 selector: [0, 0, 0, 0],
                 body_pc: true_pc?,
@@ -468,7 +678,21 @@ fn classify_selector_branch(
     if !matches!(op, 0x14 | 0x03 | 0x18 | 0x10 | 0x11) {
         return None;
     }
-    if mode == ExtractionMode::Unknown && !flags.call_dataload {
+    if mode == ExtractionMode::Unknown {
+        return None;
+    }
+    // Provenance check: one comparison operand must be the extracted selector and the other a
+    // constant push. This rejects body `EQ(CALLDATALOAD(4), PUSH4 ...)` and `PUSH0 CALLDATALOAD`
+    // comparisons without rejecting carried-selector continuation checks.
+    let stack = simulate_stack_before(b, idx, seed_selector);
+    if stack.len() < 2 {
+        return None;
+    }
+    let top = stack[stack.len() - 1];
+    let second = stack[stack.len() - 2];
+    let selector_operands = (top == Prov::Selector && second.is_const())
+        || (second == Prov::Selector && top.is_const());
+    if !selector_operands {
         return None;
     }
 
@@ -537,9 +761,9 @@ fn detect_diamond_dispatch(
             continue;
         };
         let b = &insns[block.insn_start..block.insn_end];
-        let (mode, _) = detect_extraction(b);
-        if mode != ExtractionMode::Unknown {
-            extraction = mode;
+        let detected = detect_extraction(b);
+        if detected.mode != ExtractionMode::Unknown {
+            extraction = detected.mode;
         }
         for insn in b {
             match insn.opcode.byte {
@@ -633,7 +857,8 @@ fn analyze_stage3_dispatch(raw_bytecode: &[u8]) -> Stage3Analysis {
         }
         dispatcher_blocks.insert(item.pc);
 
-        let (detected_mode, extraction_constants) = detect_extraction(b);
+        let extraction = detect_extraction(b);
+        let detected_mode = extraction.mode;
         let mode = merge_mode(item.mode, detected_mode);
         if detected_mode != ExtractionMode::Unknown {
             extraction_modes.insert(detected_mode);
@@ -648,23 +873,27 @@ fn analyze_stage3_dispatch(raw_bytecode: &[u8]) -> Stage3Analysis {
                 && let Some(guard) = classify_calldatasize_guard(b, block)
             {
                 match guard {
-                    CalldataGuard::Zero { true_pc, false_pc } => {
-                        if let Some(target) = true_pc
+                    CalldataGuard::Zero {
+                        zero_pc,
+                        nonzero_pc,
+                    } => {
+                        if let Some(target) = zero_pc
                             && !block_is_revert_sink(&cfg, target)
                         {
                             receive_pc = Some(target);
                         }
                         match item.ctx {
                             VisitContext::ShortCalldataStub => {
-                                if let Some(target) = false_pc
+                                if let Some(target) = nonzero_pc
                                     && !block_is_revert_sink(&cfg, target)
                                 {
                                     fallback_pc = Some(target);
                                 }
                             }
                             _ => {
-                                if let Some(target) = false_pc
+                                if let Some(target) = nonzero_pc
                                     && cfg.blocks.contains_key(&target)
+                                    && !block_is_revert_sink(&cfg, target)
                                 {
                                     queue.push_back(WorkItem {
                                         pc: target,
@@ -676,8 +905,11 @@ fn analyze_stage3_dispatch(raw_bytecode: &[u8]) -> Stage3Analysis {
                             }
                         }
                     }
-                    CalldataGuard::Short { true_pc, false_pc } => {
-                        if let Some(target) = true_pc
+                    CalldataGuard::Short {
+                        short_pc,
+                        not_short_pc,
+                    } => {
+                        if let Some(target) = short_pc
                             && !block_is_revert_sink(&cfg, target)
                         {
                             queue.push_back(WorkItem {
@@ -687,7 +919,7 @@ fn analyze_stage3_dispatch(raw_bytecode: &[u8]) -> Stage3Analysis {
                                 ctx: VisitContext::ShortCalldataStub,
                             });
                         }
-                        if let Some(target) = false_pc
+                        if let Some(target) = not_short_pc
                             && cfg.blocks.contains_key(&target)
                             && !block_is_revert_sink(&cfg, target)
                         {
@@ -703,9 +935,15 @@ fn analyze_stage3_dispatch(raw_bytecode: &[u8]) -> Stage3Analysis {
                 continue;
             }
 
-            if let Some(branch) =
-                classify_selector_branch(b, block, mode, &extraction_constants, flags)
-            {
+            let seed_selector = item.mode != ExtractionMode::Unknown;
+            if let Some(branch) = classify_selector_branch(
+                b,
+                block,
+                mode,
+                &extraction.constants,
+                flags,
+                seed_selector,
+            ) {
                 match branch {
                     BranchMatch::Selector {
                         selector,
@@ -1064,6 +1302,7 @@ fn build_linear(extract: ExtractStyle, cmp_style: CompareStyle, selectors: &[[u8
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_tree(
     a: &mut Assembler,
     extract: ExtractStyle,
@@ -1071,6 +1310,7 @@ fn emit_tree(
     entries: &[([u8; 4], String)],
     default_label: &str,
     counter: &mut usize,
+    skewed: bool,
 ) {
     if entries.len() == 1 {
         let (sel, body_label) = &entries[0];
@@ -1081,7 +1321,7 @@ fn emit_tree(
         a.jump(default_label);
         return;
     }
-    let mid = entries.len() / 2;
+    let mid = if skewed { 1 } else { entries.len() / 2 };
     let (left, right) = entries.split_at(mid);
     let pivot_sel = if pivot_op == 0x11 {
         left.last().unwrap().0
@@ -1096,23 +1336,24 @@ fn emit_tree(
     if pivot_op == 0x11 {
         a.op(0x11); // GT: true -> right subtree
         a.jumpi(&target_label);
-        emit_tree(a, extract, pivot_op, left, default_label, counter);
+        emit_tree(a, extract, pivot_op, left, default_label, counter, skewed);
         a.label(&target_label);
-        emit_tree(a, extract, pivot_op, right, default_label, counter);
+        emit_tree(a, extract, pivot_op, right, default_label, counter, skewed);
     } else {
         a.op(0x10); // LT: true -> left subtree, fallthrough right
         a.jumpi(&target_label);
-        emit_tree(a, extract, pivot_op, right, default_label, counter);
+        emit_tree(a, extract, pivot_op, right, default_label, counter, skewed);
         a.label(&target_label);
-        emit_tree(a, extract, pivot_op, left, default_label, counter);
+        emit_tree(a, extract, pivot_op, left, default_label, counter, skewed);
     }
 }
 
-fn build_binary_tree(
+fn build_tree_with_shape(
     extract: ExtractStyle,
     pivot_op: u8,
     selectors: &[[u8; 4]],
     body_padding_repeats: usize,
+    skewed: bool,
 ) -> Built {
     assert!(!selectors.is_empty());
     let mut a = Assembler::new();
@@ -1130,6 +1371,7 @@ fn build_binary_tree(
         &entries,
         "default_revert",
         &mut counter,
+        skewed,
     );
     a.label("default_revert");
     a.push0();
@@ -1144,6 +1386,52 @@ fn build_binary_tree(
             a.op(0x50); // PUSH1 0; POP padding
         }
         a.op(0x00); // STOP
+    }
+    Built {
+        code: a.finish(),
+        body_pcs,
+    }
+}
+
+fn build_binary_tree(
+    extract: ExtractStyle,
+    pivot_op: u8,
+    selectors: &[[u8; 4]],
+    body_padding_repeats: usize,
+) -> Built {
+    build_tree_with_shape(extract, pivot_op, selectors, body_padding_repeats, false)
+}
+
+fn build_skewed_tree(
+    extract: ExtractStyle,
+    pivot_op: u8,
+    selectors: &[[u8; 4]],
+    body_padding_repeats: usize,
+) -> Built {
+    build_tree_with_shape(extract, pivot_op, selectors, body_padding_repeats, true)
+}
+
+fn build_shared_body_dispatcher(selectors: &[[u8; 4]], body_padding_repeats: usize) -> Built {
+    let mut a = Assembler::new();
+    emit_extraction(&mut a, ExtractStyle::Shr);
+    for sel in selectors {
+        a.op(0x80);
+        emit_selector_constant(&mut a, ExtractStyle::Shr, *sel);
+        a.op(0x14);
+        a.jumpi("shared_body");
+    }
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    let body_pc = a.label("shared_body");
+    for _ in 0..body_padding_repeats {
+        a.push_slice(&[0x00]);
+        a.op(0x50);
+    }
+    a.op(0x00);
+    let mut body_pcs = BTreeMap::new();
+    for sel in selectors {
+        body_pcs.insert(*sel, body_pc);
     }
     Built {
         code: a.finish(),
@@ -1238,6 +1526,38 @@ fn make_tree_fixture(
     }
 }
 
+fn make_skewed_tree_fixture(
+    name: &'static str,
+    extract: ExtractStyle,
+    pivot_op: u8,
+    selectors: &[[u8; 4]],
+    padding: usize,
+) -> Fixture {
+    let built = build_skewed_tree(extract, pivot_op, selectors, padding);
+    Fixture {
+        name,
+        bytecode: built.code,
+        expected_selectors: built.body_pcs.keys().copied().collect(),
+        expected_body_pcs: built.body_pcs,
+        expected_receive_pc: None,
+        expected_fallback_pc: None,
+        expected_dynamic_mapping: false,
+    }
+}
+
+fn make_shared_body_fixture(name: &'static str, selectors: &[[u8; 4]], padding: usize) -> Fixture {
+    let built = build_shared_body_dispatcher(selectors, padding);
+    Fixture {
+        name,
+        bytecode: built.code,
+        expected_selectors: built.body_pcs.keys().copied().collect(),
+        expected_body_pcs: built.body_pcs,
+        expected_receive_pc: None,
+        expected_fallback_pc: None,
+        expected_dynamic_mapping: false,
+    }
+}
+
 fn build_zero_special_fixture() -> Fixture {
     let mut a = Assembler::new();
     emit_extraction(&mut a, ExtractStyle::Shr);
@@ -1265,9 +1585,9 @@ fn build_zero_special_fixture() -> Fixture {
 fn build_receive_fallback_fixture() -> Fixture {
     let selector = 0x1816_0dddu32.to_be_bytes();
     let mut a = Assembler::new();
-    a.op(0x36); // CALLDATASIZE
     a.push_slice(&[0x04]);
-    a.op(0x10); // LT
+    a.op(0x36); // CALLDATASIZE
+    a.op(0x10); // LT (calldatasize < 4)
     a.jumpi("stub");
     emit_extraction(&mut a, ExtractStyle::Shr);
     a.op(0x80);
@@ -1301,9 +1621,9 @@ fn build_receive_fallback_fixture() -> Fixture {
 fn build_fallback_only_fixture() -> Fixture {
     let selector = 0x70a0_8231u32.to_be_bytes();
     let mut a = Assembler::new();
-    a.op(0x36);
     a.push_slice(&[0x04]);
-    a.op(0x10);
+    a.op(0x36);
+    a.op(0x10); // LT (calldatasize < 4)
     a.jumpi("fallback_body");
     emit_extraction(&mut a, ExtractStyle::Shr);
     a.op(0x80);
@@ -1361,9 +1681,9 @@ fn build_receive_only_fixture() -> Fixture {
 
 fn build_diamond_only_fixture() -> Fixture {
     let mut a = Assembler::new();
-    a.op(0x36);
     a.push_slice(&[0x04]);
-    a.op(0x10);
+    a.op(0x36);
+    a.op(0x10); // LT (calldatasize < 4)
     a.jumpi("fallback_body");
     a.jump("fallback_body");
     let fallback_pc = a.label("fallback_body");
@@ -1382,9 +1702,9 @@ fn build_diamond_only_fixture() -> Fixture {
 fn build_diamond_plus_static_fixture() -> Fixture {
     let selectors = [0x1816_0dddu32.to_be_bytes(), 0x095e_a7b3u32.to_be_bytes()];
     let mut a = Assembler::new();
-    a.op(0x36);
     a.push_slice(&[0x04]);
-    a.op(0x10);
+    a.op(0x36);
+    a.op(0x10); // LT (calldatasize < 4)
     a.jumpi("fallback_body");
     emit_extraction(&mut a, ExtractStyle::Shr);
     for (i, sel) in selectors.iter().enumerate() {
@@ -1454,6 +1774,86 @@ fn build_non_fp_body_constants_fixture() -> Fixture {
         bytecode: code,
         expected_selectors: vec![selector],
         expected_body_pcs: body_pcs,
+        expected_receive_pc: None,
+        expected_fallback_pc: None,
+        expected_dynamic_mapping: false,
+    }
+}
+
+fn build_call_datasize_lt4_revert_fixture(reversed_order: bool) -> Fixture {
+    let selector = 0x1816_0dddu32.to_be_bytes();
+    let name = if reversed_order {
+        "call_datasize_lt4_revert_reversed_order"
+    } else {
+        "call_datasize_lt4_revert_no_endpoints"
+    };
+    let mut a = Assembler::new();
+    if reversed_order {
+        // `CALLDATASIZE; PUSH1 4; LT` computes `4 < calldatasize` (true for >= 5 bytes), so the
+        // short-calldata REVERT is on the fallthrough branch.
+        a.op(0x36);
+        a.push_slice(&[0x04]);
+        a.op(0x10);
+        a.jumpi("dispatch");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("dispatch");
+    } else {
+        // Canonical solc order `PUSH1 4; CALLDATASIZE; LT` computes `calldatasize < 4`.
+        a.push_slice(&[0x04]);
+        a.op(0x36);
+        a.op(0x10);
+        a.jumpi("revert_label");
+    }
+    emit_extraction(&mut a, ExtractStyle::Shr);
+    a.op(0x80);
+    emit_selector_constant(&mut a, ExtractStyle::Shr, selector);
+    a.op(0x14);
+    a.jumpi("body_0");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    if !reversed_order {
+        a.label("revert_label");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+    }
+    let body_pc = a.label("body_0");
+    a.op(0x00);
+    let mut body_pcs = BTreeMap::new();
+    body_pcs.insert(selector, body_pc);
+    Fixture {
+        name,
+        bytecode: a.finish(),
+        expected_selectors: vec![selector],
+        expected_body_pcs: body_pcs,
+        expected_receive_pc: None,
+        expected_fallback_pc: None,
+        expected_dynamic_mapping: false,
+    }
+}
+
+fn build_push0_calldataload_nonfp_fixture() -> Fixture {
+    let mut a = Assembler::new();
+    // `PUSH0; CALLDATALOAD; PUSH0; EQ; JUMPI` compares the calldata word with zero; it is not a
+    // selector extraction and must never be reported as a `0x00000000` entrypoint.
+    a.push0();
+    a.op(0x35);
+    a.push0();
+    a.op(0x14);
+    a.jumpi("body");
+    a.push0();
+    a.push0();
+    a.op(0xfd);
+    a.label("body");
+    a.op(0x00);
+    Fixture {
+        name: "push0_calldataload_word_zero_nonfp",
+        bytecode: a.finish(),
+        expected_selectors: Vec::new(),
+        expected_body_pcs: BTreeMap::new(),
         expected_receive_pc: None,
         expected_fallback_pc: None,
         expected_dynamic_mapping: false,
@@ -1599,6 +1999,9 @@ fn all_fixtures() -> Vec<Fixture> {
         build_diamond_only_fixture(),
         build_diamond_plus_static_fixture(),
         build_non_fp_body_constants_fixture(),
+        build_call_datasize_lt4_revert_fixture(false),
+        build_call_datasize_lt4_revert_fixture(true),
+        build_push0_calldataload_nonfp_fixture(),
         Fixture {
             name: "empty_bytecode",
             bytecode: Vec::new(),
@@ -2195,9 +2598,347 @@ mod tests {
         assert_fixture_exact(&fixture, &analysis);
         assert_eq!(analysis.selectors.len(), 500);
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_millis(200),
             "500-selector recovery took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn sub_plain_fallthrough_recovers_exact_body_pc_after_jumpi() {
+        let selectors = [
+            0x095e_a7b3u32.to_be_bytes(),
+            0x1816_0dddu32.to_be_bytes(),
+            0x70a0_8231u32.to_be_bytes(),
+        ];
+        let mut a = Assembler::new();
+        emit_extraction(&mut a, ExtractStyle::Shr);
+        let mut expected = BTreeMap::new();
+        for (i, sel) in selectors.iter().enumerate() {
+            let next = format!("next_{i}");
+            a.op(0x80);
+            emit_selector_constant(&mut a, ExtractStyle::Shr, *sel);
+            a.op(0x03); // SUB
+            a.jumpi(&next);
+            // Fallthrough body deliberately has no JUMPDEST: body_pc is exactly the PC after JUMPI.
+            let body_pc = a.code.len();
+            expected.insert(*sel, body_pc);
+            a.push_slice(&[0x01]);
+            a.op(0x50);
+            a.op(0x00);
+            a.label(&next);
+        }
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        let got: BTreeMap<String, usize> = analysis
+            .selectors
+            .iter()
+            .map(|entry| (entry.selector.clone(), entry.body_pc))
+            .collect();
+        let want: BTreeMap<String, usize> = expected
+            .iter()
+            .map(|(sel, pc)| (format_selector(*sel), *pc))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            analysis
+                .selectors
+                .iter()
+                .all(|entry| entry.dispatch_kind == DispatchKind::SubEquality)
+        );
+        assert!(!analysis.has_receive && !analysis.has_fallback);
+    }
+
+    #[test]
+    fn xor_plain_fallthrough_recovers_exact_body_pc_after_jumpi() {
+        let selectors = [
+            0x095e_a7b3u32.to_be_bytes(),
+            0x1816_0dddu32.to_be_bytes(),
+            0x70a0_8231u32.to_be_bytes(),
+        ];
+        let mut a = Assembler::new();
+        emit_extraction(&mut a, ExtractStyle::Shr);
+        let mut expected = BTreeMap::new();
+        for (i, sel) in selectors.iter().enumerate() {
+            let next = format!("next_{i}");
+            a.op(0x80);
+            emit_selector_constant(&mut a, ExtractStyle::Shr, *sel);
+            a.op(0x18); // XOR
+            a.jumpi(&next);
+            // Fallthrough body deliberately has no JUMPDEST: body_pc is exactly the PC after JUMPI.
+            let body_pc = a.code.len();
+            expected.insert(*sel, body_pc);
+            a.push_slice(&[0x01]);
+            a.op(0x50);
+            a.op(0x00);
+            a.label(&next);
+        }
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        let got: BTreeMap<String, usize> = analysis
+            .selectors
+            .iter()
+            .map(|entry| (entry.selector.clone(), entry.body_pc))
+            .collect();
+        let want: BTreeMap<String, usize> = expected
+            .iter()
+            .map(|(sel, pc)| (format_selector(*sel), *pc))
+            .collect();
+        assert_eq!(got, want);
+        assert!(
+            analysis
+                .selectors
+                .iter()
+                .all(|entry| entry.dispatch_kind == DispatchKind::XorEquality)
+        );
+        assert!(!analysis.has_receive && !analysis.has_fallback);
+    }
+
+    #[test]
+    fn push0_calldataload_never_hallucinates_zero_selector() {
+        let nonfp = fixture_by_name("push0_calldataload_word_zero_nonfp");
+        let analysis = analyze_stage3_dispatch(&nonfp.bytecode);
+        assert_fixture_exact(&nonfp, &analysis);
+        assert!(analysis.selectors.is_empty());
+
+        let real_zero = fixture_by_name("leading_zero_push0_eq");
+        let analysis = analyze_stage3_dispatch(&real_zero.bytecode);
+        assert_fixture_exact(&real_zero, &analysis);
+        assert_eq!(analysis.selectors.len(), 1);
+        assert_eq!(analysis.selectors[0].selector, "0x00000000");
+
+        // Even in a continuation block after a legitimate extraction, a `PUSH0 CALLDATALOAD`
+        // word comparison must not add a spurious `0x00000000` entrypoint.
+        let selector = 0x1816_0dddu32.to_be_bytes();
+        let mut a = Assembler::new();
+        emit_extraction(&mut a, ExtractStyle::Shr);
+        a.op(0x80);
+        emit_selector_constant(&mut a, ExtractStyle::Shr, selector);
+        a.op(0x14);
+        a.jumpi("body");
+        a.push0();
+        a.op(0x35);
+        a.push0();
+        a.op(0x14);
+        a.jumpi("word_zero");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("word_zero");
+        a.op(0x00);
+        a.label("body");
+        a.op(0x00);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        let selectors: Vec<String> = analysis
+            .selectors
+            .iter()
+            .map(|entry| entry.selector.clone())
+            .collect();
+        assert_eq!(selectors, vec![format_selector(selector)]);
+    }
+
+    #[test]
+    fn call_datasize_lt4_revert_has_no_receive_or_fallback() {
+        for name in [
+            "call_datasize_lt4_revert_no_endpoints",
+            "call_datasize_lt4_revert_reversed_order",
+        ] {
+            let fixture = fixture_by_name(name);
+            let analysis = analyze_stage3_dispatch(&fixture.bytecode);
+            assert_fixture_exact(&fixture, &analysis);
+            assert!(!analysis.has_receive, "{name} falsely reported receive");
+            assert!(!analysis.has_fallback, "{name} falsely reported fallback");
+        }
+
+        // A short-calldata REVERT reached through a trampoline chain is still a revert sink.
+        let selector = 0x1816_0dddu32.to_be_bytes();
+        let mut a = Assembler::new();
+        a.push_slice(&[0x04]);
+        a.op(0x36);
+        a.op(0x10);
+        a.jumpi("tramp");
+        emit_extraction(&mut a, ExtractStyle::Shr);
+        a.op(0x80);
+        emit_selector_constant(&mut a, ExtractStyle::Shr, selector);
+        a.op(0x14);
+        a.jumpi("body");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("tramp");
+        a.jump("mid");
+        a.label("mid");
+        a.jump("revert_label");
+        a.label("revert_label");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        let body_pc = a.label("body");
+        a.op(0x00);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        assert_eq!(analysis.selectors.len(), 1);
+        assert_eq!(analysis.selectors[0].body_pc, body_pc);
+        assert!(!analysis.has_receive);
+        assert!(!analysis.has_fallback);
+    }
+
+    #[test]
+    fn body_calldataload_eq_push4_and_bytes32_comparisons_are_not_entrypoints() {
+        let selector = 0x1816_0dddu32.to_be_bytes();
+        let mut a = Assembler::new();
+        emit_extraction(&mut a, ExtractStyle::Shr);
+        a.op(0x80);
+        emit_selector_constant(&mut a, ExtractStyle::Shr, selector);
+        a.op(0x14);
+        a.jumpi("body");
+        // Fallthrough/default block contains error/outbound PUSH4 constants and a
+        // body-style `EQ(CALLDATALOAD(4), PUSH4 deadbeef)` comparison ending in JUMPI.
+        a.push_slice(&[0x08, 0xc3, 0x79, 0xa0]);
+        a.push0();
+        a.op(0x52); // MSTORE(0, Error(string))
+        a.push_slice(&[0xa9, 0x05, 0x9c, 0xbb]);
+        a.push0();
+        a.op(0x52); // MSTORE(0, transfer)
+        a.push_slice(&[0x04]);
+        a.op(0x35);
+        a.push_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        a.op(0x14);
+        a.jumpi("arg_zero");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("arg_zero");
+        a.op(0x00);
+        a.label("body");
+        a.op(0x00);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        assert_eq!(analysis.selectors.len(), 1);
+        assert_eq!(analysis.selectors[0].selector, format_selector(selector));
+        for forbidden in ["0x08c379a0", "0xa9059cbb", "0xdeadbeef"] {
+            assert!(
+                !analysis
+                    .selectors
+                    .iter()
+                    .any(|entry| entry.selector == forbidden),
+                "body constant {forbidden} leaked as entrypoint"
+            );
+        }
+
+        // Left-aligned dispatcher: arbitrary PUSH32 bytes32 comparisons in the block after the
+        // last selector check must not be treated as left-aligned selectors.
+        let mut a = Assembler::new();
+        emit_extraction(&mut a, ExtractStyle::LeftAnd);
+        a.op(0x80);
+        emit_selector_constant(&mut a, ExtractStyle::LeftAnd, selector);
+        a.op(0x14);
+        a.jumpi("body");
+        a.push_slice(&[0x04]);
+        a.op(0x35);
+        let mut arbitrary = [0u8; 32];
+        for (i, byte) in arbitrary.iter_mut().enumerate() {
+            *byte = 0xa5u8.wrapping_add((i as u8).wrapping_mul(7));
+        }
+        a.push_slice(&arbitrary);
+        a.op(0x14);
+        a.jumpi("other");
+        a.push0();
+        a.push0();
+        a.op(0xfd);
+        a.label("other");
+        a.op(0x00);
+        a.label("body");
+        a.op(0x00);
+        let analysis = analyze_stage3_dispatch(&a.finish());
+        assert_eq!(analysis.selectors.len(), 1);
+        assert_eq!(analysis.selectors[0].selector, format_selector(selector));
+    }
+
+    #[test]
+    fn receive_fallback_guard_handles_equivalent_operand_orders() {
+        let selector = 0x1816_0dddu32.to_be_bytes();
+        for reversed in [false, true] {
+            let mut a = Assembler::new();
+            if reversed {
+                // `CALLDATASIZE PUSH1 4 GT` == `4 > calldatasize` == `calldatasize < 4`.
+                a.op(0x36);
+                a.push_slice(&[0x04]);
+                a.op(0x11);
+            } else {
+                // `PUSH1 4 CALLDATASIZE LT` == `calldatasize < 4`.
+                a.push_slice(&[0x04]);
+                a.op(0x36);
+                a.op(0x10);
+            }
+            a.jumpi("stub");
+            emit_extraction(&mut a, ExtractStyle::Shr);
+            a.op(0x80);
+            emit_selector_constant(&mut a, ExtractStyle::Shr, selector);
+            a.op(0x14);
+            a.jumpi("body");
+            a.jump("fallback_body");
+            a.label("stub");
+            a.op(0x36);
+            a.op(0x15);
+            a.jumpi("receive_body");
+            let fallback_pc = a.label("fallback_body");
+            a.op(0x00);
+            let body_pc = a.label("body");
+            a.op(0x00);
+            let receive_pc = a.label("receive_body");
+            a.op(0x00);
+            let analysis = analyze_stage3_dispatch(&a.finish());
+            assert_eq!(analysis.receive_pc, Some(receive_pc), "reversed={reversed}");
+            assert_eq!(
+                analysis.fallback_pc,
+                Some(fallback_pc),
+                "reversed={reversed}"
+            );
+            assert_eq!(analysis.selectors.len(), 1);
+            assert_eq!(analysis.selectors[0].body_pc, body_pc);
+        }
+    }
+
+    #[test]
+    fn adversarial_24kib_skewed_and_shared_body_dispatchers_are_bounded() {
+        let selectors = generated_selectors(500);
+        let skewed = make_skewed_tree_fixture(
+            "adversarial_500_skewed_tree",
+            ExtractStyle::Shr,
+            0x11,
+            &selectors,
+            9,
+        );
+        assert!(
+            skewed.bytecode.len() >= 24 * 1024,
+            "expected >= 24 KiB skewed tree, got {} bytes",
+            skewed.bytecode.len()
+        );
+        let shared = make_shared_body_fixture("adversarial_500_shared_body", &selectors, 7000);
+        assert!(
+            shared.bytecode.len() >= 24 * 1024,
+            "expected >= 24 KiB shared-body dispatcher, got {} bytes",
+            shared.bytecode.len()
+        );
+        for fixture in [&skewed, &shared] {
+            let started = Instant::now();
+            let first = analyze_stage3_dispatch(&fixture.bytecode);
+            let elapsed = started.elapsed();
+            let second = analyze_stage3_dispatch(&fixture.bytecode);
+            assert_fixture_exact(fixture, &first);
+            assert_eq!(first, second);
+            assert_eq!(first.selectors.len(), 500);
+            let mut sorted = first.selectors.clone();
+            sorted.sort_by(|a, b| a.selector.cmp(&b.selector));
+            assert_eq!(first.selectors, sorted);
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "{} recovery took {elapsed:?}",
+                fixture.name
+            );
+        }
     }
 
     #[test]
