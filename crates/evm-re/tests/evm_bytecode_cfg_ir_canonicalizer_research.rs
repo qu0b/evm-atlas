@@ -581,6 +581,7 @@ enum NodeKey {
 struct Arena {
     nodes: Vec<NodeKey>,
     hashes: Vec<[u8; 32]>,
+    contains_templates: Vec<bool>,
     intern: HashMap<NodeKey, ExprId>,
 }
 
@@ -599,6 +600,7 @@ impl Arena {
         Self {
             nodes: Vec::new(),
             hashes: Vec::new(),
+            contains_templates: Vec::new(),
             intern: HashMap::new(),
         }
     }
@@ -607,6 +609,11 @@ impl Arena {
         if let Some(id) = self.intern.get(&key) {
             return *id;
         }
+        let contains_template = match &key {
+            NodeKey::Const(_) | NodeKey::Input(_) => false,
+            NodeKey::Template(_) => true,
+            NodeKey::Op { args, .. } => args.iter().any(|a| self.contains_templates[*a as usize]),
+        };
         let hash = match &key {
             NodeKey::Const(v) => {
                 let mut buf = Vec::with_capacity(40);
@@ -641,6 +648,7 @@ impl Arena {
         let id = self.nodes.len() as ExprId;
         self.nodes.push(key.clone());
         self.hashes.push(hash);
+        self.contains_templates.push(contains_template);
         self.intern.insert(key, id);
         id
     }
@@ -649,15 +657,15 @@ impl Arena {
         self.hashes[id as usize]
     }
 
+    fn contains_template(&self, id: ExprId) -> bool {
+        self.contains_templates[id as usize]
+    }
+
     fn const_val(&self, id: ExprId) -> Option<U256> {
         match &self.nodes[id as usize] {
             NodeKey::Const(v) => Some(U256::from_be_bytes(*v)),
             _ => None,
         }
-    }
-
-    fn is_template(&self, id: ExprId) -> bool {
-        matches!(self.nodes[id as usize], NodeKey::Template(_))
     }
 
     fn is_const_value(&self, id: ExprId, expected: U256) -> bool {
@@ -821,12 +829,12 @@ impl Arena {
                 }
             }
             0x10 | 0x12 => {
-                if lhs == rhs && !self.is_template(lhs) {
+                if lhs == rhs && !self.contains_template(lhs) {
                     return (self.mk_const(zero), delta + 1);
                 }
             }
             0x14 => {
-                if lhs == rhs && !self.is_template(lhs) {
+                if lhs == rhs && !self.contains_template(lhs) {
                     return (self.mk_const(one), delta + 1);
                 }
             }
@@ -859,7 +867,7 @@ impl Arena {
                 if self.is_const_value(rhs, zero) {
                     return (lhs, delta + 1);
                 }
-                if lhs == rhs && !self.is_template(lhs) {
+                if lhs == rhs && !self.contains_template(lhs) {
                     return (self.mk_const(zero), delta + 1);
                 }
             }
@@ -891,6 +899,12 @@ impl Arena {
     }
 }
 
+fn op_uses_local_effect_namespace(op: u8) -> bool {
+    // Immutable transaction/runtime inputs are deterministic functions of their operands;
+    // identity-preserving sharing for these is sound and avoids cross-block hash churn.
+    matches!(op, 0x34 | 0x35 | 0x36 | 0x38)
+}
+
 fn template_category(value: U256) -> Option<u8> {
     let bytes = value.to_be_bytes();
     let first_nz = bytes.iter().position(|b| *b != 0).unwrap_or(32);
@@ -911,7 +925,6 @@ enum EdgeKind {
     Jump,
     JumpTrue,
     Fallthrough,
-    Dynamic,
 }
 
 #[derive(Clone, Debug)]
@@ -939,6 +952,7 @@ struct CfgBlock {
 struct Cfg {
     blocks: Vec<CfgBlock>,
     reachable: BTreeSet<usize>,
+    jumpdest_blocks: Vec<usize>,
 }
 
 fn sim_ensure_depth(stack: &mut Vec<Option<U256>>, depth: usize) {
@@ -1020,6 +1034,7 @@ fn build_cfg(insns: &[Insn], targeted_jumpdests: Option<&BTreeSet<usize>>) -> Cf
         return Cfg {
             blocks: Vec::new(),
             reachable: BTreeSet::new(),
+            jumpdest_blocks: Vec::new(),
         };
     }
 
@@ -1093,12 +1108,6 @@ fn build_cfg(insns: &[Insn], targeted_jumpdests: Option<&BTreeSet<usize>>) -> Cf
                     }
                 } else {
                     dynamic = true;
-                    for &target in &jumpdest_blocks {
-                        edges.push(Edge {
-                            kind: EdgeKind::Dynamic,
-                            target,
-                        });
-                    }
                 }
             }
             0x57 => {
@@ -1115,12 +1124,6 @@ fn build_cfg(insns: &[Insn], targeted_jumpdests: Option<&BTreeSet<usize>>) -> Cf
                     }
                 } else {
                     dynamic = true;
-                    for &target in &jumpdest_blocks {
-                        edges.push(Edge {
-                            kind: EdgeKind::Dynamic,
-                            target,
-                        });
-                    }
                 }
                 if idx + 1 < ranges.len() {
                     edges.push(Edge {
@@ -1151,11 +1154,20 @@ fn build_cfg(insns: &[Insn], targeted_jumpdests: Option<&BTreeSet<usize>>) -> Cf
 
     let mut reachable = BTreeSet::new();
     let mut queue = VecDeque::new();
+    let mut dynamic_expanded = false;
     if !blocks.is_empty() {
         reachable.insert(0);
         queue.push_back(0usize);
     }
     while let Some(idx) = queue.pop_front() {
+        if blocks[idx].dynamic && !dynamic_expanded {
+            dynamic_expanded = true;
+            for &target in &jumpdest_blocks {
+                if target < blocks.len() && reachable.insert(target) {
+                    queue.push_back(target);
+                }
+            }
+        }
         for edge in &blocks[idx].edges {
             if edge.target < blocks.len() && reachable.insert(edge.target) {
                 queue.push_back(edge.target);
@@ -1163,7 +1175,11 @@ fn build_cfg(insns: &[Insn], targeted_jumpdests: Option<&BTreeSet<usize>>) -> Cf
         }
     }
 
-    Cfg { blocks, reachable }
+    Cfg {
+        blocks,
+        reachable,
+        jumpdest_blocks,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,13 +1220,11 @@ enum Term {
     },
     DynamicJump {
         target: ExprId,
-        candidates: Vec<usize>,
     },
     DynamicJumpi {
         cond: ExprId,
         target: ExprId,
         false_target: Option<usize>,
-        candidates: Vec<usize>,
     },
 }
 
@@ -1228,10 +1242,11 @@ struct Lifter<'a> {
     next_input: u32,
     effects: Vec<Effect>,
     normalizations: u32,
+    effect_base: u32,
 }
 
 impl<'a> Lifter<'a> {
-    fn new(arena: &'a mut Arena, template_mode: bool) -> Self {
+    fn new(arena: &'a mut Arena, template_mode: bool, effect_base: u32) -> Self {
         Self {
             arena,
             template_mode,
@@ -1239,6 +1254,7 @@ impl<'a> Lifter<'a> {
             next_input: 0,
             effects: Vec::new(),
             normalizations: 0,
+            effect_base,
         }
     }
 
@@ -1340,17 +1356,8 @@ impl<'a> Lifter<'a> {
                 0x15 | 0x19 | 0x1e => self.unary(op),
                 0x56 => {
                     let dest = self.pop();
-                    let candidates: Vec<usize> = block
-                        .edges
-                        .iter()
-                        .filter(|e| e.kind == EdgeKind::Dynamic)
-                        .map(|e| e.target)
-                        .collect();
                     if block.dynamic {
-                        term = Some(Term::DynamicJump {
-                            target: dest,
-                            candidates,
-                        });
+                        term = Some(Term::DynamicJump { target: dest });
                     } else if let Some(edge) = block.edges.iter().find(|e| e.kind == EdgeKind::Jump)
                     {
                         term = Some(Term::Jump {
@@ -1370,18 +1377,11 @@ impl<'a> Lifter<'a> {
                         .iter()
                         .find(|e| e.kind == EdgeKind::Fallthrough)
                         .map(|e| e.target);
-                    let candidates: Vec<usize> = block
-                        .edges
-                        .iter()
-                        .filter(|e| e.kind == EdgeKind::Dynamic)
-                        .map(|e| e.target)
-                        .collect();
                     if block.dynamic {
                         term = Some(Term::DynamicJumpi {
                             cond,
                             target: dest,
                             false_target,
-                            candidates,
                         });
                     } else {
                         let true_target = block
@@ -1438,7 +1438,12 @@ impl<'a> Lifter<'a> {
                     for _ in 0..info.inputs {
                         operands.push(self.pop());
                     }
-                    let effect_index = self.effects.len() as u32;
+                    let local_effect_index = self.effects.len() as u32;
+                    let effect_index = if op_uses_local_effect_namespace(op) {
+                        local_effect_index
+                    } else {
+                        self.effect_base + local_effect_index
+                    };
                     self.effects.push(Effect {
                         op,
                         operands: operands.clone(),
@@ -1507,44 +1512,250 @@ fn edge_role_rank(kind: EdgeKind) -> u8 {
         EdgeKind::Jump => 0,
         EdgeKind::JumpTrue => 1,
         EdgeKind::Fallthrough => 2,
-        EdgeKind::Dynamic => 3,
     }
 }
 
-fn canonical_dfs_order(cfg: &Cfg) -> Vec<usize> {
+type BlockColor = [u64; 2];
+
+struct ColorHasher {
+    a: u64,
+    b: u64,
+}
+
+impl ColorHasher {
+    fn new() -> Self {
+        Self {
+            a: 0xcbf2_9ce4_8422_2325,
+            b: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.a ^= byte as u64;
+            self.a = self.a.wrapping_mul(0x100_0000_01b3);
+            self.b ^= (byte as u64).wrapping_add(0x9e);
+            self.b = self.b.rotate_left(7).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write(&value.to_le_bytes());
+    }
+
+    fn finish(self) -> BlockColor {
+        [self.a, self.b]
+    }
+}
+
+fn mix_color(color: BlockColor) -> BlockColor {
+    fn splitmix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    [
+        splitmix(color[0] ^ 0x1234_5678_9abc_def0),
+        splitmix(color[1] ^ 0x0fed_cba9_8765_4321),
+    ]
+}
+
+fn local_block_signature(arena: &Arena, ir: &LiftedBlock, block: &CfgBlock) -> BlockColor {
+    let mut hasher = ColorHasher::new();
+    hasher.write(b"evm-atlas-local-block-v1\0");
+    hasher.write_u64(ir.effects.len() as u64);
+    for effect in &ir.effects {
+        hasher.write(&[effect.op]);
+        hasher.write_u64(effect.operands.len() as u64);
+        for operand in &effect.operands {
+            hasher.write(&arena.hash(*operand));
+        }
+    }
+    match &ir.term {
+        Term::Stop => hasher.write(&[0]),
+        Term::Return { offset, size } => {
+            hasher.write(&[1]);
+            hasher.write(&arena.hash(*offset));
+            hasher.write(&arena.hash(*size));
+        }
+        Term::Revert { offset, size } => {
+            hasher.write(&[2]);
+            hasher.write(&arena.hash(*offset));
+            hasher.write(&arena.hash(*size));
+        }
+        Term::SelfDestruct { beneficiary } => {
+            hasher.write(&[3]);
+            hasher.write(&arena.hash(*beneficiary));
+        }
+        Term::Invalid => hasher.write(&[4]),
+        Term::Fallthrough { .. } => hasher.write(&[5]),
+        Term::Jump { .. } => hasher.write(&[6]),
+        Term::Jumpi {
+            cond,
+            true_target,
+            false_target,
+        } => {
+            hasher.write(&[7]);
+            hasher.write(&arena.hash(*cond));
+            hasher.write(&[u8::from(true_target.is_some())]);
+            hasher.write(&[u8::from(false_target.is_some())]);
+        }
+        Term::DynamicJump { target } => {
+            hasher.write(&[8]);
+            hasher.write(&arena.hash(*target));
+        }
+        Term::DynamicJumpi {
+            cond,
+            target,
+            false_target,
+        } => {
+            hasher.write(&[9]);
+            hasher.write(&arena.hash(*cond));
+            hasher.write(&arena.hash(*target));
+            hasher.write(&[u8::from(false_target.is_some())]);
+        }
+    }
+    hasher.write_u64(ir.stack_out.len() as u64);
+    for value in &ir.stack_out {
+        hasher.write(&arena.hash(*value));
+    }
+    let mut roles: Vec<u8> = block
+        .edges
+        .iter()
+        .map(|edge| edge_role_rank(edge.kind))
+        .collect();
+    roles.sort_unstable();
+    hasher.write(&[u8::from(block.dynamic)]);
+    hasher.write_u64(roles.len() as u64);
+    hasher.write(&roles);
+    hasher.finish()
+}
+
+fn canonical_block_colors(cfg: &Cfg, signatures: &[BlockColor]) -> Vec<BlockColor> {
     let n = cfg.blocks.len();
     if n == 0 {
         return Vec::new();
     }
+    let mut colors: Vec<BlockColor> = signatures.to_vec();
+    for _ in 0..8usize {
+        let mut dynamic_acc = [0u64; 2];
+        for &raw in &cfg.jumpdest_blocks {
+            if raw >= n {
+                continue;
+            }
+            let mixed = mix_color(colors[raw]);
+            dynamic_acc[0] = dynamic_acc[0].wrapping_add(mixed[0]);
+            dynamic_acc[1] = dynamic_acc[1].wrapping_add(mixed[1]);
+        }
+        let mut next = Vec::with_capacity(n);
+        for (idx, block) in cfg.blocks.iter().enumerate() {
+            let mut edges: Vec<(u8, BlockColor)> = block
+                .edges
+                .iter()
+                .filter(|edge| edge.target < n)
+                .map(|edge| (edge_role_rank(edge.kind), colors[edge.target]))
+                .collect();
+            edges.sort_unstable();
+            let mut hasher = ColorHasher::new();
+            hasher.write_u64(colors[idx][0]);
+            hasher.write_u64(colors[idx][1]);
+            hasher.write_u64(edges.len() as u64);
+            for (role, target_color) in edges {
+                hasher.write_u64(role as u64);
+                hasher.write_u64(target_color[0]);
+                hasher.write_u64(target_color[1]);
+            }
+            hasher.write_u64(u64::from(block.dynamic));
+            if block.dynamic {
+                hasher.write_u64(dynamic_acc[0]);
+                hasher.write_u64(dynamic_acc[1]);
+            }
+            next.push(hasher.finish());
+        }
+        let first = next[0];
+        let uniform = next.iter().all(|color| *color == first);
+        colors = next;
+        if uniform {
+            break;
+        }
+    }
+    colors
+}
+
+fn canonical_dfs_order(cfg: &Cfg, colors: &[BlockColor]) -> Vec<usize> {
+    let n = cfg.blocks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut dynamic_candidates = cfg.jumpdest_blocks.clone();
+    dynamic_candidates.sort_unstable_by_key(|&raw| (colors[raw], raw));
+    dynamic_candidates.dedup();
+
     let mut visited = vec![false; n];
+    let mut scheduled = vec![false; n];
     let mut order = Vec::new();
     let mut stack = vec![0usize];
+    scheduled[0] = true;
+    let mut dynamic_candidates_scheduled = false;
+
     while let Some(idx) = stack.pop() {
         if idx >= n || visited[idx] {
             continue;
         }
         visited[idx] = true;
         order.push(idx);
-        let mut succ: Vec<(u8, usize)> = cfg.blocks[idx]
+
+        let block = &cfg.blocks[idx];
+        let mut static_succ: Vec<(u8, BlockColor, usize)> = block
             .edges
             .iter()
-            .filter(|e| e.target < n)
-            .map(|e| (edge_role_rank(e.kind), e.target))
+            .filter(|edge| edge.target < n)
+            .map(|edge| (edge_role_rank(edge.kind), colors[edge.target], edge.target))
             .collect();
-        succ.sort_unstable();
-        succ.dedup_by_key(|x| x.1);
-        for (_, target) in succ.into_iter().rev() {
-            if !visited[target] {
-                stack.push(target);
+        static_succ.sort_unstable();
+        let mut seen: Vec<usize> = Vec::new();
+        static_succ.retain(|entry| {
+            if seen.contains(&entry.2) {
+                false
+            } else {
+                seen.push(entry.2);
+                true
             }
+        });
+
+        let mut newly_scheduled_static = Vec::new();
+        for &(_, _, target) in &static_succ {
+            if !scheduled[target] {
+                scheduled[target] = true;
+                newly_scheduled_static.push(target);
+            }
+        }
+
+        if block.dynamic && !dynamic_candidates_scheduled {
+            dynamic_candidates_scheduled = true;
+            for &target in dynamic_candidates.iter().rev() {
+                if target < n && !scheduled[target] {
+                    scheduled[target] = true;
+                    stack.push(target);
+                }
+            }
+        }
+        for &target in newly_scheduled_static.iter().rev() {
+            stack.push(target);
         }
     }
     // Defensive fallback for any reachable block missed by traversal ordering.
-    for idx in &cfg.reachable {
-        if *idx < n && !visited[*idx] {
-            visited[*idx] = true;
-            order.push(*idx);
-        }
+    let mut rest: Vec<usize> = cfg
+        .reachable
+        .iter()
+        .copied()
+        .filter(|idx| *idx < n && !scheduled[*idx])
+        .collect();
+    rest.sort_unstable_by_key(|&idx| (colors[idx], idx));
+    for idx in rest {
+        scheduled[idx] = true;
+        order.push(idx);
     }
     order
 }
@@ -1557,7 +1768,13 @@ fn feed_expr(hasher: &mut Keccak, arena: &Arena, id: ExprId) {
     hasher.update(&arena.hash(id));
 }
 
-fn serialize_term(hasher: &mut Keccak, arena: &Arena, term: &Term, raw_to_canon: &[Option<usize>]) {
+fn serialize_term(
+    hasher: &mut Keccak,
+    arena: &Arena,
+    term: &Term,
+    raw_to_canon: &[Option<usize>],
+    dynamic_candidates_digest: &[u8; 32],
+) {
     let map_target = |raw: usize| -> u64 {
         raw_to_canon
             .get(raw)
@@ -1616,22 +1833,15 @@ fn serialize_term(hasher: &mut Keccak, arena: &Arena, term: &Term, raw_to_canon:
                 None => hasher.update(&[0]),
             }
         }
-        Term::DynamicJump { target, candidates } => {
+        Term::DynamicJump { target } => {
             hasher.update(&[8]);
             feed_expr(hasher, arena, *target);
-            let mut canon: Vec<u64> = candidates.iter().map(|r| map_target(*r)).collect();
-            canon.sort_unstable();
-            canon.dedup();
-            feed_u64(hasher, canon.len() as u64);
-            for id in canon {
-                feed_u64(hasher, id);
-            }
+            hasher.update(dynamic_candidates_digest);
         }
         Term::DynamicJumpi {
             cond,
             target,
             false_target,
-            candidates,
         } => {
             hasher.update(&[9]);
             feed_expr(hasher, arena, *cond);
@@ -1643,13 +1853,7 @@ fn serialize_term(hasher: &mut Keccak, arena: &Arena, term: &Term, raw_to_canon:
                 }
                 None => hasher.update(&[0]),
             }
-            let mut canon: Vec<u64> = candidates.iter().map(|r| map_target(*r)).collect();
-            canon.sort_unstable();
-            canon.dedup();
-            feed_u64(hasher, canon.len() as u64);
-            for id in canon {
-                feed_u64(hasher, id);
-            }
+            hasher.update(dynamic_candidates_digest);
         }
     }
 }
@@ -1705,7 +1909,21 @@ fn canonicalize_exec(exec: &[u8], template_mode: bool) -> PassResult {
     }
 
     let cfg = build_cfg(&insns, Some(&targeted));
-    let order = canonical_dfs_order(&cfg);
+
+    // Pass 1: lift reachable blocks into a scratch arena to derive layout-independent
+    // local signatures used for canonical block ordering.
+    let mut signature_arena = Arena::new();
+    let mut signatures: Vec<BlockColor> = vec![[0u64; 2]; cfg.blocks.len()];
+    for &raw in &cfg.reachable {
+        let Some(block) = cfg.blocks.get(raw) else {
+            continue;
+        };
+        let lifter = Lifter::new(&mut signature_arena, template_mode, 0);
+        let (ir, _) = lifter.lift_block(&insns, block);
+        signatures[raw] = local_block_signature(&signature_arena, &ir, block);
+    }
+    let colors = canonical_block_colors(&cfg, &signatures);
+    let order = canonical_dfs_order(&cfg, &colors);
     let mut raw_to_canon: Vec<Option<usize>> = vec![None; cfg.blocks.len()];
     for (canon, &raw) in order.iter().enumerate() {
         if raw < raw_to_canon.len() {
@@ -1713,16 +1931,37 @@ fn canonicalize_exec(exec: &[u8], template_mode: bool) -> PassResult {
         }
     }
 
+    let mut canon_candidates: Vec<u64> = cfg
+        .jumpdest_blocks
+        .iter()
+        .filter_map(|raw| raw_to_canon.get(*raw).and_then(|entry| *entry))
+        .map(|canon| canon as u64)
+        .collect();
+    canon_candidates.sort_unstable();
+    canon_candidates.dedup();
+    let mut candidate_hasher = Keccak::v256();
+    candidate_hasher.update(b"evm-atlas-dynamic-candidates-v1\0");
+    feed_u64(&mut candidate_hasher, canon_candidates.len() as u64);
+    for id in &canon_candidates {
+        feed_u64(&mut candidate_hasher, *id);
+    }
+    let mut dynamic_candidates_digest = [0u8; 32];
+    candidate_hasher.finalize(&mut dynamic_candidates_digest);
+
+    // Pass 2: lift in canonical order with a global effect namespace so stateful reads
+    // in distinct blocks never alias.
     let mut arena = Arena::new();
     let mut lifted: Vec<Option<LiftedBlock>> = vec![None; cfg.blocks.len()];
     let mut total_ops = 0usize;
     let mut total_norm = 0usize;
+    let mut effect_cursor: u32 = 0;
     for &raw in &order {
         let block = &cfg.blocks[raw];
-        let lifter = Lifter::new(&mut arena, template_mode);
+        let lifter = Lifter::new(&mut arena, template_mode, effect_cursor);
         let (ir, norms) = lifter.lift_block(&insns, block);
         total_ops += ir.effects.len() + 1;
         total_norm += norms as usize;
+        effect_cursor = effect_cursor.saturating_add(ir.effects.len() as u32);
         lifted[raw] = Some(ir);
     }
 
@@ -1742,7 +1981,13 @@ fn canonicalize_exec(exec: &[u8], template_mode: bool) -> PassResult {
                 feed_expr(&mut hasher, &arena, *operand);
             }
         }
-        serialize_term(&mut hasher, &arena, &ir.term, &raw_to_canon);
+        serialize_term(
+            &mut hasher,
+            &arena,
+            &ir.term,
+            &raw_to_canon,
+            &dynamic_candidates_digest,
+        );
         feed_u64(&mut hasher, ir.stack_out.len() as u64);
         for value in &ir.stack_out {
             feed_expr(&mut hasher, &arena, *value);
@@ -3050,4 +3295,557 @@ fn test_cfg_edge_case_dynamic_jump_no_panic() {
     let r = canonicalize(&code);
     assert!(r.reachable_blocks >= 1);
     assert_eq!(r.exact_semantic_hash.len(), 66);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression suite
+// ---------------------------------------------------------------------------
+
+#[test]
+fn redteam_iszero_double_not_collapsed_to_x() {
+    // ISZERO(ISZERO(5)) == 1, NOT 5.
+    let double_const = canonicalize(&store_program(&[0x60, 0x05, 0x15, 0x15], 0));
+    let one = canonicalize(&store_program(&[0x60, 0x01], 0));
+    let five = canonicalize(&store_program(&[0x60, 0x05], 0));
+    assert_eq!(double_const.exact_semantic_hash, one.exact_semantic_hash);
+    assert_ne!(double_const.exact_semantic_hash, five.exact_semantic_hash);
+
+    // Symbolic double-ISZERO stays distinct from the raw symbolic value too.
+    let raw = canonicalize(&store_program(&[0x60, 0x00, 0x35], 0));
+    let single = canonicalize(&store_program(&[0x60, 0x00, 0x35, 0x15], 0));
+    let double = canonicalize(&store_program(&[0x60, 0x00, 0x35, 0x15, 0x15], 0));
+    assert_ne!(single.exact_semantic_hash, double.exact_semantic_hash);
+    assert_ne!(raw.exact_semantic_hash, double.exact_semantic_hash);
+}
+
+#[test]
+fn redteam_stateful_reads_not_merged_xor_sub_eq() {
+    let zero = canonicalize(&store_program(&[0x5f], 0));
+    let one = canonicalize(&store_program(&[0x60, 0x01], 0));
+
+    // SLOAD(0) -> SSTORE(0,1) -> SLOAD(0)
+    let sload_around_sstore = vec![
+        0x5f, 0x54, // PUSH0; SLOAD -> [s0]
+        0x60, 0x01, 0x5f, 0x55, // PUSH1 1; PUSH0; SSTORE
+        0x5f, 0x54, // PUSH0; SLOAD -> [s0, s1]
+    ];
+    // MLOAD(0) -> MSTORE(0,1) -> MLOAD(0)
+    let mload_around_mstore = vec![
+        0x5f, 0x51, // PUSH0; MLOAD -> [m0]
+        0x60, 0x01, 0x5f, 0x52, // PUSH1 1; PUSH0; MSTORE
+        0x5f, 0x51, // PUSH0; MLOAD -> [m0, m1]
+    ];
+    // SLOAD(0) -> CALL(0,0,0,0,0,0,0) -> POP -> SLOAD(0)
+    let mut sload_around_call = vec![0x5f, 0x54];
+    sload_around_call.extend_from_slice(&[0x5f; 7]);
+    sload_around_call.extend_from_slice(&[0xf1, 0x50, 0x5f, 0x54]);
+
+    for prefix in [sload_around_sstore, mload_around_mstore, sload_around_call] {
+        for op in [0x18u8, 0x03] {
+            let mut expr = prefix.clone();
+            expr.push(op);
+            let report = canonicalize(&store_program(&expr, 0));
+            assert_ne!(
+                report.exact_semantic_hash, zero.exact_semantic_hash,
+                "op {op:#x} falsely collapsed distinct state reads on {prefix:?}"
+            );
+        }
+        let mut eq_expr = prefix.clone();
+        eq_expr.push(0x14);
+        let report = canonicalize(&store_program(&eq_expr, 0));
+        assert_ne!(
+            report.exact_semantic_hash, one.exact_semantic_hash,
+            "EQ falsely collapsed distinct state reads on {prefix:?}"
+        );
+    }
+
+    // Two separate GAS reads must remain distinct; one duplicated read is genuinely x^x == 0.
+    let gas_xor = canonicalize(&store_program(&[0x5a, 0x5a, 0x18], 0));
+    let gas_sub = canonicalize(&store_program(&[0x5a, 0x5a, 0x03], 0));
+    let gas_eq = canonicalize(&store_program(&[0x5a, 0x5a, 0x14], 0));
+    assert_ne!(gas_xor.exact_semantic_hash, zero.exact_semantic_hash);
+    assert_ne!(gas_sub.exact_semantic_hash, zero.exact_semantic_hash);
+    assert_ne!(gas_eq.exact_semantic_hash, one.exact_semantic_hash);
+    let gas_dup_xor = canonicalize(&store_program(&[0x5a, 0x80, 0x18], 0));
+    let gas_discard_zero = canonicalize(&store_program(&[0x5a, 0x50, 0x5f], 0));
+    assert_eq!(
+        gas_dup_xor.exact_semantic_hash,
+        gas_discard_zero.exact_semantic_hash
+    );
+}
+
+#[test]
+fn redteam_256bit_shift_and_arithmetic_corners() {
+    fn push32(bytes: [u8; 32]) -> Vec<u8> {
+        let mut out = vec![0x7f];
+        out.extend_from_slice(&bytes);
+        out
+    }
+    let max_arr = [0xffu8; 32];
+    let mut min_arr = [0u8; 32];
+    min_arr[0] = 0x80;
+
+    let zero = canonicalize(&store_program(&[0x5f], 0));
+    let max_store = canonicalize(&store_program(&push32(max_arr), 0));
+    let min_store = canonicalize(&store_program(&push32(min_arr), 0));
+
+    // SHL(shift=256, value=1) == 0.
+    let mut shl_overflow = vec![0x60, 0x01, 0x61, 0x01, 0x00, 0x1b];
+    assert_eq!(
+        canonicalize(&store_program(&shl_overflow, 0)).exact_semantic_hash,
+        zero.exact_semantic_hash
+    );
+    // SHR(shift=256, value=MAX) == 0.
+    shl_overflow = push32(max_arr);
+    shl_overflow.extend_from_slice(&[0x61, 0x01, 0x00, 0x1c]);
+    assert_eq!(
+        canonicalize(&store_program(&shl_overflow, 0)).exact_semantic_hash,
+        zero.exact_semantic_hash
+    );
+
+    // SAR(shift=256, negative) == MAX; SAR(shift=256, positive) == 0.
+    let mut sar_neg = push32(max_arr);
+    sar_neg.extend_from_slice(&[0x61, 0x01, 0x00, 0x1d]);
+    assert_eq!(
+        canonicalize(&store_program(&sar_neg, 0)).exact_semantic_hash,
+        max_store.exact_semantic_hash
+    );
+    let mut sar_pos = vec![0x60, 0x01, 0x61, 0x01, 0x00, 0x1d];
+    assert_eq!(
+        canonicalize(&store_program(&sar_pos, 0)).exact_semantic_hash,
+        zero.exact_semantic_hash
+    );
+    sar_pos.clear();
+
+    // DIV(5, 0) == 0. Stack order: push divisor 0, then dividend 5.
+    let div_zero = canonicalize(&store_program(&[0x60, 0x00, 0x60, 0x05, 0x04], 0));
+    assert_eq!(div_zero.exact_semantic_hash, zero.exact_semantic_hash);
+
+    // SDIV(MIN_INT, -1) == MIN_INT (EVM overflow corner).
+    let mut sdiv_min = push32(max_arr); // -1 (second / divisor)
+    sdiv_min.extend_from_slice(&push32(min_arr)); // MIN_INT (top / dividend)
+    sdiv_min.push(0x05);
+    assert_eq!(
+        canonicalize(&store_program(&sdiv_min, 0)).exact_semantic_hash,
+        min_store.exact_semantic_hash
+    );
+
+    // SHL operand order: shift is stack top. PUSH1 1; PUSH1 5; SHL == 32, not 10.
+    let shl_order_a = canonicalize(&store_program(&[0x60, 0x01, 0x60, 0x05, 0x1b], 0));
+    let shl_order_b = canonicalize(&store_program(&[0x60, 0x05, 0x60, 0x01, 0x1b], 0));
+    let thirty_two = canonicalize(&store_program(&[0x60, 0x20], 0));
+    let ten = canonicalize(&store_program(&[0x60, 0x0a], 0));
+    assert_eq!(
+        shl_order_a.exact_semantic_hash,
+        thirty_two.exact_semantic_hash
+    );
+    assert_eq!(shl_order_b.exact_semantic_hash, ten.exact_semantic_hash);
+    assert_ne!(
+        shl_order_a.exact_semantic_hash,
+        shl_order_b.exact_semantic_hash
+    );
+}
+
+#[test]
+fn redteam_non_commutative_ops_and_gt_sgt_not_commuted() {
+    let non_comm = [
+        0x03u8, 0x04, 0x05, 0x06, 0x07, 0x10, 0x11, 0x12, 0x13, 0x1a, 0x1b, 0x1c, 0x1d, 0x0a, 0x0b,
+    ];
+    let operands = [0x60u8, 0x00, 0x35, 0x60, 0x01, 0x35];
+    for op in non_comm {
+        let mut e1 = operands.to_vec();
+        e1.push(op);
+        let mut e2 = operands.to_vec();
+        e2.push(0x90);
+        e2.push(op);
+        let a = canonicalize(&store_program(&e1, 3));
+        let b = canonicalize(&store_program(&e2, 3));
+        assert_ne!(
+            a.exact_semantic_hash, b.exact_semantic_hash,
+            "non-commutative op {op:#x} was falsely commuted"
+        );
+    }
+}
+
+#[test]
+fn redteam_jumpi_target_swap_without_inverting_cond_differs() {
+    fn program(swap_targets: bool) -> Vec<u8> {
+        let mut a = Assembler::new();
+        a.raw(&[0x60, 0x01]); // nonzero cond
+        if swap_targets {
+            a.push_label(2);
+            a.jumpi_label(1);
+            a.push_label(1);
+            a.jump_label(1);
+        } else {
+            a.push_label(1);
+            a.jumpi_label(1);
+            a.push_label(2);
+            a.jump_label(2);
+        }
+        a.label(1);
+        a.raw(&[0x60, 0x11, 0x60, 0x00, 0x55, 0x00]);
+        a.label(2);
+        a.raw(&[0x60, 0x22, 0x60, 0x00, 0x55, 0x00]);
+        a.assemble()
+    }
+    let base = canonicalize(&program(false));
+    let swapped = canonicalize(&program(true));
+    assert_ne!(
+        base.exact_semantic_hash, swapped.exact_semantic_hash,
+        "swapping JUMPI taken/fallthrough targets without inverting cond must differ"
+    );
+}
+
+#[test]
+fn redteam_shifted_jump_target_push1_to_push2_invariance() {
+    fn program(wide: bool) -> Vec<u8> {
+        let pad = if wide { 300 } else { 0 };
+        let target_pc = if wide { 7 + pad } else { 6 };
+        let mut code = vec![0x60, 0x01]; // PUSH1 1 cond
+        if wide {
+            code.push(0x61); // PUSH2 target
+            code.push(((target_pc >> 8) & 0xff) as u8);
+            code.push((target_pc & 0xff) as u8);
+        } else {
+            code.push(0x60); // PUSH1 target
+            code.push(target_pc as u8);
+        }
+        code.push(0x57); // JUMPI
+        code.push(0x00); // false STOP
+        if wide {
+            code.extend(std::iter::repeat_n(0xfeu8, pad));
+        }
+        assert_eq!(code.len(), target_pc);
+        code.push(0x5b); // true target JUMPDEST
+        code.extend_from_slice(&[0x60, 0x2a, 0x60, 0x00, 0x55, 0x00]);
+        code
+    }
+    let narrow = canonicalize(&program(false));
+    let wide = canonicalize(&program(true));
+    assert_eq!(narrow.exact_semantic_hash, wide.exact_semantic_hash);
+    assert_eq!(
+        narrow.structural_template_hash,
+        wide.structural_template_hash
+    );
+    assert_eq!(narrow.reachable_blocks, wide.reachable_blocks);
+}
+
+#[test]
+fn redteam_dynamic_cfg_permutation_invariance() {
+    fn program(order: &[u32], dynamic_jumpi: bool) -> Vec<u8> {
+        let mut a = Assembler::new();
+        if dynamic_jumpi {
+            a.raw(&[0x60, 0x01]); // cond
+            a.raw(&[0x60, 0x00, 0x35]); // symbolic destination
+            a.jumpi_label(1);
+            a.raw(&[0x60, 0xee, 0x60, 0x00, 0x55, 0x00]); // fallthrough path
+        } else {
+            a.raw(&[0x60, 0x00, 0x35]); // symbolic destination
+            a.jump_label(1);
+        }
+        for id in order {
+            a.label(*id);
+            a.raw(&[0x60, *id as u8, 0x60, 0x00, 0x55, 0x00]);
+        }
+        a.assemble()
+    }
+    for dynamic_jumpi in [false, true] {
+        let a = canonicalize(&program(&[1, 2, 3], dynamic_jumpi));
+        let b = canonicalize(&program(&[3, 2, 1], dynamic_jumpi));
+        let c = canonicalize(&program(&[2, 3, 1], dynamic_jumpi));
+        assert_eq!(
+            a.exact_semantic_hash, b.exact_semantic_hash,
+            "dynamic permutation failed (jumpi={dynamic_jumpi})"
+        );
+        assert_eq!(a.exact_semantic_hash, c.exact_semantic_hash);
+        assert_eq!(a.structural_template_hash, b.structural_template_hash);
+    }
+}
+
+#[test]
+fn redteam_irreducible_two_entry_loop_deterministic() {
+    fn program(order: &[u32], pad: usize) -> Vec<u8> {
+        let mut a = Assembler::new();
+        a.raw(&[0x60, 0x01]); // cond
+        a.push_label(2);
+        a.jumpi_label(2); // entry edge into B
+        a.push_label(1);
+        a.jump_label(1); // trampoline entry edge into A
+        if pad > 0 {
+            a.raw(&vec![0xfe; pad]);
+        }
+        for id in order {
+            match *id {
+                1 => {
+                    a.label(1);
+                    a.raw(&[0x60, 0x11, 0x60, 0x00, 0x55]);
+                    a.push_label(2);
+                    a.jump_label(2);
+                }
+                2 => {
+                    a.label(2);
+                    a.raw(&[0x60, 0x22, 0x60, 0x00, 0x55]);
+                    a.push_label(1);
+                    a.jump_label(1);
+                }
+                _ => {}
+            }
+        }
+        a.assemble()
+    }
+    let base = canonicalize(&program(&[1, 2], 0));
+    let permuted = canonicalize(&program(&[2, 1], 0));
+    let shifted = canonicalize(&program(&[2, 1], 300));
+    assert_eq!(base.exact_semantic_hash, permuted.exact_semantic_hash);
+    assert_eq!(base.exact_semantic_hash, shifted.exact_semantic_hash);
+    assert_eq!(
+        base.structural_template_hash,
+        shifted.structural_template_hash
+    );
+    assert!(base.reachable_blocks >= 4);
+    assert_eq!(canonicalize(&program(&[1, 2], 0)), base);
+}
+
+#[test]
+fn redteam_template_recursive_guard_no_false_identity() {
+    fn addr_sum(byte: u8) -> Vec<u8> {
+        let mut v = vec![0x73]; // PUSH20
+        v.extend(std::iter::repeat_n(byte, 20));
+        v.extend_from_slice(&[0x60, 0x01, 0x01]); // + 1
+        v
+    }
+    let zero = canonicalize(&store_program(&[0x5f], 0));
+    let one = canonicalize(&store_program(&[0x60, 0x01], 0));
+    let checks = [
+        (0x18u8, &zero), // XOR -> must not become 0
+        (0x14, &one),    // EQ -> must not become 1
+        (0x10, &zero),   // LT -> must not become 0
+        (0x12, &zero),   // SLT -> must not become 0
+    ];
+    for (op, reference) in checks {
+        let mut expr = addr_sum(0x11);
+        expr.extend_from_slice(&addr_sum(0x22));
+        expr.push(op);
+        let report = canonicalize(&store_program(&expr, 0));
+        assert_ne!(
+            report.structural_template_hash, reference.structural_template_hash,
+            "nested template identity leaked for op {op:#x}"
+        );
+    }
+}
+
+#[test]
+fn redteam_template_address_widths_and_leading_zero() {
+    for width in 15usize..=20 {
+        let mut data_a = vec![0u8; width];
+        for byte in data_a.iter_mut().skip(1) {
+            *byte = 0x11;
+        }
+        let mut data_b = data_a.clone();
+        data_b[width - 1] = 0x12;
+        let mut code_a = vec![0x5f + width as u8];
+        code_a.extend_from_slice(&data_a);
+        code_a.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+        let mut code_b = vec![0x5f + width as u8];
+        code_b.extend_from_slice(&data_b);
+        code_b.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+        let ra = canonicalize(&code_a);
+        let rb = canonicalize(&code_b);
+        assert_ne!(
+            ra.exact_semantic_hash, rb.exact_semantic_hash,
+            "address mutation must change exact hash at width {width}"
+        );
+        assert_eq!(
+            ra.structural_template_hash, rb.structural_template_hash,
+            "leading-zero immutable address must preserve structural hash at width {width}"
+        );
+    }
+
+    // Plain PUSH20 address with no leading zero byte.
+    let mut addr_a = [0xab; 20];
+    addr_a[19] = 0x01;
+    let mut addr_b = addr_a;
+    addr_b[19] = 0x02;
+    let mut code_a = vec![0x73];
+    code_a.extend_from_slice(&addr_a);
+    code_a.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+    let mut code_b = vec![0x73];
+    code_b.extend_from_slice(&addr_b);
+    code_b.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+    let ra = canonicalize(&code_a);
+    let rb = canonicalize(&code_b);
+    assert_ne!(ra.exact_semantic_hash, rb.exact_semantic_hash);
+    assert_eq!(ra.structural_template_hash, rb.structural_template_hash);
+}
+
+#[test]
+fn redteam_template_slot_selector_mask_change_both_hashes() {
+    // Storage slot mutation changes both hashes (slot 0x01 vs 0x02).
+    let slot1 = canonicalize(&store_program(&[0x60, 0x05], 1));
+    let slot2 = canonicalize(&store_program(&[0x60, 0x05], 2));
+    assert_ne!(slot1.exact_semantic_hash, slot2.exact_semantic_hash);
+    assert_ne!(
+        slot1.structural_template_hash,
+        slot2.structural_template_hash
+    );
+
+    // 4-byte selector mutation changes both hashes.
+    let sel_a = canonicalize(&store_program(&[0x63, 0x12, 0x34, 0x56, 0x78], 0));
+    let sel_b = canonicalize(&store_program(&[0x63, 0x87, 0x65, 0x43, 0x21], 0));
+    assert_ne!(sel_a.exact_semantic_hash, sel_b.exact_semantic_hash);
+    assert_ne!(
+        sel_a.structural_template_hash,
+        sel_b.structural_template_hash
+    );
+
+    // 20-byte address mask mutation changes both hashes.
+    let mut mask_b_data = [0xffu8; 20];
+    mask_b_data[19] = 0xfe;
+    let mut mask_a_code = vec![0x73];
+    mask_a_code.extend_from_slice(&[0xffu8; 20]);
+    mask_a_code.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+    let mut mask_b_code = vec![0x73];
+    mask_b_code.extend_from_slice(&mask_b_data);
+    mask_b_code.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]);
+    let mask_a = canonicalize(&mask_a_code);
+    let mask_b = canonicalize(&mask_b_code);
+    assert_ne!(mask_a.exact_semantic_hash, mask_b.exact_semantic_hash);
+    assert_ne!(
+        mask_a.structural_template_hash,
+        mask_b.structural_template_hash
+    );
+}
+
+#[test]
+fn redteam_non_cbor_crafted_suffixes_not_stripped() {
+    let prefix = vec![0x60, 0x01, 0x60, 0x00, 0x55]; // reachable tail without STOP
+    let crafted_suffixes: Vec<Vec<u8>> = vec![
+        // Not CBOR: major type 6 tag with truncated/invalid payload.
+        vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x04],
+        // Valid CBOR map with an unknown key: not compiler metadata.
+        vec![0xa1, 0x63, b'f', b'o', b'o', 0x01, 0x00, 0x07],
+        // Known key "solc" but no value: malformed CBOR.
+        vec![0xa1, 0x64, b's', b'o', b'l', b'c', 0x00, 0x06],
+        // Vyper-array path but truncated text item: malformed CBOR.
+        vec![0x83, 0x00, 0x02, 0x63, 0x00, 0x04],
+        // Known key "ipfs" with truncated byte string.
+        vec![0xa1, 0x64, b'i', b'p', b'f', b's', 0x58, 0x22, 0x00, 0x08],
+        // Zero length is outside the metadata bounds.
+        vec![0x00, 0x00],
+        // Length exceeds available prefix bytes.
+        vec![0x00, 0xff],
+    ];
+    for suffix in crafted_suffixes {
+        let mut code = prefix.clone();
+        code.extend_from_slice(&suffix);
+        let report = canonicalize(&code);
+        assert!(
+            !report.cbor_stripped,
+            "crafted non-metadata suffix must not be stripped: {suffix:?}"
+        );
+        assert_eq!(report.exact_semantic_hash.len(), 66);
+        assert_eq!(canonicalize(&code), report);
+    }
+}
+
+#[test]
+fn redteam_exponential_callvalue_add_dag_bomb_bounded() {
+    let mut code = vec![0x34]; // CALLVALUE
+    for _ in 0..64 {
+        code.extend_from_slice(&[0x80, 0x01]); // DUP1; ADD
+    }
+    code.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]); // PUSH1 0; SSTORE; STOP
+    let start = std::time::Instant::now();
+    let report = canonicalize(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "CALLVALUE (DUP1 ADD) x64 DAG bomb too slow: {elapsed:?}"
+    );
+    assert_eq!(report.reachable_blocks, 1);
+    assert_eq!(report.exact_semantic_hash.len(), 66);
+    assert_eq!(report.structural_template_hash.len(), 66);
+    assert_eq!(canonicalize(&code), report);
+}
+
+#[test]
+fn redteam_24kib_dynamic_jump_blocks_latency() {
+    let mut code = Vec::with_capacity(24 * 1024);
+    while code.len() + 3 <= 24 * 1024 {
+        code.extend_from_slice(&[0x5b, 0x35, 0x56]); // JUMPDEST; CALLDATALOAD; JUMP
+    }
+    while code.len() < 24 * 1024 {
+        code.push(0x5b);
+    }
+    let start = std::time::Instant::now();
+    let report = canonicalize(&code);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "24 KiB dynamic-jump CFG too slow: {elapsed:?}"
+    );
+    assert_eq!(report.reachable_blocks, 8192);
+    assert_eq!(report.exact_semantic_hash.len(), 66);
+    assert_eq!(report.structural_template_hash.len(), 66);
+}
+
+#[test]
+fn redteam_truncated_push32_empty_and_json_escaping() {
+    let empty = canonicalize(&[]);
+    let stop = canonicalize(&[0x00]);
+    assert_eq!(empty.reachable_blocks, 0);
+    assert_ne!(empty.exact_semantic_hash, stop.exact_semantic_hash);
+
+    for tail in [vec![0x7f], vec![0x7f, 0x01], vec![0x7f, 0x01, 0x02, 0x03]] {
+        let report = canonicalize(&tail);
+        assert_eq!(report.reachable_blocks, 1);
+        assert_eq!(report.exact_semantic_hash.len(), 66);
+        assert_eq!(canonicalize(&tail), report);
+    }
+
+    let raw = "quote\" back\\slash\nline\r\ttab\u{0001}\u{001f}end";
+    let encoded = json_string(raw);
+    let decoded: String = serde_json::from_str(&encoded).expect("escaped string must parse");
+    assert_eq!(decoded, raw);
+    assert!(encoded.contains("\\\""));
+    assert!(encoded.contains("\\\\"));
+    assert!(encoded.contains("\\n"));
+    assert!(encoded.contains("\\r"));
+    assert!(encoded.contains("\\t"));
+    assert!(encoded.contains("\\u0001"));
+
+    let report = canonicalize(&store_program(&[0x60, 0x2a], 0));
+    let parsed: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+    assert_eq!(parsed["exact_semantic_hash"], report.exact_semantic_hash);
+    assert_eq!(
+        parsed["structural_template_hash"],
+        report.structural_template_hash
+    );
+    assert_eq!(parsed["cbor_stripped"], report.cbor_stripped);
+}
+
+#[test]
+fn redteam_side_effect_operands_order_sensitive() {
+    // MSTORE(offset=0, value=1) vs MSTORE(offset=1, value=0).
+    let mstore_a = canonicalize(&[0x60, 0x01, 0x5f, 0x52, 0x00]);
+    let mstore_b = canonicalize(&[0x5f, 0x60, 0x01, 0x52, 0x00]);
+    assert_ne!(mstore_a.exact_semantic_hash, mstore_b.exact_semantic_hash);
+
+    // MSTORE vs MSTORE8 must differ.
+    let mstore8 = canonicalize(&[0x60, 0x01, 0x5f, 0x53, 0x00]);
+    assert_ne!(mstore_a.exact_semantic_hash, mstore8.exact_semantic_hash);
+
+    // CALL with one changed input operand must change the hash.
+    let call_a = {
+        let mut code = vec![0x5f; 7];
+        code.extend_from_slice(&[0xf1, 0x50, 0x00]);
+        canonicalize(&code)
+    };
+    let call_b = {
+        let mut code = vec![0x5f; 6];
+        code.extend_from_slice(&[0x60, 0x02, 0xf1, 0x50, 0x00]);
+        canonicalize(&code)
+    };
+    assert_ne!(call_a.exact_semantic_hash, call_b.exact_semantic_hash);
 }
