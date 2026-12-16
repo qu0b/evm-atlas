@@ -262,7 +262,25 @@ impl Word {
 enum SelectorEncoding {
     Shl224,
     Push32,
+    /// Written as a right-aligned 4-byte selector at `ptr - 28` so it lands at `ptr`.
+    Offset28,
     Other,
+}
+
+/// Upper bound on rendered symbolic expression length. Prevents exponential string growth
+/// from adversarial DUP/arithmetic chains in large contracts.
+const MAX_EXPR_LEN: usize = 512;
+
+fn bound_expr_text(mut text: String) -> String {
+    if text.len() > MAX_EXPR_LEN {
+        let mut end = MAX_EXPR_LEN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +294,10 @@ enum SymVal {
 }
 
 impl SymVal {
+    fn expr(text: impl Into<String>) -> Self {
+        SymVal::Expr(bound_expr_text(text.into()))
+    }
+
     fn as_const(&self) -> Option<Word> {
         match self {
             SymVal::Const(w) => Some(*w),
@@ -374,7 +396,7 @@ impl BlockSim {
             None => {
                 let id = self.next_input;
                 self.next_input += 1;
-                SymVal::Expr(format!("arg{id}"))
+                SymVal::expr(format!("arg{id}"))
             }
         }
     }
@@ -415,7 +437,7 @@ impl BlockSim {
                 } else {
                     let id = self.next_input;
                     self.next_input += 1;
-                    self.stack.push(SymVal::Expr(format!("arg{id}")));
+                    self.stack.push(SymVal::expr(format!("arg{id}")));
                 }
             }
             // SWAP1..SWAP16
@@ -436,7 +458,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(x.add(&y)),
-                    _ => SymVal::Expr(format!("add({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("add({}, {})", a.render(), b.render())),
                 });
             }
             0x02 => {
@@ -444,7 +466,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_u64(), b.as_u64()) {
                     (Some(x), Some(y)) => SymVal::Const(Word::from_u64(x.wrapping_mul(y))),
-                    _ => SymVal::Expr(format!("mul({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("mul({}, {})", a.render(), b.render())),
                 });
             }
             0x03 => {
@@ -452,7 +474,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(x.sub(&y)),
-                    _ => SymVal::Expr(format!("sub({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("sub({}, {})", a.render(), b.render())),
                 });
             }
             0x04 => {
@@ -460,7 +482,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_u64(), b.as_u64()) {
                     (Some(x), Some(y)) if y != 0 => SymVal::Const(Word::from_u64(x / y)),
-                    _ => SymVal::Expr(format!("div({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("div({}, {})", a.render(), b.render())),
                 });
             }
             0x06 => {
@@ -468,7 +490,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_u64(), b.as_u64()) {
                     (Some(x), Some(y)) if y != 0 => SymVal::Const(Word::from_u64(x % y)),
-                    _ => SymVal::Expr(format!("mod({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("mod({}, {})", a.render(), b.render())),
                 });
             }
             0x10 => {
@@ -476,7 +498,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(Word::from_u64(u64::from(x < y))),
-                    _ => SymVal::Expr(format!("lt({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("lt({}, {})", a.render(), b.render())),
                 });
             }
             0x11 => {
@@ -484,7 +506,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(Word::from_u64(u64::from(x > y))),
-                    _ => SymVal::Expr(format!("gt({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("gt({}, {})", a.render(), b.render())),
                 });
             }
             0x14 => {
@@ -495,7 +517,7 @@ impl BlockSim {
                 } else {
                     self.stack.push(match (a.as_const(), b.as_const()) {
                         (Some(x), Some(y)) => SymVal::Const(Word::from_u64(u64::from(x == y))),
-                        _ => SymVal::Expr(format!("eq({}, {})", a.render(), b.render())),
+                        _ => SymVal::expr(format!("eq({}, {})", a.render(), b.render())),
                     });
                 }
             }
@@ -503,7 +525,7 @@ impl BlockSim {
                 let a = self.pop();
                 self.stack.push(match a.as_const() {
                     Some(w) => SymVal::Const(Word::from_u64(u64::from(w.is_zero()))),
-                    None => SymVal::Expr(format!("iszero({})", a.render())),
+                    None => SymVal::expr(format!("iszero({})", a.render())),
                 });
             }
             0x16 => {
@@ -511,7 +533,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(x.and(&y)),
-                    _ => SymVal::Expr(format!("and({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("and({}, {})", a.render(), b.render())),
                 });
             }
             0x17 => {
@@ -519,7 +541,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(x.or(&y)),
-                    _ => SymVal::Expr(format!("or({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("or({}, {})", a.render(), b.render())),
                 });
             }
             0x18 => {
@@ -527,7 +549,7 @@ impl BlockSim {
                 let b = self.pop();
                 self.stack.push(match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => SymVal::Const(x.xor(&y)),
-                    _ => SymVal::Expr(format!("xor({}, {})", a.render(), b.render())),
+                    _ => SymVal::expr(format!("xor({}, {})", a.render(), b.render())),
                 });
             }
             0x19 => {
@@ -535,7 +557,7 @@ impl BlockSim {
                 let b = a.as_const().map(|w| w.xor(&Word([0xff; 32])));
                 self.stack.push(match b {
                     Some(w) => SymVal::Const(w),
-                    None => SymVal::Expr(format!("not({})", a.render())),
+                    None => SymVal::expr(format!("not({})", a.render())),
                 });
             }
             0x1b => {
@@ -544,7 +566,8 @@ impl BlockSim {
                 let value = self.pop();
                 let result = match (shift.as_u64(), value.as_const()) {
                     (Some(s), Some(v)) => {
-                        let shifted = v.shl(s as usize);
+                        let bits = usize::try_from(s).unwrap_or(usize::MAX);
+                        let shifted = v.shl(bits);
                         if s == 224 && shifted.top4() != [0, 0, 0, 0] {
                             SymVal::SelectorWord {
                                 word: shifted,
@@ -554,7 +577,7 @@ impl BlockSim {
                             SymVal::Const(shifted)
                         }
                     }
-                    _ => SymVal::Expr(format!("shl({}, {})", shift.render(), value.render())),
+                    _ => SymVal::expr(format!("shl({}, {})", shift.render(), value.render())),
                 };
                 self.stack.push(result);
             }
@@ -562,44 +585,44 @@ impl BlockSim {
                 let shift = self.pop();
                 let value = self.pop();
                 let result = match (shift.as_u64(), value.as_const()) {
-                    (Some(s), Some(v)) => SymVal::Const(v.shr(s as usize)),
-                    _ => SymVal::Expr(format!("shr({}, {})", shift.render(), value.render())),
+                    (Some(s), Some(v)) => {
+                        let bits = usize::try_from(s).unwrap_or(usize::MAX);
+                        SymVal::Const(v.shr(bits))
+                    }
+                    _ => SymVal::expr(format!("shr({}, {})", shift.render(), value.render())),
                 };
                 self.stack.push(result);
             }
             // Environment
-            0x30 => self.stack.push(SymVal::Expr("address".to_string())),
-            0x32 => self.stack.push(SymVal::Expr("origin".to_string())),
-            0x33 => self.stack.push(SymVal::Expr("caller".to_string())),
-            0x34 => self.stack.push(SymVal::Expr("callvalue".to_string())),
+            0x30 => self.stack.push(SymVal::expr("address")),
+            0x32 => self.stack.push(SymVal::expr("origin")),
+            0x33 => self.stack.push(SymVal::expr("caller")),
+            0x34 => self.stack.push(SymVal::expr("callvalue")),
             0x35 => {
                 let off = self.pop();
                 let expr = match off.as_u64() {
                     Some(v) => format!("calldata[{}]", Word::from_u64(v).compact_hex()),
                     None => format!("calldata[{}]", off.render()),
                 };
-                self.stack.push(SymVal::Expr(expr));
+                self.stack.push(SymVal::expr(expr));
             }
-            0x36 => self.stack.push(SymVal::Expr("calldatasize".to_string())),
-            0x42 => self.stack.push(SymVal::Expr("timestamp".to_string())),
-            0x43 => self.stack.push(SymVal::Expr("blocknumber".to_string())),
-            0x46 => self.stack.push(SymVal::Expr("chainid".to_string())),
+            0x36 => self.stack.push(SymVal::expr("calldatasize")),
+            0x42 => self.stack.push(SymVal::expr("timestamp")),
+            0x43 => self.stack.push(SymVal::expr("blocknumber")),
+            0x46 => self.stack.push(SymVal::expr("chainid")),
             // Keccak
             0x20 => {
                 let offset = self.pop();
                 let size = self.pop();
+                let expr = keccak_expr(&offset, &size, &self.mem);
                 let mem = Box::new(self.mem.clone());
                 self.events.push(SimEvent::Keccak {
                     pc: insn.pc,
-                    offset: offset.clone(),
-                    size: size.clone(),
+                    offset,
+                    size,
                     mem,
                 });
-                self.stack.push(SymVal::Expr(format!(
-                    "keccak256({}, {})",
-                    offset.render(),
-                    size.render()
-                )));
+                self.stack.push(SymVal::expr(expr));
             }
             // Memory
             0x51 => {
@@ -607,7 +630,7 @@ impl BlockSim {
                 let value = off
                     .as_u64()
                     .and_then(|o| self.mem.words.get(&o).cloned())
-                    .unwrap_or_else(|| SymVal::Expr(format!("mload({})", off.render())));
+                    .unwrap_or_else(|| SymVal::expr(format!("mload({})", off.render())));
                 self.stack.push(value);
             }
             0x52 => {
@@ -628,7 +651,7 @@ impl BlockSim {
             0x54 => {
                 let slot = self.pop();
                 self.stack
-                    .push(SymVal::Expr(format!("sload({})", slot.render())));
+                    .push(SymVal::expr(format!("sload({})", slot.render())));
             }
             0x55 => {
                 let _slot = self.pop();
@@ -655,7 +678,7 @@ impl BlockSim {
                     slot: slot.clone(),
                 });
                 self.stack
-                    .push(SymVal::Expr(format!("tload({})", slot.render())));
+                    .push(SymVal::expr(format!("tload({})", slot.render())));
             }
             0x5d => {
                 let slot = self.pop();
@@ -685,11 +708,11 @@ impl BlockSim {
                     index: index.clone(),
                 });
                 self.stack
-                    .push(SymVal::Expr(format!("blobhash({})", index.render())));
+                    .push(SymVal::expr(format!("blobhash({})", index.render())));
             }
             0x4a => {
                 self.events.push(SimEvent::BlobBaseFee { pc: insn.pc });
-                self.stack.push(SymVal::Expr("blobbasefee".to_string()));
+                self.stack.push(SymVal::expr("blobbasefee"));
             }
             // REVERT: top is offset, second is size.
             0xfd => {
@@ -712,7 +735,7 @@ impl BlockSim {
                     kind,
                     args,
                 });
-                self.stack.push(SymVal::Expr(format!("result_{kind}")));
+                self.stack.push(SymVal::expr(format!("result_{kind}")));
             }
             0xf4 | 0xfa => {
                 let kind = if byte == 0xf4 {
@@ -726,7 +749,7 @@ impl BlockSim {
                     kind,
                     args,
                 });
-                self.stack.push(SymVal::Expr(format!("result_{kind}")));
+                self.stack.push(SymVal::expr(format!("result_{kind}")));
             }
             _ => {
                 // Generic stack effect driven by the opcode table, never panicking on underflow.
@@ -735,7 +758,7 @@ impl BlockSim {
                     let _ = self.pop();
                 }
                 for _ in 0..insn.opcode.outputs {
-                    self.stack.push(SymVal::Expr(format!(
+                    self.stack.push(SymVal::expr(format!(
                         "{}_{}",
                         insn.opcode.name.to_lowercase(),
                         insn.pc
@@ -744,6 +767,38 @@ impl BlockSim {
             }
         }
     }
+}
+
+/// Render a KECCAK256 expression that includes the hashed scratch-space words, so two
+/// dynamic slots hashed at the same offset with different contents stay distinct.
+fn keccak_expr(offset: &SymVal, size: &SymVal, mem: &MemSnapshot) -> String {
+    let mut out = format!("keccak256({}, {})", offset.render(), size.render());
+    if let (Some(off), Some(len)) = (offset.as_u64(), size.as_u64())
+        && len > 0
+        && let Some(end) = off.checked_add(len)
+    {
+        let mut shown = 0usize;
+        for (&pos, value) in mem.words.range(off..end) {
+            if pos.checked_add(32).is_none_or(|word_end| word_end > end) {
+                continue;
+            }
+            if shown >= 4 {
+                out.push_str(", ...");
+                break;
+            }
+            out.push_str(if shown == 0 { "[" } else { ", " });
+            out.push_str(&format!(
+                "{}={}",
+                Word::from_u64(pos).compact_hex(),
+                value.render()
+            ));
+            shown += 1;
+        }
+        if shown > 0 {
+            out.push(']');
+        }
+    }
+    out
 }
 
 fn simulate_slice(insns: &[Instruction]) -> Vec<SimEvent> {
@@ -820,6 +875,7 @@ struct RevertSite {
 
 fn panic_name(code: u64) -> &'static str {
     match code {
+        0x00 => "generic_compiler_panic",
         0x01 => "assert_failed",
         0x11 => "arithmetic_overflow",
         0x12 => "division_by_zero",
@@ -833,8 +889,8 @@ fn panic_name(code: u64) -> &'static str {
     }
 }
 
-fn extract_selector(mem: &MemSnapshot, ptr: u64) -> Option<([u8; 4], SelectorEncoding)> {
-    match mem.words.get(&ptr)? {
+fn selector_from_value(value: &SymVal) -> Option<([u8; 4], SelectorEncoding)> {
+    match value {
         SymVal::SelectorWord { word, encoding } => {
             let sel = word.top4();
             (sel != [0, 0, 0, 0]).then_some((sel, *encoding))
@@ -847,8 +903,31 @@ fn extract_selector(mem: &MemSnapshot, ptr: u64) -> Option<([u8; 4], SelectorEnc
     }
 }
 
+fn extract_selector(mem: &MemSnapshot, ptr: u64) -> Option<([u8; 4], SelectorEncoding)> {
+    if let Some(value) = mem.words.get(&ptr)
+        && let Some(found) = selector_from_value(value)
+    {
+        return Some(found);
+    }
+    // Yul/`--via-ir` can write a right-aligned selector with `mstore(sub(ptr, 28), sel)`:
+    // the selector occupies the low 4 bytes of that word, which land at `[ptr..ptr+4)`.
+    let shifted_ptr = ptr.checked_sub(28)?;
+    if let Some(SymVal::Const(word)) = mem.words.get(&shifted_ptr)
+        && word.0[..28].iter().all(|&b| b == 0)
+    {
+        let sel = [word.0[28], word.0[29], word.0[30], word.0[31]];
+        if sel != [0, 0, 0, 0] {
+            return Some((sel, SelectorEncoding::Offset28));
+        }
+    }
+    None
+}
+
 fn decode_abi_string(mem: &MemSnapshot, ptr: u64) -> Option<String> {
-    let offset = mem.words.get(&(ptr + 4)).and_then(SymVal::as_u64)?;
+    let offset = mem
+        .words
+        .get(&ptr.checked_add(4)?)
+        .and_then(SymVal::as_u64)?;
     let len_pos = ptr.checked_add(4)?.checked_add(offset)?;
     let len = mem.words.get(&len_pos).and_then(SymVal::as_u64)?;
     if len > 1024 {
@@ -875,14 +954,18 @@ fn extract_custom_error_params(
     payload_len: Option<u64>,
 ) -> Vec<ParameterWord> {
     let count = match payload_len {
-        Some(len) if len > 4 => ((len - 4) / 32) as usize,
+        Some(len) if len >= 4 => ((len - 4) / 32) as usize,
         _ => {
             let mut inferred = 0usize;
-            if mem.words.contains_key(&(ptr + 4)) {
-                inferred = 1;
-            }
-            if mem.words.contains_key(&(ptr + 0x24)) {
-                inferred = 2;
+            for i in 0..8u64 {
+                let Some(off) = ptr.checked_add(4).and_then(|base| base.checked_add(i * 32)) else {
+                    break;
+                };
+                if mem.words.contains_key(&off) {
+                    inferred = i as usize + 1;
+                } else {
+                    break;
+                }
             }
             inferred
         }
@@ -890,7 +973,13 @@ fn extract_custom_error_params(
     let count = count.min(8);
     let mut params = Vec::with_capacity(count);
     for i in 0..count {
-        let off = ptr + 4 + (i as u64) * 32;
+        let Some(off) = ptr
+            .checked_add(4)
+            .and_then(|base| base.checked_add((i as u64) * 32))
+        else {
+            params.push(ParameterWord::Unknown);
+            continue;
+        };
         let param = match mem.words.get(&off) {
             Some(SymVal::Const(w)) => ParameterWord::Constant(*w),
             Some(SymVal::SelectorWord { word, .. }) => ParameterWord::Constant(*word),
@@ -911,8 +1000,14 @@ fn decode_revert_event(
 ) -> RevertSite {
     let payload_offset = offset.as_u64();
     let payload_len = size.as_u64();
-    let ptr = payload_offset.unwrap_or(0);
-    let selector_info = extract_selector(mem, ptr);
+    // A decodable revert payload must carry at least a 4-byte selector. Bare or short
+    // reverts (size < 4, including REVERT(0, 0)) are never custom errors even if scratch
+    // memory still holds a selector from an earlier MSTORE.
+    let (selector_info, ptr) = match (payload_offset, payload_len) {
+        (Some(ptr), Some(len)) if len >= 4 => (extract_selector(mem, ptr), ptr),
+        (Some(ptr), None) => (extract_selector(mem, ptr), ptr),
+        _ => (None, 0),
+    };
     let (selector, selector_encoding) = match selector_info {
         Some((sel, enc)) => (Some(sel), enc),
         None => (None, SelectorEncoding::Other),
@@ -920,7 +1015,10 @@ fn decode_revert_event(
 
     let (kind, params) = match selector {
         Some([0x4e, 0x48, 0x7b, 0x71]) => {
-            let code_word = mem.words.get(&(ptr + 4)).and_then(SymVal::as_u64);
+            let code_word = ptr
+                .checked_add(4)
+                .and_then(|p| mem.words.get(&p))
+                .and_then(SymVal::as_u64);
             let code = code_word.unwrap_or(0);
             let params = match code_word {
                 Some(_) => vec![ParameterWord::Constant(Word::from_u64(code))],
@@ -1020,6 +1118,7 @@ struct FunctionArithmetic {
     mode: ArithmeticMode,
     sites: Vec<ArithmeticSite>,
     panic_0x11_blocks: Vec<usize>,
+    panic_0x12_blocks: Vec<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1034,19 +1133,32 @@ impl ArithmeticReport {
 }
 
 fn is_core_arithmetic(byte: u8) -> bool {
-    matches!(byte, 0x01 | 0x02 | 0x03 | 0x0a)
+    matches!(byte, 0x01..=0x07 | 0x0a)
+}
+
+fn is_division_arithmetic(byte: u8) -> bool {
+    matches!(byte, 0x04..=0x07)
 }
 
 fn analyze_arithmetic(raw: &[u8]) -> ArithmeticReport {
     let code = decode_executable(raw);
     let reverts = analyze_reverts_from(&code.insns, &code.cfg, &code.reachable_blocks);
-    let panic_blocks: BTreeSet<usize> = reverts
+    let panic_0x11_blocks: BTreeSet<usize> = reverts
         .iter()
         .filter_map(|site| match &site.kind {
             RevertKind::Panic { code: 0x11, .. } => Some(site.block_pc),
             _ => None,
         })
         .collect();
+    let panic_0x12_blocks: BTreeSet<usize> = reverts
+        .iter()
+        .filter_map(|site| match &site.kind {
+            RevertKind::Panic { code: 0x12, .. } => Some(site.block_pc),
+            _ => None,
+        })
+        .collect();
+    let mut panic_blocks = panic_0x11_blocks.clone();
+    panic_blocks.extend(panic_0x12_blocks.iter().copied());
 
     let dispatch = analyze_dispatch_and_events(&code.insns, &code.cfg);
     let mut functions = Vec::with_capacity(dispatch.functions.len());
@@ -1055,26 +1167,35 @@ fn analyze_arithmetic(raw: &[u8]) -> ArithmeticReport {
         let entry_pc = func.entry_pc;
         let function_blocks = code.cfg.reachable_from(entry_pc, 4096);
         let mut sites = Vec::new();
-        let mut fn_panic_blocks = BTreeSet::new();
+        let mut fn_panic_0x11 = BTreeSet::new();
+        let mut fn_panic_0x12 = BTreeSet::new();
 
         for &block_pc in &function_blocks {
-            if panic_blocks.contains(&block_pc) {
-                fn_panic_blocks.insert(block_pc);
+            if panic_0x11_blocks.contains(&block_pc) {
+                fn_panic_0x11.insert(block_pc);
+            }
+            if panic_0x12_blocks.contains(&block_pc) {
+                fn_panic_0x12.insert(block_pc);
             }
             let Some(block) = code.cfg.blocks.get(&block_pc) else {
                 continue;
             };
             let slice = &code.insns[block.insn_start..block.insn_end];
-            let jumps_to_panic = block.edges.iter().any(|edge| {
-                matches!(
-                    edge.kind,
-                    EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
-                ) && panic_blocks.contains(&edge.target_pc)
-            });
             for (idx, insn) in slice.iter().enumerate() {
                 if !is_core_arithmetic(insn.opcode.byte) {
                     continue;
                 }
+                let relevant_panic = if is_division_arithmetic(insn.opcode.byte) {
+                    &panic_0x12_blocks
+                } else {
+                    &panic_0x11_blocks
+                };
+                let jumps_to_panic = block.edges.iter().any(|edge| {
+                    matches!(
+                        edge.kind,
+                        EdgeKind::ConditionalJumpTrue | EdgeKind::ConditionalJumpFalse
+                    ) && relevant_panic.contains(&edge.target_pc)
+                });
                 let guarded = jumps_to_panic
                     && slice
                         .iter()
@@ -1090,18 +1211,15 @@ fn analyze_arithmetic(raw: &[u8]) -> ArithmeticReport {
         }
 
         sites.sort_by_key(|s| s.pc);
-        let panic_vec: Vec<usize> = fn_panic_blocks.iter().copied().collect();
+        let panic_vec_11: Vec<usize> = fn_panic_0x11.iter().copied().collect();
+        let panic_vec_12: Vec<usize> = fn_panic_0x12.iter().copied().collect();
         let guarded_count = sites.iter().filter(|s| s.guarded).count();
         let mode = if sites.is_empty() {
             ArithmeticMode::NoArithmetic
-        } else if guarded_count > 0 {
-            if guarded_count == sites.len() {
-                ArithmeticMode::Checked
-            } else {
-                ArithmeticMode::Mixed
-            }
-        } else if !panic_vec.is_empty() {
+        } else if guarded_count == sites.len() {
             ArithmeticMode::Checked
+        } else if guarded_count > 0 {
+            ArithmeticMode::Mixed
         } else {
             ArithmeticMode::Unchecked
         };
@@ -1111,7 +1229,8 @@ fn analyze_arithmetic(raw: &[u8]) -> ArithmeticReport {
             entry_pc,
             mode,
             sites,
-            panic_0x11_blocks: panic_vec,
+            panic_0x11_blocks: panic_vec_11,
+            panic_0x12_blocks: panic_vec_12,
         });
     }
 
@@ -1291,8 +1410,25 @@ enum TransientRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum TransientSlotKind {
+    Constant(Word),
+    DynamicKeccak,
+    Dynamic,
+}
+
+fn classify_transient_slot(slot: &SymVal) -> TransientSlotKind {
+    match slot {
+        SymVal::Const(word) => TransientSlotKind::Constant(*word),
+        SymVal::SelectorWord { word, .. } => TransientSlotKind::Constant(*word),
+        SymVal::Expr(text) if text.starts_with("keccak256(") => TransientSlotKind::DynamicKeccak,
+        SymVal::Expr(_) => TransientSlotKind::Dynamic,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TransientSlotInfo {
     slot: String,
+    kind: TransientSlotKind,
     reads: usize,
     writes: usize,
     read_before_write: bool,
@@ -1338,6 +1474,7 @@ struct CancunAnalysis {
 
 #[derive(Clone, Debug)]
 struct SlotAcc {
+    kind: TransientSlotKind,
     reads: usize,
     writes: usize,
     read_before_write: bool,
@@ -1347,8 +1484,9 @@ struct SlotAcc {
 }
 
 impl SlotAcc {
-    fn new() -> Self {
+    fn new(kind: TransientSlotKind) -> Self {
         Self {
+            kind,
             reads: 0,
             writes: 0,
             read_before_write: false,
@@ -1379,7 +1517,8 @@ fn analyze_cancun(raw: &[u8]) -> CancunAnalysis {
                 SimEvent::TLoad { slot, .. } => {
                     tload_count += 1;
                     let key = slot.render();
-                    let acc = slots.entry(key).or_insert_with(SlotAcc::new);
+                    let kind = classify_transient_slot(&slot);
+                    let acc = slots.entry(key).or_insert_with(|| SlotAcc::new(kind));
                     acc.reads += 1;
                     if acc.writes == 0 {
                         acc.read_before_write = true;
@@ -1388,7 +1527,8 @@ fn analyze_cancun(raw: &[u8]) -> CancunAnalysis {
                 SimEvent::TStore { slot, value, .. } => {
                     tstore_count += 1;
                     let key = slot.render();
-                    let acc = slots.entry(key).or_insert_with(SlotAcc::new);
+                    let kind = classify_transient_slot(&slot);
+                    let acc = slots.entry(key).or_insert_with(|| SlotAcc::new(kind));
                     acc.writes += 1;
                     if value.as_u64().is_some_and(|v| v <= 1) {
                         acc.boolean_store = true;
@@ -1464,6 +1604,7 @@ fn analyze_cancun(raw: &[u8]) -> CancunAnalysis {
         roles.sort();
         transient_slots.push(TransientSlotInfo {
             slot,
+            kind: acc.kind,
             reads: acc.reads,
             writes: acc.writes,
             read_before_write: acc.read_before_write,
@@ -1546,6 +1687,23 @@ struct PipelineClassification {
 impl PipelineClassification {
     fn has_tag(&self, tag: EvidenceTag) -> bool {
         self.evidence.iter().any(|e| e.tag == tag)
+    }
+
+    /// Calibrated confidence in the chosen pipeline, bounded to [0.0, 1.0].
+    /// Unknown classifications report zero confidence; weak/small evidence is discounted.
+    fn confidence(&self) -> f64 {
+        if self.pipeline == Pipeline::Unknown {
+            return 0.0;
+        }
+        let via = self.via_ir_score.max(0) as f64;
+        let legacy = self.legacy_score.max(0) as f64;
+        let total = via + legacy;
+        if total <= 0.0 {
+            return 0.0;
+        }
+        let margin = (via - legacy).abs();
+        let volume_discount = total / (total + 2.0);
+        ((margin / total) * volume_discount).clamp(0.0, 1.0)
     }
 }
 
@@ -1678,13 +1836,25 @@ fn classify_pipeline(raw: &[u8]) -> PipelineClassification {
         legacy_score += legacy;
     }
 
-    let pipeline = if via_ir_score >= 2 && via_ir_score > legacy_score {
+    let has_strong_via = evidence.iter().any(|(tag, _)| {
+        matches!(
+            tag,
+            EvidenceTag::BinaryPivotDispatcher
+                | EvidenceTag::SharedCallvalueHelperJump
+                | EvidenceTag::McopyUsage
+                | EvidenceTag::Push32ShiftedSelector
+        )
+    });
+    let has_strong_legacy = evidence.iter().any(|(tag, _)| {
+        matches!(
+            tag,
+            EvidenceTag::LinearEqDispatcher | EvidenceTag::LegacyInlineCallvalueGuards
+        )
+    });
+
+    let pipeline = if via_ir_score >= 2 && via_ir_score > legacy_score && has_strong_via {
         Pipeline::ViaIr
-    } else if legacy_score >= 2 && legacy_score >= via_ir_score {
-        Pipeline::Legacy
-    } else if via_ir_score > 0 && via_ir_score > legacy_score {
-        Pipeline::ViaIr
-    } else if legacy_score > 0 && legacy_score >= via_ir_score {
+    } else if legacy_score >= 2 && legacy_score >= via_ir_score && has_strong_legacy {
         Pipeline::Legacy
     } else {
         Pipeline::Unknown
@@ -2551,4 +2721,590 @@ fn rich_bytecode_analysis_is_deterministic() {
     assert!(first_cancun.mcopy_count >= 1);
     assert!(first_keccak.is_empty());
     assert_eq!(first_pipeline.pipeline, Pipeline::ViaIr);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression hardening tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancun_tstore_and_mcopy_operand_order_is_exact() {
+    // TSTORE pops key (top) then value (second); distinct constants catch swapped operands.
+    let mut a = Assembler::new();
+    a.push_u64(0x11); // value (second)
+    a.push_u64(0x22); // key (top)
+    a.op(0x5d); // TSTORE(key=0x22, value=0x11)
+    a.op(0x33); // CALLER (value)
+    a.push_u64(0x33); // key (top)
+    a.op(0x5d); // TSTORE(key=0x33, value=caller)
+
+    // PUSH32 constant transient slot read.
+    let mut big_slot = [0u8; 32];
+    big_slot[0] = 0xaa;
+    big_slot[31] = 0x07;
+    a.push_word32(&big_slot);
+    a.op(0x5c); // TLOAD(PUSH32 <slot>)
+    a.op(0x50); // POP
+
+    // MCOPY pops destOffset (top), offset (second), size (third).
+    a.push_u64(0x10); // size
+    a.push_u64(0x20); // src
+    a.push_u64(0x40); // dest (top)
+    a.op(0x5e);
+    a.op(0x00);
+
+    let cancun = analyze_cancun(&a.finish());
+    assert_eq!(cancun.tload_count, 1);
+    assert_eq!(cancun.tstore_count, 2);
+
+    let key22 = cancun
+        .transient_slots
+        .iter()
+        .find(|s| s.slot == "0x22")
+        .expect("TSTORE key must be the top-of-stack operand");
+    assert_eq!(
+        key22.kind,
+        TransientSlotKind::Constant(Word::from_u64(0x22))
+    );
+    assert_eq!(key22.writes, 1);
+    assert_eq!(key22.reads, 0);
+    assert!(
+        cancun.transient_slots.iter().all(|s| s.slot != "0x11"),
+        "TSTORE value must never be recorded as a slot key"
+    );
+
+    let callback = cancun
+        .transient_slots
+        .iter()
+        .find(|s| s.slot == "0x33")
+        .expect("callback slot 0x33");
+    assert!(callback.roles.contains(&TransientRole::Callback));
+    assert_eq!(callback.writes, 1);
+
+    let big = cancun
+        .transient_slots
+        .iter()
+        .find(|s| s.kind == TransientSlotKind::Constant(Word(big_slot)))
+        .expect("PUSH32 constant slot");
+    assert_eq!(big.reads, 1);
+    assert!(big.slot.starts_with("0xaa"));
+
+    assert_eq!(cancun.mcopy_count, 1);
+    let copy = &cancun.mcopy_sites[0];
+    assert_eq!(copy.dst.constant, Some(0x40));
+    assert_eq!(copy.src.constant, Some(0x20));
+    assert_eq!(copy.len.constant, Some(0x10));
+}
+
+#[test]
+fn bare_and_short_reverts_after_mstore_are_not_custom_errors() {
+    // Scratch memory holds a valid Panic selector, but REVERT(0, 0) returns no data.
+    let mut a = Assembler::new();
+    a.push_u64(0x4e487b71);
+    a.push_u64(0xe0);
+    a.op(0x1b); // SHL(224, 0x4e487b71)
+    a.push_u64(0);
+    a.op(0x52); // MSTORE(0, panic selector)
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0xfd); // REVERT(0, 0)
+    let sites = analyze_reverts(&a.finish());
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].kind, RevertKind::Unknown);
+    assert_eq!(sites[0].selector, None);
+    assert_eq!(sites[0].payload_len, Some(0));
+    assert!(sites[0].params.is_empty());
+
+    // Same for a custom-error selector with payload size 3 (< 4-byte selector).
+    let mut a = Assembler::new();
+    a.push_raw(&0xdeadbeefu32.to_be_bytes());
+    a.push_u64(0xe0);
+    a.op(0x1b);
+    a.push_u64(0);
+    a.op(0x52);
+    a.push_u64(3);
+    a.push_u64(0);
+    a.op(0xfd);
+    let sites = analyze_reverts(&a.finish());
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].kind, RevertKind::Unknown);
+    assert_eq!(sites[0].selector, None);
+    assert_eq!(sites[0].payload_len, Some(3));
+    assert!(sites[0].params.is_empty());
+}
+
+#[test]
+fn all_solidity_panic_codes_decode_accurately() {
+    let cases = [
+        (0x00u64, "generic_compiler_panic"),
+        (0x01, "assert_failed"),
+        (0x11, "arithmetic_overflow"),
+        (0x12, "division_by_zero"),
+        (0x21, "enum_conversion_out_of_range"),
+        (0x22, "storage_byte_array_encoding"),
+        (0x31, "pop_empty_array"),
+        (0x32, "array_index_out_of_bounds"),
+        (0x41, "memory_allocation_overflow"),
+        (0x51, "zero_internal_function"),
+    ];
+    for (code, expected_name) in cases {
+        let sites = analyze_reverts(&panic_bytecode(code));
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            sites[0].kind,
+            RevertKind::Panic {
+                code,
+                name: expected_name,
+            }
+        );
+    }
+    assert_eq!(panic_name(0x99), "unknown_panic_code");
+}
+
+#[test]
+fn custom_error_offset28_selector_and_three_params_no_off_by_one() {
+    // `mstore(ptr - 28, sel)` with ptr = 0x1c places the right-aligned selector at 0x1c.
+    let mut a = Assembler::new();
+    a.push_raw(&0xdeadbeefu32.to_be_bytes()); // right-aligned selector value
+    a.push_u64(0); // ptr - 28
+    a.op(0x52); // MSTORE(0, selector)
+    a.push_u64(0x1111);
+    a.push_u64(0x20); // ptr + 4
+    a.op(0x52);
+    a.push_u64(0x2222);
+    a.push_u64(0x40); // ptr + 36
+    a.op(0x52);
+    a.push_u64(0x3333);
+    a.push_u64(0x60); // ptr + 68
+    a.op(0x52);
+    a.push_u64(0x64); // payload size = 4 + 3 * 32
+    a.push_u64(0x1c); // payload offset = ptr
+    a.op(0xfd);
+
+    let sites = analyze_reverts(&a.finish());
+    assert_eq!(sites.len(), 1);
+    let site = &sites[0];
+    assert_eq!(site.selector, Some([0xde, 0xad, 0xbe, 0xef]));
+    assert_eq!(site.selector_encoding, SelectorEncoding::Offset28);
+    assert_eq!(site.payload_offset, Some(0x1c));
+    assert_eq!(site.payload_len, Some(0x64));
+    assert_eq!(
+        site.kind,
+        RevertKind::CustomError {
+            selector: [0xde, 0xad, 0xbe, 0xef],
+            selector_encoding: SelectorEncoding::Offset28,
+        }
+    );
+    assert_eq!(
+        site.params,
+        vec![
+            ParameterWord::Constant(Word::from_u64(0x1111)),
+            ParameterWord::Constant(Word::from_u64(0x2222)),
+            ParameterWord::Constant(Word::from_u64(0x3333)),
+        ]
+    );
+}
+
+#[test]
+fn view_function_without_core_arithmetic_is_no_arithmetic() {
+    let mut a = Assembler::new();
+    a.push_u64(4);
+    a.op(0x36);
+    a.op(0x10);
+    a.jumpi("revert_block");
+    a.push_u64(0);
+    a.op(0x35);
+    a.push_u64(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_raw(&0x33333333u32.to_be_bytes());
+    a.op(0x14);
+    a.jumpi("body");
+    a.jump("revert_block");
+
+    a.jumpdest("body");
+    a.push_u64(0);
+    a.op(0x54); // SLOAD(0)
+    a.push_u64(0);
+    a.op(0x52); // MSTORE(0, value)
+    a.push_u64(0x20);
+    a.push_u64(0);
+    a.op(0xf3); // RETURN(0, 0x20)
+
+    a.jumpdest("revert_block");
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0xfd);
+
+    let report = analyze_arithmetic(&a.finish());
+    let func = report.function("0x33333333").expect("view selector");
+    assert_eq!(func.mode, ArithmeticMode::NoArithmetic);
+    assert!(func.sites.is_empty());
+    assert_ne!(func.mode, ArithmeticMode::Unchecked);
+}
+
+#[test]
+fn mixed_checked_and_unchecked_arithmetic_reports_mixed() {
+    let mut a = Assembler::new();
+    a.push_u64(4);
+    a.op(0x36);
+    a.op(0x10);
+    a.jumpi("revert_block");
+    a.push_u64(0);
+    a.op(0x35);
+    a.push_u64(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_raw(&0x66666666u32.to_be_bytes());
+    a.op(0x14);
+    a.jumpi("body");
+    a.jump("revert_block");
+
+    a.jumpdest("body");
+    a.push_u64(5);
+    a.push_u64(3);
+    a.op(0x01); // ADD (checked below)
+    a.op(0x80); // DUP1
+    a.push_u64(7);
+    a.op(0x10); // LT guard
+    a.jumpi("panic_0x11");
+
+    // Fallthrough block: unchecked SUB, no edge to a panic block.
+    a.push_u64(6);
+    a.push_u64(2);
+    a.op(0x03); // SUB (unchecked)
+    a.op(0x50);
+    a.op(0x00);
+
+    a.jumpdest("panic_0x11");
+    a.push_raw(&0x4e487b71u32.to_be_bytes());
+    a.push_u64(0xe0);
+    a.op(0x1b);
+    a.push_u64(0);
+    a.op(0x52);
+    a.push_u64(0x11);
+    a.push_u64(4);
+    a.op(0x52);
+    a.push_u64(0x24);
+    a.push_u64(0);
+    a.op(0xfd);
+
+    a.jumpdest("revert_block");
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0xfd);
+
+    let report = analyze_arithmetic(&a.finish());
+    let func = report.function("0x66666666").expect("mixed selector");
+    assert_eq!(func.mode, ArithmeticMode::Mixed);
+    assert_eq!(func.sites.len(), 2);
+    assert_eq!(func.sites.iter().filter(|s| s.guarded).count(), 1);
+    let opcodes: BTreeSet<&str> = func.sites.iter().map(|s| s.opcode).collect();
+    assert_eq!(opcodes, BTreeSet::from(["ADD", "SUB"]));
+    assert!(!func.panic_0x11_blocks.is_empty());
+}
+
+#[test]
+fn div_and_mod_guarded_by_panic_0x12_are_checked() {
+    let mut a = Assembler::new();
+    a.push_u64(4);
+    a.op(0x36);
+    a.op(0x10);
+    a.jumpi("revert_block");
+    a.push_u64(0);
+    a.op(0x35);
+    a.push_u64(0xe0);
+    a.op(0x1c);
+
+    a.op(0x80);
+    a.push_raw(&0x44444444u32.to_be_bytes());
+    a.op(0x14);
+    a.jumpi("div_func");
+    a.op(0x80);
+    a.push_raw(&0x55555555u32.to_be_bytes());
+    a.op(0x14);
+    a.jumpi("mod_func");
+    a.op(0x80);
+    a.push_raw(&0x66666666u32.to_be_bytes());
+    a.op(0x14);
+    a.jumpi("div_unchecked_func");
+    a.jump("revert_block");
+
+    a.jumpdest("div_func");
+    a.push_u64(100);
+    a.push_u64(2);
+    a.op(0x04); // DIV
+    a.push_u64(0);
+    a.op(0x10); // LT
+    a.jumpi("panic_0x12");
+    a.op(0x00);
+
+    a.jumpdest("mod_func");
+    a.push_u64(7);
+    a.push_u64(3);
+    a.op(0x06); // MOD
+    a.push_u64(0);
+    a.op(0x10);
+    a.jumpi("panic_0x12");
+    a.op(0x00);
+
+    a.jumpdest("div_unchecked_func");
+    a.push_u64(9);
+    a.push_u64(3);
+    a.op(0x04); // DIV without panic edge
+    a.op(0x50);
+    a.op(0x00);
+
+    a.jumpdest("panic_0x12");
+    a.push_raw(&0x4e487b71u32.to_be_bytes());
+    a.push_u64(0xe0);
+    a.op(0x1b);
+    a.push_u64(0);
+    a.op(0x52);
+    a.push_u64(0x12);
+    a.push_u64(4);
+    a.op(0x52);
+    a.push_u64(0x24);
+    a.push_u64(0);
+    a.op(0xfd);
+
+    a.jumpdest("revert_block");
+    a.push_u64(0);
+    a.push_u64(0);
+    a.op(0xfd);
+
+    let report = analyze_arithmetic(&a.finish());
+
+    let div_checked = report.function("0x44444444").expect("checked DIV");
+    assert_eq!(div_checked.mode, ArithmeticMode::Checked);
+    assert_eq!(div_checked.sites.len(), 1);
+    assert_eq!(div_checked.sites[0].opcode, "DIV");
+    assert!(div_checked.sites[0].guarded);
+    assert!(!div_checked.panic_0x12_blocks.is_empty());
+    assert!(div_checked.panic_0x11_blocks.is_empty());
+
+    let mod_checked = report.function("0x55555555").expect("checked MOD");
+    assert_eq!(mod_checked.mode, ArithmeticMode::Checked);
+    assert_eq!(mod_checked.sites.len(), 1);
+    assert_eq!(mod_checked.sites[0].opcode, "MOD");
+    assert!(mod_checked.sites[0].guarded);
+    assert!(!mod_checked.panic_0x12_blocks.is_empty());
+
+    let div_unchecked = report.function("0x66666666").expect("unchecked DIV");
+    assert_eq!(div_unchecked.mode, ArithmeticMode::Unchecked);
+    assert_eq!(div_unchecked.sites.len(), 1);
+    assert_eq!(div_unchecked.sites[0].opcode, "DIV");
+    assert!(!div_unchecked.sites[0].guarded);
+    assert!(div_unchecked.panic_0x12_blocks.is_empty());
+    assert!(div_unchecked.panic_0x11_blocks.is_empty());
+}
+
+#[test]
+fn dynamic_keccak_transient_slot_accounting_is_distinguished() {
+    let mut a = Assembler::new();
+    for currency in [0x1111u64, 0x2222u64] {
+        a.push_u64(currency);
+        a.push_u64(0);
+        a.op(0x52); // MSTORE(0, currency)
+        a.push_u64(3);
+        a.push_u64(0x20);
+        a.op(0x52); // MSTORE(0x20, slot 3)
+        a.push_u64(0x40);
+        a.push_u64(0);
+        a.op(0x20); // KECCAK256(0, 0x40)
+        a.op(0x80); // DUP1 -> keep slot key
+        a.op(0x5c); // TLOAD(dynamic_slot)
+        a.push_u64(5);
+        a.op(0x01); // ADD(tload(slot), 5)
+        a.op(0x90); // SWAP1 -> [value, slot]
+        a.op(0x5d); // TSTORE(dynamic_slot, add(tload(slot), 5))
+    }
+    a.op(0x00);
+
+    let cancun = analyze_cancun(&a.finish());
+    assert_eq!(cancun.tload_count, 2);
+    assert_eq!(cancun.tstore_count, 2);
+    assert_eq!(
+        cancun.transient_slots.len(),
+        2,
+        "keccak-derived slots with different memory contents must not be merged"
+    );
+    assert!(
+        cancun
+            .transient_slots
+            .iter()
+            .all(|s| matches!(s.kind, TransientSlotKind::DynamicKeccak))
+    );
+    assert!(
+        cancun
+            .transient_slots
+            .iter()
+            .all(|s| s.slot.contains("keccak256(") && s.reads == 1 && s.writes == 1)
+    );
+    assert!(
+        cancun
+            .transient_slots
+            .iter()
+            .all(|s| s.roles.contains(&TransientRole::Accounting))
+    );
+    assert!(
+        cancun
+            .transient_slots
+            .iter()
+            .any(|s| s.slot.contains("0x1111"))
+    );
+    assert!(
+        cancun
+            .transient_slots
+            .iter()
+            .any(|s| s.slot.contains("0x2222"))
+    );
+}
+
+#[test]
+fn cancun_data_section_and_cbor_trailer_are_not_misparsed() {
+    let mut a = Assembler::new();
+    let cancun_in_push4 = [0x5c, 0x5d, 0x5e, 0x49];
+    a.push_raw(&cancun_in_push4);
+    a.op(0x50); // POP
+    a.op(0x00); // STOP
+    let mut raw = a.finish();
+    // Unreachable data section after STOP containing all Cancun opcode bytes (with JUMPDEST).
+    raw.extend_from_slice(&[0x5b, 0x5c, 0x5d, 0x5e, 0x49, 0x4a]);
+    // Valid Solidity CBOR auxdata map with a byte string containing Cancun opcode bytes.
+    let cbor: Vec<u8> = vec![
+        0xa2, // map(2)
+        0x64, b's', b'o', b'l', b'c', // "solc"
+        0x43, 0x00, 0x08, 0x14, // [0, 8, 20]
+        0x61, b'x', // "x"
+        0x45, 0x5c, 0x5d, 0x5e, 0x49, 0x4a, // bytes with Cancun opcodes
+    ];
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+    let (_, meta) = strip_metadata(&raw);
+    assert!(
+        meta.is_some(),
+        "test trailer must be a valid parseable CBOR map"
+    );
+
+    let cancun = analyze_cancun(&raw);
+    assert!(!cancun.is_cancun);
+    assert!(cancun.features.is_empty());
+    assert_eq!(cancun.tload_count, 0);
+    assert_eq!(cancun.tstore_count, 0);
+    assert_eq!(cancun.mcopy_count, 0);
+    assert_eq!(cancun.blobhash_count, 0);
+    assert_eq!(cancun.blobbasefee_count, 0);
+    assert!(cancun.transient_slots.is_empty());
+    assert!(cancun.mcopy_sites.is_empty());
+    assert!(cancun.blob_hash_sites.is_empty());
+}
+
+#[test]
+fn pipeline_confidence_is_bounded_and_tiny_contracts_are_not_via_ir() {
+    let tiny_cases = [
+        Vec::new(),
+        vec![0x00],
+        vec![0x5f, 0x5f, 0xfd],
+        vec![0x60, 0x01, 0x50, 0x00],
+    ];
+    for raw in &tiny_cases {
+        let result = classify_pipeline(raw);
+        assert_eq!(result.pipeline, Pipeline::Unknown);
+        assert_eq!(result.confidence(), 0.0);
+        assert!((0.0..=1.0).contains(&result.confidence()));
+    }
+
+    // Weak-only evidence (SHL224 selector + scratch-space revert) must not trigger ViaIr.
+    let tiny_custom_error = custom_error_shl_two_params(0xdeadbeef, 1, 2);
+    let result = classify_pipeline(&tiny_custom_error);
+    assert!(result.via_ir_score > 0);
+    assert!(!result.has_tag(EvidenceTag::BinaryPivotDispatcher));
+    assert_eq!(result.pipeline, Pipeline::Unknown);
+    assert_eq!(result.confidence(), 0.0);
+
+    for raw in [via_ir_pipeline_bytecode(), legacy_pipeline_bytecode()] {
+        let result = classify_pipeline(&raw);
+        let confidence = result.confidence();
+        assert!((0.0..=1.0).contains(&confidence));
+        assert!(confidence > 0.0 && confidence <= 1.0);
+        assert_eq!(confidence, classify_pipeline(&raw).confidence());
+    }
+}
+
+#[test]
+fn adversarial_24kib_contract_with_max_sizes_stays_bounded_and_deterministic() {
+    let mut raw = vec![0x33u8]; // CALLER -> symbolic expression root
+    let max_word = [0xffu8; 32];
+    let tail_len = 33 + 1 + 1 + 1 + 33 + 1 + 1; // 71 bytes
+    // Exponential DUP1/ADD expression growth, bounded by expression truncation.
+    while raw.len() + 2 + tail_len <= 24 * 1024 {
+        raw.push(0x80); // DUP1
+        raw.push(0x01); // ADD
+    }
+    while raw.len() + tail_len < 24 * 1024 {
+        let remaining = 24 * 1024 - tail_len - raw.len();
+        if remaining >= 2 {
+            raw.push(0x5f); // PUSH0
+            raw.push(0x50); // POP
+        } else {
+            raw.push(0x5f);
+        }
+    }
+    // MCOPY(dest=0, src=0, size=u256::MAX)
+    raw.push(0x7f);
+    raw.extend_from_slice(&max_word);
+    raw.push(0x5f);
+    raw.push(0x5f);
+    raw.push(0x5e);
+    // REVERT(offset=0, size=u256::MAX)
+    raw.push(0x7f);
+    raw.extend_from_slice(&max_word);
+    raw.push(0x5f);
+    raw.push(0xfd);
+    assert_eq!(raw.len(), 24 * 1024);
+
+    let start = std::time::Instant::now();
+    let reverts = analyze_reverts(&raw);
+    let arith = analyze_arithmetic(&raw);
+    let keccak = analyze_keccak_patterns(&raw);
+    let cancun = analyze_cancun(&raw);
+    let pipeline = classify_pipeline(&raw);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+    assert_eq!(reverts.len(), 1);
+    assert_eq!(reverts[0].kind, RevertKind::Unknown);
+    assert!(keccak.is_empty());
+    assert_eq!(cancun.mcopy_count, 1);
+    assert_eq!(cancun.mcopy_sites[0].len.constant, None);
+    assert!(arith.functions.is_empty());
+    assert!((0.0..=1.0).contains(&pipeline.confidence()));
+
+    // Deterministic across repeated runs.
+    assert_eq!(reverts, analyze_reverts(&raw));
+    assert_eq!(arith, analyze_arithmetic(&raw));
+    assert_eq!(keccak, analyze_keccak_patterns(&raw));
+    assert_eq!(cancun, analyze_cancun(&raw));
+    assert_eq!(pipeline, classify_pipeline(&raw));
+
+    // Extreme u64 memory offset must not overflow internal offset arithmetic.
+    let mut a = Assembler::new();
+    a.push_u64(0x4e487b71);
+    a.push_u64(0xe0);
+    a.op(0x1b);
+    a.push_u64(u64::MAX);
+    a.op(0x52); // MSTORE(u64::MAX, panic selector)
+    a.push_u64(0x24);
+    a.push_u64(u64::MAX);
+    a.op(0xfd);
+    let extreme = analyze_reverts(&a.finish());
+    assert_eq!(extreme.len(), 1);
+    assert_eq!(extreme[0].payload_offset, Some(u64::MAX));
+    assert_eq!(
+        extreme[0].kind,
+        RevertKind::Panic {
+            code: 0,
+            name: "generic_compiler_panic",
+        }
+    );
 }
