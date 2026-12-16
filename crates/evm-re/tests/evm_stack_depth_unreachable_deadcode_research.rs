@@ -389,6 +389,15 @@ fn analyze_stack_hazards(raw_bytecode: &[u8]) -> StackHazardReport {
             continue;
         };
 
+        // A block whose maximum possible entry depth is below its minimum required
+        // depth aborts on every path. Do not propagate its outgoing edges: successors
+        // are dynamically unreachable and must not be blamed for downstream errors.
+        // Because `in_max` only grows during the fixpoint, a block that becomes
+        // non-aborting on a later update is requeued and its edges are propagated then.
+        if in_max < flow.min_required_entry {
+            continue;
+        }
+
         let out_min = clamp_depth(in_min as i64 + flow.net_delta);
         let out_max = clamp_depth(in_max as i64 + flow.net_delta);
 
@@ -1566,4 +1575,545 @@ fn adversarial_24kib_latency_under_one_second() {
     assert_eq!(report.block_count, 3072);
     assert!(!report.findings.is_empty());
     assert!(!json.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Red-team audit regressions: opcode table, loop cycles, underflow isolation,
+// malformed metadata, and adversarial CBOR/bytecode boundaries.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn opcode_effects_multi_pop_families_verified() {
+    // ADDMOD / MULMOD: 3 pops, 1 push (net -2).
+    for byte in [0x08u8, 0x09] {
+        let effect = stack_effect(byte);
+        assert_eq!(effect, StackEffect::new(3, 3, 1));
+        assert_eq!(effect.net_delta(), -2);
+    }
+
+    // EXTCODECOPY: 4 pops, 0 pushes (net -4).
+    let extcodecopy = stack_effect(0x3c);
+    assert_eq!(extcodecopy, StackEffect::new(4, 4, 0));
+    assert_eq!(extcodecopy.net_delta(), -4);
+
+    // 3-pop copy/environment opcodes: 3 pops, 0 pushes (net -3).
+    for byte in [0x37u8, 0x39, 0x3e, 0x5e] {
+        let effect = stack_effect(byte);
+        assert_eq!(effect, StackEffect::new(3, 3, 0));
+        assert_eq!(effect.net_delta(), -3);
+    }
+
+    // CALL/CALLCODE: 7 pops, 1 push (net -6); DELEGATECALL/STATICCALL: 6 pops, 1 push (net -5).
+    for byte in [0xf1u8, 0xf2] {
+        let effect = stack_effect(byte);
+        assert_eq!(effect, StackEffect::new(7, 7, 1));
+        assert_eq!(effect.net_delta(), -6);
+    }
+    for byte in [0xf4u8, 0xfa] {
+        let effect = stack_effect(byte);
+        assert_eq!(effect, StackEffect::new(6, 6, 1));
+        assert_eq!(effect.net_delta(), -5);
+    }
+
+    // CREATE: 3 pops, 1 push (net -2); CREATE2: 4 pops, 1 push (net -3).
+    assert_eq!(stack_effect(0xf0), StackEffect::new(3, 3, 1));
+    assert_eq!(stack_effect(0xf0).net_delta(), -2);
+    assert_eq!(stack_effect(0xf5), StackEffect::new(4, 4, 1));
+    assert_eq!(stack_effect(0xf5).net_delta(), -3);
+
+    // RETURN/REVERT: 2 pops, 0 pushes; SELFDESTRUCT: 1 pop, 0 pushes.
+    for byte in [0xf3u8, 0xfd] {
+        let effect = stack_effect(byte);
+        assert_eq!(effect, StackEffect::new(2, 2, 0));
+        assert_eq!(effect.net_delta(), -2);
+    }
+    let selfdestruct = stack_effect(0xff);
+    assert_eq!(selfdestruct, StackEffect::new(1, 1, 0));
+    assert_eq!(selfdestruct.net_delta(), -1);
+
+    // LOG4 specifically: 6 pops, 0 pushes (net -6).
+    let log4 = stack_effect(0xa4);
+    assert_eq!(log4, StackEffect::new(6, 6, 0));
+    assert_eq!(log4.net_delta(), -6);
+}
+
+#[test]
+fn opcode_underflow_boundaries_for_multi_pop_ops() {
+    let push = |n: usize, buf: &mut Vec<u8>| {
+        for _ in 0..n {
+            buf.extend_from_slice(&[0x60, 0x01]); // PUSH1 1
+        }
+    };
+
+    for (opcode, required) in [
+        (0x08u8, 3usize), // ADDMOD
+        (0x09, 3),        // MULMOD
+        (0x3c, 4),        // EXTCODECOPY
+        (0x37, 3),        // CALLDATACOPY
+        (0x39, 3),        // CODECOPY
+        (0x3e, 3),        // RETURNDATACOPY
+        (0x5e, 3),        // MCOPY
+        (0xf1, 7),        // CALL
+        (0xf2, 7),        // CALLCODE
+        (0xf4, 6),        // DELEGATECALL
+        (0xfa, 6),        // STATICCALL
+        (0xf0, 3),        // CREATE
+        (0xf5, 4),        // CREATE2
+        (0xa4, 6),        // LOG4
+        (0xf3, 2),        // RETURN
+        (0xfd, 2),        // REVERT
+        (0xff, 1),        // SELFDESTRUCT
+    ] {
+        // One item short: must be flagged with exact required/observed depths.
+        let mut under = Vec::new();
+        push(required - 1, &mut under);
+        let op_pc = under.len();
+        under.push(opcode);
+        let report = analyze_stack_hazards(&under);
+        let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+        assert_eq!(
+            findings.len(),
+            1,
+            "opcode 0x{opcode:02x} expected one underflow, got {:?}",
+            report.findings
+        );
+        assert_eq!(findings[0].pc, op_pc);
+        assert_eq!(findings[0].required_depth, Some(required));
+        assert_eq!(findings[0].max_depth, Some(required - 1));
+
+        // Exactly enough items: must not underflow.
+        let mut exact = Vec::new();
+        push(required, &mut exact);
+        exact.push(opcode);
+        let report = analyze_stack_hazards(&exact);
+        assert!(
+            report
+                .findings_for(HazardKind::GuaranteedStackUnderflow)
+                .is_empty(),
+            "opcode 0x{opcode:02x} exact boundary unexpectedly underflowed: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn two_block_positive_delta_loop_leak_detected() {
+    // header: net -1 (POP), body: net +2 (two PUSH1s), cycle total +1.
+    let mut asm = Asm::new();
+    asm.push1(1);
+    asm.push1(2);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    asm.label("header");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x50); // POP
+    asm.push2_label("body");
+    asm.op(0x56); // JUMP
+    asm.label("body");
+    asm.op(0x5b); // JUMPDEST
+    asm.push1(1);
+    asm.push1(2);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    let findings = report.findings_for(HazardKind::LoopStackGrowthLeakOverflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    let finding = findings[0];
+    assert_eq!(finding.cycle_net_delta, Some(1));
+    let mut expected = vec![asm.labels["header"], asm.labels["body"]];
+    expected.sort_unstable();
+    assert_eq!(finding.cycle_blocks, expected);
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["header"])
+            .unwrap()
+            .net_delta,
+        -1
+    );
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["body"])
+            .unwrap()
+            .net_delta,
+        2
+    );
+}
+
+#[test]
+fn balanced_two_block_loop_is_not_flagged() {
+    // header: net -1 (POP), body: net +1 (PUSH1), cycle total 0.
+    let mut asm = Asm::new();
+    asm.push1(1);
+    asm.push1(2);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    asm.label("header");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x50); // POP
+    asm.push2_label("body");
+    asm.op(0x56); // JUMP
+    asm.label("body");
+    asm.op(0x5b); // JUMPDEST
+    asm.push1(1);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    assert!(
+        report.findings.is_empty(),
+        "balanced 2-block loop must not flag: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["header"])
+            .unwrap()
+            .net_delta,
+        -1
+    );
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["body"])
+            .unwrap()
+            .net_delta,
+        1
+    );
+}
+
+#[test]
+fn negative_delta_two_block_loop_is_not_flagged_as_growth() {
+    // header: net -1 (POP), body: net 0 (jump back), cycle total -1.
+    let mut asm = Asm::new();
+    asm.push1(1);
+    asm.push1(2);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    asm.label("header");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x50); // POP
+    asm.push2_label("body");
+    asm.op(0x56); // JUMP
+    asm.label("body");
+    asm.op(0x5b); // JUMPDEST
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    assert!(
+        report
+            .findings_for(HazardKind::LoopStackGrowthLeakOverflow)
+            .is_empty(),
+        "draining loop must not be flagged as growth: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings_for(HazardKind::GuaranteedStackUnderflow)
+            .is_empty(),
+        "draining loop starts deep enough: {:?}",
+        report.findings
+    );
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["header"])
+            .unwrap()
+            .net_delta,
+        -1
+    );
+    assert_eq!(
+        report
+            .blocks
+            .iter()
+            .find(|b| b.start_pc == asm.labels["body"])
+            .unwrap()
+            .net_delta,
+        0
+    );
+}
+
+#[test]
+fn for_loop_jumpi_exit_at_header_same_height_is_balanced() {
+    // Preheader enters header at depth 1; header JUMPI preserves depth 1 on
+    // both exit fallthrough and loop fallthrough; body returns at depth 1.
+    let mut asm = Asm::new();
+    asm.push1(0);
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    asm.label("header");
+    asm.op(0x5b); // JUMPDEST
+    asm.push1(1);
+    asm.push2_label("exit");
+    asm.op(0x57); // JUMPI (net 0, depth unchanged)
+    asm.label("body");
+    asm.op(0x5b); // JUMPDEST
+    asm.push2_label("header");
+    asm.op(0x56); // JUMP
+    asm.label("exit");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x00); // STOP
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    assert!(
+        report.findings.is_empty(),
+        "for-loop header JUMPI with equal entry/backedge depth must be balanced: {:?}",
+        report.findings
+    );
+    let header = report
+        .blocks
+        .iter()
+        .find(|b| b.start_pc == asm.labels["header"])
+        .expect("header block");
+    assert_eq!(header.min_in, Some(1));
+    assert_eq!(header.max_in, Some(1));
+    assert_eq!(header.out_min, Some(1));
+    assert_eq!(header.out_max, Some(1));
+}
+
+#[test]
+fn mid_block_underflow_with_positive_block_net_delta_detected() {
+    // PUSH1 1; ADD (underflows!); PUSH1 2  => block net_delta = +1.
+    let code = [0x60, 0x01, 0x01, 0x60, 0x02];
+    let report = analyze_stack_hazards(&code);
+    let block = report.blocks.first().expect("entry block");
+    assert_eq!(block.net_delta, 1);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].pc, 2);
+    assert_eq!(findings[0].opcode.as_deref(), Some("ADD"));
+    assert_eq!(findings[0].required_depth, Some(2));
+    assert_eq!(findings[0].max_depth, Some(1));
+}
+
+#[test]
+fn swap16_and_dup16_exact_depth_boundaries() {
+    let pushes = |n: usize| -> Vec<u8> {
+        let mut code = Vec::new();
+        for _ in 0..n {
+            code.extend_from_slice(&[0x60, 0x01]);
+        }
+        code
+    };
+
+    // SWAP16 requires 17 items; 16 items must underflow.
+    let mut swap_under = pushes(16);
+    let swap_pc = swap_under.len();
+    swap_under.push(0x9f); // SWAP16
+    let report = analyze_stack_hazards(&swap_under);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].pc, swap_pc);
+    assert_eq!(findings[0].opcode.as_deref(), Some("SWAP16"));
+    assert_eq!(findings[0].required_depth, Some(17));
+    assert_eq!(findings[0].max_depth, Some(16));
+
+    // SWAP16 on 17 items succeeds.
+    let mut swap_ok = pushes(17);
+    swap_ok.push(0x9f);
+    swap_ok.push(0x00);
+    let report = analyze_stack_hazards(&swap_ok);
+    assert!(
+        report.findings.is_empty(),
+        "SWAP16 on 17 items must succeed: {:?}",
+        report.findings
+    );
+
+    // DUP16 requires 16 items; 15 items must underflow, 16 succeeds.
+    let mut dup_under = pushes(15);
+    let dup_pc = dup_under.len();
+    dup_under.push(0x8f); // DUP16
+    let report = analyze_stack_hazards(&dup_under);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].pc, dup_pc);
+    assert_eq!(findings[0].opcode.as_deref(), Some("DUP16"));
+    assert_eq!(findings[0].required_depth, Some(16));
+    assert_eq!(findings[0].max_depth, Some(15));
+
+    let mut dup_ok = pushes(16);
+    dup_ok.push(0x8f);
+    dup_ok.push(0x00);
+    let report = analyze_stack_hazards(&dup_ok);
+    assert!(
+        report.findings.is_empty(),
+        "DUP16 on 16 items must succeed: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unreachable_stop_then_add_is_not_guaranteed_underflow() {
+    let code = [0x00, 0x01]; // STOP; ADD (ADD is unreachable)
+    let report = analyze_stack_hazards(&code);
+    assert!(
+        report
+            .findings_for(HazardKind::GuaranteedStackUnderflow)
+            .is_empty(),
+        "unreachable ADD must not be reported: {:?}",
+        report.findings
+    );
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    assert_eq!(report.reachable_block_count, 1);
+    assert_eq!(report.block_count, 2);
+}
+
+#[test]
+fn revert_underflow_missing_second_pop_detected() {
+    let code = [0x60, 0x00, 0xfd]; // PUSH1 0; REVERT (missing second pop)
+    let report = analyze_stack_hazards(&code);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    let finding = findings[0];
+    assert_eq!(finding.pc, 2);
+    assert_eq!(finding.opcode.as_deref(), Some("REVERT"));
+    assert_eq!(finding.required_depth, Some(2));
+    assert_eq!(finding.max_depth, Some(1));
+
+    // RETURN has the same 2-pop requirement.
+    let code = [0x60, 0x00, 0xf3]; // PUSH1 0; RETURN
+    let report = analyze_stack_hazards(&code);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].opcode.as_deref(), Some("RETURN"));
+    assert_eq!(findings[0].required_depth, Some(2));
+}
+
+#[test]
+fn malformed_ffff_cbor_trailer_does_not_hide_dead_code() {
+    let mut code = vec![0x00]; // STOP (reachable)
+    code.extend_from_slice(&[0x5b; 20]); // unreachable JUMPDESTs
+    code.extend_from_slice(&[0xff, 0xff]); // malformed CBOR length 0xffff
+    let report = analyze_stack_hazards(&code);
+    assert_eq!(report.code_len, code.len());
+    assert_eq!(report.metadata_offset, None);
+    assert_eq!(report.metadata_tail_len, 0);
+    assert_eq!(report.non_metadata_bytes, code.len());
+    let findings = report.findings_for(HazardKind::ExcessiveUnreachableDeadCode);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].unreachable_bytes, Some(code.len() - 1));
+    assert_eq!(findings[0].non_metadata_bytes, Some(code.len()));
+}
+
+#[test]
+fn valid_solidity_cbor_above_40_percent_of_tiny_contract_not_dead_code() {
+    let mut code = vec![0x00]; // STOP
+    let metadata = solc_metadata_tail();
+    code.extend_from_slice(&metadata);
+
+    let report = analyze_stack_hazards(&code);
+    assert_eq!(report.metadata_offset, Some(1));
+    assert_eq!(report.metadata_tail_len, metadata.len());
+    assert_eq!(report.non_metadata_bytes, 1);
+    assert_eq!(report.unreachable_bytes, 0);
+    assert!(
+        metadata.len() * 100 > code.len() * 40,
+        "fixture must exercise metadata > 40% of total bytes"
+    );
+    assert!(
+        report
+            .findings_for(HazardKind::ExcessiveUnreachableDeadCode)
+            .is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn empty_and_truncated_push32_do_not_panic() {
+    for code in [
+        vec![],
+        vec![0x7f],             // truncated PUSH32 with zero immediate bytes
+        vec![0x7f, 0x00, 0x01], // truncated PUSH32 with two immediate bytes
+        vec![0x60],             // truncated PUSH1
+        vec![0x7f; 10],         // multiple truncated PUSH32 starts
+    ] {
+        let report = analyze_stack_hazards(&code);
+        assert_eq!(report.code_len, code.len());
+        assert_eq!(report.non_metadata_bytes, code.len());
+        assert!(!report.fixpoint_truncated);
+    }
+}
+
+#[test]
+fn non_fundamental_positive_cycle_found_by_bellman_ford_fallback() {
+    // Graph: A->B, B->C, B->D, C->A, D->C. Weights: A=0, B=0, C=0, D=+1.
+    // DFS tree order A->B->C gives fundamental cycle A-B-C-A with delta 0;
+    // only the non-fundamental cycle A-B-D-C-A has positive delta +1.
+    let mut asm = Asm::new();
+    asm.label("a");
+    asm.op(0x5b); // JUMPDEST
+    asm.push2_label("b");
+    asm.op(0x56); // JUMP (A net 0)
+    asm.label("c");
+    asm.op(0x5b); // JUMPDEST
+    asm.push2_label("a");
+    asm.op(0x56); // JUMP (C net 0)
+    asm.label("b");
+    asm.op(0x5b); // JUMPDEST
+    asm.push1(1);
+    asm.push2_label("c");
+    asm.op(0x57); // JUMPI to C, fallthrough to D (B net 0)
+    asm.label("d");
+    asm.op(0x5b); // JUMPDEST
+    asm.push1(1);
+    asm.push2_label("c");
+    asm.op(0x56); // JUMP (D net +1)
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    let findings = report.findings_for(HazardKind::LoopStackGrowthLeakOverflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].cycle_net_delta, Some(1));
+    let mut expected = vec![
+        asm.labels["a"],
+        asm.labels["b"],
+        asm.labels["c"],
+        asm.labels["d"],
+    ];
+    expected.sort_unstable();
+    assert_eq!(findings[0].cycle_blocks, expected);
+}
+
+#[test]
+fn guaranteed_underflow_aborts_successor_isolation() {
+    // ADD at entry aborts on every path; the statically-jumped successor is
+    // dynamically unreachable and its own ADD must not also be reported.
+    let mut asm = Asm::new();
+    asm.op(0x01); // ADD (guaranteed underflow at entry depth 0)
+    asm.push2_label("after_abort");
+    asm.op(0x56); // JUMP
+    asm.label("after_abort");
+    asm.op(0x5b); // JUMPDEST
+    asm.op(0x01); // ADD (dynamically unreachable)
+    let code = asm.finish();
+
+    let report = analyze_stack_hazards(&code);
+    let findings = report.findings_for(HazardKind::GuaranteedStackUnderflow);
+    assert_eq!(findings.len(), 1, "findings: {:?}", report.findings);
+    assert_eq!(findings[0].pc, 0);
+    assert_eq!(findings[0].opcode.as_deref(), Some("ADD"));
+    let after = report
+        .blocks
+        .iter()
+        .find(|b| b.start_pc == asm.labels["after_abort"])
+        .expect("successor block report");
+    assert!(!after.reachable);
 }
