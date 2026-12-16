@@ -411,23 +411,8 @@ fn expr_contains_origin(expr: &Expr) -> bool {
     expr_contains(expr, &|e| matches!(e, Expr::Origin))
 }
 
-fn expr_is_zero(expr: &Expr) -> Option<bool> {
-    match expr {
-        Expr::Const(v) => Some(*v == 0),
-        _ => None,
-    }
-}
-
-fn is_zero_store_value(expr: &Expr) -> bool {
-    expr_is_zero(expr) == Some(true)
-}
-
-fn is_nonzero_store_value(expr: &Expr) -> bool {
-    match expr {
-        Expr::Const(v) => *v != 0,
-        Expr::BigConst(v) => v.iter().any(|&b| b != 0),
-        _ => false,
-    }
+fn is_literal_const(expr: &Expr) -> bool {
+    matches!(expr, Expr::Const(_) | Expr::BigConst(_))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -450,6 +435,7 @@ struct Event {
     value: Option<Expr>,
     offset: Option<Expr>,
     magic: Option<u32>,
+    call_opcode: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -601,6 +587,7 @@ fn lift_block(
                     value: None,
                     offset: Some(off),
                     magic: None,
+                    call_opcode: None,
                 });
                 stack.push(expr);
             }
@@ -664,6 +651,7 @@ fn lift_block(
                     value: None,
                     offset: None,
                     magic: None,
+                    call_opcode: None,
                 });
                 stack.push(Expr::Sload(Box::new(slot)));
             }
@@ -679,6 +667,7 @@ fn lift_block(
                     value: Some(value),
                     offset: None,
                     magic: None,
+                    call_opcode: None,
                 });
             }
             0x5c => {
@@ -692,6 +681,7 @@ fn lift_block(
                     value: None,
                     offset: None,
                     magic: None,
+                    call_opcode: None,
                 });
                 stack.push(Expr::Tload(Box::new(slot)));
             }
@@ -707,6 +697,7 @@ fn lift_block(
                     value: Some(value),
                     offset: None,
                     magic: None,
+                    call_opcode: None,
                 });
             }
             0x56 => {
@@ -734,6 +725,7 @@ fn lift_block(
                     value: None,
                     offset: None,
                     magic,
+                    call_opcode: Some(b),
                 });
                 let inputs = insn.opcode.inputs as usize;
                 for _ in 0..inputs {
@@ -984,18 +976,6 @@ fn unwrap_iszero(expr: &Expr) -> (&Expr, bool) {
     (cur, negated)
 }
 
-fn eq_operands(expr: &Expr) -> Option<(&Expr, &Expr, bool)> {
-    let (inner, negated) = unwrap_iszero(expr);
-    match inner {
-        Expr::BinOp {
-            op: BinOpKind::Eq,
-            lhs,
-            rhs,
-        } => Some((lhs.as_ref(), rhs.as_ref(), !negated)),
-        _ => None,
-    }
-}
-
 fn length_source_of(expr: &Expr) -> Option<Expr> {
     let Expr::CalldataLoad(off) = expr else {
         return None;
@@ -1032,12 +1012,31 @@ fn condition_true_when_equal(
     cond: &Expr,
     match_pair: &impl Fn(&Expr, &Expr) -> bool,
 ) -> Option<bool> {
-    let (a, b, true_when_equal) = eq_operands(cond)?;
-    if match_pair(a, b) || match_pair(b, a) {
-        Some(true_when_equal)
-    } else {
-        None
-    }
+    let (inner, negated) = unwrap_iszero(cond);
+    let base_true_when_equal = match inner {
+        Expr::BinOp {
+            op: BinOpKind::Eq,
+            lhs,
+            rhs,
+        } => {
+            if !(match_pair(lhs, rhs) || match_pair(rhs, lhs)) {
+                return None;
+            }
+            true
+        }
+        Expr::BinOp {
+            op: BinOpKind::Sub | BinOpKind::Xor,
+            lhs,
+            rhs,
+        } => {
+            if !(match_pair(lhs, rhs) || match_pair(rhs, lhs)) {
+                return None;
+            }
+            false
+        }
+        _ => return None,
+    };
+    Some(base_true_when_equal != negated)
 }
 
 fn eval_auth_value(expr: &Expr, authorized: bool) -> Option<u64> {
@@ -1123,23 +1122,21 @@ fn eval_lock_value(expr: &Expr, lock_slot: &Expr, read_value: u64) -> Option<u64
             op: UnOpKind::Not,
             arg,
         } => Some(!eval_lock_value(arg, lock_slot, read_value)?),
-        Expr::BinOp {
-            op: BinOpKind::Eq,
-            lhs,
-            rhs,
-        } => {
+        Expr::BinOp { op, lhs, rhs } => {
             let a = eval_lock_value(lhs, lock_slot, read_value)?;
             let b = eval_lock_value(rhs, lock_slot, read_value)?;
-            Some(u64::from(a == b))
+            match op {
+                BinOpKind::Eq => Some(u64::from(a == b)),
+                BinOpKind::And => Some(a & b),
+                BinOpKind::Or => Some(a | b),
+                BinOpKind::Xor => Some(a ^ b),
+                BinOpKind::Lt => Some(u64::from(a < b)),
+                BinOpKind::Gt => Some(u64::from(a > b)),
+                BinOpKind::Add => Some(a.wrapping_add(b)),
+                BinOpKind::Sub => Some(a.wrapping_sub(b)),
+                _ => None,
+            }
         }
-        Expr::BinOp {
-            op: BinOpKind::And,
-            lhs,
-            rhs,
-        } => Some(
-            eval_lock_value(lhs, lock_slot, read_value)?
-                & eval_lock_value(rhs, lock_slot, read_value)?,
-        ),
         _ => None,
     }
 }
@@ -1151,13 +1148,23 @@ fn eval_lock_value(expr: &Expr, lock_slot: &Expr, read_value: u64) -> Option<u64
 #[derive(Debug, Clone)]
 struct LockSlot {
     slot: Expr,
+    transient: bool,
     guard_block: usize,
     acquisition: Event,
-    release: Option<Event>,
+    release: Event,
+    unlocked_value: u64,
+    locked_value: u64,
 }
 
 fn slot_const_eq(a: &Expr, b: &Expr) -> bool {
     a == b
+}
+
+fn lock_literal_value(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Const(v) => Some(*v),
+        _ => None,
+    }
 }
 
 fn discover_locks(f: &FunctionView, events: &[&Event]) -> Vec<LockSlot> {
@@ -1191,27 +1198,22 @@ fn discover_locks(f: &FunctionView, events: &[&Event]) -> Vec<LockSlot> {
                 })
                 .map(|e| (*e).clone())
                 .collect();
-            let acquire = stores
-                .iter()
-                .find(|e| e.value.as_ref().is_some_and(is_nonzero_store_value))
-                .cloned();
-            let Some(acquisition) = acquire else {
+            let mut values: BTreeSet<u64> = BTreeSet::new();
+            for store in &stores {
+                if let Some(v) = store.value.as_ref().and_then(lock_literal_value) {
+                    values.insert(v);
+                }
+            }
+            // A balanced lock has distinct locked and unlocked sentinel values.
+            if values.len() < 2 {
                 continue;
-            };
-            let release = stores
-                .iter()
-                .find(|e| {
-                    e.insn_idx > acquisition.insn_idx
-                        && e.value.as_ref().is_some_and(is_zero_store_value)
-                })
-                .cloned();
+            }
+            let values: Vec<u64> = values.into_iter().collect();
 
-            // Find a guard block that reads `slot` and branches around revert.
-            let mut found_guard = None;
-            for (&pc, block) in &f.blocks {
-                let cond = match &block.jumpi_cond {
-                    Some(c) => c,
-                    None => continue,
+            let mut found = None;
+            for block in f.blocks.values() {
+                let Some(cond) = &block.jumpi_cond else {
+                    continue;
                 };
                 let has_read = block.events.iter().any(|e| {
                     e.kind == load_kind && e.slot.as_ref().is_some_and(|s| slot_const_eq(s, &slot))
@@ -1219,48 +1221,65 @@ fn discover_locks(f: &FunctionView, events: &[&Event]) -> Vec<LockSlot> {
                 if !has_read {
                     continue;
                 }
-                let unlocked = match eval_lock_value(cond, &slot, 0) {
-                    Some(v) => v != 0,
-                    None => continue,
-                };
-                let locked = match eval_lock_value(cond, &slot, 1) {
-                    Some(v) => v != 0,
-                    None => continue,
-                };
-                if unlocked == locked {
-                    continue;
-                }
-                let Some((true_pc, false_pc)) = f.branch_targets(pc) else {
+                let Some((true_pc, false_pc)) = f.branch_targets(block.pc) else {
                     continue;
                 };
-                let unlocked_pc = if unlocked { true_pc } else { false_pc };
-                let locked_pc = if unlocked { false_pc } else { true_pc };
-                // Locked path must not reach the acquisition; unlocked path must be able to.
-                let acq_targets: BTreeSet<usize> = [acquisition.block_pc].into_iter().collect();
-                if f.can_reach_any(locked_pc, &acq_targets)
-                    && !f.can_reach_any(unlocked_pc, &acq_targets)
-                {
-                    continue;
+                'values: for &unlocked_value in &values {
+                    let Some(unlocked_raw) = eval_lock_value(cond, &slot, unlocked_value) else {
+                        continue;
+                    };
+                    let unlocked_truth = unlocked_raw != 0;
+                    let unlocked_pc = if unlocked_truth { true_pc } else { false_pc };
+                    for &locked_value in &values {
+                        if locked_value == unlocked_value {
+                            continue;
+                        }
+                        let Some(locked_raw) = eval_lock_value(cond, &slot, locked_value) else {
+                            continue;
+                        };
+                        let locked_truth = locked_raw != 0;
+                        if locked_truth == unlocked_truth {
+                            continue;
+                        }
+                        let locked_pc = if locked_truth { true_pc } else { false_pc };
+                        let Some(acquisition) = stores.iter().find(|s| {
+                            if s.value.as_ref().and_then(lock_literal_value) != Some(locked_value) {
+                                return false;
+                            }
+                            let targets: BTreeSet<usize> = [s.block_pc].into_iter().collect();
+                            f.can_reach_any(unlocked_pc, &targets)
+                                && !f.can_reach_any(locked_pc, &targets)
+                        }) else {
+                            continue;
+                        };
+                        if !f.dominates(block.pc, acquisition.block_pc) {
+                            continue;
+                        }
+                        let Some(release) = stores.iter().find(|s| {
+                            s.insn_idx > acquisition.insn_idx
+                                && s.value.as_ref().and_then(lock_literal_value)
+                                    == Some(unlocked_value)
+                        }) else {
+                            continue;
+                        };
+                        found = Some(LockSlot {
+                            slot: slot.clone(),
+                            transient,
+                            guard_block: block.pc,
+                            acquisition: acquisition.clone(),
+                            release: release.clone(),
+                            unlocked_value,
+                            locked_value,
+                        });
+                        break 'values;
+                    }
                 }
-                if !f.can_reach_any(unlocked_pc, &acq_targets) {
-                    continue;
+                if found.is_some() {
+                    break;
                 }
-                // If the guard branch that represents "locked" directly reverts, that is
-                // the expected polarity. Reject inverted locks whose locked branch proceeds.
-                let locked_reaches_acq = f.can_reach_any(locked_pc, &acq_targets);
-                if locked_reaches_acq {
-                    continue;
-                }
-                found_guard = Some(pc);
-                break;
             }
-            if let Some(guard_block) = found_guard {
-                locks.push(LockSlot {
-                    slot: slot.clone(),
-                    guard_block,
-                    acquisition,
-                    release,
-                });
+            if let Some(lock) = found {
+                locks.push(lock);
             }
         }
     }
@@ -1268,9 +1287,6 @@ fn discover_locks(f: &FunctionView, events: &[&Event]) -> Vec<LockSlot> {
 }
 
 fn lock_protects_call(f: &FunctionView, lock: &LockSlot, call: &Event) -> bool {
-    let Some(release) = &lock.release else {
-        return false;
-    };
     if !f.dominates(lock.guard_block, call.block_pc) {
         return false;
     }
@@ -1284,10 +1300,13 @@ fn lock_protects_call(f: &FunctionView, lock: &LockSlot, call: &Event) -> bool {
         return false;
     }
     // Release must be reachable after the callback (balanced lock).
-    let release_after = if release.block_pc == call.block_pc {
-        release.pc > call.pc
+    let release_after = if lock.release.block_pc == call.block_pc {
+        lock.release.pc > call.pc
     } else {
-        f.can_reach_any(call.block_pc, &[release.block_pc].into_iter().collect())
+        f.can_reach_any(
+            call.block_pc,
+            &[lock.release.block_pc].into_iter().collect(),
+        )
     };
     if !release_after {
         return false;
@@ -1302,11 +1321,11 @@ fn lock_protects_call(f: &FunctionView, lock: &LockSlot, call: &Event) -> bool {
     let Some((true_pc, false_pc)) = f.branch_targets(lock.guard_block) else {
         return false;
     };
-    let unlocked = match eval_lock_value(cond, &lock.slot, 0) {
+    let unlocked = match eval_lock_value(cond, &lock.slot, lock.unlocked_value) {
         Some(v) => v != 0,
         None => return false,
     };
-    let locked = match eval_lock_value(cond, &lock.slot, 1) {
+    let locked = match eval_lock_value(cond, &lock.slot, lock.locked_value) {
         Some(v) => v != 0,
         None => return false,
     };
@@ -1314,7 +1333,7 @@ fn lock_protects_call(f: &FunctionView, lock: &LockSlot, call: &Event) -> bool {
         return false;
     }
     let unlocked_pc = if unlocked { true_pc } else { false_pc };
-    let locked_pc = if unlocked { false_pc } else { true_pc };
+    let locked_pc = if locked { true_pc } else { false_pc };
     let call_blocks: BTreeSet<usize> = [call.block_pc].into_iter().collect();
     f.can_reach_any(unlocked_pc, &call_blocks) && !f.can_reach_any(locked_pc, &call_blocks)
 }
@@ -1345,10 +1364,13 @@ fn detect_batch_length_mismatch(f: &FunctionView) -> Option<Finding> {
         if event.kind != EventKind::CalldataLoad {
             continue;
         }
-        let offset = event.offset.as_ref()?;
+        let Some(offset) = event.offset.as_ref() else {
+            continue;
+        };
         let expr = Expr::CalldataLoad(Box::new(offset.clone()));
-        if let Some(source) = length_source_of(&expr) {
-            let head = head_slot_of_source(&source)?;
+        if let Some(source) = length_source_of(&expr)
+            && let Some(head) = head_slot_of_source(&source)
+        {
             sources.entry(source).or_insert((event.pc, head));
         }
     }
@@ -1461,52 +1483,69 @@ fn detect_self_transfer_inflation(f: &FunctionView) -> Option<Finding> {
     const ARG_AMOUNT: u64 = 0x64;
 
     let events = f.all_events();
-    let loads: Vec<&&Event> = events
+    let loads: Vec<&Event> = events
         .iter()
         .filter(|e| e.kind == EventKind::Sload)
+        .copied()
         .collect();
-    let stores: Vec<&&Event> = events
+    let stores: Vec<&Event> = events
         .iter()
         .filter(|e| e.kind == EventKind::Sstore)
+        .copied()
         .collect();
 
-    for from_load in &loads {
-        let Some(from_slot) = &from_load.slot else {
+    let is_from_slot =
+        |slot: &Expr| expr_contains_arg(slot, ARG_FROM) && !expr_contains_arg(slot, ARG_TO);
+    let is_to_slot =
+        |slot: &Expr| expr_contains_arg(slot, ARG_TO) && !expr_contains_arg(slot, ARG_FROM);
+
+    for from_store in &stores {
+        let Some(from_slot) = &from_store.slot else {
             continue;
         };
-        if !expr_contains_arg(from_slot, ARG_FROM) || expr_contains_arg(from_slot, ARG_TO) {
+        if !is_from_slot(from_slot) {
             continue;
         }
-        for to_load in &loads {
-            let Some(to_slot) = &to_load.slot else {
+        if !from_store
+            .value
+            .as_ref()
+            .is_some_and(|v| value_matches_balance_update(v, BinOpKind::Sub, from_slot, ARG_AMOUNT))
+        {
+            continue;
+        }
+        for to_store in &stores {
+            let Some(to_slot) = &to_store.slot else {
                 continue;
             };
-            if !expr_contains_arg(to_slot, ARG_TO) || expr_contains_arg(to_slot, ARG_FROM) {
+            if !is_to_slot(to_slot) || to_slot == from_slot {
                 continue;
             }
-            if from_slot == to_slot {
+            if to_store.insn_idx <= from_store.insn_idx {
                 continue;
             }
-            let Some(from_store) = stores.iter().find(|s| {
-                s.slot.as_ref() == Some(from_slot)
-                    && s.value.as_ref().is_some_and(|v| {
-                        value_matches_balance_update(v, BinOpKind::Sub, from_slot, ARG_AMOUNT)
-                    })
-            }) else {
+            if !to_store.value.as_ref().is_some_and(|v| {
+                value_matches_balance_update(v, BinOpKind::Add, to_slot, ARG_AMOUNT)
+            }) {
+                continue;
+            }
+            // The stored values must be computed from the latest reads of their slots,
+            // and both reads must happen before the from-slot write. Looking at the latest
+            // read before the to-slot write avoids pairing an unrelated early read of `to`
+            // (or an isApprovedForAll allowance read, which uses a different slot).
+            let from_loaded_early = loads
+                .iter()
+                .any(|l| l.slot.as_ref() == Some(from_slot) && l.insn_idx < from_store.insn_idx);
+            if !from_loaded_early {
+                continue;
+            }
+            let Some(to_load) = loads
+                .iter()
+                .filter(|l| l.slot.as_ref() == Some(to_slot) && l.insn_idx < to_store.insn_idx)
+                .max_by_key(|l| l.insn_idx)
+            else {
                 continue;
             };
-            let Some(to_store) = stores.iter().find(|s| {
-                s.slot.as_ref() == Some(to_slot)
-                    && s.value.as_ref().is_some_and(|v| {
-                        value_matches_balance_update(v, BinOpKind::Add, to_slot, ARG_AMOUNT)
-                    })
-            }) else {
-                continue;
-            };
-            let both_loaded_before_from_write = from_load.insn_idx < from_store.insn_idx
-                && to_load.insn_idx < from_store.insn_idx
-                && from_store.insn_idx < to_store.insn_idx;
-            if !both_loaded_before_from_write {
+            if to_load.insn_idx >= from_store.insn_idx {
                 continue;
             }
 
@@ -1574,11 +1613,19 @@ fn detect_callback_reentrancy(f: &FunctionView) -> Option<Finding> {
     }
     let events = f.all_events();
     let locks = discover_locks(f, &events);
-    let lock_slots: BTreeSet<Expr> = locks.iter().map(|l| l.slot.clone()).collect();
+    let storage_lock_slots: BTreeSet<Expr> = locks
+        .iter()
+        .filter(|l| !l.transient)
+        .map(|l| l.slot.clone())
+        .collect();
 
     let callbacks: Vec<Event> = events
         .iter()
-        .filter(|e| e.kind == EventKind::Call && e.magic.is_some_and(is_receiver_magic))
+        .filter(|e| {
+            e.kind == EventKind::Call
+                && e.call_opcode == Some(0xf1)
+                && e.magic.is_some_and(is_receiver_magic)
+        })
         .map(|e| (*e).clone())
         .collect();
     if callbacks.is_empty() {
@@ -1588,7 +1635,21 @@ fn detect_callback_reentrancy(f: &FunctionView) -> Option<Finding> {
     let state_stores: Vec<&Event> = events
         .iter()
         .filter(|e| {
-            e.kind == EventKind::Sstore && !e.slot.as_ref().is_some_and(|s| lock_slots.contains(s))
+            if e.kind != EventKind::Sstore {
+                return false;
+            }
+            if let Some(slot) = &e.slot {
+                if storage_lock_slots.contains(slot) {
+                    return false;
+                }
+                // Literal constant writes to constant slots are lock plumbing
+                // (including unbalanced/write-only locks), not balance or supply state.
+                if matches!(slot, Expr::Const(_)) && e.value.as_ref().is_some_and(is_literal_const)
+                {
+                    return false;
+                }
+            }
+            true
         })
         .copied()
         .collect();
@@ -1783,6 +1844,7 @@ const OP_TLOAD: u8 = 0x5c;
 const OP_TSTORE: u8 = 0x5d;
 const OP_CALL: u8 = 0xf1;
 const OP_RETURN: u8 = 0xf3;
+const OP_STATICCALL: u8 = 0xfa;
 const OP_REVERT: u8 = 0xfd;
 
 #[derive(Default)]
@@ -1824,6 +1886,12 @@ impl Asm {
     fn push_selector(&mut self, selector: u32) {
         self.op(0x63); // PUSH4
         self.code.extend_from_slice(&selector.to_be_bytes());
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        assert!(!bytes.is_empty() && bytes.len() <= 32);
+        self.op(0x5f + bytes.len() as u8);
+        self.code.extend_from_slice(bytes);
     }
 
     fn push_label(&mut self, label: &str) {
@@ -1982,14 +2050,43 @@ fn emit_self_transfer_body(asm: &mut Asm, sequential: bool) {
     }
 }
 
-fn emit_callback_call(asm: &mut Asm, magic: u32) {
+fn emit_call_with_magic(asm: &mut Asm, magic: u32, opcode: u8, pop_status: bool) {
     asm.push_selector(magic);
     asm.push_u64(0);
     asm.op(OP_MSTORE);
     for _ in 0..7 {
         asm.push_u64(0);
     }
-    asm.op(OP_CALL);
+    asm.op(opcode);
+    if pop_status {
+        asm.op(OP_POP);
+    }
+}
+
+fn emit_callback_call(asm: &mut Asm, magic: u32) {
+    emit_call_with_magic(asm, magic, OP_CALL, true);
+}
+
+fn emit_allowance_sload(asm: &mut Asm, owner_arg: u64, base_slot: u64) {
+    // allowance slot = keccak(owner, keccak(CALLER, base_slot))
+    asm.op(OP_CALLER);
+    asm.push_u64(0);
+    asm.op(OP_MSTORE);
+    asm.push_u64(base_slot);
+    asm.push_u64(0x20);
+    asm.op(OP_MSTORE);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(OP_SHA3);
+    asm.push_u64(0x20);
+    asm.op(OP_MSTORE);
+    emit_load_arg(asm, owner_arg);
+    asm.push_u64(0);
+    asm.op(OP_MSTORE);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(OP_SHA3);
+    asm.op(OP_SLOAD);
     asm.op(OP_POP);
 }
 
@@ -2032,6 +2129,72 @@ fn emit_minter_guard(asm: &mut Asm, ok_label: &str) {
     asm.op(OP_ISZERO);
     asm.jumpi("guard_revert");
     asm.label(ok_label);
+}
+
+fn emit_vyper_minter_guard(asm: &mut Asm, revert_label: &str) {
+    // Vyper-style mapping: reversed word order keccak(slot || CALLER) in scratch memory.
+    asm.push_u64(0x05);
+    asm.push_u64(0);
+    asm.op(OP_MSTORE);
+    asm.op(OP_CALLER);
+    asm.push_u64(0x20);
+    asm.op(OP_MSTORE);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(OP_SHA3);
+    asm.op(OP_SLOAD);
+    asm.op(OP_ISZERO);
+    asm.jumpi(revert_label);
+}
+
+fn emit_has_role_guard(asm: &mut Asm, role: u64, base_slot: u64, revert_label: &str) {
+    // roles[role][CALLER] = SLOAD(keccak(CALLER, keccak(role, base_slot)))
+    asm.push_u64(role);
+    asm.push_u64(0);
+    asm.op(OP_MSTORE);
+    asm.push_u64(base_slot);
+    asm.push_u64(0x20);
+    asm.op(OP_MSTORE);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(OP_SHA3);
+    asm.push_u64(0x20);
+    asm.op(OP_MSTORE);
+    asm.op(OP_CALLER);
+    asm.push_u64(0);
+    asm.op(OP_MSTORE);
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(OP_SHA3);
+    asm.op(OP_SLOAD);
+    asm.op(OP_ISZERO);
+    asm.jumpi(revert_label);
+}
+
+fn emit_lock_guard_and_acquire_value(
+    asm: &mut Asm,
+    slot: u64,
+    locked_value: u64,
+    transient: bool,
+    revert_label: &str,
+) {
+    let load = if transient { OP_TLOAD } else { OP_SLOAD };
+    let store = if transient { OP_TSTORE } else { OP_SSTORE };
+    asm.push_u64(slot);
+    asm.op(load);
+    asm.push_u64(locked_value);
+    asm.op(OP_EQ);
+    asm.jumpi(revert_label);
+    asm.push_u64(locked_value);
+    asm.push_u64(slot);
+    asm.op(store);
+}
+
+fn emit_lock_release_value(asm: &mut Asm, slot: u64, unlocked_value: u64, transient: bool) {
+    let store = if transient { OP_TSTORE } else { OP_SSTORE };
+    asm.push_u64(unlocked_value);
+    asm.push_u64(slot);
+    asm.op(store);
 }
 
 fn emit_storage_lock_guard_and_acquire(asm: &mut Asm, slot: u64, unlocked_label: &str) {
@@ -2288,6 +2451,154 @@ fn unbalanced_lock_callback_contract(selector: u32, magic: u32) -> Vec<u8> {
     })
 }
 
+fn balanced_value_lock_callback_contract(
+    selector: u32,
+    magic: u32,
+    slot: u64,
+    unlocked_value: u64,
+    locked_value: u64,
+    transient: bool,
+) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        emit_lock_guard_and_acquire_value(asm, slot, locked_value, transient, "lock_revert");
+        emit_callback_call(asm, magic);
+        asm.label("after_cb");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        emit_lock_release_value(asm, slot, unlocked_value, transient);
+        asm.op(OP_STOP);
+        asm.label("lock_revert");
+        emit_revert(asm);
+    })
+}
+
+fn inverted_lock_callback_contract(selector: u32, magic: u32) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        // Inverted guard: reverts while unlocked (0) and proceeds while locked (1).
+        asm.push_u64(0x09);
+        asm.op(OP_SLOAD);
+        asm.op(OP_ISZERO);
+        asm.jumpi("lock_revert");
+        asm.push_u64(1);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+        emit_callback_call(asm, magic);
+        asm.label("after_cb");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        asm.push_u64(0);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+        asm.op(OP_STOP);
+        asm.label("lock_revert");
+        emit_revert(asm);
+    })
+}
+
+fn mismatched_lock_callback_contract(selector: u32, magic: u32) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        // Guard rejects only sentinel 2, while acquisition writes 1, so reentry is not locked.
+        asm.push_u64(0x09);
+        asm.op(OP_SLOAD);
+        asm.push_u64(2);
+        asm.op(OP_EQ);
+        asm.jumpi("lock_revert");
+        asm.push_u64(1);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+        emit_callback_call(asm, magic);
+        asm.label("after_cb");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        asm.push_u64(0);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+        asm.op(OP_STOP);
+        asm.label("lock_revert");
+        emit_revert(asm);
+    })
+}
+
+fn write_only_lock_callback_contract(selector: u32, magic: u32) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        // Lock flag is written but never checked, so it does not prevent reentrancy.
+        asm.push_u64(1);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+        emit_callback_call(asm, magic);
+        asm.label("after_cb");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        asm.push_u64(0);
+        asm.push_u64(0x09);
+        asm.op(OP_SSTORE);
+    })
+}
+
+fn cross_block_callback_status_contract(selector: u32, magic: u32) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        // CALL returns status on the stack; JUMPI branches to the later state update block.
+        emit_call_with_magic(asm, magic, OP_CALL, false);
+        asm.jumpi("cb_ok");
+        emit_revert(asm);
+        asm.label("cb_ok");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+    })
+}
+
+fn staticcall_callback_contract(selector: u32, magic: u32) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        emit_call_with_magic(asm, magic, OP_STATICCALL, true);
+        asm.label("after_cb");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+    })
+}
+
+fn sub_guarded_batch_length(selector: u32, heads: (u64, u64)) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        emit_length_load(asm, heads.0);
+        emit_length_load(asm, heads.1);
+        asm.op(OP_SUB);
+        asm.jumpi("len_revert");
+        emit_simple_loop(asm, "len_loop");
+        asm.label("len_revert");
+        emit_revert(asm);
+    })
+}
+
+fn iszero_eq_guarded_batch_length(selector: u32, heads: (u64, u64)) -> Vec<u8> {
+    batch_function_contract(selector, |asm| {
+        emit_length_load(asm, heads.0);
+        emit_length_load(asm, heads.1);
+        asm.op(OP_EQ);
+        asm.op(OP_ISZERO);
+        asm.jumpi("len_revert");
+        emit_simple_loop(asm, "len_loop");
+        asm.label("len_revert");
+        emit_revert(asm);
+    })
+}
+
+fn allowance_then_sequential_self_transfer_contract() -> Vec<u8> {
+    self_transfer_contract(|asm| {
+        emit_allowance_sload(asm, 0x04, 0x07);
+        emit_self_transfer_body(asm, true);
+    })
+}
+
+fn cbor_metadata_tail(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0xa2); // map(2)
+    out.push(0x64);
+    out.extend_from_slice(b"solc");
+    out.extend_from_slice(&[0x43, 0x00, 0x08, 0x1a]);
+    out.push(0x61); // text(1)
+    out.push(b'x');
+    assert!(payload.len() < 256);
+    out.push(0x58); // bytes(len)
+    out.push(payload.len() as u8);
+    out.extend_from_slice(payload);
+    let cbor_len = out.len() as u16;
+    out.extend_from_slice(&cbor_len.to_be_bytes());
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2473,14 +2784,21 @@ fn rejects_valid_length_equality_guards() {
 
 #[test]
 fn flags_inverted_length_guard_polarity() {
-    let bytecode = guarded_batch_length(SEL_SAFE_BATCH_TRANSFER_FROM, (0x44, 0x64), true);
-    let report = analyze_erc1155(&bytecode);
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.detector == Detector::Erc1155BatchLengthMismatch)
-    );
+    for (selector, heads) in [
+        (SEL_SAFE_BATCH_TRANSFER_FROM, (0x44, 0x64)),
+        (SEL_BALANCE_OF_BATCH, (0x04, 0x24)),
+        (SEL_MINT_BATCH, (0x24, 0x44)),
+    ] {
+        let report = analyze_erc1155(&guarded_batch_length(selector, heads, true));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.detector == Detector::Erc1155BatchLengthMismatch),
+            "inverted length guard not flagged for {selector:x}: {:#?}",
+            report.findings
+        );
+    }
 }
 
 #[test]
@@ -2960,5 +3278,349 @@ fn adversarial_24kib_latency_is_bounded() {
         "analysis took {elapsed:?} for {} bytes",
         bytecode.len()
     );
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn allows_allowance_sload_before_sequential_self_transfer() {
+    // isApprovedForAll[from][CALLER] is read before SLOAD(from), SSTORE(from), SLOAD(to), SSTORE(to).
+    let report = analyze_erc1155(&allowance_then_sequential_self_transfer_contract());
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155SelfTransferBalanceInflation),
+        "allowance read before sequential transfer flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn accepts_sub_based_batch_length_guard() {
+    for (selector, heads) in [
+        (SEL_SAFE_BATCH_TRANSFER_FROM, (0x44, 0x64)),
+        (SEL_BALANCE_OF_BATCH, (0x04, 0x24)),
+        (SEL_MINT_BATCH, (0x24, 0x44)),
+    ] {
+        let report = analyze_erc1155(&sub_guarded_batch_length(selector, heads));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.detector == Detector::Erc1155BatchLengthMismatch),
+            "SUB length guard flagged for {selector:x}: {:#?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn accepts_iszero_eq_batch_length_guard() {
+    for (selector, heads) in [
+        (SEL_SAFE_BATCH_TRANSFER_FROM, (0x44, 0x64)),
+        (SEL_BALANCE_OF_BATCH, (0x04, 0x24)),
+        (SEL_MINT_BATCH, (0x24, 0x44)),
+    ] {
+        let report = analyze_erc1155(&iszero_eq_guarded_batch_length(selector, heads));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.detector == Detector::Erc1155BatchLengthMismatch),
+            "EQ+ISZERO length guard flagged for {selector:x}: {:#?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn flags_batch_length_guard_placed_after_loop() {
+    let bytecode = batch_function_contract(SEL_SAFE_BATCH_TRANSFER_FROM, |asm| {
+        emit_simple_loop(asm, "len_loop");
+        emit_length_load(asm, 0x44);
+        emit_length_load(asm, 0x64);
+        asm.op(OP_EQ);
+        asm.jumpi("len_ok");
+        emit_revert(asm);
+        asm.label("len_ok");
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155BatchLengthMismatch)
+    );
+}
+
+#[test]
+fn detects_cross_block_callback_status_then_sstore() {
+    let bytecode =
+        cross_block_callback_status_contract(SEL_SAFE_TRANSFER_FROM, MAGIC_ON_ERC1155_RECEIVED);
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "cross-block callback status branch not flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn accepts_oz_1_2_and_vyper_2_3_balanced_storage_locks() {
+    let oz = balanced_value_lock_callback_contract(
+        SEL_SAFE_TRANSFER_FROM,
+        MAGIC_ON_ERC1155_RECEIVED,
+        0x0b,
+        1,
+        2,
+        false,
+    );
+    let oz_report = analyze_erc1155(&oz);
+    assert!(
+        !oz_report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "OZ 1/2 lock flagged: {:#?}",
+        oz_report.findings
+    );
+
+    let vyper = balanced_value_lock_callback_contract(
+        SEL_SAFE_BATCH_TRANSFER_FROM,
+        MAGIC_ON_ERC1155_BATCH_RECEIVED,
+        0x0c,
+        2,
+        3,
+        false,
+    );
+    let vyper_report = analyze_erc1155(&vyper);
+    assert!(
+        !vyper_report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "Vyper 2/3 lock flagged: {:#?}",
+        vyper_report.findings
+    );
+}
+
+#[test]
+fn flags_inverted_storage_lock_reentrancy() {
+    let bytecode =
+        inverted_lock_callback_contract(SEL_SAFE_TRANSFER_FROM, MAGIC_ON_ERC1155_RECEIVED);
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "inverted lock not flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn flags_mismatched_storage_lock_reentrancy() {
+    let bytecode =
+        mismatched_lock_callback_contract(SEL_SAFE_TRANSFER_FROM, MAGIC_ON_ERC1155_RECEIVED);
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "mismatched lock not flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn flags_write_only_storage_lock_reentrancy() {
+    let bytecode =
+        write_only_lock_callback_contract(SEL_SAFE_TRANSFER_FROM, MAGIC_ON_ERC1155_RECEIVED);
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "write-only lock not flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn staticcall_before_sstore_never_triggers_callback_reentrancy() {
+    let bytecode = staticcall_callback_contract(SEL_SAFE_TRANSFER_FROM, MAGIC_ON_ERC1155_RECEIVED);
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155CallbackBeforeStateUpdateReentrancy),
+        "STATICCALL flagged as callback reentrancy: {:#?}",
+        report.findings
+    );
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn accepts_vyper_minter_mapping_guard_for_mint_batch() {
+    let bytecode = admin_contract(SEL_MINT_BATCH, |asm| {
+        emit_vyper_minter_guard(asm, "guard_revert");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        asm.label("guard_revert");
+        emit_revert(asm);
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn flags_unguarded_mint_batch_with_decoy_guard_in_unrelated_function() {
+    let funcs = [(SEL_MINT_BATCH, "mint"), (SEL_BALANCE_OF, "balance")];
+    let bytecode = build_contract(&funcs, |asm| {
+        asm.label("mint");
+        emit_balance_update(asm, 0x04, 0x44, 0x02);
+        asm.op(OP_STOP);
+
+        asm.label("balance");
+        emit_owner_guard(asm, false, false, "bal_ok");
+        asm.op(OP_STOP);
+        asm.label("guard_revert");
+        emit_revert(asm);
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].selector, "0x1f7fdffa");
+    assert_eq!(
+        report.findings[0].detector,
+        Detector::UnprotectedErc1155MintOrUriAdmin
+    );
+}
+
+#[test]
+fn cbor_metadata_with_erc1155_selectors_and_magics_anti_spoof() {
+    let mut bytecode = clean_oz_erc1155();
+    let mut payload = Vec::new();
+    for value in [
+        SEL_SAFE_TRANSFER_FROM,
+        SEL_SAFE_BATCH_TRANSFER_FROM,
+        SEL_MINT_BATCH,
+        MAGIC_ON_ERC1155_RECEIVED,
+        MAGIC_ON_ERC1155_BATCH_RECEIVED,
+    ] {
+        payload.extend_from_slice(&value.to_be_bytes());
+    }
+    let tail = cbor_metadata_tail(&payload);
+    bytecode.extend_from_slice(&tail);
+    let report = analyze_erc1155(&bytecode);
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+    assert_eq!(report.exec_len + tail.len(), bytecode.len());
+}
+
+#[test]
+fn accepts_push20_owner_equality_guard_for_set_uri() {
+    let owner = [0x11u8; 20];
+    let bytecode = admin_contract(SEL_SET_URI, |asm| {
+        asm.op(OP_CALLER);
+        asm.push_bytes(&owner);
+        asm.op(OP_EQ);
+        asm.jumpi("uri_ok");
+        emit_revert(asm);
+        asm.label("uri_ok");
+        asm.push_u64(0x2a);
+        asm.push_u64(0x08);
+        asm.op(OP_SSTORE);
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn accepts_has_role_caller_mapping_guard() {
+    let bytecode = admin_contract(SEL_SET_URI, |asm| {
+        emit_has_role_guard(asm, 0x01, 0x06, "guard_revert");
+        asm.push_u64(0x2a);
+        asm.push_u64(0x08);
+        asm.op(OP_SSTORE);
+        asm.label("guard_revert");
+        emit_revert(asm);
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(report.findings.is_empty(), "{:#?}", report.findings);
+}
+
+#[test]
+fn flags_owner_guard_placed_after_sstore() {
+    let bytecode = admin_contract(SEL_SET_URI, |asm| {
+        asm.push_u64(0x2a);
+        asm.push_u64(0x08);
+        asm.op(OP_SSTORE);
+        emit_owner_guard(asm, false, false, "uri_ok");
+        asm.label("uri_ok");
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::UnprotectedErc1155MintOrUriAdmin),
+        "post-SSTORE guard not flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn accepts_iszero_eq_self_transfer_guard() {
+    // if (from != to) { body } compiles to EQ; ISZERO; JUMPI(body).
+    let bytecode = self_transfer_contract(|asm| {
+        emit_load_arg(asm, 0x04);
+        emit_load_arg(asm, 0x24);
+        asm.op(OP_EQ);
+        asm.op(OP_ISZERO);
+        asm.jumpi("transfer_body");
+        emit_return(asm);
+        asm.label("transfer_body");
+        emit_self_transfer_body(asm, false);
+    });
+    let report = analyze_erc1155(&bytecode);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.detector == Detector::Erc1155SelfTransferBalanceInflation),
+        "ISZERO(EQ) self-transfer guard flagged: {:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unreachable_data_with_all_erc1155_selectors_and_magics_anti_spoof() {
+    let mut bytecode = admin_contract(SEL_SET_URI, |asm| {
+        emit_owner_guard(asm, false, false, "uri_ok");
+        asm.push_u64(0x2a);
+        asm.push_u64(0x08);
+        asm.op(OP_SSTORE);
+        asm.label("guard_revert");
+        emit_revert(asm);
+    });
+    bytecode.push(OP_STOP);
+    for value in [
+        SEL_SAFE_TRANSFER_FROM,
+        SEL_SAFE_BATCH_TRANSFER_FROM,
+        SEL_MINT_BATCH,
+        MAGIC_ON_ERC1155_RECEIVED,
+        MAGIC_ON_ERC1155_BATCH_RECEIVED,
+    ] {
+        bytecode.push(0x63);
+        bytecode.extend_from_slice(&value.to_be_bytes());
+    }
+    bytecode.push(OP_CALL);
+    bytecode.push(OP_STOP);
+    let report = analyze_erc1155(&bytecode);
     assert!(report.findings.is_empty(), "{:#?}", report.findings);
 }
