@@ -660,6 +660,29 @@ fn sym_calldataload(offset: Sym) -> Sym {
     Sym::CalldataLoad(Box::new(offset))
 }
 
+fn contains_actor(expr: &Sym, actor: &Sym) -> bool {
+    if expr == actor {
+        return true;
+    }
+    match expr {
+        Sym::Add(a, b)
+        | Sym::Sub(a, b)
+        | Sym::Mul(a, b)
+        | Sym::Div(a, b)
+        | Sym::Mod(a, b)
+        | Sym::Lt(a, b)
+        | Sym::Gt(a, b)
+        | Sym::Eq(a, b)
+        | Sym::And(a, b)
+        | Sym::Or(a, b)
+        | Sym::Xor(a, b)
+        | Sym::Shl(a, b)
+        | Sym::Shr(a, b) => contains_actor(a, actor) || contains_actor(b, actor),
+        Sym::IsZero(a) | Sym::CalldataLoad(a) | Sym::Storage(a) => contains_actor(a, actor),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scratch memory and bounded symbolic execution state
 // ---------------------------------------------------------------------------
@@ -675,17 +698,25 @@ const MAX_MEM_WORDS: usize = 256;
 
 impl Memory {
     fn clear_range(&mut self, off: u64, len: u64) {
-        self.bytes.retain(|k, _| *k < off || *k >= off + len);
+        let Some(end) = off.checked_add(len) else {
+            return;
+        };
+        self.bytes.retain(|k, _| *k < off || *k >= end);
         self.words
-            .retain(|k, _| k.saturating_add(32) <= off || *k >= off + len);
+            .retain(|k, _| k.saturating_add(32) <= off || *k >= end);
     }
 
     fn write_word(&mut self, off: u64, sym: Sym) {
+        if off.checked_add(32).is_none() {
+            return;
+        }
         self.clear_range(off, 32);
         if let Sym::Const(v) = &sym {
             let b = v.to_be_bytes();
             for (i, byte) in b.iter().enumerate() {
-                self.bytes.insert(off + i as u64, *byte);
+                if let Some(pos) = off.checked_add(i as u64) {
+                    self.bytes.insert(pos, *byte);
+                }
             }
         } else {
             self.words.insert(off, sym);
@@ -705,10 +736,15 @@ impl Memory {
         if let Some(v) = self.words.get(&off) {
             return v.clone();
         }
+        if off.checked_add(32).is_none() {
+            return Sym::Unknown;
+        }
         let mut buf = [0u8; 32];
         let mut any = false;
         for (i, slot) in buf.iter_mut().enumerate() {
-            if let Some(b) = self.bytes.get(&(off + i as u64)) {
+            if let Some(pos) = off.checked_add(i as u64)
+                && let Some(b) = self.bytes.get(&pos)
+            {
                 *slot = *b;
                 any = true;
             }
@@ -724,7 +760,9 @@ impl Memory {
         let mut out = [0u8; 4];
         let mut any = false;
         for (i, slot) in out.iter_mut().enumerate() {
-            if let Some(b) = self.bytes.get(&(off + i as u64)) {
+            if let Some(pos) = off.checked_add(i as u64)
+                && let Some(b) = self.bytes.get(&pos)
+            {
                 *slot = *b;
                 any = true;
             }
@@ -1134,13 +1172,31 @@ struct Guard {
 }
 
 #[derive(Clone, Debug)]
+struct DomTree {
+    tin: BTreeMap<usize, u32>,
+    tout: BTreeMap<usize, u32>,
+}
+
+impl DomTree {
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.tin.get(&a), self.tin.get(&b), self.tout.get(&a)) {
+            (Some(&ta), Some(&tb), Some(&out)) => ta <= tb && tb <= out,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct FunctionReport {
     selector: Option<[u8; 4]>,
     entry_pc: usize,
     events: Vec<Event>,
     guards: Vec<Guard>,
     reachable: BTreeSet<usize>,
-    dom: BTreeMap<usize, BTreeSet<usize>>,
+    dom: DomTree,
     normal_exits: Vec<usize>,
     succs: BTreeMap<usize, Vec<usize>>,
 }
@@ -1230,15 +1286,56 @@ fn block_all_paths_revert(
     result
 }
 
-fn compute_dominators(
-    cfg: &Cfg,
-    entry: usize,
-    reachable: &BTreeSet<usize>,
-) -> BTreeMap<usize, BTreeSet<usize>> {
-    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &b in reachable {
-        preds.entry(b).or_default();
+fn dom_intersect(
+    mut b1: usize,
+    mut b2: usize,
+    idom: &BTreeMap<usize, usize>,
+    rpo_num: &BTreeMap<usize, usize>,
+) -> usize {
+    while b1 != b2 {
+        while rpo_num.get(&b1).copied().unwrap_or(0) > rpo_num.get(&b2).copied().unwrap_or(0)
+            && b1 != *idom.get(&b1).unwrap_or(&b1)
+        {
+            b1 = *idom.get(&b1).unwrap_or(&b1);
+        }
+        while rpo_num.get(&b2).copied().unwrap_or(0) > rpo_num.get(&b1).copied().unwrap_or(0)
+            && b2 != *idom.get(&b2).unwrap_or(&b2)
+        {
+            b2 = *idom.get(&b2).unwrap_or(&b2);
+        }
+        if b1 == *idom.get(&b1).unwrap_or(&b1) && b2 == *idom.get(&b2).unwrap_or(&b2) && b1 != b2 {
+            break;
+        }
     }
+    b1
+}
+
+fn compute_dominators(cfg: &Cfg, entry: usize, reachable: &BTreeSet<usize>) -> DomTree {
+    // Reverse postorder from entry.
+    let mut visited = BTreeSet::new();
+    let mut postorder = Vec::new();
+    let mut stack = vec![(entry, false)];
+    while let Some((node, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(node);
+            continue;
+        }
+        if !visited.insert(node) {
+            continue;
+        }
+        stack.push((node, true));
+        if let Some(block) = cfg.blocks.get(&node) {
+            for &(next, _) in block.edges.iter().rev() {
+                if reachable.contains(&next) && !visited.contains(&next) {
+                    stack.push((next, false));
+                }
+            }
+        }
+    }
+    let rpo: Vec<usize> = postorder.into_iter().rev().collect();
+    let rpo_num: BTreeMap<usize, usize> = rpo.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &b in reachable {
         if let Some(block) = cfg.blocks.get(&b) {
             for &(next, _) in &block.edges {
@@ -1248,46 +1345,68 @@ fn compute_dominators(
             }
         }
     }
-    let mut dom: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for &b in reachable {
-        if b == entry {
-            let mut s = BTreeSet::new();
-            s.insert(b);
-            dom.insert(b, s);
-        } else {
-            dom.insert(b, reachable.clone());
-        }
-    }
+
+    // Cooper-Harvey-Kennedy immediate dominators.
+    let mut idom: BTreeMap<usize, usize> = BTreeMap::new();
+    idom.insert(entry, entry);
     let mut changed = true;
     let mut rounds = 0usize;
-    while changed && rounds < 256 {
+    while changed && rounds <= reachable.len() + 1 {
         changed = false;
         rounds += 1;
-        for &b in reachable {
+        for &b in &rpo {
             if b == entry {
                 continue;
             }
-            let incoming = preds.get(&b).cloned().unwrap_or_default();
-            let mut new_set: Option<BTreeSet<usize>> = None;
-            for p in incoming {
-                if let Some(d) = dom.get(&p) {
-                    match &mut new_set {
-                        None => new_set = Some(d.clone()),
-                        Some(acc) => {
-                            acc.retain(|x| d.contains(x));
-                        }
+            let mut new_idom: Option<usize> = None;
+            if let Some(incoming) = preds.get(&b) {
+                for &p in incoming {
+                    if !idom.contains_key(&p) {
+                        continue;
                     }
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => dom_intersect(p, cur, &idom, &rpo_num),
+                    });
                 }
             }
-            let mut new_set = new_set.unwrap_or_default();
-            new_set.insert(b);
-            if dom.get(&b) != Some(&new_set) {
-                dom.insert(b, new_set);
+            if let Some(n) = new_idom
+                && idom.get(&b) != Some(&n)
+            {
+                idom.insert(b, n);
                 changed = true;
             }
         }
     }
-    dom
+
+    let mut children: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &b in reachable {
+        if b == entry {
+            continue;
+        }
+        if let Some(&p) = idom.get(&b) {
+            children.entry(p).or_default().push(b);
+        }
+    }
+    let mut tin = BTreeMap::new();
+    let mut tout = BTreeMap::new();
+    let mut timer: u32 = 0;
+    let mut dfs = vec![(entry, false)];
+    while let Some((node, exiting)) = dfs.pop() {
+        if exiting {
+            tout.insert(node, timer.saturating_sub(1));
+            continue;
+        }
+        tin.insert(node, timer);
+        timer = timer.saturating_add(1);
+        dfs.push((node, true));
+        if let Some(ch) = children.get(&node) {
+            for &c in ch.iter().rev() {
+                dfs.push((c, false));
+            }
+        }
+    }
+    DomTree { tin, tout }
 }
 
 fn arity(op: u8) -> (usize, usize) {
@@ -1405,6 +1524,35 @@ impl<'a> SimCtx<'a> {
                     _ => Sym::Unknown,
                 };
                 state.stack.push(res);
+            }
+            0x20 => {
+                let off = state.pop();
+                let size = state.pop();
+                let mut summary = Sym::Unknown;
+                if let (Some(o), Some(s)) = (
+                    const_val(&off).and_then(|v| v.to_u64()),
+                    const_val(&size).and_then(|v| v.to_u64()),
+                ) {
+                    let end = o.saturating_add(s);
+                    let mut has_caller = false;
+                    let mut has_origin = false;
+                    for (k, v) in &state.mem.words {
+                        if *k >= o && *k < end {
+                            if contains_actor(v, &Sym::Caller) {
+                                has_caller = true;
+                            }
+                            if contains_actor(v, &Sym::Origin) {
+                                has_origin = true;
+                            }
+                        }
+                    }
+                    if has_caller {
+                        summary = Sym::Caller;
+                    } else if has_origin {
+                        summary = Sym::Origin;
+                    }
+                }
+                state.stack.push(summary);
             }
             0x15 => {
                 let a = state.pop();
@@ -1565,8 +1713,13 @@ impl<'a> SimCtx<'a> {
                 .map(|s| s.saturating_sub(4).div_ceil(32).min(8) as usize)
                 .unwrap_or(0);
             for i in 0..max_args {
-                let off = ao + 4 + 32 * i as u64;
-                args.push(state.mem.read_word(off));
+                let off = ao
+                    .checked_add(4)
+                    .and_then(|o| o.checked_add(32u64.saturating_mul(i as u64)));
+                args.push(match off {
+                    Some(off) => state.mem.read_word(off),
+                    None => Sym::Unknown,
+                });
             }
         }
         let call = CallEvent {
@@ -1735,10 +1888,7 @@ fn simulate_function(
 
 impl FunctionReport {
     fn dominates(&self, a: usize, b: usize) -> bool {
-        if a == b {
-            return true;
-        }
-        self.dom.get(&b).is_some_and(|s| s.contains(&a))
+        self.dom.dominates(a, b)
     }
 
     fn guard_after_pos(&self, guard: &Guard, block_pc: usize, pc: usize) -> bool {
@@ -1925,6 +2075,16 @@ fn event_before(
     pos_before(fr, block_pc, pc, cb_block, cb_pc)
 }
 
+fn is_magic_xor(expr: &Sym, id: usize, magic: &Sym) -> bool {
+    let rw = Sym::ReturnWord(id);
+    match expr {
+        Sym::Xor(a, b) => {
+            (a.as_ref() == &rw && b.as_ref() == magic) || (b.as_ref() == &rw && a.as_ref() == magic)
+        }
+        _ => false,
+    }
+}
+
 fn detect_missing_magic_callback_check(fr: &FunctionReport) -> Option<Finding> {
     let cb = fr.calls().into_iter().find(|c| is_callback_call(c))?;
     let exits_after: Vec<usize> = fr
@@ -1955,6 +2115,21 @@ fn detect_missing_magic_callback_check(fr: &FunctionReport) -> Option<Finding> {
                 {
                     inverted_success = true;
                 }
+                Fact::Gt(Sym::CallSuccess(id), v) | Fact::Lt(v, Sym::CallSuccess(id))
+                    if *id == cb.id && const_is_zero(v) =>
+                {
+                    success_ok = true;
+                }
+                Fact::Ne(Sym::CallSuccess(id), v) | Fact::Ne(v, Sym::CallSuccess(id))
+                    if *id == cb.id && const_is_zero(v) =>
+                {
+                    success_ok = true;
+                }
+                Fact::Ne(Sym::CallSuccess(id), v) | Fact::Ne(v, Sym::CallSuccess(id))
+                    if *id == cb.id && const_is_one(v) =>
+                {
+                    inverted_success = true;
+                }
                 Fact::Zero(Sym::CallSuccess(id)) if *id == cb.id => inverted_success = true,
                 Fact::Eq(Sym::ReturnWord(id), v) | Fact::Eq(v, Sym::ReturnWord(id))
                     if *id == cb.id && *v == cb_const =>
@@ -1971,6 +2146,30 @@ fn detect_missing_magic_callback_check(fr: &FunctionReport) -> Option<Finding> {
                 {
                     inverted_magic = true;
                 }
+                Fact::Zero(expr) if is_magic_xor(expr, cb.id, &cb_const) => {
+                    magic_ok = true;
+                }
+                Fact::NonZero(expr) if is_magic_xor(expr, cb.id, &cb_const) => {
+                    inverted_magic = true;
+                }
+                Fact::Eq(a, b) if is_magic_xor(a, cb.id, &cb_const) && const_is_zero(b) => {
+                    magic_ok = true;
+                }
+                Fact::Eq(b, a) if is_magic_xor(a, cb.id, &cb_const) && const_is_zero(b) => {
+                    magic_ok = true;
+                }
+                Fact::Eq(a, b) if is_magic_xor(a, cb.id, &cb_const) && !const_is_zero(b) => {
+                    wrong_magic = true;
+                }
+                Fact::Eq(b, a) if is_magic_xor(a, cb.id, &cb_const) && !const_is_zero(b) => {
+                    wrong_magic = true;
+                }
+                Fact::Ne(a, b) if is_magic_xor(a, cb.id, &cb_const) && const_is_zero(b) => {
+                    inverted_magic = true;
+                }
+                Fact::Ne(b, a) if is_magic_xor(a, cb.id, &cb_const) && const_is_zero(b) => {
+                    inverted_magic = true;
+                }
                 Fact::Ge(Sym::RetSize(id), v) | Fact::Le(v, Sym::RetSize(id))
                     if *id == cb.id
                         && const_val(v)
@@ -1984,6 +2183,14 @@ fn detect_missing_magic_callback_check(fr: &FunctionReport) -> Option<Finding> {
                         && const_val(v)
                             .and_then(|x| x.to_u64())
                             .is_some_and(|n| n >= 31) =>
+                {
+                    size_ok = true;
+                }
+                Fact::Eq(Sym::RetSize(id), v) | Fact::Eq(v, Sym::RetSize(id))
+                    if *id == cb.id
+                        && const_val(v)
+                            .and_then(|x| x.to_u64())
+                            .is_some_and(|n| n >= 32) =>
                 {
                     size_ok = true;
                 }
@@ -2083,17 +2290,46 @@ fn call_has_dominating_return_check(
             match f {
                 Fact::NonZero(Sym::CallSuccess(id)) if *id == call.id => success_ok = true,
                 Fact::Eq(Sym::CallSuccess(id), v) | Fact::Eq(v, Sym::CallSuccess(id))
-                    if *id == call.id && const_is_one(v) =>
+                    if *id == call.id
+                        && const_val(v)
+                            .and_then(|x| x.to_u64())
+                            .is_some_and(|n| n >= 1) =>
+                {
+                    success_ok = true;
+                }
+                Fact::Gt(Sym::CallSuccess(id), v) | Fact::Lt(v, Sym::CallSuccess(id))
+                    if *id == call.id && const_is_zero(v) =>
+                {
+                    success_ok = true;
+                }
+                Fact::Ne(Sym::CallSuccess(id), v) | Fact::Ne(v, Sym::CallSuccess(id))
+                    if *id == call.id && const_is_zero(v) =>
                 {
                     success_ok = true;
                 }
                 Fact::NonZero(Sym::ReturnWord(id)) if *id == call.id => return_ok = true,
                 Fact::Eq(Sym::ReturnWord(id), v) | Fact::Eq(v, Sym::ReturnWord(id))
-                    if *id == call.id && const_is_one(v) =>
+                    if *id == call.id
+                        && const_val(v)
+                            .and_then(|x| x.to_u64())
+                            .is_some_and(|n| n >= 1) =>
                 {
                     return_ok = true;
                 }
                 Fact::Gt(Sym::ReturnWord(id), v) | Fact::Lt(v, Sym::ReturnWord(id))
+                    if *id == call.id && const_is_zero(v) =>
+                {
+                    return_ok = true;
+                }
+                Fact::Ge(Sym::ReturnWord(id), v) | Fact::Le(v, Sym::ReturnWord(id))
+                    if *id == call.id
+                        && const_val(v)
+                            .and_then(|x| x.to_u64())
+                            .is_some_and(|n| n >= 1) =>
+                {
+                    return_ok = true;
+                }
+                Fact::Ne(Sym::ReturnWord(id), v) | Fact::Ne(v, Sym::ReturnWord(id))
                     if *id == call.id && const_is_zero(v) =>
                 {
                     return_ok = true;
@@ -2110,14 +2346,26 @@ fn is_balance_of_this(call: &CallEvent) -> bool {
         && call
             .args
             .first()
-            .is_none_or(|a| matches!(a, Sym::Address | Sym::Unknown))
+            .is_some_and(|a| matches!(a, Sym::Address | Sym::Unknown))
 }
 
-fn burn_matches(value: &Sym, expected: &Sym) -> bool {
-    match value {
-        Sym::Sub(a, b) => matches!(a.as_ref(), Sym::Storage(_)) && b.as_ref() == expected,
-        _ => false,
+fn burn_matches(value: &Sym, expected: &Sym, principal: &Sym, fee: &Sym) -> bool {
+    let Sym::Sub(a, b) = value else {
+        return false;
+    };
+    if matches!(a.as_ref(), Sym::Storage(_)) && b.as_ref() == expected {
+        return true;
     }
+    if let Sym::Sub(inner_a, inner_b) = a.as_ref()
+        && matches!(inner_a.as_ref(), Sym::Storage(_))
+    {
+        let x = inner_b.as_ref();
+        let y = b.as_ref();
+        return (x == principal && y == fee)
+            || (x == fee && y == principal)
+            || sym_add(x.clone(), y.clone()) == *expected;
+    }
+    false
 }
 
 fn detect_missing_repayment_or_burn(fr: &FunctionReport) -> Option<Finding> {
@@ -2160,7 +2408,7 @@ fn detect_missing_repayment_or_burn(fr: &FunctionReport) -> Option<Finding> {
         let recipient_ok = call
             .args
             .get(1)
-            .is_none_or(|to| matches!(to, Sym::Address | Sym::Unknown));
+            .is_some_and(|to| matches!(to, Sym::Address | Sym::Unknown));
         if !amount_ok || !recipient_ok {
             continue;
         }
@@ -2177,7 +2425,8 @@ fn detect_missing_repayment_or_burn(fr: &FunctionReport) -> Option<Finding> {
         if !event_after(fr, bpc, pc, callback.block_pc, callback.pc) {
             continue;
         }
-        if burn_matches(value, &expected_repay) && exits_after.iter().all(|e| fr.dominates(bpc, *e))
+        if burn_matches(value, &expected_repay, &principal, &fee)
+            && exits_after.iter().all(|e| fr.dominates(bpc, *e))
         {
             return None;
         }
@@ -2193,23 +2442,24 @@ fn detect_missing_repayment_or_burn(fr: &FunctionReport) -> Option<Finding> {
         }
         let dominates_exits = exits_after.iter().all(|e| fr.dominates(g.block_pc, *e));
         for f in &g.facts {
-            if let Fact::Ge(lhs, rhs) = f {
-                let Some(post_call) = post_balance_call(fr, lhs, callback) else {
-                    continue;
-                };
-                let fee_expected_rhs = pre_balance_plus_fee(fr, rhs, callback, &fee);
-                let missing_fee_rhs = pre_balance_word(fr, rhs, callback);
-                if post_call.is_some() && fee_expected_rhs {
+            // Normalize every inequality to `greater >= lesser`.
+            let (greater, lesser) = match f {
+                Fact::Ge(a, b) | Fact::Gt(a, b) => (a, b),
+                Fact::Le(a, b) | Fact::Lt(a, b) => (b, a),
+                _ => continue,
+            };
+            if post_balance_call(fr, greater, callback).is_some() {
+                if pre_balance_plus_fee(fr, lesser, callback, &fee) {
                     if dominates_exits {
                         return None;
                     }
                     balance_non_dominating = true;
-                } else if post_call.is_some() && missing_fee_rhs && !const_is_zero(&fee) {
+                } else if pre_balance_call(fr, lesser, callback).is_some() && !const_is_zero(&fee) {
                     balance_missing_fee = true;
                 }
-            } else if let Fact::Le(lhs, rhs) | Fact::Gt(rhs, lhs) = f
-                && matches!(lhs, Sym::ReturnWord(_))
-                && contains_return_word_generic(rhs, lhs)
+            } else if post_balance_call(fr, lesser, callback).is_some()
+                && (pre_balance_plus_fee(fr, greater, callback, &fee)
+                    || pre_balance_call(fr, greater, callback).is_some())
             {
                 balance_inverted = true;
             }
@@ -2241,19 +2491,12 @@ fn detect_missing_repayment_or_burn(fr: &FunctionReport) -> Option<Finding> {
     ))
 }
 
-fn calls_with_selector_before_after(fr: &FunctionReport, selector: [u8; 4]) -> Vec<&CallEvent> {
-    fr.calls()
-        .into_iter()
-        .filter(|c| c.selector == Some(selector))
-        .collect()
-}
-
 fn post_balance_call<'a>(
     fr: &'a FunctionReport,
-    lhs: &Sym,
+    expr: &Sym,
     callback: &CallEvent,
-) -> Option<Option<&'a CallEvent>> {
-    let Sym::ReturnWord(id) = lhs else {
+) -> Option<&'a CallEvent> {
+    let Sym::ReturnWord(id) = expr else {
         return None;
     };
     let call = fr.call_by_id(*id)?;
@@ -2263,8 +2506,7 @@ fn post_balance_call<'a>(
     if !event_after(fr, call.block_pc, call.pc, callback.block_pc, callback.pc) {
         return None;
     }
-    let _ = calls_with_selector_before_after;
-    Some(Some(call))
+    Some(call)
 }
 
 fn pre_balance_call<'a>(
@@ -2285,32 +2527,19 @@ fn pre_balance_call<'a>(
     Some(call)
 }
 
-fn pre_balance_word(fr: &FunctionReport, rhs: &Sym, callback: &CallEvent) -> bool {
-    pre_balance_call(fr, rhs, callback).is_some()
-}
-
 fn pre_balance_plus_fee(fr: &FunctionReport, rhs: &Sym, callback: &CallEvent, fee: &Sym) -> bool {
-    match rhs {
-        Sym::Add(a, b) => {
-            let expected = sym_add(
-                Sym::ReturnWord(
-                    pre_balance_call(fr, a, callback)
-                        .map(|c| c.id)
-                        .unwrap_or(usize::MAX),
-                ),
-                fee.clone(),
-            );
-            // Direct structural check below is more precise than the sentinel above.
-            (pre_balance_call(fr, a, callback).is_some()
-                && pre_balance_call(fr, b, callback).is_none()
-                && b.as_ref() == fee)
-                || (pre_balance_call(fr, b, callback).is_some()
-                    && pre_balance_call(fr, a, callback).is_none()
-                    && a.as_ref() == fee)
-                || expected == *rhs
-        }
-        _ => const_is_zero(fee) && pre_balance_call(fr, rhs, callback).is_some(),
+    if pre_balance_call(fr, rhs, callback).is_some() {
+        return const_is_zero(fee);
     }
+    if let Sym::Add(a, b) = rhs {
+        return (pre_balance_call(fr, a, callback).is_some()
+            && pre_balance_call(fr, b, callback).is_none()
+            && b.as_ref() == fee)
+            || (pre_balance_call(fr, b, callback).is_some()
+                && pre_balance_call(fr, a, callback).is_none()
+                && a.as_ref() == fee);
+    }
+    false
 }
 
 fn find_floor_fee_div(expr: &Sym) -> Option<()> {
@@ -2451,7 +2680,9 @@ fn detect_uncapped_flash_loan(fr: &FunctionReport) -> Option<Finding> {
     let token_arg = Sym::CalldataWord(0x24);
     let amount_arg = Sym::CalldataWord(0x44);
     let mut token_ok = false;
+    let mut token_inverted = false;
     let mut cap_ok = false;
+    let mut cap_inverted = false;
     for g in &valid_guards {
         for f in &g.facts {
             match f {
@@ -2460,6 +2691,13 @@ fn detect_uncapped_flash_loan(fr: &FunctionReport) -> Option<Finding> {
                         || (*b == token_arg && is_supported_token_expr(a))
                     {
                         token_ok = true;
+                    }
+                }
+                Fact::Ne(a, b) => {
+                    if (*a == token_arg && is_supported_token_expr(b))
+                        || (*b == token_arg && is_supported_token_expr(a))
+                    {
+                        token_inverted = true;
                     }
                 }
                 Fact::Le(a, b) if *a == amount_arg && is_cap_expr(b, &amount_arg) => {
@@ -2473,6 +2711,12 @@ fn detect_uncapped_flash_loan(fr: &FunctionReport) -> Option<Finding> {
                 }
                 Fact::Gt(a, b) if *b == amount_arg && is_cap_expr(a, &amount_arg) => {
                     cap_ok = true;
+                }
+                Fact::Ge(a, b) if *a == amount_arg && is_cap_expr(b, &amount_arg) => {
+                    cap_inverted = true;
+                }
+                Fact::Gt(a, b) if *a == amount_arg && is_cap_expr(b, &amount_arg) => {
+                    cap_inverted = true;
                 }
                 _ => {}
             }
@@ -2488,10 +2732,18 @@ fn detect_uncapped_flash_loan(fr: &FunctionReport) -> Option<Finding> {
         .unwrap_or(fr.entry_pc);
     let mut missing = Vec::new();
     if !token_ok {
-        missing.push("supported-token equality guard");
+        if token_inverted {
+            missing.push("inverted supported-token equality guard");
+        } else {
+            missing.push("supported-token equality guard");
+        }
     }
     if !cap_ok {
-        missing.push("amount <= maxFlashLoan cap guard");
+        if cap_inverted {
+            missing.push("inverted amount <= maxFlashLoan cap guard");
+        } else {
+            missing.push("amount <= maxFlashLoan cap guard");
+        }
     }
     Some(Finding::new(
         "FlashFeeZeroRoundingOrUncappedMax",
@@ -2514,11 +2766,33 @@ fn is_lender_expr(expr: &Sym) -> bool {
     }
 }
 
+fn is_storage_keyed_by_actor(expr: &Sym, actor: &Sym) -> bool {
+    matches!(expr, Sym::Storage(inner) if contains_actor(inner, actor))
+}
+
+fn is_xor_with_lender(expr: &Sym, actor: &Sym) -> bool {
+    match expr {
+        Sym::Xor(a, b) => {
+            (a.as_ref() == actor && is_lender_expr(b)) || (b.as_ref() == actor && is_lender_expr(a))
+        }
+        _ => false,
+    }
+}
+
 fn has_caller_lender_fact(facts: &[Fact]) -> bool {
     facts.iter().any(|f| match f {
         Fact::Eq(a, b) => {
-            (*a == Sym::Caller && is_lender_expr(b)) || (*b == Sym::Caller && is_lender_expr(a))
+            (*a == Sym::Caller && is_lender_expr(b))
+                || (*b == Sym::Caller && is_lender_expr(a))
+                || (const_is_zero(a) && is_xor_with_lender(b, &Sym::Caller))
+                || (const_is_zero(b) && is_xor_with_lender(a, &Sym::Caller))
+                || (is_storage_keyed_by_actor(a, &Sym::Caller)
+                    && const_val(b).is_some_and(|v| !v.is_zero()))
+                || (is_storage_keyed_by_actor(b, &Sym::Caller)
+                    && const_val(a).is_some_and(|v| !v.is_zero()))
         }
+        Fact::Zero(expr) => is_xor_with_lender(expr, &Sym::Caller),
+        Fact::NonZero(expr) => is_storage_keyed_by_actor(expr, &Sym::Caller),
         _ => false,
     })
 }
@@ -2528,6 +2802,7 @@ fn has_origin_lender_fact(facts: &[Fact]) -> bool {
         Fact::Eq(a, b) => {
             (*a == Sym::Origin && is_lender_expr(b)) || (*b == Sym::Origin && is_lender_expr(a))
         }
+        Fact::Zero(expr) => is_xor_with_lender(expr, &Sym::Origin),
         _ => false,
     })
 }
@@ -2535,8 +2810,13 @@ fn has_origin_lender_fact(facts: &[Fact]) -> bool {
 fn has_inverted_caller_fact(facts: &[Fact]) -> bool {
     facts.iter().any(|f| match f {
         Fact::Ne(a, b) => {
-            (*a == Sym::Caller && is_lender_expr(b)) || (*b == Sym::Caller && is_lender_expr(a))
+            (*a == Sym::Caller && is_lender_expr(b))
+                || (*b == Sym::Caller && is_lender_expr(a))
+                || (const_is_zero(a) && is_xor_with_lender(b, &Sym::Caller))
+                || (const_is_zero(b) && is_xor_with_lender(a, &Sym::Caller))
         }
+        Fact::NonZero(expr) => is_xor_with_lender(expr, &Sym::Caller),
+        Fact::Zero(expr) => is_storage_keyed_by_actor(expr, &Sym::Caller),
         _ => false,
     })
 }
@@ -2854,6 +3134,11 @@ impl Asm {
         self.code.extend_from_slice(&addr);
     }
 
+    fn push15(&mut self, bytes: [u8; 15]) {
+        self.code.push(0x6e);
+        self.code.extend_from_slice(&bytes);
+    }
+
     fn push32(&mut self, bytes: [u8; 32]) {
         self.code.push(0x7f);
         self.code.extend_from_slice(&bytes);
@@ -2991,18 +3276,31 @@ enum FeeMode {
 enum MagicGuardMode {
     Correct,
     WrongConst,
+    WrongNear,
     Inverted,
+    Xor,
+    XorInverted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallbackDecodeMode {
+    InlineRet,
+    ReturnDataCopy,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct LenderOpts {
     fee: FeeMode,
     token_guard: bool,
+    token_guard_inverted: bool,
     cap_guard: bool,
+    cap_guard_inverted: bool,
     success_guard: bool,
+    success_inverted: bool,
     size_guard: bool,
     magic_guard: Option<MagicGuardMode>,
     repayment: RepayMode,
+    callback_decode: CallbackDecodeMode,
     callback_split_non_dominating: bool,
     repayment_split_non_dominating: bool,
 }
@@ -3012,6 +3310,7 @@ enum RepayMode {
     FullTransferFrom,
     AmountOnlyTransferFrom,
     UncheckedReturnTransferFrom,
+    SuccessOnlyTransferFrom,
     None,
 }
 
@@ -3020,11 +3319,15 @@ impl Default for LenderOpts {
         Self {
             fee: FeeMode::Ceiling(FEE_BPS),
             token_guard: true,
+            token_guard_inverted: false,
             cap_guard: true,
+            cap_guard_inverted: false,
             success_guard: true,
+            success_inverted: false,
             size_guard: true,
             magic_guard: Some(MagicGuardMode::Correct),
             repayment: RepayMode::FullTransferFrom,
+            callback_decode: CallbackDecodeMode::InlineRet,
             callback_split_non_dominating: false,
             repayment_split_non_dominating: false,
         }
@@ -3033,7 +3336,12 @@ impl Default for LenderOpts {
 
 fn emit_callback_check_block(a: &mut Asm, opts: &LenderOpts) {
     if opts.success_guard {
-        emit_require_call_success(a, "revert");
+        if opts.success_inverted {
+            a.op(0x80); // DUP1: preserve success for the later POP
+            a.jumpi_to("revert"); // jump (revert) when call succeeded
+        } else {
+            emit_require_call_success(a, "revert");
+        }
     }
     if opts.size_guard {
         a.op(0x3d); // RETURNDATASIZE
@@ -3056,9 +3364,30 @@ fn emit_callback_check_block(a: &mut Asm, opts: &LenderOpts) {
                 a.op(0x15);
                 a.jumpi_to("revert");
             }
+            MagicGuardMode::WrongNear => {
+                let mut near = CALLBACK_SUCCESS;
+                near[31] ^= 0x01;
+                a.push32(near);
+                a.op(0x14);
+                a.op(0x15);
+                a.jumpi_to("revert");
+            }
             MagicGuardMode::Inverted => {
                 a.push32(CALLBACK_SUCCESS);
                 a.op(0x14);
+                a.jumpi_to("revert");
+            }
+            MagicGuardMode::Xor => {
+                a.push32(CALLBACK_SUCCESS);
+                a.op(0x18); // XOR
+                a.op(0x15); // ISZERO
+                a.op(0x15); // ISZERO -> revert when XOR != 0
+                a.jumpi_to("revert");
+            }
+            MagicGuardMode::XorInverted => {
+                a.push32(CALLBACK_SUCCESS);
+                a.op(0x18); // XOR
+                a.op(0x15); // ISZERO -> revert when XOR == 0
                 a.jumpi_to("revert");
             }
         }
@@ -3081,13 +3410,21 @@ fn emit_lender_body(a: &mut Asm, opts: &LenderOpts) {
         emit_calldata_load(a, 0x24);
         a.push20(TOKEN_ADDR);
         a.op(0x14);
-        a.op(0x15);
-        a.jumpi_to("revert");
+        if opts.token_guard_inverted {
+            a.jumpi_to("revert");
+        } else {
+            a.op(0x15);
+            a.jumpi_to("revert");
+        }
     }
     if opts.cap_guard {
         emit_calldata_load(a, 0x44);
         a.push_u64_min(CAP_LIMIT);
-        a.op(0x11); // GT: amount > cap
+        if opts.cap_guard_inverted {
+            a.op(0x10); // LT: amount < cap (inverted guard)
+        } else {
+            a.op(0x11); // GT: amount > cap
+        }
         a.jumpi_to("revert");
     }
     emit_fee_formula(a, 0x44, opts.fee);
@@ -3113,7 +3450,18 @@ fn emit_lender_body(a: &mut Asm, opts: &LenderOpts) {
     emit_mstore_at(a, 0x64);
     a.push_u8(0xa0);
     emit_mstore_at(a, 0x84);
-    emit_call_receiver_target(a, 0xa4, 0x80, 0x20);
+    match opts.callback_decode {
+        CallbackDecodeMode::InlineRet => {
+            emit_call_receiver_target(a, 0xa4, 0x80, 0x20);
+        }
+        CallbackDecodeMode::ReturnDataCopy => {
+            emit_call_receiver_target(a, 0xa4, 0, 0);
+            a.push_u8(0x20); // size
+            a.push_u8(0x00); // offset
+            a.push_u8(0x80); // dest
+            a.op(0x3e); // RETURNDATACOPY
+        }
+    }
 
     if opts.callback_split_non_dominating {
         a.op(0x34); // CALLVALUE
@@ -3136,7 +3484,9 @@ fn emit_lender_body(a: &mut Asm, opts: &LenderOpts) {
         a.op(0x30); // ADDRESS
         emit_mstore_at(a, 0x24);
         match opts.repayment {
-            RepayMode::FullTransferFrom | RepayMode::UncheckedReturnTransferFrom => {
+            RepayMode::FullTransferFrom
+            | RepayMode::UncheckedReturnTransferFrom
+            | RepayMode::SuccessOnlyTransferFrom => {
                 emit_calldata_load(a, 0x44);
                 a.push_u16(FEE_MEM);
                 a.op(0x51);
@@ -3161,6 +3511,10 @@ fn emit_lender_body(a: &mut Asm, opts: &LenderOpts) {
                 }
                 RepayMode::UncheckedReturnTransferFrom => {
                     a.op(0x50); // POP unchecked success, no return-data check
+                }
+                RepayMode::SuccessOnlyTransferFrom => {
+                    emit_require_call_success(a, "revert");
+                    a.op(0x50); // POP success but ignore returned bool
                 }
                 RepayMode::AmountOnlyTransferFrom => {
                     emit_require_call_success(a, "revert");
@@ -3352,11 +3706,104 @@ fn build_zero_fee_minter_contract() -> Vec<u8> {
     a.assemble()
 }
 
+fn build_fee_burn_minter_contract(sequential_burn: bool) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.op(0x36);
+    a.push_u8(4);
+    a.op(0x10);
+    a.jumpi_to("revert");
+    a.push_u8(0);
+    a.op(0x35);
+    a.push_u8(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_selector(SEL_FLASH_LOAN);
+    a.op(0x14);
+    a.jumpi_to("flash_loan");
+    a.op(0x80);
+    a.push_selector(SEL_MAX_FLASH_LOAN);
+    a.op(0x14);
+    a.jumpi_to("max_flash_loan");
+    a.op(0x80);
+    a.push_selector(SEL_FLASH_FEE);
+    a.op(0x14);
+    a.jumpi_to("flash_fee");
+    a.jump_to("revert");
+
+    a.jumpdest("flash_loan");
+    emit_calldata_load(&mut a, 0x24);
+    a.push20(TOKEN_ADDR);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi_to("revert");
+    emit_calldata_load(&mut a, 0x44);
+    a.push_u64_min(CAP_LIMIT);
+    a.op(0x11);
+    a.jumpi_to("revert");
+    emit_fee_formula(&mut a, 0x44, FeeMode::Ceiling(FEE_BPS));
+    a.push_u16(FEE_MEM);
+    a.op(0x52);
+
+    // totalSupply += amount (mint)
+    a.push_u8(1);
+    a.op(0x54);
+    emit_calldata_load(&mut a, 0x44);
+    a.op(0x01);
+    a.push_u8(1);
+    a.op(0x55);
+
+    // callback
+    emit_begin_call_data(&mut a, SEL_ON_FLASH_LOAN);
+    a.op(0x33);
+    emit_mstore_at(&mut a, 0x04);
+    emit_store_mem_word_from_calldata(&mut a, 0x24, 0x24);
+    emit_store_mem_word_from_calldata(&mut a, 0x44, 0x44);
+    a.push_u16(FEE_MEM);
+    a.op(0x51);
+    emit_mstore_at(&mut a, 0x64);
+    a.push_u8(0xa0);
+    emit_mstore_at(&mut a, 0x84);
+    emit_call_receiver_target(&mut a, 0xa4, 0x80, 0x20);
+    let opts = LenderOpts::default();
+    emit_callback_check_block(&mut a, &opts);
+    a.op(0x50);
+
+    // totalSupply -= (amount + fee)
+    a.push_u8(1);
+    a.op(0x54);
+    if sequential_burn {
+        emit_calldata_load(&mut a, 0x44);
+        a.op(0x03);
+        a.push_u16(FEE_MEM);
+        a.op(0x51);
+        a.op(0x03);
+    } else {
+        emit_calldata_load(&mut a, 0x44);
+        a.push_u16(FEE_MEM);
+        a.op(0x51);
+        a.op(0x01);
+        a.op(0x03);
+    }
+    a.push_u8(1);
+    a.op(0x55);
+    a.op(0x00);
+
+    emit_max_flash_loan_body(&mut a);
+    emit_flash_fee_body(&mut a, FeeMode::Ceiling(FEE_BPS));
+    a.jumpdest("revert");
+    a.push_u8(0);
+    a.push_u8(0);
+    a.op(0xfd);
+    a.assemble()
+}
+
 #[derive(Clone, Copy, Debug)]
 enum BalanceMode {
     Full,
+    FullReversed,
     MissingFee,
     Inverted,
+    NonDominating,
 }
 
 fn build_balance_delta_lender(mode: BalanceMode) -> Vec<u8> {
@@ -3428,6 +3875,14 @@ fn build_balance_delta_lender(mode: BalanceMode) -> Vec<u8> {
     emit_callback_check_block(&mut a, &opts);
     a.op(0x50);
 
+    if matches!(mode, BalanceMode::NonDominating) {
+        a.op(0x34); // CALLVALUE
+        a.op(0x15); // ISZERO
+        a.jumpi_to("bal_check");
+        a.op(0x00); // early STOP with no invariant check
+        a.jumpdest("bal_check");
+    }
+
     // balanceOf(this) after
     emit_begin_call_data(&mut a, SEL_BALANCE_OF);
     a.op(0x30);
@@ -3438,7 +3893,7 @@ fn build_balance_delta_lender(mode: BalanceMode) -> Vec<u8> {
 
     // post >= pre + fee (or variant)
     match mode {
-        BalanceMode::Full => {
+        BalanceMode::Full | BalanceMode::NonDominating => {
             emit_mload(&mut a, 0x80);
             a.push_u16(PRE_BAL_MEM);
             a.op(0x51);
@@ -3446,6 +3901,17 @@ fn build_balance_delta_lender(mode: BalanceMode) -> Vec<u8> {
             a.op(0x51);
             a.op(0x01);
             a.op(0x10); // LT: post < pre + fee
+            a.jumpi_to("revert");
+        }
+        BalanceMode::FullReversed => {
+            // pre + fee <= post, implemented as revert if pre + fee > post.
+            a.push_u16(PRE_BAL_MEM);
+            a.op(0x51);
+            a.push_u16(FEE_MEM);
+            a.op(0x51);
+            a.op(0x01);
+            emit_mload(&mut a, 0x80);
+            a.op(0x11); // GT: pre + fee > post
             a.jumpi_to("revert");
         }
         BalanceMode::MissingFee => {
@@ -3480,10 +3946,17 @@ fn build_balance_delta_lender(mode: BalanceMode) -> Vec<u8> {
 struct BorrowerOpts {
     caller_guard: bool,
     immutable_lender: bool,
+    push15_lender: bool,
+    mapping_lender: bool,
+    bool_mapping_lender: bool,
+    xor_caller_guard: bool,
     origin_guard: bool,
     inverted_caller: bool,
     initiator_guard: bool,
+    initiator_offset: u8,
     initiator_after_mutation: bool,
+    mutation_before_auth: bool,
+    call_before_auth: bool,
     mutate: bool,
 }
 
@@ -3492,10 +3965,17 @@ impl Default for BorrowerOpts {
         Self {
             caller_guard: true,
             immutable_lender: false,
+            push15_lender: false,
+            mapping_lender: false,
+            bool_mapping_lender: false,
+            xor_caller_guard: false,
             origin_guard: false,
             inverted_caller: false,
             initiator_guard: true,
+            initiator_offset: 4,
             initiator_after_mutation: false,
+            mutation_before_auth: false,
+            call_before_auth: false,
             mutate: true,
         }
     }
@@ -3512,39 +3992,94 @@ fn emit_borrower_mutation(a: &mut Asm) {
 
 fn emit_borrower_body(a: &mut Asm, opts: BorrowerOpts) {
     a.jumpdest("on_flash_loan");
+    if opts.call_before_auth {
+        // Pre-auth STATICCALL (a sensitive outbound call).
+        for _ in 0..6 {
+            a.push_u8(0);
+        }
+        a.op(0xfa);
+        a.op(0x50);
+    }
+    if opts.mutation_before_auth {
+        emit_borrower_mutation(a);
+    }
     if opts.caller_guard {
-        if opts.origin_guard {
-            a.op(0x32);
-        } else {
+        if opts.bool_mapping_lender {
+            // require(isLender[msg.sender])
             a.op(0x33);
-        }
-        if opts.immutable_lender {
-            a.push20(LENDER_ADDR);
-        } else {
+            a.push_u8(0);
+            a.op(0x52);
             a.push_u8(2);
+            a.push_u8(0x20);
+            a.op(0x52);
+            a.push_u16(0x40);
+            a.push_u8(0);
+            a.op(0x20);
             a.op(0x54);
-        }
-        a.op(0x14);
-        if opts.inverted_caller {
-            a.jumpi_to("revert");
+            if opts.inverted_caller {
+                a.jumpi_to("revert");
+            } else {
+                a.op(0x15);
+                a.jumpi_to("revert");
+            }
         } else {
-            a.op(0x15);
-            a.jumpi_to("revert");
+            if opts.origin_guard {
+                a.op(0x32);
+            } else {
+                a.op(0x33);
+            }
+            if opts.immutable_lender {
+                a.push20(LENDER_ADDR);
+            } else if opts.push15_lender {
+                a.push15([0x33; 15]);
+            } else if opts.mapping_lender {
+                // SLOAD(keccak256(token || lenderSlot))
+                emit_calldata_load(a, 0x24);
+                a.push_u8(0);
+                a.op(0x52);
+                a.push_u8(2);
+                a.push_u8(0x20);
+                a.op(0x52);
+                a.push_u16(0x40);
+                a.push_u8(0);
+                a.op(0x20);
+                a.op(0x54);
+            } else {
+                a.push_u8(2);
+                a.op(0x54);
+            }
+            if opts.xor_caller_guard {
+                a.op(0x18); // XOR
+                if opts.inverted_caller {
+                    a.op(0x15); // ISZERO
+                    a.jumpi_to("revert");
+                } else {
+                    a.jumpi_to("revert");
+                }
+            } else {
+                a.op(0x14);
+                if opts.inverted_caller {
+                    a.jumpi_to("revert");
+                } else {
+                    a.op(0x15);
+                    a.jumpi_to("revert");
+                }
+            }
         }
     }
     if opts.initiator_guard && !opts.initiator_after_mutation {
-        a.push_u8(4);
+        a.push_u8(opts.initiator_offset);
         a.op(0x35);
         a.op(0x30);
         a.op(0x14);
         a.op(0x15);
         a.jumpi_to("revert");
     }
-    if opts.mutate {
+    if opts.mutate && !opts.mutation_before_auth {
         emit_borrower_mutation(a);
     }
     if opts.initiator_guard && opts.initiator_after_mutation {
-        a.push_u8(4);
+        a.push_u8(opts.initiator_offset);
         a.op(0x35);
         a.op(0x30);
         a.op(0x14);
@@ -4337,4 +4872,504 @@ fn unique_constant_selectors_are_eight_hex_chars() {
         let hex = hex_of(&sel);
         assert_eq!(hex.len(), 8);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clean_callback_xor_iszero_magic_comparison() {
+    let opts = LenderOpts {
+        magic_guard: Some(MagicGuardMode::Xor),
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    assert!(
+        analysis.findings.is_empty(),
+        "secure XOR magic check produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn detects_callback_inverted_xor_magic_comparison() {
+    let opts = LenderOpts {
+        magic_guard: Some(MagicGuardMode::XorInverted),
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashLoanMissingMagicCallbackReturnCheck")
+        .expect("expected callback finding");
+    assert!(f.reason.contains("inverted") || f.reason.contains("CALLBACK_SUCCESS"));
+}
+
+#[test]
+fn clean_callback_returndatacopy_return_decode() {
+    let opts = LenderOpts {
+        callback_decode: CallbackDecodeMode::ReturnDataCopy,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    assert!(
+        analysis.findings.is_empty(),
+        "secure RETURNDATACOPY decoding produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn detects_callback_returndatacopy_missing_magic() {
+    let opts = LenderOpts {
+        callback_decode: CallbackDecodeMode::ReturnDataCopy,
+        magic_guard: None,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    assert!(has_finding(
+        &analysis,
+        "FlashLoanMissingMagicCallbackReturnCheck"
+    ));
+}
+
+#[test]
+fn detects_callback_wrong_magic_near_hash() {
+    let opts = LenderOpts {
+        magic_guard: Some(MagicGuardMode::WrongNear),
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashLoanMissingMagicCallbackReturnCheck")
+        .expect("expected callback finding");
+    assert!(f.reason.contains("wrong magic") || f.reason.contains("CALLBACK_SUCCESS"));
+}
+
+#[test]
+fn detects_callback_inverted_success_polarity() {
+    let opts = LenderOpts {
+        success_inverted: true,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashLoanMissingMagicCallbackReturnCheck")
+        .expect("expected callback finding");
+    assert!(f.reason.contains("inverted call-success polarity"));
+}
+
+#[test]
+fn dead_block_decoy_callback_success_cannot_mask_missing_magic() {
+    let opts = LenderOpts {
+        magic_guard: None,
+        ..LenderOpts::default()
+    };
+    let mut a = Asm::new();
+    a.op(0x36);
+    a.push_u8(4);
+    a.op(0x10);
+    a.jumpi_to("revert");
+    a.push_u8(0);
+    a.op(0x35);
+    a.push_u8(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_selector(SEL_FLASH_LOAN);
+    a.op(0x14);
+    a.jumpi_to("flash_loan");
+    a.jump_to("revert");
+    emit_lender_body(&mut a, &opts);
+    add_flash_fee_tail(&mut a);
+    // Unreachable decoy block containing the correct magic comparison.
+    a.jumpdest("dead_magic_checks");
+    emit_mload(&mut a, 0x80);
+    a.push32(CALLBACK_SUCCESS);
+    a.op(0x14);
+    a.op(0x15);
+    a.jumpi_to("revert");
+    a.op(0x00);
+    a.jumpdest("revert");
+    a.push_u8(0);
+    a.push_u8(0);
+    a.op(0xfd);
+    let analysis = analyze_contract(&a.assemble());
+    assert!(has_finding(
+        &analysis,
+        "FlashLoanMissingMagicCallbackReturnCheck"
+    ));
+}
+
+#[test]
+fn clean_balance_delta_reversed_operand_order() {
+    let raw = build_balance_delta_lender(BalanceMode::FullReversed);
+    let analysis = analyze_contract(&raw);
+    assert!(
+        analysis.findings.is_empty(),
+        "reversed full invariant produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn balance_delta_inverted_reason_mentions_polarity() {
+    let raw = build_balance_delta_lender(BalanceMode::Inverted);
+    let analysis = analyze_contract(&raw);
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashMintMissingRepaymentOrBurnCheck")
+        .expect("expected repayment finding");
+    assert!(
+        f.reason.contains("inverted"),
+        "unexpected reason: {}",
+        f.reason
+    );
+}
+
+#[test]
+fn detects_balance_delta_non_dominating_invariant() {
+    let raw = build_balance_delta_lender(BalanceMode::NonDominating);
+    let analysis = analyze_contract(&raw);
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashMintMissingRepaymentOrBurnCheck")
+        .expect("expected repayment finding");
+    assert!(
+        f.reason.contains("not dominating"),
+        "unexpected reason: {}",
+        f.reason
+    );
+}
+
+#[test]
+fn detects_transfer_from_success_only_ignored_return_bool() {
+    let opts = LenderOpts {
+        repayment: RepayMode::SuccessOnlyTransferFrom,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashMintMissingRepaymentOrBurnCheck")
+        .expect("expected repayment finding");
+    assert!(f.reason.contains("transferFrom") || f.reason.contains("return"));
+}
+
+#[test]
+fn clean_fee_charging_flash_mint_burn() {
+    for sequential in [false, true] {
+        let raw = build_fee_burn_minter_contract(sequential);
+        let analysis = analyze_contract(&raw);
+        assert!(
+            analysis.findings.is_empty(),
+            "clean fee flash-mint burn (sequential={sequential}) produced: {:?}",
+            analysis.findings
+        );
+    }
+}
+
+#[test]
+fn detects_flash_loan_inverted_supported_token_guard() {
+    let opts = LenderOpts {
+        token_guard_inverted: true,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashFeeZeroRoundingOrUncappedMax")
+        .expect("expected uncapped finding");
+    assert!(f.reason.contains("supported-token"));
+}
+
+#[test]
+fn detects_flash_loan_inverted_cap_guard() {
+    let opts = LenderOpts {
+        cap_guard_inverted: true,
+        ..LenderOpts::default()
+    };
+    let analysis = analyze_contract(&build_lender_contract(opts));
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashFeeZeroRoundingOrUncappedMax")
+        .expect("expected uncapped finding");
+    assert!(f.reason.contains("maxFlashLoan") || f.reason.contains("cap"));
+}
+
+#[test]
+fn clean_floor_fee_zero_bps_rate() {
+    let raw = build_flash_fee_only_contract(FeeMode::Floor(0));
+    let analysis = analyze_contract(&raw);
+    assert!(
+        !has_finding(&analysis, "FlashFeeZeroRoundingOrUncappedMax"),
+        "zero-rate fee produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn clean_borrower_with_storage_mapping_lender() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        mapping_lender: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(
+        analysis.findings.is_empty(),
+        "mapping lender produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn clean_borrower_with_push15_immutable_lender() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        push15_lender: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(
+        analysis.findings.is_empty(),
+        "push15 immutable lender produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn clean_borrower_xor_caller_auth() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        xor_caller_guard: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(
+        analysis.findings.is_empty(),
+        "XOR caller auth produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn detects_borrower_wrong_initiator_offset() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        initiator_offset: 0x24,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashBorrowerUnauthenticatedCallback")
+        .expect("expected borrower finding");
+    assert!(f.reason.contains("initiator"));
+}
+
+#[test]
+fn detects_borrower_initiator_without_caller() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        caller_guard: false,
+        initiator_guard: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashBorrowerUnauthenticatedCallback")
+        .expect("expected borrower finding");
+    assert!(f.reason.contains("msg.sender"));
+}
+
+#[test]
+fn detects_borrower_auth_after_sstore() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        mutation_before_auth: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(has_finding(
+        &analysis,
+        "FlashBorrowerUnauthenticatedCallback"
+    ));
+}
+
+#[test]
+fn detects_borrower_auth_after_call() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        call_before_auth: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(has_finding(
+        &analysis,
+        "FlashBorrowerUnauthenticatedCallback"
+    ));
+}
+
+#[test]
+fn malformed_huge_memory_offsets_do_not_panic() {
+    let mut a = Asm::new();
+    a.op(0x36);
+    a.push_u8(4);
+    a.op(0x10);
+    a.jumpi_to("revert");
+    a.push_u8(0);
+    a.op(0x35);
+    a.push_u8(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_selector(SEL_FLASH_LOAN);
+    a.op(0x14);
+    a.jumpi_to("flash_loan");
+    a.jump_to("revert");
+    a.jumpdest("flash_loan");
+    let push_u64_max = |a: &mut Asm| {
+        a.code.push(0x67);
+        a.code.extend_from_slice(&[0xff; 8]);
+    };
+    // MSTORE at u64::MAX.
+    a.push_u8(0x42);
+    push_u64_max(&mut a);
+    a.op(0x52);
+    // MLOAD at u64::MAX.
+    push_u64_max(&mut a);
+    a.op(0x51);
+    a.op(0x50);
+    // CALL with huge argsOffset and retOffset.
+    a.push_u8(0);
+    push_u64_max(&mut a);
+    a.push_u16(0x44);
+    push_u64_max(&mut a);
+    a.push_u8(0);
+    a.push20(TOKEN_ADDR);
+    a.push_u16(0xffff);
+    a.op(0xf1);
+    a.op(0x50);
+    a.op(0x00);
+    a.jumpdest("revert");
+    a.push_u8(0);
+    a.push_u8(0);
+    a.op(0xfd);
+    let analysis = analyze_contract(&a.assemble());
+    assert!(analysis.report_json.starts_with('{'));
+}
+
+#[test]
+fn cbor_metadata_clean_checks_cannot_mask_vulnerable_lender() {
+    let mut raw = build_lender_contract(LenderOpts {
+        magic_guard: None,
+        repayment: RepayMode::None,
+        ..LenderOpts::default()
+    });
+    let mut payload = vec![0xa4, 0x64];
+    payload.extend_from_slice(b"ipfs");
+    payload.extend_from_slice(&[0x58, 0x20]);
+    for i in 0..32u8 {
+        payload.push(i.wrapping_mul(13));
+    }
+    // Decoy clean callback magic and repayment fragments inside metadata.
+    payload.push(0x7f);
+    payload.extend_from_slice(&CALLBACK_SUCCESS);
+    payload.extend_from_slice(&[0x14, 0x15, 0x63, 0x23, 0xb8, 0x72, 0xdd, 0x00, 0xfd]);
+    raw = append_cbor_metadata(raw, &payload);
+    let analysis = analyze_contract(&raw);
+    assert!(has_finding(
+        &analysis,
+        "FlashLoanMissingMagicCallbackReturnCheck"
+    ));
+    assert!(has_finding(
+        &analysis,
+        "FlashMintMissingRepaymentOrBurnCheck"
+    ));
+}
+
+#[test]
+fn json_escaping_all_control_chars_roundtrips() {
+    let mut tricky = String::new();
+    for c in 0u8..=0x1f {
+        tricky.push(c as char);
+    }
+    tricky.push_str("quote=\" slash=\\ unicode=\u{00e9}\u{2603}");
+    let escaped = json_string(&tricky);
+    let parsed: serde_json::Value = serde_json::from_str(&escaped).expect("valid json");
+    assert_eq!(parsed.as_str(), Some(tricky.as_str()));
+}
+
+#[test]
+fn adversarial_24k_many_blocks_latency_under_one_second() {
+    let mut a = Asm::new();
+    a.op(0x36);
+    a.push_u8(4);
+    a.op(0x10);
+    a.jumpi_to("revert");
+    a.push_u8(0);
+    a.op(0x35);
+    a.push_u8(0xe0);
+    a.op(0x1c);
+    a.op(0x80);
+    a.push_selector(SEL_FLASH_LOAN);
+    a.op(0x14);
+    a.jumpi_to("flash_loan");
+    a.jump_to("revert");
+    a.jumpdest("flash_loan");
+    while a.code.len() < 24 * 1024 {
+        a.op(0x5b); // JUMPDEST: split into a new block
+        a.op(0x5f);
+        a.op(0x80);
+        a.op(0x01);
+        a.op(0x50);
+    }
+    a.op(0x00);
+    a.jumpdest("revert");
+    a.push_u8(0);
+    a.push_u8(0);
+    a.op(0xfd);
+    let raw = a.assemble();
+    assert!(raw.len() >= 24 * 1024);
+    let start = Instant::now();
+    let analysis = analyze_contract(&raw);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_millis() < 1000, "analysis took {:?}", elapsed);
+    assert!(analysis.report_json.len() < 200_000);
+}
+
+#[test]
+fn clean_borrower_with_boolean_lender_mapping() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        bool_mapping_lender: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    assert!(
+        analysis.findings.is_empty(),
+        "boolean lender mapping produced findings: {:?}",
+        analysis.findings
+    );
+}
+
+#[test]
+fn detects_borrower_inverted_boolean_lender_mapping() {
+    let raw = build_borrower_contract(BorrowerOpts {
+        bool_mapping_lender: true,
+        inverted_caller: true,
+        ..BorrowerOpts::default()
+    });
+    let analysis = analyze_contract(&raw);
+    let f = analysis
+        .findings
+        .iter()
+        .find(|f| f.code == "FlashBorrowerUnauthenticatedCallback")
+        .expect("expected borrower finding");
+    assert!(f.reason.contains("inverted") || f.reason.contains("msg.sender"));
 }
