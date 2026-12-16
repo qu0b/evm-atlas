@@ -228,20 +228,82 @@ impl Expr {
     }
 }
 
+const ALL_ONES_WORD: Word = [0xff; 32];
+
+fn word_and(a: &Word, b: &Word) -> Word {
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = a[i] & b[i];
+    }
+    out
+}
+
+fn word_shl(value: &Word, shift: u64) -> Word {
+    if shift >= 256 {
+        return ZERO_WORD;
+    }
+    let bits = shift as usize;
+    let byte_shift = bits / 8;
+    let bit_shift = bits % 8;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let src = i + byte_shift;
+        if src < 32 {
+            let mut byte = value[src] >> bit_shift;
+            if bit_shift != 0 && src + 1 < 32 {
+                byte |= value[src + 1] << (8 - bit_shift);
+            }
+            *slot = byte;
+        }
+    }
+    out
+}
+
+fn word_shr(value: &Word, shift: u64) -> Word {
+    if shift >= 256 {
+        return ZERO_WORD;
+    }
+    let bits = shift as usize;
+    let byte_shift = bits / 8;
+    let bit_shift = bits % 8;
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        if i >= byte_shift {
+            let src = i - byte_shift;
+            let mut byte = value[src] << bit_shift;
+            if bit_shift != 0 && src > 0 {
+                byte |= value[src - 1] >> (8 - bit_shift);
+            }
+            *slot = byte;
+        }
+    }
+    out
+}
+
 fn expr_const(expr: &Expr) -> Option<Word> {
     match expr {
         Expr::Const(word) => Some(*word),
+        Expr::Un("NOT", inner) => {
+            let a = expr_const(inner)?;
+            let mut out = [0u8; 32];
+            for i in 0..32 {
+                out[i] = !a[i];
+            }
+            Some(out)
+        }
+        Expr::Un("ISZERO", inner) => {
+            let a = expr_const(inner)?;
+            if word_is_zero(&a) {
+                Some(word_from_u64(1))
+            } else {
+                Some(ZERO_WORD)
+            }
+        }
         Expr::Bin(op, lhs, rhs) => {
             let a = expr_const(lhs)?;
             let b = expr_const(rhs)?;
             match *op {
-                "AND" => {
-                    let mut out = [0u8; 32];
-                    for i in 0..32 {
-                        out[i] = a[i] & b[i];
-                    }
-                    Some(out)
-                }
+                "AND" => Some(word_and(&a, &b)),
                 "OR" => {
                     let mut out = [0u8; 32];
                     for i in 0..32 {
@@ -256,10 +318,15 @@ fn expr_const(expr: &Expr) -> Option<Word> {
                     }
                     Some(out)
                 }
-                _ => {
-                    let _ = word_as_u64;
-                    None
+                "SHL" => {
+                    let shift = word_as_u64(&a)?;
+                    Some(word_shl(&b, shift))
                 }
+                "SHR" => {
+                    let shift = word_as_u64(&a)?;
+                    Some(word_shr(&b, shift))
+                }
+                _ => None,
             }
         }
         _ => None,
@@ -270,24 +337,26 @@ fn expr_is_zero_constant(expr: &Expr) -> bool {
     expr_const(expr).is_some_and(|w| word_is_zero(&w))
 }
 
-/// Strip boolean wrappers / masks to recover a static `SLOAD(slot)` slot word.
-fn slot_of_expr(expr: &Expr) -> Option<Word> {
+/// Recover a static `SLOAD(slot)` slot word plus the bit mask applied to the loaded word.
+fn slot_mask_of_expr(expr: &Expr) -> Option<(Word, Word)> {
     match expr {
-        Expr::Sload(key) => expr_const(key),
+        Expr::Sload(key) => expr_const(key).map(|slot| (slot, ALL_ONES_WORD)),
         Expr::Bin("AND", lhs, rhs) => {
-            if expr_const(lhs).is_some() {
-                slot_of_expr(rhs)
-            } else if expr_const(rhs).is_some() {
-                slot_of_expr(lhs)
+            if let Some(mask) = expr_const(lhs) {
+                let (slot, inner_mask) = slot_mask_of_expr(rhs)?;
+                Some((slot, word_and(&inner_mask, &mask)))
+            } else if let Some(mask) = expr_const(rhs) {
+                let (slot, inner_mask) = slot_mask_of_expr(lhs)?;
+                Some((slot, word_and(&inner_mask, &mask)))
             } else {
                 None
             }
         }
         Expr::Bin("OR", lhs, rhs) => {
             if expr_is_zero_constant(lhs) {
-                slot_of_expr(rhs)
+                slot_mask_of_expr(rhs)
             } else if expr_is_zero_constant(rhs) {
-                slot_of_expr(lhs)
+                slot_mask_of_expr(lhs)
             } else {
                 None
             }
@@ -295,6 +364,11 @@ fn slot_of_expr(expr: &Expr) -> Option<Word> {
         Expr::Bin(op, _, _) if matches!(*op, "SHL" | "SHR") => None,
         _ => None,
     }
+}
+
+/// Strip masks/boolean wrappers to recover a static `SLOAD(slot)` slot word.
+fn slot_of_expr(expr: &Expr) -> Option<Word> {
+    slot_mask_of_expr(expr).map(|(slot, _)| slot)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,9 +418,26 @@ fn negate_bexpr(expr: BExpr) -> BExpr {
     }
 }
 
+fn address_const_pair(lhs: &Expr, rhs: &Expr) -> Option<(Expr, Expr)> {
+    match (lhs, rhs) {
+        (Expr::Address, other) if expr_const(other).is_some() => {
+            Some((Expr::Address, other.clone()))
+        }
+        (other, Expr::Address) if expr_const(other).is_some() => {
+            Some((Expr::Address, other.clone()))
+        }
+        _ => None,
+    }
+}
+
 fn to_bexpr(expr: &Expr) -> BExpr {
     match expr {
         Expr::Un("ISZERO", inner) => {
+            if let Expr::Bin("XOR", lhs, rhs) = &**inner
+                && let Some((addr, constant)) = address_const_pair(lhs, rhs)
+            {
+                return BExpr::Cmp("EQ", addr, constant);
+            }
             if looks_boolean(inner) {
                 negate_bexpr(to_bexpr(inner))
             } else {
@@ -383,6 +474,12 @@ fn to_bexpr(expr: &Expr) -> BExpr {
         Expr::Bin("GT", lhs, rhs) => BExpr::Cmp("GT", (**lhs).clone(), (**rhs).clone()),
         Expr::Bin("SLT", lhs, rhs) => BExpr::Cmp("SLT", (**lhs).clone(), (**rhs).clone()),
         Expr::Bin("SGT", lhs, rhs) => BExpr::Cmp("SGT", (**lhs).clone(), (**rhs).clone()),
+        Expr::Bin("XOR", lhs, rhs) => {
+            if let Some((addr, constant)) = address_const_pair(lhs, rhs) {
+                return BExpr::Cmp("NE", addr, constant);
+            }
+            BExpr::Truthy(expr.clone())
+        }
         Expr::Bin("AND", lhs, rhs) if looks_boolean(lhs) && looks_boolean(rhs) => {
             BExpr::And(Box::new(to_bexpr(lhs)), Box::new(to_bexpr(rhs)))
         }
@@ -429,9 +526,18 @@ fn eval_word(expr: &Expr, address: Option<Word>) -> Option<Word> {
                 }
                 Some(out)
             }
-            _ => None,
+            "XOR" => {
+                let a = eval_word(lhs, address)?;
+                let b = eval_word(rhs, address)?;
+                let mut out = [0u8; 32];
+                for i in 0..32 {
+                    out[i] = a[i] ^ b[i];
+                }
+                Some(out)
+            }
+            _ => expr_const(expr),
         },
-        _ => None,
+        _ => expr_const(expr),
     }
 }
 
@@ -497,93 +603,109 @@ struct InitGuardClass {
     inverted_slots: BTreeSet<Word>,
 }
 
-fn classify_init_cmp(op: &'static str, lhs: &Expr, rhs: &Expr, out: &mut InitGuardClass) {
-    let lhs_slot = slot_of_expr(lhs);
-    let rhs_slot = slot_of_expr(rhs);
-    let lhs_const = expr_const(lhs);
-    let rhs_const = expr_const(rhs);
+fn mask_checks_initialized_low_byte(mask: &Word) -> bool {
+    // Both OZ v4 `uint8 _initialized` and OZ v5 `uint64 _initialized` occupy the low byte of
+    // their slot. A guard that masks off the low byte (for example only testing the
+    // `_initializing` flag at byte 1) cannot prove the initializer version is zero/maxed.
+    mask[31] == 0xff
+}
 
+fn insert_valid_if_field_checked(out: &mut InitGuardClass, slot: Word, mask: &Word) {
+    if mask_checks_initialized_low_byte(mask) {
+        out.valid_slots.insert(slot);
+    }
+}
+
+fn classify_init_cmp(op: &'static str, lhs: &Expr, rhs: &Expr, out: &mut InitGuardClass) {
     // `slot != 0` / `slot > 0` / `slot >= 1` -> revert when initialized (valid freshness lock).
     // `slot == 0` / `slot <= 0` / `slot < 1` -> revert when uninitialized (inverted polarity).
-    if let Some(slot) = lhs_slot {
-        if let Some(c) = rhs_const.and_then(|w| word_as_u64(&w)) {
+    if let Some((slot, mask)) = slot_mask_of_expr(lhs) {
+        if let Some(c) = expr_const(rhs).and_then(|w| word_as_u64(&w)) {
             match op {
                 "NE" if c == 0 => {
-                    out.valid_slots.insert(slot);
-                    return;
+                    insert_valid_if_field_checked(out, slot, &mask);
                 }
                 "EQ" if c == 0 => {
                     out.inverted_slots.insert(slot);
-                    return;
                 }
                 "GT" if c == 0 => {
-                    out.valid_slots.insert(slot);
-                    return;
+                    insert_valid_if_field_checked(out, slot, &mask);
                 }
                 "GE" if c == 1 => {
-                    out.valid_slots.insert(slot);
-                    return;
+                    insert_valid_if_field_checked(out, slot, &mask);
                 }
                 "LT" if c == 1 => {
                     out.inverted_slots.insert(slot);
-                    return;
                 }
                 "LE" if c == 0 => {
                     out.inverted_slots.insert(slot);
-                    return;
                 }
-                "GE" => {
-                    if c > 0 {
-                        out.valid_slots.insert(slot);
+                "LT" | "LE" | "GT" | "GE" => {
+                    // Thresholds other than the fresh-vs-initialized boundary (for example
+                    // `initialized >= 2` or `initialized > 1`) allow replay of version 1.
+                    if matches!(op, "LT" | "LE" | "GT") {
+                        out.inverted_slots.insert(slot);
                     }
-                    return;
+                }
+                _ => {}
+            }
+            return;
+        }
+        if slot_mask_of_expr(rhs).is_none() {
+            // Versioned reinitializer: revert when `_initialized >= version` is the strict
+            // `<` allowed set. `_initialized > version` (and `<`/`<=`) allow same-version
+            // replay and must never be treated as a valid lock.
+            match op {
+                "GE" => insert_valid_if_field_checked(out, slot, &mask),
+                "LT" | "LE" | "GT" => {
+                    out.inverted_slots.insert(slot);
                 }
                 _ => {}
             }
         }
-        if rhs_slot.is_none() {
-            // Versioned reinitializer: revert when `_initialized >= version` (loaded >= arg).
-            if matches!(op, "GE") {
-                out.valid_slots.insert(slot);
-                return;
-            }
-            if matches!(op, "LT" | "LE") {
-                out.inverted_slots.insert(slot);
-                return;
-            }
-        }
+        return;
     }
 
-    if let Some(slot) = rhs_slot {
-        if let Some(c) = lhs_const.and_then(|w| word_as_u64(&w)) {
+    if let Some((slot, mask)) = slot_mask_of_expr(rhs) {
+        if let Some(c) = expr_const(lhs).and_then(|w| word_as_u64(&w)) {
             match op {
                 "NE" if c == 0 => {
-                    out.valid_slots.insert(slot);
-                    return;
+                    insert_valid_if_field_checked(out, slot, &mask);
                 }
                 "EQ" if c == 0 => {
                     out.inverted_slots.insert(slot);
-                    return;
                 }
-                "LT" if c == 1 => {
+                // `0 < slot` is the mirrored spelling of `slot > 0`.
+                "LT" if c == 0 => {
+                    insert_valid_if_field_checked(out, slot, &mask);
+                }
+                // `1 <= slot` is the mirrored spelling of `slot >= 1`.
+                "LE" if c == 1 => {
+                    insert_valid_if_field_checked(out, slot, &mask);
+                }
+                "GT" if c > 0 => {
+                    // `c > slot` reverts on uninitialized values (e.g. `0 > slot` never
+                    // reverts); it is not a freshness lock.
                     out.inverted_slots.insert(slot);
-                    return;
                 }
-                "GT" if c == 0 => {
-                    out.valid_slots.insert(slot);
-                    return;
+                "GE" if c == 0 => {
+                    out.inverted_slots.insert(slot);
+                }
+                "LT" | "GE" if c > 0 => {
+                    out.inverted_slots.insert(slot);
                 }
                 _ => {}
             }
+            return;
         }
-        if lhs_slot.is_none() {
+        if slot_mask_of_expr(lhs).is_none() {
             // `version <= loaded` is equivalent to `loaded >= version` (valid reinitializer).
-            if matches!(op, "LE") {
-                out.valid_slots.insert(slot);
-                return;
-            }
-            if matches!(op, "GT" | "GE") {
-                out.inverted_slots.insert(slot);
+            match op {
+                "LE" => insert_valid_if_field_checked(out, slot, &mask),
+                "GT" | "GE" | "LT" => {
+                    out.inverted_slots.insert(slot);
+                }
+                _ => {}
             }
         }
     }
@@ -593,19 +715,52 @@ fn classify_init_bexpr(expr: &BExpr, out: &mut InitGuardClass) {
     match expr {
         BExpr::Cmp(op, lhs, rhs) => classify_init_cmp(op, lhs, rhs, out),
         BExpr::Truthy(inner) => {
-            if let Some(slot) = slot_of_expr(inner) {
-                out.valid_slots.insert(slot);
+            if let Some((slot, mask)) = slot_mask_of_expr(inner) {
+                insert_valid_if_field_checked(out, slot, &mask);
             }
         }
         BExpr::Or(a, b) => {
             // Any disjunct that independently reverts on an already-initialized slot makes the
-            // compound guard valid for that slot.
+            // compound guard valid for that slot. Constant-false disjuncts are ignored.
+            match eval_bexpr_tri(a, None) {
+                Tri::True => return,
+                Tri::False => {
+                    classify_init_bexpr(b, out);
+                    return;
+                }
+                Tri::Unknown => {}
+            }
+            match eval_bexpr_tri(b, None) {
+                Tri::True => return,
+                Tri::False => {
+                    classify_init_bexpr(a, out);
+                    return;
+                }
+                Tri::Unknown => {}
+            }
             classify_init_bexpr(a, out);
             classify_init_bexpr(b, out);
         }
         BExpr::And(a, b) => {
-            // Require both conjuncts to prove the guard (conservative: only an explicit
-            // `slot != 0` conjunct can be extracted when the other side is constant-true).
+            // Constant-true conjuncts (for example `AddressUpgradeable.isContract(address(this))`
+            // in OZ v4's compound `require`) are neutral. Otherwise require both conjuncts to
+            // prove the guard.
+            match eval_bexpr_tri(a, None) {
+                Tri::False => return,
+                Tri::True => {
+                    classify_init_bexpr(b, out);
+                    return;
+                }
+                Tri::Unknown => {}
+            }
+            match eval_bexpr_tri(b, None) {
+                Tri::False => return,
+                Tri::True => {
+                    classify_init_bexpr(a, out);
+                    return;
+                }
+                Tri::Unknown => {}
+            }
             let mut left = InitGuardClass::default();
             let mut right = InitGuardClass::default();
             classify_init_bexpr(a, &mut left);
@@ -918,6 +1073,17 @@ fn step_non_terminator(insn: &Instruction, state: &mut PathState, acc: &mut Path
             };
             push(state, Expr::Bin(op, Box::new(top), Box::new(next)));
         }
+        0x3b => {
+            let address = pop(state);
+            if matches!(address, Expr::Address) {
+                // During runtime execution `address(this).code.length > 0` for any deployed
+                // implementation contract. Modeling it as a non-zero constant lets compound
+                // OZ v4 `Initializable` guards (`... || (!isContract(this) && ...)`) classify.
+                push(state, Expr::constant(word_from_u64(1)));
+            } else {
+                push(state, Expr::Unknown);
+            }
+        }
         0xf4 => {
             acc.sensitive.push(SensitiveObs {
                 pc: insn.pc,
@@ -998,20 +1164,31 @@ fn extract_returned_word(mem: &BTreeMap<u64, Expr>, offset: &Expr, size: &Expr) 
     }
 }
 
-fn is_disabled_sentinel_expr(expr: &Expr) -> bool {
-    let Some(word) = expr_const(expr) else {
-        return false;
-    };
-    if word_is_zero(&word) {
+fn is_disabled_sentinel_word(word: &Word) -> bool {
+    if word_is_zero(word) {
         return false;
     }
-    if let Some(v) = word_as_u64(&word) {
+    if let Some(v) = word_as_u64(word) {
         return matches!(v, 0xff | 0xffff | 0xffff_ffff | 0xffff_ffff_ffff_ffff);
     }
     // Full 32-byte `type(uint256).max` / all-ones sentinel or low-64 max surrounded by zeros.
     word.iter().all(|&b| b == 0xff)
         || (word[24..].iter().all(|&b| b == 0xff) && word[..24].iter().all(|&b| b == 0))
-        || (word[..8].iter().all(|&b| b == 0xff) && word[8..].iter().all(|&b| b == 0))
+}
+
+fn is_disabled_sentinel_expr(expr: &Expr) -> bool {
+    if let Some(word) = expr_const(expr) {
+        return is_disabled_sentinel_word(&word);
+    }
+    // Packed OZ v4/v5 `_disableInitializers()` writes a read-modify-write such as
+    // `OR(AND(SLOAD(slot), ~mask), sentinel)` where the sentinel field is a concrete OR limb.
+    // A zero limb (`SSTORE(slot, 0)`) or non-sentinel limb (`SSTORE(slot, 1)`) is rejected.
+    match expr {
+        Expr::Bin("OR", lhs, rhs) => {
+            is_disabled_sentinel_expr(lhs) || is_disabled_sentinel_expr(rhs)
+        }
+        _ => false,
+    }
 }
 
 fn observe_terminal_path(
@@ -1444,6 +1621,7 @@ fn explore_creation_events(creation: &[u8]) -> (Vec<CreationEvent>, Option<Vec<u
         }
         let slice = &insns[block.insn_start..block.insn_end];
         let mut ended_with: Option<u8> = None;
+        let mut terminator_pc = pc;
 
         for insn in slice {
             steps += 1;
@@ -1539,6 +1717,16 @@ fn explore_creation_events(creation: &[u8]) -> (Vec<CreationEvent>, Option<Vec<u
                     let a = st.pop().unwrap_or(Expr::Unknown);
                     st.push(Expr::Un("ISZERO", Box::new(a)));
                 }
+                0x19 => {
+                    let a = st.pop().unwrap_or(Expr::Unknown);
+                    st.push(Expr::Un("NOT", Box::new(a)));
+                }
+                0x1b | 0x1c => {
+                    let a = st.pop().unwrap_or(Expr::Unknown);
+                    let b = st.pop().unwrap_or(Expr::Unknown);
+                    let op = if byte == 0x1b { "SHL" } else { "SHR" };
+                    st.push(Expr::Bin(op, Box::new(a), Box::new(b)));
+                }
                 0x16 | 0x17 | 0x18 | 0x01 | 0x02 | 0x03 => {
                     let a = st.pop().unwrap_or(Expr::Unknown);
                     let b = st.pop().unwrap_or(Expr::Unknown);
@@ -1554,6 +1742,7 @@ fn explore_creation_events(creation: &[u8]) -> (Vec<CreationEvent>, Option<Vec<u
                 }
                 0x56 | 0x57 | 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {
                     ended_with = Some(byte);
+                    terminator_pc = insn.pc;
                     break;
                 }
                 _ => {
@@ -1576,7 +1765,7 @@ fn explore_creation_events(creation: &[u8]) -> (Vec<CreationEvent>, Option<Vec<u
                 let offset = st.pop().unwrap_or(Expr::Unknown);
                 let size = st.pop().unwrap_or(Expr::Unknown);
                 if let (Some(o), Some(s)) = (const_u64_expr(&offset), const_u64_expr(&size)) {
-                    return_candidates.push((pc, o, s));
+                    return_candidates.push((terminator_pc, o, s));
                     let _ = &memory;
                 }
             }
@@ -1613,25 +1802,41 @@ fn explore_creation_events(creation: &[u8]) -> (Vec<CreationEvent>, Option<Vec<u
         }
     }
 
-    let extracted = codecopy_candidates
-        .iter()
-        .filter_map(|&(_, dest, offset, size)| {
-            let matches_return = return_candidates
-                .iter()
-                .any(|&(_, ret_off, ret_size)| ret_off == dest && ret_size == size);
-            if matches_return {
-                Some((offset, size, dest))
-            } else {
-                None
-            }
-        })
-        .next()
-        .or_else(|| {
-            codecopy_candidates
-                .iter()
-                .max_by_key(|&&(_, _, _, size)| size)
-                .map(|&(_, _, offset, size)| (offset, size, 0))
-        })
+    // Select the runtime source range and the constructor RETURN that deploys it. Only SSTOREs
+    // executed in the constructor prefix before that RETURN (and outside the embedded runtime
+    // data range) can satisfy `_disableInitializers()`. A runtime-only `SSTORE(initSlot, 0xff)`
+    // inside the embedded `initialize()` body must never count.
+    let mut extraction_match: Option<(u64, u64, usize)> = None;
+    for &(_, dest, offset, size) in &codecopy_candidates {
+        if let Some(&(ret_pc, _, _)) = return_candidates
+            .iter()
+            .find(|&&(_, ret_off, ret_size)| ret_off == dest && ret_size == size)
+        {
+            extraction_match = Some((offset, size, ret_pc));
+            break;
+        }
+    }
+    if extraction_match.is_none()
+        && let Some(&(_, _, offset, size)) = codecopy_candidates
+            .iter()
+            .max_by_key(|&&(_, _, _, size)| size)
+    {
+        let ret_pc = return_candidates
+            .iter()
+            .map(|&(ret_pc, _, _)| ret_pc)
+            .max()
+            .unwrap_or(usize::MAX);
+        extraction_match = Some((offset, size, ret_pc));
+    }
+    if let Some((offset, size, ret_pc)) = extraction_match {
+        let runtime_start = offset as usize;
+        let runtime_end = (offset + size) as usize;
+        events.retain(|event| {
+            let in_embedded_runtime = event.pc >= runtime_start && event.pc < runtime_end;
+            event.pc < ret_pc && !in_embedded_runtime
+        });
+    }
+    let extracted = extraction_match
         .map(|(offset, size, _)| creation[offset as usize..(offset + size) as usize].to_vec());
 
     (events, extracted)
@@ -1944,10 +2149,6 @@ impl Asm {
         self.push(&selector);
     }
 
-    fn push_addr20(&mut self, address: &[u8; 20]) {
-        self.push(address);
-    }
-
     fn push_label(&mut self, label: &str) {
         self.code.push(0x61); // PUSH2
         let pos = self.code.len();
@@ -2062,40 +2263,82 @@ fn emit_version_init_guard(asm: &mut Asm, slot: &Word, inverted: bool) {
     asm.label(&cont);
 }
 
-/// UUPS `onlyProxy`: revert when `ADDRESS == __self`.
-fn emit_only_proxy_guard(asm: &mut Asm, self_addr: &Word, with_impl_check: bool) {
-    asm.op(0x30); // ADDRESS
-    asm.push_addr20(self_addr[12..32].try_into().expect("20-byte address"));
-    asm.op(0x14); // EQ(ADDRESS, self)
+/// Push a 20-byte address using the minimal PUSH width (so leading-zero vanity addresses use
+/// `PUSH15`..`PUSH19` rather than always `PUSH20`).
+fn push_addr_min(asm: &mut Asm, self_addr: &Word) {
+    let addr = &self_addr[12..32];
+    let first_nonzero = addr.iter().position(|&b| b != 0).unwrap_or(addr.len() - 1);
+    asm.push(&addr[first_nonzero..]);
+}
+
+/// Configurable `ADDRESS`/`CALLER` equality guard used to exercise operand order, branch
+/// polarity, and wrong-opcode rejection.
+#[allow(clippy::too_many_arguments)]
+fn emit_address_guard_variant(
+    asm: &mut Asm,
+    self_addr: &Word,
+    opcode: u8,
+    reverse_operands: bool,
+    equal_reverts: bool,
+    true_reverts: bool,
+    with_impl_check: bool,
+) {
+    assert!(
+        !with_impl_check || equal_reverts,
+        "impl-mismatch check only pairs with onlyProxy polarity"
+    );
+    if reverse_operands {
+        push_addr_min(asm, self_addr);
+        asm.op(opcode);
+    } else {
+        asm.op(opcode);
+        push_addr_min(asm, self_addr);
+    }
+    asm.op(0x14); // EQ(opcode, self)
     if with_impl_check {
         emit_sload(asm, &eip1967_impl_slot());
-        asm.push_addr20(self_addr[12..32].try_into().expect("20-byte address"));
+        push_addr_min(asm, self_addr);
         asm.op(0x14); // EQ(SLOAD(impl), self)
         asm.op(0x15); // NE(SLOAD(impl), self)
         asm.op(0x17); // OR(EQ(ADDRESS,self), NE(SLOAD(impl),self))
     }
-    asm.op(0x15); // safe = ISZERO(revert-condition)
-    let cont = asm.fresh_label("only_proxy_cont");
-    asm.jumpi(&cont);
-    asm.revert();
-    asm.label(&cont);
+    // `false_reverts` jumps over the revert on the safe condition; `true_reverts` jumps to the
+    // revert block on the bad condition.
+    if equal_reverts != true_reverts {
+        asm.op(0x15); // ISZERO
+    }
+    if true_reverts {
+        let revert_label = asm.fresh_label("guard_revert");
+        let cont_label = asm.fresh_label("guard_cont");
+        asm.push_label(&revert_label);
+        asm.op(0x57); // JUMPI revert
+        asm.push_label(&cont_label);
+        asm.op(0x56); // JUMP cont
+        asm.label(&revert_label);
+        asm.revert();
+        asm.label(&cont_label);
+    } else {
+        let cont_label = asm.fresh_label("guard_cont");
+        asm.jumpi(&cont_label);
+        asm.revert();
+        asm.label(&cont_label);
+    }
+}
+
+/// UUPS `onlyProxy`: revert when `ADDRESS == __self`.
+fn emit_only_proxy_guard(asm: &mut Asm, self_addr: &Word, with_impl_check: bool) {
+    emit_address_guard_variant(asm, self_addr, 0x30, false, true, false, with_impl_check);
 }
 
 /// UUPS `notDelegated`: revert when `ADDRESS != __self` (safe branch requires ADDRESS == self).
 fn emit_not_delegated_guard(asm: &mut Asm, self_addr: &Word) {
-    asm.op(0x30); // ADDRESS
-    asm.push_addr20(self_addr[12..32].try_into().expect("20-byte address"));
-    asm.op(0x14); // EQ(ADDRESS, self) -> true continues
-    let cont = asm.fresh_label("not_delegated_cont");
-    asm.jumpi(&cont);
-    asm.revert();
-    asm.label(&cont);
+    emit_address_guard_variant(asm, self_addr, 0x30, false, false, false, false);
 }
 
 /// Wrong guard using ORIGIN instead of ADDRESS.
 fn emit_origin_guard(asm: &mut Asm, self_addr: &Word, revert_on_equal: bool) {
     asm.op(0x32); // ORIGIN
-    asm.push_addr20(self_addr[12..32].try_into().expect("20-byte address"));
+    push_addr_min(asm, self_addr);
     asm.op(0x14); // EQ(ORIGIN, self)
     if revert_on_equal {
         asm.op(0x15); // safe = ISZERO(EQ...)
@@ -2109,6 +2352,61 @@ fn emit_origin_guard(asm: &mut Asm, self_addr: &Word, revert_on_equal: bool) {
         asm.revert();
         asm.label(&cont);
     }
+}
+
+/// Packed OZ v4/v5 freshness guard: revert unless `(SLOAD(slot) & mask) == 0`.
+fn emit_packed_fresh_guard(asm: &mut Asm, slot: &Word, mask: &Word) {
+    emit_sload(asm, slot);
+    asm.push_smart(mask);
+    asm.op(0x16); // AND
+    asm.op(0x15); // ISZERO -> safe when masked value is zero
+    let cont = asm.fresh_label("packed_init_cont");
+    asm.jumpi(&cont);
+    asm.revert();
+    asm.label(&cont);
+}
+
+/// Packed read-modify-write: `slot = (SLOAD(slot) & ~mask) | value`.
+fn emit_packed_sstore_const(asm: &mut Asm, slot: &Word, mask: &Word, value: &Word) {
+    asm.push_smart(value);
+    emit_sload(asm, slot);
+    asm.push_smart(mask);
+    asm.op(0x19); // NOT(mask)
+    asm.op(0x16); // AND
+    asm.op(0x17); // OR
+    asm.push_smart(slot);
+    asm.op(0x55);
+}
+
+/// Packed read-modify-write with a calldata `uint64` version argument from offset 4.
+fn emit_packed_sstore_calldata_u64(asm: &mut Asm, slot: &Word, mask: &Word, offset: u64) {
+    emit_sload_calldata_u64(asm, offset);
+    emit_sload(asm, slot);
+    asm.push_smart(mask);
+    asm.op(0x19); // NOT(mask)
+    asm.op(0x16); // AND
+    asm.op(0x17); // OR
+    asm.push_smart(slot);
+    asm.op(0x55);
+}
+
+/// Packed versioned guard. `replayable == false` enforces strict `loaded < version` (valid);
+/// `replayable == true` only rejects `loaded > version`, allowing same-version replay.
+fn emit_packed_version_guard(asm: &mut Asm, slot: &Word, mask: &Word, replayable: bool) {
+    emit_sload_calldata_u64(asm, 4); // version
+    emit_sload(asm, slot);
+    asm.push_smart(mask);
+    asm.op(0x16); // AND -> loaded on top
+    if replayable {
+        asm.op(0x11); // GT(loaded, version)
+        asm.op(0x15); // safe = ISZERO(GT) -> permits loaded == version
+    } else {
+        asm.op(0x10); // LT(loaded, version) safe
+    }
+    let cont = asm.fresh_label("packed_ver_cont");
+    asm.jumpi(&cont);
+    asm.revert();
+    asm.label(&cont);
 }
 
 #[derive(Clone, Copy)]
@@ -2194,7 +2492,37 @@ fn build_upgrade_handler(
         let emit_guard = |asm: &mut Asm| match guard {
             "only_proxy" => emit_only_proxy_guard(asm, &self_addr, false),
             "only_proxy_impl" => emit_only_proxy_guard(asm, &self_addr, true),
+            "only_proxy_rev_ops" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, true, true, false, false)
+            }
+            "only_proxy_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, false, true, true, false)
+            }
+            "only_proxy_rev_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, true, true, true, false)
+            }
             "not_delegated" => emit_not_delegated_guard(asm, &self_addr),
+            "not_delegated_rev_ops" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, true, false, false, false)
+            }
+            "not_delegated_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, false, false, true, false)
+            }
+            "not_delegated_rev_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x30, true, false, true, false)
+            }
+            "caller_only_proxy" => {
+                emit_address_guard_variant(asm, &self_addr, 0x33, false, true, false, false)
+            }
+            "caller_only_proxy_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x33, false, true, true, false)
+            }
+            "caller_not_delegated" => {
+                emit_address_guard_variant(asm, &self_addr, 0x33, false, false, false, false)
+            }
+            "caller_not_delegated_true_reverts" => {
+                emit_address_guard_variant(asm, &self_addr, 0x33, false, false, true, false)
+            }
             "origin_equal" => emit_origin_guard(asm, &self_addr, true),
             "origin_ne" => emit_origin_guard(asm, &self_addr, false),
             _ => {}
@@ -2221,7 +2549,25 @@ fn build_upgrade_handler(
 fn build_uuid_handler(self_addr: Word, guard: &'static str) -> Vec<u8> {
     let make = move |asm: &mut Asm| match guard {
         "not_delegated" => emit_not_delegated_guard(asm, &self_addr),
+        "not_delegated_rev_ops" => {
+            emit_address_guard_variant(asm, &self_addr, 0x30, true, false, false, false)
+        }
+        "not_delegated_true_reverts" => {
+            emit_address_guard_variant(asm, &self_addr, 0x30, false, false, true, false)
+        }
+        "not_delegated_rev_true_reverts" => {
+            emit_address_guard_variant(asm, &self_addr, 0x30, true, false, true, false)
+        }
         "only_proxy" => emit_only_proxy_guard(asm, &self_addr, false),
+        "caller_not_delegated" => {
+            emit_address_guard_variant(asm, &self_addr, 0x33, false, false, false, false)
+        }
+        "caller_not_delegated_true_reverts" => {
+            emit_address_guard_variant(asm, &self_addr, 0x33, false, false, true, false)
+        }
+        "caller_only_proxy" => {
+            emit_address_guard_variant(asm, &self_addr, 0x33, false, true, false, false)
+        }
         "origin_equal" => emit_origin_guard(asm, &self_addr, true),
         _ => {}
     };
@@ -2262,10 +2608,123 @@ fn build_creation(runtime: &[u8], sentinel_writes: &[(Word, Word)]) -> Vec<u8> {
     code
 }
 
+/// Creation builder with explicit CODECOPY destination / PUSH0 zero encoding and a custom
+/// constructor prefix.
+fn build_creation_with_prefix(
+    runtime: &[u8],
+    dest_offset: u64,
+    use_push0_for_zero: bool,
+    prefix: impl FnOnce(&mut Asm),
+) -> Vec<u8> {
+    let mut asm = Asm::new();
+    prefix(&mut asm);
+    asm.push_u64(runtime.len() as u64);
+    asm.op(0x80); // DUP1
+    let offset_pos = asm.code.len();
+    asm.op(0x61); // PUSH2 runtime_offset
+    asm.code.extend_from_slice(&[0, 0]);
+    if dest_offset == 0 && use_push0_for_zero {
+        asm.op(0x5f); // PUSH0
+    } else {
+        asm.push_u64(dest_offset);
+    }
+    asm.op(0x39); // CODECOPY
+    if dest_offset == 0 && use_push0_for_zero {
+        asm.op(0x5f); // PUSH0
+    } else {
+        asm.push_u64(dest_offset);
+    }
+    asm.op(0xf3); // RETURN
+    let mut code = asm.finish();
+    let runtime_offset = code.len();
+    assert!(runtime_offset <= 0xffff);
+    code[offset_pos + 1] = ((runtime_offset >> 8) & 0xff) as u8;
+    code[offset_pos + 2] = (runtime_offset & 0xff) as u8;
+    code.extend_from_slice(runtime);
+    code
+}
+
+fn build_packed_init_contract(
+    selector: [u8; 4],
+    init_slot: Word,
+    owner_slot: Word,
+    mask: Word,
+    lock_value: Word,
+) -> Vec<u8> {
+    build_contract(vec![(
+        selector,
+        Box::new(move |asm| {
+            emit_packed_fresh_guard(asm, &init_slot, &mask);
+            emit_sstore(asm, &owner_slot, &word_from_u64(0x1234));
+            emit_packed_sstore_const(asm, &init_slot, &mask, &lock_value);
+            asm.stop();
+        }),
+    )])
+}
+
+fn build_packed_reinitialize_contract(init_slot: Word, mask: Word, replayable: bool) -> Vec<u8> {
+    build_contract(vec![(
+        SEL_REINITIALIZE_UINT64,
+        Box::new(move |asm| {
+            emit_packed_version_guard(asm, &init_slot, &mask, replayable);
+            emit_packed_sstore_calldata_u64(asm, &init_slot, &mask, 4);
+            asm.stop();
+        }),
+    )])
+}
+
 fn self_address_word() -> Word {
     let mut word = [0u8; 32];
     word[12..].copy_from_slice(&[0xaa; 20]);
     word
+}
+
+/// Build a vanity `__self` address whose minimal PUSH encoding has exactly `push_len` bytes.
+fn vanity_self_address(push_len: usize) -> Word {
+    assert!((1..=20).contains(&push_len));
+    let mut word = [0u8; 32];
+    for (i, byte) in word[32 - push_len..].iter_mut().enumerate() {
+        *byte = if i == 0 {
+            0x11
+        } else {
+            (((i * 7 + 3) & 0xff) as u8) | 1
+        };
+    }
+    word
+}
+
+/// Creation bytecode with a constructor branch that jumps into an embedded runtime gadget
+/// containing `JUMPDEST; PUSH1 0xff; PUSH0; SSTORE; STOP`. Both the deploy path and the
+/// runtime-jump path are reachable; only the deploy path returns the runtime.
+fn build_creation_jump_into_runtime(runtime_with_gadget: &[u8], gadget_offset: usize) -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.push_u64(0);
+    asm.op(0x35); // CALLDATALOAD(0)
+    asm.op(0x15); // ISZERO
+    let jump_pos = asm.code.len();
+    asm.op(0x61); // PUSH2 runtime_gadget
+    asm.code.extend_from_slice(&[0, 0]);
+    asm.op(0x57); // JUMPI -> runtime gadget
+    asm.push_u64(runtime_with_gadget.len() as u64);
+    asm.op(0x80); // DUP1
+    let copy_offset_pos = asm.code.len();
+    asm.op(0x61); // PUSH2 runtime_offset
+    asm.code.extend_from_slice(&[0, 0]);
+    asm.op(0x5f); // PUSH0 dest
+    asm.op(0x39); // CODECOPY
+    asm.op(0x5f); // PUSH0 return offset
+    asm.op(0xf3); // RETURN
+    let mut code = asm.finish();
+    let runtime_offset = code.len();
+    assert!(runtime_offset <= 0xffff);
+    let gadget_pc = runtime_offset + gadget_offset;
+    assert!(gadget_pc <= 0xffff);
+    code[jump_pos + 1] = ((gadget_pc >> 8) & 0xff) as u8;
+    code[jump_pos + 2] = (gadget_pc & 0xff) as u8;
+    code[copy_offset_pos + 1] = ((runtime_offset >> 8) & 0xff) as u8;
+    code[copy_offset_pos + 2] = (runtime_offset & 0xff) as u8;
+    code.extend_from_slice(runtime_with_gadget);
+    code
 }
 
 fn full_oz_v4_uups_runtime() -> Vec<u8> {
@@ -2928,4 +3387,345 @@ fn adversarial_24k_metadata_blob_finishes_within_latency_bound() {
     assert!(elapsed.as_secs_f64() < 1.0, "elapsed: {elapsed:?}");
     assert!(report.metadata_present);
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn accepts_packed_oz_v4_slot0_initializable_and_packed_sentinel() {
+    let runtime = build_packed_init_contract(
+        SEL_INITIALIZE_ADDRESS,
+        ZERO_WORD,
+        word_from_u64(0x01),
+        word_from_u64(0xff),
+        word_from_u64(0x01),
+    );
+    let creation = build_creation_with_prefix(&runtime, 0, false, |asm| {
+        emit_packed_sstore_const(asm, &ZERO_WORD, &word_from_u64(0xff), &word_from_u64(0xff));
+    });
+    let report = analyze_proxy_takeover(&runtime, Some(&creation));
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    let summary = report.creation.expect("creation summary");
+    assert!(summary.deployed_runtime_extracted);
+    assert_eq!(summary.deployed_runtime_len, Some(runtime.len()));
+    assert!(summary.initialize_present);
+    assert!(summary.disable_initializers_sentinel_found);
+}
+
+#[test]
+fn accepts_packed_oz_v5_erc7201_uint64_initializable_and_packed_sentinel() {
+    let slot = oz_v5_initializable_slot();
+    let mask = word_from_u64(u64::MAX);
+    let runtime = build_packed_init_contract(
+        SEL_INITIALIZE,
+        slot,
+        word_from_u64(0x01),
+        mask,
+        word_from_u64(0x01),
+    );
+    let creation = build_creation_with_prefix(&runtime, 0, false, |asm| {
+        emit_packed_sstore_const(asm, &slot, &mask, &mask);
+    });
+    let report = analyze_proxy_takeover(&runtime, Some(&creation));
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    let summary = report.creation.expect("creation summary");
+    assert!(summary.deployed_runtime_extracted);
+    assert_eq!(summary.deployed_runtime_len, Some(runtime.len()));
+    assert!(summary.initialize_present);
+    assert!(summary.disable_initializers_sentinel_found);
+}
+
+#[test]
+fn flags_packed_guard_that_only_checks_initializing_flag() {
+    let runtime = build_contract(vec![(
+        SEL_INITIALIZE_ADDRESS,
+        Box::new(|asm| {
+            emit_packed_fresh_guard(asm, &ZERO_WORD, &word_from_u64(0xff00));
+            emit_packed_sstore_const(asm, &ZERO_WORD, &word_from_u64(0xff), &word_from_u64(1));
+            asm.stop();
+        }),
+    )]);
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(finding_kinds(&report).contains("ReinitializableImplementation"));
+}
+
+#[test]
+fn flags_packed_reinitialize_gt_replayable_version_guard() {
+    let runtime = build_packed_reinitialize_contract(
+        oz_v5_initializable_slot(),
+        word_from_u64(u64::MAX),
+        true,
+    );
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(finding_kinds(&report).contains("ReinitializableImplementation"));
+}
+
+#[test]
+fn accepts_packed_reinitialize_strict_lt_version_guard() {
+    let runtime = build_packed_reinitialize_contract(
+        oz_v5_initializable_slot(),
+        word_from_u64(u64::MAX),
+        false,
+    );
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn creation_runtime_only_sentinel_sstore_does_not_disable_initializers() {
+    let mut fixture = InitFixture::guarded(ZERO_WORD, word_from_u64(1));
+    fixture.lock_value = word_from_u64(0xff);
+    let runtime = build_init_contract(SEL_INITIALIZE_ADDRESS, fixture);
+    let creation = build_creation(&runtime, &[]);
+    let report = analyze_proxy_takeover(&runtime, Some(&creation));
+    assert!(!finding_kinds(&report).contains("ReinitializableImplementation"));
+    assert!(finding_kinds(&report).contains("UninitializedImplementationConstructor"));
+    let summary = report.creation.expect("creation summary");
+    assert!(summary.initialize_present);
+    assert!(!summary.disable_initializers_sentinel_found);
+}
+
+#[test]
+fn creation_reachable_jump_into_embedded_runtime_sentinel_is_rejected() {
+    let runtime_base = build_packed_init_contract(
+        SEL_INITIALIZE_ADDRESS,
+        ZERO_WORD,
+        word_from_u64(1),
+        word_from_u64(0xff),
+        word_from_u64(1),
+    );
+    let mut runtime = runtime_base.clone();
+    let gadget_offset = runtime.len();
+    let mut gadget = Asm::new();
+    gadget.label("runtime_gadget");
+    gadget.push_smart(&word_from_u64(0xff));
+    gadget.push_smart(&ZERO_WORD);
+    gadget.op(0x55); // SSTORE(0, 0xff)
+    gadget.stop();
+    runtime.extend_from_slice(&gadget.finish());
+
+    let creation = build_creation_jump_into_runtime(&runtime, gadget_offset);
+    let report = analyze_proxy_takeover(&runtime, Some(&creation));
+    let summary = report.creation.as_ref().expect("creation summary");
+    assert!(summary.deployed_runtime_extracted);
+    assert_eq!(summary.deployed_runtime_len, Some(runtime.len()));
+    assert!(!summary.disable_initializers_sentinel_found);
+    assert!(finding_kinds(&report).contains("UninitializedImplementationConstructor"));
+}
+
+#[test]
+fn creation_zero_sentinel_sstore_still_flags_uninitialized_constructor() {
+    let runtime = build_packed_init_contract(
+        SEL_INITIALIZE_ADDRESS,
+        ZERO_WORD,
+        word_from_u64(1),
+        word_from_u64(0xff),
+        word_from_u64(1),
+    );
+    let creation = build_creation_with_prefix(&runtime, 0, false, |asm| {
+        emit_sstore(asm, &ZERO_WORD, &ZERO_WORD);
+    });
+    let report = analyze_proxy_takeover(&runtime, Some(&creation));
+    assert!(finding_kinds(&report).contains("UninitializedImplementationConstructor"));
+    let summary = report.creation.expect("creation summary");
+    assert!(!summary.disable_initializers_sentinel_found);
+}
+
+#[test]
+fn creation_nonzero_dest_offset_and_push0_copy_layouts_split_prefix() {
+    let slot = oz_v5_initializable_slot();
+    let mask = word_from_u64(u64::MAX);
+    let runtime = build_packed_init_contract(
+        SEL_INITIALIZE,
+        slot,
+        word_from_u64(1),
+        mask,
+        word_from_u64(1),
+    );
+    for (dest_offset, use_push0) in [(0x20u64, false), (0u64, true)] {
+        let creation = build_creation_with_prefix(&runtime, dest_offset, use_push0, |asm| {
+            emit_packed_sstore_const(asm, &slot, &mask, &mask);
+        });
+        let report = analyze_proxy_takeover(&runtime, Some(&creation));
+        assert!(
+            report.findings.is_empty(),
+            "layout dest={dest_offset} push0={use_push0}: {:?}",
+            report.findings
+        );
+        let summary = report.creation.expect("creation summary");
+        assert!(summary.deployed_runtime_extracted);
+        assert_eq!(summary.deployed_runtime_len, Some(runtime.len()));
+        assert!(summary.disable_initializers_sentinel_found);
+    }
+}
+
+#[test]
+fn uups_guards_accept_push15_to_push19_leading_zero_vanity_self() {
+    for push_len in 15..=19 {
+        let self_addr = vanity_self_address(push_len);
+        for guard in [
+            "only_proxy",
+            "only_proxy_rev_ops",
+            "only_proxy_true_reverts",
+            "only_proxy_rev_true_reverts",
+        ] {
+            let report = analyze_proxy_takeover(
+                &build_upgrade_handler(SEL_UPGRADE_TO, self_addr, guard, false, false),
+                None,
+            );
+            assert!(
+                report.findings.is_empty(),
+                "onlyProxy push{push_len} {guard}: {:?}",
+                report.findings
+            );
+        }
+        for guard in [
+            "not_delegated",
+            "not_delegated_rev_ops",
+            "not_delegated_true_reverts",
+            "not_delegated_rev_true_reverts",
+        ] {
+            let report = analyze_proxy_takeover(&build_uuid_handler(self_addr, guard), None);
+            assert!(
+                report.findings.is_empty(),
+                "notDelegated push{push_len} {guard}: {:?}",
+                report.findings
+            );
+        }
+        let wrong_upgrade = analyze_proxy_takeover(
+            &build_upgrade_handler(SEL_UPGRADE_TO, self_addr, "not_delegated", false, false),
+            None,
+        );
+        assert!(finding_kinds(&wrong_upgrade).contains("UupsUpgradeMissingOnlyProxy"));
+        let wrong_uuid = analyze_proxy_takeover(&build_uuid_handler(self_addr, "only_proxy"), None);
+        assert!(finding_kinds(&wrong_uuid).contains("ProxiableUuidMissingNotDelegated"));
+    }
+}
+
+#[test]
+fn caller_opcode_cannot_satisfy_uups_guards() {
+    let self_addr = self_address_word();
+    for guard in ["caller_only_proxy", "caller_only_proxy_true_reverts"] {
+        let report = analyze_proxy_takeover(
+            &build_upgrade_handler(SEL_UPGRADE_TO_AND_CALL, self_addr, guard, false, true),
+            None,
+        );
+        assert!(
+            finding_kinds(&report).contains("UupsUpgradeMissingOnlyProxy"),
+            "{guard}: {:?}",
+            report.findings
+        );
+    }
+    for guard in ["caller_not_delegated", "caller_not_delegated_true_reverts"] {
+        let report = analyze_proxy_takeover(&build_uuid_handler(self_addr, guard), None);
+        assert!(
+            finding_kinds(&report).contains("ProxiableUuidMissingNotDelegated"),
+            "{guard}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn flags_always_false_gt_zero_revert_condition() {
+    let runtime = build_contract(vec![(
+        SEL_INITIALIZE_ADDRESS,
+        Box::new(|asm| {
+            emit_sload(asm, &ZERO_WORD);
+            asm.push_u64(0);
+            asm.op(0x11); // GT(0, SLOAD(0)) is always false
+            let revert_label = asm.fresh_label("always_false_revert");
+            let cont_label = asm.fresh_label("always_false_cont");
+            asm.push_label(&revert_label);
+            asm.op(0x57);
+            asm.push_label(&cont_label);
+            asm.op(0x56);
+            asm.label(&revert_label);
+            asm.revert();
+            asm.label(&cont_label);
+            emit_sstore(asm, &ZERO_WORD, &word_from_u64(1));
+            asm.stop();
+        }),
+    )]);
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(finding_kinds(&report).contains("ReinitializableImplementation"));
+}
+
+#[test]
+fn unreachable_data_with_sensitive_selectors_cannot_spoof_findings() {
+    let mut runtime = plain_erc20_runtime();
+    runtime.extend_from_slice(&SEL_UPGRADE_TO);
+    runtime.extend_from_slice(&SEL_UPGRADE_TO_AND_CALL);
+    runtime.extend_from_slice(&SEL_PROXIABLE_UUID);
+    runtime.extend_from_slice(&SEL_REINITIALIZE_UINT64);
+    runtime.extend_from_slice(&eip1967_impl_slot());
+    runtime.extend_from_slice(&SEL_INITIALIZE);
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+    for sensitive in [
+        SEL_INITIALIZE,
+        SEL_UPGRADE_TO,
+        SEL_UPGRADE_TO_AND_CALL,
+        SEL_PROXIABLE_UUID,
+        SEL_REINITIALIZE_UINT64,
+    ] {
+        assert!(!report.selectors.contains(&selector_hex(&sensitive)));
+    }
+}
+
+#[test]
+fn accepts_oz_v4_compound_packed_initializer_guard() {
+    let runtime = build_contract(vec![(
+        SEL_INITIALIZE_ADDRESS,
+        Box::new(|asm| {
+            // branch1 = !_initializing && _initialized < 1
+            emit_sload(asm, &ZERO_WORD);
+            asm.push_smart(&word_from_u64(0xff00));
+            asm.op(0x16); // AND -> _initializing flag
+            asm.op(0x15); // ISZERO -> isTopLevelCall
+            emit_sload(asm, &ZERO_WORD);
+            asm.push_smart(&word_from_u64(0xff));
+            asm.op(0x16); // AND -> _initialized
+            asm.op(0x15); // ISZERO -> _initialized == 0 (i.e. < 1)
+            asm.op(0x16); // AND -> branch1
+            // branch2 = !isContract(this) && _initialized == 1
+            asm.op(0x30); // ADDRESS
+            asm.op(0x3b); // EXTCODESIZE
+            asm.op(0x15); // ISZERO -> !isContract(this)
+            emit_sload(asm, &ZERO_WORD);
+            asm.push_smart(&word_from_u64(0xff));
+            asm.op(0x16);
+            asm.push_u64(1);
+            asm.op(0x14); // EQ(_initialized, 1)
+            asm.op(0x16); // AND -> branch2
+            asm.op(0x17); // OR -> require condition
+            let cont = asm.fresh_label("oz_v4_compound_cont");
+            asm.jumpi(&cont);
+            asm.revert();
+            asm.label(&cont);
+            emit_sstore(asm, &word_from_u64(1), &word_from_u64(0x1234));
+            emit_packed_sstore_const(asm, &ZERO_WORD, &word_from_u64(0xff), &word_from_u64(1));
+            asm.stop();
+        }),
+    )]);
+    let report = analyze_proxy_takeover(&runtime, None);
+    assert!(
+        report.findings.is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
