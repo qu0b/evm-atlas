@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use evm_re::cfg::ControlFlowGraph;
+use evm_re::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use evm_re::disasm::Instruction;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use serde::Serialize;
@@ -250,132 +250,498 @@ fn block_reaches_revert(cfg: &ControlFlowGraph, pc: usize, depth: usize) -> bool
     if block.ends_with_revert {
         return true;
     }
-    if depth == 0 {
+    if depth == 0 || block.edges.len() != 1 {
         return false;
     }
-    block
-        .edges
-        .iter()
-        .any(|edge| block_reaches_revert(cfg, edge.target_pc, depth - 1))
+    let edge = &block.edges[0];
+    matches!(edge.kind, EdgeKind::Jump | EdgeKind::Fallthrough)
+        && block_reaches_revert(cfg, edge.target_pc, depth - 1)
 }
 
-fn has_delay_guard(
-    insns: &[Instruction],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoolKind {
+    Delay {
+        true_when_early: bool,
+    },
+    CallerEq {
+        true_when_equal: bool,
+    },
+    StorageNonZero {
+        slot: Option<u64>,
+        true_when_nonzero: bool,
+    },
+    StorageCmp {
+        slot: Option<u64>,
+    },
+    Other,
+}
+
+impl BoolKind {
+    fn negate(self) -> Self {
+        match self {
+            BoolKind::Delay { true_when_early } => BoolKind::Delay {
+                true_when_early: !true_when_early,
+            },
+            BoolKind::CallerEq { true_when_equal } => BoolKind::CallerEq {
+                true_when_equal: !true_when_equal,
+            },
+            BoolKind::StorageNonZero {
+                slot,
+                true_when_nonzero,
+            } => BoolKind::StorageNonZero {
+                slot,
+                true_when_nonzero: !true_when_nonzero,
+            },
+            BoolKind::StorageCmp { slot } => BoolKind::StorageCmp { slot },
+            BoolKind::Other => BoolKind::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sym {
+    Other,
+    Const(u64),
+    Time,
+    Caller,
+    Storage(Option<u64>),
+    Bool(BoolKind),
+}
+
+#[derive(Debug, Default)]
+struct BlockFacts {
+    sloads: Vec<(usize, Option<u64>)>,
+    sstores: Vec<(usize, Option<u64>)>,
+    tload_pcs: Vec<usize>,
+    tstore_pcs: Vec<usize>,
+    jumpi: Option<(usize, BoolKind)>,
+}
+
+fn pop_sym(stack: &mut Vec<Sym>) -> Sym {
+    stack.pop().unwrap_or(Sym::Other)
+}
+
+fn slot_of(sym: Sym) -> Option<u64> {
+    match sym {
+        Sym::Const(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn simulate_block(insns: &[Instruction], block: &BasicBlock) -> BlockFacts {
+    let mut facts = BlockFacts::default();
+    let mut stack: Vec<Sym> = Vec::new();
+    let slice = &insns[block.insn_start..block.insn_end];
+    for insn in slice {
+        let b = insn.opcode.byte;
+        match b {
+            0x5f => stack.push(Sym::Const(0)),
+            0x60..=0x7f => stack.push(insn.imm_as_u64().map(Sym::Const).unwrap_or(Sym::Other)),
+            0x42 | 0x43 => stack.push(Sym::Time),
+            0x33 => stack.push(Sym::Caller),
+            0x54 => {
+                let key = pop_sym(&mut stack);
+                let slot = slot_of(key);
+                facts.sloads.push((insn.pc, slot));
+                stack.push(Sym::Storage(slot));
+            }
+            0x55 => {
+                let key = pop_sym(&mut stack);
+                let _value = pop_sym(&mut stack);
+                facts.sstores.push((insn.pc, slot_of(key)));
+            }
+            0x5c => {
+                let _key = pop_sym(&mut stack);
+                facts.tload_pcs.push(insn.pc);
+                stack.push(Sym::Other);
+            }
+            0x5d => {
+                let _key = pop_sym(&mut stack);
+                let _value = pop_sym(&mut stack);
+                facts.tstore_pcs.push(insn.pc);
+            }
+            0x14 => {
+                let a = pop_sym(&mut stack);
+                let b = pop_sym(&mut stack);
+                let out = match (a, b) {
+                    (Sym::Caller, Sym::Caller) => Sym::Bool(BoolKind::Other),
+                    (Sym::Caller, _) | (_, Sym::Caller) => Sym::Bool(BoolKind::CallerEq {
+                        true_when_equal: true,
+                    }),
+                    (Sym::Storage(slot), Sym::Const(0)) | (Sym::Const(0), Sym::Storage(slot)) => {
+                        Sym::Bool(BoolKind::StorageNonZero {
+                            slot,
+                            true_when_nonzero: false,
+                        })
+                    }
+                    (Sym::Storage(slot), Sym::Const(_)) | (Sym::Const(_), Sym::Storage(slot)) => {
+                        Sym::Bool(BoolKind::StorageCmp { slot })
+                    }
+                    (Sym::Const(x), Sym::Const(y)) => Sym::Const(if x == y { 1 } else { 0 }),
+                    _ => Sym::Bool(BoolKind::Other),
+                };
+                stack.push(out);
+            }
+            0x10 | 0x11 => {
+                let a = pop_sym(&mut stack);
+                let second = pop_sym(&mut stack);
+                let is_lt = b == 0x10;
+                let out = match (a, second) {
+                    (Sym::Time, other) if other != Sym::Time => Sym::Bool(BoolKind::Delay {
+                        true_when_early: is_lt,
+                    }),
+                    (other, Sym::Time) if other != Sym::Time => Sym::Bool(BoolKind::Delay {
+                        true_when_early: !is_lt,
+                    }),
+                    _ => Sym::Bool(BoolKind::Other),
+                };
+                stack.push(out);
+            }
+            0x15 => {
+                let a = pop_sym(&mut stack);
+                let out = match a {
+                    Sym::Bool(kind) => Sym::Bool(kind.negate()),
+                    Sym::Storage(slot) => Sym::Bool(BoolKind::StorageNonZero {
+                        slot,
+                        true_when_nonzero: false,
+                    }),
+                    Sym::Const(x) => Sym::Const(if x == 0 { 1 } else { 0 }),
+                    _ => Sym::Bool(BoolKind::Other),
+                };
+                stack.push(out);
+            }
+            0x80..=0x8f => {
+                let depth = (b - 0x80) as usize;
+                let value = stack
+                    .len()
+                    .checked_sub(depth + 1)
+                    .and_then(|idx| stack.get(idx).copied())
+                    .unwrap_or(Sym::Other);
+                stack.push(value);
+            }
+            0x90..=0x9f => {
+                let depth = (b - 0x90 + 1) as usize;
+                let len = stack.len();
+                if len > depth {
+                    stack.swap(len - 1, len - 1 - depth);
+                }
+            }
+            0x57 => {
+                let _dest = pop_sym(&mut stack);
+                let cond = pop_sym(&mut stack);
+                let kind = match cond {
+                    Sym::Bool(kind) => kind,
+                    Sym::Storage(slot) => BoolKind::StorageNonZero {
+                        slot,
+                        true_when_nonzero: true,
+                    },
+                    _ => BoolKind::Other,
+                };
+                facts.jumpi = Some((insn.pc, kind));
+            }
+            0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    pop_sym(&mut stack);
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(Sym::Other);
+                }
+            }
+        }
+    }
+    facts
+}
+
+fn block_jumpi_branches(cfg: &ControlFlowGraph, block: &BasicBlock) -> (bool, bool) {
+    let mut true_reverts = false;
+    let mut false_reverts = false;
+    for edge in &block.edges {
+        match edge.kind {
+            EdgeKind::ConditionalJumpTrue => {
+                true_reverts |= block_reaches_revert(cfg, edge.target_pc, 2);
+            }
+            EdgeKind::ConditionalJumpFalse => {
+                false_reverts |= block_reaches_revert(cfg, edge.target_pc, 2);
+            }
+            _ => {}
+        }
+    }
+    (true_reverts, false_reverts)
+}
+
+fn compute_dominators(
     cfg: &ControlFlowGraph,
     reachable: &BTreeSet<usize>,
-) -> bool {
+    entry_pc: usize,
+) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut dom: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    if !reachable.contains(&entry_pc) {
+        return dom;
+    }
     for &pc in reachable {
-        let Some(block) = cfg.blocks.get(&pc) else {
+        if pc == entry_pc {
+            dom.insert(pc, BTreeSet::from([pc]));
+        } else {
+            dom.insert(pc, reachable.clone());
+        }
+    }
+    let mut preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &other in reachable {
+        if let Some(block) = cfg.blocks.get(&other) {
+            for edge in &block.edges {
+                if reachable.contains(&edge.target_pc) {
+                    preds.entry(edge.target_pc).or_default().push(other);
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    let mut rounds = 0usize;
+    while changed && rounds < MAX_BLOCKS_PER_FUNCTION {
+        changed = false;
+        rounds += 1;
+        for &pc in reachable {
+            if pc == entry_pc {
+                continue;
+            }
+            let Some(block_preds) = preds.get(&pc) else {
+                continue;
+            };
+            let mut iter = block_preds.iter().copied();
+            let Some(first) = iter.next() else {
+                continue;
+            };
+            let mut new_dom = dom.get(&first).cloned().unwrap_or_default();
+            for pred in iter {
+                if let Some(pred_dom) = dom.get(&pred) {
+                    new_dom = new_dom.intersection(pred_dom).copied().collect();
+                }
+            }
+            new_dom.insert(pc);
+            if dom.get(&pc) != Some(&new_dom) {
+                dom.insert(pc, new_dom);
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn guard_dominates_call(
+    guard_block_pc: usize,
+    guard_insn_pc: usize,
+    call_block_pc: usize,
+    call_insn_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
+) -> bool {
+    if guard_block_pc == call_block_pc {
+        guard_insn_pc < call_insn_pc
+    } else {
+        dominators
+            .get(&call_block_pc)
+            .is_some_and(|set| set.contains(&guard_block_pc))
+    }
+}
+
+fn instruction_block_pc(
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+    insns: &[Instruction],
+    target_pc: usize,
+) -> Option<usize> {
+    reachable.iter().copied().find(|&pc| {
+        cfg.blocks.get(&pc).is_some_and(|block| {
+            insns[block.insn_start..block.insn_end]
+                .iter()
+                .any(|insn| insn.pc == target_pc)
+        })
+    })
+}
+
+struct FunctionBlockFacts {
+    block_pc: usize,
+    facts: BlockFacts,
+    true_reverts: bool,
+    false_reverts: bool,
+}
+
+fn find_delay_guard(
+    blocks: &[FunctionBlockFacts],
+    call_block_pc: Option<usize>,
+    call_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
+) -> bool {
+    let Some(call_block_pc) = call_block_pc else {
+        return false;
+    };
+    for block in blocks {
+        let Some((jumpi_pc, kind)) = block.facts.jumpi else {
             continue;
         };
-        let slice = &insns[block.insn_start..block.insn_end];
-        let has_block_or_time = slice
-            .iter()
-            .any(|insn| matches!(insn.opcode.byte, 0x42 | 0x43));
-        if !has_block_or_time {
+        let BoolKind::Delay { true_when_early } = kind else {
+            continue;
+        };
+        let safe =
+            (true_when_early && block.true_reverts) || (!true_when_early && block.false_reverts);
+        if !safe {
             continue;
         }
-        let has_order_cmp = slice
-            .iter()
-            .any(|insn| matches!(insn.opcode.byte, 0x10 | 0x11));
-        if !has_order_cmp {
-            continue;
-        }
-        let ends_with_jumpi = slice.last().is_some_and(|insn| insn.opcode.byte == 0x57);
-        if ends_with_jumpi
-            && block
-                .edges
-                .iter()
-                .any(|edge| block_reaches_revert(cfg, edge.target_pc, 2))
-        {
+        if guard_dominates_call(block.block_pc, jumpi_pc, call_block_pc, call_pc, dominators) {
             return true;
         }
     }
     false
 }
 
-/// Detect a boolean withdrawal-request flag check: `SLOAD ... JUMPI -> revert`
-/// on a block that is not the `NUMBER`/`TIMESTAMP` delay comparison itself.
-fn has_claim_flag_check(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    reachable: &BTreeSet<usize>,
+fn find_caller_guard(
+    blocks: &[FunctionBlockFacts],
+    call_block_pc: Option<usize>,
+    call_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
 ) -> bool {
-    for &pc in reachable {
-        let Some(block) = cfg.blocks.get(&pc) else {
+    let Some(call_block_pc) = call_block_pc else {
+        return false;
+    };
+    for block in blocks {
+        let Some((jumpi_pc, kind)) = block.facts.jumpi else {
             continue;
         };
-        let slice = &insns[block.insn_start..block.insn_end];
-        let has_sload = slice.iter().any(|insn| insn.opcode.byte == 0x54);
-        let has_time = slice
+        let BoolKind::CallerEq { true_when_equal } = kind else {
+            continue;
+        };
+        let safe =
+            (!true_when_equal && block.true_reverts) || (true_when_equal && block.false_reverts);
+        if !safe {
+            continue;
+        }
+        if guard_dominates_call(block.block_pc, jumpi_pc, call_block_pc, call_pc, dominators) {
+            return true;
+        }
+    }
+    false
+}
+
+fn slots_match(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+fn claim_guard_slots(
+    blocks: &[FunctionBlockFacts],
+    call_block_pc: Option<usize>,
+    call_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
+) -> Vec<Option<u64>> {
+    let Some(call_block_pc) = call_block_pc else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    for block in blocks {
+        let Some((jumpi_pc, kind)) = block.facts.jumpi else {
+            continue;
+        };
+        let BoolKind::StorageNonZero {
+            slot,
+            true_when_nonzero,
+        } = kind
+        else {
+            continue;
+        };
+        let reverts_on_claimed = (true_when_nonzero && block.true_reverts)
+            || (!true_when_nonzero && block.false_reverts);
+        if !reverts_on_claimed {
+            continue;
+        }
+        if guard_dominates_call(block.block_pc, jumpi_pc, call_block_pc, call_pc, dominators) {
+            slots.push(slot);
+        }
+    }
+    slots
+}
+
+fn pre_call_sstores(
+    blocks: &[FunctionBlockFacts],
+    call_block_pc: Option<usize>,
+    call_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
+) -> Vec<Option<u64>> {
+    let Some(call_block_pc) = call_block_pc else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    for block in blocks {
+        for &(pc, slot) in &block.facts.sstores {
+            if guard_dominates_call(block.block_pc, pc, call_block_pc, call_pc, dominators) {
+                slots.push(slot);
+            }
+        }
+    }
+    slots
+}
+
+fn post_call_sstores(blocks: &[FunctionBlockFacts], call_pc: usize) -> Vec<(usize, Option<u64>)> {
+    let mut out = Vec::new();
+    for block in blocks {
+        for &(pc, slot) in &block.facts.sstores {
+            if pc > call_pc {
+                out.push((pc, slot));
+            }
+        }
+    }
+    out
+}
+
+fn has_storage_reentrancy_lock(
+    blocks: &[FunctionBlockFacts],
+    call_block_pc: Option<usize>,
+    call_pc: usize,
+    dominators: &BTreeMap<usize, BTreeSet<usize>>,
+) -> bool {
+    let Some(call_block_pc) = call_block_pc else {
+        return false;
+    };
+    let pre_stores = pre_call_sstores(blocks, Some(call_block_pc), call_pc, dominators);
+    let post_stores = post_call_sstores(blocks, call_pc);
+    if pre_stores.is_empty() || post_stores.is_empty() {
+        return false;
+    }
+    let mut guard_slots = Vec::new();
+    for block in blocks {
+        let Some((jumpi_pc, kind)) = block.facts.jumpi else {
+            continue;
+        };
+        let slot = match kind {
+            BoolKind::StorageNonZero { slot, .. } | BoolKind::StorageCmp { slot } => slot,
+            _ => continue,
+        };
+        if guard_dominates_call(block.block_pc, jumpi_pc, call_block_pc, call_pc, dominators) {
+            guard_slots.push(slot);
+        }
+    }
+    post_stores.iter().any(|&(_, post_slot)| {
+        pre_stores
             .iter()
-            .any(|insn| matches!(insn.opcode.byte, 0x42 | 0x43));
-        if !has_sload || has_time {
-            continue;
-        }
-        let ends_with_jumpi = slice.last().is_some_and(|insn| insn.opcode.byte == 0x57);
-        if ends_with_jumpi
-            && block
-                .edges
+            .any(|&pre_slot| slots_match(post_slot, pre_slot))
+            && guard_slots
                 .iter()
-                .any(|edge| block_reaches_revert(cfg, edge.target_pc, 2))
-        {
-            return true;
-        }
-    }
-    false
+                .any(|&guard_slot| slots_match(post_slot, guard_slot))
+    })
 }
 
-fn has_caller_guard(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    reachable: &BTreeSet<usize>,
-) -> bool {
-    for &pc in reachable {
-        let Some(block) = cfg.blocks.get(&pc) else {
-            continue;
-        };
-        let slice = &insns[block.insn_start..block.insn_end];
-        let has_caller = slice.iter().any(|insn| insn.opcode.byte == 0x33);
-        if !has_caller {
-            continue;
-        }
-        let ends_with_jumpi = slice.last().is_some_and(|insn| insn.opcode.byte == 0x57);
-        if ends_with_jumpi
-            && block
-                .edges
-                .iter()
-                .any(|edge| block_reaches_revert(cfg, edge.target_pc, 2))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_reentrancy_lock(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    reachable: &BTreeSet<usize>,
-    body: &[&Instruction],
-    first_call_idx: usize,
-) -> bool {
-    let has_tload = body.iter().any(|insn| insn.opcode.byte == 0x5c);
-    let has_tstore = body.iter().any(|insn| insn.opcode.byte == 0x5d);
-    if has_tload && has_tstore {
-        return true;
-    }
-
-    let sstore_before = body
+fn has_transient_reentrancy_lock(blocks: &[FunctionBlockFacts], call_pc: usize) -> bool {
+    let has_tload_before = blocks
         .iter()
-        .take(first_call_idx)
-        .any(|insn| insn.opcode.byte == 0x55);
-    let sstore_after = body
+        .any(|block| block.facts.tload_pcs.iter().any(|&pc| pc < call_pc));
+    let has_tstore_before = blocks
         .iter()
-        .skip(first_call_idx + 1)
-        .any(|insn| insn.opcode.byte == 0x55);
-    let sload_guard = has_claim_flag_check(insns, cfg, reachable);
-    sstore_before && sstore_after && sload_guard
+        .any(|block| block.facts.tstore_pcs.iter().any(|&pc| pc < call_pc));
+    let has_tstore_after = blocks
+        .iter()
+        .any(|block| block.facts.tstore_pcs.iter().any(|&pc| pc > call_pc));
+    has_tload_before && has_tstore_before && has_tstore_after
 }
 
 fn function_calls_beacon_deposit(body: &[&Instruction]) -> bool {
@@ -390,6 +756,29 @@ fn function_calls_beacon_deposit(body: &[&Instruction]) -> bool {
 fn uses_calldata_credentials(body: &[&Instruction]) -> bool {
     body.iter()
         .any(|insn| matches!(insn.opcode.byte, 0x35 | 0x37))
+}
+
+/// A permissionless deposit router (Lido/RocketPool style) can safely accept arbitrary callers
+/// when the withdrawal credentials are constructed by the contract itself from its own vault
+/// address (e.g. `ADDRESS` plus a `0x01` execution-credential prefix) instead of trusting
+/// calldata-supplied credentials.
+fn uses_own_credentials(body: &[&Instruction]) -> bool {
+    let has_address = body.iter().any(|insn| insn.opcode.byte == 0x30);
+    if has_address {
+        return true;
+    }
+    body.iter().any(|insn| {
+        if !insn.opcode.is_push() {
+            return false;
+        }
+        let credential_prefix_21 = insn.immediate.len() >= 21
+            && insn.immediate[0] == 0x01
+            && insn.immediate[1..].iter().any(|&b| b != 0);
+        let credential_word = insn
+            .imm_as_word32()
+            .is_some_and(|word| word[0] == 0x01 && word[12..32].iter().any(|&b| b != 0));
+        credential_prefix_21 || credential_word
+    })
 }
 
 fn analyze_restaking_security(raw_bytecode: &[u8]) -> RestakingSecurityReport {
@@ -479,56 +868,83 @@ fn analyze_restaking_security(raw_bytecode: &[u8]) -> RestakingSecurityReport {
     for (selector_hex, selector, entry_pc) in &functions {
         let reachable = cfg.reachable_from(*entry_pc, MAX_BLOCKS_PER_FUNCTION);
         let body = reachable_instruction_refs(&insns, &cfg, &reachable);
+        let is_claim = is_claim_selector(*selector);
+        let beacon_deposit_call = function_calls_beacon_deposit(&body);
+        if !is_claim && !beacon_deposit_call {
+            continue;
+        }
 
-        if is_claim_selector(*selector) {
-            let first_call_idx = body.iter().position(|insn| insn.opcode.byte == 0xf1);
-            if let Some(first_call_idx) = first_call_idx {
-                let delay_guard = has_delay_guard(&insns, &cfg, &reachable);
-                let claim_check = has_claim_flag_check(&insns, &cfg, &reachable);
-                let sstore_before = body
-                    .iter()
-                    .take(first_call_idx)
-                    .any(|insn| insn.opcode.byte == 0x55);
-                let sstore_after = body
-                    .iter()
-                    .skip(first_call_idx + 1)
-                    .any(|insn| insn.opcode.byte == 0x55);
-                let reentrancy_lock =
-                    has_reentrancy_lock(&insns, &cfg, &reachable, &body, first_call_idx);
+        let first_call_pc = body
+            .iter()
+            .find(|insn| insn.opcode.byte == 0xf1)
+            .map(|insn| insn.pc);
+        let call_block_pc = first_call_pc
+            .and_then(|call_pc| instruction_block_pc(&cfg, &reachable, &insns, call_pc));
+        let dominators = compute_dominators(&cfg, &reachable, *entry_pc);
+        let block_facts: Vec<FunctionBlockFacts> = reachable
+            .iter()
+            .filter_map(|&pc| {
+                let block = cfg.blocks.get(&pc)?;
+                let facts = simulate_block(&insns, block);
+                let (true_reverts, false_reverts) = block_jumpi_branches(&cfg, block);
+                Some(FunctionBlockFacts {
+                    block_pc: pc,
+                    facts,
+                    true_reverts,
+                    false_reverts,
+                })
+            })
+            .collect();
 
-                if !delay_guard {
-                    findings.push(SecurityFinding {
-                        id: "MissingWithdrawalDelay".to_string(),
-                        severity: Severity::High,
-                        function_selector: selector_hex.clone(),
-                        entry_pc: *entry_pc,
-                        detail: "withdrawal claim/complete performs an outbound CALL without a block.number/block.timestamp delay guard".to_string(),
-                    });
-                }
-                if !claim_check || !sstore_before {
-                    findings.push(SecurityFinding {
-                        id: "MissingWithdrawalDoubleClaimGuard".to_string(),
-                        severity: Severity::Critical,
-                        function_selector: selector_hex.clone(),
-                        entry_pc: *entry_pc,
-                        detail: "withdrawal claim/complete lacks both a pre-transfer SLOAD guard and a pre-transfer SSTORE claimed/deleted mark".to_string(),
-                    });
-                }
-                if sstore_after && !reentrancy_lock {
-                    findings.push(SecurityFinding {
-                        id: "WithdrawalReentrancy".to_string(),
-                        severity: Severity::High,
-                        function_selector: selector_hex.clone(),
-                        entry_pc: *entry_pc,
-                        detail: "withdrawal state is written after the outbound CALL without a storage or transient reentrancy lock".to_string(),
-                    });
-                }
+        if is_claim && let Some(call_pc) = first_call_pc {
+            let delay_guard = find_delay_guard(&block_facts, call_block_pc, call_pc, &dominators);
+            let claim_slots = claim_guard_slots(&block_facts, call_block_pc, call_pc, &dominators);
+            let pre_stores = pre_call_sstores(&block_facts, call_block_pc, call_pc, &dominators);
+            let has_double_claim_guard = claim_slots.iter().any(|&claim_slot| {
+                pre_stores
+                    .iter()
+                    .any(|&pre_slot| slots_match(claim_slot, pre_slot))
+            });
+            let post_stores = post_call_sstores(&block_facts, call_pc);
+            let sstore_after = !post_stores.is_empty();
+            let reentrancy_lock = has_transient_reentrancy_lock(&block_facts, call_pc)
+                || has_storage_reentrancy_lock(&block_facts, call_block_pc, call_pc, &dominators);
+
+            if !delay_guard {
+                findings.push(SecurityFinding {
+                    id: "MissingWithdrawalDelay".to_string(),
+                    severity: Severity::High,
+                    function_selector: selector_hex.clone(),
+                    entry_pc: *entry_pc,
+                    detail: "withdrawal claim/complete performs an outbound CALL without a block.number/block.timestamp delay guard".to_string(),
+                });
+            }
+            if !has_double_claim_guard {
+                findings.push(SecurityFinding {
+                    id: "MissingWithdrawalDoubleClaimGuard".to_string(),
+                    severity: Severity::Critical,
+                    function_selector: selector_hex.clone(),
+                    entry_pc: *entry_pc,
+                    detail: "withdrawal claim/complete lacks both a pre-transfer SLOAD guard and a pre-transfer SSTORE claimed/deleted mark on the same withdrawal-request slot".to_string(),
+                });
+            }
+            if sstore_after && !reentrancy_lock {
+                findings.push(SecurityFinding {
+                    id: "WithdrawalReentrancy".to_string(),
+                    severity: Severity::High,
+                    function_selector: selector_hex.clone(),
+                    entry_pc: *entry_pc,
+                    detail: "withdrawal state is written after the outbound CALL without a storage or transient reentrancy lock".to_string(),
+                });
             }
         }
 
-        if function_calls_beacon_deposit(&body)
+        if beacon_deposit_call
             && uses_calldata_credentials(&body)
-            && !has_caller_guard(&insns, &cfg, &reachable)
+            && !uses_own_credentials(&body)
+            && first_call_pc.is_some_and(|call_pc| {
+                !find_caller_guard(&block_facts, call_block_pc, call_pc, &dominators)
+            })
         {
             findings.push(SecurityFinding {
                 id: "UnprotectedValidatorDeposit".to_string(),
@@ -666,9 +1082,12 @@ fn finish_dispatcher(asm: &mut Asm) {
 #[derive(Debug, Clone, Copy, Default)]
 struct ClaimSpec {
     delay_guard: bool,
+    inverted_delay_guard: bool,
     claim_check: bool,
     mark_before_call: bool,
     mark_after_call: bool,
+    mark_other_slot: bool,
+    event_timestamp: bool,
     storage_reentrancy_lock: bool,
     transient_reentrancy_lock: bool,
 }
@@ -691,9 +1110,19 @@ fn emit_claim_body(asm: &mut Asm, label: &str, spec: ClaimSpec) {
         // tstore(lock, 1)
         asm.push1(0x01).push1(0x11).op(0x5d);
     }
+    if spec.event_timestamp {
+        // Emit block.timestamp in a LOG1 event only; not a delay comparison.
+        asm.op(0x42).push1(0x00).op(0x52);
+        asm.push1(0x01).push1(0x20).push1(0x00).op(0xa1);
+    }
     if spec.delay_guard {
         // require(block.number >= unlock): LT(NUMBER, unlock) -> revert
         asm.push1(0x01).op(0x54).op(0x43).op(0x10);
+        asm.jumpi(&revert_label);
+    }
+    if spec.inverted_delay_guard {
+        // Inverted: GT(NUMBER, unlock) -> revert allows early withdrawals.
+        asm.push1(0x01).op(0x54).op(0x43).op(0x11);
         asm.jumpi(&revert_label);
     }
     if spec.claim_check {
@@ -701,9 +1130,10 @@ fn emit_claim_body(asm: &mut Asm, label: &str, spec: ClaimSpec) {
         asm.push1(0x02).op(0x54);
         asm.jumpi(&revert_label);
     }
+    let mark_slot = if spec.mark_other_slot { 0x03 } else { 0x02 };
     if spec.mark_before_call {
         // claimed = 1
-        asm.push1(0x01).push1(0x02).op(0x55);
+        asm.push1(0x01).push1(mark_slot).op(0x55);
     }
 
     // Outbound ETH/token CALL (retSize, retOffset, argsSize, argsOffset, value, to, gas).
@@ -718,7 +1148,7 @@ fn emit_claim_body(asm: &mut Asm, label: &str, spec: ClaimSpec) {
         .op(0x50);
 
     if spec.mark_after_call {
-        asm.push1(0x01).push1(0x02).op(0x55);
+        asm.push1(0x01).push1(mark_slot).op(0x55);
     }
     if spec.storage_reentrancy_lock {
         asm.push1(0x01).push1(0x10).op(0x55);
@@ -739,18 +1169,49 @@ fn build_withdrawal_claim(selector: u32, spec: ClaimSpec) -> Vec<u8> {
     asm.build()
 }
 
-fn emit_beacon_deposit_body(asm: &mut Asm, label: &str, guarded: bool, address_bytes: &[u8]) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeaconGuard {
+    None,
+    Correct,
+    Inverted,
+}
+
+fn emit_beacon_deposit_body(
+    asm: &mut Asm,
+    label: &str,
+    guard: BeaconGuard,
+    own_credentials: bool,
+    address_bytes: &[u8],
+) {
     let revert_label = format!("{label}_revert");
     asm.label(label);
 
-    if guarded {
-        // require(msg.sender == operator)
-        asm.op(0x33).push1(0x01).op(0x14).op(0x15);
-        asm.jumpi(&revert_label);
+    match guard {
+        BeaconGuard::None => {}
+        BeaconGuard::Correct => {
+            // require(msg.sender == operator)
+            asm.op(0x33).push1(0x01).op(0x14).op(0x15);
+            asm.jumpi(&revert_label);
+        }
+        BeaconGuard::Inverted => {
+            // Inverted: revert when msg.sender == operator, leaving everyone else unguarded.
+            asm.op(0x33).push1(0x01).op(0x14);
+            asm.jumpi(&revert_label);
+        }
     }
 
-    // Read credentials from calldata and stage the deposit selector.
-    asm.push1(0x04).op(0x35).op(0x50);
+    if own_credentials {
+        // Build 0x01 || 11 zero bytes || address(this) withdrawal credentials in memory.
+        asm.op(0x30).push1(0x58).op(0x1b);
+        asm.push1(0x01).push1(0xf8).op(0x1b);
+        asm.op(0x17);
+        asm.push1(0x80).op(0x52);
+        // Untrusted calldata is still used for pubkey/signature, not credentials.
+        asm.push1(0x04).op(0x35).op(0x50);
+    } else {
+        // Read credentials from calldata and stage the deposit selector.
+        asm.push1(0x04).op(0x35).op(0x50);
+    }
     asm.push4(SEL_DEPOSIT).push0().op(0x52);
 
     // CALL beaconContract.deposit{value: 1}(...).
@@ -768,12 +1229,31 @@ fn emit_beacon_deposit_body(asm: &mut Asm, label: &str, guarded: bool, address_b
     asm.label(&revert_label).push0().push0().op(0xfd);
 }
 
-fn build_beacon_deposit(guarded: bool, address_bytes: &[u8]) -> Vec<u8> {
+fn build_beacon_deposit_with(
+    guard: BeaconGuard,
+    own_credentials: bool,
+    address_bytes: &[u8],
+) -> Vec<u8> {
     let mut asm = Asm::new();
     emit_dispatcher(&mut asm, &[(0x1234_5678, "deposit_wrapper")]);
-    emit_beacon_deposit_body(&mut asm, "deposit_wrapper", guarded, address_bytes);
+    emit_beacon_deposit_body(
+        &mut asm,
+        "deposit_wrapper",
+        guard,
+        own_credentials,
+        address_bytes,
+    );
     finish_dispatcher(&mut asm);
     asm.build()
+}
+
+fn build_beacon_deposit(guarded: bool, address_bytes: &[u8]) -> Vec<u8> {
+    let guard = if guarded {
+        BeaconGuard::Correct
+    } else {
+        BeaconGuard::None
+    };
+    build_beacon_deposit_with(guard, false, address_bytes)
 }
 
 fn finding_ids(report: &RestakingSecurityReport) -> Vec<&str> {
@@ -1190,4 +1670,185 @@ fn report_json_is_deterministic() {
     assert!(first_json.contains("\"MissingWithdrawalDoubleClaimGuard\""));
     assert!(first_json.contains("\"WithdrawalReentrancy\""));
     assert!(first_json.contains("\"schema_version\":\"restaking-security/v1\""));
+}
+
+#[test]
+fn hardcoded_vault_address_beacon_deposit_is_safe() {
+    let code = build_beacon_deposit_with(BeaconGuard::None, true, &BEACON_DEPOSIT_ADDRESS[4..]);
+    let report = analyze_restaking_security(&code);
+    assert_eq!(
+        report.classification,
+        ContractClassification::BeaconStakingPool
+    );
+    assert!(report.beacon_deposit_address_detected);
+    assert!(report.beacon_deposit_selector_detected);
+    assert!(
+        report.findings.is_empty(),
+        "permissionless deposit router with own ADDRESS credentials must not be flagged: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn hardcoded_credential_constant_beacon_deposit_is_safe() {
+    let mut credential = [0u8; 32];
+    credential[0] = 0x01;
+    for byte in &mut credential[12..32] {
+        *byte = 0x42;
+    }
+    let mut asm = Asm::new();
+    emit_dispatcher(&mut asm, &[(0x1234_5678, "deposit_wrapper")]);
+    asm.label("deposit_wrapper");
+    asm.push_n(&credential).push1(0x00).op(0x52);
+    asm.push1(0x04).op(0x35).op(0x50);
+    asm.push4(SEL_DEPOSIT).push0().op(0x52);
+    asm.push0()
+        .push0()
+        .push0()
+        .push0()
+        .push1(0x01)
+        .push_n(&BEACON_DEPOSIT_ADDRESS[4..])
+        .op(0x5a)
+        .op(0xf1)
+        .op(0x50)
+        .op(0x00);
+    finish_dispatcher(&mut asm);
+    let report = analyze_restaking_security(&asm.build());
+    assert_eq!(
+        report.classification,
+        ContractClassification::BeaconStakingPool
+    );
+    assert!(
+        report.findings.is_empty(),
+        "hardcoded credential must not be flagged: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn calldata_credential_beacon_deposit_is_unprotected() {
+    let code = build_beacon_deposit_with(BeaconGuard::None, false, &BEACON_DEPOSIT_ADDRESS);
+    let report = analyze_restaking_security(&code);
+    assert_eq!(finding_ids(&report), vec!["UnprotectedValidatorDeposit"]);
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn inverted_beacon_operator_guard_still_flags_unprotected_deposit() {
+    let code = build_beacon_deposit_with(BeaconGuard::Inverted, false, &BEACON_DEPOSIT_ADDRESS);
+    let report = analyze_restaking_security(&code);
+    assert_eq!(finding_ids(&report), vec!["UnprotectedValidatorDeposit"]);
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn inverted_withdrawal_delay_guard_still_flags_missing_delay() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            inverted_delay_guard: true,
+            claim_check: true,
+            mark_before_call: true,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(finding_ids(&report), vec!["MissingWithdrawalDelay"]);
+    assert_eq!(report.findings[0].severity, Severity::High);
+}
+
+#[test]
+fn event_only_timestamp_still_flags_missing_withdrawal_delay() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            event_timestamp: true,
+            claim_check: true,
+            mark_before_call: true,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(finding_ids(&report), vec!["MissingWithdrawalDelay"]);
+    assert_eq!(report.findings[0].severity, Severity::High);
+}
+
+#[test]
+fn check_only_withdrawal_claim_flags_missing_double_claim_guard() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            delay_guard: true,
+            claim_check: true,
+            mark_before_call: false,
+            mark_after_call: false,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(
+        finding_ids(&report),
+        vec!["MissingWithdrawalDoubleClaimGuard"]
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn write_only_withdrawal_claim_flags_missing_double_claim_guard() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            delay_guard: true,
+            claim_check: false,
+            mark_before_call: true,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(
+        finding_ids(&report),
+        vec!["MissingWithdrawalDoubleClaimGuard"]
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn mismatched_claim_and_mark_slots_flag_double_claim_guard() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            delay_guard: true,
+            claim_check: true,
+            mark_before_call: true,
+            mark_other_slot: true,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(
+        finding_ids(&report),
+        vec!["MissingWithdrawalDoubleClaimGuard"]
+    );
+    assert_eq!(report.findings[0].severity, Severity::Critical);
+}
+
+#[test]
+fn transient_locked_post_call_mark_is_not_reentrancy() {
+    let code = build_withdrawal_claim(
+        SEL_CLAIM_WITHDRAWAL,
+        ClaimSpec {
+            delay_guard: true,
+            claim_check: true,
+            mark_before_call: false,
+            mark_after_call: true,
+            transient_reentrancy_lock: true,
+            ..ClaimSpec::default()
+        },
+    );
+    let report = analyze_restaking_security(&code);
+    assert_eq!(
+        finding_ids(&report),
+        vec!["MissingWithdrawalDoubleClaimGuard"]
+    );
+    assert!(!finding_ids(&report).contains(&"WithdrawalReentrancy"));
 }
