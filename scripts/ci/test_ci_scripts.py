@@ -115,7 +115,7 @@ def write_fake_cargo(root: Path, *, output: str = "", exit_code: int = 0) -> tup
     cargo.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f"printf '%s\\n' \"$@\" > {shlex.quote(str(log))}\n"
+        f"printf '%s\\n' '---' \"$@\" >> {shlex.quote(str(log))}\n"
         f"cat {shlex.quote(str(output_file))}\n"
         f"exit {exit_code}\n",
         encoding="utf-8",
@@ -421,22 +421,25 @@ class EvalGateTests(unittest.TestCase):
         self.assertEqual(
             log.read_text(encoding="utf-8").splitlines(),
             [
+                "---",
+                "test",
+                "--locked",
+                "-p",
+                "evm-eval",
+                "--lib",
+                "---",
                 "run",
                 "--release",
                 "--locked",
                 "-p",
-                "evm-atlas-cli",
+                "evm-eval",
                 "--",
-                "eval",
                 "--corpus",
                 "corpus/golden",
                 "--baseline",
                 "corpus/golden/baseline.json",
-                "--format",
-                "ndjson",
             ],
         )
-        self.assertEqual((runner_temp / "eval.ndjson").read_text(encoding="utf-8"), '{"ok":true}\n')
 
     def test_active_propagates_cargo_failure(self) -> None:
         self._activate()
