@@ -295,6 +295,7 @@ enum AVal {
     AbiBool(usize),
     Ecrecover(usize),
     CallReturn(usize),
+    RetSize,
     Bin(&'static str, Box<AVal>, Box<AVal>),
     Unary(&'static str, Box<AVal>),
     Unknown,
@@ -530,6 +531,11 @@ struct PathState {
     mem: Memory,
     authorized: bool,
     pending: BTreeMap<usize, PendingCall>,
+    /// Calldata word offsets proven to equal a constant on the current path
+    /// (e.g. a dominating `require(operation == 0)` guard).
+    calldata_facts: BTreeMap<u64, Word>,
+    /// PC of the most recent CALL-like opcode, used to model RETURNDATACOPY.
+    last_call: Option<usize>,
 }
 
 impl PathState {
@@ -667,6 +673,87 @@ fn pop2(state: &mut PathState) -> (AVal, AVal) {
     (a, b)
 }
 
+/// Substitute calldata words that a dominating branch guard has pinned to a
+/// constant, folding simple masked/negated expressions so that e.g.
+/// `require(operation == 0)` removes the user-controlled taint from the
+/// operation word.
+fn resolve_value(v: &AVal, facts: &BTreeMap<u64, Word>) -> AVal {
+    match v {
+        AVal::Calldata(inner) => {
+            if let Some(off) = inner.as_u64()
+                && let Some(w) = facts.get(&off)
+            {
+                return AVal::Const(*w);
+            }
+            AVal::Calldata(Box::new(resolve_value(inner, facts)))
+        }
+        AVal::Unary(op, inner) => {
+            let r = resolve_value(inner, facts);
+            match (*op, &r) {
+                ("ISZERO", AVal::Const(w)) => AVal::Const(w_from_u64(u64::from(w_is_zero(w)))),
+                ("NOT", AVal::Const(w)) => AVal::Const(w_not(w)),
+                _ => AVal::Unary(op, Box::new(r)),
+            }
+        }
+        AVal::Bin(op, a, b) => {
+            let ra = resolve_value(a, facts);
+            let rb = resolve_value(b, facts);
+            if matches!(
+                *op,
+                "ADD" | "SUB" | "AND" | "OR" | "XOR" | "EQ" | "LT" | "GT" | "SHL" | "SHR"
+            ) {
+                eval_binop(op, ra, rb)
+            } else {
+                AVal::Bin(op, Box::new(ra), Box::new(rb))
+            }
+        }
+        AVal::MappingSlot { slot, key } => AVal::MappingSlot {
+            slot: *slot,
+            key: Box::new(resolve_value(key, facts)),
+        },
+        AVal::SLoad(inner) => AVal::SLoad(Box::new(resolve_value(inner, facts))),
+        AVal::Keccak { off, size } => AVal::Keccak {
+            off: Box::new(resolve_value(off, facts)),
+            size: Box::new(resolve_value(size, facts)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn calldata_word_offset(v: &AVal) -> Option<u64> {
+    match v {
+        AVal::Calldata(inner) => inner.as_u64(),
+        _ => None,
+    }
+}
+
+/// Extract a `(calldata_offset, constant_value)` fact implied by taking the
+/// `truthy` or `!truthy` edge of a conditional jump.
+fn branch_calldata_fact(cond: &AVal, truthy: bool) -> Option<(u64, Word)> {
+    match cond {
+        AVal::Calldata(inner) if !truthy => Some((inner.as_u64()?, w_zero())),
+        // ISZERO inverts the sense of the branch: a truthful ISZERO means the
+        // inner predicate is false, and vice versa (handles double negation).
+        AVal::Unary("ISZERO", inner) => branch_calldata_fact(inner, !truthy),
+        AVal::Bin("EQ", a, b) if truthy => {
+            if let (Some(off), Some(w)) = (calldata_word_offset(a), b.as_const()) {
+                Some((off, *w))
+            } else if let (Some(off), Some(w)) = (calldata_word_offset(b), a.as_const()) {
+                Some((off, *w))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn apply_branch_facts(state: &mut PathState, cond: &AVal, truthy: bool) {
+    if let Some((off, w)) = branch_calldata_fact(cond, truthy) {
+        state.calldata_facts.insert(off, w);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_call_opcode(
     opcode: u8,
@@ -700,20 +787,23 @@ fn handle_call_opcode(
     let args_u64 = args_off.as_u64();
     let ret_u64 = ret_off.as_u64();
     let ret_size_u64 = ret_size.as_u64();
+    state.last_call = Some(call_pc);
 
+    let mut exec_sel = None;
     if let Some(off) = args_u64 {
         let sel = state.mem.load_selector4(off);
-        if sel == EXEC_FROM_MODULE || sel == EXEC_FROM_MODULE_RETURN_DATA {
-            let operation = state.mem.load_word(off.saturating_add(100));
+        if is_exec_selector(sel) {
+            exec_sel = Some(sel);
+            // `value` sits at +36; `operation` is the 4th head word at +100.
+            let raw_operation = state.mem.load_word(off.saturating_add(100));
+            let operation = resolve_value(&raw_operation, &state.calldata_facts);
             outcome.call_events.push(CallEvent {
                 pc: call_pc,
                 selector: sel,
                 operation,
                 authorized: state.authorized,
             });
-            if sel == EXEC_FROM_MODULE {
-                state.pending.insert(call_pc, PendingCall::default());
-            }
+            state.pending.insert(call_pc, PendingCall::default());
         }
     }
 
@@ -723,8 +813,7 @@ fn handle_call_opcode(
     if let Some(roff) = ret_u64 {
         let rsize = ret_size_u64.unwrap_or(32);
         if rsize >= 32 {
-            let exec_sel = args_u64.map(|off| state.mem.load_selector4(off));
-            let val = if exec_sel == Some(EXEC_FROM_MODULE) {
+            let val = if exec_sel.is_some() {
                 AVal::AbiBool(call_pc)
             } else if to.as_u64() == Some(1) {
                 AVal::Ecrecover(call_pc)
@@ -834,13 +923,26 @@ fn exec_instruction(
             let val = if let (Some(o), Some(s)) = (off.as_u64(), size.as_u64())
                 && (64..=512).contains(&s)
             {
-                let key = state.mem.load_word(o);
-                let slot = state.mem.load_word(o + 32).as_const().copied();
-                if let Some(slot) = slot {
-                    AVal::MappingSlot {
-                        slot,
-                        key: Box::new(key),
+                let first = state.mem.load_word(o);
+                let second = state.mem.load_word(o + 32);
+                // Solidity hashes keccak(key . slot); Vyper hashes
+                // keccak(slot . key). Track whichever word is the constant slot
+                // so CALLER-keyed mappings are recognized in both layouts.
+                let mapping = match (&first, &second) {
+                    (key, AVal::Const(slot)) => Some(AVal::MappingSlot {
+                        slot: *slot,
+                        key: Box::new(key.clone()),
+                    }),
+                    (AVal::Const(slot), key) if !matches!(key, AVal::Const(_)) => {
+                        Some(AVal::MappingSlot {
+                            slot: *slot,
+                            key: Box::new(key.clone()),
+                        })
                     }
+                    _ => None,
+                };
+                if let Some(mapping) = mapping {
+                    mapping
                 } else {
                     AVal::Keccak {
                         off: Box::new(off.clone()),
@@ -887,7 +989,37 @@ fn exec_instruction(
                 }
             }
         }
-        0x3d => state.push(AVal::Unknown), // RETURNDATASIZE
+        0x3d => state.push(AVal::RetSize), // RETURNDATASIZE
+        0x3e => {
+            // RETURNDATACOPY(destOffset, offset, size) with destOffset on top.
+            let dest = state.pop();
+            let offset = state.pop();
+            let size = state.pop();
+            let dest_u64 = dest.as_u64();
+            if let Some(doff) = dest_u64
+                && let Some(sz) = size.as_u64()
+            {
+                state.mem.clear_range(doff, sz.min(4096));
+            }
+            if let (Some(doff), Some(off)) = (dest_u64, offset.as_u64()) {
+                // A symbolic size (e.g. RETURNDATASIZE) is assumed large
+                // enough to include the leading ABI word.
+                let copies_word = match size.as_u64() {
+                    Some(sz) => sz >= 32,
+                    None => true,
+                };
+                if copies_word && let Some(call_pc) = state.last_call {
+                    // Only the leading returndata word (offset 0) is the ABI
+                    // bool success flag; later words are dynamic-bytes metadata.
+                    let val = if off == 0 && state.pending.contains_key(&call_pc) {
+                        AVal::AbiBool(call_pc)
+                    } else {
+                        AVal::CallReturn(call_pc)
+                    };
+                    state.mem.store_word(doff, val);
+                }
+            }
+        }
         0x42 => state.push(AVal::Timestamp),
         0x50 => {
             let _ = state.pop();
@@ -933,6 +1065,7 @@ fn exec_instruction(
         // CALL-like opcodes
         0xf0 | 0xf5 => {
             let (_v, _a, _c) = (state.pop(), state.pop(), state.pop());
+            state.last_call = None;
             state.push(AVal::Unknown);
         }
         0xf1 | 0xf2 | 0xf4 | 0xfa => {
@@ -1037,6 +1170,7 @@ fn simulate_function(
                         if let Some(cc) = call_check {
                             classify_call_check_mark(&mut next, cc, cc.success_when_truthy);
                         }
+                        apply_branch_facts(&mut next, &cond, true);
                         successors.push((target, next));
                     }
                     if let Some(target) = false_target {
@@ -1047,6 +1181,7 @@ fn simulate_function(
                         if let Some(cc) = call_check {
                             classify_call_check_mark(&mut next, cc, !cc.success_when_truthy);
                         }
+                        apply_branch_facts(&mut next, &cond, false);
                         successors.push((target, next));
                     }
                     terminated = true;
@@ -1224,12 +1359,18 @@ fn analyze_contract(bytecode: &[u8]) -> ResearchReport {
             );
         }
 
-        // 4a. BrickableOrUnrestrictedSafeGuard: checkTransaction always reverts.
-        if *sel == CHECK_TRANSACTION
+        // 4a. BrickableOrUnrestrictedSafeGuard: either guard entrypoint
+        // unconditionally reverts, bricking every Safe transaction.
+        if (*sel == CHECK_TRANSACTION || *sel == CHECK_AFTER_EXECUTION)
             && sim.has_revert_terminal
             && !sim.has_non_revert_terminal
             && !sim.truncated
         {
+            let which = if *sel == CHECK_TRANSACTION {
+                "checkTransaction"
+            } else {
+                "checkAfterExecution"
+            };
             add_finding(
                 &mut findings,
                 "BrickableOrUnrestrictedSafeGuard",
@@ -1237,7 +1378,7 @@ fn analyze_contract(bytecode: &[u8]) -> ResearchReport {
                 sel_hex.clone(),
                 *entry_pc,
                 *entry_pc,
-                "checkTransaction unconditionally reverts on every reachable path".to_string(),
+                format!("{which} unconditionally reverts on every reachable path"),
             );
         }
 
@@ -1508,11 +1649,15 @@ struct ExecCallSpec {
 }
 
 fn emit_exec_call(a: &mut Asm, spec: &ExecCallSpec) {
+    emit_exec_call_with_value(a, spec, &w_zero());
+}
+
+fn emit_exec_call_with_value(a: &mut Asm, spec: &ExecCallSpec, value: &Word) {
     // ABI buffer: selector at ptr, to at ptr+4, value at ptr+36,
     // bytes offset at ptr+68, operation at ptr+100.
     emit_selector_to_memory(a, spec.selector, spec.ptr);
     emit_store_word_at(a, spec.ptr + 4, &spec.to);
-    emit_store_word_at(a, spec.ptr + 36, &w_zero());
+    emit_store_word_at(a, spec.ptr + 36, value);
     emit_store_word_at(a, spec.ptr + 68, &w_from_u64(0x80));
     emit_operation(a, spec.ptr + 100, spec.operation);
 
@@ -1521,7 +1666,7 @@ fn emit_exec_call(a: &mut Asm, spec: &ExecCallSpec) {
     a.push_u64(spec.ret_off);
     a.push_u64(164);
     a.push_u64(spec.ptr);
-    a.push0(); // value
+    a.push0(); // call value
     a.push_word(&spec.to);
     a.op(0x5a); // GAS
     a.op(0xf1); // CALL
@@ -1718,7 +1863,12 @@ fn detects_unprotected_exec_return_data_variant() {
     let f = findings_for(&report, "UnprotectedModuleExecution");
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].severity, "Critical");
-    assert!(findings_for(&report, "UncheckedModuleExecReturnValue").is_empty());
+    // The return-data variant also returns a bool success flag; an unchecked
+    // call must still be reported.
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
 }
 
 #[test]
@@ -1986,6 +2136,102 @@ fn clean_ecrecover_signature_auth_is_accepted() {
     );
 }
 
+#[test]
+fn clean_vyper_key_order_allowed_operators_mapping_auth_is_accepted() {
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        // Vyper HashMap layout: keccak(slot . key), slot word first.
+        a.push1(5);
+        a.push0();
+        a.op(0x52); // mem[0] = slot 5
+        a.op(0x33); // CALLER
+        a.push1(0x20);
+        a.op(0x52); // mem[0x20] = CALLER
+        a.push1(0x40);
+        a.push0();
+        a.op(0x20); // KECCAK256
+        a.op(0x54); // SLOAD
+        a.op(0x15);
+        a.jumpi("revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "Vyper key order must be recognized as auth: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn decoy_guard_in_unrelated_function_does_not_protect_exec() {
+    let owner = addr_word(0xa3);
+    let funcs = [(EXEC_FROM_MODULE, "exec"), (SET_TARGET, "decoy")];
+    let code = build_contract(&funcs, |a| {
+        body_prologue(a, "exec");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+
+        body_prologue(a, "decoy");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_sstore_const(a, 1, 1);
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(findings_for(&report, "UnprotectedModuleExecution").len(), 1);
+}
+
+#[test]
+fn auth_check_after_module_call_does_not_protect() {
+    let owner = addr_word(0xa4);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        // Non-dominating auth check placed after the sensitive CALL.
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(findings_for(&report, "UnprotectedModuleExecution").len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Tests: ModuleDelegatecallOperationEscalation
 // ---------------------------------------------------------------------------
@@ -2105,6 +2351,219 @@ fn hardcoded_operation_zero_is_not_delegatecall() {
         "unexpected: {:?}",
         report.findings
     );
+}
+
+#[test]
+fn value_one_with_operation_zero_is_not_delegatecall() {
+    let owner = addr_word(0x9e);
+    let spec = ExecCallSpec {
+        selector: EXEC_FROM_MODULE,
+        ptr: 0x80,
+        ret_off: 0x140,
+        ret_size: 32,
+        operation: OpSource::Call,
+        to: addr_word(0x22),
+    };
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        // value (word 1) at argsOffset + 36 is 1 wei; operation at +100 is 0.
+        emit_selector_to_memory(a, EXEC_FROM_MODULE, 0x80);
+        emit_store_word_at(a, 0x84, &addr_word(0x22));
+        emit_store_word_at(a, 0x80 + 36, &w_from_u64(1));
+        emit_store_word_at(a, 0x80 + 68, &w_from_u64(0x80));
+        a.push1(0);
+        a.push_u64(0x80 + 100);
+        a.op(0x52); // explicit PUSH1 0 operation word
+        a.push_u64(spec.ret_size);
+        a.push_u64(spec.ret_off);
+        a.push_u64(164);
+        a.push_u64(spec.ptr);
+        a.push0();
+        a.push_word(&spec.to);
+        a.op(0x5a);
+        a.op(0xf1);
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "value=1 must not be mistaken for operation=1: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn push0_operation_word_is_not_delegatecall() {
+    let owner = addr_word(0x9f);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Call, // MSTORE(ptr+100, PUSH0, 0) via PUSH0
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn guarded_calldata_operation_zero_is_not_delegatecall() {
+    let owner = addr_word(0xa0);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        // ISZERO(operation) -> OK; otherwise REVERT.
+        a.push_u64(100);
+        a.op(0x35); // CALLDATALOAD(100) = operation
+        a.op(0x15); // ISZERO(operation)
+        a.jumpi("ok");
+        a.jump("revert");
+        a.label("ok");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Calldata(100),
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "guarded calldata operation=0 must be clean: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn solidity_style_require_operation_zero_is_not_delegatecall() {
+    let owner = addr_word(0xa5);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        // require(operation == 0): ISZERO(EQ(CALLDATALOAD(100), 0)) -> revert.
+        a.push_u64(100);
+        a.op(0x35);
+        a.push0();
+        a.op(0x14); // EQ(operation, 0)
+        a.op(0x15); // ISZERO
+        a.jumpi("revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 32,
+                operation: OpSource::Calldata(100),
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "require(operation == 0) must be clean: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn selector_packing_push32_left_aligned_is_detected() {
+    let owner = addr_word(0xa1);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        // MSTORE(argsOffset, PUSH32 <sel00..00>)
+        let mut sel_word = [0u8; 32];
+        sel_word[..4].copy_from_slice(&EXEC_FROM_MODULE);
+        a.push_word(&sel_word);
+        a.push_u64(0x80);
+        a.op(0x52);
+        emit_store_word_at(a, 0x84, &addr_word(0x22));
+        emit_store_word_at(a, 0x80 + 36, &w_zero());
+        emit_store_word_at(a, 0x80 + 68, &w_from_u64(0x80));
+        emit_operation(a, 0x80 + 100, OpSource::Delegate);
+        a.push_u64(32);
+        a.push_u64(0x140);
+        a.push_u64(164);
+        a.push_u64(0x80);
+        a.push0();
+        a.push_word(&addr_word(0x22));
+        a.op(0x5a);
+        a.op(0xf1);
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "ModuleDelegatecallOperationEscalation").len(),
+        1
+    );
+    assert!(findings_for(&report, "UnprotectedModuleExecution").is_empty());
+}
+
+#[test]
+fn selector_packing_push4_at_offset_minus_28_is_detected() {
+    let owner = addr_word(0xa2);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        // MSTORE(argsOffset - 28, PUSH4 <sel>)
+        a.push4(EXEC_FROM_MODULE);
+        a.push_u64(0x80 - 28);
+        a.op(0x52);
+        emit_store_word_at(a, 0x84, &addr_word(0x22));
+        emit_store_word_at(a, 0x80 + 36, &w_zero());
+        emit_store_word_at(a, 0x80 + 68, &w_from_u64(0x80));
+        emit_operation(a, 0x80 + 100, OpSource::Delegate);
+        a.push_u64(32);
+        a.push_u64(0x140);
+        a.push_u64(164);
+        a.push_u64(0x80);
+        a.push0();
+        a.push_word(&addr_word(0x22));
+        a.op(0x5a);
+        a.op(0xf1);
+        emit_check_call_status_revert(a, "revert");
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "ModuleDelegatecallOperationEscalation").len(),
+        1
+    );
+    assert!(findings_for(&report, "UnprotectedModuleExecution").is_empty());
 }
 
 #[test]
@@ -2322,7 +2781,7 @@ fn module_call_followed_by_revert_does_not_trigger_unchecked_return() {
 }
 
 #[test]
-fn unchecked_detection_ignores_return_data_variant() {
+fn detects_unchecked_return_data_variant() {
     let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
         body_prologue(a, "f");
         emit_exec_call(
@@ -2343,7 +2802,212 @@ fn unchecked_detection_ignores_return_data_variant() {
         a.op(0x00);
     });
     let report = analyze_contract(&code);
-    assert!(findings_for(&report, "UncheckedModuleExecReturnValue").is_empty());
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
+}
+
+#[test]
+fn clean_returndatacopy_mload_exec_return_data() {
+    let owner = addr_word(0xb7);
+    let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE_RETURN_DATA,
+                ptr: 0x80,
+                ret_off: 0,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        // RETURNDATACOPY(dest=0x140, offset=0, size=32)
+        a.push_u64(32);
+        a.push0();
+        a.push_u64(0x140);
+        a.op(0x3e);
+        // MLOAD(0x140) != 0
+        a.push_u64(0x140);
+        a.op(0x51);
+        a.op(0x15);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn clean_returndatacopy_returndatasize_mload_exec_return_data() {
+    let owner = addr_word(0xb8);
+    let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE_RETURN_DATA,
+                ptr: 0x80,
+                ret_off: 0,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        // RETURNDATACOPY(dest=0x140, offset=0, size=RETURNDATASIZE)
+        a.op(0x3d);
+        a.push0();
+        a.push_u64(0x140);
+        a.op(0x3e);
+        a.push_u64(0x140);
+        a.op(0x51);
+        a.op(0x15);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "unexpected: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn return_data_variant_status_only_check_flags_unchecked() {
+    let owner = addr_word(0xb9);
+    let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE_RETURN_DATA,
+                ptr: 0x80,
+                ret_off: 0,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
+}
+
+#[test]
+fn return_data_variant_bool_only_check_flags_unchecked() {
+    let owner = addr_word(0xba);
+    let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE_RETURN_DATA,
+                ptr: 0x80,
+                ret_off: 0,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        a.op(0x50); // discard CALL status
+        a.push_u64(32);
+        a.push0();
+        a.push_u64(0x140);
+        a.op(0x3e); // RETURNDATACOPY
+        a.push_u64(0x140);
+        a.op(0x51);
+        a.op(0x15);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
+}
+
+#[test]
+fn returndatacopy_nonzero_offset_does_not_clear_unchecked() {
+    let owner = addr_word(0xbc);
+    let code = build_contract(&[(EXEC_FROM_MODULE_RETURN_DATA, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE_RETURN_DATA,
+                ptr: 0x80,
+                ret_off: 0,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        // Copy only word 1 (dynamic-bytes offset metadata), not the bool word.
+        a.push_u64(32);
+        a.push_u64(32);
+        a.push_u64(0x140);
+        a.op(0x3e);
+        a.push_u64(0x140);
+        a.op(0x51);
+        a.op(0x15);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
+}
+
+#[test]
+fn ret_size_zero_without_returndatacopy_still_flags_unchecked() {
+    let owner = addr_word(0xbb);
+    let code = build_contract(&[(EXEC_FROM_MODULE, "f")], |a| {
+        body_prologue(a, "f");
+        emit_require_caller_eq_owner(a, &owner, "revert");
+        emit_exec_call(
+            a,
+            &ExecCallSpec {
+                selector: EXEC_FROM_MODULE,
+                ptr: 0x80,
+                ret_off: 0x140,
+                ret_size: 0,
+                operation: OpSource::Call,
+                to: addr_word(0x22),
+            },
+        );
+        emit_check_call_status_revert(a, "revert");
+        // Bogus bool check against stale/zero memory: no RETURNDATACOPY happened.
+        emit_check_abi_bool_revert(a, 0x140, "revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert_eq!(
+        findings_for(&report, "UncheckedModuleExecReturnValue").len(),
+        1
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2361,6 +3025,42 @@ fn detects_unconditionally_reverting_check_transaction() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].severity, "High");
     assert!(f[0].detail.contains("unconditionally reverts"));
+}
+
+#[test]
+fn check_after_execution_unconditional_revert_is_brickable() {
+    let code = build_contract(&[(CHECK_AFTER_EXECUTION, "f")], |a| {
+        body_prologue(a, "f");
+        a.jump("revert");
+    });
+    let report = analyze_contract(&code);
+    let f = findings_for(&report, "BrickableOrUnrestrictedSafeGuard");
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].severity, "High");
+    assert!(
+        f[0].detail
+            .contains("checkAfterExecution unconditionally reverts")
+    );
+}
+
+#[test]
+fn conditional_revert_check_transaction_is_clean_working_guard() {
+    let code = build_contract(&[(CHECK_TRANSACTION, "f")], |a| {
+        body_prologue(a, "f");
+        // Revert only when operation == 1 (DelegateCall); STOP otherwise.
+        a.push_u64(100);
+        a.op(0x35);
+        a.push1(1);
+        a.op(0x14);
+        a.jumpi("revert");
+        a.op(0x00);
+    });
+    let report = analyze_contract(&code);
+    assert!(
+        report.findings.is_empty(),
+        "conditional working guard must not be brickable: {:?}",
+        report.findings
+    );
 }
 
 #[test]
@@ -2594,6 +3294,9 @@ fn cbor_metadata_payload_does_not_trigger_detectors() {
     // Metadata embeds selector bytes and vulnerable-body-looking bytes.
     let mut payload = Vec::new();
     payload.extend_from_slice(&EXEC_FROM_MODULE);
+    payload.extend_from_slice(&CHECK_TRANSACTION);
+    payload.extend_from_slice(&CHECK_AFTER_EXECUTION);
+    payload.extend_from_slice(&SET_AVATAR_ISSUE_ALIAS);
     payload.extend_from_slice(&[0x60, 0x01, 0x60, 0x64, 0x52, 0x00]);
     let metadata = solidity_cbor_metadata(&payload);
     code.extend_from_slice(&metadata);
@@ -2629,6 +3332,10 @@ fn unreachable_trailing_data_section_is_not_analyzed() {
     a.push0();
     a.op(0xf3);
     spoof.extend_from_slice(&a.finish());
+    // Include all critical selector bytes in unreachable trailing data.
+    spoof.extend_from_slice(&CHECK_TRANSACTION);
+    spoof.extend_from_slice(&SET_AVATAR_ISSUE_ALIAS);
+    spoof.extend_from_slice(&CHECK_AFTER_EXECUTION);
     code.extend_from_slice(&spoof);
 
     let report = analyze_contract(&code);
