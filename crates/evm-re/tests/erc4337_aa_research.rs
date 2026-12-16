@@ -83,13 +83,18 @@ pub enum DelegationError {
     EofMagic,
     /// 23 bytes long, but the first three bytes are not `0xef0100`.
     InvalidPrefix([u8; 3]),
+    /// `0xef0100 || 0x00..00` is an EIP-7702 revocation marker, not a valid
+    /// non-zero delegate target.
+    ZeroTarget,
 }
 
 /// Parse an exact EIP-7702 delegation designator (`0xef0100 || 20-byte address`).
 ///
-/// Rejects every non-23-byte input and explicitly rejects EOF magic (`0xef00`)
-/// before the generic length/prefix checks so EOF containers are never mistaken
-/// for EOA delegations.
+/// Rejects every non-23-byte input, explicitly rejects EOF magic (`0xef00`) before
+/// the generic length/prefix checks, and distinguishes the all-zero revocation
+/// designator from a real non-zero delegate target. Any longer contract that
+/// merely embeds `0xef0100` in a data section is rejected by the exact length
+/// check and never classified as a designator.
 pub fn parse_eip7702_delegation(raw: &[u8]) -> Result<[u8; 20], DelegationError> {
     if raw.len() >= 2 && raw[0] == 0xef && raw[1] == 0x00 {
         return Err(DelegationError::EofMagic);
@@ -102,6 +107,9 @@ pub fn parse_eip7702_delegation(raw: &[u8]) -> Result<[u8; 20], DelegationError>
     }
     let mut target = [0u8; 20];
     target.copy_from_slice(&raw[3..23]);
+    if target == [0u8; 20] {
+        return Err(DelegationError::ZeroTarget);
+    }
     Ok(target)
 }
 
@@ -157,7 +165,9 @@ pub enum SignatureVerifier {
 pub enum AaFinding {
     UnprotectedValidateUserOp,
     UnprotectedPostOp,
+    UnprotectedExecute,
     UncheckedEcrecoverZeroAddress,
+    PotentialZeroOwnerEcrecover,
     MissingMagicReturn,
 }
 
@@ -194,30 +204,14 @@ fn is_tracked_selector(selector: [u8; 4]) -> bool {
 fn detect_selectors(insns: &[Instruction]) -> BTreeSet<[u8; 4]> {
     let mut found = BTreeSet::new();
     for insn in insns {
+        // Only PUSH1..PUSH4 selector immediates count as selector evidence. Do not
+        // scan arbitrary 32-byte PUSH words: contracts commonly embed 0x1626ba7e
+        // or other selector bytes inside data constants without implementing a
+        // corresponding function.
         if let Some(selector) = insn.imm_as_selector4()
             && is_tracked_selector(selector)
         {
             found.insert(selector);
-        }
-        if insn.opcode.byte == 0x7f && insn.immediate.len() == 32 {
-            let high = [
-                insn.immediate[0],
-                insn.immediate[1],
-                insn.immediate[2],
-                insn.immediate[3],
-            ];
-            let low = [
-                insn.immediate[28],
-                insn.immediate[29],
-                insn.immediate[30],
-                insn.immediate[31],
-            ];
-            if is_tracked_selector(high) {
-                found.insert(high);
-            }
-            if is_tracked_selector(low) {
-                found.insert(low);
-            }
         }
     }
     found
@@ -253,36 +247,288 @@ fn detect_entry_point_versions(insns: &[Instruction]) -> BTreeSet<EntryPointVers
     versions
 }
 
-fn detect_entrypoint_caller_guard(insns: &[Instruction]) -> bool {
-    for (idx, insn) in insns.iter().enumerate() {
-        if insn.opcode.byte != 0x33 {
-            // CALLER
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuardExpr {
+    Caller,
+    ConstWord([u8; 32]),
+    Storage,
+    Eq(Box<GuardExpr>, Box<GuardExpr>),
+    Or(Box<GuardExpr>, Box<GuardExpr>),
+    And(Box<GuardExpr>, Box<GuardExpr>),
+    Xor(Box<GuardExpr>, Box<GuardExpr>),
+    IsZero(Box<GuardExpr>),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuardAtom {
+    Bool(bool),
+    Word([u8; 32]),
+    Storage,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CallerToken {
+    Const([u8; 20]),
+    Storage,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CallerGuardAnalysis {
+    entry_point: bool,
+    owner: bool,
+}
+
+fn guard_eval(expr: &GuardExpr, caller: &GuardAtom) -> GuardAtom {
+    match expr {
+        GuardExpr::Caller => caller.clone(),
+        GuardExpr::ConstWord(word) => GuardAtom::Word(*word),
+        GuardExpr::Storage => GuardAtom::Storage,
+        GuardExpr::Unknown => GuardAtom::Unknown,
+        GuardExpr::Eq(lhs, rhs) => match (guard_eval(lhs, caller), guard_eval(rhs, caller)) {
+            (GuardAtom::Bool(a), GuardAtom::Bool(b)) => GuardAtom::Bool(a == b),
+            (GuardAtom::Word(a), GuardAtom::Word(b)) => GuardAtom::Bool(a == b),
+            (GuardAtom::Storage, GuardAtom::Storage) => GuardAtom::Bool(true),
+            (GuardAtom::Other, GuardAtom::Other) => GuardAtom::Bool(true),
+            (GuardAtom::Unknown, _) | (_, GuardAtom::Unknown) => GuardAtom::Unknown,
+            _ => GuardAtom::Bool(false),
+        },
+        GuardExpr::IsZero(inner) => match guard_eval(inner, caller) {
+            GuardAtom::Bool(value) => GuardAtom::Bool(!value),
+            GuardAtom::Word(word) => GuardAtom::Bool(word.iter().all(|&byte| byte == 0)),
+            _ => GuardAtom::Unknown,
+        },
+        GuardExpr::Or(lhs, rhs) => match (guard_eval(lhs, caller), guard_eval(rhs, caller)) {
+            (GuardAtom::Bool(a), GuardAtom::Bool(b)) => GuardAtom::Bool(a || b),
+            _ => GuardAtom::Unknown,
+        },
+        GuardExpr::And(lhs, rhs) => match (guard_eval(lhs, caller), guard_eval(rhs, caller)) {
+            (GuardAtom::Bool(a), GuardAtom::Bool(b)) => GuardAtom::Bool(a && b),
+            _ => GuardAtom::Unknown,
+        },
+        GuardExpr::Xor(lhs, rhs) => match (guard_eval(lhs, caller), guard_eval(rhs, caller)) {
+            (GuardAtom::Bool(a), GuardAtom::Bool(b)) => GuardAtom::Bool(a ^ b),
+            _ => GuardAtom::Unknown,
+        },
+    }
+}
+
+fn caller_token_from(expr: &GuardExpr) -> Option<CallerToken> {
+    match expr {
+        GuardExpr::ConstWord(word) if word[..12].iter().all(|&byte| byte == 0) => {
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(&word[12..]);
+            Some(CallerToken::Const(addr))
+        }
+        GuardExpr::Storage => Some(CallerToken::Storage),
+        _ => None,
+    }
+}
+
+fn collect_caller_tokens(expr: &GuardExpr, out: &mut Vec<CallerToken>) {
+    match expr {
+        GuardExpr::Eq(lhs, rhs) => {
+            if matches!(lhs.as_ref(), GuardExpr::Caller)
+                && let Some(token) = caller_token_from(rhs)
+            {
+                out.push(token);
+            }
+            if matches!(rhs.as_ref(), GuardExpr::Caller)
+                && let Some(token) = caller_token_from(lhs)
+            {
+                out.push(token);
+            }
+            collect_caller_tokens(lhs, out);
+            collect_caller_tokens(rhs, out);
+        }
+        GuardExpr::Or(lhs, rhs) | GuardExpr::And(lhs, rhs) | GuardExpr::Xor(lhs, rhs) => {
+            collect_caller_tokens(lhs, out);
+            collect_caller_tokens(rhs, out);
+        }
+        GuardExpr::IsZero(inner) => collect_caller_tokens(inner, out),
+        _ => {}
+    }
+}
+
+fn guard_expr_as_pc(expr: &GuardExpr) -> Option<usize> {
+    let GuardExpr::ConstWord(word) = expr else {
+        return None;
+    };
+    if word[..24].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let bytes: [u8; 8] = word[24..32].try_into().ok()?;
+    usize::try_from(u64::from_be_bytes(bytes)).ok()
+}
+
+fn is_effect_opcode(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x55 | 0x5d | 0xa0..=0xa4 | 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa | 0xff
+    )
+}
+
+fn classify_guard_branch(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    jumpi_idx: usize,
+    cond: &GuardExpr,
+    dest_pc: usize,
+    first_effect_idx: Option<usize>,
+    guards: &mut CallerGuardAnalysis,
+) {
+    // A post-effect check cannot protect state that has already been mutated.
+    if first_effect_idx.is_some_and(|effect| jumpi_idx > effect) {
+        return;
+    }
+    let dest_fails = cfg
+        .blocks
+        .get(&dest_pc)
+        .is_some_and(|block| block.ends_with_revert);
+    let fall_fails = insns
+        .get(jumpi_idx + 1)
+        .and_then(|next| cfg.blocks.get(&next.pc))
+        .is_some_and(|block| block.ends_with_revert);
+    let allowed_cond = match (dest_fails, fall_fails) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => return,
+    };
+
+    let mut tokens = Vec::new();
+    collect_caller_tokens(cond, &mut tokens);
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() {
+        return;
+    }
+    // Any arbitrary caller must not take the allowed branch.
+    match guard_eval(cond, &GuardAtom::Other) {
+        GuardAtom::Bool(value) if value != allowed_cond => {}
+        _ => return,
+    }
+
+    for token in tokens {
+        let caller_atom = match token {
+            CallerToken::Const(addr) => {
+                if addr == [0u8; 20] {
+                    continue;
+                }
+                let mut word = [0u8; 32];
+                word[12..].copy_from_slice(&addr);
+                GuardAtom::Word(word)
+            }
+            CallerToken::Storage => GuardAtom::Storage,
+        };
+        match guard_eval(cond, &caller_atom) {
+            GuardAtom::Bool(value) if value == allowed_cond => match token {
+                CallerToken::Storage => guards.entry_point = true,
+                CallerToken::Const(addr) => {
+                    if EntryPointVersion::of_address(addr).is_some() {
+                        guards.entry_point = true;
+                    } else {
+                        guards.owner = true;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn analyze_caller_guards(insns: &[Instruction], cfg: &ControlFlowGraph) -> CallerGuardAnalysis {
+    let first_effect_idx = insns
+        .iter()
+        .position(|insn| is_effect_opcode(insn.opcode.byte));
+    let mut guards = CallerGuardAnalysis::default();
+
+    for block in cfg.blocks.values() {
+        let start = block.insn_start.min(insns.len());
+        let end = block.insn_end.min(insns.len());
+        if start >= end {
             continue;
         }
-        let start = idx.saturating_sub(4);
-        let end = (idx + 13).min(insns.len());
-        for candidate in start..end {
-            if extract_push_address(&insns[candidate])
-                .and_then(EntryPointVersion::of_address)
-                .is_none()
-            {
-                continue;
-            }
-            let lo = idx.min(candidate);
-            let cmp_end = (idx.max(candidate) + 4).min(insns.len());
-            let has_comparison = insns[lo..cmp_end]
-                .iter()
-                .any(|item| matches!(item.opcode.byte, 0x14 | 0x18 | 0x03));
-            let branch_end = (idx.max(candidate) + 8).min(insns.len());
-            let has_branch = insns[lo..branch_end]
-                .iter()
-                .any(|item| item.opcode.byte == 0x57);
-            if has_comparison && has_branch {
-                return true;
+        let mut stack: Vec<GuardExpr> = Vec::new();
+        for (idx, insn) in insns.iter().enumerate().take(end).skip(start) {
+            let byte = insn.opcode.byte;
+            match byte {
+                0x5f => stack.push(GuardExpr::ConstWord([0u8; 32])),
+                0x60..=0x7f => {
+                    let expr = insn
+                        .imm_as_word32()
+                        .map_or(GuardExpr::Unknown, GuardExpr::ConstWord);
+                    stack.push(expr);
+                }
+                0x80..=0x8f => {
+                    let depth = usize::from(byte - 0x80);
+                    let value = stack
+                        .len()
+                        .checked_sub(depth + 1)
+                        .and_then(|pos| stack.get(pos))
+                        .cloned()
+                        .unwrap_or(GuardExpr::Unknown);
+                    stack.push(value);
+                }
+                0x90..=0x9f => {
+                    let depth = usize::from(byte - 0x90) + 1;
+                    if stack.len() > depth {
+                        let top = stack.len() - 1;
+                        stack.swap(top, top - depth);
+                    }
+                }
+                0x33 => stack.push(GuardExpr::Caller),
+                0x54 => {
+                    stack.pop();
+                    stack.push(GuardExpr::Storage);
+                }
+                0x14 => {
+                    let rhs = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    let lhs = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    stack.push(GuardExpr::Eq(Box::new(lhs), Box::new(rhs)));
+                }
+                0x15 => {
+                    let inner = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    stack.push(GuardExpr::IsZero(Box::new(inner)));
+                }
+                0x16..=0x18 => {
+                    let rhs = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    let lhs = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    let expr = match byte {
+                        0x16 => GuardExpr::And(Box::new(lhs), Box::new(rhs)),
+                        0x17 => GuardExpr::Or(Box::new(lhs), Box::new(rhs)),
+                        _ => GuardExpr::Xor(Box::new(lhs), Box::new(rhs)),
+                    };
+                    stack.push(expr);
+                }
+                0x57 => {
+                    let dest = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    let cond = stack.pop().unwrap_or(GuardExpr::Unknown);
+                    if let Some(dest_pc) = guard_expr_as_pc(&dest) {
+                        classify_guard_branch(
+                            insns,
+                            cfg,
+                            idx,
+                            &cond,
+                            dest_pc,
+                            first_effect_idx,
+                            &mut guards,
+                        );
+                    }
+                }
+                _ => {
+                    for _ in 0..usize::from(insn.opcode.inputs) {
+                        stack.pop();
+                    }
+                    for _ in 0..usize::from(insn.opcode.outputs) {
+                        stack.push(GuardExpr::Unknown);
+                    }
+                }
             }
         }
     }
-    false
+    guards
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -396,46 +642,253 @@ fn is_zero_push(insn: &Instruction) -> bool {
             .is_some_and(|word| word.iter().all(|&byte| byte == 0))
 }
 
-fn has_ecrecover_zero_check(insns: &[Instruction], call_index: usize) -> bool {
-    let end = (call_index + 48).min(insns.len());
-    let mut saw_return_data_read = false;
-    let mut last_zero_push: Option<usize> = None;
-    let mut last_return_data_read: Option<usize> = None;
+fn branch_fail_directions(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    jumpi_idx: usize,
+) -> Option<(bool, bool)> {
+    let jumpi = insns.get(jumpi_idx)?;
+    if jumpi.opcode.byte != 0x57 {
+        return None;
+    }
+    let prev = insns.get(jumpi_idx.checked_sub(1)?)?;
+    if !prev.opcode.is_push() {
+        return None;
+    }
+    let dest_pc = usize::try_from(prev.imm_as_u64()?).ok()?;
+    let dest_fails = cfg
+        .blocks
+        .get(&dest_pc)
+        .is_some_and(|block| block.ends_with_revert);
+    let fall_pc = insns.get(jumpi_idx + 1)?.pc;
+    let fall_fails = cfg
+        .blocks
+        .get(&fall_pc)
+        .is_some_and(|block| block.ends_with_revert);
+    Some((dest_fails, fall_fails))
+}
 
-    for (index, insn) in insns.iter().enumerate().take(end).skip(call_index + 1) {
+fn find_branch_after(
+    insns: &[Instruction],
+    expr_idx: usize,
+    max_ahead: usize,
+) -> Option<(usize, usize)> {
+    let end = (expr_idx + max_ahead + 1).min(insns.len());
+    let mut iszero_count = 0usize;
+    for (idx, insn) in insns.iter().enumerate().take(end).skip(expr_idx + 1) {
         let byte = insn.opcode.byte;
-        if matches!(byte, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa | 0xff) {
-            break;
+        match byte {
+            0x15 => iszero_count += 1,
+            0x57 => return Some((idx, iszero_count)),
+            0x56 | 0x00 | 0xf3 | 0x52 | 0x53 | 0xfd | 0xfe | 0xff | 0xf0 | 0xf1 | 0xf2 | 0xf4
+            | 0xf5 | 0x3e | 0xfa => break,
+            _ if insn.opcode.is_push() || matches!(byte, 0x80..=0x9f) => {}
+            _ => break,
         }
-        if matches!(byte, 0x3e | 0x51) {
-            saw_return_data_read = true;
-            last_return_data_read = Some(index);
-        }
-        if is_zero_push(insn) {
-            last_zero_push = Some(index);
-        }
-        if byte == 0x15 && saw_return_data_read {
-            let near_read = last_return_data_read.is_some_and(|read| index - read <= 12);
-            let near_branch = (index + 1..(index + 5).min(insns.len()))
-                .any(|next| matches!(insns[next].opcode.byte, 0x56 | 0x57));
-            if near_read || near_branch {
-                return true;
+    }
+    None
+}
+
+fn zero_leads_to_fail(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    jumpi_idx: usize,
+    cond_true_when_zero: bool,
+) -> bool {
+    let Some((dest_fails, fall_fails)) = branch_fail_directions(insns, cfg, jumpi_idx) else {
+        return false;
+    };
+    if dest_fails == fall_fails {
+        return false;
+    }
+    if cond_true_when_zero {
+        dest_fails
+    } else {
+        fall_fails
+    }
+}
+
+/// True when the value produced by the instruction at `value_idx` (e.g. MLOAD of
+/// ecrecover output or SLOAD of an owner slot) is compared to zero and rejected
+/// on a branch that actually reaches REVERT/INVALID.
+fn value_has_zero_check(insns: &[Instruction], cfg: &ControlFlowGraph, value_idx: usize) -> bool {
+    let end = (value_idx + 20).min(insns.len());
+    let mut last_push_zero: Option<(usize, bool)> = None;
+    let mut last_sload_idx: Option<usize> = None;
+    for (idx, insn) in insns.iter().enumerate().take(end).skip(value_idx + 1) {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f => last_push_zero = Some((idx, true)),
+            0x60..=0x7f => last_push_zero = Some((idx, is_zero_push(insn))),
+            0x54 => {
+                last_sload_idx = Some(idx);
+                last_push_zero = None;
             }
-        }
-        if byte == 0x14 && saw_return_data_read {
-            let zero_compared = last_zero_push.is_some_and(|zero| index - zero <= 4);
-            let near_read = last_return_data_read.is_some_and(|read| index - read <= 12);
-            let near_branch = (index + 1..(index + 5).min(insns.len()))
-                .any(|next| matches!(insns[next].opcode.byte, 0x56 | 0x57));
-            if zero_compared && (near_read || near_branch) {
-                return true;
+            0x15 => {
+                let prev_byte = idx
+                    .checked_sub(1)
+                    .and_then(|pos| insns.get(pos))
+                    .map(|item| item.opcode.byte);
+                let wraps_other = matches!(prev_byte, Some(0x14))
+                    || last_sload_idx.is_some_and(|sload| idx - sload <= 2);
+                if wraps_other {
+                    continue;
+                }
+                if let Some((jumpi, extra_iszero)) = find_branch_after(insns, idx, 6) {
+                    let cond_true_when_zero = extra_iszero % 2 == 0;
+                    if zero_leads_to_fail(insns, cfg, jumpi, cond_true_when_zero) {
+                        return true;
+                    }
+                }
             }
-        }
-        if matches!(byte, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff) {
-            break;
+            0x14 => {
+                if last_push_zero.is_some_and(|(push_idx, is_zero)| is_zero && idx - push_idx <= 4)
+                    && let Some((jumpi, extra_iszero)) = find_branch_after(insns, idx, 6)
+                {
+                    let cond_true_when_zero = extra_iszero % 2 == 0;
+                    if zero_leads_to_fail(insns, cfg, jumpi, cond_true_when_zero) {
+                        return true;
+                    }
+                }
+            }
+            0x50 => {}
+            0x51 | 0x3e | 0x57 | 0x56 | 0x00 | 0xf3 | 0x52 | 0x53 | 0xfd | 0xfe | 0xff | 0xf0
+            | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa => break,
+            _ if insn.opcode.is_push() || matches!(byte, 0x80..=0x9f) => {}
+            _ => {}
         }
     }
     false
+}
+
+fn has_sload_nonzero_check(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    start: usize,
+    end: usize,
+) -> bool {
+    let start = start.min(insns.len());
+    let end = end.min(insns.len());
+    (start..end).any(|idx| insns[idx].opcode.byte == 0x54 && value_has_zero_check(insns, cfg, idx))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EcrecoverPostCheck {
+    Safe,
+    PotentialZeroOwner,
+    Unchecked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerOperand {
+    ConstNonZero,
+    Storage,
+    Unknown,
+}
+
+fn owner_compare_after(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    read_idx: usize,
+    call_index: usize,
+) -> Option<EcrecoverPostCheck> {
+    let end = (read_idx + 24).min(insns.len());
+    let mut last_push_zero: Option<(usize, bool)> = None;
+    let mut last_sload: Option<usize> = None;
+    let mut last_caller: Option<usize> = None;
+    for (idx, insn) in insns.iter().enumerate().take(end).skip(read_idx + 1) {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f => last_push_zero = Some((idx, true)),
+            0x60..=0x7f => last_push_zero = Some((idx, is_zero_push(insn))),
+            0x54 => {
+                last_sload = Some(idx);
+                last_push_zero = None;
+            }
+            0x33 => last_caller = Some(idx),
+            0x14 => {
+                let zero_cmp = last_push_zero
+                    .is_some_and(|(push_idx, is_zero)| is_zero && idx - push_idx <= 4);
+                if !zero_cmp {
+                    let operand = if last_sload.is_some_and(|sload| idx - sload <= 4) {
+                        Some(OwnerOperand::Storage)
+                    } else if last_push_zero
+                        .is_some_and(|(push_idx, is_zero)| !is_zero && idx - push_idx <= 4)
+                    {
+                        Some(OwnerOperand::ConstNonZero)
+                    } else if last_caller.is_some_and(|caller| idx - caller <= 4) {
+                        Some(OwnerOperand::Unknown)
+                    } else {
+                        None
+                    };
+                    if let Some(operand) = operand
+                        && let Some((jumpi, extra_iszero)) = find_branch_after(insns, idx, 6)
+                        && let Some((dest_fails, fall_fails)) =
+                            branch_fail_directions(insns, cfg, jumpi)
+                        && dest_fails != fall_fails
+                    {
+                        let equal_cond_true = extra_iszero % 2 == 0;
+                        let equal_fails = if equal_cond_true {
+                            dest_fails
+                        } else {
+                            fall_fails
+                        };
+                        if !equal_fails {
+                            let region_start = call_index.saturating_sub(32);
+                            let region_end = (read_idx + 40).min(insns.len());
+                            let owner_checked =
+                                has_sload_nonzero_check(insns, cfg, region_start, region_end);
+                            return Some(match operand {
+                                OwnerOperand::ConstNonZero => EcrecoverPostCheck::Safe,
+                                OwnerOperand::Storage | OwnerOperand::Unknown => {
+                                    if owner_checked {
+                                        EcrecoverPostCheck::Safe
+                                    } else {
+                                        EcrecoverPostCheck::PotentialZeroOwner
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            0x57 | 0x56 | 0x00 | 0xf3 | 0x52 | 0x53 | 0xfd | 0xfe | 0xff | 0xf0 | 0xf1 | 0xf2
+            | 0xf4 | 0xf5 | 0xfa => break,
+            _ if insn.opcode.is_push() || matches!(byte, 0x80..=0x9f) => {}
+            _ => {}
+        }
+    }
+    None
+}
+
+fn analyze_ecrecover_post_check(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    call_index: usize,
+) -> EcrecoverPostCheck {
+    let end = (call_index + 80).min(insns.len());
+    let mut read_candidate = None;
+    for (idx, insn) in insns.iter().enumerate().take(end).skip(call_index + 1) {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x51 => {
+                read_candidate = Some(idx);
+                break;
+            }
+            0x3e => read_candidate = Some(idx),
+            0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff | 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(read_idx) = read_candidate else {
+        return EcrecoverPostCheck::Unchecked;
+    };
+    if value_has_zero_check(insns, cfg, read_idx) {
+        return EcrecoverPostCheck::Safe;
+    }
+    owner_compare_after(insns, cfg, read_idx, call_index).unwrap_or(EcrecoverPostCheck::Unchecked)
 }
 
 fn has_magic_return(insns: &[Instruction]) -> bool {
@@ -452,9 +905,19 @@ fn has_magic_return(insns: &[Instruction]) -> bool {
             && insn.immediate.len() == 32
             && insn.immediate.starts_with(&SEL_IS_VALID_SIGNATURE)
             && insn.immediate[4..].iter().all(|&byte| byte == 0)
-            && !next_is_comparison
         {
-            return true;
+            // PUSH32 magic must be stored/returned or compared against returndata;
+            // a bare data constant is not a magic-return implementation.
+            let lookahead_end = (index + 9).min(insns.len());
+            let used = insns[index + 1..lookahead_end].iter().any(|item| {
+                matches!(
+                    item.opcode.byte,
+                    0x52 | 0x53 | 0xf3 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x18
+                )
+            });
+            if used {
+                return true;
+            }
         }
         if insn.opcode.byte == 0x63
             && insn.immediate.len() == 4
@@ -462,10 +925,13 @@ fn has_magic_return(insns: &[Instruction]) -> bool {
             && !next_is_comparison
         {
             let lookahead_end = (index + 11).min(insns.len());
-            let looks_returned = insns[index + 1..lookahead_end]
+            let has_shift = insns[index + 1..lookahead_end]
                 .iter()
-                .any(|item| matches!(item.opcode.byte, 0x1b | 0x52 | 0x53 | 0xf3));
-            if looks_returned {
+                .any(|item| item.opcode.byte == 0x1b);
+            let has_store_or_return = insns[index + 1..lookahead_end]
+                .iter()
+                .any(|item| matches!(item.opcode.byte, 0x52 | 0x53 | 0xf3));
+            if has_shift && has_store_or_return {
                 return true;
             }
         }
@@ -545,7 +1011,8 @@ pub fn analyze_aa(raw: &[u8]) -> AaReport {
 
     let entry_point_versions = detect_entry_point_versions(&insns);
     let pinned_entry_point = select_pinned_entry_point(role, &entry_point_versions, &selectors);
-    let has_entrypoint_caller_guard = detect_entrypoint_caller_guard(&insns);
+    let guard_analysis = analyze_caller_guards(&insns, &cfg);
+    let has_entrypoint_caller_guard = guard_analysis.entry_point;
     let calls = analyze_calls(&insns, &cfg);
     let has_magic = has_magic_return(&insns);
 
@@ -554,12 +1021,16 @@ pub fn analyze_aa(raw: &[u8]) -> AaReport {
 
     if !calls.ecrecover_calls.is_empty() {
         verifiers.insert(SignatureVerifier::Ecrecover);
-        if calls
-            .ecrecover_calls
-            .iter()
-            .any(|&call_index| !has_ecrecover_zero_check(&insns, call_index))
-        {
-            findings.insert(AaFinding::UncheckedEcrecoverZeroAddress);
+        for &call_index in &calls.ecrecover_calls {
+            match analyze_ecrecover_post_check(&insns, &cfg, call_index) {
+                EcrecoverPostCheck::Safe => {}
+                EcrecoverPostCheck::Unchecked => {
+                    findings.insert(AaFinding::UncheckedEcrecoverZeroAddress);
+                }
+                EcrecoverPostCheck::PotentialZeroOwner => {
+                    findings.insert(AaFinding::PotentialZeroOwnerEcrecover);
+                }
+            }
         }
     }
     if !calls.p256_calls.is_empty() {
@@ -577,6 +1048,11 @@ pub fn analyze_aa(raw: &[u8]) -> AaReport {
     }
     if has_post_op && !has_entrypoint_caller_guard {
         findings.insert(AaFinding::UnprotectedPostOp);
+    }
+    if (selectors.contains(&SEL_EXECUTE) || selectors.contains(&SEL_EXECUTE_BATCH))
+        && !(guard_analysis.entry_point || guard_analysis.owner)
+    {
+        findings.insert(AaFinding::UnprotectedExecute);
     }
     if has_is_valid_signature && !has_magic {
         findings.insert(AaFinding::MissingMagicReturn);
@@ -759,6 +1235,14 @@ enum StaticCallTarget {
 }
 
 impl StaticCallTarget {
+    fn push_target(self, asm: &mut Asm) {
+        match self {
+            Self::Ecrecover => asm.push_u8(0x01),
+            Self::P256 => asm.push_u16(0x0100),
+            Self::Address(addr) => asm.push_addr(&addr),
+        }
+    }
+
     fn emit(self, asm: &mut Asm) {
         // Push call arguments in reverse EVM pop order: retSize, retOffset,
         // argsSize, argsOffset, address, gas, STATICCALL.
@@ -766,17 +1250,38 @@ impl StaticCallTarget {
         asm.push_u8(0x80);
         asm.push_u8(0x80);
         asm.push0();
-        match self {
-            Self::Ecrecover => asm.push_u8(0x01),
-            Self::P256 => asm.push_u16(0x0100),
-            Self::Address(addr) => asm.push_addr(&addr),
-        }
+        self.push_target(asm);
         asm.op(0x5a); // GAS
         asm.op(0xfa); // STATICCALL
     }
+
+    fn emit_legacy_call(self, asm: &mut Asm) {
+        // Legacy CALL stack pops: gas, addr, value, argsOffset, argsSize,
+        // retOffset, retSize.
+        asm.push_u8(0x20);
+        asm.push_u8(0x80);
+        asm.push_u8(0x80);
+        asm.push0();
+        asm.push0(); // value
+        self.push_target(asm);
+        asm.op(0x5a); // GAS
+        asm.op(0xf1); // CALL
+    }
 }
 
-fn erc1271_fixture(target: StaticCallTarget, zero_check: bool, magic: bool) -> Vec<u8> {
+#[derive(Clone, Copy)]
+enum MagicStyle {
+    Missing,
+    Push4Shl,
+    Push32,
+}
+
+fn erc1271_fixture_inner(
+    target: StaticCallTarget,
+    zero_check: bool,
+    magic: MagicStyle,
+    legacy_call: bool,
+) -> Vec<u8> {
     let mut asm = Asm::new();
     // Minimal selector dispatch: DUP1; PUSH4 0x1626ba7e; EQ; PUSH body; JUMPI.
     asm.push0();
@@ -787,8 +1292,12 @@ fn erc1271_fixture(target: StaticCallTarget, zero_check: bool, magic: bool) -> V
     asm.op(0x57);
     asm.op(0x00);
     asm.label("body");
-    target.emit(&mut asm);
-    asm.op(0x15); // ISZERO on staticcall success flag
+    if legacy_call {
+        target.emit_legacy_call(&mut asm);
+    } else {
+        target.emit(&mut asm);
+    }
+    asm.op(0x15); // ISZERO on call success flag
     asm.push_label("fail");
     asm.op(0x57);
     asm.push_u8(0x80);
@@ -800,24 +1309,257 @@ fn erc1271_fixture(target: StaticCallTarget, zero_check: bool, magic: bool) -> V
     } else {
         asm.op(0x50); // POP without zero-address check
     }
-    if magic {
-        asm.push_sel(SEL_IS_VALID_SIGNATURE);
-        asm.push_u8(0xe0);
-        asm.op(0x1b); // SHL 224 => left-aligned bytes4 magic word
-        asm.push_u8(0x00);
-        asm.op(0x52); // MSTORE
-        asm.push_u8(0x20);
-        asm.push_u8(0x00);
-        asm.op(0xf3); // RETURN 32 bytes
-    } else {
-        asm.push_u8(0x20);
-        asm.push_u8(0x00);
-        asm.op(0xf3); // RETURN 32 zero bytes (missing magic value)
+    match magic {
+        MagicStyle::Push4Shl => {
+            asm.push_sel(SEL_IS_VALID_SIGNATURE);
+            asm.push_u8(0xe0);
+            asm.op(0x1b); // SHL 224 => left-aligned bytes4 magic word
+            asm.push_u8(0x00);
+            asm.op(0x52); // MSTORE
+            asm.push_u8(0x20);
+            asm.push_u8(0x00);
+            asm.op(0xf3); // RETURN 32 bytes
+        }
+        MagicStyle::Push32 => {
+            let mut word = [0u8; 32];
+            word[..4].copy_from_slice(&SEL_IS_VALID_SIGNATURE);
+            asm.push_word(word);
+            asm.push_u8(0x00);
+            asm.op(0x52); // MSTORE
+            asm.push_u8(0x20);
+            asm.push_u8(0x00);
+            asm.op(0xf3); // RETURN 32 bytes
+        }
+        MagicStyle::Missing => {
+            asm.push_u8(0x20);
+            asm.push_u8(0x00);
+            asm.op(0xf3); // RETURN 32 zero bytes (missing magic value)
+        }
     }
     asm.label("fail");
     asm.push0();
     asm.push0();
     asm.op(0xfd);
+    asm.finish()
+}
+
+fn erc1271_fixture(target: StaticCallTarget, zero_check: bool, magic: bool) -> Vec<u8> {
+    let style = if magic {
+        MagicStyle::Push4Shl
+    } else {
+        MagicStyle::Missing
+    };
+    erc1271_fixture_inner(target, zero_check, style, false)
+}
+
+fn erc1271_fixture_with_style(
+    target: StaticCallTarget,
+    zero_check: bool,
+    magic: MagicStyle,
+) -> Vec<u8> {
+    erc1271_fixture_inner(target, zero_check, magic, false)
+}
+
+fn erc1271_legacy_call_fixture(zero_check: bool) -> Vec<u8> {
+    erc1271_fixture_inner(
+        StaticCallTarget::Ecrecover,
+        zero_check,
+        MagicStyle::Push4Shl,
+        true,
+    )
+}
+
+fn erc1271_owner_compare_fixture(owner_nonzero_checked: bool, use_storage: bool) -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.push_sel(SEL_IS_VALID_SIGNATURE);
+    asm.op(0x50);
+    StaticCallTarget::Ecrecover.emit(&mut asm);
+    asm.op(0x15); // success flag
+    asm.push_label("fail");
+    asm.op(0x57);
+    if owner_nonzero_checked {
+        asm.push_u8(0x07); // owner slot
+        asm.op(0x54); // SLOAD
+        asm.op(0x15); // ISZERO owner: reject zero owner
+        asm.push_label("fail");
+        asm.op(0x57);
+    }
+    asm.push_u8(0x80);
+    asm.op(0x51); // recovered signer
+    if use_storage {
+        asm.push_u8(0x07);
+        asm.op(0x54); // SLOAD expected owner
+    } else {
+        asm.push_addr(&[0x42; 20]);
+    }
+    asm.op(0x14); // EQ signer == expected owner
+    asm.op(0x15); // ISZERO (reject mismatch)
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_sel(SEL_IS_VALID_SIGNATURE);
+    asm.push_u8(0xe0);
+    asm.op(0x1b);
+    asm.push_u8(0x00);
+    asm.op(0x52);
+    asm.push_u8(0x20);
+    asm.push_u8(0x00);
+    asm.op(0xf3);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn inverted_guard_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.op(0x33); // CALLER
+    asm.push_addr(&ENTRYPOINT_V06);
+    asm.op(0x14); // EQ
+    asm.push_label("fail");
+    asm.op(0x57); // BUG: jumps to revert when CALLER == entryPoint
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn allow_jump_guard_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.op(0x33);
+    asm.push_addr(&ENTRYPOINT_V06);
+    asm.op(0x14); // CALLER == entryPoint
+    asm.push_label("allow");
+    asm.op(0x57); // jump to allow when equal; fallthrough reverts
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.label("allow");
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.finish()
+}
+
+fn sload_guard_account_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.op(0x33); // CALLER
+    asm.push_u8(0x07); // entryPoint slot
+    asm.op(0x54); // SLOAD
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.push_sel(SEL_ENTRYPOINT);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn post_effect_guard_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.push0();
+    asm.push0();
+    asm.op(0x55); // SSTORE effect before the caller check
+    emit_entrypoint_guard(&mut asm, &ENTRYPOINT_V06, "fail");
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn combined_guard_account_fixture() -> Vec<u8> {
+    let owner = [0xaa; 20];
+    let mut asm = Asm::new();
+    asm.op(0x33);
+    asm.push_addr(&ENTRYPOINT_V06);
+    asm.op(0x14); // CALLER == entryPoint
+    asm.op(0x33);
+    asm.push_addr(&owner);
+    asm.op(0x14); // CALLER == owner
+    asm.op(0x17); // OR
+    asm.op(0x15); // ISZERO
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.push_sel(SEL_EXECUTE);
+    asm.op(0x50);
+    asm.push_sel(SEL_EXECUTE_BATCH);
+    asm.op(0x50);
+    asm.push_addr(&ENTRYPOINT_V06);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn owner_only_guard_fixture() -> Vec<u8> {
+    let owner = [0xaa; 20];
+    let mut asm = Asm::new();
+    asm.op(0x33);
+    asm.push_addr(&owner);
+    asm.op(0x14); // CALLER == owner
+    asm.op(0x15); // ISZERO
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_sel(SEL_VALIDATE_USER_OP_V06);
+    asm.op(0x50);
+    asm.push_sel(SEL_EXECUTE);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+fn data_section_non_aa_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let mut high_magic = [0u8; 32];
+    high_magic[..4].copy_from_slice(&SEL_IS_VALID_SIGNATURE);
+    asm.push_word(high_magic);
+    asm.op(0x50);
+    let mut low_magic = [0u8; 32];
+    low_magic[28..].copy_from_slice(&SEL_IS_VALID_SIGNATURE);
+    asm.push_word(low_magic);
+    asm.op(0x50);
+    asm.push_u16(0x0100); // P256 precompile address bytes in data, not a call target
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.finish()
+}
+
+fn staticcall_precompile_like_data_fixture() -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.push_u8(0x20);
+    asm.push_u8(0x80);
+    asm.push_u16(0x0100); // argsSize, not the call target
+    asm.push0();
+    asm.push_addr(&[0xab; 20]);
+    asm.op(0x5a);
+    asm.op(0xfa);
+    asm.push0();
+    asm.push0();
+    asm.op(0xf3);
     asm.finish()
 }
 
@@ -1048,7 +1790,13 @@ fn erc4337_v06_account_without_guard_flags_unprotected_validate_user_op() {
     let report = analyze_aa(&code);
     assert_eq!(report.role, AaRole::Erc4337AccountV06);
     assert!(!report.has_entrypoint_caller_guard);
-    assert_eq!(report.findings, vec![AaFinding::UnprotectedValidateUserOp]);
+    assert_eq!(
+        report.findings,
+        vec![
+            AaFinding::UnprotectedValidateUserOp,
+            AaFinding::UnprotectedExecute,
+        ]
+    );
     assert!(report.pinned_entry_point.is_some());
 }
 
@@ -1058,7 +1806,13 @@ fn erc4337_v07_account_without_guard_flags_unprotected_validate_user_op() {
     let report = analyze_aa(&code);
     assert_eq!(report.role, AaRole::Erc4337AccountV07);
     assert!(!report.has_entrypoint_caller_guard);
-    assert_eq!(report.findings, vec![AaFinding::UnprotectedValidateUserOp]);
+    assert_eq!(
+        report.findings,
+        vec![
+            AaFinding::UnprotectedValidateUserOp,
+            AaFinding::UnprotectedExecute,
+        ]
+    );
     assert_eq!(
         report.pinned_entry_point.as_ref().map(|pin| pin.version),
         Some(EntryPointVersion::V07)
@@ -1264,4 +2018,246 @@ fn repeated_analysis_is_deterministic() {
         assert_eq!(first, second);
         assert_eq!(second, third);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Red-team / hardening regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn entrypoint_guard_rejects_inverted_polarity() {
+    let code = inverted_guard_fixture();
+    let report = analyze_aa(&code);
+    assert_eq!(report.role, AaRole::Erc4337AccountV06);
+    assert!(!report.has_entrypoint_caller_guard);
+    assert_eq!(report.findings, vec![AaFinding::UnprotectedValidateUserOp]);
+    assert_eq!(
+        report.pinned_entry_point.as_ref().map(|pin| pin.version),
+        Some(EntryPointVersion::V06)
+    );
+}
+
+#[test]
+fn entrypoint_guard_accepts_allow_jump_polarity() {
+    let code = allow_jump_guard_fixture();
+    let report = analyze_aa(&code);
+    assert_eq!(report.role, AaRole::Erc4337AccountV06);
+    assert!(report.has_entrypoint_caller_guard);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn entrypoint_guard_rejects_post_effect_check() {
+    let code = post_effect_guard_fixture();
+    let report = analyze_aa(&code);
+    assert_eq!(report.role, AaRole::Erc4337AccountV06);
+    assert!(!report.has_entrypoint_caller_guard);
+    assert_eq!(report.findings, vec![AaFinding::UnprotectedValidateUserOp]);
+}
+
+#[test]
+fn entrypoint_guard_supports_sload_stored_address() {
+    let code = sload_guard_account_fixture();
+    let report = analyze_aa(&code);
+    assert_eq!(report.role, AaRole::Erc4337AccountV06);
+    assert!(report.has_entrypoint_caller_guard);
+    assert!(report.findings.is_empty());
+    // The address lives in storage, so no constant address can be pinned.
+    assert_eq!(report.pinned_entry_point, None);
+}
+
+#[test]
+fn unprotected_execute_and_combined_entrypoint_or_owner_guard() {
+    let unprotected = analyze_aa(&account_fixture(EntryPointVersion::V06, false));
+    assert!(
+        unprotected
+            .findings
+            .contains(&AaFinding::UnprotectedExecute)
+    );
+
+    let combined = analyze_aa(&combined_guard_account_fixture());
+    assert!(combined.has_entrypoint_caller_guard);
+    assert!(combined.findings.is_empty());
+
+    let owner_only = analyze_aa(&owner_only_guard_fixture());
+    assert!(!owner_only.has_entrypoint_caller_guard);
+    assert_eq!(
+        owner_only.findings,
+        vec![AaFinding::UnprotectedValidateUserOp]
+    );
+}
+
+#[test]
+fn erc1271_magic_return_accepts_push4_shl_and_push32_forms() {
+    let push4 = analyze_aa(&erc1271_fixture_with_style(
+        StaticCallTarget::Ecrecover,
+        true,
+        MagicStyle::Push4Shl,
+    ));
+    assert_eq!(push4.role, AaRole::Erc1271Signer);
+    assert!(push4.findings.is_empty());
+
+    let push32 = analyze_aa(&erc1271_fixture_with_style(
+        StaticCallTarget::Ecrecover,
+        true,
+        MagicStyle::Push32,
+    ));
+    assert_eq!(push32.role, AaRole::Erc1271Signer);
+    assert!(push32.findings.is_empty());
+    assert!(has_magic_return(&disassemble(&erc1271_fixture_with_style(
+        StaticCallTarget::Ecrecover,
+        true,
+        MagicStyle::Push32,
+    ))));
+
+    let missing = analyze_aa(&erc1271_fixture_with_style(
+        StaticCallTarget::Ecrecover,
+        true,
+        MagicStyle::Missing,
+    ));
+    assert_eq!(missing.findings, vec![AaFinding::MissingMagicReturn]);
+}
+
+#[test]
+fn ecrecover_legacy_call_and_owner_comparison_checks() {
+    let legacy_safe = analyze_aa(&erc1271_legacy_call_fixture(true));
+    assert_eq!(
+        legacy_safe.signature_verifiers,
+        vec![SignatureVerifier::Ecrecover]
+    );
+    assert!(legacy_safe.findings.is_empty());
+
+    let legacy_unchecked = analyze_aa(&erc1271_legacy_call_fixture(false));
+    assert_eq!(
+        legacy_unchecked.findings,
+        vec![AaFinding::UncheckedEcrecoverZeroAddress]
+    );
+
+    let const_owner = analyze_aa(&erc1271_owner_compare_fixture(false, false));
+    assert!(const_owner.findings.is_empty());
+
+    let checked_storage_owner = analyze_aa(&erc1271_owner_compare_fixture(true, true));
+    assert!(checked_storage_owner.findings.is_empty());
+
+    let unchecked_storage_owner = analyze_aa(&erc1271_owner_compare_fixture(false, true));
+    assert_eq!(
+        unchecked_storage_owner.findings,
+        vec![AaFinding::PotentialZeroOwnerEcrecover]
+    );
+}
+
+#[test]
+fn eip7702_zero_target_and_non_designator_prefixes_are_rejected() {
+    let mut zero = vec![0xef, 0x01, 0x00];
+    zero.extend_from_slice(&[0u8; 20]);
+    assert_eq!(
+        parse_eip7702_delegation(&zero),
+        Err(DelegationError::ZeroTarget)
+    );
+    let zero_report = analyze_aa(&zero);
+    assert_ne!(zero_report.role, AaRole::Eip7702Designator);
+    assert_eq!(zero_report.delegation_target, None);
+
+    // Exact prefix but wrong length (22/24 bytes and a longer data-section contract).
+    let mut short = vec![0xef, 0x01, 0x00];
+    short.extend_from_slice(&[0x33; 19]);
+    assert_eq!(
+        parse_eip7702_delegation(&short),
+        Err(DelegationError::WrongLength { len: 22 })
+    );
+    let mut long = vec![0xef, 0x01, 0x00];
+    long.extend_from_slice(&[0x44; 21]);
+    assert_eq!(
+        parse_eip7702_delegation(&long),
+        Err(DelegationError::WrongLength { len: 24 })
+    );
+    let mut longer_contract = vec![0xef, 0x01, 0x00];
+    longer_contract.extend_from_slice(&[0x55; 40]);
+    assert_eq!(
+        parse_eip7702_delegation(&longer_contract),
+        Err(DelegationError::WrongLength { len: 43 })
+    );
+    assert_ne!(analyze_aa(&short).role, AaRole::Eip7702Designator);
+    assert_ne!(analyze_aa(&long).role, AaRole::Eip7702Designator);
+
+    // A 0xef0100 fragment embedded inside a contract data push is not a designator.
+    let mut asm = Asm::new();
+    let mut word = [0u8; 32];
+    word[..3].copy_from_slice(&EIP7702_PREFIX);
+    word[3] = 0x99;
+    asm.push_word(word);
+    asm.op(0x50);
+    asm.op(0x00);
+    let embedded = asm.finish();
+    assert_eq!(
+        parse_eip7702_delegation(&embedded),
+        Err(DelegationError::WrongLength {
+            len: embedded.len()
+        })
+    );
+    assert_eq!(analyze_aa(&embedded).role, AaRole::None);
+}
+
+#[test]
+fn data_section_magic_and_p256_bytes_are_not_false_positives() {
+    let code = data_section_non_aa_fixture();
+    let insns = disassemble(&code);
+    assert!(!has_magic_return(&insns));
+    let report = analyze_aa(&code);
+    assert_eq!(report.role, AaRole::None);
+    assert!(report.signature_verifiers.is_empty());
+    assert!(report.findings.is_empty());
+    assert!(report.recognized_selectors.is_empty());
+    assert!(!report.has_entrypoint_caller_guard);
+
+    // 0x0100 in STATICCALL args is argsSize, not the call target, so no P256.
+    let call_like = analyze_aa(&staticcall_precompile_like_data_fixture());
+    assert_eq!(call_like.role, AaRole::None);
+    assert!(call_like.signature_verifiers.is_empty());
+    assert!(call_like.findings.is_empty());
+}
+
+fn ecrecover_eq_zero_fixture(inverted_zero_check: bool) -> Vec<u8> {
+    let mut asm = Asm::new();
+    asm.push_sel(SEL_IS_VALID_SIGNATURE);
+    asm.op(0x50);
+    StaticCallTarget::Ecrecover.emit(&mut asm);
+    asm.op(0x15);
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_u8(0x80);
+    asm.op(0x51); // recovered signer
+    asm.push0();
+    asm.op(0x14); // EQ(signer, 0)
+    if inverted_zero_check {
+        asm.op(0x15); // inverted: reject non-zero signer, accept zero
+    }
+    asm.push_label("fail");
+    asm.op(0x57);
+    asm.push_sel(SEL_IS_VALID_SIGNATURE);
+    asm.push_u8(0xe0);
+    asm.op(0x1b);
+    asm.push_u8(0x00);
+    asm.op(0x52);
+    asm.push_u8(0x20);
+    asm.push_u8(0x00);
+    asm.op(0xf3);
+    asm.label("fail");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.finish()
+}
+
+#[test]
+fn ecrecover_eq_zero_check_and_inverted_polarity() {
+    let safe = analyze_aa(&ecrecover_eq_zero_fixture(false));
+    assert_eq!(safe.signature_verifiers, vec![SignatureVerifier::Ecrecover]);
+    assert!(safe.findings.is_empty());
+
+    let inverted = analyze_aa(&ecrecover_eq_zero_fixture(true));
+    assert_eq!(
+        inverted.findings,
+        vec![AaFinding::UncheckedEcrecoverZeroAddress]
+    );
 }
