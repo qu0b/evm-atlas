@@ -185,7 +185,10 @@ enum CmpOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Sym {
     Unknown,
-    Const(Vec<u8>),
+    Const {
+        bytes: Vec<u8>,
+        push_width: usize,
+    },
     Timestamp,
     CallDataSize,
     Caller,
@@ -235,13 +238,19 @@ fn normalize_const(bytes: &[u8]) -> Vec<u8> {
 
 fn const_from_u64(value: u64) -> Sym {
     if value == 0 {
-        return Sym::Const(Vec::new());
+        return Sym::Const {
+            bytes: Vec::new(),
+            push_width: 0,
+        };
     }
-    Sym::Const(value.to_be_bytes().to_vec())
+    Sym::Const {
+        bytes: value.to_be_bytes().to_vec(),
+        push_width: 0,
+    }
 }
 
 fn const_u64(sym: &Sym) -> Option<u64> {
-    let Sym::Const(bytes) = sym else {
+    let Sym::Const { bytes, .. } = sym else {
         return None;
     };
     if bytes.len() > 8 {
@@ -253,7 +262,7 @@ fn const_u64(sym: &Sym) -> Option<u64> {
 }
 
 fn is_zero_const(sym: &Sym) -> bool {
-    matches!(sym, Sym::Const(bytes) if bytes.is_empty())
+    matches!(sym, Sym::Const { bytes, .. } if bytes.is_empty())
 }
 
 fn contains_timestamp(sym: &Sym) -> bool {
@@ -488,14 +497,15 @@ fn contains_runtime_value(sym: &Sym) -> bool {
         Sym::Binary { lhs, rhs, .. } | Sym::Cmp { lhs, rhs, .. } => {
             contains_runtime_value(lhs) || contains_runtime_value(rhs)
         }
-        Sym::Unknown | Sym::Const(_) => false,
+        Sym::Unknown | Sym::Const { .. } => false,
     }
 }
 
 fn is_authorized_signer_source(sym: &Sym) -> bool {
     match sym {
-        // PUSH15..PUSH20 / padded address constants.
-        Sym::Const(bytes) => bytes.len() >= 15,
+        // PUSH15..PUSH20 / padded address constants. Track the raw PUSH width so
+        // leading-zero addresses are not collapsed below the threshold.
+        Sym::Const { bytes, push_width } => *push_width >= 15 || bytes.len() >= 15,
         Sym::StorageLoad(_) | Sym::MappingSlot { .. } | Sym::Keccak { .. } => true,
         Sym::CallDataLoad(a) | Sym::MemoryLoad(a) | Sym::IsZero(a) | Sym::Not(a) => {
             matches!(sym, Sym::StorageLoad(_)) || is_authorized_signer_source(a)
@@ -549,9 +559,18 @@ fn fold_binary(op: BinOp, a: &Sym, b: &Sym) -> Sym {
 
 fn make_binary(op: BinOp, a: &Sym, b: &Sym) -> Sym {
     match op {
-        BinOp::Sub if a == b => Sym::Const(Vec::new()),
-        BinOp::And if is_zero_const(a) || is_zero_const(b) => Sym::Const(Vec::new()),
-        BinOp::Mul if is_zero_const(a) || is_zero_const(b) => Sym::Const(Vec::new()),
+        BinOp::Sub if a == b => Sym::Const {
+            bytes: Vec::new(),
+            push_width: 0,
+        },
+        BinOp::And if is_zero_const(a) || is_zero_const(b) => Sym::Const {
+            bytes: Vec::new(),
+            push_width: 0,
+        },
+        BinOp::Mul if is_zero_const(a) || is_zero_const(b) => Sym::Const {
+            bytes: Vec::new(),
+            push_width: 0,
+        },
         _ => fold_binary(op, a, b),
     }
 }
@@ -665,6 +684,7 @@ struct OracleCallSite {
     selector: OracleSelectorKind,
     ret_offset: Option<u64>,
     ret_size: Option<u64>,
+    max_age: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -695,6 +715,7 @@ struct BlockEffects {
     branches: Vec<RawBranch>,
     marker_pcs: Vec<usize>,
     sink: bool,
+    sink_pcs: Vec<usize>,
     state_mutating: bool,
     value_bearing: bool,
 }
@@ -707,6 +728,7 @@ struct Collected {
     branches: Vec<RawBranch>,
     marker_pcs: Vec<usize>,
     sink_blocks: BTreeSet<usize>,
+    sink_pcs: BTreeMap<usize, Vec<usize>>,
     state_mutating: bool,
     value_bearing: bool,
 }
@@ -762,17 +784,20 @@ fn simulate_block(
     for insn in &insns[block.insn_start..block.insn_end] {
         let op = insn.opcode.byte;
         let on_op = |effect: &mut BlockEffects| {
-            effect.sink |=
-                matches!(op, 0x55 | 0x5d | 0x00 | 0xf3 | 0xa0..=0xa4 | 0xf0..=0xf5 | 0xff);
+            let sink_op = matches!(
+                op,
+                0x55 | 0x5d | 0x00 | 0xf3 | 0xa0..=0xa4 | 0xf0 | 0xf2 | 0xf4 | 0xf5 | 0xff
+            ) || op == 0x34;
+            if sink_op {
+                effect.sink = true;
+                effect.sink_pcs.push(insn.pc);
+            }
             effect.state_mutating |= matches!(
                 op,
-                0x55 | 0x5d | 0xa0..=0xa4 | 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xff
+                0x55 | 0x5d | 0xa0..=0xa4 | 0xf0 | 0xf2 | 0xf4 | 0xf5 | 0xff
             );
-            if op == 0x34 || op == 0xf1 {
-                effect.value_bearing = true;
-            }
             if op == 0x34 {
-                effect.sink = true;
+                effect.value_bearing = true;
             }
         };
         if let Some(effects) = out_effects.as_deref_mut() {
@@ -780,7 +805,13 @@ fn simulate_block(
         }
 
         match op {
-            0x5f => push_sym(&mut state.stack, Sym::Const(Vec::new())),
+            0x5f => push_sym(
+                &mut state.stack,
+                Sym::Const {
+                    bytes: Vec::new(),
+                    push_width: 0,
+                },
+            ),
             0x60..=0x7f => {
                 if insn.immediate.len() >= 4 {
                     let mut sel = [0u8; 4];
@@ -799,7 +830,10 @@ fn simulate_block(
                 }
                 push_sym(
                     &mut state.stack,
-                    Sym::Const(normalize_const(&insn.immediate)),
+                    Sym::Const {
+                        bytes: normalize_const(&insn.immediate),
+                        push_width: insn.immediate.len(),
+                    },
                 );
             }
             0x80..=0x8f => {
@@ -901,7 +935,7 @@ fn simulate_block(
                 let a = pop_sym(&mut state.stack);
                 let v = if is_zero_const(&a) {
                     const_from_u64(1)
-                } else if matches!(&a, Sym::Const(_)) {
+                } else if matches!(&a, Sym::Const { .. }) {
                     const_from_u64(0)
                 } else {
                     Sym::IsZero(Box::new(a))
@@ -1004,10 +1038,44 @@ fn simulate_block(
                 push_sym(&mut state.stack, Sym::Unknown);
             }
             0x36 => push_sym(&mut state.stack, Sym::CallDataSize),
-            0x37 | 0x39 | 0x3e | 0x5e => {
-                let _ = pop_sym(&mut state.stack);
-                let _ = pop_sym(&mut state.stack);
-                let _ = pop_sym(&mut state.stack);
+            0x37 | 0x39 | 0x5e => {
+                let dest = pop_sym(&mut state.stack);
+                let _src = pop_sym(&mut state.stack);
+                let size = pop_sym(&mut state.stack);
+                if let (Some(dest), Some(size)) = (const_u64(&dest), const_u64(&size)) {
+                    clear_mem_range(&mut state, dest, dest.saturating_add(size));
+                }
+            }
+            0x3e => {
+                // RETURNDATACOPY(destOffset, dataOffset, size): mirror the
+                // symbolic return-data words of the most recent call into memory.
+                let dest = pop_sym(&mut state.stack);
+                let src = pop_sym(&mut state.stack);
+                let size = pop_sym(&mut state.stack);
+                if let (Some(dest), Some(src), Some(size)) =
+                    (const_u64(&dest), const_u64(&src), const_u64(&size))
+                {
+                    let copy_bytes = size.min(0x2000);
+                    let mut writes: Vec<(u64, Sym)> = Vec::new();
+                    if let Some(last) = state.ret_regions.last().cloned() {
+                        let mut copied = 0u64;
+                        while copied < copy_bytes && writes.len() < 256 {
+                            let model_off = last.start.saturating_add(src).saturating_add(copied);
+                            if model_off < last.start
+                                || model_off >= last.start.saturating_add(last.size)
+                            {
+                                break;
+                            }
+                            let sym = ret_region_symbol(&last, model_off);
+                            writes.push((dest.saturating_add(copied), sym));
+                            copied = copied.saturating_add(0x20);
+                        }
+                    }
+                    clear_mem_range(&mut state, dest, dest.saturating_add(size));
+                    for (off, sym) in writes {
+                        state.mem.insert(off, sym);
+                    }
+                }
             }
             0x3c => {
                 for _ in 0..4 {
@@ -1095,28 +1163,49 @@ fn simulate_block(
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
                 let with_value = matches!(op, 0xf1 | 0xf2);
-                let (_gas, addr, _args_off, _args_size, ret_offset, ret_size) =
+                let (_gas, addr, args_off, _args_size, ret_offset, ret_size) =
                     pop_call_args(&mut state.stack, with_value);
                 let pending = state.pending_selector.take();
                 let addr_const = const_u64(&addr);
                 let ret_off_u64 = const_u64(&ret_offset);
-                let ret_size_u64 = const_u64(&ret_size).filter(|v| *v > 0).unwrap_or(0x100);
+                let explicit_ret_size = const_u64(&ret_size);
+                // When retSize is 0 (typical before RETURNDATACOPY) keep a
+                // generous symbolic window for the return-data buffer.
+                let ret_size_u64 = explicit_ret_size.filter(|v| *v > 0).unwrap_or(0x100);
                 let mut handled_oracle = false;
                 let mut handled_ecrecover = false;
 
                 if let Some(selector) = pending {
                     handled_oracle = true;
+                    let max_age = if matches!(
+                        selector,
+                        OracleSelectorKind::PythGetPriceNoOlderThan
+                            | OracleSelectorKind::PythGetEmaPriceNoOlderThan
+                    ) {
+                        const_u64(&args_off).and_then(|off| {
+                            state.mem.get(&off.saturating_add(0x24)).and_then(const_u64)
+                        })
+                    } else {
+                        None
+                    };
                     if let Some(effects) = out_effects.as_deref_mut() {
                         effects.oracle_calls.push(OracleCallSite {
                             pc: insn.pc,
                             block_pc,
                             selector,
                             ret_offset: ret_off_u64,
-                            ret_size: const_u64(&ret_size),
+                            ret_size: explicit_ret_size,
+                            max_age,
                         });
                     }
                     if let Some(start) = ret_off_u64 {
-                        clear_mem_range(&mut state, start, start.saturating_add(ret_size_u64));
+                        if explicit_ret_size.is_some_and(|v| v > 0) {
+                            clear_mem_range(
+                                &mut state,
+                                start,
+                                start.saturating_add(explicit_ret_size.unwrap_or(0)),
+                            );
+                        }
                         let kind = if selector.is_pyth_price() {
                             RetKind::Pyth(selector)
                         } else if selector.is_chronicle() {
@@ -1131,7 +1220,7 @@ fn simulate_block(
                             kind,
                         });
                     }
-                } else if op == 0xfa && addr_const == Some(1) {
+                } else if matches!(op, 0xf1 | 0xfa) && addr_const == Some(1) {
                     handled_ecrecover = true;
                     if let Some(effects) = out_effects.as_deref_mut() {
                         effects.ecrecover_calls.push(EcrecoverSite {
@@ -1141,7 +1230,13 @@ fn simulate_block(
                         });
                     }
                     if let Some(start) = ret_off_u64 {
-                        clear_mem_range(&mut state, start, start.saturating_add(ret_size_u64));
+                        if explicit_ret_size.is_some_and(|v| v > 0) {
+                            clear_mem_range(
+                                &mut state,
+                                start,
+                                start.saturating_add(explicit_ret_size.unwrap_or(0)),
+                            );
+                        }
                         state.ret_regions.push(RetRegion {
                             start,
                             size: ret_size_u64,
@@ -1154,12 +1249,13 @@ fn simulate_block(
                 if let Some(effects) = out_effects.as_deref_mut()
                     && op == 0xf1
                     && !handled_oracle
+                    && !handled_ecrecover
                 {
                     effects.value_bearing = true;
                     effects.state_mutating = true;
                     effects.sink = true;
+                    effects.sink_pcs.push(insn.pc);
                 }
-                let _ = handled_ecrecover;
                 push_sym(&mut state.stack, Sym::CallStatus { call_pc: insn.pc });
             }
             0xf3 => {
@@ -1215,6 +1311,9 @@ fn recognize_freshness_delta(sym: &Sym) -> Option<FreshnessSubject> {
     {
         return Some(FreshnessSubject::ChronicleAge(call_pc));
     }
+    if let Some(call_pc) = find_chronicle_word(rhs, OracleSelectorKind::ChronicleReadWithAge, 1) {
+        return Some(FreshnessSubject::ChronicleAge(call_pc));
+    }
     if find_any_trailing_calldata(rhs) && !contains_timestamp(rhs) {
         return Some(FreshnessSubject::RedstoneCalldata);
     }
@@ -1243,6 +1342,17 @@ fn classify_cmp(op: CmpOp, lhs: &Sym, rhs: &Sym) -> Vec<GuardCandidate> {
         out.push(GuardCandidate {
             kind: GuardKind::PythPositivePrice { call_pc },
             raw_bad_when_true: false,
+        });
+    }
+    // SLT(price, 1) is true for signed price <= 0 (bad); under ISZERO it is
+    // the equivalent strict positivity guard.
+    if let Some(call_pc) = lprice
+        && const_u64(rhs) == Some(1)
+        && op == CmpOp::Slt
+    {
+        out.push(GuardCandidate {
+            kind: GuardKind::PythPositivePrice { call_pc },
+            raw_bad_when_true: true,
         });
     }
 
@@ -1459,7 +1569,7 @@ fn classify_cmp(op: CmpOp, lhs: &Sym, rhs: &Sym) -> Vec<GuardCandidate> {
         }
     }
     if let Some(cpc) = lstatus
-        && let Sym::Const(bytes) = rhs
+        && let Sym::Const { bytes, .. } = rhs
         && !bytes.is_empty()
         && op == CmpOp::Eq
     {
@@ -1469,7 +1579,7 @@ fn classify_cmp(op: CmpOp, lhs: &Sym, rhs: &Sym) -> Vec<GuardCandidate> {
         });
     }
     if let Some(cpc) = rstatus
-        && let Sym::Const(bytes) = lhs
+        && let Sym::Const { bytes, .. } = lhs
         && !bytes.is_empty()
         && op == CmpOp::Eq
     {
@@ -1654,18 +1764,17 @@ fn downstream_sink_blocks(
     sinks
 }
 
-/// Return true iff every sink block is only reachable from `entry_pc` through
-/// `guard_block` (i.e. the guard dominates all use/state sinks).
+/// Return true iff every sink instruction is only reachable from `entry_pc`
+/// after the guard branch at `(guard_block, guard_pc)`.
 fn guard_dominates_all_sinks(
     cfg: &ControlFlowGraph,
     reachable: &BTreeSet<usize>,
     entry_pc: usize,
     guard_block: usize,
+    guard_pc: usize,
     sinks: &[usize],
+    sink_pcs: &BTreeMap<usize, Vec<usize>>,
 ) -> bool {
-    if guard_block == entry_pc {
-        return true;
-    }
     let sink_set: BTreeSet<usize> = sinks.iter().copied().collect();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -1674,11 +1783,18 @@ fn guard_dominates_all_sinks(
         queue.push_back(entry_pc);
     }
     while let Some(pc) = queue.pop_front() {
-        if pc != guard_block && sink_set.contains(&pc) {
-            return false;
-        }
         if pc == guard_block {
+            // A sink executed earlier in the same basic block is not guarded.
+            if sink_pcs
+                .get(&pc)
+                .is_some_and(|pcs| pcs.iter().any(|sink_pc| *sink_pc < guard_pc))
+            {
+                return false;
+            }
             continue;
+        }
+        if sink_set.contains(&pc) {
+            return false;
         }
         if let Some(block) = cfg.blocks.get(&pc) {
             for edge in &block.edges {
@@ -1697,11 +1813,20 @@ fn guard_matches(
     entry_pc: usize,
     guards: &[Guard],
     sinks: &[usize],
+    sink_pcs: &BTreeMap<usize, Vec<usize>>,
     predicate: impl Fn(&GuardKind) -> bool,
 ) -> bool {
     guards.iter().any(|guard| {
         predicate(&guard.kind)
-            && guard_dominates_all_sinks(cfg, reachable, entry_pc, guard.block_pc, sinks)
+            && guard_dominates_all_sinks(
+                cfg,
+                reachable,
+                entry_pc,
+                guard.block_pc,
+                guard.pc,
+                sinks,
+                sink_pcs,
+            )
     })
 }
 
@@ -1781,6 +1906,10 @@ fn analyze_function(
         collected.value_bearing |= effects.value_bearing;
         if effects.sink && !block.ends_with_revert {
             collected.sink_blocks.insert(block_pc);
+            let pcs = collected.sink_pcs.entry(block_pc).or_default();
+            pcs.extend(effects.sink_pcs);
+            pcs.sort_unstable();
+            pcs.dedup();
         }
     }
 
@@ -1803,20 +1932,35 @@ fn analyze_function(
             OracleSelectorKind::PythGetPriceUnsafe => {
                 let sinks =
                     downstream_sink_blocks(cfg, &reachable, call.block_pc, &collected.sink_blocks);
-                let fresh_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-                    matches!(
-                        kind,
-                        GuardKind::PythPublishTimeFreshness { call_pc }
-                            if *call_pc == call.pc
-                    )
-                });
-                let positive_ok =
-                    guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
+                let fresh_ok = guard_matches(
+                    cfg,
+                    &reachable,
+                    entry_pc,
+                    &guards,
+                    &sinks,
+                    &collected.sink_pcs,
+                    |kind| {
+                        matches!(
+                            kind,
+                            GuardKind::PythPublishTimeFreshness { call_pc }
+                                if *call_pc == call.pc
+                        )
+                    },
+                );
+                let positive_ok = guard_matches(
+                    cfg,
+                    &reachable,
+                    entry_pc,
+                    &guards,
+                    &sinks,
+                    &collected.sink_pcs,
+                    |kind| {
                         matches!(
                             kind,
                             GuardKind::PythPositivePrice { call_pc } if *call_pc == call.pc
                         )
-                    });
+                    },
+                );
                 if !fresh_ok || !positive_ok {
                     let mut missing = Vec::new();
                     if !fresh_ok {
@@ -1835,17 +1979,23 @@ fn analyze_function(
                     });
                 }
             }
-            OracleSelectorKind::PythGetPriceNoOlderThan
-            | OracleSelectorKind::PythGetEmaPriceNoOlderThan => {
+            OracleSelectorKind::PythGetPrice => {
                 let sinks =
                     downstream_sink_blocks(cfg, &reachable, call.block_pc, &collected.sink_blocks);
-                let positive_ok =
-                    guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
+                let positive_ok = guard_matches(
+                    cfg,
+                    &reachable,
+                    entry_pc,
+                    &guards,
+                    &sinks,
+                    &collected.sink_pcs,
+                    |kind| {
                         matches!(
                             kind,
                             GuardKind::PythPositivePrice { call_pc } if *call_pc == call.pc
                         )
-                    });
+                    },
+                );
                 if !positive_ok {
                     findings.push(Finding {
                         detector: "PythUnsafeOrUncheckedStaleness".to_string(),
@@ -1856,6 +2006,49 @@ fn analyze_function(
                         reason: format!(
                             "{} missing signed positive price check",
                             selector_name(call.selector)
+                        ),
+                    });
+                }
+            }
+            OracleSelectorKind::PythGetPriceNoOlderThan
+            | OracleSelectorKind::PythGetEmaPriceNoOlderThan => {
+                let sinks =
+                    downstream_sink_blocks(cfg, &reachable, call.block_pc, &collected.sink_blocks);
+                let positive_ok = guard_matches(
+                    cfg,
+                    &reachable,
+                    entry_pc,
+                    &guards,
+                    &sinks,
+                    &collected.sink_pcs,
+                    |kind| {
+                        matches!(
+                            kind,
+                            GuardKind::PythPositivePrice { call_pc } if *call_pc == call.pc
+                        )
+                    },
+                );
+                let bad_max_age = call.max_age.filter(|age| *age == 0 || *age > 86_400);
+                if !positive_ok || bad_max_age.is_some() {
+                    let mut missing = Vec::new();
+                    if !positive_ok {
+                        missing.push("signed positive price check".to_string());
+                    }
+                    if let Some(age) = bad_max_age {
+                        missing.push(format!(
+                            "bounded maxAge freshness check (hardcoded maxAge={age})"
+                        ));
+                    }
+                    findings.push(Finding {
+                        detector: "PythUnsafeOrUncheckedStaleness".to_string(),
+                        severity: Severity::Critical,
+                        function_selector: function_selector.to_string(),
+                        entry_pc,
+                        pc: call.pc,
+                        reason: format!(
+                            "{} missing {}",
+                            selector_name(call.selector),
+                            missing.join(" and ")
                         ),
                     });
                 }
@@ -1876,12 +2069,20 @@ fn analyze_function(
             }
             let sinks =
                 downstream_sink_blocks(cfg, &reachable, call.block_pc, &collected.sink_blocks);
-            let conf_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-                matches!(
-                    kind,
-                    GuardKind::PythConfidenceRatio { call_pc } if *call_pc == call.pc
-                )
-            });
+            let conf_ok = guard_matches(
+                cfg,
+                &reachable,
+                entry_pc,
+                &guards,
+                &sinks,
+                &collected.sink_pcs,
+                |kind| {
+                    matches!(
+                        kind,
+                        GuardKind::PythConfidenceRatio { call_pc } if *call_pc == call.pc
+                    )
+                },
+            );
             if !conf_ok {
                 findings.push(Finding {
                     detector: "PythMissingConfidenceRatioCheck".to_string(),
@@ -1906,18 +2107,32 @@ fn analyze_function(
         let signer_ok = collected.ecrecover_calls.iter().any(|ec| {
             let sinks =
                 downstream_sink_blocks(cfg, &reachable, ec.block_pc, &collected.sink_blocks);
-            guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-                matches!(
-                    kind,
-                    GuardKind::RedstoneSigner { call_pc } if *call_pc == ec.pc
-                )
-            })
+            guard_matches(
+                cfg,
+                &reachable,
+                entry_pc,
+                &guards,
+                &sinks,
+                &collected.sink_pcs,
+                |kind| {
+                    matches!(
+                        kind,
+                        GuardKind::RedstoneSigner { call_pc } if *call_pc == ec.pc
+                    )
+                },
+            )
         });
         let sinks =
             downstream_sink_blocks(cfg, &reachable, trailing.block_pc, &collected.sink_blocks);
-        let timestamp_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-            matches!(kind, GuardKind::RedstoneTimestampFreshness)
-        });
+        let timestamp_ok = guard_matches(
+            cfg,
+            &reachable,
+            entry_pc,
+            &guards,
+            &sinks,
+            &collected.sink_pcs,
+            |kind| matches!(kind, GuardKind::RedstoneTimestampFreshness),
+        );
         if !signer_ok || !timestamp_ok {
             let mut missing = Vec::new();
             if !signer_ok {
@@ -1944,18 +2159,34 @@ fn analyze_function(
     for call in &collected.oracle_calls {
         let sinks = downstream_sink_blocks(cfg, &reachable, call.block_pc, &collected.sink_blocks);
         if call.selector == OracleSelectorKind::ChronicleTryReadWithAge {
-            let valid_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-                matches!(
-                    kind,
-                    GuardKind::ChronicleIsValid { call_pc } if *call_pc == call.pc
-                )
-            });
-            let age_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-                matches!(
-                    kind,
-                    GuardKind::ChronicleAgeFreshness { call_pc } if *call_pc == call.pc
-                )
-            });
+            let valid_ok = guard_matches(
+                cfg,
+                &reachable,
+                entry_pc,
+                &guards,
+                &sinks,
+                &collected.sink_pcs,
+                |kind| {
+                    matches!(
+                        kind,
+                        GuardKind::ChronicleIsValid { call_pc } if *call_pc == call.pc
+                    )
+                },
+            );
+            let age_ok = guard_matches(
+                cfg,
+                &reachable,
+                entry_pc,
+                &guards,
+                &sinks,
+                &collected.sink_pcs,
+                |kind| {
+                    matches!(
+                        kind,
+                        GuardKind::ChronicleAgeFreshness { call_pc } if *call_pc == call.pc
+                    )
+                },
+            );
             if !valid_ok || !age_ok {
                 let mut missing = Vec::new();
                 if !valid_ok {
@@ -1973,13 +2204,48 @@ fn analyze_function(
                     reason: format!("tryReadWithAge missing {}", missing.join(" and ")),
                 });
             }
+        } else if call.selector == OracleSelectorKind::ChronicleReadWithAge {
+            // readWithAge() returns (value, age): reverts internally when
+            // invalid, so it only needs an age freshness check (not isValid).
+            let age_ok = guard_matches(
+                cfg,
+                &reachable,
+                entry_pc,
+                &guards,
+                &sinks,
+                &collected.sink_pcs,
+                |kind| {
+                    matches!(
+                        kind,
+                        GuardKind::ChronicleAgeFreshness { call_pc } if *call_pc == call.pc
+                    )
+                },
+            );
+            if !age_ok {
+                findings.push(Finding {
+                    detector: "ChronicleOrPullOracleUncheckedValidityOrStatus".to_string(),
+                    severity: Severity::High,
+                    function_selector: function_selector.to_string(),
+                    entry_pc,
+                    pc: call.pc,
+                    reason: "readWithAge missing age freshness check".to_string(),
+                });
+            }
         }
-        let status_ok = guard_matches(cfg, &reachable, entry_pc, &guards, &sinks, |kind| {
-            matches!(
-                kind,
-                GuardKind::CallSuccess { call_pc } if *call_pc == call.pc
-            )
-        });
+        let status_ok = guard_matches(
+            cfg,
+            &reachable,
+            entry_pc,
+            &guards,
+            &sinks,
+            &collected.sink_pcs,
+            |kind| {
+                matches!(
+                    kind,
+                    GuardKind::CallSuccess { call_pc } if *call_pc == call.pc
+                )
+            },
+        );
         if !status_ok {
             findings.push(Finding {
                 detector: "ChronicleOrPullOracleUncheckedValidityOrStatus".to_string(),
@@ -2084,6 +2350,16 @@ impl Asm {
 
     fn push_u8(&mut self, value: u8) {
         self.push(&[value]);
+    }
+
+    fn push_uint(&mut self, value: u64) {
+        if value == 0 {
+            self.op(0x5f);
+            return;
+        }
+        let bytes = value.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        self.push(&bytes[first..]);
     }
 
     fn push4(&mut self, value: [u8; 4]) {
@@ -2320,6 +2596,46 @@ fn emit_ecrecover_signer_guard(asm: &mut Asm, ret_offset: u8, revert_label: &'st
     asm.op(0x15); // ISZERO
     asm.push2_label(revert_label);
     asm.op(0x57);
+}
+
+fn emit_pyth_no_older_with_max_age(
+    asm: &mut Asm,
+    selector: [u8; 4],
+    max_age: u64,
+    ret_offset: u8,
+    ret_size: u8,
+    revert_label: &'static str,
+) {
+    // selector at mem[0x00], price id at mem[0x04], maxAge at mem[0x24].
+    asm.push4(selector);
+    asm.push_u8(0xe0);
+    asm.op(0x1b);
+    asm.op(0x5f);
+    asm.op(0x52);
+    asm.push20([0x11; 20]);
+    asm.push_u8(0x04);
+    asm.op(0x52);
+    asm.push_uint(max_age);
+    asm.push_u8(0x24);
+    asm.op(0x52);
+    asm.push_u8(ret_size);
+    asm.push_u8(ret_offset);
+    asm.push_u8(0x44);
+    asm.op(0x5f);
+    asm.push20([0x11; 20]);
+    asm.op(0x5a);
+    asm.op(0xfa);
+    asm.op(0x15);
+    asm.push2_label(revert_label);
+    asm.op(0x57);
+}
+
+fn emit_returndatacopy(asm: &mut Asm, dest: u8, src: u8, size: u8) {
+    // Stack for RETURNDATACOPY expects destOffset on top.
+    asm.push_u8(size);
+    asm.push_u8(src);
+    asm.push_u8(dest);
+    asm.op(0x3e);
 }
 
 // ---------------------------------------------------------------------------
@@ -3022,6 +3338,10 @@ fn adversarial_24kib_unreachable_payload_is_bounded() {
         raw.extend_from_slice(&REDSTONE_MAGIC);
         raw.push(0x63);
         raw.extend_from_slice(&SEL_PYTH_GET_PRICE_UNSAFE);
+        raw.push(0x63);
+        raw.extend_from_slice(&ALIAS_PYTH_GET_PRICE_UNSAFE);
+        raw.push(0x63);
+        raw.extend_from_slice(&ALIAS_CHRONICLE_TRY_READ_WITH_AGE);
         raw.extend_from_slice(&[0x5f, 0x52, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0xfa, 0x50]);
         raw.push(0x00);
     }
@@ -3182,4 +3502,472 @@ fn issue_alias_selectors_are_recognized() {
     assert!(report.findings.iter().any(|f| {
         f.detector == "PythUnsafeOrUncheckedStaleness" && f.severity == Severity::Critical
     }));
+}
+
+#[test]
+fn pyth_clean_iszero_slt_one_positive_guard_is_safe() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_PYTH_GET_PRICE_NO_OLDER_THAN,
+            0x80,
+            0x80,
+            [0x11; 20],
+            true,
+            "rev",
+        );
+        // Validity predicate ISZERO(SLT(price, 1)) == signed price > 0.
+        a.push_u8(1);
+        emit_mload(a, 0x80);
+        a.op(0x12); // SLT(price, 1)
+        a.op(0x15); // ISZERO
+        a.push2_label("ok");
+        a.op(0x57); // valid -> ok; invalid falls through to REVERT
+        a.op(0x5f);
+        a.op(0x5f);
+        a.op(0xfd);
+        a.jumpdest("ok");
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn pyth_returndatacopy_decoding_is_clean() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        // retSize=0 so the caller must use RETURNDATACOPY to inspect the struct.
+        emit_selector_call(
+            a,
+            SEL_PYTH_GET_PRICE_UNSAFE,
+            0x00,
+            0x00,
+            [0x11; 20],
+            true,
+            "rev",
+        );
+        emit_returndatacopy(a, 0x80, 0, 0x80);
+        emit_positive_price_guard(a, 0x80, "rev");
+        emit_staleness_guard(a, 0xe0, 0x3c, "rev");
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn pyth_clean_get_price_default_window_is_safe() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(a, SEL_PYTH_GET_PRICE, 0x80, 0x80, [0x11; 20], true, "rev");
+        emit_positive_price_guard(a, 0x80, "rev");
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn pyth_get_price_missing_positive_is_critical() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(a, SEL_PYTH_GET_PRICE, 0x80, 0x80, [0x11; 20], true, "rev");
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "PythUnsafeOrUncheckedStaleness"
+            && f.severity == Severity::Critical
+            && f.reason.contains("positive")
+    }));
+}
+
+#[test]
+fn pyth_no_older_than_normal_max_age_is_safe() {
+    for max_age in [60u64, 300] {
+        let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+            emit_pyth_no_older_with_max_age(
+                a,
+                ALIAS_PYTH_GET_PRICE_NO_OLDER_THAN,
+                max_age,
+                0x80,
+                0x80,
+                "rev",
+            );
+            emit_positive_price_guard(a, 0x80, "rev");
+            emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+            emit_pyth_sink(a);
+            emit_resolved_revert(a, "rev");
+        });
+        let report = analyze_pull_oracle_risks(&raw);
+        assert!(
+            report.findings.is_empty(),
+            "maxAge={max_age}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn pyth_no_older_than_extreme_max_age_is_critical() {
+    for max_age in [0u64, 86_401, 90_000] {
+        let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+            emit_pyth_no_older_with_max_age(
+                a,
+                ALIAS_PYTH_GET_PRICE_NO_OLDER_THAN,
+                max_age,
+                0x80,
+                0x80,
+                "rev",
+            );
+            emit_positive_price_guard(a, 0x80, "rev");
+            emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+            emit_pyth_sink(a);
+            emit_resolved_revert(a, "rev");
+        });
+        let report = analyze_pull_oracle_risks(&raw);
+        assert!(
+            report.findings.iter().any(|f| {
+                f.detector == "PythUnsafeOrUncheckedStaleness"
+                    && f.severity == Severity::Critical
+                    && f.reason.contains("maxAge")
+            }),
+            "maxAge={max_age}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn pyth_confidence_guard_after_sstore_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_PYTH_GET_PRICE_NO_OLDER_THAN,
+            0x80,
+            0x80,
+            [0x11; 20],
+            true,
+            "rev",
+        );
+        emit_positive_price_guard(a, 0x80, "rev");
+        // State sink executes before the confidence guard in the same block.
+        a.push_u8(1);
+        a.op(0x5f);
+        a.op(0x55);
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "PythMissingConfidenceRatioCheck" && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn pyth_confidence_guard_after_call_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_PYTH_GET_PRICE_NO_OLDER_THAN,
+            0x80,
+            0x80,
+            [0x11; 20],
+            true,
+            "rev",
+        );
+        emit_positive_price_guard(a, 0x80, "rev");
+        // Unrelated external CALL sink precedes the confidence guard.
+        a.op(0x5f); // retSize
+        a.op(0x5f); // retOffset
+        a.op(0x5f); // argsSize
+        a.op(0x5f); // argsOffset
+        a.op(0x5f); // value
+        a.push20([0x22; 20]);
+        a.op(0x5a); // GAS
+        a.op(0xf1); // CALL
+        a.op(0x50); // POP status
+        emit_confidence_guard(a, 0x80, 0xa0, 5, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "PythMissingConfidenceRatioCheck" && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn pyth_inverted_confidence_gt_to_ok_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_PYTH_GET_PRICE_NO_OLDER_THAN,
+            0x80,
+            0x80,
+            [0x11; 20],
+            true,
+            "rev",
+        );
+        emit_positive_price_guard(a, 0x80, "rev");
+        // Inverted: GT(conf * ratio, price) jumps to the OK path.
+        emit_mload(a, 0x80);
+        a.push_u8(5);
+        emit_mload(a, 0xa0);
+        a.op(0x02);
+        a.op(0x11); // GT(conf * ratio, price)
+        a.push2_label("ok");
+        a.op(0x57);
+        a.op(0x5f);
+        a.op(0x5f);
+        a.op(0xfd);
+        a.jumpdest("ok");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "PythMissingConfidenceRatioCheck" && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn redstone_ecrecover_compared_to_caller_is_critical() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_redstone_payload_probe(a);
+        emit_ecrecover_call(a, 0xc0, true, "rev");
+        emit_mload(a, 0xc0);
+        a.op(0x33); // CALLER is not an authorized signer source
+        a.op(0x14);
+        a.op(0x15);
+        a.push2_label("rev");
+        a.op(0x57);
+        emit_redstone_timestamp_guard(a, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "RedstoneMissingTimestampOrSignerCheck"
+            && f.severity == Severity::Critical
+            && f.reason.contains("signer")
+    }));
+}
+
+#[test]
+fn redstone_signer_leading_zero_push20_is_safe() {
+    let mut signer = [0u8; 20];
+    signer[18] = 0xaa;
+    signer[19] = 0xbb;
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_redstone_payload_probe(a);
+        emit_ecrecover_call(a, 0xc0, true, "rev");
+        emit_mload(a, 0xc0);
+        a.push20(signer);
+        a.op(0x14);
+        a.op(0x15);
+        a.push2_label("rev");
+        a.op(0x57);
+        emit_redstone_timestamp_guard(a, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redstone_timestamp_guard_after_sstore_is_critical() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_redstone_payload_probe(a);
+        emit_ecrecover_call(a, 0xc0, true, "rev");
+        emit_ecrecover_signer_guard(a, 0xc0, "rev");
+        // State sink precedes the timestamp guard in the same block.
+        a.push_u8(1);
+        a.op(0x5f);
+        a.op(0x55);
+        emit_redstone_timestamp_guard(a, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "RedstoneMissingTimestampOrSignerCheck"
+            && f.severity == Severity::Critical
+            && f.reason.contains("timestamp")
+    }));
+}
+
+#[test]
+fn erc2771_trailing_calldata_without_redstone_marker_is_not_flagged() {
+    // ERC2771Context reads CALLDATALOAD(CALLDATASIZE - 20) without the
+    // RedStone trailing magic marker; it must never trigger the RedStone rule.
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        a.push_u8(20);
+        a.op(0x36); // CALLDATASIZE
+        a.op(0x03); // SUB -> calldatasize - 20
+        a.op(0x35); // CALLDATALOAD
+        a.push_u8(0);
+        a.op(0x55); // SSTORE(0, trailing_sender)
+        a.op(0x00);
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn redstone_ecrecover_via_call_with_signer_and_timestamp_is_safe() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_redstone_payload_probe(a);
+        // CALL(gas, addr=1, value=0, args=0..0x80, ret=0xc0..0xc0+0x20)
+        a.push_u8(0x20);
+        a.push_u8(0xc0);
+        a.push_u8(0x80);
+        a.op(0x5f);
+        a.op(0x5f);
+        a.push_u8(1);
+        a.op(0x5a);
+        a.op(0xf1);
+        a.op(0x15);
+        a.push2_label("rev");
+        a.op(0x57);
+        emit_ecrecover_signer_guard(a, 0xc0, "rev");
+        emit_redstone_timestamp_guard(a, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn chronicle_read_with_age_2word_clean_is_safe() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_CHRONICLE_READ_WITH_AGE,
+            0x80,
+            0x40,
+            [0xbb; 20],
+            true,
+            "rev",
+        );
+        // readWithAge() returns (value at 0x80, age at 0xa0); no isValid bool.
+        emit_staleness_guard(a, 0xa0, 0x3c, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn chronicle_read_with_age_missing_age_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            ALIAS_CHRONICLE_READ_WITH_AGE,
+            0x80,
+            0x40,
+            [0xbb; 20],
+            true,
+            "rev",
+        );
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "ChronicleOrPullOracleUncheckedValidityOrStatus"
+            && f.severity == Severity::High
+            && f.reason.contains("readWithAge")
+            && f.reason.contains("age")
+    }));
+}
+
+#[test]
+fn chronicle_read_with_age_inverted_age_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            SEL_CHRONICLE_READ_WITH_AGE,
+            0x80,
+            0x40,
+            [0xbb; 20],
+            true,
+            "rev",
+        );
+        a.push_u8(0x3c);
+        emit_mload(a, 0xa0);
+        a.op(0x42);
+        a.op(0x03);
+        a.op(0x10); // LT(age, maxAge) reverts on fresh instead of stale
+        a.push2_label("rev");
+        a.op(0x57);
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "ChronicleOrPullOracleUncheckedValidityOrStatus"
+            && f.reason.contains("readWithAge")
+            && f.reason.contains("age")
+    }));
+}
+
+#[test]
+fn chronicle_read_with_age_unchecked_status_is_high() {
+    let raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_selector_call(
+            a,
+            ALIAS_CHRONICLE_READ_WITH_AGE,
+            0x80,
+            0x40,
+            [0xbb; 20],
+            false,
+            "rev",
+        );
+        emit_staleness_guard(a, 0xa0, 0x3c, "rev");
+        emit_pyth_sink(a);
+        emit_resolved_revert(a, "rev");
+    });
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.findings.iter().any(|f| {
+        f.detector == "ChronicleOrPullOracleUncheckedValidityOrStatus"
+            && f.severity == Severity::High
+            && f.reason.contains("status")
+    }));
+}
+
+#[test]
+fn cbor_metadata_alias_selectors_are_not_flagged() {
+    let mut raw = single_body_contract([0x12, 0x34, 0x56, 0x78], |a| {
+        emit_pyth_sink(a);
+    });
+    let mut payload = [0u8; 48];
+    payload[..9].copy_from_slice(&REDSTONE_MAGIC);
+    payload[9..13].copy_from_slice(&ALIAS_PYTH_GET_PRICE_UNSAFE);
+    payload[13..17].copy_from_slice(&ALIAS_CHRONICLE_TRY_READ_WITH_AGE);
+    payload[17..21].copy_from_slice(&ALIAS_CHRONICLE_READ_WITH_AGE);
+    payload[21..25].copy_from_slice(&ALIAS_PYTH_GET_PRICE_NO_OLDER_THAN);
+    let mut cbor = Vec::new();
+    cbor.push(0xa1);
+    cbor.push(0x64);
+    cbor.extend_from_slice(b"ipfs");
+    cbor.push(0x58);
+    cbor.push(0x30);
+    cbor.extend_from_slice(&payload);
+    let len = u16::try_from(cbor.len()).expect("fits u16");
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&len.to_be_bytes());
+    let report = analyze_pull_oracle_risks(&raw);
+    assert!(report.exec_len < report.raw_len);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
