@@ -334,7 +334,11 @@ fn is_caller(v: &SymVal) -> bool {
 
 fn is_endpoint_credential(v: &SymVal) -> bool {
     match &strip_casts(v).kind {
-        ValKind::Const { word, push_len } => (15..=20).contains(push_len) && !word_is_zero(word),
+        // Accept PUSH15..PUSH20 (leading-zero vanity addresses) as well as right-aligned
+        // 20-byte address constants embedded via PUSH21..PUSH32 (e.g. Solidity immutables).
+        ValKind::Const { word, push_len } => {
+            *push_len >= 15 && word[..12].iter().all(|&b| b == 0) && !word_is_zero(word)
+        }
         ValKind::SLoad(_) => true,
         _ => false,
     }
@@ -1301,6 +1305,18 @@ fn step_insn(insn: &Instruction, state: &mut ExecState, fa: &mut FunctionAnalysi
                 kind: ValKind::Unknown("call_result".to_string()),
             });
         }
+        0xa0..=0xa4 => {
+            let inputs = insn.opcode.inputs as usize;
+            for _ in 0..inputs {
+                let _ = state.pop();
+            }
+            let block_pc = current_block_pc(fa, insn.pc);
+            fa.effects.entry(insn.pc).or_insert(EffectEvent {
+                block_pc,
+                pc: insn.pc,
+                kind: "LOG",
+            });
+        }
         0xff => {
             let _ = state.pop();
             let block_pc = current_block_pc(fa, insn.pc);
@@ -1597,13 +1613,25 @@ fn protocol_for_receiver(sel: u32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn instruction_contains_selector(insns: &[Instruction], target: u32) -> bool {
-    insns.iter().any(|insn| {
-        if !(0x60..=0x63).contains(&insn.opcode.byte) {
-            return false;
-        }
-        insn.imm_as_selector4()
+fn instruction_has_selector(insn: &Instruction, target: u32) -> bool {
+    (0x60..=0x63).contains(&insn.opcode.byte)
+        && insn
+            .imm_as_selector4()
             .is_some_and(|b| u32::from_be_bytes(b) == target)
+}
+
+fn function_contains_selector(
+    fa: &FunctionAnalysis,
+    cfg: &ControlFlowGraph,
+    insns: &[Instruction],
+    target: u32,
+) -> bool {
+    fa.blocks.iter().any(|pc| {
+        cfg.blocks.get(pc).is_some_and(|blk| {
+            insns[blk.insn_start..blk.insn_end]
+                .iter()
+                .any(|insn| instruction_has_selector(insn, target))
+        })
     })
 }
 
@@ -1623,8 +1651,10 @@ fn analyze_cross_chain_l2(raw: &[u8]) -> CrossChainReport {
         let Some(sel) = function_selector_u32(&func.selector) else {
             continue;
         };
-        let priority =
-            matches!(sel, SEL_LZ_RECEIVE | SEL_CCIP_RECEIVE) || is_wormhole_receive_selector(sel);
+        let priority = matches!(
+            sel,
+            SEL_LZ_RECEIVE | SEL_CCIP_RECEIVE | SEL_ARB_RETRYABLE | SEL_OP_SEND_MESSAGE
+        ) || is_wormhole_receive_selector(sel);
         entries.push((func.entry_pc, func.selector.clone(), sel, priority));
     }
     entries.sort_by_key(|(entry, _, _, priority)| (!*priority, *entry));
@@ -1662,9 +1692,10 @@ fn analyze_cross_chain_l2(raw: &[u8]) -> CrossChainReport {
     let l2_context = functions.iter().any(|fa| {
         matches!(fa.selector_u32, SEL_ARB_RETRYABLE | SEL_OP_SEND_MESSAGE)
             || protocol_for_receiver(fa.selector_u32).is_some()
-    }) || selector_targets
-        .iter()
-        .any(|&sel| instruction_contains_selector(&insns, sel));
+            || selector_targets
+                .iter()
+                .any(|&sel| function_contains_selector(fa, &cfg, &insns, sel))
+    });
 
     let mut findings: Vec<Finding> = Vec::new();
 
@@ -2079,10 +2110,33 @@ mod tests {
         a.label(ok_label);
     }
 
+    fn emit_endpoint_guard_bytes(a: &mut Asm, endpoint_bytes: &[u8], ok_label: &str) {
+        a.op(0x33); // CALLER
+        a.push_bytes(endpoint_bytes);
+        a.op(0x14); // EQ
+        a.push_label(ok_label);
+        a.op(0x57);
+        a.push_label("revert");
+        a.op(0x56);
+        a.label(ok_label);
+    }
+
     fn emit_peer_eq_guard(a: &mut Asm, base_slot: u64, vyper_key_order: bool, ok_label: &str) {
         emit_mapping_sload(a, base_slot, vyper_key_order, key_src_eid);
         key_sender(a);
         a.op(0x14); // EQ
+        a.push_label(ok_label);
+        a.op(0x57);
+        a.push_label("revert");
+        a.op(0x56);
+        a.label(ok_label);
+    }
+
+    fn emit_peer_inverted_guard(a: &mut Asm, base_slot: u64, ok_label: &str) {
+        emit_mapping_sload(a, base_slot, false, key_src_eid);
+        key_sender(a);
+        a.op(0x14); // EQ
+        a.op(0x15); // ISZERO -> continue on peer mismatch
         a.push_label(ok_label);
         a.op(0x57);
         a.push_label("revert");
@@ -2233,6 +2287,39 @@ mod tests {
 
     fn build_block_number_contract(body: impl FnOnce(&mut Asm)) -> Vec<u8> {
         build_two_functions(0xaaaa_aaaa, body, SEL_OP_SEND_MESSAGE, |_| {})
+    }
+
+    fn append_solc_cbor_metadata(code: &mut Vec<u8>, payload: &[u8]) {
+        let mut cbor = vec![0xa1, 0x64, b'i', b'p', b'f', b's'];
+        if payload.len() < 24 {
+            cbor.push(0x40 + payload.len() as u8);
+        } else if payload.len() <= 0xff {
+            cbor.push(0x58);
+            cbor.push(payload.len() as u8);
+        } else {
+            cbor.push(0x59);
+            cbor.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        cbor.extend_from_slice(payload);
+        let len = cbor.len() as u16;
+        code.extend_from_slice(&cbor);
+        code.extend_from_slice(&len.to_be_bytes());
+    }
+
+    fn spoofed_selector_payload() -> Vec<u8> {
+        let mut data = Vec::new();
+        for sel in [
+            SEL_LZ_RECEIVE,
+            SEL_CCIP_RECEIVE,
+            SEL_WORMHOLE_RECEIVE,
+            SEL_ARB_RETRYABLE,
+            SEL_OP_SEND_MESSAGE,
+        ] {
+            data.push(0x63); // PUSH4
+            data.extend_from_slice(&sel.to_be_bytes());
+            data.extend_from_slice(&[0x60, 0x01, 0x5f, 0x55, 0x00]);
+        }
+        data
     }
 
     fn keccak_selector(signature: &str) -> String {
@@ -3007,5 +3094,430 @@ mod tests {
             "analysis took {elapsed:?}"
         );
         assert!(has_detector(&report, DETECTOR_UNAUTH_RECEIVER));
+    }
+
+    #[test]
+    fn layerzero_endpoint_only_guard_is_flagged_missing_peer_critical() {
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard(a, "lz_g1", false, false, false);
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("endpoint-only lzReceive must be flagged");
+        assert_eq!(finding.severity, SEVERITY_CRITICAL);
+        assert_eq!(finding.protocol, "layerzero_v2");
+        assert!(
+            finding
+                .details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+        assert!(
+            !finding
+                .details
+                .contains(&"caller_endpoint_guard_missing".to_string())
+        );
+    }
+
+    #[test]
+    fn layerzero_peer_only_guard_is_flagged_missing_endpoint_critical() {
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_peer_eq_guard(a, 5, false, "lz_g1");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("peer-only lzReceive must be flagged");
+        assert_eq!(finding.severity, SEVERITY_CRITICAL);
+        assert!(
+            finding
+                .details
+                .contains(&"caller_endpoint_guard_missing".to_string())
+        );
+        assert!(
+            !finding
+                .details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+        assert!(!has_detector(&report, DETECTOR_MISSING_REPLAY));
+    }
+
+    #[test]
+    fn layerzero_peer_only_vyper_key_order_is_flagged_missing_endpoint() {
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_peer_eq_guard(a, 5, true, "lz_g1");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("peer-only Vyper mapping lzReceive must be flagged");
+        assert!(
+            finding
+                .details
+                .contains(&"caller_endpoint_guard_missing".to_string())
+        );
+        assert!(
+            !finding
+                .details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+    }
+
+    #[test]
+    fn ccip_peer_only_vyper_key_order_is_flagged_missing_endpoint() {
+        let code = build_with_function(SEL_CCIP_RECEIVE, |a| {
+            emit_peer_eq_guard(a, 7, true, "cc_g1");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("peer-only Vyper CCIP receiver must be flagged");
+        assert_eq!(finding.protocol, "chainlink_ccip");
+        assert!(
+            finding
+                .details
+                .contains(&"caller_endpoint_guard_missing".to_string())
+        );
+        assert!(
+            !finding
+                .details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+    }
+
+    #[test]
+    fn wormhole_endpoint_only_guard_flags_critical_auth_and_replay() {
+        let code = build_with_function(SEL_WORMHOLE_RECEIVE, |a| {
+            emit_endpoint_guard(a, "wh_g1", false, false, false);
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let auth = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("endpoint-only Wormhole receiver must be flagged");
+        assert_eq!(auth.severity, SEVERITY_CRITICAL);
+        assert!(
+            auth.details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+        let replay = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_MISSING_REPLAY)
+            .expect("endpoint-only Wormhole receiver misses replay guard");
+        assert_eq!(replay.severity, SEVERITY_CRITICAL);
+    }
+
+    #[test]
+    fn wormhole_peer_only_guard_flags_critical_auth_and_replay() {
+        let code = build_with_function(SEL_WORMHOLE_RECEIVE, |a| {
+            emit_peer_eq_guard(a, 6, false, "wh_g1");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let auth = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("peer-only Wormhole receiver must be flagged");
+        assert_eq!(auth.severity, SEVERITY_CRITICAL);
+        assert!(
+            auth.details
+                .contains(&"caller_endpoint_guard_missing".to_string())
+        );
+        let replay = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_MISSING_REPLAY)
+            .expect("peer-only Wormhole receiver misses replay guard");
+        assert_eq!(replay.severity, SEVERITY_CRITICAL);
+    }
+
+    #[test]
+    fn peer_guard_inverted_polarity_is_rejected() {
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard(a, "lz_g1", false, false, false);
+            emit_peer_inverted_guard(a, 5, "lz_g2");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("inverted peer guard must be rejected");
+        assert!(
+            finding
+                .details
+                .contains(&"source_peer_guard_missing".to_string())
+        );
+    }
+
+    #[test]
+    fn layerzero_push16_leading_zero_endpoint_guard_is_accepted() {
+        let sig16: [u8; 16] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard_bytes(a, &sig16, "lz_g1");
+            emit_peer_eq_guard(a, 5, false, "lz_g2");
+            emit_plain_effect(a);
+        });
+        assert!(
+            code.windows(17)
+                .any(|w| w[0] == 0x6f && &w[1..] == sig16.as_slice()),
+            "expected a PUSH16 endpoint constant"
+        );
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn layerzero_push15_leading_zero_endpoint_guard_is_accepted() {
+        let sig15: [u8; 15] = [
+            0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+            0x02,
+        ];
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard_bytes(a, &sig15, "lz_g1");
+            emit_peer_eq_guard(a, 5, false, "lz_g2");
+            emit_plain_effect(a);
+        });
+        assert!(
+            code.windows(16)
+                .any(|w| w[0] == 0x6e && &w[1..] == sig15.as_slice()),
+            "expected a PUSH15 endpoint constant"
+        );
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn layerzero_canonical_v2_endpoint_push20_is_accepted() {
+        let canonical: [u8; 20] = [
+            0x1a, 0x44, 0x07, 0x60, 0x50, 0x12, 0x58, 0x25, 0x90, 0x0e, 0x73, 0x6c, 0x50, 0x1f,
+            0x85, 0x9c, 0x50, 0xfe, 0x72, 0x8c,
+        ];
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard_bytes(a, &canonical, "lz_g1");
+            emit_peer_eq_guard(a, 5, true, "lz_g2");
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn layerzero_push32_immutable_address_endpoint_is_accepted() {
+        let mut word = [0u8; 32];
+        word[12..].copy_from_slice(&ENDPOINT_ADDR);
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            emit_endpoint_guard_bytes(a, &word, "lz_g1");
+            emit_peer_eq_guard(a, 5, false, "lz_g2");
+            emit_plain_effect(a);
+        });
+        assert!(
+            code.windows(33)
+                .any(|w| w[0] == 0x7f && &w[1..] == word.as_slice()),
+            "expected a PUSH32 endpoint constant"
+        );
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn arbitrum_zero_l2_call_value_with_nonzero_refund_addresses_is_not_flagged() {
+        let code = build_arb_contract(|a| {
+            emit_mstore_const(a, 0x80 + 36, |a| a.push0()); // l2CallValue == 0
+            emit_mstore_const(a, 0x80 + 68, |a| a.push_u64(1_000));
+            emit_mstore_const(a, 0x80 + 100, |a| a.push20([0x12; 20]));
+            emit_mstore_const(a, 0x80 + 132, |a| a.push20([0x34; 20]));
+        });
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn arbitrum_zero_l2_call_value_with_zero_refund_at_132_is_flagged() {
+        let code = build_arb_contract(|a| {
+            emit_mstore_const(a, 0x80 + 36, |a| a.push0()); // l2CallValue == 0
+            emit_mstore_const(a, 0x80 + 100, |a| a.push20([0x12; 20]));
+            emit_mstore_const(a, 0x80 + 132, |a| a.push0()); // callValueRefundAddress == 0
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_ARB_RETRYABLE)
+            .expect("zero callValueRefundAddress must be flagged");
+        assert_eq!(finding.severity, SEVERITY_HIGH);
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|d| d.contains("callValueRefundAddress"))
+        );
+        assert!(
+            !finding
+                .details
+                .iter()
+                .any(|d| d.contains("excessFeeRefundAddress"))
+        );
+    }
+
+    #[test]
+    fn wormhole_transient_tstore_delivery_hash_replay_is_flagged_critical() {
+        let code = build_with_function(SEL_WORMHOLE_RECEIVE, |a| {
+            emit_clean_wormhole_auth(a);
+            emit_replay_guard_direct(a, 9, false, key_delivery_hash, "wh_g3");
+            emit_replay_tstore(a, 9, false, key_delivery_hash);
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_MISSING_REPLAY)
+            .expect("transient TSTORE replay slot must be flagged");
+        assert_eq!(finding.severity, SEVERITY_CRITICAL);
+        assert!(
+            finding
+                .details
+                .contains(&"delivery_hash_sstore_missing_or_slot_mismatch".to_string())
+        );
+    }
+
+    #[test]
+    fn optimism_min_gas_limit_exact_safe_boundary_21000_is_not_flagged() {
+        let code = build_op_contract(|a| a.push_u64(21_000));
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn optimism_min_gas_limit_20999_is_flagged_medium() {
+        let code = build_op_contract(|a| a.push_u64(20_999));
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_LOW_GAS_OR_BLOCK_TIME)
+            .expect("minGasLimit=20999 should be flagged");
+        assert_eq!(finding.severity, SEVERITY_MEDIUM);
+        assert!(
+            finding
+                .details
+                .iter()
+                .any(|d| d.contains("hardcoded_minGasLimit=20999"))
+        );
+    }
+
+    #[test]
+    fn l2_ten_block_delta_is_not_flagged() {
+        let code = build_block_number_contract(|a| {
+            a.push0();
+            a.op(0x54);
+            a.op(0x43);
+            a.op(0x03);
+            a.push_u64(10);
+            a.op(0x11);
+            a.op(0x50);
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn l2_timestamp_sub_delta_is_not_flagged() {
+        let code = build_block_number_contract(|a| {
+            a.push0();
+            a.op(0x54);
+            a.op(0x42); // block.timestamp
+            a.op(0x03); // SUB
+            a.push_u64(5_000);
+            a.op(0x11);
+            a.op(0x50);
+            emit_plain_effect(a);
+        });
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn cbor_metadata_with_all_cross_chain_selectors_is_ignored() {
+        let payload = spoofed_selector_payload();
+        for sel in [
+            SEL_LZ_RECEIVE,
+            SEL_CCIP_RECEIVE,
+            SEL_WORMHOLE_RECEIVE,
+            SEL_ARB_RETRYABLE,
+            SEL_OP_SEND_MESSAGE,
+        ] {
+            assert!(payload.windows(4).any(|w| w == sel.to_be_bytes()));
+        }
+        let mut code = vec![0x00];
+        append_solc_cbor_metadata(&mut code, &payload);
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+        assert_eq!(report.metadata_compiler.as_deref(), Some("solc"));
+    }
+
+    #[test]
+    fn unreachable_data_with_all_cross_chain_selectors_is_ignored() {
+        let payload = spoofed_selector_payload();
+        let mut code = vec![0x00]; // STOP before unreachable data
+        code.extend_from_slice(&payload);
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn unreachable_l2_selector_does_not_enable_block_number_heuristic() {
+        let mut code = build_with_function(0xaaaa_aaaa, |a| {
+            a.push0();
+            a.op(0x54);
+            a.op(0x43);
+            a.op(0x03);
+            a.push_u64(5_000);
+            a.op(0x11);
+            a.op(0x50);
+            emit_plain_effect(a);
+        });
+        assert_eq!(code.last().copied(), Some(0x00));
+        code.extend_from_slice(&spoofed_selector_payload());
+        let report = analyze_cross_chain_l2(&code);
+        assert!(report.findings.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn log_only_unauthenticated_receiver_is_flagged_critical() {
+        let code = build_with_function(SEL_LZ_RECEIVE, |a| {
+            a.push0(); // size
+            a.push0(); // offset
+            a.op(0xa0); // LOG0
+        });
+        let report = analyze_cross_chain_l2(&code);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.detector == DETECTOR_UNAUTH_RECEIVER)
+            .expect("log-only unauthenticated receiver must be flagged");
+        assert_eq!(finding.severity, SEVERITY_CRITICAL);
     }
 }
