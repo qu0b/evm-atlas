@@ -200,6 +200,48 @@ enum CborError {
     Invalid,
 }
 
+fn cbor_read_argument(buf: &[u8], pos: &mut usize, additional: u8) -> Result<u64, CborError> {
+    match additional {
+        0..=23 => Ok(additional as u64),
+        24 => {
+            let v = *buf.get(*pos).ok_or(CborError::Eof)? as u64;
+            *pos += 1;
+            Ok(v)
+        }
+        25 => {
+            let end = (*pos).checked_add(2).ok_or(CborError::Invalid)?;
+            if end > buf.len() {
+                return Err(CborError::Eof);
+            }
+            let mut raw = [0u8; 2];
+            raw.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(u16::from_be_bytes(raw) as u64)
+        }
+        26 => {
+            let end = (*pos).checked_add(4).ok_or(CborError::Invalid)?;
+            if end > buf.len() {
+                return Err(CborError::Eof);
+            }
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(u32::from_be_bytes(raw) as u64)
+        }
+        27 => {
+            let end = (*pos).checked_add(8).ok_or(CborError::Invalid)?;
+            if end > buf.len() {
+                return Err(CborError::Eof);
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&buf[*pos..end]);
+            *pos = end;
+            Ok(u64::from_be_bytes(raw))
+        }
+        _ => Err(CborError::Invalid),
+    }
+}
+
 fn skip_cbor_item(buf: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
     if depth > 64 {
         return Err(CborError::Invalid);
@@ -208,50 +250,12 @@ fn skip_cbor_item(buf: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborE
     *pos += 1;
     let major = byte >> 5;
     let additional = byte & 0x1f;
-    let value: u64 = match additional {
-        0..=23 => additional as u64,
-        24 => {
-            let v = *buf.get(*pos).ok_or(CborError::Eof)? as u64;
-            *pos += 1;
-            v
-        }
-        25 => {
-            let end = pos.checked_add(2).ok_or(CborError::Invalid)?;
-            if end > buf.len() {
-                return Err(CborError::Eof);
-            }
-            let mut raw = [0u8; 2];
-            raw.copy_from_slice(&buf[*pos..end]);
-            *pos = end;
-            u16::from_be_bytes(raw) as u64
-        }
-        26 => {
-            let end = pos.checked_add(4).ok_or(CborError::Invalid)?;
-            if end > buf.len() {
-                return Err(CborError::Eof);
-            }
-            let mut raw = [0u8; 4];
-            raw.copy_from_slice(&buf[*pos..end]);
-            *pos = end;
-            u32::from_be_bytes(raw) as u64
-        }
-        27 => {
-            let end = pos.checked_add(8).ok_or(CborError::Invalid)?;
-            if end > buf.len() {
-                return Err(CborError::Eof);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&buf[*pos..end]);
-            *pos = end;
-            u64::from_be_bytes(raw)
-        }
-        _ => return Err(CborError::Invalid),
-    };
+    let value = cbor_read_argument(buf, pos, additional)?;
     match major {
         0 | 1 => Ok(()),
         2 | 3 => {
             let len = usize::try_from(value).map_err(|_| CborError::Invalid)?;
-            let end = pos.checked_add(len).ok_or(CborError::Invalid)?;
+            let end = (*pos).checked_add(len).ok_or(CborError::Invalid)?;
             if end > buf.len() {
                 return Err(CborError::Eof);
             }
@@ -283,16 +287,62 @@ fn skip_cbor_item(buf: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborE
     }
 }
 
+fn is_known_metadata_key(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"ipfs" | b"bzzr0" | b"bzzr1" | b"solc" | b"experimental" | b"vyper"
+    )
+}
+
 fn is_valid_cbor_metadata(tail: &[u8]) -> bool {
-    match tail.first() {
-        Some(byte) if (byte >> 5) == 4 || (byte >> 5) == 5 => {}
-        _ => return false,
-    }
-    let mut pos = 0usize;
-    if skip_cbor_item(tail, &mut pos, 0).is_err() {
+    let Some(&first) = tail.first() else {
+        return false;
+    };
+    // Solidity/Vyper auxdata is always a CBOR map. Arrays and other well-formed CBOR values can
+    // appear accidentally at the end of ordinary bytecode, so reject them outright.
+    if (first >> 5) != 5 {
         return false;
     }
-    pos == tail.len()
+    let mut pos = 1usize;
+    let count = match cbor_read_argument(tail, &mut pos, first & 0x1f) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let mut has_known_key = false;
+    for _ in 0..count {
+        let Some(&key_head) = tail.get(pos) else {
+            return false;
+        };
+        if (key_head >> 5) != 3 {
+            return false;
+        }
+        pos += 1;
+        let key_len = match cbor_read_argument(tail, &mut pos, key_head & 0x1f) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let Ok(key_len) = usize::try_from(key_len) else {
+            return false;
+        };
+        let Some(key_end) = pos.checked_add(key_len) else {
+            return false;
+        };
+        if key_end > tail.len() {
+            return false;
+        }
+        let key = &tail[pos..key_end];
+        if std::str::from_utf8(key).is_err() {
+            return false;
+        }
+        if is_known_metadata_key(key) {
+            has_known_key = true;
+        }
+        pos = key_end;
+        if skip_cbor_item(tail, &mut pos, 1).is_err() {
+            return false;
+        }
+    }
+    pos == tail.len() && has_known_key
 }
 
 fn strip_cbor_auxdata(raw: &[u8]) -> &[u8] {
@@ -304,6 +354,9 @@ fn strip_cbor_auxdata(raw: &[u8]) -> &[u8] {
         return raw;
     }
     let start = raw.len() - 2 - cbor_len;
+    if start == 0 {
+        return raw;
+    }
     let tail = &raw[start..raw.len() - 2];
     if is_valid_cbor_metadata(tail) {
         &raw[..start]
@@ -317,6 +370,7 @@ struct Block {
     start_insn: usize,
     end_insn: usize,
     targets: Vec<usize>,
+    fallthrough: Option<usize>,
 }
 
 fn is_terminator(op: u8) -> bool {
@@ -401,10 +455,17 @@ fn build_blocks(insns: &[Insn]) -> Vec<Block> {
             .collect();
         targets.sort_unstable();
         targets.dedup();
+        let fallthrough =
+            if end_idx < insns.len() && (last.op == OP_JUMPI || !is_terminator(last.op)) {
+                pc_to_idx.get(&insns[end_idx].pc).copied()
+            } else {
+                None
+            };
         blocks.push(Block {
             start_insn: start_idx,
             end_insn: end_idx,
             targets,
+            fallthrough,
         });
     }
     blocks
@@ -462,11 +523,14 @@ fn normalize_token(insn: &Insn, next_is_jump: bool) -> u64 {
             }
             return TOK_SELECTOR_BASE + value as u64;
         }
-        if len > 4 && imm.iter().all(|&byte| byte == 0xff) {
+        if imm.iter().all(|&byte| byte == 0xff) {
             return TOK_MASK_BASE + len as u64;
         }
-        if let Some(first_nonzero) = imm.iter().position(|&byte| byte != 0)
-            && first_nonzero < len
+        // Leading-zero type masks in compiler output are widened to a full 32-byte word.
+        // Shorter leading-zero immediates are addresses/immutables or small constants and must
+        // stay width-normalized rather than being mistaken for masks.
+        if len == 32
+            && let Some(first_nonzero) = imm.iter().position(|&byte| byte != 0)
             && imm[first_nonzero..].iter().all(|&byte| byte == 0xff)
         {
             return TOK_MASK_BASE + len as u64;
@@ -568,6 +632,30 @@ fn compute_wl(
     counts
 }
 
+fn dispatcher_spine(blocks: &[Block]) -> BTreeSet<usize> {
+    let mut spine = BTreeSet::new();
+    let mut cursor = Some(0usize);
+    while let Some(idx) = cursor {
+        if idx >= blocks.len() || !spine.insert(idx) {
+            break;
+        }
+        cursor = blocks[idx].fallthrough;
+    }
+    spine
+}
+
+fn is_selector_comparison_operand(slice: &[Insn], idx: usize) -> bool {
+    for insn in slice.iter().skip(idx + 1).take(3) {
+        if matches!(insn.op, OP_EQ | OP_SUB | OP_XOR) {
+            return true;
+        }
+        if (0x5f..=0x7f).contains(&insn.op) || is_terminator(insn.op) {
+            return false;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 struct ContractFeatures {
     raw_len: usize,
@@ -584,6 +672,7 @@ fn analyze_contract(raw: &[u8]) -> ContractFeatures {
     let exec = strip_cbor_auxdata(raw);
     let insns = disassemble(exec);
     let blocks = build_blocks(&insns);
+    let spine = dispatcher_spine(&blocks);
     let reachable = reachable_blocks(&blocks);
     let reachable_vec: Vec<usize> = reachable.iter().copied().collect();
     let old_to_new: BTreeMap<usize, usize> = reachable_vec
@@ -608,8 +697,33 @@ fn analyze_contract(raw: &[u8]) -> ContractFeatures {
         normalized_program.extend_from_slice(&tokens);
         normalized_program.push(TOK_BLOCK_SEP);
         add_ngrams(&tokens, &mut ngram_counts);
-        for insn in slice {
-            if insn.op == 0x63 && insn.imm_len == 4 {
+        let ends_with_jumpi = slice.last().is_some_and(|insn| insn.op == OP_JUMPI);
+        let block_has_data_consumer = slice.iter().any(|insn| {
+            matches!(
+                insn.op,
+                OP_MSTORE
+                    | 0x53
+                    | 0xf1
+                    | 0xf2
+                    | OP_DELEGATECALL
+                    | 0xfa
+                    | OP_RETURN
+                    | OP_REVERT
+                    | 0xa0..=0xa4
+            )
+        });
+        let on_dispatcher_spine = spine.contains(&block_idx);
+        for (idx, insn) in slice.iter().enumerate() {
+            if insn.op != 0x63 || insn.imm_len != 4 {
+                continue;
+            }
+            let comparison_operand = is_selector_comparison_operand(slice, idx);
+            let dispatcher_selector = on_dispatcher_spine && comparison_operand && ends_with_jumpi;
+            let isolated_push4 = !on_dispatcher_spine
+                && !comparison_operand
+                && !ends_with_jumpi
+                && !block_has_data_consumer;
+            if dispatcher_selector || isolated_push4 {
                 let value: [u8; 4] = [insn.imm[0], insn.imm[1], insn.imm[2], insn.imm[3]];
                 if value != [0u8; 4] && value != [0xff; 4] {
                     selectors.insert(value);
@@ -768,14 +882,20 @@ fn classify_pair(a: &ContractFeatures, b: &ContractFeatures, metrics: &PairMetri
     {
         return Verdict::InterfaceCompatible;
     }
-    let child_not_smaller = b.normalized_program.len() >= a.normalized_program.len()
-        || b.reachable_block_count >= a.reachable_block_count
-        || b.selectors.len() >= a.selectors.len();
+    let child_larger = (
+        b.normalized_program.len(),
+        b.reachable_block_count,
+        b.selectors.len(),
+    ) > (
+        a.normalized_program.len(),
+        a.reachable_block_count,
+        a.selectors.len(),
+    );
     let patch_like = metrics.cfg_wl_jaccard >= 0.60
         && metrics.ngram_cosine >= 0.78
         && metrics.selector_containment >= 0.85
         && metrics.similarity_score >= 0.78;
-    if patch_like && child_not_smaller {
+    if patch_like && child_larger {
         return Verdict::PatchUpgrade;
     }
     if metrics.similarity_score >= 0.45
@@ -2473,4 +2593,580 @@ fn verifier_never_needs_unbounded_analyze_call() {
     let features = analyze_contract(&code);
     assert_eq!(features.reachable_block_count, 1);
     assert!(features.reachable_insn_count >= 64);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team adversarial regressions.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn red_team_cbor_rejects_crafted_non_cbor_array_suffix_0x0004() {
+    // The four bytes preceding the trailing 0x0004 form a syntactically valid CBOR array, but an
+    // array is not Solidity/Vyper auxdata metadata.
+    let raw = vec![0x63, 0x83, 0x01, 0x02, 0x03, 0x00, 0x04];
+    assert_eq!(strip_cbor_auxdata(&raw), raw.as_slice());
+    let raw2 = vec![0x5f, 0x5f, 0x83, 0x01, 0x02, 0x03, 0x00, 0x04];
+    assert_eq!(strip_cbor_auxdata(&raw2), raw2.as_slice());
+    let features = analyze_contract(&raw2);
+    assert!(!features.normalized_program.is_empty());
+}
+
+#[test]
+fn red_team_cbor_rejects_crafted_map_without_known_metadata_keys_0x0020() {
+    // 32-byte well-formed CBOR map with an unknown text key, followed by suffix 0x0020.
+    let mut tail = vec![0xa1, 0x64, b'x', b'x', b'x', b'x', 0x58, 0x18];
+    tail.extend_from_slice(&[0x11; 24]);
+    assert_eq!(tail.len(), 32);
+    let mut raw = vec![0x60, 0x01, OP_STOP];
+    raw.extend_from_slice(&tail);
+    raw.extend_from_slice(&32u16.to_be_bytes());
+    assert_eq!(raw.last().copied(), Some(0x20));
+    assert_eq!(strip_cbor_auxdata(&raw), raw.as_slice());
+}
+
+#[test]
+fn red_team_cbor_accepts_known_metadata_but_rejects_bad_lengths_and_whole_blob() {
+    let mut cbor = cbor_head(5, 1);
+    cbor.extend_from_slice(&cbor_text("bzzr0"));
+    cbor.extend_from_slice(&cbor_bytes(&[1, 2, 3, 4]));
+    let len = u16::try_from(cbor.len()).unwrap();
+    let mut raw = vec![0x60, 0x00, OP_STOP];
+    raw.extend_from_slice(&cbor);
+    raw.extend_from_slice(&len.to_be_bytes());
+    assert_eq!(strip_cbor_auxdata(&raw), &raw[..3]);
+
+    // Trailing garbage after the metadata must prevent stripping.
+    let mut with_garbage = raw.clone();
+    with_garbage.push(0x00);
+    assert_eq!(strip_cbor_auxdata(&with_garbage), with_garbage.as_slice());
+
+    // Over-limit auxdata length (1025) is never treated as metadata.
+    let mut over_limit = vec![0x00; 1200];
+    over_limit.extend_from_slice(&1025u16.to_be_bytes());
+    assert_eq!(strip_cbor_auxdata(&over_limit), over_limit.as_slice());
+
+    // A metadata-only blob with no executable prefix is left untouched.
+    let mut only_metadata = cbor.clone();
+    only_metadata.extend_from_slice(&len.to_be_bytes());
+    assert_eq!(strip_cbor_auxdata(&only_metadata), only_metadata.as_slice());
+}
+
+#[test]
+fn red_team_push_width_jump_target_pc_shift_is_exact_clone() {
+    let short = vec![0x60, 0x04, 0x56, 0x00, 0x5b, 0x00];
+    let mut long = vec![0x61, 0x01, 0x30, 0x56];
+    long.extend(std::iter::repeat_n(0x00u8, 300));
+    long.extend_from_slice(&[0x5b, 0x00]);
+    assert!(long.len() > 256);
+    let short_tokens = normalize_block_tokens(&disassemble(&short)[..2]);
+    assert_eq!(short_tokens[0], TOK_JUMP_TARGET);
+    let long_tokens = normalize_block_tokens(&disassemble(&long)[..2]);
+    assert_eq!(long_tokens[0], TOK_JUMP_TARGET);
+    let fa = analyze_contract(&short);
+    let fb = analyze_contract(&long);
+    assert_eq!(fa.normalized_program, fb.normalized_program);
+    assert_eq!(fa.ngram_counts, fb.ngram_counts);
+    assert_eq!(fa.cfg_wl, fb.cfg_wl);
+    assert!(features_equivalent(&fa, &fb));
+    let metrics = pairwise_metrics("short", &fa, "long", &fb);
+    assert_eq!(metrics.verdict, Verdict::ExactClone);
+}
+
+#[test]
+fn red_team_push15_to_push20_leading_zero_addresses_normalize_identically() {
+    for width in 15..=20usize {
+        let mut imm_a = vec![0u8; width];
+        for byte in imm_a.iter_mut().skip(width / 2) {
+            *byte = 0xff;
+        }
+        let mut imm_b = vec![0u8; width];
+        for (idx, byte) in imm_b.iter_mut().enumerate() {
+            *byte = ((idx * 7 + width) & 0xff) as u8;
+        }
+        imm_b[0] = 0;
+        if imm_b.iter().all(|&byte| byte == 0xff) {
+            imm_b[width - 1] = 0xfe;
+        }
+        let mut code_a = vec![0x5f + width as u8];
+        code_a.extend_from_slice(&imm_a);
+        code_a.push(OP_STOP);
+        let mut code_b = vec![0x5f + width as u8];
+        code_b.extend_from_slice(&imm_b);
+        code_b.push(OP_STOP);
+        let fa = analyze_contract(&code_a);
+        let fb = analyze_contract(&code_b);
+        assert_eq!(fa.normalized_program[0], TOK_PUSH_IMM, "width {width}");
+        assert_eq!(
+            fa.normalized_program, fb.normalized_program,
+            "width {width}"
+        );
+        let metrics = pairwise_metrics("a", &fa, "b", &fb);
+        assert_eq!(metrics.verdict, Verdict::ExactClone, "width {width}");
+    }
+}
+
+#[test]
+fn red_team_mask_normalization_only_widens_32_byte_masks() {
+    let mut wide_mask = vec![0x7f];
+    wide_mask.extend_from_slice(&[0u8; 12]);
+    wide_mask.extend_from_slice(&[0xffu8; 20]);
+    wide_mask.push(OP_STOP);
+    let wide_tokens = normalize_block_tokens(&disassemble(&wide_mask));
+    assert_eq!(wide_tokens[0], TOK_MASK_BASE + 32);
+
+    let mut narrow_small = vec![0x67];
+    narrow_small.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0xff]);
+    narrow_small.push(OP_STOP);
+    let narrow_tokens = normalize_block_tokens(&disassemble(&narrow_small));
+    assert_eq!(narrow_tokens[0], TOK_SMALL_BASE + 0xff);
+
+    let short_small = vec![0x61, 0x00, 0xff, OP_STOP];
+    let short_tokens = normalize_block_tokens(&disassemble(&short_small));
+    assert_eq!(short_tokens[0], TOK_SMALL_BASE + 0xff);
+}
+
+#[test]
+fn red_team_distinct_tiny_contracts_do_not_collapse_into_exact_clone() {
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (vec![OP_STOP], vec![OP_REVERT]),
+        (vec![0x60, 0x01, OP_STOP], vec![0x60, 0x02, OP_STOP]),
+        (vec![OP_ADD, OP_STOP], vec![OP_MUL, OP_STOP]),
+        (Vec::new(), vec![OP_STOP]),
+        (vec![0x60, 0x00, OP_STOP], vec![OP_PUSH0, OP_STOP]),
+    ];
+    for (idx, (raw_a, raw_b)) in cases.iter().enumerate() {
+        let a = analyze_contract(raw_a);
+        let b = analyze_contract(raw_b);
+        assert!(!features_equivalent(&a, &b), "case {idx}");
+        let metrics = pairwise_metrics("a", &a, "b", &b);
+        assert_ne!(metrics.verdict, Verdict::ExactClone, "case {idx}");
+        assert_ne!(metrics.verdict, Verdict::PatchUpgrade, "case {idx}");
+    }
+}
+
+#[test]
+fn red_team_dead_data_sections_and_cbor_padding_have_zero_feature_effect() {
+    let base = build_bytecode(Family::Safe, Variant::Base, 31);
+    let fa = analyze_contract(&base);
+    let exec = strip_cbor_auxdata(&base);
+    assert!(exec.len() < base.len());
+    let mut mutated = exec.to_vec();
+    mutated.extend_from_slice(&[OP_JUMPDEST, 0x63]);
+    mutated.extend_from_slice(&selector("mint(address,uint256)"));
+    mutated.extend_from_slice(&[OP_POP, OP_STOP, OP_JUMPDEST, 0x83, 0x01, 0x02, 0x03]);
+    mutated.extend_from_slice(&0x0004u16.to_be_bytes());
+    for idx in 0..64u16 {
+        mutated.push((idx.wrapping_mul(37) & 0xff) as u8);
+    }
+    append_cbor(&mut mutated, 123, &[[0xde, 0xad, 0xbe, 0xef]]);
+    let fb = analyze_contract(&mutated);
+    assert_ne!(fa.raw_len, fb.raw_len);
+    assert_ne!(fa.exec_len, fb.exec_len);
+    assert_eq!(fa.normalized_program, fb.normalized_program);
+    assert_eq!(fa.ngram_counts, fb.ngram_counts);
+    assert_eq!(fa.cfg_wl, fb.cfg_wl);
+    assert_eq!(fa.selectors, fb.selectors);
+    assert!(features_equivalent(&fa, &fb));
+    assert_eq!(
+        pairwise_metrics("base", &fa, "dead", &fb).verdict,
+        Verdict::ExactClone
+    );
+}
+
+#[test]
+fn red_team_wl_is_layout_invariant_but_distinguishes_cfg_topologies() {
+    let token = vec![TOK_OP_BASE + OP_JUMPDEST as u64];
+    let tokens = vec![token.clone(), token.clone(), token.clone(), token];
+    let chain_adj = vec![vec![1], vec![2], vec![3], vec![]];
+    let chain = compute_wl(&tokens, &chain_adj, 2);
+
+    let old_to_new = [2usize, 0, 3, 1];
+    let mut permuted_tokens = vec![Vec::new(); 4];
+    for old in 0..4 {
+        permuted_tokens[old_to_new[old]] = tokens[old].clone();
+    }
+    let mut permuted_adj = vec![Vec::new(); 4];
+    for old in 0..4 {
+        let mut neighbors: Vec<usize> = chain_adj[old]
+            .iter()
+            .map(|&target| old_to_new[target])
+            .collect();
+        neighbors.sort_unstable();
+        permuted_adj[old_to_new[old]] = neighbors;
+    }
+    assert_eq!(compute_wl(&permuted_tokens, &permuted_adj, 2), chain);
+
+    let star_adj = vec![vec![1, 2, 3], vec![], vec![], vec![]];
+    let star = compute_wl(&tokens, &star_adj, 2);
+    assert_ne!(chain, star);
+}
+
+#[test]
+fn red_team_selector_recovery_ignores_body_call_and_mstore_push4_payloads() {
+    let entry_a = selector("transfer(address,uint256)");
+    let entry_b = selector("balanceOf(address)");
+    let outbound = selector("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)");
+    let mstore_payload = [0xde, 0xad, 0xbe, 0xef];
+    let items = vec![
+        p1(0x00),
+        op(OP_CALLDATALOAD),
+        p1(0xe0),
+        op(OP_SHR),
+        op(OP_DUP1),
+        p4(&entry_a),
+        op(OP_EQ),
+        p2_label("f_a"),
+        op(OP_JUMPI),
+        op(OP_DUP1),
+        p4(&entry_b),
+        op(OP_EQ),
+        p2_label("f_b"),
+        op(OP_JUMPI),
+        label("fallback"),
+        op(OP_JUMPDEST),
+        p1(0x00),
+        p1(0x00),
+        op(OP_REVERT),
+        label("f_a"),
+        op(OP_JUMPDEST),
+        p4(&outbound),
+        op(OP_POP),
+        p20(1),
+        p1(0x00),
+        p1(0x00),
+        p1(0x00),
+        p1(0x00),
+        p1(0x00),
+        op(0xf1),
+        p1(0x00),
+        p1(0x00),
+        op(OP_RETURN),
+        label("f_b"),
+        op(OP_JUMPDEST),
+        p4(&mstore_payload),
+        p1(0x00),
+        op(OP_MSTORE),
+        p1(0x20),
+        p1(0x00),
+        op(OP_RETURN),
+    ];
+    let raw = assemble(&items);
+    let features = analyze_contract(&raw);
+    let expected: BTreeSet<[u8; 4]> = [entry_a, entry_b].into_iter().collect();
+    assert_eq!(features.selectors, expected);
+    assert!(!features.selectors.contains(&outbound));
+    assert!(!features.selectors.contains(&mstore_payload));
+}
+
+#[test]
+fn red_team_zero_selector_contracts_never_nan_or_interface_compatible() {
+    let mut proxy = vec![0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+    proxy.extend_from_slice(&seeded_bytes(9, 20));
+    proxy.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    let contracts = [
+        Vec::new(),
+        vec![OP_STOP],
+        vec![OP_PUSH0],
+        vec![OP_DELEGATECALL],
+        proxy,
+        vec![OP_CALLDATASIZE, OP_PUSH0, OP_PUSH0, OP_REVERT],
+    ];
+    let features: Vec<ContractFeatures> =
+        contracts.iter().map(|raw| analyze_contract(raw)).collect();
+    for feature in &features {
+        assert!(feature.selectors.is_empty());
+    }
+    for (i, a) in features.iter().enumerate() {
+        for b in features.iter().skip(i) {
+            let forward = pairwise_metrics("a", a, "b", b);
+            let reverse = pairwise_metrics("b", b, "a", a);
+            for score in [
+                forward.ngram_cosine,
+                forward.ngram_jaccard,
+                forward.cfg_wl_jaccard,
+                forward.selector_jaccard,
+                forward.selector_containment,
+                forward.similarity_score,
+            ] {
+                assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+            }
+            assert_ne!(forward.verdict, Verdict::InterfaceCompatible);
+            assert_ne!(reverse.verdict, Verdict::InterfaceCompatible);
+            assert_eq!(forward.verdict, reverse.verdict);
+        }
+    }
+}
+
+#[test]
+fn red_team_verdict_symmetry_and_lineage_acyclicity() {
+    let report = build_report(corpus());
+    let mut pairs: BTreeMap<(&str, &str), &PairMetrics> = BTreeMap::new();
+    for pair in &report.pairs {
+        pairs.insert((pair.a.as_str(), pair.b.as_str()), pair);
+    }
+    for pair in &report.pairs {
+        let reverse = pairs[&(pair.b.as_str(), pair.a.as_str())];
+        assert_eq!(pair.a, reverse.b);
+        assert_eq!(pair.b, reverse.a);
+        if pair.verdict != Verdict::PatchUpgrade && reverse.verdict != Verdict::PatchUpgrade {
+            assert_eq!(
+                pair.verdict, reverse.verdict,
+                "asymmetric verdict for {} vs {}",
+                pair.a, pair.b
+            );
+        }
+        assert!((pair.ngram_cosine - reverse.ngram_cosine).abs() < 1e-12);
+        assert!((pair.ngram_jaccard - reverse.ngram_jaccard).abs() < 1e-12);
+        assert!((pair.cfg_wl_jaccard - reverse.cfg_wl_jaccard).abs() < 1e-12);
+        assert!((pair.selector_jaccard - reverse.selector_jaccard).abs() < 1e-12);
+        assert!((pair.similarity_score - reverse.similarity_score).abs() < 1e-12);
+    }
+
+    let mut directed: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for edge in &report.lineage_edges {
+        assert_ne!(edge.parent, edge.child, "self-loop lineage edge");
+        assert!(
+            !directed.contains(&(edge.child.as_str(), edge.parent.as_str())),
+            "bidirectional lineage cycle between {} and {}",
+            edge.parent,
+            edge.child
+        );
+        assert!(
+            directed.insert((edge.parent.as_str(), edge.child.as_str())),
+            "duplicate lineage edge"
+        );
+    }
+
+    let ids: BTreeSet<&str> = report.contracts.iter().map(|c| c.id.as_str()).collect();
+    let mut indegree: BTreeMap<&str, usize> = ids.iter().map(|&id| (id, 0)).collect();
+    let mut adjacency: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in &report.lineage_edges {
+        adjacency
+            .entry(edge.parent.as_str())
+            .or_default()
+            .push(edge.child.as_str());
+        *indegree.get_mut(edge.child.as_str()).expect("known child") += 1;
+    }
+    let mut queue: VecDeque<&str> = indegree
+        .iter()
+        .filter_map(|(&id, &degree)| (degree == 0).then_some(id))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(id) = queue.pop_front() {
+        visited += 1;
+        if let Some(children) = adjacency.get(id) {
+            for &child in children {
+                let degree = indegree.get_mut(child).expect("known child");
+                *degree -= 1;
+                if *degree == 0 {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    assert_eq!(visited, ids.len(), "lineage graph contains a cycle");
+}
+
+#[test]
+fn red_team_clustering_is_permutation_invariant_under_shuffles() {
+    let baseline = report_to_json(&build_report(corpus()));
+    let original = corpus().to_vec();
+    for seed in [1u64, 7, 42, 0xdead_beef] {
+        let mut entries = original.clone();
+        let mut state = seed;
+        for i in (1..entries.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = ((state >> 33) as usize) % (i + 1);
+            entries.swap(i, j);
+        }
+        let report = build_report(&entries);
+        assert_eq!(report_to_json(&report), baseline, "seed {seed}");
+        assert_eq!(report.metrics.cluster_count, 6);
+        assert_eq!(report.metrics.false_positive_pairs, 0);
+        assert_eq!(report.metrics.false_negative_pairs, 0);
+    }
+}
+
+#[test]
+fn red_team_metrics_are_nan_safe_on_degenerate_corpora() {
+    fn assert_finite_report(report: &ResearchReport) {
+        for score in [
+            report.metrics.purity,
+            report.metrics.pairwise_precision,
+            report.metrics.pairwise_recall,
+            report.metrics.pairwise_f1,
+        ] {
+            assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+        }
+        for pair in &report.pairs {
+            for score in [
+                pair.ngram_cosine,
+                pair.ngram_jaccard,
+                pair.cfg_wl_jaccard,
+                pair.selector_jaccard,
+                pair.selector_containment,
+                pair.similarity_score,
+            ] {
+                assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+            }
+        }
+    }
+
+    let empty = build_report(&[]);
+    assert_finite_report(&empty);
+    assert_eq!(empty.metrics.contract_count, 0);
+    assert_eq!(empty.metrics.cluster_count, 0);
+    assert!(empty.pairs.is_empty());
+    assert!(empty.clusters.is_empty());
+
+    let raw = build_bytecode(Family::Erc20, Variant::Base, 5);
+    let single = build_report(&[make_entry(
+        "only".to_string(),
+        "erc20".to_string(),
+        "base".to_string(),
+        raw.clone(),
+    )]);
+    assert_finite_report(&single);
+    assert_eq!(single.metrics.contract_count, 1);
+    assert_eq!(single.metrics.cluster_count, 1);
+    assert!(single.lineage_edges.is_empty());
+
+    let identical_entries: Vec<CorpusEntry> = (0..4)
+        .map(|idx| {
+            make_entry(
+                format!("same-{idx}"),
+                "erc20".to_string(),
+                "base".to_string(),
+                raw.clone(),
+            )
+        })
+        .collect();
+    let identical = build_report(&identical_entries);
+    assert_finite_report(&identical);
+    assert_eq!(identical.metrics.contract_count, 4);
+    assert_eq!(identical.metrics.cluster_count, 1);
+    assert!((identical.metrics.purity - 1.0).abs() < 1e-12);
+    assert_eq!(identical.metrics.false_positive_pairs, 0);
+    assert_eq!(identical.metrics.false_negative_pairs, 0);
+    assert!(identical.lineage_edges.is_empty());
+
+    let unrelated_raws = vec![
+        vec![OP_STOP],
+        vec![OP_ADD, OP_STOP],
+        vec![OP_MUL, OP_STOP],
+        vec![OP_SUB, OP_STOP],
+        vec![OP_DIV, OP_STOP],
+        vec![OP_LT, OP_STOP],
+    ];
+    let unrelated_entries: Vec<CorpusEntry> = unrelated_raws
+        .into_iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            make_entry(
+                format!("u{idx}"),
+                format!("fam{idx}"),
+                "base".to_string(),
+                raw,
+            )
+        })
+        .collect();
+    let unrelated = build_report(&unrelated_entries);
+    assert_finite_report(&unrelated);
+    assert_eq!(unrelated.metrics.family_count, 6);
+    assert_eq!(unrelated.metrics.cluster_count, 6);
+    assert_eq!(unrelated.metrics.true_positive_pairs, 0);
+    assert_eq!(unrelated.metrics.false_positive_pairs, 0);
+    assert_eq!(unrelated.metrics.false_negative_pairs, 0);
+    assert!((unrelated.metrics.purity - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn red_team_corpus_raw_bytecodes_are_all_unique() {
+    let entries = corpus();
+    assert!(entries.len() >= 24);
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        assert!(
+            seen.insert(entry.raw.clone()),
+            "duplicate corpus bytecode for {}",
+            entry.id
+        );
+    }
+    assert_eq!(seen.len(), entries.len());
+}
+
+#[test]
+fn red_team_json_escapes_controls_quotes_backslashes_and_unicode() {
+    let weird_id = "weird \"quoted\" \\ slash\nline\r\nnext\ttab\u{0001} café".to_string();
+    let weird_family = "fam \"x\"\n\\".to_string();
+    let weird_variant = "var\t\"y\"".to_string();
+    let raw = build_bytecode(Family::Governance, Variant::Base, 8);
+    let entries = vec![make_entry(
+        weird_id.clone(),
+        weird_family.clone(),
+        weird_variant.clone(),
+        raw,
+    )];
+    let report = build_report(&entries);
+    let json_a = report_to_json(&report);
+    let json_b = report_to_json(&build_report(&entries));
+    assert_eq!(json_a, json_b);
+    assert!(json_a.contains("\\\"quoted\\\""));
+    assert!(json_a.contains("\\\\ slash"));
+    assert!(json_a.contains("\\nline"));
+    assert!(json_a.contains("\\r\\n"));
+    assert!(json_a.contains("\\r\\nnext"));
+    assert!(json_a.contains("\\ttab"));
+    assert!(json_a.contains("\\u0001"));
+    let parsed: ResearchReport = serde_json::from_str(&json_a).expect("escaped JSON parses");
+    assert_eq!(parsed.contracts[0].id, weird_id);
+    assert_eq!(parsed.contracts[0].family, weird_family);
+    assert_eq!(parsed.contracts[0].variant, weird_variant);
+}
+
+#[test]
+fn red_team_24k_random_adversarial_pairwise_latency_under_one_second() {
+    fn pseudo_random_24k(seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(24 * 1024);
+        while out.len() < 24 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            out.push((state & 0xff) as u8);
+        }
+        out.truncate(24 * 1024);
+        out
+    }
+    let raws = [
+        pseudo_random_24k(1),
+        pseudo_random_24k(2),
+        pseudo_random_24k(3),
+    ];
+    let features: Vec<ContractFeatures> = raws.iter().map(|raw| analyze_contract(raw)).collect();
+    let start = Instant::now();
+    for (i, a) in features.iter().enumerate() {
+        for b in features.iter().skip(i) {
+            let metrics = pairwise_metrics("a", a, "b", b);
+            for score in [
+                metrics.ngram_cosine,
+                metrics.ngram_jaccard,
+                metrics.cfg_wl_jaccard,
+                metrics.selector_jaccard,
+                metrics.selector_containment,
+                metrics.similarity_score,
+            ] {
+                assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+            }
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "24 KiB random pairwise comparison took {elapsed:?}"
+    );
 }
