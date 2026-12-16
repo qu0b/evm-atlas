@@ -25,11 +25,16 @@ const EIP1822_PROXIABLE_SLOT: &str =
 
 const SLOT_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+const DEAD_ADDRESS: &str = "0x000000000000000000000000000000000000dead";
+/// ERC-7201 namespaced storage location used by OpenZeppelin v5 `Initializable`.
+const OZ_INITIALIZABLE_SLOT: &str =
+    "0xf0c57e16840df040f15088dc2f81fe391c3923bec73e23a9662efc9c229c6a00";
 
 const SELECTOR_INITIALIZE: &str = "0x8129fc1c";
 const SELECTOR_UPGRADE_TO: &str = "0x3659cfe6";
 const SELECTOR_TRANSFER_OWNERSHIP: &str = "0xf2fde38b";
 const SELECTOR_OWNER: &str = "0x8da5cb5b";
+const SELECTOR_ADMIN: &str = "0xf851a440";
 const SELECTOR_IMPLEMENTATION: &str = "0x5c60da1b";
 
 // ---------------------------------------------------------------------------
@@ -320,20 +325,22 @@ fn contract_selectors(code: &[u8]) -> Vec<String> {
 fn transparent_admin_gate(code: &[u8]) -> bool {
     let slot = hex::decode(EIP1967_ADMIN_SLOT.trim_start_matches("0x")).unwrap_or_default();
     let insns = disassemble(code);
-    let slot_idx = insns
-        .iter()
-        .position(|insn| insn.opcode.byte == 0x7f && insn.immediate.as_slice() == slot.as_slice());
-    let Some(slot_idx) = slot_idx else {
-        return false;
-    };
-    let start = slot_idx.saturating_sub(12);
-    let end = (slot_idx + 16).min(insns.len());
-    let window = &insns[start..end];
-    let has_caller = window.iter().any(|i| i.opcode.byte == 0x33);
-    let has_sload = window.iter().any(|i| i.opcode.byte == 0x54);
-    let has_eq = window.iter().any(|i| i.opcode.byte == 0x14);
-    let has_jumpi = window.iter().any(|i| i.opcode.byte == 0x57);
-    has_caller && has_sload && has_eq && has_jumpi
+    for (slot_idx, insn) in insns.iter().enumerate() {
+        if insn.opcode.byte != 0x7f || insn.immediate.as_slice() != slot.as_slice() {
+            continue;
+        }
+        let start = slot_idx.saturating_sub(24);
+        let end = (slot_idx + 24).min(insns.len());
+        let window = &insns[start..end];
+        let has_caller = window.iter().any(|i| i.opcode.byte == 0x33);
+        let has_sload = window.iter().any(|i| i.opcode.byte == 0x54);
+        let has_eq = window.iter().any(|i| i.opcode.byte == 0x14);
+        let has_jumpi = window.iter().any(|i| i.opcode.byte == 0x57);
+        if has_caller && has_sload && has_eq && has_jumpi {
+            return true;
+        }
+    }
+    false
 }
 
 fn getter_storage_slot(code: &[u8], selector: &str) -> Option<u64> {
@@ -374,18 +381,44 @@ fn resolve_beacon_implementation(snapshot: &Snapshot, beacon: &str) -> Option<St
         .or_else(|| snapshot.slot_address(beacon, SLOT_ZERO))
 }
 
-fn is_uninitialized_uups_implementation(code: &[u8], selectors: &BTreeSet<String>) -> bool {
+fn snapshot_marked_initialized(
+    snapshot: &Snapshot,
+    address: &str,
+    initializer_slots: &BTreeSet<u64>,
+) -> bool {
+    let normalized = normalize_address(address);
+    for slot in initializer_slots {
+        if let Some(word) = snapshot.word(&normalized, &slot_hex(*slot))
+            && word.iter().any(|&b| b != 0)
+        {
+            return true;
+        }
+    }
+    if let Some(word) = snapshot.word(&normalized, OZ_INITIALIZABLE_SLOT)
+        && word.iter().any(|&b| b != 0)
+    {
+        return true;
+    }
+    // `_disableInitializers()` writes `type(uint8).max` / `type(uint64).max` into the
+    // initializer slot; catch it even when the slot cannot be recovered from the bytecode.
+    for ((addr, _slot), word) in &snapshot.storage {
+        if addr == &normalized && word.contains(&0xff) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_uninitialized_uups_implementation(
+    snapshot: &Snapshot,
+    address: &str,
+    code: &[u8],
+    selectors: &BTreeSet<String>,
+) -> bool {
     if !selectors.contains(SELECTOR_INITIALIZE) || !selectors.contains(SELECTOR_UPGRADE_TO) {
         return false;
     }
-    let insns = disassemble(code);
-    if !insns
-        .iter()
-        .any(|i| i.opcode.byte == 0xf4 || i.opcode.byte == 0xff)
-    {
-        return false;
-    }
-    let (analysis, _, cfg) = analyze_bytecode(code);
+    let (analysis, insns, cfg) = analyze_bytecode(code);
     let Some(init_fn) = analysis
         .dispatch
         .functions
@@ -395,20 +428,53 @@ fn is_uninitialized_uups_implementation(code: &[u8], selectors: &BTreeSet<String
         return false;
     };
     let reachable = cfg.reachable_from(init_fn.entry_pc, 64);
-    let mut guarded = false;
+    let mut initializer_slots: BTreeSet<u64> = BTreeSet::new();
+    let mut access_guarded = false;
     for pc in reachable {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue;
         };
-        for insn in &insns[block.insn_start..block.insn_end] {
+        let slice = &insns[block.insn_start..block.insn_end];
+        let mut block_has_caller_or_origin = false;
+        let mut block_has_comparison = false;
+        let mut block_has_branch = false;
+        for (idx, insn) in slice.iter().enumerate() {
             match insn.opcode.byte {
-                // CALLER/ORIGIN access check or an SLOAD initializer guard.
-                0x33 | 0x32 | 0x54 => guarded = true,
+                0x33 | 0x32 => block_has_caller_or_origin = true,
+                0x54 => {
+                    if let Some(slot) = slice[..idx]
+                        .iter()
+                        .rev()
+                        .find(|i| i.opcode.is_push())
+                        .and_then(|i| i.imm_as_u64())
+                    {
+                        initializer_slots.insert(slot);
+                    }
+                }
+                0x03 | 0x10 | 0x11 | 0x12 | 0x14 | 0x15 => block_has_comparison = true,
+                0x57 | 0x2f | 0xfd => block_has_branch = true,
                 _ => {}
             }
         }
+        if block_has_caller_or_origin && block_has_comparison && block_has_branch {
+            access_guarded = true;
+        }
     }
-    !guarded
+    // If the implementation's own storage already records the initializer as run
+    // (e.g. `_disableInitializers()` set it to 255), this is a hardened UUPS implementation.
+    let mut candidate_slots = initializer_slots;
+    candidate_slots.insert(0);
+    if snapshot_marked_initialized(snapshot, address, &candidate_slots) {
+        return false;
+    }
+    // A CALLER/ORIGIN comparison that conditionally branches or reverts protects `initialize`
+    // even when the initializer storage slot is zero.
+    if access_guarded {
+        return false;
+    }
+    // A bare SLOAD initializer modifier is still callable while storage is zero, so an
+    // implementation that was never initialized remains exploitable.
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -566,6 +632,7 @@ fn timelock_markers() -> BTreeSet<String> {
         "schedule(address,uint256,bytes)",
         "executeBatch(address[],uint256[],bytes[],bytes32,bytes32)",
         "scheduleBatch(address[],uint256[],bytes[],bytes32,uint256,uint256,uint256)",
+        "getMinDelay()",
     ]
     .into_iter()
     .map(selector_of)
@@ -585,26 +652,61 @@ fn multisig_markers() -> BTreeSet<String> {
     .collect()
 }
 
+fn is_renounced_address(address: &str) -> bool {
+    let normalized = normalize_address(address);
+    normalized == ZERO_ADDRESS || normalized == DEAD_ADDRESS
+}
+
 fn classify_controller(snapshot: &Snapshot, controller: &str) -> (Authority, Option<String>) {
-    let normalized = normalize_address(controller);
-    if normalized == ZERO_ADDRESS {
-        return (Authority::RenouncedAdmin, None);
-    }
-    let code = snapshot.code(&normalized);
-    if code.is_empty() {
-        return (Authority::EoaControlled, Some(normalized));
-    }
-    let selectors: BTreeSet<String> = contract_selectors(code).into_iter().collect();
     let timelock = timelock_markers();
-    if selectors.iter().any(|s| timelock.contains(s)) {
-        return (Authority::TimelockGoverned, Some(normalized));
-    }
     let multisig = multisig_markers();
-    if selectors.iter().any(|s| multisig.contains(s)) {
-        return (Authority::MultisigControlled, Some(normalized));
+    let mut current = normalize_address(controller);
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..=MAX_HOPS {
+        if is_renounced_address(&current) {
+            return (Authority::RenouncedAdmin, None);
+        }
+        if !visited.insert(current.clone()) {
+            return (Authority::MultisigControlled, Some(current));
+        }
+        let code = snapshot.code(&current);
+        if code.is_empty() {
+            return (Authority::EoaControlled, Some(current));
+        }
+        let selectors: BTreeSet<String> = contract_selectors(code).into_iter().collect();
+        if selectors.iter().any(|s| timelock.contains(s)) {
+            return (Authority::TimelockGoverned, Some(current));
+        }
+        if selectors.iter().any(|s| multisig.contains(s)) {
+            return (Authority::MultisigControlled, Some(current));
+        }
+        // Follow owner()/admin() getters through ProxyAdmin-style governance contracts.
+        let mut advanced = false;
+        for getter in [SELECTOR_OWNER, SELECTOR_ADMIN] {
+            let Some(slot) = getter_storage_slot(code, getter) else {
+                continue;
+            };
+            let Some(word) = snapshot.word(&current, &slot_hex(slot)) else {
+                continue;
+            };
+            match word_to_address(&word) {
+                None => return (Authority::RenouncedAdmin, None),
+                Some(next) if next != current && !visited.contains(&next) => {
+                    current = next;
+                    advanced = true;
+                    break;
+                }
+                Some(_) => return (Authority::MultisigControlled, Some(current)),
+            }
+        }
+        if advanced {
+            continue;
+        }
+        // Arbitrary contract admin without resolvable governance storage is conservatively
+        // grouped as contract/multisig governance.
+        return (Authority::MultisigControlled, Some(current));
     }
-    // An arbitrary contract admin is conservatively grouped as contract/multisig governance.
-    (Authority::MultisigControlled, Some(normalized))
+    (Authority::MultisigControlled, Some(current))
 }
 
 fn classify_chain_authority(
@@ -687,6 +789,7 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
     let mut facets: Vec<String> = Vec::new();
     let mut beacon_owner: Option<String> = None;
     let mut diamond_owner: Option<String> = None;
+    let mut diamond_address: Option<String> = None;
     let mut is_diamond = false;
 
     loop {
@@ -731,6 +834,7 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
             }
             ResolvedKind::Eip2535Diamond => {
                 is_diamond = true;
+                diamond_address = Some(current.clone());
                 if proxy_depth >= MAX_HOPS {
                     findings.push(Finding {
                         kind: FindingKind::MaxHopsExceeded,
@@ -900,6 +1004,15 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
     if is_diamond {
         let mut selector_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for facet in &facets {
+            if diamond_address.as_deref() == Some(facet.as_str()) || visited.contains(facet) {
+                findings.push(Finding {
+                    kind: FindingKind::ProxyCycle,
+                    severity: Severity::Critical,
+                    address: Some(facet.clone()),
+                    detail: format!("diamond facet re-enters {facet}"),
+                });
+                continue;
+            }
             let code = snapshot.code(facet);
             if code.is_empty() {
                 findings.push(Finding {
@@ -919,13 +1032,13 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
                     .insert(facet.clone());
             }
             let selector_set: BTreeSet<String> = facet_selectors.iter().cloned().collect();
-            if is_uninitialized_uups_implementation(code, &selector_set) {
+            if is_uninitialized_uups_implementation(snapshot, facet, code, &selector_set) {
                 findings.push(Finding {
                     kind: FindingKind::UninitializedUupsImplementation,
                     severity: Severity::Critical,
                     address: Some(facet.clone()),
                     detail: format!(
-                        "facet exposes initialize {SELECTOR_INITIALIZE}, upgradeTo {SELECTOR_UPGRADE_TO}, and DELEGATECALL/SELFDESTRUCT without an initializer guard"
+                        "facet exposes initialize {SELECTOR_INITIALIZE} and upgradeTo {SELECTOR_UPGRADE_TO} with zero initializer storage and no initializer access guard"
                     ),
                 });
             }
@@ -950,13 +1063,13 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
             let selectors = contract_selectors(code);
             let selector_set: BTreeSet<String> = selectors.iter().cloned().collect();
             implementation_selectors.extend(selectors.iter().cloned());
-            if is_uninitialized_uups_implementation(code, &selector_set) {
+            if is_uninitialized_uups_implementation(snapshot, impl_addr, code, &selector_set) {
                 findings.push(Finding {
                     kind: FindingKind::UninitializedUupsImplementation,
                     severity: Severity::Critical,
                     address: Some(impl_addr.clone()),
                     detail: format!(
-                        "implementation exposes initialize {SELECTOR_INITIALIZE}, upgradeTo {SELECTOR_UPGRADE_TO}, and DELEGATECALL/SELFDESTRUCT without an initializer guard"
+                        "implementation exposes initialize {SELECTOR_INITIALIZE} and upgradeTo {SELECTOR_UPGRADE_TO} with zero initializer storage and no initializer access guard"
                     ),
                 });
             }
@@ -1062,15 +1175,43 @@ fn resolve_chain(snapshot: &Snapshot, start: &str) -> ChainReport {
     let effective_sorted: Vec<String> = effective.into_iter().collect();
     let finding_list = sort_findings(findings);
 
-    let provenance_admin = if root_kind == ResolvedKind::Eip1967Transparent {
-        let from_hop = hops.first().and_then(|h| h.admin.clone());
+    // An EIP-1167 clone pointing directly at a non-upgradeable implementation is immutable;
+    // a clone that wraps an upgradeable proxy inherits that proxy's governance authority.
+    let effective_kind = if root_kind == ResolvedKind::Eip1167Clone {
+        hops.iter()
+            .skip(1)
+            .map(|h| h.kind)
+            .find(|kind| {
+                matches!(
+                    kind,
+                    ResolvedKind::Eip1967Transparent
+                        | ResolvedKind::Eip1967Uups
+                        | ResolvedKind::Eip1822Uups
+                        | ResolvedKind::Eip1967Beacon
+                        | ResolvedKind::Eip2535Diamond
+                        | ResolvedKind::LegacySlot0
+                )
+            })
+            .unwrap_or(ResolvedKind::Eip1167Clone)
+    } else {
+        root_kind
+    };
+    let provenance_admin = if effective_kind == ResolvedKind::Eip1967Transparent {
+        let from_hop = hops
+            .iter()
+            .find(|h| h.kind == ResolvedKind::Eip1967Transparent)
+            .and_then(|h| h.admin.clone());
         from_hop.or_else(|| root_admin.clone())
+    } else if effective_kind != root_kind {
+        hops.iter()
+            .find(|h| h.kind == effective_kind)
+            .and_then(|h| h.admin.clone())
     } else {
         None
     };
     let (authority, authority_controller) = classify_chain_authority(
         snapshot,
-        root_kind,
+        effective_kind,
         provenance_admin.as_deref(),
         beacon_owner.as_deref(),
         diamond_owner.as_deref(),
@@ -1319,6 +1460,13 @@ fn dispatcher_contract(selectors: &[&str]) -> Vec<u8> {
 fn getter_body(slot: u8) -> Vec<u8> {
     // PUSH1 slot; SLOAD; POP; STOP
     vec![PUSH1, slot, SLOAD, POP, STOP]
+}
+
+fn guarded_initialize_body(slot: u8) -> Vec<u8> {
+    // PUSH1 slot; SLOAD; ISZERO; PUSH1 0x08; JUMPI; REVERT; JUMPDEST; STOP
+    vec![
+        PUSH1, slot, SLOAD, 0x15, PUSH1, 0x08, JUMPI, REVERT, JUMPDEST, STOP,
+    ]
 }
 
 fn erc20_dispatcher() -> Vec<u8> {
@@ -1807,7 +1955,7 @@ fn guarded_initialize_uups_implementation_is_not_flagged() {
     let mut impl_code = build_dispatcher(
         0,
         &[
-            (SELECTOR_INITIALIZE, getter_body(0)), // SLOAD initializer guard
+            (SELECTOR_INITIALIZE, guarded_initialize_body(0)),
             (SELECTOR_UPGRADE_TO, body_upgrade),
         ],
     );
@@ -1817,6 +1965,10 @@ fn guarded_initialize_uups_implementation_is_not_flagged() {
     snapshot.insert_code(&proxy, standard_slot_proxy(EIP1967_IMPL_SLOT));
     snapshot.set_slot_address(&proxy, EIP1967_IMPL_SLOT, &implementation);
     snapshot.insert_code(&implementation, impl_code);
+    // `_disableInitializers()` leaves the implementation's initialized slot at 255.
+    let mut initialized = [0u8; 32];
+    initialized[31] = 0xff;
+    snapshot.set_storage_word(&implementation, &slot_hex(0), initialized);
 
     let chain = resolve_chain(&snapshot, &proxy);
     assert!(!has_finding(
@@ -2040,4 +2192,377 @@ fn dot_and_json_reports_are_deterministic() {
     assert_eq!(parsed["schema"], "evm-atlas.proxy-resolution-research.v1");
     let chain = chain_by_start(&report_a, &proxy);
     assert_eq!(chain.authority, Some(Authority::TimelockGoverned));
+}
+
+#[test]
+fn already_initialized_uups_is_not_flagged_but_zero_state_is_critical() {
+    let proxy_a = test_addr(400);
+    let implementation_a = test_addr(401);
+    let body_upgrade = vec![PUSH0, PUSH0, PUSH0, PUSH0, 0xf4, STOP];
+
+    let mut impl_code = build_dispatcher(
+        0,
+        &[
+            (SELECTOR_INITIALIZE, guarded_initialize_body(0)),
+            (SELECTOR_UPGRADE_TO, body_upgrade.clone()),
+        ],
+    );
+    impl_code.extend_from_slice(&[JUMPDEST, STOP]);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy_a, standard_slot_proxy(EIP1967_IMPL_SLOT));
+    snapshot.set_slot_address(&proxy_a, EIP1967_IMPL_SLOT, &implementation_a);
+    snapshot.insert_code(&implementation_a, impl_code.clone());
+    let mut initialized = [0u8; 32];
+    initialized[31] = 0xff;
+    snapshot.set_storage_word(&implementation_a, &slot_hex(0), initialized);
+
+    let chain_a = resolve_chain(&snapshot, &proxy_a);
+    assert!(!has_finding(
+        &chain_a,
+        FindingKind::UninitializedUupsImplementation
+    ));
+
+    // Identical code without the initialized storage mark is genuinely vulnerable.
+    let proxy_b = test_addr(402);
+    let implementation_b = test_addr(403);
+    let mut uninitialized = Snapshot::default();
+    uninitialized.insert_code(&proxy_b, standard_slot_proxy(EIP1967_IMPL_SLOT));
+    uninitialized.set_slot_address(&proxy_b, EIP1967_IMPL_SLOT, &implementation_b);
+    uninitialized.insert_code(&implementation_b, impl_code);
+
+    let chain_b = resolve_chain(&uninitialized, &proxy_b);
+    let finding = chain_b
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::UninitializedUupsImplementation)
+        .expect("expected uninitialized UUPS finding");
+    assert_eq!(finding.severity, Severity::Critical);
+    assert_eq!(finding.address.as_deref(), Some(implementation_b.as_str()));
+}
+
+#[test]
+fn unprotected_initialize_setting_owner_from_caller_is_flagged() {
+    let proxy = test_addr(410);
+    let implementation = test_addr(411);
+    let body_upgrade = vec![PUSH0, PUSH0, PUSH0, PUSH0, 0xf4, STOP];
+    // initialize() writes owner = msg.sender but performs no access-check branch.
+    let init_body = vec![CALLER, PUSH1, 0x00, 0x55, STOP];
+
+    let mut impl_code = build_dispatcher(
+        0,
+        &[
+            (SELECTOR_INITIALIZE, init_body),
+            (SELECTOR_UPGRADE_TO, body_upgrade),
+        ],
+    );
+    impl_code.extend_from_slice(&[JUMPDEST, STOP]);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy, standard_slot_proxy(EIP1967_IMPL_SLOT));
+    snapshot.set_slot_address(&proxy, EIP1967_IMPL_SLOT, &implementation);
+    snapshot.insert_code(&implementation, impl_code);
+
+    let chain = resolve_chain(&snapshot, &proxy);
+    let finding = chain
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::UninitializedUupsImplementation)
+        .expect("CALLER without a guarding branch must not suppress the finding");
+    assert_eq!(finding.severity, Severity::Critical);
+}
+
+#[test]
+fn renounced_admin_zero_and_dead_addresses_are_recognized() {
+    for (index, admin) in [ZERO_ADDRESS, DEAD_ADDRESS].iter().enumerate() {
+        let proxy = test_addr(420 + index as u64);
+        let implementation = test_addr(422 + index as u64);
+        let mut snapshot = Snapshot::default();
+        snapshot.insert_code(&proxy, transparent_proxy_with_admin(&[]));
+        snapshot.set_slot_address(&proxy, EIP1967_IMPL_SLOT, &implementation);
+        snapshot.set_slot_address(&proxy, EIP1967_ADMIN_SLOT, admin);
+        snapshot.insert_code(&implementation, erc20_dispatcher());
+
+        let chain = resolve_chain(&snapshot, &proxy);
+        assert_eq!(chain.root_kind, ResolvedKind::Eip1967Transparent);
+        assert_eq!(
+            chain.authority,
+            Some(Authority::RenouncedAdmin),
+            "admin {admin} must classify as renounced"
+        );
+        assert_eq!(chain.authority_controller, None);
+    }
+}
+
+#[test]
+fn proxy_proxy_admin_safe_multisig_and_timelock_multihop_authority() {
+    let proxy = test_addr(430);
+    let proxy_admin = test_addr(431);
+    let safe = test_addr(432);
+    let timelock = test_addr(433);
+    let implementation = test_addr(434);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy, transparent_proxy_with_admin(&[SELECTOR_UPGRADE_TO]));
+    snapshot.set_slot_address(&proxy, EIP1967_IMPL_SLOT, &implementation);
+    snapshot.set_slot_address(&proxy, EIP1967_ADMIN_SLOT, &proxy_admin);
+    snapshot.insert_code(
+        &proxy_admin,
+        build_dispatcher(
+            0,
+            &[
+                (SELECTOR_OWNER, getter_body(0)),
+                (SELECTOR_UPGRADE_TO, vec![STOP]),
+            ],
+        ),
+    );
+    snapshot.set_slot_address(&proxy_admin, &slot_hex(0), &safe);
+    snapshot.insert_code(&safe, multisig_bytecode());
+    snapshot.insert_code(&timelock, timelock_bytecode());
+    snapshot.insert_code(&implementation, erc20_dispatcher());
+
+    let chain = resolve_chain(&snapshot, &proxy);
+    assert_eq!(chain.authority, Some(Authority::MultisigControlled));
+    assert_eq!(chain.authority_controller.as_deref(), Some(safe.as_str()));
+
+    // Proxy -> ProxyAdmin -> Timelock (with Safe behind it) resolves past ProxyAdmin.
+    snapshot.set_slot_address(&proxy_admin, &slot_hex(0), &timelock);
+    let chain = resolve_chain(&snapshot, &proxy);
+    assert_eq!(chain.authority, Some(Authority::TimelockGoverned));
+    assert_eq!(
+        chain.authority_controller.as_deref(),
+        Some(timelock.as_str())
+    );
+}
+
+#[test]
+fn self_pointing_diamond_facet_cycle_is_detected_without_unbounded_recursion() {
+    let diamond = test_addr(440);
+    let facet = test_addr(441);
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&diamond, diamond_proxy_bytecode());
+    snapshot.set_diamond_facets(&diamond, &[diamond.clone(), facet.clone()]);
+    snapshot.insert_code(
+        &facet,
+        dispatcher_contract(&[selector_of("totalSupply()").as_str()]),
+    );
+    snapshot.set_slot_address(&diamond, SLOT_ZERO, &test_addr(442));
+
+    let chain = resolve_chain(&snapshot, &diamond);
+    assert_eq!(chain.root_kind, ResolvedKind::Eip2535Diamond);
+    let cycle = chain
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::ProxyCycle)
+        .expect("expected self-pointing diamond facet cycle");
+    assert_eq!(cycle.severity, Severity::Critical);
+    assert_eq!(cycle.address.as_deref(), Some(diamond.as_str()));
+    assert!(chain.hops.len() <= MAX_HOPS);
+    assert_eq!(chain.implementation, None);
+    assert!(
+        chain
+            .implementation_selectors
+            .contains(&selector_of("totalSupply()"))
+    );
+
+    let report = resolve_snapshot(&snapshot);
+    let again = resolve_snapshot(&snapshot);
+    assert_eq!(to_json(&report), to_json(&again));
+    assert_eq!(to_dot(&report), to_dot(&again));
+}
+
+#[test]
+fn unguarded_proxy_selector_clash_differs_from_admin_gated_transparent_proxy() {
+    let implementation = test_addr(450);
+    let gated_proxy = test_addr(451);
+    let unguarded_proxy = test_addr(452);
+    let admin = test_addr(453);
+
+    let mut impl_code = build_dispatcher(
+        0,
+        &[
+            (SELECTOR_UPGRADE_TO, vec![STOP]),
+            (selector_of("totalSupply()").as_str(), vec![STOP]),
+        ],
+    );
+    impl_code.extend_from_slice(&[JUMPDEST, STOP]);
+
+    let mut gated = Snapshot::default();
+    gated.insert_code(
+        &gated_proxy,
+        transparent_proxy_with_admin(&[SELECTOR_UPGRADE_TO]),
+    );
+    gated.set_slot_address(&gated_proxy, EIP1967_IMPL_SLOT, &implementation);
+    gated.set_slot_address(&gated_proxy, EIP1967_ADMIN_SLOT, &admin);
+    gated.insert_code(&implementation, impl_code.clone());
+    let chain_gated = resolve_chain(&gated, &gated_proxy);
+    assert_eq!(chain_gated.root_kind, ResolvedKind::Eip1967Transparent);
+    assert!(has_finding(
+        &chain_gated,
+        FindingKind::TransparentAdminSeparated
+    ));
+    assert!(!has_finding(&chain_gated, FindingKind::SelectorClash));
+
+    let mut unguarded = Snapshot::default();
+    unguarded.insert_code(
+        &unguarded_proxy,
+        proxy_with_clashing_selector(SELECTOR_UPGRADE_TO),
+    );
+    unguarded.set_slot_address(&unguarded_proxy, EIP1967_IMPL_SLOT, &implementation);
+    unguarded.set_slot_address(&unguarded_proxy, EIP1967_ADMIN_SLOT, &admin);
+    unguarded.insert_code(&implementation, impl_code);
+    let chain_unguarded = resolve_chain(&unguarded, &unguarded_proxy);
+    assert_eq!(chain_unguarded.root_kind, ResolvedKind::Eip1967Transparent);
+    assert!(has_finding(
+        &chain_unguarded,
+        FindingKind::TransparentAdminNotSeparated
+    ));
+    let clash = chain_unguarded
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::SelectorClash)
+        .expect("unguarded proxy selector must clash with implementation");
+    assert_eq!(clash.severity, Severity::Critical);
+    assert!(clash.detail.contains(SELECTOR_UPGRADE_TO));
+}
+
+#[test]
+fn beacon_pointing_to_eoa_is_flagged() {
+    let proxy = test_addr(460);
+    let beacon = test_addr(461);
+    let eoa = test_addr(462);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy, standard_slot_proxy(EIP1967_BEACON_SLOT));
+    snapshot.set_slot_address(&proxy, EIP1967_BEACON_SLOT, &beacon);
+    snapshot.insert_code(&beacon, beacon_bytecode());
+    snapshot.set_slot_address(&beacon, &slot_hex(0), &eoa);
+
+    let chain = resolve_chain(&snapshot, &proxy);
+    let finding = chain
+        .findings
+        .iter()
+        .find(|f| {
+            f.kind == FindingKind::EmptyOrEoaImplementation
+                && f.address.as_deref() == Some(eoa.as_str())
+        })
+        .expect("expected beacon EOA implementation finding");
+    assert_eq!(finding.severity, Severity::High);
+    assert_eq!(chain.implementation.as_deref(), Some(eoa.as_str()));
+
+    // Beacon whose implementation getter is empty/zero must also be flagged.
+    let zero_proxy = test_addr(463);
+    let zero_beacon = test_addr(464);
+    snapshot.insert_code(&zero_proxy, standard_slot_proxy(EIP1967_BEACON_SLOT));
+    snapshot.set_slot_address(&zero_proxy, EIP1967_BEACON_SLOT, &zero_beacon);
+    snapshot.insert_code(&zero_beacon, beacon_bytecode());
+
+    let chain_zero = resolve_chain(&snapshot, &zero_proxy);
+    assert!(has_finding(
+        &chain_zero,
+        FindingKind::EmptyOrEoaImplementation
+    ));
+    assert!(chain_zero.implementation.is_none());
+}
+
+#[test]
+fn beacon_cycle_reentering_proxy_is_detected() {
+    let proxy = test_addr(470);
+    let beacon = test_addr(471);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy, standard_slot_proxy(EIP1967_BEACON_SLOT));
+    snapshot.set_slot_address(&proxy, EIP1967_BEACON_SLOT, &beacon);
+    snapshot.insert_code(&beacon, beacon_bytecode());
+    snapshot.set_slot_address(&beacon, &slot_hex(0), &proxy);
+
+    let chain = resolve_chain(&snapshot, &proxy);
+    let cycle = chain
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::ProxyCycle)
+        .expect("expected beacon-to-proxy cycle finding");
+    assert_eq!(cycle.severity, Severity::Critical);
+    assert_eq!(cycle.address.as_deref(), Some(proxy.as_str()));
+    assert!(chain.hops.len() <= MAX_HOPS);
+}
+
+#[test]
+fn four_byte_hash_collision_selector_clash_is_detected() {
+    let burn_selector = selector_of("burn(uint256)");
+    let collate_selector = selector_of("collate_propagate_storage(bytes16)");
+    assert_eq!(burn_selector, "0x42966c68");
+    assert_eq!(burn_selector, collate_selector);
+
+    let proxy = test_addr(480);
+    let implementation = test_addr(481);
+    let mut snapshot = Snapshot::default();
+    snapshot.insert_code(&proxy, proxy_with_clashing_selector(&burn_selector));
+    snapshot.set_slot_address(&proxy, EIP1967_IMPL_SLOT, &implementation);
+    snapshot.insert_code(
+        &implementation,
+        dispatcher_contract(&[collate_selector.as_str()]),
+    );
+
+    let chain = resolve_chain(&snapshot, &proxy);
+    let clash = chain
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::SelectorClash)
+        .expect("expected 4-byte hash collision clash");
+    assert_eq!(clash.severity, Severity::High);
+    assert!(clash.detail.contains(&burn_selector));
+
+    // A colliding selector equal to upgradeTo(address) is a privileged critical clash.
+    let privileged_proxy = test_addr(482);
+    let privileged_implementation = test_addr(483);
+    let mut privileged = Snapshot::default();
+    privileged.insert_code(
+        &privileged_proxy,
+        proxy_with_clashing_selector(SELECTOR_UPGRADE_TO),
+    );
+    privileged.set_slot_address(
+        &privileged_proxy,
+        EIP1967_IMPL_SLOT,
+        &privileged_implementation,
+    );
+    let mut impl_code = build_dispatcher(0, &[(SELECTOR_UPGRADE_TO, vec![STOP])]);
+    impl_code.extend_from_slice(&[JUMPDEST, STOP]);
+    privileged.insert_code(&privileged_implementation, impl_code);
+
+    let chain = resolve_chain(&privileged, &privileged_proxy);
+    let clash = chain
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::SelectorClash)
+        .expect("expected upgradeTo selector collision clash");
+    assert_eq!(clash.severity, Severity::Critical);
+    assert!(clash.detail.contains(SELECTOR_UPGRADE_TO));
+}
+
+#[test]
+fn malformed_hex_and_dirty_storage_word_extraction_does_not_panic() {
+    // Dirty high 12 bytes must be masked away; the low 20 bytes are the address.
+    let mut word = [0xffu8; 32];
+    word[12..32].copy_from_slice(&parse_address_bytes(&test_addr(0x1234)));
+    assert_eq!(
+        word_to_address(&word).as_deref(),
+        Some(test_addr(0x1234).as_str())
+    );
+    // High bytes set but low 20 bytes zero means the zero address, not garbage.
+    let mut dirty_zero = [0xffu8; 32];
+    dirty_zero[12..32].fill(0);
+    assert_eq!(word_to_address(&dirty_zero), None);
+
+    // Malformed / truncated hex inputs must degrade to zero rather than panic.
+    assert_eq!(parse_address_bytes("0x1234"), [0u8; 20]);
+    assert_eq!(parse_address_bytes("not-hex"), [0u8; 20]);
+    assert_eq!(address_to_word("zz"), [0u8; 32]);
+    assert_eq!(normalize_slot("0x1").len(), 66);
+    assert_eq!(selector_bytes("0x12"), [0u8; 4]);
+    assert_eq!(push32_slot("malformed").len(), 33);
+
+    let mut snapshot = Snapshot::default();
+    snapshot.set_slot_address("0x1234", "0x1", "bad-address");
+    assert_eq!(snapshot.word("0x1234", "0x1"), Some([0u8; 32]));
 }
