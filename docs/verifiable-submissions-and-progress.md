@@ -103,6 +103,7 @@ Submitted only for `codehash`es not already verified on Sourcify (or when upgrad
   "sources": {
     "Contract.sol": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.26;\n..."
   },
+  "contract_name": "Contract",
   "immutable_ranges": [
     { "offset": 42, "len": 32, "label": "WETH" }
   ],
@@ -112,9 +113,12 @@ Submitted only for `codehash`es not already verified on Sourcify (or when upgrad
 }
 ```
 
-**License & deduplication rules:**
-- Every decompiled submission MUST carry an explicit permissive SPDX license (`CC0-1.0`, `MIT`, `Apache-2.0`, `MIT OR Apache-2.0`, `BSD-3-Clause`, `Unlicense`).
-- If `codehash` already has a Sourcify reference (`Tier S`) or an equal-or-higher verified submission tier, the promoter rejects the duplicate submission instead of storing redundant blobs.
+**License, compilation & promoter hardening rules:**
+- Every decompiled submission MUST carry an explicit permissive SPDX license (`CC0-1.0`, `MIT`, `Apache-2.0`, `MIT OR Apache-2.0`, `Apache-2.0 OR MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Unlicense`).
+- When `--solc <BIN>` is supplied to `verify-submission` or `dataset promote`, `compiled_runtime_hex` may be omitted: `evm-atlas` builds a deterministic Solidity Standard JSON Input from `sources` (rejecting path traversal, NUL bytes, compiler errors, and unlinked library placeholders) and automatically extracts `evm.deployedBytecode.immutableReferences` when `immutable_ranges` is empty.
+- Before writing any new object to `segments/submissions/`, the promoter checks existing `segments/sourcify-refs/` and `segments/submissions/` and skips bundles whose `codehash` is already verified on Sourcify (`Tier S`) or already covered at an equal-or-higher tier (`bundles_skipped_duplicate`), preventing redundant bucket writes.
+- Corrupted or schema-invalid staged segments under `staging/` are isolated and recorded in `rejected_details` (`segments_rejected`) without aborting promotion of other valid staged files.
+- Published `index/manifest.json` entries always normalize `path` to portable bucket-relative keys (`segments/<kind>/<sha256>.ndjson.zst`), never leaking local runner filesystem paths.
 
 ---
 

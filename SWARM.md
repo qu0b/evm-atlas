@@ -2,6 +2,7 @@
 
 Agents and humans read this before starting any task here. Rulings, plans, and architecture
 decisions live in this file or files it links ([`ARCHITECTURE.md`](ARCHITECTURE.md),
+[`docs/verifiable-submissions-and-progress.md`](docs/verifiable-submissions-and-progress.md),
 [`LEAD.md`](LEAD.md), [`LESSONS.md`](LESSONS.md), [`crates/evm-re/PASSES.md`](crates/evm-re/PASSES.md)),
 never only in issue comments.
 
@@ -60,8 +61,12 @@ agents question any other command.
   private machine or environment (hostnames, local paths, local usernames, internal thread IDs or
   links, private repository names) out of issues, comments, PRs, and commits. Describe work by
   repository, branch, and SHA.
-- Verified contract **source code** never enters git or published datasets; in-git bytecode follows
-  the licensing policy in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+- Verified contract **source code** never enters git or published datasets; upstream verified
+  contracts are tracked by lightweight Sourcify reference records only (`segments/sourcify-refs/`),
+  and newly decompiled source submissions (`staging/` -> `segments/submissions/`) must carry an
+  explicit permissive SPDX license and pass deterministic verification (`evm-atlas verify-submission`)
+  as specified in [`docs/verifiable-submissions-and-progress.md`](docs/verifiable-submissions-and-progress.md).
+  In-git bytecode follows the licensing policy in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 - If reverse-engineering uncovers an active, exploitable vulnerability in a deployed contract, do
   not publish exploit details in public issues, PRs, commits, or `lessons/`; coordinate disclosure
   privately with @qu0b first.
