@@ -176,6 +176,10 @@ fn gas_sum_saturating(insns: &[Instruction]) -> u64 {
     })
 }
 
+fn max_iters_for_gas_limit(base_gas: u64, iter_gas: u64) -> u64 {
+    GAS_BLOCK_LIMIT.saturating_sub(base_gas) / iter_gas.max(1)
+}
+
 // ---------------------------------------------------------------------------
 // Dominators, natural loops, nesting, irreducible SCCs
 // ---------------------------------------------------------------------------
@@ -708,41 +712,169 @@ fn leads_to_revert(cfg: &ControlFlowGraph, pc: usize, fuel: usize) -> bool {
     leads_to_revert(cfg, block.edges[0].target_pc, fuel - 1)
 }
 
-fn cap_in_block(cfg: &ControlFlowGraph, insns: &[Instruction], pc: usize) -> Option<u64> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DynSource {
+    Calldata,
+    Storage(u64),
+    UnknownStorage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Lt,
+    Gt,
+    Slt,
+    Sgt,
+    Eq,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SymVal {
+    Const(u64),
+    Dyn(DynSource),
+    Cmp {
+        op: CmpOp,
+        lhs: Box<SymVal>,
+        rhs: Box<SymVal>,
+    },
+    Other,
+}
+
+fn stack_pop(stack: &mut Vec<SymVal>) -> SymVal {
+    stack.pop().unwrap_or(SymVal::Other)
+}
+
+/// Lightweight symbolic stack evaluator for a single guard block.
+/// Returns the symbolic condition consumed by the block's terminating JUMPI.
+fn eval_guard_condition(slice: &[Instruction]) -> Option<SymVal> {
+    let mut stack: Vec<SymVal> = Vec::new();
+    let mut jumpi_cond = None;
+    for insn in slice {
+        let byte = insn.opcode.byte;
+        match byte {
+            0x5f => stack.push(SymVal::Const(0)),
+            0x60..=0x7f => {
+                let value = insn.imm_as_u64().map_or(SymVal::Other, SymVal::Const);
+                stack.push(value);
+            }
+            0x80..=0x8f => {
+                let depth = usize::from(byte - 0x7f);
+                let value = stack
+                    .len()
+                    .checked_sub(depth)
+                    .map(|idx| stack[idx].clone())
+                    .unwrap_or(SymVal::Other);
+                stack.push(value);
+            }
+            0x90..=0x9f => {
+                let depth = usize::from(byte - 0x8f);
+                if stack.len() > depth {
+                    let top = stack.len() - 1;
+                    let other = top - depth;
+                    stack.swap(top, other);
+                } else {
+                    stack.clear();
+                }
+            }
+            0x54 => {
+                let slot = stack_pop(&mut stack);
+                let source = match slot {
+                    SymVal::Const(slot) => DynSource::Storage(slot),
+                    _ => DynSource::UnknownStorage,
+                };
+                stack.push(SymVal::Dyn(source));
+            }
+            0x36 => stack.push(SymVal::Dyn(DynSource::Calldata)),
+            0x35 => {
+                stack_pop(&mut stack);
+                stack.push(SymVal::Dyn(DynSource::Calldata));
+            }
+            0x10..=0x14 => {
+                let lhs = stack_pop(&mut stack);
+                let rhs = stack_pop(&mut stack);
+                let op = match byte {
+                    0x10 => CmpOp::Lt,
+                    0x11 => CmpOp::Gt,
+                    0x12 => CmpOp::Slt,
+                    0x13 => CmpOp::Sgt,
+                    _ => CmpOp::Eq,
+                };
+                stack.push(SymVal::Cmp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                });
+            }
+            0x15 => {
+                stack_pop(&mut stack);
+                stack.push(SymVal::Other);
+            }
+            0x57 => {
+                stack_pop(&mut stack);
+                jumpi_cond = Some(stack_pop(&mut stack));
+            }
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    stack_pop(&mut stack);
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(SymVal::Other);
+                }
+            }
+        }
+    }
+    jumpi_cond
+}
+
+fn bound_source(bound: &LoopBound) -> Option<DynSource> {
+    match bound {
+        LoopBound::StorageLength { slot } => Some(DynSource::Storage(*slot)),
+        LoopBound::CalldataLength => Some(DynSource::Calldata),
+        _ => None,
+    }
+}
+
+/// Only an unsigned `len > cap` revert (or its equivalent `cap < len` operand order) bounds
+/// the loop length by `cap`. Inverted guards (`len < cap -> revert`), signed comparisons, and
+/// comparisons against a different dynamic source must never become `CappedDynamic`.
+fn cap_from_revert_condition(cond: &SymVal, expected: &DynSource) -> Option<u64> {
+    let SymVal::Cmp { op, lhs, rhs } = cond else {
+        return None;
+    };
+    match op {
+        CmpOp::Gt => match (lhs.as_ref(), rhs.as_ref()) {
+            (SymVal::Dyn(source), SymVal::Const(cap)) if source == expected => Some(*cap),
+            _ => None,
+        },
+        CmpOp::Lt => match (lhs.as_ref(), rhs.as_ref()) {
+            (SymVal::Const(cap), SymVal::Dyn(source)) if source == expected => Some(*cap),
+            _ => None,
+        },
+        CmpOp::Slt | CmpOp::Sgt | CmpOp::Eq => None,
+    }
+}
+
+fn cap_in_block(
+    cfg: &ControlFlowGraph,
+    insns: &[Instruction],
+    pc: usize,
+    expected: &DynSource,
+) -> Option<u64> {
     let slice = block_slice(insns, cfg, pc);
-    let has_dynamic_source = slice
-        .iter()
-        .any(|insn| matches!(insn.opcode.byte, 0x35 | 0x36 | 0x54));
-    if !has_dynamic_source {
+    let cond = eval_guard_condition(slice)?;
+    let block = cfg.blocks.get(&pc)?;
+    let leads = |kind: EdgeKind| {
+        block
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == kind)
+            .any(|edge| leads_to_revert(cfg, edge.target_pc, 4))
+    };
+    // A cap guard reverts on the comparison being true and continues on false.
+    if !leads(EdgeKind::ConditionalJumpTrue) || leads(EdgeKind::ConditionalJumpFalse) {
         return None;
     }
-    for idx in 0..slice.len() {
-        let byte = slice[idx].opcode.byte;
-        if byte != 0x11 && byte != 0x13 {
-            continue;
-        }
-        let Some((_, cap)) = nearest_push_before(slice, idx, &BTreeSet::new()) else {
-            continue;
-        };
-        let has_jumpi_after = (idx + 1..slice.len()).any(|i| slice[i].opcode.byte == 0x57);
-        if !has_jumpi_after {
-            continue;
-        }
-        let revert_edge = cfg.blocks.get(&pc).is_some_and(|block| {
-            block
-                .edges
-                .iter()
-                .filter(|edge| edge.kind != EdgeKind::Fallthrough)
-                .any(|edge| leads_to_revert(cfg, edge.target_pc, 4))
-        });
-        let pushes_cap_again = slice[idx + 1..]
-            .iter()
-            .any(|insn| insn.opcode.is_push() && insn.imm_as_u64() == Some(cap));
-        if revert_edge || pushes_cap_again {
-            return Some(cap);
-        }
-    }
-    None
+    cap_from_revert_condition(&cond, expected)
 }
 
 fn detect_cap_guard(
@@ -751,7 +883,9 @@ fn detect_cap_guard(
     header_pc: usize,
     body: &BTreeSet<usize>,
     idom: &BTreeMap<usize, Option<usize>>,
+    bound: &LoopBound,
 ) -> Option<u64> {
+    let expected = bound_source(bound)?;
     let mut visited = BTreeSet::new();
     let mut cursor = Some(header_pc);
     while let Some(pc) = cursor {
@@ -759,7 +893,7 @@ fn detect_cap_guard(
             break;
         }
         if !body.contains(&pc)
-            && let Some(cap) = cap_in_block(cfg, insns, pc)
+            && let Some(cap) = cap_in_block(cfg, insns, pc, &expected)
         {
             return Some(cap);
         }
@@ -859,6 +993,17 @@ pub fn analyze_loops(raw_bytecode: &[u8]) -> LoopAnalysisReport {
     }
     raw_loops.sort_by_key(|l| l.header_pc);
 
+    // Precompute per-block gas once; summing all reachable blocks per loop is quadratic on
+    // contracts with many sequential loops.
+    let block_gas: BTreeMap<usize, u64> = reachable
+        .iter()
+        .map(|&pc| (pc, gas_sum_saturating(block_slice(&insns, &cfg, pc))))
+        .collect();
+    let total_gas = block_gas
+        .values()
+        .fold(0u64, |acc, &gas| acc.saturating_add(gas));
+    let gas_saturated = total_gas == u64::MAX;
+
     // Nesting depth and immediate parent by strict body containment.
     let mut depths = vec![1usize; raw_loops.len()];
     let mut parents: Vec<Option<usize>> = vec![None; raw_loops.len()];
@@ -886,29 +1031,50 @@ pub fn analyze_loops(raw_bytecode: &[u8]) -> LoopAnalysisReport {
     let mut loops = Vec::with_capacity(raw_loops.len());
     for (i, raw) in raw_loops.iter().enumerate() {
         let header_slice = block_slice(&insns, &cfg, raw.header_pc);
-        let (condition, cmp_idx) = find_condition(header_slice);
+        let (mut condition, mut cmp_idx) = find_condition(header_slice);
+        let mut condition_slice = header_slice;
+        // Bottom-tested do-while loops keep their comparison in a latch block.
+        if condition == LoopConditionKind::Unknown {
+            for &tail in &raw.tails {
+                if tail == raw.header_pc {
+                    continue;
+                }
+                let tail_slice = block_slice(&insns, &cfg, tail);
+                let (tail_condition, tail_cmp_idx) = find_condition(tail_slice);
+                if tail_condition != LoopConditionKind::Unknown {
+                    condition = tail_condition;
+                    cmp_idx = tail_cmp_idx;
+                    condition_slice = tail_slice;
+                    break;
+                }
+            }
+        }
         let stride = find_stride(&insns, &cfg, &raw.body, &raw.tails);
         let init_constant = find_init_constant(&insns, &cfg, raw.header_pc, &raw.body, &pred);
-        let mut bound = classify_bound(header_slice, condition, cmp_idx, stride, init_constant);
+        let mut bound = classify_bound(condition_slice, condition, cmp_idx, stride, init_constant);
         if bound.is_uncapped_dynamic()
-            && let Some(cap) = detect_cap_guard(&cfg, &insns, raw.header_pc, &raw.body, &idom)
+            && let Some(cap) =
+                detect_cap_guard(&cfg, &insns, raw.header_pc, &raw.body, &idom, &bound)
         {
             bound = LoopBound::CappedDynamic { cap };
         }
         let bound_class = bound.class();
 
-        let mut base_gas = 0u64;
-        let mut iter_gas = 0u64;
-        for &pc in &reachable {
-            let slice = block_slice(&insns, &cfg, pc);
-            let block_gas = gas_sum_saturating(slice);
-            if raw.body.contains(&pc) {
-                iter_gas = iter_gas.saturating_add(block_gas);
-            } else {
-                base_gas = base_gas.saturating_add(block_gas);
+        let iter_gas = raw.body.iter().fold(0u64, |acc, &pc| {
+            acc.saturating_add(block_gas.get(&pc).copied().unwrap_or(0))
+        });
+        let base_gas = if gas_saturated {
+            let mut sum = 0u64;
+            for &pc in &reachable {
+                if !raw.body.contains(&pc) {
+                    sum = sum.saturating_add(block_gas.get(&pc).copied().unwrap_or(0));
+                }
             }
-        }
-        let max_iters_at_30m = GAS_BLOCK_LIMIT.saturating_sub(base_gas) / iter_gas.max(1);
+            sum
+        } else {
+            total_gas.saturating_sub(iter_gas)
+        };
+        let max_iters_at_30m = max_iters_for_gas_limit(base_gas, iter_gas);
         let gas = LoopGasModel {
             base_gas,
             iter_gas,
@@ -942,8 +1108,10 @@ pub fn analyze_loops(raw_bytecode: &[u8]) -> LoopAnalysisReport {
             for &block_pc in &info.body_blocks {
                 let slice = block_slice(&insns, &cfg, block_pc);
                 if slice.iter().any(|insn| {
-                    matches!(insn.opcode.byte, 0x55 | 0xf1 | 0xf2 | 0xf4 | 0xfa)
-                        || (0xa0..=0xa4).contains(&insn.opcode.byte)
+                    matches!(
+                        insn.opcode.byte,
+                        0x55 | 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa
+                    ) || (0xa0..=0xa4).contains(&insn.opcode.byte)
                 }) {
                     risky = true;
                     break;
@@ -1318,6 +1486,520 @@ fn build_irreducible_two_entry_loop() -> Vec<u8> {
 
 fn build_reducible_loop_with_exit() -> Vec<u8> {
     build_forward_static(4)
+}
+
+fn build_multi_continue_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0); // i = 0
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(8);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    // Branching continue: two distinct latches both jump back to `header`.
+    a.op(0x36);
+    a.push_label("cont_a");
+    a.op(0x57);
+    a.mark("cont_b");
+    a.op(0x5b);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("cont_a");
+    a.op(0x5b);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.finish()
+}
+
+fn build_three_level_nested_loops() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0); // i = 0
+    a.mark("outer_header");
+    a.op(0x5b);
+    a.push_u64(3);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("outer_exit");
+    a.op(0x57);
+    a.push_u64(0); // j = 0
+    a.mark("middle_header");
+    a.op(0x5b);
+    a.push_u64(4);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("middle_exit");
+    a.op(0x57);
+    a.push_u64(0); // k = 0
+    a.mark("inner_header");
+    a.op(0x5b);
+    a.push_u64(5);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("inner_exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("inner_header");
+    a.op(0x56);
+    a.mark("inner_exit");
+    a.op(0x5b);
+    a.op(0x50);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("middle_header");
+    a.op(0x56);
+    a.mark("middle_exit");
+    a.op(0x5b);
+    a.op(0x50);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("outer_header");
+    a.op(0x56);
+    a.mark("outer_exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.finish()
+}
+
+fn build_do_while_lt10() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0); // i = 0
+    a.mark("header");
+    a.op(0x5b);
+    // Split the latch into its own block so the comparison lives only at the tail.
+    a.mark("tail");
+    a.op(0x5b);
+    a.push_u64(1);
+    a.op(0x01); // i += 1
+    a.op(0x80); // DUP1 (i)
+    a.push_u64(10);
+    a.op(0x90); // SWAP1 -> [.., 10, i]
+    a.op(0x10); // LT: i < 10
+    a.push_label("header");
+    a.op(0x57);
+    a.op(0x00);
+    a.finish()
+}
+
+fn build_inverted_lt_cap_storage_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Guard: len < 50 -> REVERT (requires len >= 50; unbounded above).
+    a.push_u64(0);
+    a.op(0x54);
+    a.push_u64(50);
+    a.op(0x81);
+    a.op(0x10);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.op(0x80);
+    a.push_u64(1);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_inverted_gt_cap_storage_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Guard: 50 > len -> REVERT, i.e. len < 50 -> REVERT (inverted, unbounded above).
+    a.push_u64(0);
+    a.op(0x54);
+    a.push_u64(50);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.op(0x80);
+    a.push_u64(1);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_storage_loop_with_post_loop_cap_guard() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.op(0x80);
+    a.push_u64(1);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    // Cap guard only reachable AFTER the loop; it does not dominate the header.
+    a.push_u64(0);
+    a.op(0x54);
+    a.push_u64(50);
+    a.op(0x81);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_wrong_slot_cap_storage_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Guard caps SLOAD(1), but the loop iterates over SLOAD(0).
+    a.push_u64(1);
+    a.op(0x54);
+    a.push_u64(50);
+    a.op(0x81);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.op(0x80);
+    a.push_u64(1);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_dispatcher_reversed_gt_guard_calldata_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Dispatcher guard: 4 > CALLDATASIZE -> REVERT (i.e. calldatasize < 4).
+    a.op(0x36);
+    a.push_u64(4);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    // Selector EQ guard block.
+    a.push_u64(0);
+    a.op(0x35);
+    a.push_u64(0x1234_5678);
+    a.op(0x14);
+    a.push_label("init");
+    a.op(0x57);
+    a.mark("init");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.op(0x36);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_dispatcher_lt_guard_calldata_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Dispatcher guard: CALLDATASIZE < 4 -> REVERT.
+    a.op(0x36);
+    a.push_u64(4);
+    a.op(0x81);
+    a.op(0x10);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.op(0x36);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_calldata_cap_guard_storage_loop() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Guard caps CALLDATASIZE, not the SLOAD(0) driving the loop.
+    a.op(0x36);
+    a.push_u64(50);
+    a.op(0x81);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.op(0x80);
+    a.push_u64(1);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_nested_calldata_outer_storage_inner() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0);
+    a.mark("outer_header");
+    a.op(0x5b);
+    a.op(0x36);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("outer_exit");
+    a.op(0x57);
+    a.push_u64(0);
+    a.mark("inner_header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("inner_exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("inner_header");
+    a.op(0x56);
+    a.mark("inner_exit");
+    a.op(0x5b);
+    a.op(0x50);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("outer_header");
+    a.op(0x56);
+    a.mark("outer_exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.finish()
+}
+
+fn build_nested_calldata_outer_capped_storage_inner() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.push_u64(0);
+    a.mark("outer_header");
+    a.op(0x5b);
+    a.op(0x36);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("outer_exit");
+    a.op(0x57);
+    // Dominating guard: SLOAD(0) > 10 -> REVERT.
+    a.push_u64(0);
+    a.op(0x54);
+    a.push_u64(10);
+    a.op(0x81);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("inner_header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("inner_exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("inner_header");
+    a.op(0x56);
+    a.mark("inner_exit");
+    a.op(0x5b);
+    a.op(0x50);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("outer_header");
+    a.op(0x56);
+    a.mark("outer_exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
+}
+
+fn build_nested_capped_calldata_outer_storage_inner() -> Vec<u8> {
+    let mut a = Asm::new();
+    // Dominating guard: CALLDATASIZE > 10 -> REVERT (caps both calldata and outer loop).
+    a.op(0x36);
+    a.push_u64(10);
+    a.op(0x81);
+    a.op(0x11);
+    a.push_label("revert");
+    a.op(0x57);
+    a.op(0x50);
+    a.push_u64(0);
+    a.mark("outer_header");
+    a.op(0x5b);
+    a.op(0x36);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("outer_exit");
+    a.op(0x57);
+    a.push_u64(0);
+    a.mark("inner_header");
+    a.op(0x5b);
+    a.push_u64(0);
+    a.op(0x54);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("inner_exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("inner_header");
+    a.op(0x56);
+    a.mark("inner_exit");
+    a.op(0x5b);
+    a.op(0x50);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("outer_header");
+    a.op(0x56);
+    a.mark("outer_exit");
+    a.op(0x5b);
+    a.op(0x00);
+    a.mark("revert");
+    a.op(0x5b);
+    a.op(0x5f);
+    a.op(0x5f);
+    a.op(0xfd);
+    a.finish()
 }
 
 fn cbor_metadata() -> Vec<u8> {
@@ -1903,4 +2585,376 @@ fn push0_gas_is_two_and_push_immediate_is_three() {
     // Header includes JUMPDEST 1 + PUSH0 2 + POP 3 + PUSH 3 + DUP 3 + LT 3 + ISZERO 3
     // + PUSH 3 + JUMPI 10 = 31; latch = PUSH 3 + ADD 3 + PUSH 3 + JUMP 8 = 17 => 48.
     assert_eq!(report.loops[0].gas.iter_gas, 48);
+}
+
+#[test]
+fn multi_backedge_continue_loop_is_one_depth_one_loop() {
+    let report = analyze_loops(&build_multi_continue_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.nesting_depth, 1);
+    assert_eq!(lp.parent_header_pc, None);
+    assert_eq!(lp.backedge_tails.len(), 2);
+    for tail in &lp.backedge_tails {
+        assert!(lp.body_blocks.contains(tail));
+    }
+    assert_eq!(lp.bound, LoopBound::StaticConstant(8));
+    assert_eq!(lp.stride, Some(1));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn three_level_nested_loop_reports_depths_one_two_three() {
+    let report = analyze_loops(&build_three_level_nested_loops());
+    assert_eq!(report.loops.len(), 3);
+    let by_bound = |trip: u64| {
+        report
+            .loops
+            .iter()
+            .find(|l| l.bound == LoopBound::StaticConstant(trip))
+            .expect("loop bound")
+    };
+    let outer = by_bound(3);
+    let middle = by_bound(4);
+    let inner = by_bound(5);
+    assert_eq!(outer.nesting_depth, 1);
+    assert_eq!(middle.nesting_depth, 2);
+    assert_eq!(inner.nesting_depth, 3);
+    assert_eq!(outer.parent_header_pc, None);
+    assert_eq!(middle.parent_header_pc, Some(outer.header_pc));
+    assert_eq!(inner.parent_header_pc, Some(middle.header_pc));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn bottom_tested_do_while_recovers_stride_and_static_bound() {
+    let report = analyze_loops(&build_do_while_lt10());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_ne!(lp.backedge_tails[0], lp.header_pc);
+    assert_eq!(lp.condition, LoopConditionKind::Lt);
+    assert_eq!(lp.stride, Some(1));
+    assert_eq!(lp.init_constant, Some(0));
+    assert_eq!(lp.bound, LoopBound::StaticConstant(10));
+    assert_eq!(lp.bound_class, BoundClass::Bounded);
+    assert_eq!(lp.nesting_depth, 1);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn inverted_lt_cap_guard_still_flags_unbounded_storage_loop() {
+    let report = analyze_loops(&build_inverted_lt_cap_storage_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert_eq!(lp.bound_class, BoundClass::StorageUnbounded);
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn inverted_reversed_gt_cap_guard_still_flags_unbounded_storage_loop() {
+    let report = analyze_loops(&build_inverted_gt_cap_storage_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn post_loop_non_dominating_cap_guard_does_not_cap_loop() {
+    let report = analyze_loops(&build_storage_loop_with_post_loop_cap_guard());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn wrong_slot_cap_guard_does_not_cap_storage_loop() {
+    let report = analyze_loops(&build_wrong_slot_cap_storage_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn calldata_cap_guard_does_not_cap_storage_loop() {
+    let report = analyze_loops(&build_calldata_cap_guard_storage_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+    }));
+}
+
+#[test]
+fn dispatcher_reversed_gt_guard_and_selector_eq_never_cap_calldata_loop() {
+    let report = analyze_loops(&build_dispatcher_reversed_gt_guard_calldata_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::CalldataLength);
+    assert_eq!(lp.bound_class, BoundClass::CalldataBounded);
+    assert!(!matches!(lp.bound, LoopBound::CappedDynamic { .. }));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn dispatcher_lt_guard_never_caps_calldata_loop() {
+    let report = analyze_loops(&build_dispatcher_lt_guard_calldata_loop());
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::CalldataLength);
+    assert!(!matches!(lp.bound, LoopBound::CappedDynamic { .. }));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn base_gas_above_30m_saturates_max_iters_to_zero() {
+    let mut a = Asm::new();
+    for _ in 0..12_000 {
+        a.op(0x55); // SSTORE in straight-line entry: 12_000 * 2_900 > 30M gas
+    }
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(2);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    let report = analyze_loops(&a.finish());
+    assert_eq!(report.loops.len(), 1);
+    let gas = &report.loops[0].gas;
+    assert!(gas.base_gas > 30_000_000);
+    assert_eq!(gas.max_iters_at_30m, 0);
+    assert_eq!(report.loops[0].bound, LoopBound::StaticConstant(2));
+}
+
+#[test]
+fn max_iters_helper_handles_zero_iter_gas_and_over_limit_base() {
+    assert_eq!(max_iters_for_gas_limit(30_000_001, 10), 0);
+    assert_eq!(max_iters_for_gas_limit(u64::MAX, 10), 0);
+    assert_eq!(max_iters_for_gas_limit(100, 0), 29_999_900);
+    assert_eq!(max_iters_for_gas_limit(0, 0), 30_000_000);
+}
+
+#[test]
+fn read_only_storage_scan_is_clean() {
+    let report = analyze_loops(&build_storage_loop(&[]));
+    assert_eq!(report.loops.len(), 1);
+    let lp = &report.loops[0];
+    assert_eq!(lp.bound, LoopBound::StorageLength { slot: 0 });
+    assert_eq!(lp.bound_class, BoundClass::StorageUnbounded);
+    assert!(lp.gas.iter_gas > 0);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn static_constant_sstore_loop_is_clean() {
+    let mut a = Asm::new();
+    a.push_u64(0);
+    a.mark("header");
+    a.op(0x5b);
+    a.push_u64(8);
+    a.op(0x81);
+    a.op(0x10);
+    a.op(0x15);
+    a.push_label("exit");
+    a.op(0x57);
+    a.push_u64(1);
+    a.push_u64(2);
+    a.op(0x55);
+    a.push_u64(1);
+    a.op(0x01);
+    a.push_label("header");
+    a.op(0x56);
+    a.mark("exit");
+    a.op(0x5b);
+    a.op(0x00);
+    let report = analyze_loops(&a.finish());
+    assert_eq!(report.loops.len(), 1);
+    assert_eq!(report.loops[0].bound, LoopBound::StaticConstant(8));
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn storage_loop_create_and_create2_sinks_flag_high() {
+    for extra in [[0xf0u8], [0xf5u8]] {
+        let report = analyze_loops(&build_storage_loop(&extra));
+        assert_eq!(report.loops.len(), 1);
+        assert_eq!(report.loops[0].bound, LoopBound::StorageLength { slot: 0 });
+        assert!(report.findings.iter().any(|f| {
+            f.kind == FindingKind::UnboundedStorageArrayLoop && f.severity == Severity::High
+        }));
+    }
+}
+
+#[test]
+fn nested_calldata_outer_storage_inner_flags_critical_quadratic() {
+    let report = analyze_loops(&build_nested_calldata_outer_storage_inner());
+    assert_eq!(report.loops.len(), 2);
+    let outer = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 1)
+        .expect("outer loop");
+    let inner = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 2)
+        .expect("inner loop");
+    assert_eq!(outer.bound, LoopBound::CalldataLength);
+    assert_eq!(inner.bound, LoopBound::StorageLength { slot: 0 });
+    assert_eq!(inner.parent_header_pc, Some(outer.header_pc));
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::NestedUnboundedLoopQuadraticGas && f.severity == Severity::Critical
+    }));
+}
+
+#[test]
+fn nested_calldata_outer_capped_storage_inner_is_not_quadratic() {
+    let report = analyze_loops(&build_nested_calldata_outer_capped_storage_inner());
+    assert_eq!(report.loops.len(), 2);
+    let outer = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 1)
+        .expect("outer loop");
+    let inner = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 2)
+        .expect("inner loop");
+    assert_eq!(outer.bound, LoopBound::CalldataLength);
+    assert_eq!(inner.bound, LoopBound::CappedDynamic { cap: 10 });
+    assert_eq!(inner.bound_class, BoundClass::Bounded);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::NestedUnboundedLoopQuadraticGas)
+    );
+}
+
+#[test]
+fn nested_capped_calldata_outer_uncapped_storage_inner_is_not_quadratic() {
+    let report = analyze_loops(&build_nested_capped_calldata_outer_storage_inner());
+    assert_eq!(report.loops.len(), 2);
+    let outer = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 1)
+        .expect("outer loop");
+    let inner = report
+        .loops
+        .iter()
+        .find(|l| l.nesting_depth == 2)
+        .expect("inner loop");
+    assert_eq!(outer.bound, LoopBound::CappedDynamic { cap: 10 });
+    assert_eq!(inner.bound, LoopBound::StorageLength { slot: 0 });
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::NestedUnboundedLoopQuadraticGas)
+    );
+}
+
+#[test]
+fn irreducible_loop_is_not_also_classified_as_natural_loop() {
+    let report = analyze_loops(&build_irreducible_two_entry_loop());
+    assert_eq!(report.loops.len(), 0);
+    assert_eq!(report.irreducible_cycles.len(), 1);
+    assert_eq!(report.irreducible_cycles[0].entry_blocks.len(), 2);
+    assert!(report.findings.iter().any(|f| {
+        f.kind == FindingKind::IrreducibleControlFlowLoop && f.severity == Severity::Medium
+    }));
+}
+
+#[test]
+fn unreachable_data_section_never_creates_phantom_loops() {
+    let base_code = build_forward_static(8);
+    let baseline = analyze_loops(&base_code);
+    let start = base_code.len();
+    assert!(start < 256, "payload target must fit PUSH1");
+    let mut code = base_code.clone();
+    // Unreachable self-loop payload after STOP: JUMPDEST; PUSH0; SLOAD; PUSH0; SSTORE;
+    // CALLDATASIZE; PUSH1 start; JUMPI; STOP.
+    code.extend_from_slice(&[
+        0x5b,
+        0x60,
+        0x00,
+        0x54,
+        0x60,
+        0x00,
+        0x55,
+        0x36,
+        0x60,
+        start as u8,
+        0x57,
+        0x00,
+    ]);
+    let report = analyze_loops(&code);
+    assert_eq!(report.executable_len, code.len());
+    assert!(report.executable_len > baseline.executable_len);
+    assert!(report.block_count > baseline.block_count);
+    assert_eq!(report.reachable_block_count, baseline.reachable_block_count);
+    assert_eq!(report.loops, baseline.loops);
+    assert!(report.irreducible_cycles.is_empty());
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn adversarial_24kib_many_loop_contract_finishes_under_one_second() {
+    let mut a = Asm::new();
+    let loop_count = 1_200usize;
+    for k in 0..loop_count {
+        let header = format!("h{k}");
+        let exit = format!("e{k}");
+        a.push_u64(0);
+        a.mark(&header);
+        a.op(0x5b);
+        a.push_u64(4);
+        a.op(0x81);
+        a.op(0x10);
+        a.op(0x15);
+        a.push_label(&exit);
+        a.op(0x57);
+        a.push_u64(1);
+        a.op(0x01);
+        a.push_label(&header);
+        a.op(0x56);
+        a.mark(&exit);
+        a.op(0x5b);
+        a.op(0x50);
+    }
+    a.op(0x00);
+    let code = a.finish();
+    assert!(code.len() >= 24 * 1024);
+    let start = Instant::now();
+    let report = analyze_loops(&code);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+    assert!(report.reachable_block_count >= 200);
+    assert_eq!(report.loops.len(), loop_count);
+    assert!(report.loops.iter().all(|l| l.nesting_depth == 1));
+    assert!(report.findings.is_empty());
 }
