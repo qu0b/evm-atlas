@@ -1,0 +1,120 @@
+{
+  "name": "ViaIrERC1155",
+  "bytecode": "0x366004106100c6575f3560e01c8063f242432a1415610052575b34156100c65760006000556000600060007fdffe0bc22a4f4264297902141864f38c2320a82ce4ae058fcf3d67e21420b4bb60006000a4005b80634e1273f4141561006b575b34156100c65760005450005b80630e89341c1415610084575b34156100c65760005450005b806302fe530514156100c6575b34156100c657600060005560007f6bb7ff708619ba0610cba295a58592e0451dee2622938c8755667688daf3529b60006000a2005b5f5ffd",
+  "abi": [
+    {
+      "type": "function",
+      "name": "safeTransferFrom",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address"
+        },
+        {
+          "name": "",
+          "type": "address"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        },
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "balanceOfBatch",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address[]"
+        },
+        {
+          "name": "",
+          "type": "uint256[]"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "uri",
+      "inputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "setURI",
+      "inputs": [
+        {
+          "name": "",
+          "type": "string"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "event",
+      "name": "TransferSingle",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        },
+        {
+          "name": "",
+          "type": "bytes"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "URI",
+      "inputs": [
+        {
+          "name": "",
+          "type": "string"
+        },
+        {
+          "name": "",
+          "type": "uint256",
+          "indexed": true
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}

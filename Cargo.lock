@@ -281,6 +281,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "evm-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "evm-re",
+ "hex",
+ "serde",
+ "serde_json",
+ "tiny-keccak",
+ "toml",
+]
+
+[[package]]
 name = "evm-re"
 version = "0.1.0"
 dependencies = [

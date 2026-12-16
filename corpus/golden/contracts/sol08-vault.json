@@ -1,0 +1,71 @@
+{
+  "name": "SyntheticVault",
+  "bytecode": "0x3660041061003a5760003560e01c8063d0e30db0146100405780632e1a7d4d1461006f57806301e1d114146100a457806338d52e0f146100b0575b60006000fd5b600060005560007fe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c60006000a2005b341561003a57600060005560007f884edad9ce6fa2440d8a54cc123490eb96d2768479d49ff9c7366125a942436460006000a2005b341561003a5760005450005b341561003a576000545000",
+  "abi": [
+    {
+      "type": "function",
+      "name": "deposit",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "payable"
+    },
+    {
+      "type": "function",
+      "name": "withdraw",
+      "inputs": [
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "totalAssets",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "asset",
+      "inputs": [],
+      "outputs": [],
+      "stateMutability": "view"
+    },
+    {
+      "type": "event",
+      "name": "Deposit",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "Withdraw",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "indexed": true
+        },
+        {
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "anonymous": false
+    }
+  ]
+}
