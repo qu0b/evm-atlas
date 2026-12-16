@@ -150,6 +150,25 @@ fn all_ones_mask_bits(word: &[u8; 32]) -> Option<u16> {
         .find(|&bits| max_word_for_bits(bits).as_ref() == Some(word))
 }
 
+/// Match a two's-complement signed max/min constant for `bits`-wide integers.
+/// Returns `(bits, is_min)`.
+fn signed_clamp_bits(word: &[u8; 32]) -> Option<(u16, bool)> {
+    for bits in (8..=256).step_by(8) {
+        let max = max_word_for_bits(bits - 1)?;
+        if max == *word {
+            return Some((bits, false));
+        }
+        let mut magnitude = [0u8; 32];
+        let shift = bits - 1;
+        magnitude[31 - (shift / 8) as usize] = 1u8 << (shift % 8);
+        let min = word_sub(&[0u8; 32], &magnitude);
+        if min == *word {
+            return Some((bits, true));
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Expression / per-block symbolic simulation
 // ---------------------------------------------------------------------------
@@ -293,6 +312,36 @@ struct BlockEffects {
     guards: Vec<GuardSite>,
 }
 
+const MAX_EXPR_DEPTH: u32 = 64;
+
+#[derive(Debug, Clone)]
+struct StackVal {
+    expr: Expr,
+    depth: u32,
+}
+
+impl StackVal {
+    fn leaf(expr: Expr) -> Self {
+        Self { expr, depth: 0 }
+    }
+
+    fn node(expr: Expr, depth: u32) -> Self {
+        if depth > MAX_EXPR_DEPTH {
+            Self {
+                expr: Expr::Unknown("expr_depth"),
+                depth: MAX_EXPR_DEPTH + 1,
+            }
+        } else {
+            Self { expr, depth }
+        }
+    }
+
+    fn combined(expr: Expr, lhs_depth: u32, rhs_depth: u32) -> Self {
+        let depth = lhs_depth.max(rhs_depth).saturating_add(1);
+        Self::node(expr, depth)
+    }
+}
+
 fn simulate_block(
     insns: &[Instruction],
     blk: &BasicBlock,
@@ -302,17 +351,17 @@ fn simulate_block(
         block_pc: blk.start_pc,
         ..BlockEffects::default()
     };
-    let mut stack: Vec<Expr> = Vec::with_capacity(32);
-    let mut mem: BTreeMap<u64, Expr> = BTreeMap::new();
+    let mut stack: Vec<StackVal> = Vec::with_capacity(32);
+    let mut mem: BTreeMap<u64, StackVal> = BTreeMap::new();
     let mut next_input = 0usize;
 
-    let pop = |stack: &mut Vec<Expr>, next_input: &mut usize| -> Expr {
+    let pop = |stack: &mut Vec<StackVal>, next_input: &mut usize| -> StackVal {
         if let Some(value) = stack.pop() {
             value
         } else {
             let id = *next_input;
             *next_input += 1;
-            Expr::StackInput(id)
+            StackVal::leaf(Expr::StackInput(id))
         }
     };
 
@@ -322,7 +371,7 @@ fn simulate_block(
         match byte {
             0x5f..=0x7f => {
                 let word = insn.imm_as_word32().unwrap_or([0u8; 32]);
-                stack.push(Expr::Const(word));
+                stack.push(StackVal::leaf(Expr::Const(word)));
             }
             0x80..=0x8f => {
                 let depth = (byte - 0x80) as usize;
@@ -332,7 +381,7 @@ fn simulate_block(
                 } else {
                     let id = next_input;
                     next_input += 1;
-                    stack.push(Expr::StackInput(id));
+                    stack.push(StackVal::leaf(Expr::StackInput(id)));
                 }
             }
             0x90..=0x9f => {
@@ -349,47 +398,56 @@ fn simulate_block(
             | 0x16 | 0x17 | 0x18 | 0x1b | 0x1c => {
                 let first = pop(&mut stack, &mut next_input);
                 let second = pop(&mut stack, &mut next_input);
-                stack.push(Expr::bin(name, first, second));
+                let expr = Expr::bin(name, first.expr, second.expr);
+                stack.push(StackVal::combined(expr, first.depth, second.depth));
             }
             0x15 | 0x19 => {
                 let arg = pop(&mut stack, &mut next_input);
-                stack.push(Expr::unary(name, arg));
+                let expr = Expr::unary(name, arg.expr);
+                stack.push(StackVal::combined(expr, arg.depth, 0));
             }
-            0x30 => stack.push(Expr::Address),
-            0x32 => stack.push(Expr::Origin),
-            0x33 => stack.push(Expr::Caller),
-            0x34 => stack.push(Expr::CallValue),
+            0x30 => stack.push(StackVal::leaf(Expr::Address)),
+            0x32 => stack.push(StackVal::leaf(Expr::Origin)),
+            0x33 => stack.push(StackVal::leaf(Expr::Caller)),
+            0x34 => stack.push(StackVal::leaf(Expr::CallValue)),
             0x35 => {
                 let offset = pop(&mut stack, &mut next_input);
-                stack.push(Expr::CallDataLoad(Box::new(offset)));
+                let expr = Expr::CallDataLoad(Box::new(offset.expr));
+                stack.push(StackVal::combined(expr, offset.depth, 0));
             }
-            0x36 => stack.push(Expr::CallDataSize),
+            0x36 => stack.push(StackVal::leaf(Expr::CallDataSize)),
             0x20 => {
                 let offset = pop(&mut stack, &mut next_input);
                 let size = pop(&mut stack, &mut next_input);
-                let off_u64 = offset.as_u64();
-                let size_u64 = size.as_u64();
-                let mem0 = mem.get(&0x00).cloned();
-                let mem20 = mem.get(&0x20).cloned();
+                let off_u64 = offset.expr.as_u64();
+                let size_u64 = size.expr.as_u64();
                 let mut mapping = None;
-                if off_u64 == Some(0) && size_u64 == Some(0x40) {
-                    mapping = classify_mapping_memory(mem0.as_ref(), mem20.as_ref());
+                if let (Some(off), Some(0x40)) = (off_u64, size_u64)
+                    && let Some(off2) = off.checked_add(0x20)
+                {
+                    // Vyper can hash at any aligned/unaligned memory offset, not just scratch 0x00.
+                    let mem0 = mem.get(&off).map(|val| &val.expr);
+                    let mem20 = mem.get(&off2).map(|val| &val.expr);
+                    mapping = classify_mapping_memory(mem0, mem20);
                 }
                 effects.keccaks.push(KeccakSite {
                     pc: insn.pc,
                     mapping: mapping.clone(),
                 });
+                let depth = offset.depth.max(size.depth).saturating_add(1);
                 if let Some((base_slot, layout, key)) = mapping {
-                    stack.push(Expr::Mapping {
+                    let expr = Expr::Mapping {
                         base_slot,
                         layout,
                         key: Box::new(key),
-                    });
+                    };
+                    stack.push(StackVal::node(expr, depth));
                 } else {
-                    stack.push(Expr::Keccak {
-                        offset: Box::new(offset),
-                        size: Box::new(size),
-                    });
+                    let expr = Expr::Keccak {
+                        offset: Box::new(offset.expr),
+                        size: Box::new(size.expr),
+                    };
+                    stack.push(StackVal::node(expr, depth));
                 }
             }
             0x39 => {
@@ -398,25 +456,26 @@ fn simulate_block(
                 let size = pop(&mut stack, &mut next_input);
                 effects.codecopies.push(CodeCopySite {
                     pc: insn.pc,
-                    dest: dest.as_u64(),
-                    code_offset: offset.as_u64(),
-                    size: size.as_u64(),
+                    dest: dest.expr.as_u64(),
+                    code_offset: offset.expr.as_u64(),
+                    size: size.expr.as_u64(),
                 });
             }
             0x51 => {
                 let offset = pop(&mut stack, &mut next_input);
-                if let Some(off) = offset.as_u64()
+                if let Some(off) = offset.expr.as_u64()
                     && let Some(value) = mem.get(&off)
                 {
                     stack.push(value.clone());
                 } else {
-                    stack.push(Expr::MLoad(Box::new(offset)));
+                    let expr = Expr::MLoad(Box::new(offset.expr));
+                    stack.push(StackVal::combined(expr, offset.depth, 0));
                 }
             }
             0x52 => {
                 let offset = pop(&mut stack, &mut next_input);
                 let value = pop(&mut stack, &mut next_input);
-                if let Some(off) = offset.as_u64() {
+                if let Some(off) = offset.expr.as_u64() {
                     mem.insert(off, value);
                 }
             }
@@ -426,30 +485,36 @@ fn simulate_block(
             }
             0x54 => {
                 let slot = pop(&mut stack, &mut next_input);
-                effects.sloads.push(LoadSite { slot: slot.clone() });
-                stack.push(Expr::SLoad(Box::new(slot)));
+                effects.sloads.push(LoadSite {
+                    slot: slot.expr.clone(),
+                });
+                let expr = Expr::SLoad(Box::new(slot.expr));
+                stack.push(StackVal::combined(expr, slot.depth, 0));
             }
             0x55 => {
                 let slot = pop(&mut stack, &mut next_input);
                 let value = pop(&mut stack, &mut next_input);
                 effects.sstores.push(StoreSite {
                     pc: insn.pc,
-                    slot,
-                    value,
+                    slot: slot.expr,
+                    value: value.expr,
                 });
             }
             0x5c => {
                 let slot = pop(&mut stack, &mut next_input);
-                effects.tloads.push(LoadSite { slot: slot.clone() });
-                stack.push(Expr::TLoad(Box::new(slot)));
+                effects.tloads.push(LoadSite {
+                    slot: slot.expr.clone(),
+                });
+                let expr = Expr::TLoad(Box::new(slot.expr));
+                stack.push(StackVal::combined(expr, slot.depth, 0));
             }
             0x5d => {
                 let slot = pop(&mut stack, &mut next_input);
                 let value = pop(&mut stack, &mut next_input);
                 effects.tstores.push(StoreSite {
                     pc: insn.pc,
-                    slot,
-                    value,
+                    slot: slot.expr,
+                    value: value.expr,
                 });
             }
             0x57 => {
@@ -457,7 +522,7 @@ fn simulate_block(
                 let cond = pop(&mut stack, &mut next_input);
                 effects.guards.push(GuardSite {
                     pc: insn.pc,
-                    cond,
+                    cond: cond.expr,
                     has_revert_branch: block_has_revert_edge,
                 });
             }
@@ -474,7 +539,7 @@ fn simulate_block(
                     let _ = pop(&mut stack, &mut next_input);
                 }
                 for _ in 0..insn.opcode.outputs {
-                    stack.push(Expr::Unknown(name));
+                    stack.push(StackVal::leaf(Expr::Unknown(name)));
                 }
             }
         }
@@ -489,11 +554,40 @@ fn classify_mapping_memory(
 ) -> Option<(u64, MappingLayout, Expr)> {
     let word0 = mem0?;
     let word20 = mem20?;
-    let slot0 = word0.as_u64();
-    let slot20 = word20.as_u64();
-    match (slot0, slot20) {
-        (Some(slot), None) => Some((slot, MappingLayout::VyperSlotKey, word20.clone())),
-        (None, Some(slot)) => Some((slot, MappingLayout::SolidityKeySlot, word0.clone())),
+    // Nested mappings: the inner mapping hash appears as the slot word for Vyper
+    // (`keccak256(keccak256(slot, k1), k2)`) or as the key word for Solidity
+    // (`keccak256(k2, keccak256(k1, slot))`). `base_slot` carries the root slot.
+    match (word0, word20) {
+        (
+            Expr::Mapping {
+                base_slot, layout, ..
+            },
+            other,
+        ) if *layout == MappingLayout::VyperSlotKey => {
+            Some((*base_slot, MappingLayout::VyperSlotKey, other.clone()))
+        }
+        (
+            other,
+            Expr::Mapping {
+                base_slot, layout, ..
+            },
+        ) if *layout == MappingLayout::SolidityKeySlot => {
+            Some((*base_slot, MappingLayout::SolidityKeySlot, other.clone()))
+        }
+        (Expr::Const(w0), other)
+            if word_as_u64(w0).is_some() && !matches!(other, Expr::Const(_)) =>
+        {
+            Some((word_as_u64(w0)?, MappingLayout::VyperSlotKey, other.clone()))
+        }
+        (other, Expr::Const(w1))
+            if word_as_u64(w1).is_some() && !matches!(other, Expr::Const(_)) =>
+        {
+            Some((
+                word_as_u64(w1)?,
+                MappingLayout::SolidityKeySlot,
+                other.clone(),
+            ))
+        }
         _ => None,
     }
 }
@@ -524,8 +618,13 @@ fn block_has_revert_edge(cfg: &ControlFlowGraph, blk: &BasicBlock) -> bool {
 }
 
 fn collect_effects(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<BlockEffects> {
+    // Only simulate blocks reachable from the runtime entry point. Vyper contracts can carry
+    // inline data sections (and CBOR/immutable tails) whose bytes decode as opcodes if swept
+    // linearly; unreachable bytes must never feed the idiom recognizers.
+    let reachable = reachable_blocks(cfg, 0);
     cfg.blocks
         .values()
+        .filter(|blk| reachable.contains(&blk.start_pc))
         .map(|blk| {
             let has_revert = block_has_revert_edge(cfg, blk);
             simulate_block(insns, blk, has_revert)
@@ -575,13 +674,32 @@ fn expr_loads(expr: &Expr, out: &mut Vec<(LockMechanism, u64)>) {
 }
 
 fn flatten_add(expr: &Expr) -> (Option<u64>, bool) {
-    fn walk(expr: &Expr, sum: &mut Option<u64>, dynamic: &mut bool) {
+    fn add_const(sum: &mut Option<u64>, value: u64, invalid: &mut bool) {
+        *sum = match *sum {
+            Some(acc) => acc.checked_add(value),
+            None => Some(value),
+        };
+        if sum.is_none() {
+            *invalid = true;
+        }
+    }
+    fn sub_const(sum: &mut Option<u64>, value: u64, invalid: &mut bool) {
+        *sum = match *sum {
+            Some(acc) => acc.checked_sub(value),
+            None => 0u64.checked_sub(value),
+        };
+        if sum.is_none() && value != 0 {
+            *invalid = true;
+        }
+    }
+    fn walk(expr: &Expr, sum: &mut Option<u64>, dynamic: &mut bool, invalid: &mut bool) {
         match expr {
             Expr::Const(word) => {
                 if let Some(value) = word_as_u64(word) {
-                    *sum = Some(sum.unwrap_or(0).wrapping_add(value));
+                    add_const(sum, value, invalid);
                 } else {
                     *dynamic = true;
+                    *invalid = true;
                 }
             }
             Expr::Bin {
@@ -589,21 +707,22 @@ fn flatten_add(expr: &Expr) -> (Option<u64>, bool) {
                 lhs,
                 rhs,
             } => {
-                walk(lhs, sum, dynamic);
-                walk(rhs, sum, dynamic);
+                walk(lhs, sum, dynamic, invalid);
+                walk(rhs, sum, dynamic, invalid);
             }
             Expr::Bin {
                 op: "SUB",
                 lhs,
                 rhs,
             } => {
-                walk(lhs, sum, dynamic);
+                walk(lhs, sum, dynamic, invalid);
                 if let Expr::Const(word) = rhs.as_ref()
                     && let Some(value) = word_as_u64(word)
                 {
-                    *sum = Some(sum.unwrap_or(0).wrapping_sub(value));
+                    sub_const(sum, value, invalid);
                 } else {
                     *dynamic = true;
+                    *invalid = true;
                 }
             }
             _ => *dynamic = true,
@@ -611,8 +730,71 @@ fn flatten_add(expr: &Expr) -> (Option<u64>, bool) {
     }
     let mut sum = None;
     let mut dynamic = false;
-    walk(expr, &mut sum, &mut dynamic);
-    (sum, dynamic)
+    let mut invalid = false;
+    walk(expr, &mut sum, &mut dynamic, &mut invalid);
+    let total = if invalid { None } else { sum };
+    (total, dynamic)
+}
+
+fn expr_contains_hash(expr: &Expr) -> bool {
+    match expr {
+        Expr::Mapping { .. } | Expr::Keccak { .. } => true,
+        Expr::CallDataLoad(inner) | Expr::MLoad(inner) | Expr::Unary { arg: inner, .. } => {
+            expr_contains_hash(inner)
+        }
+        Expr::SLoad(inner) | Expr::TLoad(inner) => expr_contains_hash(inner),
+        Expr::Bin { lhs, rhs, .. } => expr_contains_hash(lhs) || expr_contains_hash(rhs),
+        _ => false,
+    }
+}
+
+fn expr_linear_stride(expr: &Expr) -> Option<u64> {
+    match expr {
+        Expr::Bin {
+            op: "MUL",
+            lhs,
+            rhs,
+        } => {
+            if let Expr::Const(word) = lhs.as_ref()
+                && let Some(value) = word_as_u64(word)
+                && !matches!(rhs.as_ref(), Expr::Const(_))
+            {
+                return Some(value);
+            }
+            if let Expr::Const(word) = rhs.as_ref()
+                && let Some(value) = word_as_u64(word)
+                && !matches!(lhs.as_ref(), Expr::Const(_))
+            {
+                return Some(value);
+            }
+            None
+        }
+        Expr::Bin {
+            op: "SHL",
+            lhs,
+            rhs,
+        } => {
+            if let Expr::Const(word) = lhs.as_ref()
+                && let Some(shift) = word_as_u64(word)
+                && shift < 63
+                && !matches!(rhs.as_ref(), Expr::Const(_))
+            {
+                return 1u64.checked_shl(shift as u32);
+            }
+            None
+        }
+        Expr::Bin {
+            op: "ADD",
+            lhs,
+            rhs,
+        } => expr_linear_stride(lhs).or_else(|| expr_linear_stride(rhs)),
+        Expr::Bin {
+            op: "SUB",
+            lhs,
+            rhs,
+        } => expr_linear_stride(lhs).or_else(|| expr_linear_stride(rhs)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -665,12 +847,31 @@ fn fingerprint_from_parts(
     insns: &[Instruction],
     meta: Option<&ContractMetadata>,
 ) -> Option<VyperFingerprint> {
+    let cfg = ControlFlowGraph::build(insns);
+    let reachable = reachable_blocks(&cfg, 0);
     let mut evidence = BTreeSet::new();
-    let has_tstore = insns.iter().any(|i| matches!(i.opcode.byte, 0x5c | 0x5d));
-    let has_mcopy = insns.iter().any(|i| i.opcode.byte == 0x5e);
-    let has_push0 = insns.iter().any(|i| i.opcode.byte == 0x5f);
-    let const_true_jump = has_const_true_jump(insns);
-    let scratch_selector = sha3_256_selector_scratch_mload(insns);
+    let mut has_tstore = false;
+    let mut has_mcopy = false;
+    let mut has_push0 = false;
+    let mut const_true_jump = false;
+    let mut scratch_selector = false;
+    // Pattern scans run per reachable basic block so unreachable data-section bytes cannot
+    // contribute opcodes or splice across a gap into a fake signature.
+    for blk in cfg.blocks.values() {
+        if !reachable.contains(&blk.start_pc) {
+            continue;
+        }
+        let Some(block_insns) = insns.get(blk.insn_start..blk.insn_end) else {
+            continue;
+        };
+        has_tstore |= block_insns
+            .iter()
+            .any(|i| matches!(i.opcode.byte, 0x5c | 0x5d));
+        has_mcopy |= block_insns.iter().any(|i| i.opcode.byte == 0x5e);
+        has_push0 |= block_insns.iter().any(|i| i.opcode.byte == 0x5f);
+        const_true_jump |= has_const_true_jump(block_insns);
+        scratch_selector |= sha3_256_selector_scratch_mload(block_insns);
+    }
 
     if has_tstore {
         evidence.insert("tload_tstore".to_string());
@@ -759,24 +960,110 @@ struct ImmutableExtraction {
 }
 
 fn locate_cbor_end(raw: &[u8], meta: &ContractMetadata) -> Option<usize> {
-    // metadata::parse_metadata supports post-CBOR immutables in 32-byte steps; recover the
-    // exact end-of-CBOR offset from the stored metadata offset.
+    // `parse_metadata` supports append-only post-CBOR immutables in 32-byte steps. Recover the
+    // exact end-of-CBOR offset by checking every 32-byte-aligned trailer boundary from the end,
+    // verifying both the 2-byte big-endian CBOR length and the CBOR interior at `meta.offset`
+    // (so crafted bytes inside an immutable word cannot spoof a larger CBOR tail).
     let max_back = raw.len().saturating_sub(meta.offset + 4);
-    let mut back = 0usize;
-    while back <= max_back {
+    for back in (0..=max_back).step_by(32) {
         let end = raw.len() - back;
-        if end >= 4 {
-            let cbor_len = u16::from_be_bytes([raw[end - 2], raw[end - 1]]) as usize;
-            if (4..=1024).contains(&cbor_len)
-                && end >= cbor_len + 2
-                && end - 2 - cbor_len == meta.offset
-            {
-                return Some(end);
-            }
+        if end < 4 {
+            continue;
         }
-        back += 32;
+        let cbor_len = u16::from_be_bytes([raw[end - 2], raw[end - 1]]) as usize;
+        if !(4..=1024).contains(&cbor_len) {
+            continue;
+        }
+        let Some(offset) = end.checked_sub(cbor_len + 2) else {
+            continue;
+        };
+        if offset != meta.offset {
+            continue;
+        }
+        // Validate the exact CBOR interior with a small structural CBOR check so a spoofed
+        // 2-byte length inside trailing immutable data cannot shift `immutable_start`.
+        let interior = &raw[meta.offset..end - 2];
+        if cbor_consumes_exactly(interior) {
+            return Some(end);
+        }
     }
     None
+}
+
+/// Minimal depth-bounded CBOR structural validator: returns true iff `data` holds exactly one
+/// complete CBOR item (no trailing bytes). Used to reject malformed/spoofed metadata tails.
+fn cbor_consumes_exactly(data: &[u8]) -> bool {
+    fn skip(data: &[u8], pos: &mut usize, depth: u32) -> Option<()> {
+        if depth > 32 {
+            return None;
+        }
+        let first = *data.get(*pos)?;
+        *pos += 1;
+        let major = first >> 5;
+        let info = first & 0x1f;
+        let val = match info {
+            0..=23 => u64::from(info),
+            24 => {
+                let b = *data.get(*pos)?;
+                *pos += 1;
+                u64::from(b)
+            }
+            25 => {
+                let hi = *data.get(*pos)?;
+                let lo = *data.get(*pos + 1)?;
+                *pos += 2;
+                u64::from(u16::from_be_bytes([hi, lo]))
+            }
+            26 => {
+                let mut bytes = [0u8; 4];
+                for b in &mut bytes {
+                    *b = *data.get(*pos)?;
+                    *pos += 1;
+                }
+                u64::from(u32::from_be_bytes(bytes))
+            }
+            27 => {
+                let mut bytes = [0u8; 8];
+                for b in &mut bytes {
+                    *b = *data.get(*pos)?;
+                    *pos += 1;
+                }
+                u64::from_be_bytes(bytes)
+            }
+            _ => return None,
+        };
+        match major {
+            0 | 1 | 7 => Some(()),
+            2 | 3 => {
+                let len = usize::try_from(val).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > data.len() {
+                    return None;
+                }
+                *pos = end;
+                Some(())
+            }
+            4 => {
+                let count = usize::try_from(val).ok()?;
+                for _ in 0..count {
+                    skip(data, pos, depth + 1)?;
+                }
+                Some(())
+            }
+            5 => {
+                let count = usize::try_from(val).ok()?;
+                for _ in 0..count {
+                    skip(data, pos, depth + 1)?;
+                    skip(data, pos, depth + 1)?;
+                }
+                Some(())
+            }
+            6 => skip(data, pos, depth + 1),
+            _ => None,
+        }
+    }
+    let mut pos = 0usize;
+    skip(data, &mut pos, 0).is_some() && pos == data.len()
 }
 
 fn extract_post_cbor_immutables(raw: &[u8]) -> Option<ImmutableExtraction> {
@@ -804,7 +1091,9 @@ fn extract_post_cbor_immutables(raw: &[u8]) -> Option<ImmutableExtraction> {
             let (Some(offset), Some(size)) = (site.code_offset, site.size) else {
                 continue;
             };
-            let end = offset.checked_add(size)?;
+            let Some(end) = offset.checked_add(size) else {
+                continue;
+            };
             if offset >= immutable_start as u64 && end <= raw.len() as u64 && size > 0 {
                 let index = if (offset - immutable_start as u64).is_multiple_of(32) {
                     Some(((offset - immutable_start as u64) / 32) as usize)
@@ -841,6 +1130,8 @@ fn extract_post_cbor_immutables(raw: &[u8]) -> Option<ImmutableExtraction> {
 struct DynArrayInfo {
     length_slot: u64,
     element_base_slot: u64,
+    /// Element stride in storage words (1 for scalars, >1 for struct elements).
+    element_stride: u64,
     max_len: Option<u64>,
 }
 
@@ -883,7 +1174,7 @@ fn expr_mappings(expr: &Expr, out: &mut Vec<(u64, MappingLayout)>) {
 fn analyze_storage_layout(insns: &[Instruction], cfg: &ControlFlowGraph) -> StorageLayout {
     let effects = collect_effects(insns, cfg);
     let mut static_slots = BTreeSet::new();
-    let mut dynamic_linear_slots = BTreeSet::new();
+    let mut dynamic_linear_slots: BTreeMap<u64, u64> = BTreeMap::new();
     let mut mappings: BTreeMap<(u64, MappingLayout), (BTreeSet<usize>, bool)> = BTreeMap::new();
 
     for block in &effects {
@@ -904,10 +1195,17 @@ fn analyze_storage_layout(insns: &[Instruction], cfg: &ControlFlowGraph) -> Stor
         for slot_expr in slot_exprs {
             if let Some(slot) = slot_expr.as_u64() {
                 static_slots.insert(slot);
-            } else {
+            } else if !expr_contains_hash(slot_expr) {
+                // Vyper DynArrays use linear slots `base_slot + 1 + index * stride`; reject
+                // keccak/mapping-derived expressions such as Solidity `keccak256(slot) + i`
+                // or mapping-to-struct member offsets `keccak(key, slot) + field`.
                 let (sum, dynamic) = flatten_add(slot_expr);
                 if dynamic && let Some(const_sum) = sum {
-                    dynamic_linear_slots.insert(const_sum);
+                    let stride = expr_linear_stride(slot_expr).unwrap_or(1).max(1);
+                    dynamic_linear_slots
+                        .entry(const_sum)
+                        .and_modify(|existing| *existing = (*existing).max(stride))
+                        .or_insert(stride);
                 }
             }
             let mut found = Vec::new();
@@ -919,7 +1217,7 @@ fn analyze_storage_layout(insns: &[Instruction], cfg: &ControlFlowGraph) -> Stor
     }
 
     let mut dyn_arrays = Vec::new();
-    for element_base_slot in dynamic_linear_slots {
+    for (element_base_slot, element_stride) in dynamic_linear_slots {
         if element_base_slot == 0 {
             continue;
         }
@@ -928,6 +1226,7 @@ fn analyze_storage_layout(insns: &[Instruction], cfg: &ControlFlowGraph) -> Stor
             dyn_arrays.push(DynArrayInfo {
                 length_slot,
                 element_base_slot,
+                element_stride,
                 max_len: None,
             });
         }
@@ -971,6 +1270,10 @@ enum BoundsKind {
     Address160Clamp,
     UintClamp {
         bits: u16,
+    },
+    SignedClamp {
+        bits: u16,
+        min: bool,
     },
     DynArrayMaxLength {
         max_len: u64,
@@ -1072,10 +1375,15 @@ fn classify_comparison(
                 continue;
             }
         }
+        if matches!(op, "SLT" | "SGT")
+            && let Some((bits, min)) = signed_clamp_bits(const_word)
+        {
+            out.insert(BoundsKind::SignedClamp { bits, min });
+        }
         if let Some(bits) = all_ones_mask_bits(const_word) {
             if bits == 160 {
                 out.insert(BoundsKind::Address160Clamp);
-            } else if (8..=128).contains(&bits) || bits < 256 {
+            } else if bits < 256 {
                 out.insert(BoundsKind::UintClamp { bits });
             }
         }
@@ -1161,11 +1469,183 @@ fn is_lock_locked_value(value: u64) -> bool {
     value == 1 || value == 3
 }
 
+fn store_is_unlock(store: &StoreSite, mechanism: LockMechanism, slot: u64) -> bool {
+    if store.slot.as_u64() != Some(slot) {
+        return false;
+    }
+    let Some(value) = store.value.as_u64() else {
+        return false;
+    };
+    match mechanism {
+        LockMechanism::Storage => is_lock_unlocked_value(value),
+        LockMechanism::Transient => value == 0,
+    }
+}
+
+fn store_is_acquire(store: &StoreSite, mechanism: LockMechanism, slot: u64) -> bool {
+    if store.slot.as_u64() != Some(slot) {
+        return false;
+    }
+    let Some(value) = store.value.as_u64() else {
+        return false;
+    };
+    match mechanism {
+        LockMechanism::Storage => is_lock_locked_value(value),
+        LockMechanism::Transient => value != 0,
+    }
+}
+
+fn block_stores(block: &BlockEffects, mechanism: LockMechanism) -> &[StoreSite] {
+    match mechanism {
+        LockMechanism::Storage => &block.sstores,
+        LockMechanism::Transient => &block.tstores,
+    }
+}
+
+fn block_unlock_after(
+    block: Option<&BlockEffects>,
+    mechanism: LockMechanism,
+    slot: u64,
+    after_pc: Option<usize>,
+) -> bool {
+    let Some(block) = block else {
+        return false;
+    };
+    block_stores(block, mechanism).iter().any(|store| {
+        after_pc.is_none_or(|after| store.pc > after) && store_is_unlock(store, mechanism, slot)
+    })
+}
+
+/// Find the first lock acquisition for `(slot, mechanism)` reachable from a guard on its
+/// non-revert control-flow branch. Returns `(acquire_pc, acquire_block_pc)`.
+fn find_guard_acquire(
+    cfg: &ControlFlowGraph,
+    effects_by_block: &BTreeMap<usize, &BlockEffects>,
+    mechanism: LockMechanism,
+    slot: u64,
+    guard_block_pc: usize,
+    guard_pc: usize,
+) -> Option<(usize, usize)> {
+    // A guard is normally the JUMPI ending its block, but check later instructions in the same
+    // block defensively before traversing outgoing non-revert edges.
+    if let Some(block) = effects_by_block.get(&guard_block_pc)
+        && let Some(store) = block_stores(block, mechanism)
+            .iter()
+            .find(|store| store.pc > guard_pc && store_is_acquire(store, mechanism, slot))
+    {
+        return Some((store.pc, guard_block_pc));
+    }
+    let block = cfg.blocks.get(&guard_block_pc)?;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for edge in &block.edges {
+        if !is_revert_block(cfg, edge.target_pc)
+            && cfg.blocks.contains_key(&edge.target_pc)
+            && visited.insert(edge.target_pc)
+        {
+            queue.push_back(edge.target_pc);
+        }
+    }
+    while let Some(block_pc) = queue.pop_front() {
+        if let Some(effects) = effects_by_block.get(&block_pc)
+            && let Some(store) = block_stores(effects, mechanism)
+                .iter()
+                .find(|store| store_is_acquire(store, mechanism, slot))
+        {
+            return Some((store.pc, block_pc));
+        }
+        let Some(current) = cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        for edge in &current.edges {
+            if !is_revert_block(cfg, edge.target_pc)
+                && cfg.blocks.contains_key(&edge.target_pc)
+                && visited.insert(edge.target_pc)
+            {
+                queue.push_back(edge.target_pc);
+            }
+        }
+    }
+    None
+}
+
+/// A lock acquisition is balanced when every statically reachable normal exit path
+/// (`STOP`/`RETURN`/`SELFDESTRUCT`) from the acquisition reaches an unlock store for the same
+/// `(slot, mechanism)` first. Revert/INVALID paths automatically roll back state and therefore
+/// never require an explicit unlock; unresolved dynamic jumps are treated conservatively as
+/// unknown so internal-function returns do not create false positives.
+fn acquire_is_balanced(
+    cfg: &ControlFlowGraph,
+    insns: &[Instruction],
+    effects_by_block: &BTreeMap<usize, &BlockEffects>,
+    mechanism: LockMechanism,
+    slot: u64,
+    acquire_pc: usize,
+    acquire_block_pc: usize,
+) -> bool {
+    let mut visited: BTreeSet<(usize, bool)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, bool, bool)> = VecDeque::new();
+
+    let initial_unlocked = block_unlock_after(
+        effects_by_block.get(&acquire_block_pc).copied(),
+        mechanism,
+        slot,
+        Some(acquire_pc),
+    );
+    queue.push_back((acquire_block_pc, initial_unlocked, true));
+
+    while let Some((block_pc, entered_unlocked, is_initial)) = queue.pop_front() {
+        let Some(block) = cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        let unlocked = if is_initial {
+            entered_unlocked
+        } else {
+            entered_unlocked
+                || block_unlock_after(
+                    effects_by_block.get(&block_pc).copied(),
+                    mechanism,
+                    slot,
+                    None,
+                )
+        };
+        if !visited.insert((block_pc, unlocked)) {
+            continue;
+        }
+        if block.ends_with_revert {
+            // REVERT / INVALID rolls back prior TSTORE/SSTORE writes.
+            continue;
+        }
+        let last_byte = insns
+            .get(block.insn_end.saturating_sub(1))
+            .map(|insn| insn.opcode.byte);
+        let normal_exit = block.ends_with_return || block.ends_with_stop || last_byte == Some(0xff);
+        if normal_exit {
+            if !unlocked {
+                return false;
+            }
+            continue;
+        }
+        // No edges on a non-revert block with no terminator (truncated/unresolved jump):
+        // unknown control flow, do not manufacture an unbalanced verdict.
+        for edge in &block.edges {
+            queue.push_back((edge.target_pc, unlocked, false));
+        }
+    }
+    true
+}
+
 fn detect_locks_raw(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<LockFinding> {
     let effects = collect_effects(insns, cfg);
-    let mut guard_candidates: Vec<(u64, LockMechanism, usize, usize)> = Vec::new();
-    let mut acquire_sites: Vec<(u64, LockMechanism, usize, u64)> = Vec::new();
-    let mut unlock_sites: Vec<(u64, LockMechanism, usize, u64)> = Vec::new();
+    let effects_by_block: BTreeMap<usize, &BlockEffects> = effects
+        .iter()
+        .map(|block| (block.block_pc, block))
+        .collect();
+
+    let mut guards_by_key: BTreeMap<(u64, LockMechanism), BTreeSet<(usize, usize)>> =
+        BTreeMap::new();
+    let mut unlocks_by_key: BTreeMap<(u64, LockMechanism), BTreeSet<usize>> = BTreeMap::new();
+    let mut acquire_blocks: BTreeMap<(u64, LockMechanism, usize), usize> = BTreeMap::new();
 
     for block in &effects {
         for guard in &block.guards {
@@ -1175,103 +1655,96 @@ fn detect_locks_raw(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<LockFi
             let mut loads = Vec::new();
             expr_loads(&guard.cond, &mut loads);
             for (mechanism, slot) in loads {
-                guard_candidates.push((slot, mechanism, guard.pc, block.block_pc));
+                guards_by_key
+                    .entry((slot, mechanism))
+                    .or_default()
+                    .insert((guard.pc, block.block_pc));
             }
         }
-        for store in &block.sstores {
-            let Some(slot) = store.slot.as_u64() else {
-                continue;
-            };
-            let Some(value) = store.value.as_u64() else {
-                continue;
-            };
-            if is_lock_locked_value(value) {
-                acquire_sites.push((slot, LockMechanism::Storage, store.pc, value));
-            } else if is_lock_unlocked_value(value) {
-                unlock_sites.push((slot, LockMechanism::Storage, store.pc, value));
+        for (mechanism, stores) in [
+            (LockMechanism::Storage, block.sstores.as_slice()),
+            (LockMechanism::Transient, block.tstores.as_slice()),
+        ] {
+            for store in stores {
+                let Some(slot) = store.slot.as_u64() else {
+                    continue;
+                };
+                if store_is_acquire(store, mechanism, slot) {
+                    acquire_blocks.insert((slot, mechanism, store.pc), block.block_pc);
+                } else if store_is_unlock(store, mechanism, slot) {
+                    unlocks_by_key
+                        .entry((slot, mechanism))
+                        .or_default()
+                        .insert(store.pc);
+                }
             }
         }
-        for store in &block.tstores {
-            let Some(slot) = store.slot.as_u64() else {
-                continue;
-            };
-            let Some(value) = store.value.as_u64() else {
-                continue;
-            };
-            if value != 0 {
-                acquire_sites.push((slot, LockMechanism::Transient, store.pc, value));
-            } else {
-                unlock_sites.push((slot, LockMechanism::Transient, store.pc, value));
-            }
-        }
-    }
-
-    let mut keys: BTreeSet<(u64, LockMechanism)> = BTreeSet::new();
-    for (slot, mechanism, _, _) in &guard_candidates {
-        keys.insert((*slot, *mechanism));
     }
 
     let dispatch = analyze_dispatch_and_events(insns, cfg);
-    let mut findings = Vec::new();
+    let function_reachability: Vec<(String, BTreeSet<usize>)> = dispatch
+        .functions
+        .iter()
+        .map(|function| {
+            (
+                function.selector.clone(),
+                reachable_blocks(cfg, function.entry_pc),
+            )
+        })
+        .collect();
 
-    for (slot, mechanism) in keys {
-        let acquires: Vec<usize> = acquire_sites
-            .iter()
-            .filter(|(s, m, _, _)| *s == slot && *m == mechanism)
-            .map(|(_, _, pc, _)| *pc)
-            .collect();
-        let unlocks: Vec<usize> = unlock_sites
-            .iter()
-            .filter(|(s, m, _, _)| *s == slot && *m == mechanism)
-            .map(|(_, _, pc, _)| *pc)
-            .collect();
-        if acquires.is_empty() {
+    let mut findings = Vec::new();
+    for ((slot, mechanism), guards) in guards_by_key {
+        if !acquire_blocks
+            .keys()
+            .any(|(s, m, _)| *s == slot && *m == mechanism)
+        {
             continue;
         }
-        let mut matched_guards = Vec::new();
-        let mut matched_acquires = Vec::new();
-        for (g_slot, g_mech, g_pc, _) in &guard_candidates {
-            if *g_slot == slot && *g_mech == mechanism {
-                // Pair this guard with the first acquisition store after it.
-                if let Some(acq_pc) = acquires.iter().copied().find(|pc| *pc > *g_pc) {
-                    matched_guards.push(*g_pc);
-                    matched_acquires.push(acq_pc);
-                }
+        let mut matched_guards = BTreeSet::new();
+        let mut matched_acquires = BTreeMap::new();
+        for (guard_pc, guard_block_pc) in guards {
+            if let Some((acq_pc, acq_block_pc)) = find_guard_acquire(
+                cfg,
+                &effects_by_block,
+                mechanism,
+                slot,
+                guard_block_pc,
+                guard_pc,
+            ) {
+                matched_guards.insert(guard_pc);
+                matched_acquires.insert(acq_pc, acq_block_pc);
             }
         }
         if matched_guards.is_empty() {
             continue;
         }
-        matched_guards.sort_unstable();
-        matched_guards.dedup();
-        matched_acquires.sort_unstable();
-        matched_acquires.dedup();
 
-        // Every acquisition must be followed by a distinct unlock epilogue store.
-        let mut used_unlocks = BTreeSet::new();
-        let mut balanced = true;
-        for acq_pc in &matched_acquires {
-            if let Some(unlock_pc) = unlocks
-                .iter()
-                .copied()
-                .find(|pc| *pc > *acq_pc && !used_unlocks.contains(pc))
-            {
-                used_unlocks.insert(unlock_pc);
-            } else {
-                balanced = false;
-            }
-        }
+        let unlock_pcs: Vec<usize> = unlocks_by_key
+            .get(&(slot, mechanism))
+            .map(|pcs| pcs.iter().copied().collect())
+            .unwrap_or_default();
+        let balanced = matched_acquires.iter().all(|(acq_pc, acq_block_pc)| {
+            acquire_is_balanced(
+                cfg,
+                insns,
+                &effects_by_block,
+                mechanism,
+                slot,
+                *acq_pc,
+                *acq_block_pc,
+            )
+        });
 
-        let mut protected = BTreeSet::new();
         let guard_block_pcs: BTreeSet<usize> = effects
             .iter()
             .filter(|block| block.guards.iter().any(|g| matched_guards.contains(&g.pc)))
             .map(|block| block.block_pc)
             .collect();
-        for function in &dispatch.functions {
-            let reachable = reachable_blocks(cfg, function.entry_pc);
+        let mut protected = BTreeSet::new();
+        for (selector, reachable) in &function_reachability {
             if guard_block_pcs.iter().any(|pc| reachable.contains(pc)) {
-                protected.insert(function.selector.clone());
+                protected.insert(selector.clone());
             }
         }
 
@@ -1280,9 +1753,9 @@ fn detect_locks_raw(insns: &[Instruction], cfg: &ControlFlowGraph) -> Vec<LockFi
             mechanism,
             protected_selectors: protected.into_iter().collect(),
             unlock_balanced: balanced,
-            guard_pcs: matched_guards,
-            acquire_pcs: matched_acquires,
-            unlock_pcs: unlocks,
+            guard_pcs: matched_guards.into_iter().collect(),
+            acquire_pcs: matched_acquires.keys().copied().collect(),
+            unlock_pcs,
         });
     }
 
@@ -1516,7 +1989,9 @@ fn vyper_storage_lock_contract() -> Vec<u8> {
         asm.push_u64(0x00);
         asm.op(0x55); // SSTORE
         asm.op(0x5b);
-        asm.op(0x00); // STOP (stand-in for body)
+        // Representative body instructions (fall through to the unlock epilogue).
+        asm.push_u64(0x01);
+        asm.op(0x50); // POP
         // unlock epilogue: sstore(0, 2)
         asm.push_u64(0x02);
         asm.push_u64(0x00);
@@ -1548,7 +2023,9 @@ fn vyper_transient_lock_contract(balanced: bool) -> Vec<u8> {
     asm.push_u64(0x01); // slot
     asm.op(0x5d); // TSTORE(slot 1, 1)
     asm.op(0x5b);
-    asm.op(0x00);
+    // Representative body instructions (fall through to the unlock epilogue).
+    asm.push_u64(0x00);
+    asm.op(0x50); // POP
     if balanced {
         asm.push_u64(0x00); // value
         asm.push_u64(0x01); // slot
@@ -1594,10 +2071,20 @@ fn wrap_body_with_vyper_metadata(mut code: Vec<u8>, version: (u32, u32, u32)) ->
 }
 
 fn analyze_exec_and_layout(code: &[u8]) -> (ControlFlowGraph, StorageLayout) {
-    let insns = disassemble(code);
+    let (exec, _) = strip_metadata(code);
+    let insns = disassemble(exec);
     let cfg = ControlFlowGraph::build(&insns);
     let layout = analyze_storage_layout(&insns, &cfg);
     (cfg, layout)
+}
+
+fn analyze_bounds_for_code(code: &[u8]) -> (Vec<BoundsCheck>, StorageLayout) {
+    let (exec, _) = strip_metadata(code);
+    let insns = disassemble(exec);
+    let cfg = ControlFlowGraph::build(&insns);
+    let layout = analyze_storage_layout(&insns, &cfg);
+    let checks = detect_bounds_checks(&insns, &cfg, &layout);
+    (checks, layout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,10 +2292,7 @@ fn bounds_recognizer_detects_address_160_bit_clamp() {
     asm.op(0xfd);
     let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
 
-    let insns = disassemble(&code);
-    let cfg = ControlFlowGraph::build(&insns);
-    let layout = analyze_storage_layout(&insns, &cfg);
-    let checks = detect_bounds_checks(&insns, &cfg, &layout);
+    let (checks, _layout) = analyze_bounds_for_code(&code);
     assert!(
         checks.iter().any(|c| c.kind == BoundsKind::Address160Clamp),
         "expected address 160-bit clamp guard, got {checks:?}"
@@ -1833,10 +2317,7 @@ fn bounds_recognizer_detects_uint128_max_clamp() {
     asm.op(0xfd);
     let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
 
-    let insns = disassemble(&code);
-    let cfg = ControlFlowGraph::build(&insns);
-    let layout = analyze_storage_layout(&insns, &cfg);
-    let checks = detect_bounds_checks(&insns, &cfg, &layout);
+    let (checks, _layout) = analyze_bounds_for_code(&code);
     assert!(
         checks
             .iter()
@@ -1862,10 +2343,7 @@ fn bounds_recognizer_detects_dynarray_max_length_guard() {
     asm.op(0xfd);
     let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
 
-    let insns = disassemble(&code);
-    let cfg = ControlFlowGraph::build(&insns);
-    let layout = analyze_storage_layout(&insns, &cfg);
-    let checks = detect_bounds_checks(&insns, &cfg, &layout);
+    let (checks, _layout) = analyze_bounds_for_code(&code);
     assert!(
         checks.iter().any(|c| matches!(
             c.kind,
@@ -1897,10 +2375,7 @@ fn bounds_recognizer_ignores_business_logic_assert() {
     asm.op(0xfd);
     let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
 
-    let insns = disassemble(&code);
-    let cfg = ControlFlowGraph::build(&insns);
-    let layout = analyze_storage_layout(&insns, &cfg);
-    let checks = detect_bounds_checks(&insns, &cfg, &layout);
+    let (checks, _layout) = analyze_bounds_for_code(&code);
     assert!(
         checks.is_empty(),
         "business-logic assert must not be classified as bounds check: {checks:?}"
@@ -2054,4 +2529,588 @@ fn analyses_are_deterministic_across_repeated_runs() {
     // Ensure removing metadata from a valid Vyper buffer does not disturb determinism.
     raw.truncate(exec.len());
     assert_eq!(analyze_vyper_locks(&raw), analyze_vyper_locks(&raw));
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: branch-sensitive locks, nested mappings,
+// DynArray false-positive controls, data-section isolation, malformed
+// post-CBOR trailers, and 24 KiB DoS bounds.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn transient_lock_revert_branch_keeps_lock_balanced() {
+    let mut asm = Asm::new();
+    // Guard: assert tload(1) == 0
+    asm.push_u64(1);
+    asm.op(0x5c);
+    asm.op(0x15);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    // Acquire lock.
+    asm.push_u64(1);
+    asm.push_u64(1);
+    asm.op(0x5d);
+    // Branch: zero calldata takes normal unlock path; nonzero reverts without unlock.
+    asm.push_u64(4);
+    asm.op(0x35);
+    asm.op(0x15);
+    asm.push_label("normal");
+    asm.op(0x57);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd); // REVERT rolls back TSTORE automatically.
+    asm.label("normal");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(1);
+    asm.op(0x5d); // unlock TSTORE(1, 0)
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xf3); // RETURN
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 4, 0));
+
+    let locks = analyze_vyper_locks(&code);
+    assert_eq!(locks.len(), 1, "expected one transient lock finding");
+    assert_eq!(locks[0].mechanism, LockMechanism::Transient);
+    assert_eq!(locks[0].slot, 1);
+    assert!(
+        locks[0].unlock_balanced,
+        "REVERT branch must not mark a balanced transient lock unbalanced"
+    );
+}
+
+#[test]
+fn transient_lock_unlock_on_only_one_branch_is_unbalanced() {
+    let mut asm = Asm::new();
+    asm.push_u64(1);
+    asm.op(0x5c);
+    asm.op(0x15);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.push_u64(1);
+    asm.push_u64(1);
+    asm.op(0x5d); // acquire
+    // Zero calldata -> normal unlock path; nonzero -> STOP without unlock.
+    asm.push_u64(4);
+    asm.op(0x35);
+    asm.op(0x15);
+    asm.push_label("normal");
+    asm.op(0x57);
+    asm.op(0x00); // STOP without unlock on this branch
+    asm.label("normal");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(1);
+    asm.op(0x5d); // unlock on the other branch
+    asm.op(0x00);
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 4, 0));
+
+    let locks = analyze_vyper_locks(&code);
+    assert_eq!(locks.len(), 1);
+    assert!(
+        !locks[0].unlock_balanced,
+        "unlock present on only one normal-exit branch must be flagged unbalanced"
+    );
+}
+
+#[test]
+fn transient_lock_missing_unlock_on_normal_return_is_unbalanced() {
+    let mut asm = Asm::new();
+    asm.push_u64(1);
+    asm.op(0x5c);
+    asm.op(0x15);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.push_u64(1);
+    asm.push_u64(1);
+    asm.op(0x5d); // acquire
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xf3); // RETURN without unlock
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 4, 0));
+
+    let locks = analyze_vyper_locks(&code);
+    assert_eq!(locks.len(), 1);
+    assert!(!locks[0].unlock_balanced);
+    assert!(locks[0].unlock_pcs.is_empty());
+}
+
+#[test]
+fn legacy_vyper_01_storage_lock_is_detected() {
+    let mut asm = Asm::new();
+    // assert sload(5) == 0 -> jump revert when nonzero
+    asm.push_u64(5);
+    asm.op(0x54);
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.push_u64(1);
+    asm.push_u64(5);
+    asm.op(0x55); // sstore(5, 1) lock
+    asm.op(0x5b);
+    asm.push_u64(0x42);
+    asm.op(0x50);
+    asm.push_u64(0);
+    asm.push_u64(5);
+    asm.op(0x55); // sstore(5, 0) unlock
+    asm.op(0x00);
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 2, 4));
+
+    let locks = analyze_vyper_locks(&code);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].slot, 5);
+    assert_eq!(locks[0].mechanism, LockMechanism::Storage);
+    assert!(locks[0].unlock_balanced);
+    assert_eq!(locks[0].acquire_pcs.len(), 1);
+}
+
+#[test]
+fn nested_mapping_layouts_are_distinguished() {
+    // Vyper nested: keccak256(keccak256(slot, k1), k2)
+    let mut vyper = Asm::new();
+    vyper.push_u64(2);
+    vyper.push_u64(0);
+    vyper.op(0x52); // mem[0] = slot 2
+    vyper.op(0x33); // CALLER (k1)
+    vyper.push_u64(0x20);
+    vyper.op(0x52); // mem[0x20] = k1
+    vyper.push_u64(0x40);
+    vyper.push_u64(0);
+    vyper.op(0x20); // inner keccak
+    vyper.push_u64(0);
+    vyper.op(0x52); // mem[0] = inner mapping hash
+    vyper.push_u64(4);
+    vyper.op(0x35); // CALLDATALOAD(4) (k2)
+    vyper.push_u64(0x20);
+    vyper.op(0x52); // mem[0x20] = k2
+    vyper.push_u64(0x40);
+    vyper.push_u64(0);
+    vyper.op(0x20); // outer keccak
+    vyper.op(0x54); // SLOAD
+    vyper.op(0x00);
+    let vyper_code = wrap_body_with_vyper_metadata(vyper.finish(), (0, 3, 10));
+
+    // Solidity nested: keccak256(k2, keccak256(k1, slot))
+    let mut solidity = Asm::new();
+    solidity.op(0x33); // CALLER (k1)
+    solidity.push_u64(0);
+    solidity.op(0x52); // mem[0] = k1
+    solidity.push_u64(2);
+    solidity.push_u64(0x20);
+    solidity.op(0x52); // mem[0x20] = slot 2
+    solidity.push_u64(0x40);
+    solidity.push_u64(0);
+    solidity.op(0x20); // inner keccak
+    solidity.push_u64(0x20);
+    solidity.op(0x52); // mem[0x20] = inner mapping hash
+    solidity.push_u64(4);
+    solidity.op(0x35); // CALLDATALOAD(4) (k2)
+    solidity.push_u64(0);
+    solidity.op(0x52); // mem[0] = k2
+    solidity.push_u64(0x40);
+    solidity.push_u64(0);
+    solidity.op(0x20); // outer keccak
+    solidity.op(0x54); // SLOAD
+    solidity.op(0x00);
+    let mut solidity_code = solidity.finish();
+    append_metadata(&mut solidity_code, &solc_metadata());
+
+    let (_, vyper_layout) = analyze_exec_and_layout(&vyper_code);
+    let vyper_mapping = vyper_layout
+        .mappings
+        .iter()
+        .find(|m| m.base_slot == 2)
+        .expect("nested Vyper mapping at slot 2");
+    assert_eq!(vyper_mapping.layout, MappingLayout::VyperSlotKey);
+    assert!(vyper_mapping.accessed);
+    assert_eq!(
+        vyper_mapping.hash_pcs.len(),
+        2,
+        "both inner and outer keccak sites should be attributed to the mapping"
+    );
+    assert!(
+        vyper_layout
+            .mappings
+            .iter()
+            .all(|m| m.layout == MappingLayout::VyperSlotKey),
+        "nested Vyper mapping must not produce a Solidity-layout entry: {vyper_layout:?}"
+    );
+
+    let (_, solidity_layout) = analyze_exec_and_layout(&solidity_code);
+    let solidity_mapping = solidity_layout
+        .mappings
+        .iter()
+        .find(|m| m.base_slot == 2)
+        .expect("nested Solidity mapping at slot 2");
+    assert_eq!(solidity_mapping.layout, MappingLayout::SolidityKeySlot);
+    assert!(solidity_mapping.accessed);
+    assert_eq!(solidity_mapping.hash_pcs.len(), 2);
+    assert!(
+        solidity_layout
+            .mappings
+            .iter()
+            .all(|m| m.layout == MappingLayout::SolidityKeySlot),
+        "nested Solidity mapping must not produce a Vyper-layout entry: {solidity_layout:?}"
+    );
+    assert_ne!(vyper_mapping.layout, solidity_mapping.layout);
+}
+
+#[test]
+fn mapping_word_order_is_detected_at_nonzero_memory_offsets() {
+    // Vyper at memory offset 0x80/0xa0.
+    let mut vyper = Asm::new();
+    vyper.push_u64(7);
+    vyper.push_u64(0x80);
+    vyper.op(0x52); // mem[0x80] = slot 7
+    vyper.op(0x33);
+    vyper.push_u64(0xa0);
+    vyper.op(0x52); // mem[0xa0] = key
+    vyper.push_u64(0x40);
+    vyper.push_u64(0x80);
+    vyper.op(0x20); // keccak(0x80, 0x40)
+    vyper.op(0x54);
+    vyper.op(0x00);
+    let vyper_code = wrap_body_with_vyper_metadata(vyper.finish(), (0, 3, 10));
+    let (_, vyper_layout) = analyze_exec_and_layout(&vyper_code);
+    let m = vyper_layout
+        .mappings
+        .iter()
+        .find(|m| m.base_slot == 7)
+        .expect("Vyper mapping at non-zero offset");
+    assert_eq!(m.layout, MappingLayout::VyperSlotKey);
+    assert!(m.accessed);
+
+    // Solidity at memory offset 0x100/0x120.
+    let mut solidity = Asm::new();
+    solidity.push_u64(4);
+    solidity.op(0x35);
+    solidity.push_u64(0x100);
+    solidity.op(0x52); // mem[0x100] = key
+    solidity.push_u64(9);
+    solidity.push_u64(0x120);
+    solidity.op(0x52); // mem[0x120] = slot 9
+    solidity.push_u64(0x40);
+    solidity.push_u64(0x100);
+    solidity.op(0x20); // keccak(0x100, 0x40)
+    solidity.op(0x54);
+    solidity.op(0x00);
+    let mut solidity_code = solidity.finish();
+    append_metadata(&mut solidity_code, &solc_metadata());
+    let (_, solidity_layout) = analyze_exec_and_layout(&solidity_code);
+    let m = solidity_layout
+        .mappings
+        .iter()
+        .find(|m| m.base_slot == 9)
+        .expect("Solidity mapping at non-zero offset");
+    assert_eq!(m.layout, MappingLayout::SolidityKeySlot);
+    assert!(m.accessed);
+}
+
+#[test]
+fn adjacent_scalar_sloads_are_not_a_dynarray() {
+    let mut asm = Asm::new();
+    asm.push_u64(0);
+    asm.op(0x54); // SLOAD(0)
+    asm.op(0x50);
+    asm.push_u64(1);
+    asm.op(0x54); // SLOAD(1)
+    asm.op(0x50);
+    asm.op(0x00);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
+
+    let (_, layout) = analyze_exec_and_layout(&code);
+    assert_eq!(layout.static_slots, vec![0, 1]);
+    assert!(
+        layout.dyn_arrays.is_empty(),
+        "adjacent scalar SLOAD(0)/SLOAD(1) must not be recognized as DynArray: {layout:?}"
+    );
+}
+
+#[test]
+fn solidity_mapping_member_offset_is_not_a_dynarray() {
+    let mut asm = Asm::new();
+    asm.push_u64(0);
+    asm.op(0x54); // SLOAD(0) makes slot 0 static (would be length_slot if misclassified)
+    asm.op(0x50);
+    asm.op(0x33); // CALLER
+    asm.push_u64(0);
+    asm.op(0x52); // mem[0] = key
+    asm.push_u64(5);
+    asm.push_u64(0x20);
+    asm.op(0x52); // mem[0x20] = slot 5
+    asm.push_u64(0x40);
+    asm.push_u64(0);
+    asm.op(0x20); // keccak(key, slot 5)
+    asm.push_u64(1);
+    asm.op(0x01); // keccak + member offset 1
+    asm.op(0x54); // SLOAD
+    asm.op(0x50);
+    asm.op(0x00);
+    let mut code = asm.finish();
+    append_metadata(&mut code, &solc_metadata());
+
+    let (_, layout) = analyze_exec_and_layout(&code);
+    assert!(
+        layout.dyn_arrays.is_empty(),
+        "keccak-derived slot + constant offset must not be a Vyper DynArray: {layout:?}"
+    );
+}
+
+#[test]
+fn vyper_dynarray_struct_stride_is_recognized() {
+    let mut asm = Asm::new();
+    // Max-length guard on length slot 2.
+    asm.push_u64(10);
+    asm.push_u64(2);
+    asm.op(0x54);
+    asm.op(0x11); // GT(length, 10)
+    asm.push_label("revert");
+    asm.op(0x57);
+    // Struct element access at slot 3 + index * 2.
+    asm.push_u64(2); // stride
+    asm.push_u64(4);
+    asm.op(0x35); // index
+    asm.op(0x02); // MUL -> index * 2
+    asm.push_u64(3);
+    asm.op(0x01); // ADD -> 3 + index * 2
+    asm.op(0x54); // SLOAD
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
+
+    let (_, layout) = analyze_exec_and_layout(&code);
+    let array = layout
+        .dyn_arrays
+        .iter()
+        .find(|a| a.length_slot == 2)
+        .expect("strided DynArray at slot 2 should be recognized");
+    assert_eq!(array.element_base_slot, 3);
+    assert_eq!(array.element_stride, 2);
+    assert_eq!(array.max_len, Some(10));
+}
+
+#[test]
+fn bounds_recognizer_detects_signed_slt_sgt_clamps() {
+    let max_int128 = max_word_for_bits(127).expect("int128 max");
+    let mut magnitude = [0u8; 32];
+    let shift = 127u16;
+    magnitude[31 - (shift / 8) as usize] = 1u8 << (shift % 8);
+    let min_int128 = word_sub(&[0u8; 32], &magnitude);
+
+    let mut asm = Asm::new();
+    // SGT(x, max_int128) -> revert
+    asm.push_bytes(&max_int128);
+    asm.push_u64(4);
+    asm.op(0x35);
+    asm.op(0x13); // SGT
+    asm.push_label("revert");
+    asm.op(0x57);
+    // SLT(x, min_int128) -> revert
+    asm.push_bytes(&min_int128);
+    asm.push_u64(4);
+    asm.op(0x35);
+    asm.op(0x12); // SLT
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.op(0x00);
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let code = wrap_body_with_vyper_metadata(asm.finish(), (0, 3, 10));
+
+    let (checks, _) = analyze_bounds_for_code(&code);
+    assert!(
+        checks.iter().any(|c| c.kind
+            == BoundsKind::SignedClamp {
+                bits: 128,
+                min: false
+            }),
+        "expected signed int128 max clamp, got {checks:?}"
+    );
+    assert!(
+        checks.iter().any(|c| c.kind
+            == BoundsKind::SignedClamp {
+                bits: 128,
+                min: true
+            }),
+        "expected signed int128 min clamp, got {checks:?}"
+    );
+}
+
+#[test]
+fn unreachable_data_section_tload_tstore_bytes_are_not_parsed() {
+    // Valid Vyper code stops immediately; trailing data section bytes contain opcodes that
+    // would decode as TLOAD/TSTORE (and even a fake lock sequence) if swept linearly.
+    let mut code = vec![0x00]; // STOP at pc 0
+    let fake_lock: [u8; 16] = [
+        0x60, 0x01, 0x5c, 0x15, 0x15, 0x60, 0x08, 0x57, 0x60, 0x01, 0x60, 0x01, 0x5d, 0x60, 0x00,
+        0x00,
+    ];
+    code.extend_from_slice(&fake_lock);
+    code.extend(std::iter::repeat_n(0x5cu8, 32));
+    code.extend(std::iter::repeat_n(0x5du8, 32));
+    append_vyper_metadata(&mut code, (0, 3, 10), false);
+
+    let fp = analyze_vyper_fingerprint(&code).expect("Vyper metadata fingerprint");
+    assert_eq!(fp.era, VyperEra::Vyper03);
+    assert!(
+        !fp.evidence.iter().any(|e| e == "tload_tstore"),
+        "data-section 0x5c/0x5d bytes must not add tload_tstore evidence: {fp:?}"
+    );
+    assert!(
+        analyze_vyper_locks(&code).is_empty(),
+        "unreachable data-section TLOAD/TSTORE bytes must not produce lock findings"
+    );
+
+    // Post-CBOR immutable words containing 0x5c/0x5d must be stripped before decoding.
+    let mut code2 = vec![0x5b, 0x00];
+    append_vyper_metadata(&mut code2, (0, 4, 0), false);
+    let mut immutable_word = [0u8; 32];
+    immutable_word[..16].fill(0x5c);
+    immutable_word[16..].fill(0x5d);
+    code2.extend_from_slice(&immutable_word);
+    let fp2 = analyze_vyper_fingerprint(&code2).expect("Vyper 0.4 fingerprint");
+    assert!(
+        !fp2.evidence.iter().any(|e| e == "tload_tstore"),
+        "post-CBOR immutable 0x5c/0x5d bytes must not add tload_tstore evidence: {fp2:?}"
+    );
+    assert!(analyze_vyper_locks(&code2).is_empty());
+}
+
+#[test]
+fn post_cbor_malformed_and_spoofed_trailers_are_handled_safely() {
+    let metadata = vyper_metadata_map((0, 4, 0));
+    let mut code = vec![0x5b, 0x00];
+    let expected_cbor_end = code.len() + metadata.len() + 2;
+    append_metadata(&mut code, &metadata);
+
+    // Craft an immutable word whose final 2 bytes encode a length that would place CBOR at
+    // the original metadata offset if trusted at raw.len() (spoofed larger CBOR tail).
+    let fake_len = (metadata.len() + 32) as u16;
+    let mut word = [0x33u8; 32];
+    word[30..32].copy_from_slice(&fake_len.to_be_bytes());
+    code.extend_from_slice(&word);
+
+    let extracted = extract_post_cbor_immutables(&code).expect("real CBOR tail must win");
+    assert_eq!(extracted.immutable_start, expected_cbor_end);
+    assert_eq!(extracted.immutable_len, 32);
+    assert_eq!(extracted.immutable_words.len(), 1);
+
+    // Truncated trailer (not a multiple of 32) must be rejected without panicking.
+    let mut truncated = vec![0x5b, 0x00];
+    append_metadata(&mut truncated, &metadata);
+    truncated.extend_from_slice(&[0xaa; 16]);
+    assert!(extract_post_cbor_immutables(&truncated).is_none());
+    let _ = analyze_vyper_fingerprint(&truncated);
+    let _ = analyze_vyper_locks(&truncated);
+
+    // 2-byte CBOR length larger than the entire bytecode must be rejected safely.
+    let bogus = vec![0x5b, 0x00, 0x00, 0xff, 0xff];
+    assert!(extract_post_cbor_immutables(&bogus).is_none());
+    assert!(parse_metadata(&bogus).is_none());
+    let _ = analyze_vyper_fingerprint(&bogus);
+    let _ = analyze_vyper_locks(&bogus);
+}
+
+#[test]
+fn twenty_four_kib_bytecode_and_adversarial_inputs_are_bounded_and_deterministic() {
+    let mut asm = Asm::new();
+    asm.push_u64(1);
+    asm.op(0x5c);
+    asm.op(0x15);
+    asm.op(0x15);
+    asm.push_label("revert");
+    asm.op(0x57);
+    asm.push_u64(1);
+    asm.push_u64(1);
+    asm.op(0x5d); // acquire TSTORE(1, 1)
+    while asm.code.len() < 24 * 1024 - 512 {
+        asm.push_u64(0);
+        asm.op(0x50); // PUSH1 0; POP
+    }
+    asm.push_u64(0);
+    asm.push_u64(1);
+    asm.op(0x5d); // unlock TSTORE(1, 0)
+    asm.op(0x00);
+    asm.label("revert");
+    asm.op(0x5b);
+    asm.push_u64(0);
+    asm.push_u64(0);
+    asm.op(0xfd);
+    let mut code = asm.finish();
+    append_vyper_metadata(&mut code, (0, 4, 0), false);
+    assert!(
+        code.len() <= 24 * 1024,
+        "stress fixture must stay within 24 KiB, got {}",
+        code.len()
+    );
+    assert!(code.len() > 20 * 1024);
+
+    let locks_first = analyze_vyper_locks(&code);
+    let locks_second = analyze_vyper_locks(&code);
+    assert_eq!(locks_first, locks_second);
+    assert_eq!(locks_first.len(), 1);
+    assert_eq!(locks_first[0].mechanism, LockMechanism::Transient);
+    assert!(locks_first[0].unlock_balanced);
+
+    let fp_first = analyze_vyper_fingerprint(&code);
+    let fp_second = analyze_vyper_fingerprint(&code);
+    assert_eq!(fp_first, fp_second);
+    assert!(fp_first.is_some());
+
+    let (_, layout_first) = analyze_exec_and_layout(&code);
+    let (_, layout_second) = analyze_exec_and_layout(&code);
+    assert_eq!(layout_first, layout_second);
+
+    // Adversarial 24 KiB of stack-underflowing TLOAD/TSTORE bytes: bounded expression depth and
+    // zero panics, deterministic results.
+    for adversarial in [vec![0x5cu8; 24 * 1024], vec![0x5du8; 24 * 1024], {
+        let mut bytes = vec![0x5cu8; 24 * 1024 - 2];
+        bytes.extend_from_slice(&[0xff, 0xff]);
+        bytes
+    }] {
+        let l_first = analyze_vyper_locks(&adversarial);
+        let l_second = analyze_vyper_locks(&adversarial);
+        assert_eq!(l_first, l_second);
+        let f_first = analyze_vyper_fingerprint(&adversarial);
+        let f_second = analyze_vyper_fingerprint(&adversarial);
+        assert_eq!(f_first, f_second);
+        let _ = extract_post_cbor_immutables(&adversarial);
+        let (exec, _) = strip_metadata(&adversarial);
+        let insns = disassemble(exec);
+        let cfg = ControlFlowGraph::build(&insns);
+        let layout = analyze_storage_layout(&insns, &cfg);
+        let checks_first = detect_bounds_checks(&insns, &cfg, &layout);
+        let checks_second = detect_bounds_checks(&insns, &cfg, &layout);
+        assert_eq!(checks_first, checks_second);
+    }
 }
