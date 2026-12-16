@@ -40,6 +40,10 @@ const MAX_CONST_STORAGE: usize = 64;
 const MAX_EXPR_DEPTH: usize = 24;
 const MAX_PATH_STATES: usize = 20_000;
 const MAX_TOTAL_ANALYSIS_WORK: usize = 250_000;
+// EIP-4788 ring-buffer window: 8191 slots * 12 seconds per slot.
+const EIP4788_RING_WINDOW: u64 = 8191 * 12;
+const PECTRA_EXIT_REQUEST_SIZE: u64 = 0x38;
+const PECTRA_CONSOLIDATION_REQUEST_SIZE: u64 = 0x60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,11 +96,14 @@ pub fn analyze_contract(bytecode: &[u8]) -> SecurityReport {
         if call.target != SystemTarget::Eip4788 {
             continue;
         }
+        let pre_guarded =
+            has_dominating_window_guard(call, &doms, &summaries, &cfg, &mut revert_cache);
         let check = verify_post_checks(
             call.pc,
             call.block_pc,
             true,
             true,
+            !pre_guarded,
             &cfg,
             &summaries,
             &mut revert_cache,
@@ -108,7 +115,10 @@ pub fn analyze_contract(bytecode: &[u8]) -> SecurityReport {
                 missing.push("call status");
             }
             if check.missing_root {
-                missing.push("non-zero beacon root");
+                missing.push("returndata >= 32 / non-zero beacon root");
+            }
+            if check.missing_timestamp {
+                missing.push("timestamp ring-buffer window");
             }
             if missing.is_empty() {
                 missing.push("valid post-call checks");
@@ -131,17 +141,16 @@ pub fn analyze_contract(bytecode: &[u8]) -> SecurityReport {
         if !matches!(call.target, SystemTarget::Eip7002 | SystemTarget::Eip7251) {
             continue;
         }
-        let is_request_call =
-            call.kind == CallKind::Call && call.args_size.is_some_and(|size| size > 0);
+        let (contract_name, expected_size) = if call.target == SystemTarget::Eip7002 {
+            ("EIP-7002", PECTRA_EXIT_REQUEST_SIZE)
+        } else {
+            ("EIP-7251", PECTRA_CONSOLIDATION_REQUEST_SIZE)
+        };
+        let is_request_call = call.kind == CallKind::Call && call.args_size == Some(expected_size);
         if !is_request_call {
-            // Read-only getFee() STATICCALL (argsSize == 0) is not a validator action.
+            // Read-only fee queries and malformed-size calls are not validator actions.
             continue;
         }
-        let contract_name = if call.target == SystemTarget::Eip7002 {
-            "EIP-7002"
-        } else {
-            "EIP-7251"
-        };
 
         // Detector 2: dominating polarity-checked CALLER authorization guard.
         if !has_dominating_auth_guard(call, &doms, &summaries, &cfg, &mut revert_cache) {
@@ -161,6 +170,7 @@ pub fn analyze_contract(bytecode: &[u8]) -> SecurityReport {
             call.pc,
             call.block_pc,
             true,
+            false,
             false,
             &cfg,
             &summaries,
@@ -193,8 +203,13 @@ pub fn analyze_contract(bytecode: &[u8]) -> SecurityReport {
     }
 
     // Detector 4: state mutation after EIP-4788 read without SHA-256 precompile.
-    let beacon_mutations =
-        find_beacon_root_mutations_without_sha256(&cfg, &reachable, &summaries, &mut work);
+    let beacon_mutations = find_beacon_root_mutations_without_sha256(
+        &cfg,
+        &reachable,
+        &summaries,
+        &mut revert_cache,
+        &mut work,
+    );
     for (mutation_pc, query_pc) in beacon_mutations {
         findings.insert(Finding {
             detector: Detector::BeaconRootConsumedWithoutSszSha256Proof,
@@ -1222,6 +1237,30 @@ struct PostCheckResult {
     ok: bool,
     missing_status: bool,
     missing_root: bool,
+    missing_timestamp: bool,
+}
+
+fn record_missing_flags(
+    result: &mut PostCheckResult,
+    need_status: bool,
+    need_root: bool,
+    need_timestamp: bool,
+    status_ok: bool,
+    root_ok: bool,
+    timestamp_ok: bool,
+) {
+    if (need_status && !status_ok) || (need_root && !root_ok) || (need_timestamp && !timestamp_ok) {
+        result.ok = false;
+        if need_status && !status_ok {
+            result.missing_status = true;
+        }
+        if need_root && !root_ok {
+            result.missing_root = true;
+        }
+        if need_timestamp && !timestamp_ok {
+            result.missing_timestamp = true;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,27 +1269,29 @@ fn verify_post_checks(
     call_block: usize,
     need_status: bool,
     need_root: bool,
+    need_timestamp: bool,
     cfg: &evm_re::cfg::ControlFlowGraph,
     summaries: &BTreeMap<usize, BlockSummary>,
     revert_cache: &mut RevertCache,
     work: &mut usize,
 ) -> PostCheckResult {
-    let mut stack = vec![(call_block, call_pc + 1, false, false)];
-    let mut visited: BTreeSet<(usize, usize, bool, bool)> = BTreeSet::new();
+    let mut stack = vec![(call_block, call_pc + 1, false, false, false)];
+    let mut visited: BTreeSet<(usize, usize, bool, bool, bool)> = BTreeSet::new();
     let mut result = PostCheckResult {
         ok: true,
         missing_status: false,
         missing_root: false,
+        missing_timestamp: false,
     };
 
     let mut states_seen = 0usize;
-    while let Some((block_pc, start_pc, status_ok, root_ok)) = stack.pop() {
+    while let Some((block_pc, start_pc, status_ok, root_ok, timestamp_ok)) = stack.pop() {
         states_seen += 1;
         *work += 1;
         if *work > MAX_TOTAL_ANALYSIS_WORK || states_seen > MAX_PATH_STATES {
             return result;
         }
-        if !visited.insert((block_pc, start_pc, status_ok, root_ok)) {
+        if !visited.insert((block_pc, start_pc, status_ok, root_ok, timestamp_ok)) {
             continue;
         }
         let Some(block) = cfg.blocks.get(&block_pc) else {
@@ -1262,25 +1303,24 @@ fn verify_post_checks(
 
         let mut cur_status = status_ok;
         let mut cur_root = root_ok;
+        let mut cur_timestamp = timestamp_ok;
         let mut branch_handled = false;
 
         for event in &summary.events {
             match event {
                 Event::Call(call) if call.pc >= start_pc => {
-                    if call.pc == call_pc && start_pc == call_pc + 1 {
-                        continue;
-                    }
+                    let _ = call;
                 }
                 Event::Mutation { pc } if *pc >= start_pc => {
-                    if (need_status && !cur_status) || (need_root && !cur_root) {
-                        result.ok = false;
-                        if need_status && !cur_status {
-                            result.missing_status = true;
-                        }
-                        if need_root && !cur_root {
-                            result.missing_root = true;
-                        }
-                    }
+                    record_missing_flags(
+                        &mut result,
+                        need_status,
+                        need_root,
+                        need_timestamp,
+                        cur_status,
+                        cur_root,
+                        cur_timestamp,
+                    );
                 }
                 Event::Check(check) if check.pc >= start_pc => {
                     branch_handled = true;
@@ -1297,7 +1337,13 @@ fn verify_post_checks(
                         if let Some(target) = continue_target
                             && let Some(next_block) = cfg.blocks.get(&target)
                         {
-                            stack.push((target, insns_start_pc(next_block), cur_status, cur_root));
+                            stack.push((
+                                target,
+                                insns_start_pc(next_block),
+                                cur_status,
+                                cur_root,
+                                cur_timestamp,
+                            ));
                         }
                         continue;
                     }
@@ -1310,7 +1356,7 @@ fn verify_post_checks(
                             revert_cache,
                         )
                         .or_else(|| {
-                            check_branch_for_atom(
+                            check_branch_for_size(
                                 check,
                                 PredAtom::ReturnDataSize(call_pc),
                                 cfg,
@@ -1322,14 +1368,45 @@ fn verify_post_checks(
                         if let Some(target) = continue_target
                             && let Some(next_block) = cfg.blocks.get(&target)
                         {
-                            stack.push((target, insns_start_pc(next_block), cur_status, cur_root));
+                            stack.push((
+                                target,
+                                insns_start_pc(next_block),
+                                cur_status,
+                                cur_root,
+                                cur_timestamp,
+                            ));
+                        }
+                        continue;
+                    }
+                    if need_timestamp
+                        && !cur_timestamp
+                        && let Some(continue_target) =
+                            check_branch_for_window(check, cfg, revert_cache)
+                    {
+                        cur_timestamp = true;
+                        if let Some(target) = continue_target
+                            && let Some(next_block) = cfg.blocks.get(&target)
+                        {
+                            stack.push((
+                                target,
+                                insns_start_pc(next_block),
+                                cur_status,
+                                cur_root,
+                                cur_timestamp,
+                            ));
                         }
                         continue;
                     }
                     // Not a valid check for an outstanding requirement: follow both edges.
                     for target in successor_blocks(cfg, block_pc) {
                         if let Some(next_block) = cfg.blocks.get(&target) {
-                            stack.push((target, insns_start_pc(next_block), cur_status, cur_root));
+                            stack.push((
+                                target,
+                                insns_start_pc(next_block),
+                                cur_status,
+                                cur_root,
+                                cur_timestamp,
+                            ));
                         }
                     }
                 }
@@ -1341,38 +1418,43 @@ fn verify_post_checks(
             continue;
         }
 
-        let ok_flags = (!need_status || cur_status) && (!need_root || cur_root);
         if block.ends_with_revert {
             continue;
         }
         if block.ends_with_return || block.ends_with_stop {
-            if !ok_flags {
-                result.ok = false;
-                if need_status && !cur_status {
-                    result.missing_status = true;
-                }
-                if need_root && !cur_root {
-                    result.missing_root = true;
-                }
-            }
+            record_missing_flags(
+                &mut result,
+                need_status,
+                need_root,
+                need_timestamp,
+                cur_status,
+                cur_root,
+                cur_timestamp,
+            );
             continue;
         }
         let succs = successor_blocks(cfg, block_pc);
         if succs.is_empty() {
-            if !ok_flags {
-                result.ok = false;
-                if need_status && !cur_status {
-                    result.missing_status = true;
-                }
-                if need_root && !cur_root {
-                    result.missing_root = true;
-                }
-            }
+            record_missing_flags(
+                &mut result,
+                need_status,
+                need_root,
+                need_timestamp,
+                cur_status,
+                cur_root,
+                cur_timestamp,
+            );
             continue;
         }
         for target in succs {
             if let Some(next_block) = cfg.blocks.get(&target) {
-                stack.push((target, insns_start_pc(next_block), cur_status, cur_root));
+                stack.push((
+                    target,
+                    insns_start_pc(next_block),
+                    cur_status,
+                    cur_root,
+                    cur_timestamp,
+                ));
             }
         }
     }
@@ -1397,6 +1479,23 @@ fn is_pred_atom(v: &Val, atom: PredAtom) -> bool {
         (Val::CallStatus(pc), PredAtom::Status(target)) => *pc == target,
         (Val::ReturnData(pc), PredAtom::ReturnData(target)) => *pc == target,
         (Val::ReturnDataSize(pc), PredAtom::ReturnDataSize(target)) => *pc == target,
+        _ => false,
+    }
+}
+
+fn is_boolean_expr(v: &Val) -> bool {
+    match v {
+        Val::Const(w) => word_is_zero(w) || word_eq_u64(w, 1),
+        Val::Unary { op: 0x15, .. } => true,
+        Val::Bin {
+            op: 0x10 | 0x11 | 0x14,
+            ..
+        } => true,
+        Val::Bin {
+            op: 0x16 | 0x17,
+            lhs,
+            rhs,
+        } => is_boolean_expr(lhs) && is_boolean_expr(rhs),
         _ => false,
     }
 }
@@ -1436,10 +1535,8 @@ fn eval_pred_nz(v: &Val, atom: PredAtom, atom_zero: bool) -> Option<bool> {
     match v {
         Val::Const(w) => Some(!word_is_zero(w)),
         Val::Unary { op: 0x15, arg } => Some(!eval_pred_nz(arg, atom, atom_zero)?),
-        Val::Unary { op: 0x19, arg } => {
-            let inner_nz = eval_pred_nz(arg, atom, atom_zero)?;
-            Some(!inner_nz)
-        }
+        // Bitwise NOT is not a logical negation for arbitrary 256-bit values.
+        Val::Unary { op: 0x19, .. } => None,
         Val::Bin { op: 0x14, lhs, rhs } => {
             if let Val::Const(w) = rhs.as_ref() {
                 if word_is_zero(w) {
@@ -1461,17 +1558,295 @@ fn eval_pred_nz(v: &Val, atom: PredAtom, atom_zero: bool) -> Option<bool> {
             }
             None
         }
-        Val::Bin { op: 0x16, lhs, rhs } => {
+        Val::Bin { op: 0x16, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
             let a = eval_pred_nz(lhs, atom, atom_zero)?;
             let b = eval_pred_nz(rhs, atom, atom_zero)?;
             Some(a && b)
         }
-        Val::Bin { op: 0x17, lhs, rhs } => {
+        Val::Bin { op: 0x17, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
             let a = eval_pred_nz(lhs, atom, atom_zero)?;
             let b = eval_pred_nz(rhs, atom, atom_zero)?;
             Some(a || b)
         }
         _ => None,
+    }
+}
+
+/// For RETURNDATASIZE checks, returns `(uniform_truth_when_size_lt_32, depends_on_atom)`.
+/// A valid size guard must be guaranteed to route every short return (< 32 bytes)
+/// to a reverting branch; weaker checks like `returndatasize != 0` do not qualify.
+fn eval_size_bad_uniform(v: &Val, atom: PredAtom) -> Option<(bool, bool)> {
+    if is_pred_atom(v, atom) {
+        return None;
+    }
+    match v {
+        Val::Const(w) => Some((!word_is_zero(w), false)),
+        Val::Unary { op: 0x15, arg } => {
+            let (truth, depends) = eval_size_bad_uniform(arg, atom)?;
+            Some((!truth, depends))
+        }
+        Val::Unary { op: 0x19, .. } => None,
+        Val::Bin { op: 0x10, lhs, rhs } => classify_size_cmp(0x10, lhs, rhs, atom),
+        Val::Bin { op: 0x11, lhs, rhs } => classify_size_cmp(0x11, lhs, rhs, atom),
+        Val::Bin { op: 0x14, lhs, rhs } => {
+            if let Val::Const(w) = rhs.as_ref()
+                && word_is_zero(w)
+                && is_boolean_expr(lhs)
+            {
+                let (truth, depends) = eval_size_bad_uniform(lhs, atom)?;
+                return Some((!truth, depends));
+            }
+            if let Val::Const(w) = lhs.as_ref()
+                && word_is_zero(w)
+                && is_boolean_expr(rhs)
+            {
+                let (truth, depends) = eval_size_bad_uniform(rhs, atom)?;
+                return Some((!truth, depends));
+            }
+            classify_size_cmp(0x14, lhs, rhs, atom)
+        }
+        Val::Bin { op: 0x16, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (a, da) = eval_size_bad_uniform(lhs, atom)?;
+            let (b, db) = eval_size_bad_uniform(rhs, atom)?;
+            Some((a && b, da || db))
+        }
+        Val::Bin { op: 0x17, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (a, da) = eval_size_bad_uniform(lhs, atom)?;
+            let (b, db) = eval_size_bad_uniform(rhs, atom)?;
+            Some((a || b, da || db))
+        }
+        _ => None,
+    }
+}
+
+fn classify_size_cmp(op: u8, lhs: &Val, rhs: &Val, atom: PredAtom) -> Option<(bool, bool)> {
+    let (constant, swapped) = if is_pred_atom(lhs, atom) {
+        (const_u64(rhs)?, false)
+    } else if is_pred_atom(rhs, atom) {
+        (const_u64(lhs)?, true)
+    } else {
+        return None;
+    };
+    let op = if swapped {
+        match op {
+            0x10 => 0x11,
+            0x11 => 0x10,
+            other => other,
+        }
+    } else {
+        op
+    };
+    let uniform = match op {
+        // size < c
+        0x10 => {
+            if constant >= 32 {
+                Some(true)
+            } else if constant == 0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        // size > c
+        0x11 => {
+            if constant >= 31 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        // size == c
+        0x14 => {
+            if constant >= 32 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    uniform.map(|truth| (truth, true))
+}
+
+fn check_branch_for_size(
+    check: &CheckEvent,
+    atom: PredAtom,
+    cfg: &evm_re::cfg::ControlFlowGraph,
+    revert_cache: &mut RevertCache,
+) -> Option<Option<usize>> {
+    let (bad_truth, depends) = eval_size_bad_uniform(&check.cond, atom)?;
+    if !depends {
+        return None;
+    }
+    let true_reverts = is_revert_target(cfg, check.true_target, revert_cache);
+    let false_reverts = is_revert_target(cfg, check.false_target, revert_cache);
+    if bad_truth {
+        if true_reverts && !false_reverts {
+            Some(check.false_target)
+        } else {
+            None
+        }
+    } else if false_reverts && !true_reverts {
+        Some(check.true_target)
+    } else {
+        None
+    }
+}
+
+fn is_timestamp_value(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::CallDataLoad
+            | Val::MemLoad(_)
+            | Val::SLoad(_)
+            | Val::Keccak(_)
+            | Val::MappingKey { .. }
+            | Val::ReturnData(_)
+            | Val::Unknown
+    )
+}
+
+fn timestamp_delta(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::Bin { op: 0x03, lhs, rhs }
+            if matches!(lhs.as_ref(), Val::Timestamp) && is_timestamp_value(rhs)
+    )
+}
+
+fn timestamp_plus_window(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::Bin { op: 0x01, lhs, rhs }
+            if (const_is_u64(lhs, EIP4788_RING_WINDOW) && is_timestamp_value(rhs))
+                || (const_is_u64(rhs, EIP4788_RING_WINDOW) && is_timestamp_value(lhs))
+    )
+}
+
+fn const_is_u64(v: &Val, expected: u64) -> bool {
+    matches!(v, Val::Const(w) if word_eq_u64(w, expected))
+}
+
+fn classify_window_cmp(op: u8, lhs: &Val, rhs: &Val) -> Option<(bool, bool)> {
+    match op {
+        // lhs > rhs: bad when lhs is stale delta > window, future ts > now,
+        // or now > ts + window; good when window + 1 > delta.
+        0x11 => {
+            let bad = (timestamp_delta(lhs) && const_is_u64(rhs, EIP4788_RING_WINDOW))
+                || (is_timestamp_value(lhs) && matches!(rhs, Val::Timestamp))
+                || (matches!(lhs, Val::Timestamp) && timestamp_plus_window(rhs));
+            if bad {
+                Some((true, false))
+            } else if const_is_u64(lhs, EIP4788_RING_WINDOW + 1) && timestamp_delta(rhs) {
+                Some((false, true))
+            } else {
+                None
+            }
+        }
+        // lhs < rhs: bad when window < delta, future ts > now, or
+        // ts + window < now; good when delta < window + 1.
+        0x10 => {
+            let bad = (const_is_u64(lhs, EIP4788_RING_WINDOW) && timestamp_delta(rhs))
+                || (matches!(lhs, Val::Timestamp) && is_timestamp_value(rhs))
+                || (timestamp_plus_window(lhs) && matches!(rhs, Val::Timestamp));
+            if bad {
+                Some((true, false))
+            } else if timestamp_delta(lhs) && const_is_u64(rhs, EIP4788_RING_WINDOW + 1) {
+                Some((false, true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns `(truth_when_out_of_window, truth_when_in_window)` for a timestamp
+/// ring-buffer window predicate.
+fn eval_window_truth(v: &Val) -> Option<(bool, bool)> {
+    match v {
+        Val::Const(w) => {
+            let nz = !word_is_zero(w);
+            Some((nz, nz))
+        }
+        Val::Unary { op: 0x15, arg } => {
+            let (bad, good) = eval_window_truth(arg)?;
+            Some((!bad, !good))
+        }
+        Val::Unary { op: 0x19, .. } => None,
+        Val::Bin { op, lhs, rhs } if matches!(*op, 0x10 | 0x11) => {
+            classify_window_cmp(*op, lhs, rhs)
+        }
+        Val::Bin { op: 0x14, lhs, rhs } => {
+            if let Val::Const(w) = rhs.as_ref()
+                && word_is_zero(w)
+                && is_boolean_expr(lhs)
+            {
+                let (bad, good) = eval_window_truth(lhs)?;
+                return Some((!bad, !good));
+            }
+            if let Val::Const(w) = lhs.as_ref()
+                && word_is_zero(w)
+                && is_boolean_expr(rhs)
+            {
+                let (bad, good) = eval_window_truth(rhs)?;
+                return Some((!bad, !good));
+            }
+            None
+        }
+        Val::Bin { op: 0x16, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (b1, g1) = eval_window_truth(lhs)?;
+            let (b2, g2) = eval_window_truth(rhs)?;
+            Some((b1 && b2, g1 && g2))
+        }
+        Val::Bin { op: 0x17, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (b1, g1) = eval_window_truth(lhs)?;
+            let (b2, g2) = eval_window_truth(rhs)?;
+            Some((b1 || b2, g1 || g2))
+        }
+        _ => None,
+    }
+}
+
+fn check_branch_for_window(
+    check: &CheckEvent,
+    cfg: &evm_re::cfg::ControlFlowGraph,
+    revert_cache: &mut RevertCache,
+) -> Option<Option<usize>> {
+    let (bad_truth, good_truth) = eval_window_truth(&check.cond)?;
+    if bad_truth == good_truth {
+        return None;
+    }
+    let true_reverts = is_revert_target(cfg, check.true_target, revert_cache);
+    let false_reverts = is_revert_target(cfg, check.false_target, revert_cache);
+    if bad_truth {
+        if true_reverts && !false_reverts {
+            Some(check.false_target)
+        } else {
+            None
+        }
+    } else if false_reverts && !true_reverts {
+        Some(check.true_target)
+    } else {
+        None
+    }
+}
+
+/// Normalized operands accepted on the authority side of `CALLER == authority`.
+fn is_authority_operand(v: &Val) -> bool {
+    match v {
+        // A nonzero constant address is an authority; zero is not (e.g.
+        // `msg.sender != address(0)` is a sanity check, not authorization).
+        Val::Const(w) => !word_is_zero(w),
+        Val::SLoad(inner) => matches!(
+            inner.as_ref(),
+            Val::Const(_)
+                | Val::MappingKey {
+                    key_is_caller: true,
+                    ..
+                }
+        ),
+        _ => false,
     }
 }
 
@@ -1488,10 +1863,7 @@ fn is_caller_test_atom(v: &Val) -> bool {
             } else {
                 lhs
             };
-            matches!(
-                other.as_ref(),
-                Val::SLoad(_) | Val::Const(_) | Val::MappingKey { .. }
-            ) && !matches!(other.as_ref(), Val::Origin)
+            is_authority_operand(other)
         }
         Val::SLoad(inner) => matches!(
             inner.as_ref(),
@@ -1500,10 +1872,6 @@ fn is_caller_test_atom(v: &Val) -> bool {
                 ..
             }
         ),
-        Val::MappingKey {
-            key_is_caller: true,
-            ..
-        } => true,
         _ => false,
     }
 }
@@ -1519,10 +1887,12 @@ fn eval_auth_truth(v: &Val) -> Option<(bool, bool)> {
             let nz = !word_is_zero(w);
             Some((nz, nz))
         }
-        Val::Unary { op: 0x15, arg } | Val::Unary { op: 0x19, arg } => {
+        Val::Unary { op: 0x15, arg } => {
             let (a, u) = eval_auth_truth(arg)?;
             Some((!a, !u))
         }
+        // Bitwise NOT is not logical negation.
+        Val::Unary { op: 0x19, .. } => None,
         Val::Bin { op: 0x14, lhs, rhs } => {
             if let Val::Const(w) = rhs.as_ref()
                 && word_is_zero(w)
@@ -1574,6 +1944,34 @@ fn check_branch_for_auth(
     }
 }
 
+fn has_dominating_window_guard(
+    call: &CallEvent,
+    doms: &BTreeMap<usize, BTreeSet<usize>>,
+    summaries: &BTreeMap<usize, BlockSummary>,
+    cfg: &evm_re::cfg::ControlFlowGraph,
+    revert_cache: &mut RevertCache,
+) -> bool {
+    let Some(call_doms) = doms.get(&call.block_pc) else {
+        return false;
+    };
+    for &guard_block in call_doms {
+        if guard_block == call.block_pc {
+            continue;
+        }
+        let Some(summary) = summaries.get(&guard_block) else {
+            continue;
+        };
+        for event in &summary.events {
+            if let Event::Check(check) = event
+                && check_branch_for_window(check, cfg, revert_cache).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_dominating_auth_guard(
     call: &CallEvent,
     doms: &BTreeMap<usize, BTreeSet<usize>>,
@@ -1611,8 +2009,17 @@ fn is_dynamic_fee(v: &Val, calls: &BTreeMap<usize, CallEvent>) -> bool {
                 && call.kind == CallKind::StaticCall
                 && call.args_size == Some(0)
         }),
-        Val::Bin { lhs, rhs, .. } => is_dynamic_fee(lhs, calls) || is_dynamic_fee(rhs, calls),
-        Val::Unary { arg, .. } => is_dynamic_fee(arg, calls),
+        Val::Bin { op, lhs, rhs } => {
+            match *op {
+                // Annihilating operations cannot carry the dynamic fee value.
+                0x02 | 0x16 if const_zero(lhs) || const_zero(rhs) => return false,
+                0x03 | 0x18 if lhs == rhs => return false,
+                _ => {}
+            }
+            is_dynamic_fee(lhs, calls) || is_dynamic_fee(rhs, calls)
+        }
+        // Boolean transforms (ISZERO/NOT) cannot forward a fee.
+        Val::Unary { .. } => false,
         Val::SLoad(inner) | Val::Keccak(inner) => is_dynamic_fee(inner, calls),
         Val::MappingKey { key, slot, .. } => {
             is_dynamic_fee(key, calls) || is_dynamic_fee(slot, calls)
@@ -1621,29 +2028,121 @@ fn is_dynamic_fee(v: &Val, calls: &BTreeMap<usize, CallEvent>) -> bool {
     }
 }
 
+fn is_return_atom(v: &Val, pc: usize) -> bool {
+    matches!(v, Val::ReturnData(target) if *target == pc)
+}
+
+/// Returns `(truth_when_equal, truth_when_not_equal)` for an expression that
+/// compares the SHA-256 proof root against the EIP-4788 beacon root.
+fn eval_link_truth(v: &Val, sha_pc: usize, beacon_pc: usize) -> Option<(bool, bool)> {
+    match v {
+        Val::Bin { op: 0x14, lhs, rhs } => {
+            let direct = (is_return_atom(lhs, sha_pc) && is_return_atom(rhs, beacon_pc))
+                || (is_return_atom(lhs, beacon_pc) && is_return_atom(rhs, sha_pc));
+            if direct {
+                return Some((true, false));
+            }
+            if let Val::Const(w) = rhs.as_ref() {
+                if is_boolean_expr(lhs) && word_is_zero(w) {
+                    let (eq, neq) = eval_link_truth(lhs, sha_pc, beacon_pc)?;
+                    return Some((!eq, !neq));
+                }
+                if is_boolean_expr(lhs) && word_eq_u64(w, 1) {
+                    return eval_link_truth(lhs, sha_pc, beacon_pc);
+                }
+            }
+            if let Val::Const(w) = lhs.as_ref() {
+                if is_boolean_expr(rhs) && word_is_zero(w) {
+                    let (eq, neq) = eval_link_truth(rhs, sha_pc, beacon_pc)?;
+                    return Some((!eq, !neq));
+                }
+                if is_boolean_expr(rhs) && word_eq_u64(w, 1) {
+                    return eval_link_truth(rhs, sha_pc, beacon_pc);
+                }
+            }
+            None
+        }
+        Val::Const(w) => {
+            let nz = !word_is_zero(w);
+            Some((nz, nz))
+        }
+        Val::Unary { op: 0x15, arg } => {
+            let (eq, neq) = eval_link_truth(arg, sha_pc, beacon_pc)?;
+            Some((!eq, !neq))
+        }
+        Val::Unary { op: 0x19, .. } => None,
+        Val::Bin { op: 0x16, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (e1, n1) = eval_link_truth(lhs, sha_pc, beacon_pc)?;
+            let (e2, n2) = eval_link_truth(rhs, sha_pc, beacon_pc)?;
+            Some((e1 && e2, n1 && n2))
+        }
+        Val::Bin { op: 0x17, lhs, rhs } if is_boolean_expr(lhs) && is_boolean_expr(rhs) => {
+            let (e1, n1) = eval_link_truth(lhs, sha_pc, beacon_pc)?;
+            let (e2, n2) = eval_link_truth(rhs, sha_pc, beacon_pc)?;
+            Some((e1 || e2, n1 || n2))
+        }
+        _ => None,
+    }
+}
+
+fn check_branch_for_root_link(
+    check: &CheckEvent,
+    sha_pc: usize,
+    beacon_pc: usize,
+    cfg: &evm_re::cfg::ControlFlowGraph,
+    revert_cache: &mut RevertCache,
+) -> Option<Option<usize>> {
+    let (eq_truth, neq_truth) = eval_link_truth(&check.cond, sha_pc, beacon_pc)?;
+    if eq_truth == neq_truth {
+        return None;
+    }
+    let true_reverts = is_revert_target(cfg, check.true_target, revert_cache);
+    let false_reverts = is_revert_target(cfg, check.false_target, revert_cache);
+    // Bad case is inequality; it must route to a revert branch.
+    if neq_truth {
+        if true_reverts && !false_reverts {
+            Some(check.false_target)
+        } else {
+            None
+        }
+    } else if false_reverts && !true_reverts {
+        Some(check.true_target)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ProofPathState {
+    beacon_pc: Option<usize>,
+    sha_pc: Option<usize>,
+    sha_status_ok: bool,
+    root_linked: bool,
+}
+
 fn find_beacon_root_mutations_without_sha256(
     cfg: &evm_re::cfg::ControlFlowGraph,
     reachable: &BTreeSet<usize>,
     summaries: &BTreeMap<usize, BlockSummary>,
+    revert_cache: &mut RevertCache,
     work: &mut usize,
 ) -> BTreeSet<(usize, usize)> {
-    // State bits: bit 0 = EIP-4788 queried, bit 1 = SHA-256 precompile called.
-    let mut stack: Vec<(usize, usize, u8, usize)> = Vec::new();
-    let mut visited: BTreeSet<(usize, usize, u8)> = BTreeSet::new();
+    let mut stack: Vec<(usize, usize, ProofPathState)> = Vec::new();
+    let mut visited: BTreeSet<(usize, usize, ProofPathState)> = BTreeSet::new();
     let mut findings: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     if reachable.contains(&0) {
         let start = cfg.blocks.get(&0).map(insns_start_pc).unwrap_or(0);
-        stack.push((0, start, 0, 0));
+        stack.push((0, start, ProofPathState::default()));
     }
     let mut states_seen = 0usize;
-    while let Some((block_pc, start_pc, flags, query_pc)) = stack.pop() {
+    while let Some((block_pc, start_pc, mut state)) = stack.pop() {
         states_seen += 1;
         *work += 1;
         if *work > MAX_TOTAL_ANALYSIS_WORK || states_seen > MAX_PATH_STATES {
             break;
         }
-        if !visited.insert((block_pc, start_pc, flags)) {
+        if !visited.insert((block_pc, start_pc, state)) {
             continue;
         }
         let Some(block) = cfg.blocks.get(&block_pc) else {
@@ -1652,29 +2151,84 @@ fn find_beacon_root_mutations_without_sha256(
         let Some(summary) = summaries.get(&block_pc) else {
             continue;
         };
-        let mut cur_flags = flags;
-        let mut cur_query_pc = query_pc;
+
+        let mut branch_handled = false;
         for event in &summary.events {
             match event {
                 Event::Call(call) if call.pc >= start_pc => match call.target {
                     SystemTarget::Eip4788 => {
-                        cur_flags |= 1;
-                        if cur_query_pc == 0 {
-                            cur_query_pc = call.pc;
-                        }
+                        state = ProofPathState {
+                            beacon_pc: Some(call.pc),
+                            sha_pc: None,
+                            sha_status_ok: false,
+                            root_linked: false,
+                        };
                     }
-                    SystemTarget::Sha256 => {
-                        cur_flags |= 2;
+                    SystemTarget::Sha256 if state.beacon_pc.is_some() => {
+                        state.sha_pc = Some(call.pc);
+                        state.sha_status_ok = false;
+                        state.root_linked = false;
                     }
                     _ => {}
                 },
-                Event::Mutation { pc }
-                    if *pc >= start_pc && cur_flags & 1 != 0 && cur_flags & 2 == 0 =>
-                {
-                    findings.insert((*pc, cur_query_pc));
+                Event::Mutation { pc } if *pc >= start_pc => {
+                    if let Some(query_pc) = state.beacon_pc
+                        && !(state.sha_status_ok && state.root_linked)
+                    {
+                        findings.insert((*pc, query_pc));
+                    }
+                }
+                Event::Check(check) if check.pc >= start_pc => {
+                    branch_handled = true;
+                    let mut handled: Option<Option<usize>> = None;
+                    if let Some(sha_pc) = state.sha_pc {
+                        if !state.sha_status_ok
+                            && let Some(continue_target) = check_branch_for_atom(
+                                check,
+                                PredAtom::Status(sha_pc),
+                                cfg,
+                                revert_cache,
+                            )
+                        {
+                            state.sha_status_ok = true;
+                            handled = Some(continue_target);
+                        }
+                        if handled.is_none()
+                            && !state.root_linked
+                            && let Some(beacon_pc) = state.beacon_pc
+                            && let Some(continue_target) = check_branch_for_root_link(
+                                check,
+                                sha_pc,
+                                beacon_pc,
+                                cfg,
+                                revert_cache,
+                            )
+                        {
+                            state.root_linked = true;
+                            handled = Some(continue_target);
+                        }
+                    }
+                    if let Some(continue_target) = handled {
+                        if let Some(target) = continue_target
+                            && let Some(next_block) = cfg.blocks.get(&target)
+                        {
+                            stack.push((target, insns_start_pc(next_block), state));
+                        }
+                    } else {
+                        for target in successor_blocks(cfg, block_pc) {
+                            if let Some(next_block) = cfg.blocks.get(&target) {
+                                stack.push((target, insns_start_pc(next_block), state));
+                            }
+                        }
+                    }
+                    break;
                 }
                 _ => {}
             }
+        }
+
+        if branch_handled {
+            continue;
         }
         if block.ends_with_revert || block.ends_with_return || block.ends_with_stop {
             continue;
@@ -1684,7 +2238,7 @@ fn find_beacon_root_mutations_without_sha256(
                 continue;
             }
             if let Some(next) = cfg.blocks.get(&target) {
-                stack.push((target, insns_start_pc(next), cur_flags, cur_query_pc));
+                stack.push((target, insns_start_pc(next), state));
             }
         }
     }
@@ -1759,6 +2313,14 @@ impl Asm {
         self.code.extend_from_slice(&[0, 0]);
         self.fixups.push((imm_at, target.to_string()));
         self.code.push(0x57);
+    }
+
+    fn jump(&mut self, target: &str) {
+        self.code.push(0x61);
+        let imm_at = self.code.len();
+        self.code.extend_from_slice(&[0, 0]);
+        self.fixups.push((imm_at, target.to_string()));
+        self.code.push(0x56);
     }
 
     fn finish(mut self) -> Vec<u8> {
@@ -1849,14 +2411,54 @@ fn push_addr_encoding(asm: &mut Asm, addr: &[u8; 20], encoding: AddrEncoding) {
 }
 
 fn pectra_request_call(asm: &mut Asm, addr: &[u8; 20], value_bytes: &[u8]) {
+    let args_size = if addr == &EIP7251_ADDR { 0x60 } else { 0x38 };
     asm.push1(0x00); // retSize
     asm.push1(0x00); // retOff
-    asm.push1(0x38); // argsSize = 56-byte withdrawal request (or 96 for consolidation)
+    asm.push1(args_size); // 56-byte exit/withdrawal or 96-byte consolidation
     asm.push1(0x00); // argsOff
     asm.ops(value_bytes);
     push_addr_encoding(asm, addr, AddrEncoding::Min);
     asm.op(0x5a); // GAS
     asm.op(0xf1); // CALL
+}
+
+fn timestamp_window_guard(asm: &mut Asm) {
+    // if (TIMESTAMP - ts > 98292) revert
+    asm.push_exact(&[0x01, 0x7f, 0xf4]); // PUSH3 98292
+    asm.push0();
+    asm.op(0x35); // CALLDATALOAD(0) -> ts
+    asm.op(0x42); // TIMESTAMP
+    asm.op(0x03); // SUB(TIMESTAMP, ts)
+    asm.op(0x11); // GT(delta, 98292)
+    asm.jumpi("revert");
+}
+
+fn sha256_addr() -> [u8; 20] {
+    let mut addr = [0u8; 20];
+    addr[19] = 0x02;
+    addr
+}
+
+fn checked_eip4788_call(asm: &mut Asm) {
+    minimal_eip4788_call(asm, AddrEncoding::Min);
+    checked_status(asm);
+    asm.push1(0x00);
+    asm.op(0x51); // MLOAD(retOff) = root
+    asm.op(0x15); // ISZERO(root)
+    asm.jumpi("revert");
+}
+
+fn checked_linked_sha256_proof(asm: &mut Asm) {
+    // Withdrawals/consolidations: fee query + request helper.
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    checked_status(asm);
+    asm.push1(0x20);
+    asm.op(0x51); // computedRoot
+    asm.push1(0x00);
+    asm.op(0x51); // beaconRoot from EIP-4788 retOff 0
+    asm.op(0x14); // EQ
+    asm.op(0x15); // ISZERO(EQ) -> unequal
+    asm.jumpi("revert");
 }
 
 fn checked_status(asm: &mut Asm) {
@@ -1926,7 +2528,8 @@ fn push20_and_push32_right_aligned_pectra_addresses_are_recognized() {
             let mut asm = Asm::new();
             asm.push1(0x00);
             asm.push1(0x00);
-            asm.push1(0x38);
+            let args_size = if addr == &EIP7251_ADDR { 0x60 } else { 0x38 };
+            asm.push1(args_size);
             asm.push1(0x00);
             asm.push0();
             push_addr_encoding(&mut asm, addr, encoding);
@@ -2038,19 +2641,16 @@ fn eip4788_root_only_without_status_check_flags() {
 #[test]
 fn clean_eip4788_status_and_nonzero_root_checks_pass() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51); // MLOAD(retOff)
-    asm.op(0x15); // ISZERO(root)
-    asm.jumpi("revert");
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
     asm.op(0x00);
     asm.revert_block("revert");
     let report = analyze_contract(&asm.finish());
-    assert!(!has_detector(
-        &report,
-        Detector::UncheckedEip4788BeaconRootOrStatus
-    ));
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
 
 #[test]
@@ -2428,12 +3028,8 @@ fn staticcall_fee_query_is_not_a_validator_action() {
 #[test]
 fn beacon_root_mutation_without_sha256_is_flagged() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51);
-    asm.op(0x15);
-    asm.jumpi("revert");
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
     // Storage update without SHA-256 proof.
     asm.push1(0x01);
     asm.push1(0x00);
@@ -2450,21 +3046,10 @@ fn beacon_root_mutation_without_sha256_is_flagged() {
 #[test]
 fn clean_beacon_root_with_sha256_ssz_proof_passes() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51);
-    asm.op(0x15);
-    asm.jumpi("revert");
-    // SHA-256 precompile call (0x02) for SSZ Merkle-branch proof.
-    asm.push1(0x20);
-    asm.push1(0x40);
-    asm.push1(0x40);
-    asm.push1(0x00);
-    asm.push1(0x02); // PUSH1 0x02 = SHA-256 precompile
-    asm.op(0x5a);
-    asm.op(0xfa); // STATICCALL
-    checked_status(&mut asm);
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    // Linked, status-checked SHA-256 precompile SSZ Merkle-branch proof.
+    checked_linked_sha256_proof(&mut asm);
     asm.push1(0x02);
     asm.push1(0x00);
     asm.op(0x55); // SSTORE
@@ -2481,12 +3066,8 @@ fn clean_beacon_root_with_sha256_ssz_proof_passes() {
 #[test]
 fn read_only_beacon_root_view_getter_does_not_false_positive() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51);
-    asm.op(0x15);
-    asm.jumpi("revert");
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
     // Return root without SSTORE/value CALL.
     asm.push1(0x20);
     asm.push1(0x00);
@@ -2524,32 +3105,36 @@ fn read_only_get_fee_staticcall_does_not_false_positive() {
 #[test]
 fn beacon_root_mutation_with_sha256_using_push20_precompile_addr_passes() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    // SHA-256 precompile encoded as PUSH20 0x000...02.
+    let sha_addr = sha256_addr();
+    asm.push1(0x20); // retSize
+    asm.push1(0x20); // retOff
+    asm.push1(0x40); // argsSize
+    asm.push1(0x00); // argsOff
+    asm.push_addr20(&sha_addr);
+    asm.op(0x5a); // GAS
+    asm.op(0xfa); // STATICCALL
     checked_status(&mut asm);
+    asm.push1(0x20);
+    asm.op(0x51); // computedRoot
     asm.push1(0x00);
-    asm.op(0x51);
+    asm.op(0x51); // beaconRoot
+    asm.op(0x14);
     asm.op(0x15);
     asm.jumpi("revert");
-    // SHA-256 precompile encoded as PUSH20 0x000...02.
-    let mut sha_addr = [0u8; 20];
-    sha_addr[19] = 0x02;
-    asm.push1(0x20);
-    asm.push1(0x40);
-    asm.push1(0x40);
-    asm.push1(0x00);
-    asm.push_addr20(&sha_addr);
-    asm.op(0x5a);
-    asm.op(0xfa);
     asm.push1(0x01);
     asm.push1(0x00);
     asm.op(0x55);
     asm.op(0x00);
     asm.revert_block("revert");
     let report = analyze_contract(&asm.finish());
-    assert!(!has_detector(
-        &report,
-        Detector::BeaconRootConsumedWithoutSszSha256Proof
-    ));
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
 
 // --- Anti-spoof, determinism, malformed inputs, latency --------------------
@@ -2735,47 +3320,39 @@ fn report_counts_and_sorted_findings_are_deterministic() {
 #[test]
 fn sha256_precompile_with_call_opcode_also_counts_as_proof() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    // CALL to precompile 0x02 with zero value, status checked and root linked.
+    let sha_addr = sha256_addr();
+    asm.call_value0(&sha_addr, 0x40, 0x20, 0x20);
     checked_status(&mut asm);
+    asm.push1(0x20);
+    asm.op(0x51);
     asm.push1(0x00);
     asm.op(0x51);
+    asm.op(0x14);
     asm.op(0x15);
     asm.jumpi("revert");
-    // CALL to precompile 0x02 with zero value.
-    let mut sha_addr = [0u8; 20];
-    sha_addr[19] = 0x02;
-    asm.call_value0(&sha_addr, 0x40, 0x40, 0x20);
-    checked_status(&mut asm);
     asm.push1(0x01);
     asm.push1(0x00);
     asm.op(0x55);
     asm.op(0x00);
     asm.revert_block("revert");
     let report = analyze_contract(&asm.finish());
-    assert!(!has_detector(
-        &report,
-        Detector::BeaconRootConsumedWithoutSszSha256Proof
-    ));
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
 
 #[test]
 fn beacon_root_query_before_sstore_with_sha256_is_clean() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51);
-    asm.op(0x15);
-    asm.jumpi("revert");
-    // SHA-256 loop body (one iteration).
-    asm.push1(0x20);
-    asm.push1(0x40);
-    asm.push1(0x40);
-    asm.push1(0x00);
-    asm.push1(0x02);
-    asm.op(0x5a);
-    asm.op(0xfa);
-    checked_status(&mut asm);
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    // SHA-256 loop body (one iteration) with status check and root linkage.
+    checked_linked_sha256_proof(&mut asm);
     // SSTORE after proof.
     asm.push1(0x07);
     asm.push1(0x01);
@@ -2783,10 +3360,11 @@ fn beacon_root_query_before_sstore_with_sha256_is_clean() {
     asm.op(0x00);
     asm.revert_block("revert");
     let report = analyze_contract(&asm.finish());
-    assert!(!has_detector(
-        &report,
-        Detector::BeaconRootConsumedWithoutSszSha256Proof
-    ));
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
 
 #[test]
@@ -2840,12 +3418,8 @@ fn eip4788_revert_without_checks_is_safe() {
 #[test]
 fn value_call_mutation_after_beacon_root_without_sha256_is_flagged() {
     let mut asm = Asm::new();
-    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
-    checked_status(&mut asm);
-    asm.push1(0x00);
-    asm.op(0x51);
-    asm.op(0x15);
-    asm.jumpi("revert");
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
     // value CALL to arbitrary recipient with 1 wei.
     asm.call_value1(&[1u8; 20], 0x00, 0x00, 0x00);
     asm.op(0x50);
@@ -2856,4 +3430,647 @@ fn value_call_mutation_after_beacon_root_without_sha256_is_flagged() {
         &report,
         Detector::BeaconRootConsumedWithoutSszSha256Proof
     ));
+}
+
+// --- Red-team adversarial regressions ---------------------------------------
+
+#[test]
+fn near_miss_system_addresses_do_not_trigger_findings() {
+    let mut near4788 = EIP4788_ADDR;
+    near4788[19] = 0x03;
+    let mut near7002 = EIP7002_ADDR;
+    near7002[19] = 0x03;
+    let mut near7251 = EIP7251_ADDR;
+    near7251[19] = 0x52;
+    let mut near_sha = [0u8; 20];
+    near_sha[19] = 0x03;
+
+    let mut asm = Asm::new();
+    asm.staticcall(&near4788, 0x20, 0x00, 0x20);
+    asm.op(0x50);
+    pectra_request_call(&mut asm, &near7002, &[0x5f]);
+    asm.op(0x50);
+    pectra_request_call(&mut asm, &near7251, &[0x5f]);
+    asm.op(0x50);
+    asm.staticcall(&near_sha, 0x40, 0x20, 0x20);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "near-miss addresses must not trigger: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn unreachable_dead_code_and_log_topics_do_not_trigger_findings() {
+    let mut asm = Asm::new();
+    // Reachable LOG1 with a canonical system address as topic/data operand.
+    asm.push_addr_min(&EIP4788_ADDR);
+    asm.push0();
+    asm.push0();
+    asm.op(0xa1);
+    asm.op(0x00); // STOP
+    // Dead code after STOP containing vulnerable-looking calls.
+    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    asm.op(0x50);
+    pectra_request_call(&mut asm, &EIP7002_ADDR, &[0x5f]);
+    asm.op(0x50);
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    asm.op(0x50);
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        report.findings.is_empty(),
+        "dead code/LOG topics must not trigger: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn eip4788_returndatasize_32_guard_with_post_timestamp_window_passes() {
+    let mut asm = Asm::new();
+    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    checked_status(&mut asm);
+    // RETURNDATASIZE < 32 reverts.
+    asm.push1(0x20);
+    asm.op(0x3d);
+    asm.op(0x10);
+    asm.jumpi("revert");
+    timestamp_window_guard(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn eip4788_returndatasize_nonzero_only_is_insufficient_and_flagged() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    checked_status(&mut asm);
+    // Only checks RETURNDATASIZE != 0, never >= 32 or root != 0.
+    asm.op(0x3d);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == Detector::UncheckedEip4788BeaconRootOrStatus)
+        .expect("short returndata check must not satisfy root guard");
+    assert!(finding.message.contains("returndata"));
+}
+
+#[test]
+fn eip4788_missing_timestamp_window_guard_is_flagged() {
+    let mut asm = Asm::new();
+    checked_eip4788_call(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.detector == Detector::UncheckedEip4788BeaconRootOrStatus)
+        .expect("missing timestamp window must be flagged");
+    assert!(finding.message.contains("timestamp"));
+}
+
+#[test]
+fn eip4788_inverted_timestamp_window_guard_is_flagged() {
+    let mut asm = Asm::new();
+    // Inverted: if (TIMESTAMP - ts <= 98292) revert, rejecting valid lookups.
+    asm.push_exact(&[0x01, 0x7f, 0xf4]);
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x42);
+    asm.op(0x03);
+    asm.op(0x11);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    checked_eip4788_call(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedEip4788BeaconRootOrStatus
+    ));
+}
+
+#[test]
+fn eip4788_bitwise_not_root_check_is_rejected() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    checked_status(&mut asm);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.op(0x19); // NOT(root), not a zero test
+    asm.jumpi("revert");
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedEip4788BeaconRootOrStatus
+    ));
+}
+
+#[test]
+fn pectra_staticcall_and_malformed_call_sizes_are_not_validator_actions() {
+    // Request-sized STATICCALL is read-only.
+    let mut asm = Asm::new();
+    asm.staticcall(&EIP7002_ADDR, 0x38, 0x00, 0x20);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "staticcall findings: {:?}",
+        report.findings
+    );
+
+    // CALL with wrong args size (EIP-7251 requires 0x60) is not a consolidation.
+    let mut asm = Asm::new();
+    asm.call_value0(&EIP7251_ADDR, 0x38, 0x00, 0x00);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "malformed-size findings: {:?}",
+        report.findings
+    );
+
+    // Zero-byte fee query via CALL is also not a request submission.
+    let mut asm = Asm::new();
+    asm.call_value0(&EIP7002_ADDR, 0x00, 0x00, 0x20);
+    asm.op(0x50);
+    asm.op(0x00);
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "zero-byte call findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn pectra_uncapped_selfbalance_fee_is_flagged() {
+    let mut asm = Asm::new();
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x38);
+    asm.push1(0x00);
+    asm.op(0x47); // SELFBALANCE as uncapped fee
+    asm.push_addr_min(&EIP7002_ADDR);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedPectraRequestFeeOrCallStatus
+    ));
+    assert!(!has_detector(
+        &report,
+        Detector::UnprotectedEip7002Or7251ValidatorAction
+    ));
+}
+
+#[test]
+fn pectra_zero_fee_via_annihilating_mul_is_flagged() {
+    let mut asm = Asm::new();
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.staticcall(&EIP7002_ADDR, 0x00, 0x00, 0x20);
+    checked_status(&mut asm);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x38);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(0x51); // fee
+    asm.push0();
+    asm.op(0x02); // MUL(fee, 0) -> 0
+    asm.push_addr_min(&EIP7002_ADDR);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedPectraRequestFeeOrCallStatus
+    ));
+}
+
+#[test]
+fn pectra_boolean_transformed_fee_is_flagged() {
+    let mut asm = Asm::new();
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.staticcall(&EIP7002_ADDR, 0x00, 0x00, 0x20);
+    checked_status(&mut asm);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x38);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.op(0x15); // ISZERO(fee) -> boolean, not the fee
+    asm.push_addr_min(&EIP7002_ADDR);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedPectraRequestFeeOrCallStatus
+    ));
+}
+
+#[test]
+fn pectra_inverted_call_status_polarity_is_flagged() {
+    let mut asm = Asm::new();
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    pectra_request_call(&mut asm, &EIP7002_ADDR, &[0x34]);
+    // Inverted: jump to success when status == 0; revert when status != 0.
+    asm.op(0x15);
+    asm.jumpi("success");
+    asm.push0();
+    asm.push0();
+    asm.op(0xfd);
+    asm.label("success");
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UncheckedPectraRequestFeeOrCallStatus
+    ));
+    assert!(!has_detector(
+        &report,
+        Detector::UnprotectedEip7002Or7251ValidatorAction
+    ));
+}
+
+#[test]
+fn pectra_post_call_auth_guard_is_rejected() {
+    let mut asm = Asm::new();
+    pectra_request_call(&mut asm, &EIP7002_ADDR, &[0x34]);
+    checked_status(&mut asm);
+    // Authorization happens only after the request CALL.
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x33);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UnprotectedEip7002Or7251ValidatorAction
+    ));
+    assert!(!has_detector(
+        &report,
+        Detector::UncheckedPectraRequestFeeOrCallStatus
+    ));
+}
+
+#[test]
+fn pectra_zero_address_equality_is_not_authorization() {
+    let mut asm = Asm::new();
+    // if (CALLER != address(0)) revert: rejects every real caller, not an owner guard.
+    asm.push0();
+    asm.op(0x33);
+    asm.op(0x14); // EQ(CALLER, 0)
+    asm.op(0x15); // ISZERO -> CALLER != 0
+    asm.jumpi("revert");
+    pectra_request_call(&mut asm, &EIP7002_ADDR, &[0x34]);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::UnprotectedEip7002Or7251ValidatorAction
+    ));
+}
+
+#[test]
+fn clean_pectra_leading_zero_push15_authority_passes() {
+    let mut owner = [0u8; 20];
+    for (i, byte) in owner.iter_mut().enumerate().skip(5) {
+        *byte = 0x10u8.wrapping_add(i as u8);
+    }
+    let mut asm = Asm::new();
+    asm.push_exact(&owner[5..]); // PUSH15 authority
+    asm.op(0x33); // CALLER
+    asm.op(0x14); // EQ
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.staticcall(&EIP7002_ADDR, 0x00, 0x00, 0x20);
+    checked_status(&mut asm);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x38);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.push_addr_min(&EIP7002_ADDR);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn beacon_proof_missing_sha256_status_check_is_flagged() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    asm.op(0x50); // Ignore SHA-256 STATUS.
+    asm.push1(0x20);
+    asm.op(0x51);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+    assert!(!has_detector(
+        &report,
+        Detector::UncheckedEip4788BeaconRootOrStatus
+    ));
+}
+
+#[test]
+fn beacon_proof_unlinked_sha256_root_is_flagged() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    checked_status(&mut asm);
+    // SHA-256 ran, but its output was never compared with the EIP-4788 root.
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+}
+
+#[test]
+fn beacon_proof_inverted_root_equality_is_flagged() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    checked_status(&mut asm);
+    asm.push1(0x20);
+    asm.op(0x51);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.op(0x14); // EQ
+    // Inverted: revert when roots are equal, continue when mismatched.
+    asm.jumpi("revert");
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+}
+
+#[test]
+fn beacon_proof_sha256_before_beacon_query_does_not_count() {
+    let mut asm = Asm::new();
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    checked_status(&mut asm);
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+    assert!(!has_detector(
+        &report,
+        Detector::UncheckedEip4788BeaconRootOrStatus
+    ));
+}
+
+#[test]
+fn beacon_proof_sha256_in_unrelated_branch_and_dead_code_does_not_count() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x15);
+    asm.jumpi("vulnerable");
+    // Sibling branch verifies with SHA-256 and stores safely.
+    checked_linked_sha256_proof(&mut asm);
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.label("vulnerable");
+    asm.push1(0x02);
+    asm.push1(0x00);
+    asm.op(0x55); // no proof on this path
+    asm.op(0x00);
+    asm.revert_block("revert");
+    // Unreachable dead SHA-256 helper after a terminator.
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    asm.op(0x50);
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+}
+
+#[test]
+fn beacon_proof_sha256_status_check_on_only_one_branch_is_flagged() {
+    let mut asm = Asm::new();
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.staticcall(&sha256_addr(), 0x40, 0x20, 0x20);
+    asm.push1(0x40);
+    asm.op(0x52); // MSTORE(0x40, STATUS)
+    asm.push0();
+    asm.op(0x35);
+    asm.op(0x15);
+    asm.jumpi("skip_status_check");
+    asm.push1(0x40);
+    asm.op(0x51);
+    checked_status(&mut asm);
+    asm.jump("merge");
+    asm.label("skip_status_check");
+    asm.label("merge");
+    asm.push1(0x20);
+    asm.op(0x51);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.op(0x14);
+    asm.op(0x15);
+    asm.jumpi("revert");
+    asm.push1(0x01);
+    asm.push1(0x00);
+    asm.op(0x55);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(has_detector(
+        &report,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof
+    ));
+}
+
+#[test]
+fn json_report_is_escaped_and_stable_for_all_detectors() {
+    let mut asm = Asm::new();
+    // Detector 1: unchecked EIP-4788 call.
+    minimal_eip4788_call(&mut asm, AddrEncoding::Min);
+    asm.op(0x50);
+    // Detector 4: checked root read then mutation without SHA proof.
+    timestamp_window_guard(&mut asm);
+    checked_eip4788_call(&mut asm);
+    asm.push1(0x03);
+    asm.push1(0x00);
+    asm.op(0x55);
+    // Detectors 2+3: unprotected zero-fee Pectra request.
+    pectra_request_call(&mut asm, &EIP7002_ADDR, &[0x5f]);
+    asm.op(0x50);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let code = asm.finish();
+    let first = report_json(&code);
+    let second = report_json(&code);
+    assert_eq!(first, second);
+    assert!(!first.contains('\n') && !first.contains('\r'));
+    let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let findings = parsed["findings"].as_array().expect("findings array");
+    let detectors_seen: BTreeSet<Detector> = findings
+        .iter()
+        .map(|f| serde_json::from_value::<Detector>(f["detector"].clone()).unwrap())
+        .collect();
+    for detector in [
+        Detector::UncheckedEip4788BeaconRootOrStatus,
+        Detector::UnprotectedEip7002Or7251ValidatorAction,
+        Detector::UncheckedPectraRequestFeeOrCallStatus,
+        Detector::BeaconRootConsumedWithoutSszSha256Proof,
+    ] {
+        assert!(
+            detectors_seen.contains(&detector),
+            "missing {detector:?} in {first}"
+        );
+    }
+}
+
+#[test]
+fn clean_vyper_slot_first_mapping_guard_eip7251_passes() {
+    let mut asm = Asm::new();
+    // Vyper-style mapping layout: slot at mem[0], CALLER at mem[32].
+    asm.push1(0x07);
+    asm.push0();
+    asm.op(0x52); // MSTORE(0, 7)
+    asm.op(0x33);
+    asm.push1(0x20);
+    asm.op(0x52); // MSTORE(32, CALLER)
+    asm.push1(0x40);
+    asm.push0();
+    asm.op(0x20); // KECCAK256(0, 64)
+    asm.op(0x54); // operators[CALLER]
+    asm.op(0x15);
+    asm.jumpi("revert");
+    // 0-byte fee query is not a validator action.
+    asm.staticcall(&EIP7251_ADDR, 0x00, 0x00, 0x20);
+    checked_status(&mut asm);
+    // 96-byte consolidation request forwarding queried fee.
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.push1(0x60);
+    asm.push1(0x00);
+    asm.push1(0x00);
+    asm.op(0x51);
+    asm.push_addr_min(&EIP7251_ADDR);
+    asm.op(0x5a);
+    asm.op(0xf1);
+    checked_status(&mut asm);
+    asm.op(0x00);
+    asm.revert_block("revert");
+    let report = analyze_contract(&asm.finish());
+    assert!(
+        detectors(&report).is_empty(),
+        "findings: {:?}",
+        report.findings
+    );
 }
