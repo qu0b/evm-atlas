@@ -37,9 +37,18 @@ BAD_SUFFIXES = (
 BAD_NAMES = (".env",)
 POINTER_FILES = ("CLAUDE.md",)
 EMAIL_OK = re.compile(
-    r"^(?:\d+\+)?[a-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$"
+    r"(?:(?:[0-9]+\+)?[a-z0-9-]+@users\.noreply\.github\.com|noreply@github\.com)"
 )
 ALLOW = re.compile(r"hygiene:\s*allow\s+([a-z-]+)")
+TRAILER_LINE = re.compile(
+    r"(?i)^[ \t]*(?:[-*][ \t]+)?(?:co-authored-by|signed-off-by|reviewed-by|acked-by)[ \t]*:"
+)
+EMAIL_TOKEN = re.compile(r"<([^<>]*)>|([^\s<>@]+@[^\s<>@]+)")
+HEADER_EMAIL = re.compile(r"<([^<>]*)>")
+THREAD_TRAILER = re.compile(
+    r"(?i)^[ \t]*(?:[a-z0-9]+[-_])*(?:thread|session)[-_ ]?id[ \t]*:[ \t]*\S"
+)
+THREAD_URL = re.compile(r"(?i)\bhttps?://[^\s/]+/(?:threads?|sessions?)/[^\s)]+")
 WORD = re.compile(r"[a-z0-9][a-z0-9._-]{1,63}")
 SALT = "evm-atlas-hygiene\0"
 
@@ -185,21 +194,77 @@ def scan_tree(root: Path, deny: set[str]) -> list[str]:
     return out
 
 
-def scan_commits(root: Path, rng: str, deny: set[str], allowed: set[str]) -> list[str]:
-    fmt = "%H%x1f%ae%x1f%ce%x1f%B%x1e"
-    res = subprocess.run(
-        ["git", "-C", str(root), "log", f"--format={fmt}", rng],
+def email_ok(addr: str, allowed: set[str]) -> bool:
+    addr = addr.strip().lower()
+    return bool(EMAIL_OK.fullmatch(addr) or addr in allowed)
+
+
+def _commit_objects(root: Path, rng: str):
+    """Yield (sha, author_email, committer_email, message) for commits in rng.
+
+    Reads raw commit objects (via `git cat-file --batch`) instead of pretty-formatted
+    `git log` output so NUL/control bytes in messages cannot truncate or corrupt parsing.
+    """
+    rev = subprocess.run(
+        ["git", "-C", str(root), "rev-list", rng],
         capture_output=True,
         check=True,
     )
+    shas = rev.stdout.decode("ascii", errors="replace").split()
+    if not shas:
+        return
+    res = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "--batch"],
+        input=("\n".join(shas) + "\n").encode(),
+        capture_output=True,
+        check=True,
+    )
+    data = res.stdout
+    pos = 0
+    for requested in shas:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = data[pos:nl].split()
+        if len(header) < 3 or header[1] != b"commit":
+            break
+        try:
+            size = int(header[2])
+        except ValueError:
+            break
+        start = nl + 1
+        end = start + size
+        content = data[start:end]
+        pos = end + 1 if data[end : end + 1] == b"\n" else end
+        header_bytes, sep, body_bytes = content.partition(b"\n\n")
+        if not sep:
+            header_bytes, body_bytes = content, b""
+        author = committer = ""
+        for line in header_bytes.decode("utf-8", errors="replace").splitlines():
+            if line.startswith("author "):
+                m = HEADER_EMAIL.search(line)
+                author = m.group(1) if m else ""
+            elif line.startswith("committer "):
+                m = HEADER_EMAIL.search(line)
+                committer = m.group(1) if m else ""
+        yield requested, author, committer, body_bytes.decode("utf-8", errors="replace")
+
+
+def scan_commits(root: Path, rng: str, deny: set[str], allowed: set[str]) -> list[str]:
+    allowed = {a.strip().lower() for a in allowed if a.strip()}
     out: list[str] = []
-    for rec in res.stdout.decode(errors="replace").split("\x1e"):
-        if not rec.strip():
-            continue
-        sha_, author, committer, body = rec.strip("\n").split("\x1f", 3)
-        emails = {author.lower(), committer.lower()}
-        if any(not (EMAIL_OK.match(e) or e in allowed) for e in emails):
+    for sha_, author, committer, body in _commit_objects(root, rng):
+        emails = {author.strip().lower(), committer.strip().lower()}
+        if any(not email_ok(e, allowed) for e in emails):
             out.append(f"commit {sha_[:12]}:0: hygiene/commit-email")
+        for n, line in enumerate(body.splitlines(), 1):
+            if TRAILER_LINE.match(line):
+                for angle, bare in EMAIL_TOKEN.findall(line):
+                    addr = (angle or bare).strip().strip(".,;:()[]{}").lower()
+                    if addr and not email_ok(addr, allowed):
+                        out.append(f"commit {sha_[:12]}:{n}: hygiene/commit-email")
+            if THREAD_TRAILER.match(line) or THREAD_URL.search(line):
+                out.append(f"commit {sha_[:12]}:{n}: hygiene/commit-thread-id")
         out.extend(scan_text(f"commit {sha_[:12]} message", body, deny, allow_waivers=False))
     return out
 
