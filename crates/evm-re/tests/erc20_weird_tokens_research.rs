@@ -25,6 +25,18 @@ const SEL_UNPAUSE: u32 = 0x3f4b_a83a;
 const SEL_MINT: u32 = 0x40c1_0f19;
 const SEL_PERMIT: u32 = 0xd505_accf;
 
+// Canonical NFT markers (ERC-721 / ERC-1155) used to avoid misclassifying
+// non-fungible tokens as weird ERC-20s.
+const SEL_OWNER_OF: u32 = 0x6352_211e;
+const SEL_TOKEN_URI: u32 = 0xc87b_56dd;
+const SEL_GET_APPROVED: u32 = 0x0818_12fc;
+const SEL_SET_APPROVAL_FOR_ALL: u32 = 0xa22c_b465;
+const SEL_IS_APPROVED_FOR_ALL: u32 = 0xe985_e9c5;
+const SEL_SAFE_TRANSFER_FROM: u32 = 0x4284_2e0e;
+const SEL_SAFE_TRANSFER_FROM_DATA: u32 = 0xb88d_4fde;
+const SEL_BALANCE_OF_BATCH: u32 = 0x4e12_73f4;
+const SEL_SAFE_BATCH_TRANSFER_FROM: u32 = 0x2eb2_c2d6;
+
 /// Non-standard / integration-relevant ERC-20 behavior traits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TokenTrait {
@@ -38,7 +50,8 @@ pub enum TokenTrait {
     Pausable,
     /// `balanceOf` scales per-user shares via `MUL`/`DIV` with a global scalar `SLOAD`.
     RebasingBalanceOf,
-    /// `mint(uint256,address)` (or equivalent) writes state behind an admin/caller guard.
+    /// `mint(address,uint256)` or another supply/balance-increasing entrypoint (guarded or
+    /// unprotected public mint).
     PrivilegedMint,
     /// Contract exposes ERC-2612 `permit` (`0xd505accf`).
     HasErc2612Permit,
@@ -72,7 +85,8 @@ pub struct TokenRiskReport {
     pub schema_version: u32,
     pub codehash: String,
     pub bytecode_len: usize,
-    /// True if at least one canonical ERC-20 core selector was recovered.
+    /// True if at least one canonical ERC-20 core selector was recovered and the contract
+    /// does not look like an NFT (ERC-721 / ERC-1155).
     pub is_erc20: bool,
     /// Canonical ERC-20 core selectors recovered from the dispatcher (sorted).
     pub erc20_selectors: Vec<String>,
@@ -102,6 +116,21 @@ fn is_core_erc20_selector(sel: u32) -> bool {
             | SEL_TRANSFER_FROM
             | SEL_APPROVE
             | SEL_ALLOWANCE
+    )
+}
+
+fn is_nft_selector(sel: u32) -> bool {
+    matches!(
+        sel,
+        SEL_OWNER_OF
+            | SEL_TOKEN_URI
+            | SEL_GET_APPROVED
+            | SEL_SET_APPROVAL_FOR_ALL
+            | SEL_IS_APPROVED_FOR_ALL
+            | SEL_SAFE_TRANSFER_FROM
+            | SEL_SAFE_TRANSFER_FROM_DATA
+            | SEL_BALANCE_OF_BATCH
+            | SEL_SAFE_BATCH_TRANSFER_FROM
     )
 }
 
@@ -136,23 +165,30 @@ fn analyze_with_parts(
         }
     }
 
-    let erc20_selector_strings: Vec<String> = selector_entries
-        .keys()
-        .copied()
-        .filter(|s| is_core_erc20_selector(*s))
-        .map(selector_string)
-        .collect();
+    let is_nft = selector_entries.keys().any(|s| is_nft_selector(*s));
+    let erc20_selector_strings: Vec<String> = if is_nft {
+        Vec::new()
+    } else {
+        selector_entries
+            .keys()
+            .copied()
+            .filter(|s| is_core_erc20_selector(*s))
+            .map(selector_string)
+            .collect()
+    };
     let is_erc20 = !erc20_selector_strings.is_empty();
 
     let mut evidence: BTreeMap<TokenTrait, (BTreeSet<String>, BTreeSet<usize>)> = BTreeMap::new();
 
-    detect_void_return(insns, cfg, &selector_entries, &mut evidence);
-    detect_fee_on_transfer(insns, cfg, &selector_entries, &mut evidence);
-    detect_blacklist_guard(insns, cfg, &selector_entries, &mut evidence);
-    detect_pausable(insns, cfg, &selector_entries, &mut evidence);
-    detect_rebasing_balance_of(insns, cfg, &selector_entries, &mut evidence);
-    detect_privileged_mint(insns, cfg, &selector_entries, &mut evidence);
-    detect_permit(&selector_entries, &mut evidence);
+    if !is_nft {
+        detect_void_return(insns, cfg, &selector_entries, &mut evidence);
+        detect_fee_on_transfer(insns, cfg, &selector_entries, &mut evidence);
+        detect_blacklist_guard(insns, cfg, &selector_entries, &mut evidence);
+        detect_pausable(insns, cfg, &selector_entries, &mut evidence);
+        detect_rebasing_balance_of(insns, cfg, &selector_entries, &mut evidence);
+        detect_privileged_mint(insns, cfg, &selector_entries, &mut evidence);
+        detect_permit(&selector_entries, &mut evidence);
+    }
 
     let traits: Vec<TraitEvidence> = evidence
         .into_iter()
@@ -216,29 +252,41 @@ fn block_has_op(insns: &[Instruction], region: &[&BasicBlock], byte: u8) -> bool
     })
 }
 
-/// A JUMPI block is a revert guard if either branch reaches a block ending in REVERT/INVALID
-/// (allowing one direct jump hop, e.g. a shared revert thunk).
-fn block_branches_to_revert(blk: &BasicBlock, cfg: &ControlFlowGraph) -> bool {
+/// True if a branch target reaches a block ending in REVERT/INVALID (allowing one direct
+/// jump hop, e.g. a shared revert thunk).
+fn target_leads_to_revert(target_pc: usize, cfg: &ControlFlowGraph) -> bool {
     let is_revert_block = |pc: usize| cfg.blocks.get(&pc).is_some_and(|b| b.ends_with_revert);
-    blk.edges.iter().any(|edge| {
-        if is_revert_block(edge.target_pc) {
-            return true;
-        }
-        cfg.blocks.get(&edge.target_pc).is_some_and(|target| {
-            target.edges.len() == 1
-                && target.edges[0].kind == EdgeKind::Jump
-                && is_revert_block(target.edges[0].target_pc)
-        })
+    if is_revert_block(target_pc) {
+        return true;
+    }
+    cfg.blocks.get(&target_pc).is_some_and(|target| {
+        target.edges.len() == 1
+            && target.edges[0].kind == EdgeKind::Jump
+            && is_revert_block(target.edges[0].target_pc)
     })
 }
 
-fn has_boolean_check(slice: &[Instruction]) -> bool {
-    let has_iszero = slice.iter().any(|i| i.opcode.byte == 0x15);
-    let has_eq_zero = slice.iter().any(|i| i.opcode.byte == 0x14)
-        && slice
-            .iter()
-            .any(|i| i.opcode.is_push() && i.imm_as_u64().is_some_and(|v| v == 0));
-    has_iszero || has_eq_zero
+/// For a JUMPI block, returns `Some(true)` when the taken (condition != 0) branch is the
+/// revert path and `Some(false)` when the fallthrough (condition == 0) branch is the revert
+/// path. Returns `None` when neither or both branches revert.
+fn jumpi_revert_direction(blk: &BasicBlock, cfg: &ControlFlowGraph) -> Option<bool> {
+    let mut true_revert = false;
+    let mut false_revert = false;
+    for edge in &blk.edges {
+        if !target_leads_to_revert(edge.target_pc, cfg) {
+            continue;
+        }
+        match edge.kind {
+            EdgeKind::ConditionalJumpTrue => true_revert = true,
+            EdgeKind::ConditionalJumpFalse => false_revert = true,
+            _ => {}
+        }
+    }
+    match (true_revert, false_revert) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
 }
 
 fn has_numeric_comparison(slice: &[Instruction]) -> bool {
@@ -257,35 +305,202 @@ fn has_numeric_comparison(slice: &[Instruction]) -> bool {
     })
 }
 
-/// Classify SLOAD instructions inside a block into mapping loads and scalar slot loads.
-fn block_sload_kinds(slice: &[Instruction]) -> (Vec<usize>, Vec<usize>) {
-    let mut mapping = Vec::new();
-    let mut scalar = Vec::new();
-    for (idx, insn) in slice.iter().enumerate() {
-        if insn.opcode.byte != 0x54 {
-            continue;
-        }
-        // A directly preceding PUSH is a literal scalar slot (e.g. `PUSH1 0x04; SLOAD`),
-        // even if an earlier mapping keccak appeared in the same block.
-        let prev_is_push = idx > 0 && slice[idx - 1].opcode.is_push();
-        if prev_is_push {
-            scalar.push(insn.pc);
-            continue;
-        }
-        let window_start = idx.saturating_sub(12);
-        let window = &slice[window_start..idx];
-        if window.iter().any(|i| i.opcode.byte == 0x20) {
-            mapping.push(insn.pc);
-        } else if window.iter().rev().take(3).any(|i| i.opcode.is_push()) {
-            scalar.push(insn.pc);
+fn guard_condition_negated(slice: &[Instruction], load_idx: usize, jumpi_idx: usize) -> bool {
+    let mut negated = false;
+    let mut prev_was_zero = false;
+    for insn in &slice[load_idx + 1..jumpi_idx] {
+        let is_zero_push =
+            insn.opcode.byte == 0x5f || (insn.opcode.is_push() && insn.imm_as_u64() == Some(0));
+        match insn.opcode.byte {
+            0x15 => {
+                negated = !negated;
+                prev_was_zero = false;
+            }
+            0x14 => {
+                if prev_was_zero {
+                    negated = !negated;
+                }
+                prev_was_zero = false;
+            }
+            _ => prev_was_zero = is_zero_push,
         }
     }
-    (mapping, scalar)
+    negated
+}
+
+/// Returns true when a JUMPI guard reverts on a non-zero mapping value (blacklist/freeze),
+/// rather than reverting on zero (whitelist).
+fn guard_reverts_on_nonzero(
+    blk: &BasicBlock,
+    cfg: &ControlFlowGraph,
+    slice: &[Instruction],
+    load_idx: usize,
+) -> bool {
+    let Some(last) = slice.last() else {
+        return false;
+    };
+    if last.opcode.byte != 0x57 {
+        return false;
+    }
+    let jumpi_idx = slice.len() - 1;
+    let Some(revert_on_true) = jumpi_revert_direction(blk, cfg) else {
+        return false;
+    };
+    let negated = guard_condition_negated(slice, load_idx, jumpi_idx);
+    (revert_on_true && !negated) || (!revert_on_true && negated)
 }
 
 fn block_has_mapping_keccak_before(slice: &[Instruction], idx: usize, window: usize) -> bool {
     let start = idx.saturating_sub(window);
     slice[start..idx].iter().any(|i| i.opcode.byte == 0x20)
+}
+
+const FLAG_KECCAK_KEY: u8 = 1 << 0;
+const FLAG_MAPPING_VAL: u8 = 1 << 1;
+const FLAG_SCALAR_VAL: u8 = 1 << 2;
+
+#[derive(Clone, Copy, Default)]
+struct Prov {
+    flags: u8,
+    imm: Option<u64>,
+}
+
+#[derive(Default)]
+struct BlockFlow {
+    mapping_sload_pcs: Vec<usize>,
+    scalar_sloads: Vec<(usize, Option<u64>)>,
+    mapping_sstore_pcs: Vec<usize>,
+    scalar_sstores: Vec<(usize, Option<u64>)>,
+    muldiv_pcs: Vec<usize>,
+    rebasing_arith_pcs: Vec<usize>,
+}
+
+/// Lightweight stack provenance simulation for one basic block. It distinguishes mapping
+/// loads/stores (key derived from KECCAK256, independent of Solidity/Vyper memory layout
+/// order) from scalar slot loads/stores, and detects MUL/DIV that combine a mapping-derived
+/// value with a scalar-SLOAD-derived value.
+fn analyze_block_flow(slice: &[Instruction]) -> BlockFlow {
+    let mut flow = BlockFlow::default();
+    let mut stack: Vec<Prov> = Vec::new();
+    let pop = |stack: &mut Vec<Prov>| stack.pop().unwrap_or_default();
+    for (idx, insn) in slice.iter().enumerate() {
+        let b = insn.opcode.byte;
+        match b {
+            0x5f => stack.push(Prov {
+                flags: 0,
+                imm: Some(0),
+            }),
+            0x60..=0x7f => stack.push(Prov {
+                flags: 0,
+                imm: insn.imm_as_u64(),
+            }),
+            0x80..=0x8f => {
+                let depth = (b - 0x80) as usize;
+                let v = if stack.len() > depth {
+                    stack[stack.len() - 1 - depth]
+                } else {
+                    Prov::default()
+                };
+                stack.push(v);
+            }
+            0x90..=0x9f => {
+                let depth = (b - 0x90 + 1) as usize;
+                if stack.len() > depth {
+                    let top = stack.len() - 1;
+                    stack.swap(top, top - depth);
+                }
+            }
+            0x50 => {
+                let _ = pop(&mut stack);
+            }
+            0x20 => {
+                let _offset = pop(&mut stack);
+                let _size = pop(&mut stack);
+                stack.push(Prov {
+                    flags: FLAG_KECCAK_KEY,
+                    imm: None,
+                });
+            }
+            0x54 => {
+                let key = pop(&mut stack);
+                let is_mapping = key.flags & FLAG_KECCAK_KEY != 0
+                    || (key.imm.is_none() && block_has_mapping_keccak_before(slice, idx, 12));
+                if is_mapping {
+                    flow.mapping_sload_pcs.push(insn.pc);
+                    stack.push(Prov {
+                        flags: FLAG_MAPPING_VAL,
+                        imm: None,
+                    });
+                } else {
+                    flow.scalar_sloads.push((insn.pc, key.imm));
+                    stack.push(Prov {
+                        flags: FLAG_SCALAR_VAL,
+                        imm: None,
+                    });
+                }
+            }
+            0x55 => {
+                let key = pop(&mut stack);
+                let _value = pop(&mut stack);
+                let is_mapping = key.flags & FLAG_KECCAK_KEY != 0
+                    || (key.imm.is_none() && block_has_mapping_keccak_before(slice, idx, 48));
+                if is_mapping {
+                    flow.mapping_sstore_pcs.push(insn.pc);
+                } else {
+                    flow.scalar_sstores.push((insn.pc, key.imm));
+                }
+            }
+            0x02 | 0x04 => {
+                let a = pop(&mut stack);
+                let b = pop(&mut stack);
+                flow.muldiv_pcs.push(insn.pc);
+                let combines_mapping_scalar = (a.flags & FLAG_MAPPING_VAL != 0
+                    && b.flags & FLAG_SCALAR_VAL != 0)
+                    || (b.flags & FLAG_MAPPING_VAL != 0 && a.flags & FLAG_SCALAR_VAL != 0);
+                if combines_mapping_scalar {
+                    flow.rebasing_arith_pcs.push(insn.pc);
+                }
+                stack.push(Prov {
+                    flags: a.flags | b.flags,
+                    imm: None,
+                });
+            }
+            _ => {
+                let mut combined = 0u8;
+                for _ in 0..insn.opcode.inputs {
+                    combined |= pop(&mut stack).flags;
+                }
+                for _ in 0..insn.opcode.outputs {
+                    stack.push(Prov {
+                        flags: combined,
+                        imm: None,
+                    });
+                }
+            }
+        }
+    }
+    flow
+}
+
+fn last_mapping_sload(slice: &[Instruction], flow: &BlockFlow) -> Option<(usize, usize)> {
+    slice.iter().enumerate().rev().find_map(|(idx, insn)| {
+        flow.mapping_sload_pcs
+            .iter()
+            .find(|pc| **pc == insn.pc)
+            .map(|pc| (idx, *pc))
+    })
+}
+
+fn last_scalar_sload(
+    slice: &[Instruction],
+    flow: &BlockFlow,
+) -> Option<(usize, usize, Option<u64>)> {
+    slice.iter().enumerate().rev().find_map(|(idx, insn)| {
+        flow.scalar_sloads
+            .iter()
+            .find(|(pc, _)| *pc == insn.pc)
+            .map(|(pc, slot)| (idx, *pc, *slot))
+    })
 }
 
 enum ReturnExit {
@@ -396,32 +611,33 @@ fn detect_fee_on_transfer(
             continue;
         };
         let region = region_blocks(cfg, entry_pc);
-        let has_mul = block_has_op(insns, &region, 0x02);
-        let has_div = block_has_op(insns, &region, 0x04);
-        if !(has_mul || has_div) {
-            continue;
-        }
-
+        let mut has_muldiv = false;
         let mut mapping_writes = 0usize;
-        let mut total_writes = 0usize;
+        let mut scalar_writes = 0usize;
         let mut ev_pcs = Vec::new();
         for blk in &region {
-            let slice = block_slice(insns, blk);
-            for (idx, insn) in slice.iter().enumerate() {
-                match insn.opcode.byte {
-                    0x02 | 0x04 => ev_pcs.push(insn.pc),
-                    0x55 => {
-                        total_writes += 1;
-                        if block_has_mapping_keccak_before(slice, idx, 48) {
-                            mapping_writes += 1;
-                            ev_pcs.push(insn.pc);
-                        }
-                    }
-                    _ => {}
-                }
+            let flow = analyze_block_flow(block_slice(insns, blk));
+            if !flow.muldiv_pcs.is_empty() {
+                has_muldiv = true;
+                ev_pcs.extend(flow.muldiv_pcs);
             }
+            mapping_writes += flow.mapping_sstore_pcs.len();
+            scalar_writes += flow.scalar_sstores.len();
+            ev_pcs.extend(flow.mapping_sstore_pcs);
+            ev_pcs.extend(flow.scalar_sstores.into_iter().map(|(pc, _)| pc));
         }
-        if mapping_writes >= 2 && total_writes >= 3 {
+        if !has_muldiv {
+            continue;
+        }
+        // A plain ERC-20 transfer writes sender + recipient balances (2 mapping slots), and
+        // transferFrom additionally decrements allowance (3). A fee token needs an extra
+        // write beyond that baseline: a treasury/fee-recipient mapping credit or a scalar
+        // burn/totalSupply update. This rejects checked arithmetic and share-scaling in
+        // clean rebasing tokens without a separate fee credit.
+        let baseline_mapping_writes = if sel == SEL_TRANSFER { 2 } else { 3 };
+        let extra_mapping_write = mapping_writes > baseline_mapping_writes;
+        let extra_scalar_write = mapping_writes >= baseline_mapping_writes && scalar_writes > 0;
+        if extra_mapping_write || extra_scalar_write {
             add_evidence(evidence, TokenTrait::FeeOnTransfer, [sel], ev_pcs);
         }
     }
@@ -441,26 +657,31 @@ fn detect_blacklist_guard(
         let mut ev_pcs = Vec::new();
         for blk in &region {
             let slice = block_slice(insns, blk);
-            let ends_with_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
-            if !ends_with_jumpi || !block_branches_to_revert(blk, cfg) {
+            let Some(last) = slice.last() else {
+                continue;
+            };
+            if last.opcode.byte != 0x57 {
                 continue;
             }
-            let (mapping_loads, _) = block_sload_kinds(slice);
-            if mapping_loads.is_empty() {
+            let flow = analyze_block_flow(slice);
+            let Some((load_idx, load_pc)) = last_mapping_sload(slice, &flow) else {
+                continue;
+            };
+            if (slice.len() - 1).saturating_sub(load_idx) > 8 {
                 continue;
             }
-            // A blacklist guard tests the boolean mapping value directly (`SLOAD; ISZERO; JUMPI`).
-            // Balance/allowance checks also do SLOAD + ISZERO, but always contain a numeric
-            // comparison (`LT`/`GT`/`SUB`) against the transfer amount.
-            if !has_boolean_check(slice) || has_numeric_comparison(slice) {
+            // A blacklist guard tests the boolean mapping value directly (`SLOAD; JUMPI`,
+            // with or without an ISZERO) and reverts when it is non-zero. Balance/allowance
+            // checks also read a mapping, but contain a numeric comparison (`LT`/`GT`/`SUB`)
+            // against the amount.
+            if has_numeric_comparison(slice) {
                 continue;
             }
-            for pc in mapping_loads {
-                ev_pcs.push(pc);
+            if !guard_reverts_on_nonzero(blk, cfg, slice, load_idx) {
+                continue;
             }
-            if let Some(jumpi) = slice.last() {
-                ev_pcs.push(jumpi.pc);
-            }
+            ev_pcs.push(load_pc);
+            ev_pcs.push(last.pc);
         }
         if !ev_pcs.is_empty() {
             add_evidence(evidence, TokenTrait::BlacklistGuard, [sel], ev_pcs);
@@ -480,6 +701,26 @@ fn detect_pausable(
         return;
     }
 
+    // Only slots actually written by pause()/unpause() can be the global pause flag.
+    // This excludes unrelated guards such as an owner address slot or a reentrancy lock.
+    let mut pause_slots: BTreeSet<u64> = BTreeSet::new();
+    for sel in [SEL_PAUSE, SEL_UNPAUSE] {
+        let Some(&entry_pc) = selector_entries.get(&sel) else {
+            continue;
+        };
+        for blk in region_blocks(cfg, entry_pc) {
+            let flow = analyze_block_flow(block_slice(insns, blk));
+            for (_, slot) in flow.scalar_sstores {
+                if let Some(slot) = slot {
+                    pause_slots.insert(slot);
+                }
+            }
+        }
+    }
+    if pause_slots.is_empty() {
+        return;
+    }
+
     let mut guarded_selectors: Vec<u32> = Vec::new();
     let mut ev_pcs = Vec::new();
     for sel in [SEL_TRANSFER, SEL_TRANSFER_FROM] {
@@ -487,25 +728,48 @@ fn detect_pausable(
             continue;
         };
         let region = region_blocks(cfg, entry_pc);
+        // A nonreentrant lock is written inside the guarded function itself; a pause flag is
+        // only read there and written by pause()/unpause().
+        let mut region_written_slots: BTreeSet<u64> = BTreeSet::new();
+        for blk in &region {
+            let flow = analyze_block_flow(block_slice(insns, blk));
+            for (_, slot) in flow.scalar_sstores {
+                if let Some(slot) = slot {
+                    region_written_slots.insert(slot);
+                }
+            }
+        }
         let mut found = false;
         for blk in &region {
             let slice = block_slice(insns, blk);
-            let ends_with_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
-            if !ends_with_jumpi || !block_branches_to_revert(blk, cfg) {
+            let Some(last) = slice.last() else {
+                continue;
+            };
+            if last.opcode.byte != 0x57 {
                 continue;
             }
-            let (mapping_loads, scalar_loads) = block_sload_kinds(slice);
-            if mapping_loads.is_empty()
-                && !scalar_loads.is_empty()
-                && has_boolean_check(slice)
-                && !has_numeric_comparison(slice)
-            {
-                found = true;
-                ev_pcs.extend(scalar_loads);
-                if let Some(jumpi) = slice.last() {
-                    ev_pcs.push(jumpi.pc);
-                }
+            let flow = analyze_block_flow(slice);
+            let Some((load_idx, load_pc, slot)) = last_scalar_sload(slice, &flow) else {
+                continue;
+            };
+            let Some(slot) = slot else {
+                continue;
+            };
+            if !pause_slots.contains(&slot) || region_written_slots.contains(&slot) {
+                continue;
             }
+            if (slice.len() - 1).saturating_sub(load_idx) > 8 {
+                continue;
+            }
+            if has_numeric_comparison(slice) {
+                continue;
+            }
+            if !guard_reverts_on_nonzero(blk, cfg, slice, load_idx) {
+                continue;
+            }
+            found = true;
+            ev_pcs.push(load_pc);
+            ev_pcs.push(last.pc);
         }
         if found {
             guarded_selectors.push(sel);
@@ -541,29 +805,19 @@ fn detect_rebasing_balance_of(
         return;
     };
     let region = region_blocks(cfg, entry_pc);
-    let has_mul = block_has_op(insns, &region, 0x02);
-    let has_div = block_has_op(insns, &region, 0x04);
-    if !(has_mul || has_div) {
-        return;
-    }
-
+    let mut found = false;
     let mut ev_pcs = Vec::new();
-    let mut mapping_loads = 0usize;
-    let mut scalar_loads = 0usize;
     for blk in &region {
-        let slice = block_slice(insns, blk);
-        let (mapping, scalar) = block_sload_kinds(slice);
-        mapping_loads += mapping.len();
-        scalar_loads += scalar.len();
-        ev_pcs.extend(mapping);
-        ev_pcs.extend(scalar);
-        for insn in slice {
-            if matches!(insn.opcode.byte, 0x02 | 0x04) {
-                ev_pcs.push(insn.pc);
-            }
+        let flow = analyze_block_flow(block_slice(insns, blk));
+        if flow.rebasing_arith_pcs.is_empty() {
+            continue;
         }
+        found = true;
+        ev_pcs.extend(flow.mapping_sload_pcs);
+        ev_pcs.extend(flow.scalar_sloads.into_iter().map(|(pc, _)| pc));
+        ev_pcs.extend(flow.rebasing_arith_pcs);
     }
-    if mapping_loads >= 1 && scalar_loads >= 1 {
+    if found {
         add_evidence(
             evidence,
             TokenTrait::RebasingBalanceOf,
@@ -579,29 +833,49 @@ fn detect_privileged_mint(
     selector_entries: &BTreeMap<u32, usize>,
     evidence: &mut BTreeMap<TokenTrait, (BTreeSet<String>, BTreeSet<usize>)>,
 ) {
-    let Some(&entry_pc) = selector_entries.get(&SEL_MINT) else {
-        return;
-    };
-    let region = region_blocks(cfg, entry_pc);
-    let has_caller = block_has_op(insns, &region, 0x33);
-    let mut sstore_pcs = Vec::new();
-    let mut has_revert_guard = false;
-    for blk in &region {
-        let slice = block_slice(insns, blk);
-        for insn in slice {
-            if insn.opcode.byte == 0x55 {
-                sstore_pcs.push(insn.pc);
+    for (&sel, &entry_pc) in selector_entries {
+        let is_standard_mint = sel == SEL_MINT;
+        let is_candidate_custom = !is_core_erc20_selector(sel)
+            && !matches!(sel, SEL_MINT | SEL_PAUSE | SEL_UNPAUSE | SEL_PERMIT)
+            && !is_nft_selector(sel);
+        if !is_standard_mint && !is_candidate_custom {
+            continue;
+        }
+        let region = region_blocks(cfg, entry_pc);
+        let mut mapping_writes = 0usize;
+        let mut scalar_writes = 0usize;
+        let mut ev_pcs = Vec::new();
+        let mut has_revert_guard = false;
+        for blk in &region {
+            let slice = block_slice(insns, blk);
+            let flow = analyze_block_flow(slice);
+            mapping_writes += flow.mapping_sstore_pcs.len();
+            scalar_writes += flow.scalar_sstores.len();
+            ev_pcs.extend(flow.mapping_sstore_pcs);
+            ev_pcs.extend(flow.scalar_sstores.into_iter().map(|(pc, _)| pc));
+            if slice.last().is_some_and(|i| i.opcode.byte == 0x57)
+                && jumpi_revert_direction(blk, cfg).is_some()
+            {
+                has_revert_guard = true;
             }
         }
-        if slice.last().is_some_and(|i| i.opcode.byte == 0x57) && block_branches_to_revert(blk, cfg)
+        let has_state_write = mapping_writes + scalar_writes > 0;
+        if is_standard_mint {
+            // Flag both guarded mints and unprotected public mint(address,uint256)
+            // entrypoints as high risk.
+            if has_state_write {
+                ev_pcs.push(entry_pc);
+                add_evidence(evidence, TokenTrait::PrivilegedMint, [sel], ev_pcs);
+            }
+        } else if is_candidate_custom
+            && mapping_writes > 0
+            && scalar_writes > 0
+            && block_has_op(insns, &region, 0x33)
+            && has_revert_guard
         {
-            has_revert_guard = true;
+            ev_pcs.push(entry_pc);
+            add_evidence(evidence, TokenTrait::PrivilegedMint, [sel], ev_pcs);
         }
-    }
-    if has_caller && has_revert_guard && !sstore_pcs.is_empty() {
-        let mut pcs = sstore_pcs;
-        pcs.push(entry_pc);
-        add_evidence(evidence, TokenTrait::PrivilegedMint, [SEL_MINT], pcs);
     }
 }
 
@@ -705,6 +979,18 @@ fn emit_mapping_slot(asm: &mut Asm, slot: u8) {
     asm.op(0x52);
     asm.push1(slot);
     asm.push1(0x20);
+    asm.op(0x52);
+    asm.push1(0x40);
+    asm.op(0x5f);
+    asm.op(0x20);
+}
+
+fn emit_mapping_slot_vyper(asm: &mut Asm, slot: u8) {
+    // Vyper layout: mem[0x00] = slot; mem[0x20] = key; keccak256(0x00, 0x40).
+    asm.push1(0x20);
+    asm.op(0x52);
+    asm.push1(slot);
+    asm.op(0x5f);
     asm.op(0x52);
     asm.push1(0x40);
     asm.op(0x5f);
@@ -951,29 +1237,37 @@ fn fee_on_transfer_erc20() -> Vec<u8> {
     emit_revert_label(&mut asm, "revert");
 
     asm.label("transfer");
-    asm.op(0x33);
-    emit_mapping_slot(&mut asm, 1);
-    asm.op(0x54);
-    // fee = amount * feeBps / 10000
+    // fee = amount * feeBps / 10000, stored at mem[0x80].
     emit_calldata_word(&mut asm, 0x24);
-    asm.op(0x80);
     asm.push1(5);
     asm.op(0x54);
     asm.op(0x02); // MUL
     asm.push2(10_000);
     asm.op(0x04); // DIV
-    asm.op(0x50);
+    asm.push1(0x80);
+    asm.op(0x52); // mem[0x80] = fee
     // sender debit
     emit_debit_caller(&mut asm, 1, 0x24);
-    // recipient net credit
-    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    // recipient net credit = amount - fee
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 1);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.push1(0x80);
+    asm.op(0x51); // MLOAD fee
+    asm.op(0x03); // SUB
+    asm.op(0x01); // ADD
+    asm.op(0x90);
+    asm.op(0x55);
     // fee recipient credit (third mapping write)
     asm.push1(6);
     asm.op(0x54);
     emit_mapping_slot(&mut asm, 1);
     asm.op(0x80);
     asm.op(0x54);
-    emit_calldata_word(&mut asm, 0x24);
+    asm.push1(0x80);
+    asm.op(0x51);
     asm.op(0x01);
     asm.op(0x90);
     asm.op(0x55);
@@ -981,17 +1275,46 @@ fn fee_on_transfer_erc20() -> Vec<u8> {
 
     asm.label("transfer_from");
     emit_allowance_guard(&mut asm, "fee_tf_allow_ok");
+    // fee = amount * feeBps / 10000, stored at mem[0x80].
+    emit_calldata_word(&mut asm, 0x44);
+    asm.push1(5);
+    asm.op(0x54);
+    asm.op(0x02);
+    asm.push2(10_000);
+    asm.op(0x04);
+    asm.push1(0x80);
+    asm.op(0x52);
+    // Decrease allowance mapping (write 1).
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 3);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x44);
+    asm.op(0x03);
+    asm.op(0x90);
+    asm.op(0x55);
+    // sender debit (write 2)
     emit_debit_calldata(&mut asm, 0x04, 1, 0x44);
-    emit_credit_calldata(&mut asm, 0x24, 1, 0x44);
+    // recipient net credit (write 3)
+    emit_calldata_word(&mut asm, 0x24);
+    emit_mapping_slot(&mut asm, 1);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x44);
+    asm.push1(0x80);
+    asm.op(0x51);
+    asm.op(0x03);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    // fee recipient credit (write 4)
     asm.push1(6);
     asm.op(0x54);
     emit_mapping_slot(&mut asm, 1);
     asm.op(0x80);
     asm.op(0x54);
-    emit_calldata_word(&mut asm, 0x44);
-    asm.op(0x02);
-    asm.push2(10_000);
-    asm.op(0x04);
+    asm.push1(0x80);
+    asm.op(0x51);
     asm.op(0x01);
     asm.op(0x90);
     asm.op(0x55);
@@ -1120,8 +1443,37 @@ fn rebasing_erc20() -> Vec<u8> {
     emit_return_word(&mut asm);
 
     asm.label("transfer");
-    emit_debit_caller(&mut asm, 1, 0x24);
-    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    // Convert amount to shares with benign rebasing share-scaling (no fee credit).
+    // shares = amount * totalShares / totalAssets, stored at mem[0x80].
+    emit_calldata_word(&mut asm, 0x24);
+    asm.push1(0x05);
+    asm.op(0x54);
+    asm.op(0x02); // MUL
+    asm.push1(0x04);
+    asm.op(0x54);
+    asm.op(0x04); // DIV
+    asm.push1(0x80);
+    asm.op(0x52);
+    // Debit caller shares (mapping write 1).
+    asm.op(0x33);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x80);
+    asm.op(0x54);
+    asm.push1(0x80);
+    asm.op(0x51);
+    asm.op(0x03);
+    asm.op(0x90);
+    asm.op(0x55);
+    // Credit recipient shares (mapping write 2).
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x80);
+    asm.op(0x54);
+    asm.push1(0x80);
+    asm.op(0x51);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
     emit_return_true(&mut asm);
 
     asm.label("total_supply");
@@ -1228,24 +1580,35 @@ fn multi_trait_erc20() -> Vec<u8> {
     asm.op(0x15);
     emit_revert_guard(&mut asm, "multi_bl_ok");
     // fee math + three mapping writes
-    asm.op(0x33);
-    emit_mapping_slot(&mut asm, 1);
-    asm.op(0x54);
     emit_calldata_word(&mut asm, 0x24);
     asm.push1(5);
     asm.op(0x54);
     asm.op(0x02);
     asm.push2(10_000);
     asm.op(0x04);
-    asm.op(0x50);
+    asm.push1(0x80);
+    asm.op(0x52); // mem[0x80] = fee
     emit_debit_caller(&mut asm, 1, 0x24);
-    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    // recipient net credit
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 1);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.push1(0x80);
+    asm.op(0x51);
+    asm.op(0x03);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    // fee recipient credit
     asm.push1(6);
     asm.op(0x54);
     emit_mapping_slot(&mut asm, 1);
     asm.op(0x80);
     asm.op(0x54);
-    emit_calldata_word(&mut asm, 0x24);
+    asm.push1(0x80);
+    asm.op(0x51);
     asm.op(0x01);
     asm.op(0x90);
     asm.op(0x55);
@@ -1269,6 +1632,15 @@ fn multi_trait_erc20() -> Vec<u8> {
     asm.op(0x54);
     asm.op(0x14);
     emit_revert_guard(&mut asm, "multi_mint_ok");
+    // totalSupply scalar write
+    asm.push1(0x05);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    // balance mapping write
     emit_calldata_word(&mut asm, 0x04);
     emit_mapping_slot(&mut asm, 1);
     asm.op(0x80);
@@ -1281,6 +1653,361 @@ fn multi_trait_erc20() -> Vec<u8> {
 
     asm.label("permit");
     emit_return_void_explicit(&mut asm);
+    asm.finish()
+}
+
+fn partial_void_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [
+        (SEL_TRANSFER, "transfer"),
+        (SEL_TRANSFER_FROM, "transfer_from"),
+        (SEL_APPROVE, "approve"),
+        (SEL_BALANCE_OF, "balance_of"),
+    ];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("transfer_from");
+    emit_debit_calldata(&mut asm, 0x04, 1, 0x44);
+    emit_credit_calldata(&mut asm, 0x24, 1, 0x44);
+    emit_return_true(&mut asm);
+
+    // Legacy token: approve stores allowance but exits with STOP (void).
+    asm.label("approve");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 3);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x90);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn always_false_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_TRANSFER, "transfer"), (SEL_BALANCE_OF, "balance_of")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    // Returns a 32-byte zero word (bool false), not a void return.
+    asm.label("transfer");
+    emit_return_word(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn revert_branch_bool_return_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_TRANSFER, "transfer"), (SEL_BALANCE_OF, "balance_of")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x15); // ISZERO
+    asm.jumpi("transfer_error");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+    asm.label("transfer_error");
+    emit_inline_revert(&mut asm); // REVERT(0, 0) on error branch
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn whitelist_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_TRANSFER, "transfer"), (SEL_BALANCE_OF, "balance_of")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    // Whitelist guard: revert when the mapping value is zero.
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 9);
+    asm.op(0x54);
+    asm.op(0x15); // ISZERO
+    asm.jumpi("revert");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn vyper_order_blacklist_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_TRANSFER, "transfer"), (SEL_BALANCE_OF, "balance_of")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    // Vyper-order mapping key: keccak256(slot, addr).
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot_vyper(&mut asm, 9);
+    asm.op(0x54);
+    asm.op(0x15);
+    emit_revert_guard(&mut asm, "vy_bl_ok");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn reentrancy_guarded_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [
+        (SEL_TRANSFER, "transfer"),
+        (SEL_PAUSE, "pause"),
+        (SEL_UNPAUSE, "unpause"),
+        (SEL_BALANCE_OF, "balance_of"),
+    ];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    // Nonreentrant guard on lock slot 7 (not the pause slot 0).
+    asm.push1(7);
+    asm.op(0x54);
+    asm.op(0x15);
+    emit_revert_guard(&mut asm, "re_transfer_ok");
+    // Enter lock: lock = 2.
+    asm.push1(2);
+    asm.push1(7);
+    asm.op(0x55);
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    // Exit lock: lock = 1.
+    asm.push1(1);
+    asm.push1(7);
+    asm.op(0x55);
+    emit_return_true(&mut asm);
+
+    asm.label("pause");
+    asm.push1(1);
+    asm.push1(0);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("unpause");
+    asm.push1(0);
+    asm.push1(0);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn erc721_nft() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [
+        (SEL_BALANCE_OF, "balance_of"),
+        (SEL_TRANSFER_FROM, "transfer_from"),
+        (SEL_APPROVE, "approve"),
+        (SEL_OWNER_OF, "owner_of"),
+        (SEL_TOKEN_URI, "token_uri"),
+        (SEL_GET_APPROVED, "get_approved"),
+        (SEL_SET_APPROVAL_FOR_ALL, "set_approval_for_all"),
+        (SEL_IS_APPROVED_FOR_ALL, "is_approved_for_all"),
+        (SEL_SAFE_TRANSFER_FROM, "safe_transfer_from"),
+        (SEL_SAFE_TRANSFER_FROM_DATA, "safe_transfer_from_data"),
+    ];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 1);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+
+    asm.label("transfer_from");
+    emit_debit_calldata(&mut asm, 0x04, 1, 0x44);
+    emit_credit_calldata(&mut asm, 0x24, 1, 0x44);
+    emit_return_void_explicit(&mut asm);
+
+    asm.label("approve");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 3);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x90);
+    asm.op(0x55);
+    emit_return_void_explicit(&mut asm);
+
+    asm.label("owner_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+
+    asm.label("token_uri");
+    emit_return_word(&mut asm);
+
+    asm.label("get_approved");
+    emit_return_word(&mut asm);
+
+    asm.label("set_approval_for_all");
+    asm.push1(1);
+    asm.push1(4);
+    asm.op(0x55);
+    emit_return_void_explicit(&mut asm);
+
+    asm.label("is_approved_for_all");
+    emit_return_word(&mut asm);
+
+    asm.label("safe_transfer_from");
+    emit_return_void_explicit(&mut asm);
+
+    asm.label("safe_transfer_from_data");
+    emit_return_void_explicit(&mut asm);
+    asm.finish()
+}
+
+fn unprotected_mint_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [
+        (SEL_BALANCE_OF, "balance_of"),
+        (SEL_TRANSFER, "transfer"),
+        (SEL_MINT, "mint"),
+    ];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    // Unprotected public mint: no caller/owner guard.
+    asm.label("mint");
+    asm.push1(0x05);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("transfer");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn custom_guarded_mint_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [
+        (SEL_BALANCE_OF, "balance_of"),
+        (SEL_TRANSFER, "transfer"),
+        (0x1a2b_3c4d, "issue"),
+    ];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("issue");
+    asm.op(0x33);
+    asm.push1(0x00);
+    asm.op(0x54);
+    asm.op(0x14);
+    emit_revert_guard(&mut asm, "issue_owner_ok");
+    // totalSupply scalar write
+    asm.push1(0x05);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    // balance mapping write
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x80);
+    asm.op(0x54);
+    emit_calldata_word(&mut asm, 0x24);
+    asm.op(0x01);
+    asm.op(0x90);
+    asm.op(0x55);
+    asm.op(0x00);
+
+    asm.label("transfer");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+    asm.finish()
+}
+
+fn constant_decimal_balance_erc20() -> Vec<u8> {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_BALANCE_OF, "balance_of"), (SEL_TRANSFER, "transfer")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    asm.push2(10_000);
+    asm.op(0x02); // MUL by constant, no second SLOAD
+    emit_return_word(&mut asm);
+
+    asm.label("transfer");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
     asm.finish()
 }
 
@@ -1603,5 +2330,174 @@ fn multiple_risk_traits_combine_into_high_risk_report() {
     assert!(kinds.contains(&TokenTrait::PrivilegedMint));
     assert!(kinds.contains(&TokenTrait::HasErc2612Permit));
     assert_eq!(report.risk_tier, RiskTier::HighRisk);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn reentrancy_lock_is_not_misclassified_as_pausable() {
+    let report = analyze_token_risk(&reentrancy_guarded_erc20());
+    assert!(
+        find_trait(&report, TokenTrait::Pausable).is_none(),
+        "nonreentrant lock must not be treated as a pause flag: {:?}",
+        report.traits
+    );
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert!(report.traits.is_empty());
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn erc721_nft_is_not_misclassified_as_weird_erc20() {
+    let report = analyze_token_risk(&erc721_nft());
+    assert!(!report.is_erc20);
+    assert!(report.erc20_selectors.is_empty());
+    assert!(report.traits.is_empty());
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn revert_zero_error_branch_is_not_void_return() {
+    let report = analyze_token_risk(&revert_branch_bool_return_erc20());
+    assert!(
+        find_trait(&report, TokenTrait::VoidReturnTransfer).is_none(),
+        "REVERT(0,0) error branch alongside bool success return must not be flagged"
+    );
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn clean_rebasing_token_is_not_fee_on_transfer() {
+    let report = analyze_token_risk(&rebasing_erc20());
+    assert!(
+        find_trait(&report, TokenTrait::FeeOnTransfer).is_none(),
+        "share scaling without a fee/treasury credit must not be flagged as fee-on-transfer"
+    );
+    assert!(find_trait(&report, TokenTrait::RebasingBalanceOf).is_some());
+    assert_eq!(report.risk_tier, RiskTier::Caution);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn unprotected_public_mint_is_high_risk() {
+    let report = analyze_token_risk(&unprotected_mint_erc20());
+    assert_eq!(report.risk_tier, RiskTier::HighRisk);
+    let mint = find_trait(&report, TokenTrait::PrivilegedMint).expect("unprotected mint trait");
+    assert_eq!(mint.selectors, vec!["0x40c10f19".to_string()]);
+    assert!(!mint.evidence_pcs.is_empty());
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn custom_owner_guarded_mint_selector_detected() {
+    let report = analyze_token_risk(&custom_guarded_mint_erc20());
+    assert_eq!(report.risk_tier, RiskTier::HighRisk);
+    let mint = find_trait(&report, TokenTrait::PrivilegedMint).expect("custom mint trait");
+    assert_eq!(mint.selectors, vec!["0x1a2b3c4d".to_string()]);
+    assert!(!mint.evidence_pcs.is_empty());
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn vyper_order_blacklist_mapping_guard_detected() {
+    let report = analyze_token_risk(&vyper_order_blacklist_erc20());
+    assert_eq!(report.risk_tier, RiskTier::HighRisk);
+    let ev = find_trait(&report, TokenTrait::BlacklistGuard).expect("vyper blacklist trait");
+    assert!(ev.selectors.contains(&"0xa9059cbb".to_string()));
+    assert!(ev.evidence_pcs.len() >= 2);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn whitelist_guard_is_not_blacklist() {
+    let report = analyze_token_risk(&whitelist_erc20());
+    assert!(
+        find_trait(&report, TokenTrait::BlacklistGuard).is_none(),
+        "revert-on-zero whitelist must not be reported as a blacklist guard"
+    );
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert!(report.traits.is_empty());
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn partial_void_return_lists_only_offending_selector() {
+    let report = analyze_token_risk(&partial_void_erc20());
+    assert_eq!(report.risk_tier, RiskTier::Caution);
+    let ev = find_trait(&report, TokenTrait::VoidReturnTransfer).expect("partial void trait");
+    assert_eq!(ev.selectors, vec!["0x095ea7b3".to_string()]);
+    assert!(!ev.evidence_pcs.is_empty());
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn always_returns_false_bool_is_not_void_return() {
+    let report = analyze_token_risk(&always_false_erc20());
+    assert!(find_trait(&report, TokenTrait::VoidReturnTransfer).is_none());
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn constant_decimal_shift_balance_of_is_not_rebasing() {
+    let report = analyze_token_risk(&constant_decimal_balance_erc20());
+    assert!(
+        find_trait(&report, TokenTrait::RebasingBalanceOf).is_none(),
+        "mapping load multiplied by a constant is not share rebasing"
+    );
+    assert_eq!(report.risk_tier, RiskTier::Standard);
+    assert_report_is_sorted(&report);
+}
+
+#[test]
+fn embedded_data_section_bytes_are_safe_and_deterministic() {
+    let mut code = clean_standard_erc20();
+    // Append unreachable data/PUSH32 payload containing bytes that look like opcodes,
+    // selectors, and revert terminators.
+    code.push(0x7f);
+    code.extend_from_slice(&[
+        0xa9, 0x05, 0x9c, 0xbb, 0x23, 0xb8, 0x72, 0xdd, 0xfd, 0xfe, 0x00, 0x57, 0xf3, 0x54, 0x55,
+        0x20,
+    ]);
+    code.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0xff]);
+    let first = analyze_token_risk(&code);
+    let second = analyze_token_risk(&code);
+    assert_eq!(first, second);
+    assert_eq!(first.bytecode_len, code.len());
+    assert!(first.is_erc20);
+    assert_report_is_sorted(&first);
+    let json_a = serde_json::to_string(&first).unwrap();
+    let json_b = serde_json::to_string(&second).unwrap();
+    assert_eq!(json_a, json_b);
+}
+
+#[test]
+fn direct_nonzero_blacklist_jumpi_to_revert_detected() {
+    let mut asm = Asm::new();
+    let selectors = [(SEL_TRANSFER, "transfer"), (SEL_BALANCE_OF, "balance_of")];
+    emit_dispatcher(&mut asm, &selectors, "revert");
+    emit_revert_label(&mut asm, "revert");
+
+    asm.label("transfer");
+    // `if (blacklisted[to]) revert;` compiled as SLOAD; PUSH revert; JUMPI (no ISZERO).
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 9);
+    asm.op(0x54);
+    asm.jumpi("revert");
+    emit_debit_caller(&mut asm, 1, 0x24);
+    emit_credit_calldata(&mut asm, 0x04, 1, 0x24);
+    emit_return_true(&mut asm);
+
+    asm.label("balance_of");
+    emit_calldata_word(&mut asm, 0x04);
+    emit_mapping_slot(&mut asm, 2);
+    asm.op(0x54);
+    emit_return_word(&mut asm);
+
+    let report = analyze_token_risk(&asm.finish());
+    assert_eq!(report.risk_tier, RiskTier::HighRisk);
+    let ev = find_trait(&report, TokenTrait::BlacklistGuard).expect("direct blacklist trait");
+    assert!(ev.selectors.contains(&"0xa9059cbb".to_string()));
     assert_report_is_sorted(&report);
 }
