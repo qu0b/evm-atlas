@@ -467,7 +467,13 @@ fn emit_locked_handler(asm: &mut Asm, prefix: &str, lock_slot: u8, emit_event: b
     emit_return_word_from_stack(asm);
 }
 
-fn emit_validate_call(asm: &mut Asm, via_call: bool, check_success: bool, revert_label: &str) {
+fn emit_validate_call(
+    asm: &mut Asm,
+    via_call: bool,
+    check_success: bool,
+    revert_label: &str,
+    inverted: bool,
+) {
     asm.push4(SEL_VALIDATE_TRANSFER);
     asm.push_u8(0xe0);
     asm.op(0x1b); // SHL -> selector in high bytes of word
@@ -490,9 +496,15 @@ fn emit_validate_call(asm: &mut Asm, via_call: bool, check_success: bool, revert
         asm.op(0xfa); // STATICCALL
     }
     if check_success {
-        asm.op(0x15); // ISZERO(success)
-        asm.push_label(revert_label);
-        asm.op(0x57); // JUMPI to revert on failure
+        if inverted {
+            // Jump to revert when success is truthy (inverted status polarity).
+            asm.push_label(revert_label);
+            asm.op(0x57);
+        } else {
+            asm.op(0x15); // ISZERO(success)
+            asm.push_label(revert_label);
+            asm.op(0x57); // JUMPI to revert on failure
+        }
     } else {
         asm.op(0x50); // POP unchecked success
     }
@@ -513,7 +525,10 @@ enum RentalClear {
     None,
     Both,
     UserSlot,
+    ExpiresSlot,
     WrongSlot,
+    Conditional,
+    InvertedConditional,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -521,8 +536,10 @@ enum ValidateMode {
     #[default]
     None,
     CheckedStatic,
+    CheckedStaticIfNonzero,
     UncheckedStatic,
     CheckedCall,
+    InvertedStatusStatic,
     AfterWriteStatic,
 }
 
@@ -531,6 +548,7 @@ struct TransferOpts {
     lock_check: LockCheck,
     rental_clear: RentalClear,
     rented_revert: bool,
+    rented_revert_masked_user: bool,
     validate: ValidateMode,
 }
 
@@ -541,6 +559,13 @@ const SLOT_LOCK: u8 = 4;
 const SLOT_APPROVAL: u8 = 5;
 const SLOT_VALIDATOR: u8 = 6;
 const SLOT_OPERATOR: u8 = 7;
+const SLOT_ROLE: u8 = 8;
+const SLOT_OWNER_MAP: u8 = 9;
+const SLOT_LOCK_MAP: u8 = 10;
+const AUTH_ADDR_LEADING_ZERO: [u8; 20] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    0x12, 0x34, 0x56, 0x78,
+];
 
 fn emit_transfer_handler(asm: &mut Asm, prefix: &str, opts: TransferOpts) {
     let entry = format!("{prefix}_entry");
@@ -566,6 +591,10 @@ fn emit_transfer_handler(asm: &mut Asm, prefix: &str, opts: TransferOpts) {
 
     if opts.rented_revert {
         emit_sload_const(asm, SLOT_USER);
+        if opts.rented_revert_masked_user {
+            asm.push_bytes(&[0xff; 20]);
+            asm.op(0x16); // AND(address mask, user word)
+        }
         asm.op(0x15); // ISZERO(user) -> not rented
         asm.push_label(&cont);
         asm.op(0x57); // if user == 0 jump cont
@@ -574,9 +603,19 @@ fn emit_transfer_handler(asm: &mut Asm, prefix: &str, opts: TransferOpts) {
     }
 
     match opts.validate {
-        ValidateMode::CheckedStatic => emit_validate_call(asm, false, true, &revert),
-        ValidateMode::UncheckedStatic => emit_validate_call(asm, false, false, &revert),
-        ValidateMode::CheckedCall => emit_validate_call(asm, true, true, &revert),
+        ValidateMode::CheckedStatic => emit_validate_call(asm, false, true, &revert, false),
+        ValidateMode::UncheckedStatic => emit_validate_call(asm, false, false, &revert, false),
+        ValidateMode::CheckedCall => emit_validate_call(asm, true, true, &revert, false),
+        ValidateMode::InvertedStatusStatic => emit_validate_call(asm, false, true, &revert, true),
+        ValidateMode::CheckedStaticIfNonzero => {
+            let skip = format!("{prefix}_validator_zero");
+            emit_sload_const(asm, SLOT_VALIDATOR);
+            asm.op(0x15); // ISZERO(validator) -> validator == 0
+            asm.push_label(&skip);
+            asm.op(0x57); // if validator == 0 skip validation
+            emit_validate_call(asm, false, true, &revert, false);
+            asm.label(&skip);
+        }
         ValidateMode::AfterWriteStatic | ValidateMode::None => {}
     }
 
@@ -595,9 +634,40 @@ fn emit_transfer_handler(asm: &mut Asm, prefix: &str, opts: TransferOpts) {
             asm.push0();
             emit_sstore_const(asm, SLOT_USER);
         }
+        RentalClear::ExpiresSlot => {
+            asm.push0();
+            emit_sstore_const(asm, SLOT_EXPIRES);
+        }
         RentalClear::WrongSlot => {
             asm.push0();
             emit_sstore_const(asm, SLOT_APPROVAL);
+        }
+        RentalClear::Conditional => {
+            let skip = format!("{prefix}_clear_skip");
+            emit_calldata_load(asm, 0x04);
+            emit_calldata_load(asm, 0x24);
+            asm.op(0x14); // EQ(from, to)
+            asm.push_label(&skip);
+            asm.op(0x57); // if from == to skip clear
+            asm.push0();
+            emit_sstore_const(asm, SLOT_USER);
+            asm.push0();
+            emit_sstore_const(asm, SLOT_EXPIRES);
+            asm.label(&skip);
+        }
+        RentalClear::InvertedConditional => {
+            let skip = format!("{prefix}_clear_skip");
+            emit_calldata_load(asm, 0x04);
+            emit_calldata_load(asm, 0x24);
+            asm.op(0x14); // EQ(from, to)
+            asm.op(0x15); // from != to
+            asm.push_label(&skip);
+            asm.op(0x57); // inverted: if from != to skip clear
+            asm.push0();
+            emit_sstore_const(asm, SLOT_USER);
+            asm.push0();
+            emit_sstore_const(asm, SLOT_EXPIRES);
+            asm.label(&skip);
         }
         RentalClear::None => {}
     }
@@ -608,7 +678,7 @@ fn emit_transfer_handler(asm: &mut Asm, prefix: &str, opts: TransferOpts) {
         asm.op(0x57);
     }
     if matches!(opts.validate, ValidateMode::AfterWriteStatic) {
-        emit_validate_call(asm, false, true, &revert);
+        emit_validate_call(asm, false, true, &revert, false);
     }
 
     asm.op(0x00); // STOP
@@ -621,9 +691,39 @@ enum UserOfMode {
     #[default]
     Clean,
     CleanStrictGt,
+    CleanLtTimestampExpires,
+    CleanIszeroGtTimestampExpires,
     MissingCheck,
     InvertedLt,
     ComputedButUnused,
+    PackedCleanLt,
+    PackedCleanGt,
+    PackedCleanLtTimestampExpires,
+    PackedCleanIszeroGtTimestampExpires,
+    PackedInvertedLt,
+    PackedMissing,
+}
+
+fn emit_packed_user_expr(asm: &mut Asm) {
+    emit_sload_const(asm, SLOT_USER);
+    asm.push_bytes(&[0xff; 20]);
+    asm.op(0x16); // AND(mask160, sload)
+}
+
+fn emit_packed_expires_expr(asm: &mut Asm) {
+    emit_sload_const(asm, SLOT_USER);
+    asm.push_u8(160);
+    asm.op(0x1c); // SHR(sload, 160)
+    asm.push_bytes(&[0xff; 8]);
+    asm.op(0x16); // AND(mask64, shr)
+}
+
+fn emit_packed_lock_expr(asm: &mut Asm, bit_shift: u8) {
+    emit_sload_const(asm, SLOT_LOCK);
+    asm.push_u8(bit_shift);
+    asm.op(0x1c); // SHR(sload, shift)
+    asm.push_u8(1);
+    asm.op(0x16); // AND(1, shr)
 }
 
 fn emit_user_of_handler(asm: &mut Asm, prefix: &str, mode: UserOfMode) {
@@ -657,6 +757,31 @@ fn emit_user_of_handler(asm: &mut Asm, prefix: &str, mode: UserOfMode) {
             emit_sload_const(asm, SLOT_USER);
             emit_return_word_from_stack(asm);
         }
+        UserOfMode::CleanLtTimestampExpires => {
+            // block.timestamp < expires
+            emit_sload_const(asm, SLOT_EXPIRES);
+            asm.op(0x42);
+            asm.op(0x10); // LT(timestamp, expires)
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_sload_const(asm, SLOT_USER);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::CleanIszeroGtTimestampExpires => {
+            // !(block.timestamp > expires)
+            emit_sload_const(asm, SLOT_EXPIRES);
+            asm.op(0x42);
+            asm.op(0x11); // GT(timestamp, expires)
+            asm.op(0x15); // ISZERO
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_sload_const(asm, SLOT_USER);
+            emit_return_word_from_stack(asm);
+        }
         UserOfMode::MissingCheck => {
             emit_sload_const(asm, SLOT_USER);
             emit_return_word_from_stack(asm);
@@ -682,7 +807,122 @@ fn emit_user_of_handler(asm: &mut Asm, prefix: &str, mode: UserOfMode) {
             emit_sload_const(asm, SLOT_USER);
             emit_return_word_from_stack(asm);
         }
+        UserOfMode::PackedCleanLt => {
+            asm.op(0x42);
+            emit_packed_expires_expr(asm);
+            asm.op(0x10); // LT(expires, timestamp)
+            asm.op(0x15); // ISZERO -> fresh
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::PackedCleanGt => {
+            asm.op(0x42);
+            emit_packed_expires_expr(asm);
+            asm.op(0x11); // GT(expires, timestamp)
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::PackedCleanLtTimestampExpires => {
+            emit_packed_expires_expr(asm);
+            asm.op(0x42);
+            asm.op(0x10); // LT(timestamp, expires)
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::PackedCleanIszeroGtTimestampExpires => {
+            emit_packed_expires_expr(asm);
+            asm.op(0x42);
+            asm.op(0x11); // GT(timestamp, expires)
+            asm.op(0x15); // ISZERO
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::PackedInvertedLt => {
+            asm.op(0x42);
+            emit_packed_expires_expr(asm);
+            asm.op(0x10); // LT(expires, timestamp) -> active when expired
+            asm.push_label(&active);
+            asm.op(0x57);
+            emit_return_const(asm, 0);
+            asm.label(&active);
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
+        UserOfMode::PackedMissing => {
+            emit_packed_user_expr(asm);
+            emit_return_word_from_stack(asm);
+        }
     }
+}
+
+fn emit_mapping_sload_solidity(asm: &mut Asm, slot: u8, calldata_off: u16) {
+    // Solidity mapping layout: keccak256(abi.encode(key, slot)).
+    emit_calldata_load(asm, calldata_off);
+    asm.push0();
+    asm.op(0x52); // mstore(0, key)
+    asm.push_u8(slot);
+    asm.push_u8(0x20);
+    asm.op(0x52); // mstore(32, slot)
+    asm.push_u8(0x40);
+    asm.push0();
+    asm.op(0x20); // keccak256(0, 64)
+    asm.op(0x54); // sload
+}
+
+fn emit_mapping_sload_vyper(asm: &mut Asm, slot: u8, key_off: u16) {
+    // Vyper mapping layout: keccak256(abi.encode(slot, key)).
+    emit_calldata_load(asm, key_off);
+    asm.push_u8(0x20);
+    asm.op(0x52); // mstore(32, key)
+    asm.push_u8(slot);
+    asm.push0();
+    asm.op(0x52); // mstore(0, slot)
+    asm.push_u8(0x40);
+    asm.push0();
+    asm.op(0x20); // keccak256(0, 64)
+    asm.op(0x54); // sload
+}
+
+fn emit_role_check(asm: &mut Asm, vyper_order: bool, revert_label: &str) {
+    // require(roles[msg.sender]) with grading via mapping slot dependency on CALLER.
+    if vyper_order {
+        asm.op(0x33);
+        asm.push_u8(0x20);
+        asm.op(0x52); // mstore(32, caller)
+        asm.push_u8(SLOT_ROLE);
+        asm.push0();
+        asm.op(0x52); // mstore(0, slot)
+    } else {
+        asm.op(0x33);
+        asm.push0();
+        asm.op(0x52); // mstore(0, caller)
+        asm.push_u8(SLOT_ROLE);
+        asm.push_u8(0x20);
+        asm.op(0x52); // mstore(32, slot)
+    }
+    asm.push_u8(0x40);
+    asm.push0();
+    asm.op(0x20); // keccak256(0, 64)
+    asm.op(0x54); // sload(role slot)
+    asm.op(0x15); // ISZERO(role)
+    asm.push_label(revert_label);
+    asm.op(0x57); // revert if role is zero
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -690,6 +930,9 @@ enum SetUserAuth {
     #[default]
     OwnerEq,
     OwnerOrOperator,
+    OriginEq,
+    OwnerConst,
+    OwnerVyperMapping,
     Missing,
     Inverted,
     AfterWrite,
@@ -721,6 +964,30 @@ fn emit_set_user_handler(asm: &mut Asm, prefix: &str, auth: SetUserAuth) {
             asm.push_label(&revert);
             asm.op(0x57);
         }
+        SetUserAuth::OriginEq => {
+            asm.op(0x32); // ORIGIN
+            emit_sload_const(asm, SLOT_OWNER);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::OwnerConst => {
+            asm.op(0x33);
+            asm.push_bytes(&AUTH_ADDR_LEADING_ZERO);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::OwnerVyperMapping => {
+            asm.op(0x33);
+            emit_mapping_sload_vyper(asm, SLOT_OWNER_MAP, 4);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
         SetUserAuth::Inverted => {
             asm.op(0x33);
             emit_sload_const(asm, SLOT_OWNER);
@@ -747,10 +1014,75 @@ fn emit_set_user_handler(asm: &mut Asm, prefix: &str, auth: SetUserAuth) {
     emit_revert0(asm);
 }
 
+fn emit_packed_set_user_handler(asm: &mut Asm, prefix: &str, auth: SetUserAuth) {
+    let entry = format!("{prefix}_setuser");
+    let revert = format!("{prefix}_setuser_revert");
+    asm.label(&entry);
+    asm.op(0x50); // POP selector
+    match auth {
+        SetUserAuth::OwnerEq => {
+            asm.op(0x33);
+            emit_sload_const(asm, SLOT_OWNER);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::OriginEq => {
+            asm.op(0x32);
+            emit_sload_const(asm, SLOT_OWNER);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::OwnerVyperMapping => {
+            asm.op(0x33);
+            emit_mapping_sload_vyper(asm, SLOT_OWNER_MAP, 4);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::Inverted => {
+            asm.op(0x33);
+            emit_sload_const(asm, SLOT_OWNER);
+            asm.op(0x14);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        SetUserAuth::Missing
+        | SetUserAuth::AfterWrite
+        | SetUserAuth::OwnerOrOperator
+        | SetUserAuth::OwnerConst => {}
+    }
+    emit_calldata_load(asm, 0x24); // user
+    emit_calldata_load(asm, 0x44); // expires
+    asm.push_u8(160);
+    asm.op(0x1b); // SHL(expires, 160)
+    asm.op(0x17); // OR(user, expires << 160)
+    emit_sstore_const(asm, SLOT_USER);
+    if matches!(auth, SetUserAuth::AfterWrite) {
+        asm.op(0x33);
+        emit_sload_const(asm, SLOT_OWNER);
+        asm.op(0x14);
+        asm.op(0x15);
+        asm.push_label(&revert);
+        asm.op(0x57);
+    }
+    asm.op(0x00);
+    asm.label(&revert);
+    emit_revert0(asm);
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 enum ValidatorSetterAuth {
     #[default]
     OwnerEq,
+    OwnerConst,
+    OriginEq,
+    RoleMappingSolidity,
+    RoleMappingVyper,
     Missing,
     Inverted,
     AfterWrite,
@@ -769,6 +1101,28 @@ fn emit_set_validator_handler(asm: &mut Asm, prefix: &str, auth: ValidatorSetter
             asm.op(0x15);
             asm.push_label(&revert);
             asm.op(0x57);
+        }
+        ValidatorSetterAuth::OwnerConst => {
+            asm.op(0x33);
+            asm.push_bytes(&AUTH_ADDR_LEADING_ZERO);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        ValidatorSetterAuth::OriginEq => {
+            asm.op(0x32);
+            emit_sload_const(asm, SLOT_OWNER);
+            asm.op(0x14);
+            asm.op(0x15);
+            asm.push_label(&revert);
+            asm.op(0x57);
+        }
+        ValidatorSetterAuth::RoleMappingSolidity => {
+            emit_role_check(asm, false, &revert);
+        }
+        ValidatorSetterAuth::RoleMappingVyper => {
+            emit_role_check(asm, true, &revert);
         }
         ValidatorSetterAuth::Inverted => {
             asm.op(0x33);
@@ -850,6 +1204,7 @@ enum Val {
     CallValue,
     CalldataSize,
     SLoad(Box<Val>),
+    Keccak(Vec<Val>),
     Mem(Box<Val>),
     Bin(BinOp, Box<Val>, Box<Val>),
     Not(Box<Val>),
@@ -871,6 +1226,61 @@ fn is_zero_const(v: &Val) -> bool {
 
 fn is_sload(v: &Val) -> bool {
     matches!(v, Val::SLoad(_))
+}
+
+fn is_sload_derived(v: &Val) -> bool {
+    match v {
+        Val::SLoad(_) => true,
+        Val::Bin(BinOp::And | BinOp::Or | BinOp::Shr | BinOp::Shl, a, b) => {
+            is_sload_derived(a) || is_sload_derived(b)
+        }
+        _ => false,
+    }
+}
+
+fn depends_on_caller(v: &Val) -> bool {
+    match v {
+        Val::Caller => true,
+        Val::SLoad(slot) => depends_on_caller(slot),
+        Val::Keccak(parts) => parts.iter().any(depends_on_caller),
+        Val::Bin(_, a, b) => depends_on_caller(a) || depends_on_caller(b),
+        Val::Not(inner) | Val::BitNot(inner) => depends_on_caller(inner),
+        _ => false,
+    }
+}
+
+fn collect_base_sload_slots(v: &Val, out: &mut BTreeSet<Val>) {
+    match v {
+        Val::SLoad(slot) => {
+            out.insert(slot.as_ref().clone());
+        }
+        Val::Bin(BinOp::And | BinOp::Or | BinOp::Shr | BinOp::Shl, a, b) => {
+            collect_base_sload_slots(a, out);
+            collect_base_sload_slots(b, out);
+        }
+        Val::Not(inner) | Val::BitNot(inner) => collect_base_sload_slots(inner, out),
+        _ => {}
+    }
+}
+
+fn canonical_calldata_offset(selector: Option<[u8; 4]>, off: u64) -> Val {
+    if let Some(s) = selector {
+        let token_id_off =
+            if s == SEL_LOCKED || s == SEL_SET_USER || s == SEL_USER_OF || s == SEL_USER_EXPIRES {
+                Some(4)
+            } else if s == SEL_TRANSFER_FROM
+                || s == SEL_SAFE_TRANSFER_FROM_3
+                || s == SEL_SAFE_TRANSFER_FROM_4
+            {
+                Some(68)
+            } else {
+                None
+            };
+        if token_id_off == Some(off) {
+            return Val::Unknown("arg:tokenId".to_string());
+        }
+    }
+    Val::Calldata(Box::new(Val::Const(word_from_u64(off))))
 }
 
 fn simplify_iszero(v: Val) -> Val {
@@ -934,6 +1344,9 @@ fn simplify_binary(op: BinOp, a: Val, b: Val) -> Val {
     }
     if matches!(op, BinOp::Eq) && a == b {
         return Val::Const(word_from_u64(1));
+    }
+    if matches!(op, BinOp::Eq | BinOp::And | BinOp::Or | BinOp::Xor) && a > b {
+        return Val::Bin(op, Box::new(b), Box::new(a));
     }
     Val::Bin(op, Box::new(a), Box::new(b))
 }
@@ -1003,6 +1416,7 @@ struct SymState {
     guards: Vec<Guard>,
     writes: Vec<Write>,
     calls: BTreeSet<[u8; 4]>,
+    selection: Option<[u8; 4]>,
     steps: usize,
 }
 
@@ -1082,9 +1496,28 @@ fn execute_op(st: &mut SymState, insn: &Instruction, flow: &mut Flow) {
             st.stack.push(Val::BitNot(Box::new(v)));
         }
         0x20 => {
-            let _off = pop_val(&mut st.stack);
-            let _size = pop_val(&mut st.stack);
-            st.stack.push(Val::Unknown("keccak256".to_string()));
+            let off = pop_val(&mut st.stack);
+            let size = pop_val(&mut st.stack);
+            let key = if let (Some(o), Some(sz)) = (val_const_u64(&off), val_const_u64(&size))
+                && sz <= 256
+                && sz.is_multiple_of(32)
+            {
+                let mut parts = Vec::new();
+                let mut addr = o;
+                for _ in 0..(sz / 32) {
+                    let word = st
+                        .mem
+                        .get(&addr)
+                        .cloned()
+                        .unwrap_or_else(|| Val::Mem(Box::new(Val::Const(word_from_u64(addr)))));
+                    parts.push(word);
+                    addr = addr.saturating_add(32);
+                }
+                Val::Keccak(parts)
+            } else {
+                Val::Unknown("keccak256".to_string())
+            };
+            st.stack.push(key);
         }
         0x30 => st.stack.push(Val::Address),
         0x32 => st.stack.push(Val::Origin),
@@ -1092,7 +1525,12 @@ fn execute_op(st: &mut SymState, insn: &Instruction, flow: &mut Flow) {
         0x34 => st.stack.push(Val::CallValue),
         0x35 => {
             let off = pop_val(&mut st.stack);
-            st.stack.push(Val::Calldata(Box::new(off)));
+            let loaded = if let Some(o) = val_const_u64(&off) {
+                canonical_calldata_offset(st.selection, o)
+            } else {
+                Val::Calldata(Box::new(off))
+            };
+            st.stack.push(loaded);
         }
         0x36 => st.stack.push(Val::CalldataSize),
         0x42 => st.stack.push(Val::Timestamp),
@@ -1191,7 +1629,13 @@ fn return_value_from(st: &SymState, off: &Val, size: &Val) -> Val {
     Val::Unknown("return_data".to_string())
 }
 
-fn explore_function(cfg: &Cfg, insns: &[Instruction], entry_pc: usize, max_states: usize) -> Flow {
+fn explore_function(
+    cfg: &Cfg,
+    insns: &[Instruction],
+    entry_pc: usize,
+    selection: Option<[u8; 4]>,
+    max_states: usize,
+) -> Flow {
     let mut flow = Flow::default();
     if !cfg.blocks.contains_key(&entry_pc) {
         return flow;
@@ -1202,6 +1646,7 @@ fn explore_function(cfg: &Cfg, insns: &[Instruction], entry_pc: usize, max_state
         guards: Vec::new(),
         writes: Vec::new(),
         calls: BTreeSet::new(),
+        selection,
         steps: 0,
     };
     let mut work: Vec<(usize, SymState)> = vec![(entry_pc, init)];
@@ -1551,23 +1996,25 @@ fn scan_event_topics(
 // Guard / polarity / dominance helpers
 // ---------------------------------------------------------------------------
 
+fn proves_value_zero(guards: &[Guard], target: &Val) -> bool {
+    for g in guards {
+        if !g.truth && &g.expr == target {
+            return true;
+        }
+        if g.truth
+            && let Val::Bin(BinOp::Eq, a, b) = &g.expr
+            && ((a.as_ref() == target && is_zero_const(b))
+                || (b.as_ref() == target && is_zero_const(a)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn proves_unlocked(guards: &[Guard], lock_val: Option<&Val>) -> bool {
     match lock_val {
-        Some(lv) => {
-            for g in guards {
-                if !g.truth && &g.expr == lv {
-                    return true;
-                }
-                if let Val::Bin(BinOp::Eq, a, b) = &g.expr {
-                    let eq_zero = (a.as_ref() == lv && is_zero_const(b))
-                        || (b.as_ref() == lv && is_zero_const(a));
-                    if eq_zero && g.truth {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
+        Some(lv) => proves_value_zero(guards, lv),
         None => guards.iter().any(|g| {
             (!g.truth && is_sload(&g.expr))
                 || (g.truth
@@ -1591,13 +2038,13 @@ enum TimeRelation {
 
 fn classify_lt(a: &Val, b: &Val, truth: bool) -> Option<TimeRelation> {
     // a < b
-    if is_sload(a) && matches!(b, Val::Timestamp) {
+    if is_sload_derived(a) && matches!(b, Val::Timestamp) {
         Some(if truth {
             TimeRelation::ExpiredStrict
         } else {
             TimeRelation::FreshInclusive
         })
-    } else if matches!(a, Val::Timestamp) && is_sload(b) {
+    } else if matches!(a, Val::Timestamp) && is_sload_derived(b) {
         Some(if truth {
             TimeRelation::FreshStrict
         } else {
@@ -1610,13 +2057,13 @@ fn classify_lt(a: &Val, b: &Val, truth: bool) -> Option<TimeRelation> {
 
 fn classify_gt(a: &Val, b: &Val, truth: bool) -> Option<TimeRelation> {
     // a > b
-    if is_sload(a) && matches!(b, Val::Timestamp) {
+    if is_sload_derived(a) && matches!(b, Val::Timestamp) {
         Some(if truth {
             TimeRelation::FreshStrict
         } else {
             TimeRelation::ExpiredInclusive
         })
-    } else if matches!(a, Val::Timestamp) && is_sload(b) {
+    } else if matches!(a, Val::Timestamp) && is_sload_derived(b) {
         Some(if truth {
             TimeRelation::ExpiredStrict
         } else {
@@ -1655,28 +2102,46 @@ fn proves_expired(guards: &[Guard]) -> bool {
 
 fn is_caller_eq_load(v: &Val) -> bool {
     if let Val::Bin(BinOp::Eq, a, b) = v {
-        (matches!(a.as_ref(), Val::Caller) && is_sload(b))
-            || (matches!(b.as_ref(), Val::Caller) && is_sload(a))
+        (matches!(a.as_ref(), Val::Caller) && is_sload_derived(b))
+            || (matches!(b.as_ref(), Val::Caller) && is_sload_derived(a))
     } else {
         false
     }
 }
 
-fn is_auth_clause(v: &Val) -> bool {
-    is_caller_eq_load(v)
-        || is_sload(v)
-        || matches!(v, Val::Bin(BinOp::Eq, _, _) | Val::Bin(BinOp::Or, _, _))
+fn is_caller_eq_const(v: &Val) -> bool {
+    if let Val::Bin(BinOp::Eq, a, b) = v {
+        let check = |c: &Val, other: &Val| {
+            matches!(other, Val::Caller) && matches!(c, Val::Const(w) if !word_is_zero(w))
+        };
+        check(a, b) || check(b, a)
+    } else {
+        false
+    }
+}
+
+fn is_caller_keyed_sload(v: &Val) -> bool {
+    matches!(v, Val::SLoad(slot) if depends_on_caller(slot))
+}
+
+fn is_auth_atom(v: &Val) -> bool {
+    is_caller_eq_load(v) || is_caller_eq_const(v) || is_caller_keyed_sload(v)
 }
 
 fn is_auth_expr(v: &Val) -> bool {
-    if is_caller_eq_load(v) {
+    if is_auth_atom(v) {
         return true;
     }
-    if let Val::Bin(BinOp::Or, a, b) = v {
-        let has_caller_check = is_caller_eq_load(a) || is_caller_eq_load(b);
-        return has_caller_check && is_auth_clause(a) && is_auth_clause(b);
+    match v {
+        Val::Bin(BinOp::Or, a, b) => is_auth_expr(a) && is_auth_expr(b),
+        Val::Bin(BinOp::Eq, a, b) => {
+            let role_true = |x: &Val, y: &Val| {
+                is_caller_keyed_sload(x) && matches!(y, Val::Const(w) if !word_is_zero(w))
+            };
+            role_true(a, b) || role_true(b, a)
+        }
+        _ => false,
     }
-    false
 }
 
 fn proves_authorized(guards: &[Guard]) -> bool {
@@ -1693,22 +2158,49 @@ fn proves_call_success(guards: &[Guard], sel: [u8; 4]) -> bool {
     })
 }
 
-fn proves_no_active_rental(guards: &[Guard], rental_slots: &BTreeSet<Val>) -> bool {
+fn is_calldata_offset(v: &Val, off: u64) -> bool {
+    matches!(v, Val::Calldata(inner) if val_const_u64(inner) == Some(off))
+}
+
+fn is_from_to_eq(v: &Val) -> bool {
+    if let Val::Bin(BinOp::Eq, a, b) = v {
+        (is_calldata_offset(a, 4) && is_calldata_offset(b, 36))
+            || (is_calldata_offset(a, 36) && is_calldata_offset(b, 4))
+    } else {
+        false
+    }
+}
+
+fn proves_self_transfer(guards: &[Guard]) -> bool {
+    guards.iter().any(|g| g.truth && is_from_to_eq(&g.expr))
+}
+
+fn proves_no_active_rental(
+    guards: &[Guard],
+    user_exprs: &BTreeSet<Val>,
+    user_slots: &BTreeSet<Val>,
+) -> bool {
     for g in guards {
-        if !g.truth
-            && let Val::SLoad(slot) = &g.expr
-            && rental_slots.contains(slot.as_ref())
-        {
-            return true;
+        if !g.truth {
+            if user_exprs.contains(&g.expr) {
+                return true;
+            }
+            if let Val::SLoad(slot) = &g.expr
+                && user_slots.contains(slot.as_ref())
+            {
+                return true;
+            }
         }
         if g.truth
             && let Val::Bin(BinOp::Eq, a, b) = &g.expr
         {
-            let a_hit = matches!(a.as_ref(), Val::SLoad(slot) if rental_slots.contains(slot.as_ref()))
-                && is_zero_const(b);
-            let b_hit = matches!(b.as_ref(), Val::SLoad(slot) if rental_slots.contains(slot.as_ref()))
-                && is_zero_const(a);
-            if a_hit || b_hit {
+            let expr_hit = (user_exprs.contains(a.as_ref()) && is_zero_const(b))
+                || (user_exprs.contains(b.as_ref()) && is_zero_const(a));
+            let slot_hit = (matches!(a.as_ref(), Val::SLoad(slot) if user_slots.contains(slot.as_ref()))
+                && is_zero_const(b))
+                || (matches!(b.as_ref(), Val::SLoad(slot) if user_slots.contains(slot.as_ref()))
+                    && is_zero_const(a));
+            if expr_hit || slot_hit {
                 return true;
             }
         }
@@ -1890,7 +2382,13 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
     let event_topics = scan_event_topics(&cfg, &insns, &reachable);
 
     let (supported_ids, wildcard) = if let Some(&entry) = dispatcher.get(&SEL_SUPPORTS_INTERFACE) {
-        let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+        let flow = explore_function(
+            &cfg,
+            &insns,
+            entry,
+            Some(SEL_SUPPORTS_INTERFACE),
+            MAX_STATES_PER_FUNCTION,
+        );
         analyze_supports_interface(&flow)
     } else {
         (Vec::new(), false)
@@ -1925,10 +2423,17 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
     if erc5192 {
         let mut lock_val: Option<Val> = None;
         if let Some(&entry) = dispatcher.get(&SEL_LOCKED) {
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(
+                &cfg,
+                &insns,
+                entry,
+                Some(SEL_LOCKED),
+                MAX_STATES_PER_FUNCTION,
+            );
             for outcome in &flow.outcomes {
                 if let Some(ret) = &outcome.return_val
-                    && is_sload(ret)
+                    && is_sload_derived(ret)
+                    && !is_zero_const(ret)
                 {
                     lock_val = Some(ret.clone());
                     break;
@@ -1942,7 +2447,7 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
             let Some(&entry) = dispatcher.get(&sel) else {
                 continue;
             };
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(&cfg, &insns, entry, Some(sel), MAX_STATES_PER_FUNCTION);
             let mut offending: Option<usize> = None;
             'outer: for outcome in &flow.outcomes {
                 for w in &outcome.writes {
@@ -1970,13 +2475,21 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
     }
 
     // ---- ERC-4907: expiry / setUser auth / clear-on-transfer ----------------
-    let mut rental_slots: BTreeSet<Val> = BTreeSet::new();
+    let mut set_user_slots: BTreeSet<Val> = BTreeSet::new();
+    let mut user_exprs: BTreeSet<Val> = BTreeSet::new();
+    let mut user_slots: BTreeSet<Val> = BTreeSet::new();
     if erc4907 {
         if let Some(&entry) = dispatcher.get(&SEL_SET_USER) {
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(
+                &cfg,
+                &insns,
+                entry,
+                Some(SEL_SET_USER),
+                MAX_STATES_PER_FUNCTION,
+            );
             for outcome in &flow.outcomes {
                 for w in &outcome.writes {
-                    rental_slots.insert(w.slot.clone());
+                    set_user_slots.insert(w.slot.clone());
                 }
             }
             let mut offending: Option<(usize, &'static str)> = None;
@@ -2003,10 +2516,27 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
             }
         }
         if let Some(&entry) = dispatcher.get(&SEL_USER_OF) {
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
-            for sl in &flow.sloads {
-                if let Val::SLoad(slot) = sl {
-                    rental_slots.insert(slot.as_ref().clone());
+            let flow = explore_function(
+                &cfg,
+                &insns,
+                entry,
+                Some(SEL_USER_OF),
+                MAX_STATES_PER_FUNCTION,
+            );
+            for outcome in &flow.outcomes {
+                if let Some(ret) = &outcome.return_val
+                    && !is_zero_const(ret)
+                    && !matches!(ret, Val::Unknown(_))
+                {
+                    user_exprs.insert(ret.clone());
+                    collect_base_sload_slots(ret, &mut user_slots);
+                }
+            }
+            if user_slots.is_empty() {
+                for sl in &flow.sloads {
+                    if let Val::SLoad(slot) = sl {
+                        user_slots.insert(slot.as_ref().clone());
+                    }
                 }
             }
             let mut missing = false;
@@ -2042,11 +2572,14 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
                 });
             }
         }
+        if user_slots.is_empty() {
+            user_slots.extend(set_user_slots.iter().cloned());
+        }
         for sel in transfer_selectors {
             let Some(&entry) = dispatcher.get(&sel) else {
                 continue;
             };
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(&cfg, &insns, entry, Some(sel), MAX_STATES_PER_FUNCTION);
             let mut offending_pc: Option<usize> = None;
             'clear: for outcome in &flow.outcomes {
                 let ownership_writes: Vec<&Write> = outcome
@@ -2060,12 +2593,11 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
                 let has_clear = outcome
                     .writes
                     .iter()
-                    .any(|w| is_zero_const(&w.value) && rental_slots.contains(&w.slot));
-                let not_rented = ownership_writes.iter().all(|w| {
-                    let guards = &outcome.guards[..w.guard_len];
-                    proves_no_active_rental(guards, &rental_slots)
-                });
-                if !has_clear && !not_rented {
+                    .any(|w| is_zero_const(&w.value) && user_slots.contains(&w.slot));
+                let guards = &outcome.guards;
+                let no_active_rental = proves_no_active_rental(guards, &user_exprs, &user_slots);
+                let self_transfer = proves_self_transfer(guards);
+                if !has_clear && !no_active_rental && !self_transfer {
                     offending_pc = Some(ownership_writes[0].pc);
                     break 'clear;
                 }
@@ -2085,8 +2617,36 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
 
     // ---- ERC-721C TransferValidatorBypassOrUncheckedCall (High) ------------
     if erc721c {
+        let mut validator_val: Option<Val> = None;
+        if let Some(&entry) = dispatcher.get(&SEL_GET_TRANSFER_VALIDATOR) {
+            let flow = explore_function(
+                &cfg,
+                &insns,
+                entry,
+                Some(SEL_GET_TRANSFER_VALIDATOR),
+                MAX_STATES_PER_FUNCTION,
+            );
+            for outcome in &flow.outcomes {
+                if let Some(ret) = &outcome.return_val
+                    && is_sload_derived(ret)
+                    && !is_zero_const(ret)
+                {
+                    validator_val = Some(ret.clone());
+                    break;
+                }
+            }
+            if validator_val.is_none() && flow.sloads.len() == 1 {
+                validator_val = flow.sloads.iter().next().cloned();
+            }
+        }
         if let Some(&entry) = dispatcher.get(&SEL_SET_TRANSFER_VALIDATOR) {
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(
+                &cfg,
+                &insns,
+                entry,
+                Some(SEL_SET_TRANSFER_VALIDATOR),
+                MAX_STATES_PER_FUNCTION,
+            );
             let mut offending: Option<usize> = None;
             'setter: for outcome in &flow.outcomes {
                 for w in &outcome.writes {
@@ -2111,7 +2671,7 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
             let Some(&entry) = dispatcher.get(&sel) else {
                 continue;
             };
-            let flow = explore_function(&cfg, &insns, entry, MAX_STATES_PER_FUNCTION);
+            let flow = explore_function(&cfg, &insns, entry, Some(sel), MAX_STATES_PER_FUNCTION);
             let mut offending: Option<usize> = None;
             'val: for outcome in &flow.outcomes {
                 for w in &outcome.writes {
@@ -2119,7 +2679,11 @@ fn analyze(raw: &[u8]) -> AnalysisReport {
                         continue;
                     }
                     let guards = &outcome.guards[..w.guard_len];
-                    if !proves_call_success(guards, SEL_VALIDATE_TRANSFER) {
+                    let call_ok = proves_call_success(guards, SEL_VALIDATE_TRANSFER);
+                    let zero_validator_skip = validator_val
+                        .as_ref()
+                        .is_some_and(|v| proves_value_zero(guards, v));
+                    if !call_ok && !zero_validator_skip {
                         offending = Some(w.pc);
                         break 'val;
                     }
@@ -2349,6 +2913,45 @@ fn build_rentable(
     emit_user_of_handler(&mut asm, "rt", user_of_mode);
     emit_expires_handler(&mut asm, "rt");
     emit_owner_of_handler(&mut asm, "rt");
+    emit_transfer_handler(&mut asm, "t_from", opts_from);
+    emit_transfer_handler(&mut asm, "t_safe3", opts_safe3);
+    emit_transfer_handler(&mut asm, "t_safe4", opts_safe4);
+    asm.assemble()
+}
+
+fn build_packed_rentable(
+    user_of_mode: UserOfMode,
+    set_user_auth: SetUserAuth,
+    opts_from: TransferOpts,
+    opts_safe3: TransferOpts,
+    opts_safe4: TransferOpts,
+) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (SEL_SUPPORTS_INTERFACE, "pk_si"),
+            (SEL_SET_USER, "pk_setuser"),
+            (SEL_USER_OF, "pk_userof"),
+            (SEL_USER_EXPIRES, "pk_userexpires"),
+            (SEL_TRANSFER_FROM, "t_from_entry"),
+            (SEL_SAFE_TRANSFER_FROM_3, "t_safe3_entry"),
+            (SEL_SAFE_TRANSFER_FROM_4, "t_safe4_entry"),
+            (selector("ownerOf(uint256)"), "pk_ownerof"),
+        ],
+    );
+    emit_supports_interface(
+        &mut asm,
+        "pk",
+        &[IFACE_IERC165, IFACE_ERC721, IFACE_ERC4907],
+    );
+    emit_packed_set_user_handler(&mut asm, "pk", set_user_auth);
+    emit_user_of_handler(&mut asm, "pk", user_of_mode);
+    asm.label("pk_userexpires");
+    asm.op(0x50);
+    emit_packed_expires_expr(&mut asm);
+    emit_return_word_from_stack(&mut asm);
+    emit_owner_of_handler(&mut asm, "pk");
     emit_transfer_handler(&mut asm, "t_from", opts_from);
     emit_transfer_handler(&mut asm, "t_safe3", opts_safe3);
     emit_transfer_handler(&mut asm, "t_safe4", opts_safe4);
@@ -3484,4 +4087,478 @@ fn empty_bytecode_produces_clean_deterministic_report() {
     let json = render_report_json(&report);
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
     assert_eq!(parsed["summary"]["total"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Red-team regression tests: packed storage, mapping order, polarity,
+// conditional clears, auth variants, decoy calls, JSON escaping
+// ---------------------------------------------------------------------------
+
+fn build_packed_lock_soulbound(lock_shift: u8, check_shift: u8, invert: bool) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[(SEL_LOCKED, "sb_locked"), (SEL_TRANSFER_FROM, "t_entry")],
+    );
+    asm.label("sb_locked");
+    asm.op(0x50);
+    emit_packed_lock_expr(&mut asm, lock_shift);
+    emit_return_word_from_stack(&mut asm);
+    asm.label("t_entry");
+    asm.op(0x50);
+    emit_packed_lock_expr(&mut asm, check_shift);
+    if invert {
+        asm.op(0x15); // inverted: revert when unlocked
+    }
+    asm.push_label("t_rev");
+    asm.op(0x57);
+    emit_calldata_load(&mut asm, 0x24);
+    emit_sstore_const(&mut asm, SLOT_OWNER);
+    asm.op(0x00);
+    asm.label("t_rev");
+    emit_revert0(&mut asm);
+    asm.assemble()
+}
+
+fn build_vyper_lock_mapping_soulbound(consistent: bool) -> Vec<u8> {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[(SEL_LOCKED, "sb_locked"), (SEL_TRANSFER_FROM, "t_entry")],
+    );
+    asm.label("sb_locked");
+    asm.op(0x50);
+    emit_mapping_sload_vyper(&mut asm, SLOT_LOCK_MAP, 4);
+    emit_return_word_from_stack(&mut asm);
+    asm.label("t_entry");
+    asm.op(0x50);
+    if consistent {
+        emit_mapping_sload_vyper(&mut asm, SLOT_LOCK_MAP, 68);
+    } else {
+        emit_mapping_sload_solidity(&mut asm, SLOT_LOCK_MAP, 68);
+    }
+    asm.push_label("t_rev");
+    asm.op(0x57);
+    emit_calldata_load(&mut asm, 0x24);
+    emit_sstore_const(&mut asm, SLOT_OWNER);
+    asm.op(0x00);
+    asm.label("t_rev");
+    emit_revert0(&mut asm);
+    asm.assemble()
+}
+
+fn packed_rentable_clear_opts() -> TransferOpts {
+    TransferOpts {
+        rental_clear: RentalClear::UserSlot,
+        ..TransferOpts::default()
+    }
+}
+
+#[test]
+fn soulbound_packed_lock_bit_clean_check_is_clean() {
+    let report = analyze(&build_packed_lock_soulbound(8, 8, false));
+    assert!(report.extensions.erc5192);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn soulbound_packed_lock_wrong_bit_check_is_critical() {
+    let report = analyze(&build_packed_lock_soulbound(8, 0, false));
+    assert!(report.extensions.erc5192);
+    assert_eq!(
+        finding_functions(&report, "SoulboundTransferLockBypass"),
+        vec!["0x23b872dd".to_string()]
+    );
+}
+
+#[test]
+fn soulbound_packed_lock_inverted_polarity_is_critical() {
+    let report = analyze(&build_packed_lock_soulbound(8, 8, true));
+    assert!(report.extensions.erc5192);
+    assert!(has_finding(
+        &report,
+        "SoulboundTransferLockBypass",
+        Severity::Critical
+    ));
+}
+
+#[test]
+fn soulbound_vyper_mapping_order_consistent_is_clean() {
+    let report = analyze(&build_vyper_lock_mapping_soulbound(true));
+    assert!(report.extensions.erc5192);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn soulbound_vyper_mapping_order_mismatch_is_critical() {
+    let report = analyze(&build_vyper_lock_mapping_soulbound(false));
+    assert!(report.extensions.erc5192);
+    assert_eq!(
+        finding_functions(&report, "SoulboundTransferLockBypass"),
+        vec!["0x23b872dd".to_string()]
+    );
+}
+
+#[test]
+fn soulbound_partial_overload_mixed_after_write_safe4_only() {
+    let clean = clean_transfer_opts();
+    let after = TransferOpts {
+        lock_check: LockCheck::AfterWrite,
+        ..TransferOpts::default()
+    };
+    let code = build_soulbound(false, clean, clean, after, false);
+    let report = analyze(&code);
+    assert_eq!(
+        finding_functions(&report, "SoulboundTransferLockBypass"),
+        vec!["0xb88d4fde".to_string()]
+    );
+}
+
+#[test]
+fn rentable_packed_userinfo_clean_control_has_zero_findings() {
+    let opts = packed_rentable_clear_opts();
+    let code = build_packed_rentable(
+        UserOfMode::PackedCleanLt,
+        SetUserAuth::OwnerEq,
+        opts,
+        opts,
+        opts,
+    );
+    let report = analyze(&code);
+    assert!(report.extensions.erc4907);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_packed_expiry_all_valid_polarities_are_clean() {
+    let modes = [
+        UserOfMode::PackedCleanLt,
+        UserOfMode::PackedCleanGt,
+        UserOfMode::PackedCleanLtTimestampExpires,
+        UserOfMode::PackedCleanIszeroGtTimestampExpires,
+    ];
+    for mode in modes {
+        let opts = packed_rentable_clear_opts();
+        let code = build_packed_rentable(mode, SetUserAuth::OwnerEq, opts, opts, opts);
+        let report = analyze(&code);
+        assert!(
+            report.findings.is_empty(),
+            "{mode:?}: {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn rentable_packed_inverted_expiry_polarity_is_high() {
+    let opts = packed_rentable_clear_opts();
+    let code = build_packed_rentable(
+        UserOfMode::PackedInvertedLt,
+        SetUserAuth::OwnerEq,
+        opts,
+        opts,
+        opts,
+    );
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "RentableUserExpiryNotEnforced",
+        Severity::High
+    ));
+    assert!(
+        finding_functions(&report, "RentableUserExpiryNotEnforced")
+            .contains(&"0xc2f1f14a".to_string())
+    );
+}
+
+#[test]
+fn rentable_packed_missing_expiry_check_is_high() {
+    let opts = packed_rentable_clear_opts();
+    let code = build_packed_rentable(
+        UserOfMode::PackedMissing,
+        SetUserAuth::OwnerEq,
+        opts,
+        opts,
+        opts,
+    );
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "RentableUserExpiryNotEnforced",
+        Severity::High
+    ));
+}
+
+#[test]
+fn rentable_packed_reverting_while_rented_masked_user_is_clean() {
+    let opts = TransferOpts {
+        rented_revert: true,
+        rented_revert_masked_user: true,
+        ..TransferOpts::default()
+    };
+    let code = build_packed_rentable(
+        UserOfMode::PackedCleanLt,
+        SetUserAuth::OwnerEq,
+        opts,
+        opts,
+        opts,
+    );
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_set_user_origin_phishing_is_high() {
+    let opts = clean_rentable_transfer_opts();
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OriginEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "RentableUserExpiryNotEnforced",
+        Severity::High
+    ));
+    assert_eq!(
+        finding_functions(&report, "RentableUserExpiryNotEnforced"),
+        vec!["0xe030565e".to_string()]
+    );
+}
+
+#[test]
+fn rentable_set_user_vyper_mapping_auth_is_clean() {
+    let opts = packed_rentable_clear_opts();
+    let code = build_packed_rentable(
+        UserOfMode::PackedCleanLt,
+        SetUserAuth::OwnerVyperMapping,
+        opts,
+        opts,
+        opts,
+    );
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_set_user_owner_const_auth_is_clean() {
+    let opts = clean_rentable_transfer_opts();
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OwnerConst, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_transfer_clears_only_expiry_slot_is_medium() {
+    let opts = TransferOpts {
+        rental_clear: RentalClear::ExpiresSlot,
+        ..TransferOpts::default()
+    };
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OwnerEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "RentableUserNotClearedOnTransfer",
+        Severity::Medium
+    ));
+    assert!(
+        finding_functions(&report, "RentableUserNotClearedOnTransfer")
+            .contains(&"0x23b872dd".to_string())
+    );
+}
+
+#[test]
+fn rentable_transfer_push0_clear_is_clean() {
+    let opts = TransferOpts {
+        rental_clear: RentalClear::Both,
+        ..TransferOpts::default()
+    };
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OwnerEq, opts, opts, opts);
+    assert!(
+        code.windows(4).any(|w| w == [0x5f, 0x60, SLOT_USER, 0x55]),
+        "expected PUSH0 + PUSH1 slot + SSTORE clear sequence"
+    );
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_transfer_conditional_from_ne_to_clear_is_clean() {
+    let opts = TransferOpts {
+        rental_clear: RentalClear::Conditional,
+        ..TransferOpts::default()
+    };
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OwnerEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn rentable_transfer_inverted_conditional_clear_is_medium() {
+    let opts = TransferOpts {
+        rental_clear: RentalClear::InvertedConditional,
+        ..TransferOpts::default()
+    };
+    let code = build_rentable(UserOfMode::Clean, SetUserAuth::OwnerEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "RentableUserNotClearedOnTransfer",
+        Severity::Medium
+    ));
+    assert_eq!(
+        finding_functions(&report, "RentableUserNotClearedOnTransfer").len(),
+        3
+    );
+}
+
+#[test]
+fn erc721c_checked_if_validator_nonzero_is_clean() {
+    let opts = TransferOpts {
+        validate: ValidateMode::CheckedStaticIfNonzero,
+        ..TransferOpts::default()
+    };
+    let code = build_transfer_validator(ValidatorSetterAuth::OwnerEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.extensions.erc721c);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc721c_inverted_call_status_polarity_is_high() {
+    let opts = TransferOpts {
+        validate: ValidateMode::InvertedStatusStatic,
+        ..TransferOpts::default()
+    };
+    let code = build_transfer_validator(ValidatorSetterAuth::OwnerEq, opts, opts, opts);
+    let report = analyze(&code);
+    let matches: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.code == "TransferValidatorBypassOrUncheckedCall")
+        .collect();
+    assert_eq!(matches.len(), 3);
+    assert!(matches.iter().all(|f| f.detail.contains("success check")));
+}
+
+#[test]
+fn erc721c_set_validator_origin_phishing_is_high() {
+    let opts = clean_validator_transfer_opts();
+    let code = build_transfer_validator(ValidatorSetterAuth::OriginEq, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(has_finding(
+        &report,
+        "TransferValidatorBypassOrUncheckedCall",
+        Severity::High
+    ));
+    assert_eq!(
+        finding_functions(&report, "TransferValidatorBypassOrUncheckedCall"),
+        vec!["0xa9fc664e".to_string()]
+    );
+}
+
+#[test]
+fn erc721c_set_validator_const_leading_zero_auth_is_clean() {
+    let opts = clean_validator_transfer_opts();
+    let code = build_transfer_validator(ValidatorSetterAuth::OwnerConst, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc721c_set_validator_solidity_role_mapping_is_clean() {
+    let opts = clean_validator_transfer_opts();
+    let code = build_transfer_validator(ValidatorSetterAuth::RoleMappingSolidity, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc721c_set_validator_vyper_role_mapping_is_clean() {
+    let opts = clean_validator_transfer_opts();
+    let code = build_transfer_validator(ValidatorSetterAuth::RoleMappingVyper, opts, opts, opts);
+    let report = analyze(&code);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn erc721c_constant_false_decoy_validate_call_is_high() {
+    let mut asm = Asm::new();
+    emit_dispatcher(
+        &mut asm,
+        &[
+            (SEL_GET_TRANSFER_VALIDATOR, "tv_getvalidator"),
+            (SEL_SET_TRANSFER_VALIDATOR, "tv_setvalidator"),
+            (SEL_TRANSFER_FROM, "t_entry"),
+        ],
+    );
+    emit_get_validator_handler(&mut asm, "tv");
+    emit_set_validator_handler(&mut asm, "tv", ValidatorSetterAuth::OwnerEq);
+    asm.label("t_entry");
+    asm.op(0x50);
+    asm.push0(); // constant false branch
+    asm.push_label("decoy");
+    asm.op(0x57);
+    emit_calldata_load(&mut asm, 0x24);
+    emit_sstore_const(&mut asm, SLOT_OWNER);
+    asm.op(0x00);
+    asm.label("decoy");
+    emit_validate_call(&mut asm, false, true, "t_rev", false);
+    asm.op(0x00);
+    asm.label("t_rev");
+    emit_revert0(&mut asm);
+    let report = analyze(&asm.assemble());
+    let matches: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.code == "TransferValidatorBypassOrUncheckedCall")
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].function, "0x23b872dd");
+    assert!(matches[0].detail.contains("skips validateTransfer"));
+}
+
+#[test]
+fn json_escape_handles_all_c0_controls_and_unicode() {
+    let controls: String = (0u8..0x20).map(|b| b as char).collect();
+    let detail = format!("{controls}\"\\/ caf\u{00e9} \u{1f600}");
+    let report = AnalysisReport {
+        raw_len: 1,
+        exec_len: 1,
+        metadata_stripped: false,
+        wildcard_supports_interface: false,
+        extensions: Extensions::default(),
+        supported_interfaces: Vec::new(),
+        findings: vec![Finding {
+            code: "Ctl".to_string(),
+            severity: Severity::Low,
+            function: "0x00000000".to_string(),
+            pc: 0,
+            detail: detail.clone(),
+        }],
+    };
+    let json = render_report_json(&report);
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(parsed["findings"][0]["detail"], detail);
+    assert!(json.contains("\\u0000"));
+    assert!(json.contains("\\u001f"));
+    assert!(json.contains("\\b"));
+    assert!(json.contains("\\f"));
+}
+
+#[test]
+fn rentable_userof_all_valid_timestamp_polarities_are_clean() {
+    let modes = [
+        UserOfMode::Clean,
+        UserOfMode::CleanStrictGt,
+        UserOfMode::CleanLtTimestampExpires,
+        UserOfMode::CleanIszeroGtTimestampExpires,
+    ];
+    for mode in modes {
+        let opts = clean_rentable_transfer_opts();
+        let code = build_rentable(mode, SetUserAuth::OwnerEq, opts, opts, opts);
+        let report = analyze(&code);
+        assert!(
+            report.findings.is_empty(),
+            "{mode:?}: {:?}",
+            report.findings
+        );
+    }
 }
