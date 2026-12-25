@@ -44,6 +44,7 @@ TYPES = {
     "bytes": named("bytes", encoding="bytes"),
     "address[]": named("address[]", encoding="dynamic_array", base="address"),
     "uint64[5]": named("uint64[5]", 64, base="uint64"),
+    "uint64[2]": named("uint64[2]", 32, base="uint64"),
     "uint256[3]": named("uint256[3]", 96, base="uint256"),
 }
 
@@ -203,6 +204,7 @@ def test_array_elements_keep_their_places():
     # Four elements fill the first slot, and the fifth is alone in the second.
     expected = {("uint64", 4, offset) for offset in (0, 8, 16, 24)} | {("uint64", 5, 0)}
     assert places("uint64[5]") == expected
+    assert len(typed_variables(layout(("uint64[2]", 4)), EXACT)) == 2  # the slot has room for more
     pair = {("address", 0, 0), ("bool", 0, 20), ("uint256", 1, 0)}
     assert places("Pair[2]") == {(t, 4 + n + s, o) for t, s, o in pair for n in (0, 2)}
 
@@ -211,6 +213,12 @@ def test_elements_declared_as_single_variables_are_right():
     skeleton = layout(("uint256", 4), ("uint256", 6))
     report = score([("uint256[3]", 4)], skeleton, [4, 6])["values"]
     assert (report["pred"], report["gt"], report[EXACT]["f1"]) == (2, 1, 1.0)
+
+
+def test_elements_that_were_not_found_are_not_judged():
+    skeleton = layout(("uint256", 4), ("address", 5))
+    report = score([("uint256[3]", 4)], skeleton, [4])["values"]
+    assert (report["pred"], report[EXACT]["precision"]) == (1, 1.0)
 
 
 def test_differences_name_what_a_slot_holds():
