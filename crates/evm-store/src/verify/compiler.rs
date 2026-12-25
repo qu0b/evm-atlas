@@ -62,7 +62,7 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `X.Y.Z` or `X.Y.Z-<prerelease>` of a version string, without `v` prefix, commit and platform.
+/// `X.Y.Z`, `X.Y.Z-<prerelease>` or `X.Y.Zb<n>` of a version string, without `v` prefix, commit and platform.
 ///
 /// The commit is not compared: official builds of one release for different platforms have
 /// different commits (0.5.11 is `c082d0b4` or `22be8592`). The report names the one that ran.
@@ -84,12 +84,23 @@ pub(super) fn resolve_compiler(path: &Path, name: &str, version: &str) -> Result
         };
     }
     let release = release(version);
-    // The version is untrusted and becomes part of a path.
-    let parts: Vec<&str> = release.split('.').collect();
-    if parts.len() != 3
-        || !parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    // The version is untrusted and becomes part of a path. Prereleases have more after the numbers:
+    // `0.5.3-nightly.2018.12.20`, `0.4.1b4`.
+    let mut parts = release.splitn(3, '.');
+    let mut number = || {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let numbered = number()
+        && number()
+        && parts
+            .next()
+            .is_some_and(|p| p.starts_with(|c: char| c.is_ascii_digit()));
+    if !numbered
+        || !release
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
     {
         bail!("invalid compiler_version {version:?} in submission bundle");
     }
@@ -172,10 +183,10 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// The command `compiler --standard-json`, with limited memory where the system supports it.
+/// The command `compiler`, with limited memory where the system supports it.
 fn limited_command(compiler: &Path, limits: Limits) -> Command {
     #[cfg(unix)]
-    let mut command = {
+    let command = {
         // The standard library cannot set the limit. The shell replaces itself with the compiler, so
         // signals reach it. The variables are those that shells add; Vyper's output depends on the
         // number of them.
@@ -187,11 +198,10 @@ fn limited_command(compiler: &Path, limits: Limits) -> Command {
         command
     };
     #[cfg(not(unix))]
-    let mut command = {
+    let command = {
         let _ = limits.memory_kib;
         Command::new(compiler)
     };
-    command.arg("--standard-json");
     command
 }
 
@@ -208,7 +218,7 @@ pub(crate) fn shorten(message: &str) -> String {
     format!("{} [...]", &message[..end])
 }
 
-/// Run `compiler --standard-json` (`name` is for messages). `configure` can change the command, for example its environment.
+/// Run `compiler --standard-json`, see [`run_compiler`].
 pub(super) fn run_standard_json(
     name: &str,
     compiler: &Path,
@@ -216,8 +226,23 @@ pub(super) fn run_standard_json(
     limits: Limits,
     configure: impl FnOnce(&mut Command),
 ) -> Result<Vec<u8>> {
+    let options = ["--standard-json".to_string()];
+    run_compiler(name, compiler, &options, input, limits, configure)
+}
+
+/// Run `compiler` with `input` as stdin and return its stdout (`name` is for messages). `configure`
+/// can change the command, for example its environment.
+pub(super) fn run_compiler(
+    name: &str,
+    compiler: &Path,
+    options: &[String],
+    input: Vec<u8>,
+    limits: Limits,
+    configure: impl FnOnce(&mut Command),
+) -> Result<Vec<u8>> {
     let dir = EmptyDir::new()?;
     let mut command = limited_command(compiler, limits);
+    command.args(options);
     configure(&mut command);
     let mut child = command
         .current_dir(&dir.0)
