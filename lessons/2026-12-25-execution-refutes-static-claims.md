@@ -31,7 +31,10 @@
     correct `view` labels into `nonpayable` and found no writer.
   An execution can only refute a claim. The oracle says nothing about code its inputs do not reach (a
   third of the blocks), nor about results that are merely imprecise.
-- Still open: `SLOAD(base + index)` of a fixed-size array. 25 dev contracts have it, most of them
-  Vyper. `unknown + constant` alone is no proof, because `storage pointer + member` looks the same
-  once the pointer is unknown.
+- Still open: `SLOAD(base + index)` of a fixed-size array. 38 dev contracts still access slots that are
+  not reported, 19 of them Vyper. The two solc ones that were traced are arrays; the rest is not
+  classified, and includes getters that read any slot. `unknown + constant` alone is no proof, because
+  `storage pointer + member` looks the same once the pointer is unknown.
+- Watch out: a rule that changed nothing on 610 dev contracts was removed as useless, and four golden
+  fixtures lost two errors each. Equal totals on one set do not show that a rule is dead.
 - Evidence: `crates/evm-re/src/cfa/lockstep.rs`, `crates/evm-re/tests/execution_oracle.rs`.
