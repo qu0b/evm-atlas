@@ -72,10 +72,11 @@ pub fn analyze_dispatch_and_events(
     let cfa = run_rc_cfa(insns, cfg, &entry_pcs);
 
     // Build FunctionEntry list with RC-CFA-backed mutability inference.
+    let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
     let mut functions = Vec::with_capacity(dispatcher.entries.len());
     for (sel, entry) in dispatcher.entries {
         let (mutability, has_nonpayable_guard, reachable_blocks, has_dynamic_jumps) =
-            infer_function_mutability(insns, cfg, &cfa, entry);
+            infer_function_mutability(insns, cfg, &cfa, entry, vyper);
         functions.push(FunctionEntry {
             selector: format!("0x{}", hex::encode(sel)),
             entry_pc: entry.pc,
@@ -123,6 +124,7 @@ fn infer_function_mutability(
     cfg: &ControlFlowGraph,
     cfa: &CfaResult,
     entry: Entry,
+    vyper: bool,
 ) -> (Mutability, bool, usize, bool) {
     let entry_pc = entry.pc;
     let has_nonpayable_guard = entry.value_rejected
@@ -131,6 +133,7 @@ fn infer_function_mutability(
                 || detect_nonpayable_guard(insns, cfg, entry_pc));
     let (reachable, has_unresolved_dynamic_jumps) =
         CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 2_048);
+    let code_len = insns.last().map_or(0, |i| i.pc + 1 + i.immediate.len());
     let mut modifies_state = false;
     let mut reads_state = false;
 
@@ -138,7 +141,8 @@ fn infer_function_mutability(
         let Some(blk) = cfg.blocks.get(&pc) else {
             continue;
         };
-        for insn in &insns[blk.insn_start..blk.insn_end] {
+        let block = &insns[blk.insn_start..blk.insn_end];
+        for insn in block {
             if insn.opcode.is_state_modifying {
                 modifies_state = true;
             }
@@ -146,6 +150,7 @@ fn infer_function_mutability(
                 reads_state = true;
             }
         }
+        reads_state |= reads_immutable(block, code_len, vyper);
     }
 
     let mutability = if !has_nonpayable_guard {
@@ -164,6 +169,46 @@ fn infer_function_mutability(
         reachable.len(),
         has_unresolved_dynamic_jumps,
     )
+}
+
+/// Whether a function body reads a value fixed at deployment. solc and Vyper >=0.4 require `view` for
+/// that. solc exempts immutables declared with a number literal, which look the same here, and older
+/// Vyper accepted `@pure`.
+///
+/// - solc patches immutables into the code. Literals are pushed at their minimal width, so a
+///   `PUSH32` with a leading zero byte is one. An immutable that fills the word is missed.
+/// - Vyper appends immutables to the runtime, behind any metadata, and reads them with `CODECOPY`.
+///   Its function bodies copy nothing else from code, while solc also keeps long constants there.
+fn reads_immutable(block: &[Instruction], code_len: usize, vyper: bool) -> bool {
+    let patched =
+        |i: &Instruction| i.opcode.byte == 0x7f && i.immediate.len() == 32 && i.immediate[0] == 0;
+    let past_the_code = |src: &Instruction| {
+        let offset = src.imm_as_u64().and_then(|n| usize::try_from(n).ok());
+        src.opcode.is_push() && offset.is_some_and(|n| n >= code_len)
+    };
+    block.iter().any(patched)
+        || vyper && block.iter().any(|i| i.opcode.byte == 0x39)
+        || block.windows(3).any(|w| {
+            // PUSH source; PUSH or DUP destination; CODECOPY
+            w[2].opcode.byte == 0x39
+                && (w[1].opcode.is_push() || w[1].opcode.is_dup())
+                && past_the_code(&w[0])
+        })
+}
+
+/// Vyper tests `selector ^ constant`, unless its optimizer is off; solc uses `EQ` or `SUB`.
+fn compares_selectors_like_vyper(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    dispatcher: &BTreeSet<usize>,
+) -> bool {
+    dispatcher.iter().any(|pc| {
+        cfg.blocks.get(pc).is_some_and(|blk| {
+            insns[blk.insn_start..blk.insn_end]
+                .iter()
+                .any(|i| i.opcode.byte == 0x18)
+        })
+    })
 }
 
 /// Check whether the function prologue (up to 4 non-reverting hops from `entry_pc`, handling
