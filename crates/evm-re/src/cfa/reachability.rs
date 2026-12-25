@@ -256,6 +256,8 @@ pub(crate) struct ContractFacts {
     /// Empty when the exploration was cut short, because a missed path could disagree.
     pub(crate) entry_constants: EntryConstants,
     pub(crate) storage: BTreeSet<StorageAccess>,
+    /// Targets of the computed jump at the end of a block, for the blocks that were reached.
+    pub(crate) returns: BTreeMap<usize, BTreeSet<usize>>,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
 }
@@ -308,6 +310,7 @@ fn facts_in_order(
     let known = ContractFacts {
         entry_constants,
         storage: facts.storage,
+        returns: result.resolved_dynamic_edges,
         data_words: facts.data_words,
     };
     (known, facts.hash_order)

@@ -7,18 +7,20 @@
 //!
 //! The trace knows exact constants and pointers of the form `symbol + constant`, plus a log of
 //! memory accesses. A selector is reported only when the four bytes at the revert offset were last
-//! written by one constant word that has nothing but zeros after them, and the length is provably at
-//! least four.
+//! written by one word, and the length is provably at least four. That word is a constant with nothing
+//! but zeros after them, or it is unknown except for its first four bytes: `abi.encodeWithSelector`
+//! of legacy solc writes the arguments first, and then puts the selector into the word before them.
 //!
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary};
+use crate::cfa::{ContractFacts, EntryState, Word, fold_binary, fold_unary, is_likely_bitmask};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
+use tiny_keccak::{Hasher, Keccak};
 
 /// Blocks followed from one starting block.
 const MAX_TRACE_BLOCKS: usize = 64;
@@ -29,6 +31,10 @@ const MAX_LOG: usize = 48;
 const MAX_STACK: usize = 128;
 /// Pointer offsets beyond this are not address arithmetic.
 const MAX_OFFSET: i64 = 1 << 32;
+/// Callers followed from a function that the path did not enter through a call.
+const MAX_CALLERS: usize = 4;
+/// Longest signature that is hashed.
+const MAX_HASHED: u64 = 128;
 const FREE_POINTER_SLOT: u64 = 0x40;
 /// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot.
 const HEAP_START: u64 = 0x80;
@@ -50,6 +56,8 @@ struct Symbol {
     floor: i64,
     min: u64,
     kind: Kind,
+    /// The first four bytes of the word, if they are known.
+    head: Option<[u8; 4]>,
 }
 
 /// What an unknown word is used for, by increasing knowledge.
@@ -98,7 +106,7 @@ struct Path {
 pub(super) fn recover_revert_selectors(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    entry: &EntryConstants,
+    facts: &ContractFacts,
 ) -> Vec<String> {
     let mut tracer = Tracer {
         insns,
@@ -106,11 +114,12 @@ pub(super) fn recover_revert_selectors(
         symbols: Vec::new(),
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
+        returns: &facts.returns,
         entry_memory: &BTreeMap::new(),
     };
     let unknown = EntryState::default();
     for &pc in cfg.blocks.keys() {
-        tracer.trace(pc, entry.get(&pc).unwrap_or(&unknown));
+        tracer.trace(pc, facts.entry_constants.get(&pc).unwrap_or(&unknown));
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     tracer.selectors.iter().map(hex_selector).collect()
@@ -122,6 +131,8 @@ struct Tracer<'a> {
     symbols: Vec<Symbol>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
+    /// Where a block returns to if its caller is not on the path.
+    returns: &'a BTreeMap<usize, BTreeSet<usize>>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
     entry_memory: &'a BTreeMap<u64, Word>,
 }
@@ -157,7 +168,7 @@ impl<'a> Tracer<'a> {
             self.budget = left;
             *visits.entry(pc).or_default() += 1;
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
-            if path.carries_selector() {
+            if self.carries_selector(&path) {
                 let mut next = self.successors(blk, branch, path);
                 // Least visited first, so that copy loops are left after one round and an encoder
                 // shared by several arguments of one error can be entered again.
@@ -189,7 +200,10 @@ impl<'a> Tracer<'a> {
             let fallthrough = edges.find(|e| e.kind == EdgeKind::ConditionalJumpFalse);
             next.extend(fallthrough.map(|e| (e.target_pc, path.clone())));
         }
-        if taken != Some(false) {
+        if let (Val::Sym { .. }, Some(true)) = (target, taken) {
+            let callers = self.returns.get(&blk.start_pc).into_iter().flatten();
+            next.extend(callers.take(MAX_CALLERS).map(|&pc| (pc, path.clone())));
+        } else if taken != Some(false) {
             let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
             let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
             next.extend(target.map(|pc| (pc, path)));
@@ -223,6 +237,11 @@ impl<'a> Tracer<'a> {
                     self.sub(a, b)
                 };
                 path.push(value);
+            }
+            0x20 => {
+                let (at, len) = (self.pop(path), self.pop(path));
+                let hash = self.hash(path, at, len).map(Val::Const);
+                path.push(hash.unwrap_or_else(|| self.fresh()));
             }
             0x51 => {
                 let at = self.pop(path);
@@ -262,13 +281,14 @@ impl<'a> Tracer<'a> {
                 if let Some((at, len)) = written {
                     path.record(at, as_u64(&len), Access::Write(None));
                 }
-                let folded = match (inputs, args[0], args[1]) {
-                    (1, Val::Const(a), _) => fold_unary(op, &a),
-                    (2, Val::Const(a), Val::Const(b)) => fold_binary(op, &a, &b),
+                let result = match (inputs, args[0], args[1]) {
+                    (1, Val::Const(a), _) => fold_unary(op, &a).map(Val::Const),
+                    (2, Val::Const(a), Val::Const(b)) => fold_binary(op, &a, &b).map(Val::Const),
+                    (2, a, b) => self.combine_heads(op, a, b),
                     _ => None,
                 };
                 for _ in 0..insn.opcode.outputs {
-                    let value = folded.map_or_else(|| self.fresh(), Val::Const);
+                    let value = result.unwrap_or_else(|| self.fresh());
                     path.push(value);
                 }
             }
@@ -280,8 +300,14 @@ impl<'a> Tracer<'a> {
         if self.min(len) < 4 {
             return;
         }
-        let Some((Val::Const(word), offset)) = self.lookup(path, at, 4) else {
-            return;
+        let (word, offset) = match self.lookup(path, at, 4) {
+            Some((Val::Const(word), offset)) => (word, offset),
+            Some((value @ Val::Sym { .. }, 0)) => {
+                self.selectors
+                    .extend(self.head(value).filter(|h| *h != [0; 4]));
+                return;
+            }
+            _ => return,
         };
         // The rest of the word must be empty, or it is some other left-aligned data. What precedes
         // the offset is not returned: hand-written code packs two selectors into one word.
@@ -308,11 +334,68 @@ impl<'a> Tracer<'a> {
             floor,
             min,
             kind,
+            head: None,
         });
         Val::Sym {
             id: self.symbols.len() - 1,
             off: 0,
         }
+    }
+
+    /// The first four bytes of a word, if they are known and not the start of longer constant data.
+    fn head(&self, v: Val) -> Option<[u8; 4]> {
+        match v {
+            Val::Const(w) => {
+                let (head, after) = w.split_first_chunk::<4>()?;
+                (*head == [0; 4] || after.iter().all(|&b| b == 0)).then_some(*head)
+            }
+            Val::Sym { id, off: 0 } => self.symbols[id].head,
+            Val::Sym { .. } => None,
+        }
+    }
+
+    /// The result of `AND` or `OR` on a word that is not known, if its first four bytes are.
+    fn combine_heads(&mut self, op: u8, a: Val, b: Val) -> Option<Val> {
+        let (x, y) = (self.head(a), self.head(b));
+        let head = match (op, x, y) {
+            (0x16, Some([0, 0, 0, 0]), _) | (0x16, _, Some([0, 0, 0, 0])) => [0; 4],
+            (0x16, Some(x), Some(y)) => std::array::from_fn(|i| x[i] & y[i]),
+            (0x17, Some(x), Some(y)) => std::array::from_fn(|i| x[i] | y[i]),
+            _ => return None,
+        };
+        let value = self.fresh();
+        if let Some(symbol) = self.symbols.last_mut() {
+            symbol.head = Some(head);
+        }
+        Some(value)
+    }
+
+    /// Whether any value that could still become an error selector is alive on this path.
+    fn carries_selector(&self, path: &Path) -> bool {
+        let selector = |v: Val| match v {
+            // One left-aligned selector, or up to two right-aligned ones. Values up to 16 bits are
+            // offsets, lengths, and code addresses.
+            Val::Const(w) => {
+                (w[..4] != [0; 4] && w[4..] == [0; 28])
+                    || (w[24..30] != [0; 6] && w[..24] == [0; 24])
+            }
+            Val::Sym { .. } => self.head(v).is_some_and(|head| head != [0; 4]),
+        };
+        // solc before 0.5 keeps all of `bytes4(keccak256(..))` and only masks it where it is stored.
+        let hash = |v: Val| matches!(v, Val::Const(w) if w[0] != 0 && !is_likely_bitmask(&w));
+        let mut stored = path.log.iter().filter_map(|e| match e.access {
+            Access::Write(value) => value,
+            Access::Read(_) => None,
+        });
+        // The selector may also come after its arguments, which start four bytes into a word.
+        let arguments = |v: Val| match v {
+            Val::Sym { id, off } if self.symbols[id].kind == Kind::Heap => {
+                self.floor(id, off).1.rem_euclid(32) == 4
+            }
+            _ => false,
+        };
+        let mut stack = path.stack.iter().copied();
+        stack.any(|v| selector(v) || hash(v) || arguments(v)) || stored.any(selector)
     }
 
     /// Materialize missing stack items as unknowns; returns the index of the top.
@@ -411,6 +494,25 @@ impl<'a> Tracer<'a> {
         })
     }
 
+    /// The hash of memory that is known, such as a signature: solc only computes
+    /// `keccak256("Name(..)")` itself when it optimizes.
+    fn hash(&mut self, path: &Path, at: Val, len: Val) -> Option<Word> {
+        let len = as_u64(&len).filter(|len| *len <= MAX_HASHED)?;
+        let mut bytes = Vec::with_capacity(MAX_HASHED as usize);
+        for start in (0..len).step_by(32) {
+            let at = self.add(at, constant(start));
+            let part = 32.min(len - start);
+            let (Val::Const(word), offset) = self.lookup(path, at, part)? else {
+                return None;
+            };
+            bytes.extend_from_slice(&word[offset as usize..(offset + part) as usize]);
+        }
+        let (mut hasher, mut hash) = (Keccak::v256(), [0; 32]);
+        hasher.update(&bytes);
+        hasher.finalize(&mut hash);
+        Some(hash)
+    }
+
     /// The value last stored over all of `[at, at + len)` and the range's offset in it.
     fn lookup(&self, path: &Path, at: Val, len: u64) -> Option<(Val, u64)> {
         for entry in path.log.iter().rev() {
@@ -501,23 +603,6 @@ impl Path {
             self.truncated = true;
         }
         self.log.push(LogEntry { at, len, access });
-    }
-
-    /// Whether any value that could still become an error selector is alive on this path.
-    fn carries_selector(&self) -> bool {
-        let stored = self.log.iter().filter_map(|e| match e.access {
-            Access::Write(value) => value,
-            Access::Read(_) => None,
-        });
-        self.stack.iter().copied().chain(stored).any(|v| match v {
-            // One left-aligned selector, or up to two right-aligned ones. Values up to 16 bits are
-            // offsets, lengths, and code addresses.
-            Val::Const(w) => {
-                (w[..4] != [0; 4] && w[4..] == [0; 28])
-                    || (w[24..30] != [0; 6] && w[..24] == [0; 24])
-            }
-            Val::Sym { .. } => false,
-        })
     }
 }
 

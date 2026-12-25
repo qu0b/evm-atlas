@@ -854,7 +854,7 @@ pub struct CfaResult {
     pub hit_state_cap: bool,
 }
 
-pub(super) fn is_likely_bitmask(bytes: &[u8; 32]) -> bool {
+pub(crate) fn is_likely_bitmask(bytes: &[u8; 32]) -> bool {
     let zeros = bytes.iter().filter(|&&b| b == 0x00).count();
     let ffs = bytes.iter().filter(|&&b| b == 0xff).count();
     zeros + ffs >= 28

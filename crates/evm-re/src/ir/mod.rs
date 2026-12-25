@@ -296,7 +296,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         delegatecall_count,
         create_count,
         selfdestruct_count,
-        revert_selectors: recover_revert_selectors(insns, cfg, &facts.entry_constants),
+        revert_selectors: recover_revert_selectors(insns, cfg, &facts),
         erc7201_slots,
     }
 }

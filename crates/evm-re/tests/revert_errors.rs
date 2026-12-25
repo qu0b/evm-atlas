@@ -15,6 +15,9 @@ const SEL: &str = "0xaabbccdd";
 
 const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
+const AND: u8 = 0x16;
+const OR: u8 = 0x17;
+const KECCAK256: u8 = 0x20;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
@@ -87,6 +90,11 @@ fn compiled_contracts_report_exactly_their_errors() {
         "Failed(bytes)",
         "Scratch()",
     ];
+    let encoded = [
+        "TooLow(uint256,uint256)",
+        "Nested(address,bytes)",
+        "Named(uint256)",
+    ];
     let mut rows = 0;
     for row in include_str!("fixtures/revert_errors/matrix.txt").lines() {
         if row.starts_with('#') {
@@ -96,7 +104,10 @@ fn compiled_contracts_report_exactly_their_errors() {
         let [contract, solc, mode, runtime] = cols[..] else {
             panic!("malformed matrix row");
         };
-        let mut expected = BTreeSet::from([selector(string)]);
+        let mut expected = match contract {
+            "EncodedProbe" => BTreeSet::from(encoded.map(selector)),
+            _ => BTreeSet::from([selector(string)]),
+        };
         if contract == "ErrorProbe" {
             expected.extend(custom.map(selector));
         }
@@ -112,7 +123,7 @@ fn compiled_contracts_report_exactly_their_errors() {
         );
         rows += 1;
     }
-    assert_eq!(rows, 23);
+    assert_eq!(rows, 39);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -286,6 +297,154 @@ fn forgetting_old_writes_also_forgets_the_memory_before_them() {
     assert_eq!(errors(&program(0, false)), [SEL]);
 }
 
+/// `[ptr] -> mstore(ptr, op_or(and(mload(ptr), mask), word)); revert(ptr, 4)`, as solc puts a selector
+/// before arguments that are already there.
+fn splice(mask: [u8; 32], word: [u8; 32], op_or: u8, offset: u8) -> Vec<u8> {
+    concat(&[
+        &[0x60, 0x40, MLOAD, DUP1, MLOAD, 0x7f],
+        &mask,
+        &[AND, 0x7f],
+        &word,
+        &[
+            op_or, DUP2, MSTORE, 0x60, offset, ADD, 0x60, 4, SWAP1, REVERT,
+        ],
+    ])
+}
+
+/// `head` and then 28 times `rest`.
+fn word_of(head: [u8; 4], rest: u8) -> [u8; 32] {
+    let mut word = [rest; 32];
+    word[..4].copy_from_slice(&head);
+    word
+}
+
+#[test]
+fn a_selector_may_be_put_into_a_word_that_is_not_known() {
+    let sel = [0xaa, 0xbb, 0xcc, 0xdd];
+    let (keep_rest, word) = (word_of([0; 4], 0xff), word_of(sel, 0));
+    assert_eq!(errors(&splice(keep_rest, word, OR, 0)), [SEL]);
+
+    // One of the four bytes keeps a bit that is not known.
+    for byte in 0..4 {
+        let mut head = [0; 4];
+        head[byte] = 1;
+        let code = splice(word_of(head, 0xff), word, OR, 0);
+        assert!(errors(&code).is_empty(), "byte {byte}");
+    }
+    // Other operations carry or borrow into the first bytes, or were not looked at.
+    for op in [ADD, SUB, AND] {
+        assert!(
+            errors(&splice(keep_rest, word, op, 0)).is_empty(),
+            "{op:#x}"
+        );
+    }
+    // The reverted bytes start elsewhere.
+    for offset in [1, 4, 28] {
+        let code = splice(keep_rest, word, OR, offset);
+        assert!(errors(&code).is_empty(), "offset {offset}");
+    }
+    // Text or a number, of which the first four bytes mean nothing.
+    assert!(errors(&splice(keep_rest, word_of(sel, 0x20), OR, 0)).is_empty());
+    // Nothing is put there.
+    assert!(errors(&splice(keep_rest, [0; 32], OR, 0)).is_empty());
+}
+
+#[test]
+fn a_hash_becomes_a_selector_where_it_is_masked() {
+    // [hash, helper] jump to `mstore(0, and(hash, mask)); revert(0, 4)`.
+    let program = |mask: [u8; 32]| {
+        let hash = word_of([0xaa, 0xbb, 0xcc, 0xdd], 0x37);
+        let start = concat(&[&[0x7f], &hash, &[0x60, 36, JUMP, JUMPDEST, 0x7f], &mask]);
+        concat(&[&start, &[AND, 0x5f, MSTORE, 0x60, 4, 0x5f, REVERT]])
+    };
+    assert_eq!(errors(&program(word_of([0xff; 4], 0))), [SEL]);
+    // All of the hash is other data than an error.
+    assert!(errors(&program([0xff; 32])).is_empty());
+}
+
+#[test]
+fn a_signature_in_memory_is_hashed() {
+    let name = b"Named(uint256)";
+    let text = |word: &[u8], at: u8| concat(&[&[0x7f], word, &[0x60, at, MSTORE]]);
+    let mut first = [0; 32];
+    first[..name.len()].copy_from_slice(name);
+    // `between; mstore(0, and(keccak256(0x80, len), mask)); revert(0, 4)`
+    let program = |text: &[u8], between: &[u8], len: &[u8]| {
+        let hash = concat(&[len, &[0x60, 0x80, KECCAK256, 0x7f], &word_of([0xff; 4], 0)]);
+        let tail = [AND, 0x5f, MSTORE, 0x60, 4, 0x5f, REVERT];
+        concat(&[text, between, &hash, &tail])
+    };
+    let len = name.len() as u8;
+    let known = text(&first, 0x80);
+    assert_eq!(
+        errors(&program(&known, &[], &[0x60, len])),
+        [selector("Named(uint256)")]
+    );
+
+    // A signature that takes more than one word.
+    let long = "LongerThanOneWord(uint256,uint256,address)";
+    let mut words = [0; 64];
+    words[..long.len()].copy_from_slice(long.as_bytes());
+    let both = concat(&[&text(&words[..32], 0x80), &text(&words[32..], 0xa0)]);
+    let long_len = [0x60, long.len() as u8];
+    assert_eq!(errors(&program(&both, &[], &long_len)), [selector(long)]);
+    // Its second word is missing.
+    assert!(errors(&program(&text(&words[..32], 0x80), &[], &long_len)).is_empty());
+
+    // One character is overwritten with an unknown one, or the byte behind the last.
+    let store8 = |at: u8| [0x5f, CALLDATALOAD, 0x60, at, MSTORE8];
+    assert!(errors(&program(&known, &store8(0x80 + len - 1), &[0x60, len])).is_empty());
+    // The length is not known, or is longer than any signature.
+    assert!(errors(&program(&known, &[], &[CALLDATASIZE])).is_empty());
+    assert!(errors(&program(&known, &[], &[0x61, 0xff, 0xff])).is_empty());
+    assert!(errors(&program(&known, &[], &[0x7f; 33])).is_empty());
+}
+
+/// Two callers of a function that builds an error and returns the pointer to it. The first caller runs
+/// `first` on `[ptr]`, the second one always stops.
+fn built_by_a_shared_function(first: &[u8]) -> Vec<u8> {
+    let second = 4 + 6 + 1 + first.len() as u8;
+    let function = second + 8 + 2;
+    let mut code = vec![CALLDATASIZE, 0x60, second, JUMPI];
+    code.extend([0x60, 10, 0x60, function, JUMP, 0x00, JUMPDEST]);
+    code.extend(first);
+    code.extend([JUMPDEST, 0x60, second + 6, 0x60, function, JUMP]);
+    code.extend([JUMPDEST, 0x00, 0x00, 0x00, JUMPDEST]);
+    code.extend(build_error());
+    code.extend([SWAP1, JUMP]);
+    code
+}
+
+#[test]
+fn an_error_is_followed_to_every_caller() {
+    let reverts = built_by_a_shared_function(&[0x60, 4, SWAP1, REVERT]);
+    assert_eq!(errors(&reverts), [SEL]);
+    // No caller reverts with it.
+    let returns = built_by_a_shared_function(&[0x60, 4, SWAP1, RETURN]);
+    assert!(errors(&returns).is_empty());
+    let other_data = built_by_a_shared_function(&[0x60, 4, 0x5f, REVERT]);
+    assert!(errors(&other_data).is_empty());
+}
+
+#[test]
+fn arguments_may_be_encoded_before_the_selector_is_known() {
+    // ptr = mload(0x40); mstore(ptr + first, calldatasize()); end = ptr + first + 32; and in the next
+    // block mstore(ptr, SEL << 224); revert(ptr, end - ptr).
+    let program = |start: &[u8]| {
+        let next = start.len() as u8 + 3;
+        let store = concat(&[&[0x60, 0x40, MLOAD], &left_aligned(), &[DUP2, MSTORE]]);
+        let tail = [DUP1, 0x91, SUB, SWAP1, REVERT];
+        concat(&[start, &[0x60, next, JUMP, JUMPDEST], &store, &tail])
+    };
+    let encode = |first: u8| {
+        let at = [0x60, 0x40, MLOAD, 0x60, first, ADD];
+        concat(&[&at, &[CALLDATASIZE, DUP2, MSTORE, 0x60, 0x20, ADD]])
+    };
+    assert_eq!(errors(&program(&encode(4))), [SEL]);
+    // `end` may be `ptr`.
+    assert!(errors(&program(&[CALLDATASIZE])).is_empty());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Memory that no longer holds the selector
 // ---------------------------------------------------------------------------------------------
@@ -381,8 +540,8 @@ fn malformed_and_random_programs_are_deterministic_and_do_not_panic() {
             for _ in 0..8 {
                 code.extend(filler);
             }
-            code.extend([op, op, ADD, SUB, MSTORE, MLOAD, REVERT]);
-            for len in (code.len() - 9)..=code.len() {
+            code.extend([op, op, ADD, SUB, OR, AND, MSTORE, MLOAD, REVERT]);
+            for len in (code.len() - 11)..=code.len() {
                 let _ = errors(&code[..len]);
             }
         }
@@ -390,6 +549,8 @@ fn malformed_and_random_programs_are_deterministic_and_do_not_panic() {
     let ops = [
         ADD,
         SUB,
+        AND,
+        OR,
         MLOAD,
         MSTORE,
         MSTORE8,
