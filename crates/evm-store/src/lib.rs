@@ -348,6 +348,35 @@ impl AtlasStore {
         }))
     }
 
+    /// The bytecode alone. Unlike the stored analysis it does not depend on the engine that wrote
+    /// the row, and it can be read if this engine cannot parse that analysis.
+    pub fn bytecode_by_codehash(&self, codehash: &str) -> Result<Option<Vec<u8>>> {
+        self.read_bytecode(
+            "SELECT bytecode_zstd FROM bytecodes WHERE codehash = ?1",
+            codehash,
+        )
+    }
+
+    /// As [`Self::bytecode_by_codehash`], for the code stored for an address.
+    pub fn bytecode_by_address(&self, address: &str) -> Result<Option<Vec<u8>>> {
+        self.read_bytecode(
+            "SELECT b.bytecode_zstd FROM addresses a JOIN bytecodes b ON b.codehash = a.codehash \
+             WHERE a.address = ?1",
+            address,
+        )
+    }
+
+    fn read_bytecode(&self, sql: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        let compressed: Option<Vec<u8>> = self
+            .conn
+            .query_row(sql, [normalize_hex_lower(key)], |row| row.get(0))
+            .optional()?;
+        compressed
+            .map(|blob| zstd::stream::decode_all(blob.as_slice()))
+            .transpose()
+            .with_context(|| format!("stored bytecode of {key} is damaged"))
+    }
+
     /// Find all codehashes implementing a given 4-byte selector (e.g. `0xa9059cbb`).
     pub fn find_by_selector(&self, selector: &str, limit: usize) -> Result<Vec<(String, String)>> {
         let norm = normalize_hex_lower(selector);

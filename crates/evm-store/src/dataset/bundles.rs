@@ -267,10 +267,10 @@ impl Worker<'_> {
         let target = store
             .lock()
             .unwrap()
-            .get_by_codehash(&bundle.codehash)
+            .bytecode_by_codehash(&bundle.codehash)
             .map_err(|err| format!("store lookup failed: {err}"))?
             .ok_or_else(|| format!("target codehash {} not found in store", bundle.codehash))?;
-        let report = verify_submission_with_compiler(&bundle, &target.raw_bytecode, self.compilers)
+        let report = verify_submission_with_compiler(&bundle, &target, self.compilers)
             .map_err(|err| err.to_string())?;
         if !report.accepted {
             return Err(report.reason);

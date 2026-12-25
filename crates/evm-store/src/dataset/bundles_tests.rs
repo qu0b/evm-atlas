@@ -286,3 +286,20 @@ fn no_more_bundles_are_compiled_after_a_failure_to_save() {
     assert!(compiled(0).exists());
     assert!((1..4).all(|i| !compiled(i).exists()));
 }
+
+/// The target is the stored bytecode. The analysis next to it may come from another engine.
+#[test]
+fn a_target_without_a_readable_analysis_is_promoted() {
+    let x = dispatcher(1);
+    let setup = Setup::new("analysis", std::slice::from_ref(&x));
+    let db = rusqlite::Connection::open(setup.root.join("atlas.db")).unwrap();
+    db.execute("UPDATE bytecodes SET analysis_json = '{}'", [])
+        .unwrap();
+    setup.stage("t0", &x, &x, json!({}));
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        summary.bundles_accepted, 1,
+        "{:?}",
+        summary.rejected_details
+    );
+}

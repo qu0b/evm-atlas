@@ -56,18 +56,18 @@ pub fn run(args: Args) -> Result<()> {
         (None, Some(db_path)) => {
             let store = AtlasStore::open_existing(db_path)?;
             let stored = if let Some(addr) = &args.address {
-                store.get_by_address(addr)?
+                store.bytecode_by_address(addr)?
             } else {
-                store.get_by_codehash(&submission.codehash)?
+                store.bytecode_by_codehash(&submission.codehash)?
             };
-            let Some(contract) = stored else {
+            let Some(code) = stored else {
                 bail!(
                     "target contract not found in {} for codehash {}",
                     db_path.display(),
                     submission.codehash
                 );
             };
-            contract.raw_bytecode
+            code
         }
         (None, None) => bail!("must specify either --bytecode or --db to resolve target bytecode"),
     };
