@@ -10,8 +10,11 @@ mod reachability;
 mod step;
 mod word;
 
+pub(crate) use domain::EntryConstants;
 pub use domain::{CfaResult, ResolvedLogTopic};
+pub(crate) use reachability::entry_constants;
 pub use reachability::run_rc_cfa;
+pub(crate) use word::{Word, fold_binary, fold_unary};
 
 #[cfg(test)]
 mod tests {

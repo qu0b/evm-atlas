@@ -1,4 +1,6 @@
+use super::word::Word;
 use serde::{Deserialize, Serialize};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -140,17 +142,9 @@ impl AbsState {
         }
     }
 
-    /// Widen `self` to cover `other` as well; returns whether anything was lost. Stacks align at the
-    /// top, and a dropped bottom item reads back as `Top` through stack underflow.
+    /// Widen `self` to cover `other` as well; returns whether anything was lost.
     fn join_from(&mut self, other: &Self) -> bool {
-        let extra = self.stack.len().saturating_sub(other.stack.len());
-        self.stack.drain(..extra);
-        let mut changed = extra > 0;
-        for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
-            let joined = mine.join(*theirs);
-            changed |= joined != *mine;
-            *mine = joined;
-        }
+        let mut changed = join_stack(&mut self.stack, &other.stack);
         if Rc::ptr_eq(&self.const_mem.0, &other.const_mem.0) {
             return changed;
         }
@@ -216,6 +210,20 @@ impl AbsState {
     }
 }
 
+/// Widen `stack` to cover `other` as well; returns whether anything was lost. Stacks align at the
+/// top, and a dropped bottom item reads back as `Top` through stack underflow.
+fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal]) -> bool {
+    let extra = stack.len().saturating_sub(other.len());
+    stack.drain(..extra);
+    let mut changed = extra > 0;
+    for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
+        let joined = mine.join(*theirs);
+        changed |= joined != *mine;
+        *mine = joined;
+    }
+    changed
+}
+
 /// Worklist of abstract states, one context key at a time.
 ///
 /// A state already covered by an explored one is skipped. Otherwise the first `precise_visits`
@@ -232,6 +240,9 @@ pub(super) struct Frontier<'a> {
     widened: BTreeSet<CfaContextKey>,
     seen: HashMap<CfaContextKey, Seen>,
 }
+
+/// Per block PC, the constant stack words at entry, bottom to top (`None` is not a constant).
+pub(crate) type EntryConstants = BTreeMap<usize, Vec<Option<Word>>>;
 
 struct Seen {
     visits: usize,
@@ -283,6 +294,24 @@ impl<'a> Frontier<'a> {
         let seen = self.seen.get_mut(&key)?;
         seen.explored = true;
         Some((key.block_pc, seen.joined.clone()))
+    }
+
+    /// Constants every state that reached a block agrees on, over all of its contexts.
+    pub(super) fn entry_constants(self) -> EntryConstants {
+        let mut stacks: BTreeMap<usize, Vec<AbsVal>> = BTreeMap::new();
+        for (key, seen) in self.seen {
+            match stacks.entry(key.block_pc) {
+                Entry::Vacant(slot) => {
+                    slot.insert(seen.joined.stack);
+                }
+                Entry::Occupied(mut slot) => {
+                    join_stack(slot.get_mut(), &seen.joined.stack);
+                }
+            }
+        }
+        let constants = |stack: Vec<AbsVal>| stack.iter().map(AbsVal::as_word32).collect();
+        let blocks = stacks.into_iter();
+        blocks.map(|(pc, stack)| (pc, constants(stack))).collect()
     }
 }
 

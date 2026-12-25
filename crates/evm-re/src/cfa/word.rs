@@ -1,6 +1,6 @@
 //! 256-bit constant folding with exact EVM semantics (RFC section 3.2).
 
-pub(super) type Word = [u8; 32];
+pub(crate) type Word = [u8; 32];
 
 /// `(high, low)` 128-bit halves; tuple ordering is unsigned 256-bit ordering.
 type Halves = (u128, u128);
@@ -77,7 +77,7 @@ fn shift_amount(n: Halves) -> u32 {
 }
 
 /// Fold a one-operand opcode, or `None` when it is not modeled.
-pub(super) fn fold_unary(op: u8, a: &Word) -> Option<Word> {
+pub(crate) fn fold_unary(op: u8, a: &Word) -> Option<Word> {
     let a = split(a);
     Some(join(match op {
         0x15 => (0, u128::from(a == (0, 0))),
@@ -88,7 +88,7 @@ pub(super) fn fold_unary(op: u8, a: &Word) -> Option<Word> {
 
 /// Fold a two-operand opcode, or `None` when it is not modeled (callers widen to unknown).
 /// `a` is the top of the stack and `b` the second item.
-pub(super) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
+pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
     let (a, b) = (split(a), split(b));
     let flag = |c: bool| (0, u128::from(c));
     // Flipping the sign bit maps two's-complement order onto unsigned order.

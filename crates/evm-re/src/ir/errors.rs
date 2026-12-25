@@ -1,104 +1,536 @@
 //! Revert and Solidity custom-error selector recovery.
+//!
+//! Compilers rarely build and revert an error in one basic block: arguments go through shared ABI
+//! encoders, the final `mload(0x40); SUB; REVERT` tail is deduplicated across errors, and via-IR
+//! hoists constants such as `0x40` out of the block. So from every block, a bounded forward trace
+//! follows each selector-shaped constant until it is dropped or a `REVERT` returns it.
+//!
+//! The trace knows exact constants and pointers of the form `symbol + constant`, plus a log of
+//! memory accesses. A selector is reported only when the four bytes at the revert offset were last
+//! written by a word holding exactly that selector, and the length is provably at least four.
+//!
+//! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
+//! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
+//! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use super::ScratchMemory;
-use super::expr::SymExpr;
-use std::collections::BTreeSet;
+use crate::cfa::{EntryConstants, Word, fold_binary, fold_unary};
+use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
+use crate::disasm::Instruction;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Accumulates 4-byte revert/custom-error selectors observed feeding `REVERT`.
-pub(crate) struct RevertSelectorTracker {
+/// Blocks followed from one starting block.
+const MAX_TRACE_BLOCKS: usize = 64;
+/// Instructions stepped per contract over all traces.
+const MAX_TRACE_INSNS: usize = 500_000;
+/// Remembered memory accesses per path; forgetting the oldest only loses recall.
+const MAX_LOG: usize = 48;
+const MAX_STACK: usize = 128;
+/// Pointer offsets beyond this are not address arithmetic.
+const MAX_OFFSET: i64 = 1 << 32;
+const FREE_POINTER_SLOT: u64 = 0x40;
+/// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot.
+const HEAP_START: u64 = 0x80;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Val {
+    Const(Word),
+    /// `symbol + off`.
+    Sym {
+        id: usize,
+        off: i64,
+    },
+}
+
+/// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`.
+#[derive(Clone, Copy)]
+struct Symbol {
+    root: usize,
+    floor: i64,
+    min: u64,
+    kind: Kind,
+}
+
+/// What an unknown word is used for, by increasing knowledge.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Word,
+    /// Something was stored through it.
+    Address,
+    /// Derived from `mload(0x40)`, so at least `HEAP_START`.
+    Heap,
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    /// `None` is an unknown value.
+    Write(Option<Val>),
+    /// A remembered `MLOAD` result, so loading the same address again yields the same symbol.
+    Read(Val),
+}
+
+#[derive(Clone, Copy)]
+struct LogEntry {
+    at: Val,
+    /// `None` is an unknown length.
+    len: Option<u64>,
+    access: Access,
+}
+
+enum Overlap {
+    Disjoint,
+    /// The entry contains the whole queried range, starting this many bytes into the entry.
+    Covers(u64),
+    Unknown,
+}
+
+#[derive(Clone)]
+struct Path {
+    /// Bottom to top. Items below it are unknown and materialize on demand.
+    stack: Vec<Val>,
+    log: Vec<LogEntry>,
+}
+
+/// Recover the selectors of all errors whose encoding can be followed to a `REVERT`.
+pub(super) fn recover_revert_selectors(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry: &EntryConstants,
+) -> Vec<String> {
+    let mut tracer = Tracer {
+        insns,
+        cfg,
+        symbols: Vec::new(),
+        budget: MAX_TRACE_INSNS,
+        selectors: BTreeSet::new(),
+    };
+    for &pc in cfg.blocks.keys() {
+        tracer.trace(pc, entry.get(&pc).map_or(&[], Vec::as_slice));
+    }
+    let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
+    tracer.selectors.iter().map(hex_selector).collect()
+}
+
+struct Tracer<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    symbols: Vec<Symbol>,
+    budget: usize,
     selectors: BTreeSet<[u8; 4]>,
 }
 
-impl RevertSelectorTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            selectors: BTreeSet::new(),
+impl Tracer<'_> {
+    fn trace(&mut self, start: usize, entry: &[Option<Word>]) {
+        self.symbols.clear();
+        let mut seeded = Vec::with_capacity(entry.len() + 16);
+        for word in entry {
+            seeded.push(word.map_or_else(|| self.fresh(), Val::Const));
+        }
+        let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut work = vec![(
+            start,
+            Path {
+                stack: seeded,
+                log: Vec::new(),
+            },
+        )];
+        for _ in 0..MAX_TRACE_BLOCKS {
+            let Some((pc, mut path)) = work.pop() else {
+                return;
+            };
+            let Some(blk) = self.cfg.blocks.get(&pc) else {
+                continue;
+            };
+            let body = &self.insns[blk.insn_start..blk.insn_end];
+            let Some(left) = self.budget.checked_sub(body.len()) else {
+                return;
+            };
+            self.budget = left;
+            *visits.entry(pc).or_default() += 1;
+            let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
+            if path.carries_selector() {
+                let mut next = self.successors(blk, branch, path);
+                // Least visited first, so that copy loops are left after one round and an encoder
+                // shared by several arguments of one error can be entered again.
+                next.sort_by_key(|(pc, _)| Reverse(visits.get(pc).copied()));
+                work.extend(next);
+            }
         }
     }
 
-    pub(crate) fn record_revert(&mut self, mem: &ScratchMemory, offset: &SymExpr, size: &SymExpr) {
-        // Only extract when the revert payload is provably at least 4 bytes long.
-        // Unknown/symbolic sizes are ignored so a zero-length revert can never emit a
-        // stale selector from scratch memory.
-        let Some(min_size) = min_revert_size(size) else {
+    /// `branch` is the `(target, condition)` consumed by the block's final jump.
+    fn successors(
+        &self,
+        blk: &BasicBlock,
+        branch: Option<(Val, Val)>,
+        path: Path,
+    ) -> Vec<(usize, Path)> {
+        let Some((target, condition)) = branch else {
+            // Only a fallthrough block has edges here.
+            let edges = blk.edges.iter();
+            return edges.map(|e| (e.target_pc, path.clone())).collect();
+        };
+        let taken = match condition {
+            Val::Const(w) => Some(w != [0; 32]),
+            Val::Sym { .. } => None,
+        };
+        let mut next = Vec::with_capacity(2);
+        if taken != Some(true) {
+            let mut edges = blk.edges.iter();
+            let fallthrough = edges.find(|e| e.kind == EdgeKind::ConditionalJumpFalse);
+            next.extend(fallthrough.map(|e| (e.target_pc, path.clone())));
+        }
+        if taken != Some(false) {
+            let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
+            let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+            next.extend(target.map(|pc| (pc, path)));
+        }
+        next
+    }
+
+    /// Execute one instruction; jumps return their `(target, condition)`.
+    fn step(&mut self, path: &mut Path, insn: &Instruction) -> Option<(Val, Val)> {
+        let op = insn.opcode.byte;
+        match op {
+            0x5f..=0x7f => {
+                let word = insn
+                    .imm_as_word32()
+                    .map_or_else(|| self.fresh(), Val::Const);
+                path.push(word);
+            }
+            0x80..=0x8f => {
+                let top = self.require(path, usize::from(op - 0x80) + 1);
+                path.push(path.stack[top - usize::from(op - 0x80)]);
+            }
+            0x90..=0x9f => {
+                let top = self.require(path, usize::from(op - 0x90) + 2);
+                path.stack.swap(top, top - usize::from(op - 0x90) - 1);
+            }
+            0x01 | 0x03 => {
+                let (a, b) = (self.pop(path), self.pop(path));
+                let value = if op == 0x01 {
+                    self.add(a, b)
+                } else {
+                    self.sub(a, b)
+                };
+                path.push(value);
+            }
+            0x51 => {
+                let at = self.pop(path);
+                let value = self.load(path, at);
+                path.push(value);
+            }
+            0x52 => {
+                let (at, value) = (self.pop(path), self.pop(path));
+                if let Val::Sym { id, .. } = at {
+                    self.symbols[id].kind = self.symbols[id].kind.max(Kind::Address);
+                }
+                path.record(at, Some(32), Access::Write(Some(value)));
+            }
+            0x56 => return Some((self.pop(path), constant(1))),
+            0x57 => return Some((self.pop(path), self.pop(path))),
+            0xfd => {
+                let (at, len) = (self.pop(path), self.pop(path));
+                self.record_revert(path, at, len);
+            }
+            _ => {
+                let mut args = [constant(0); 7];
+                let inputs = usize::from(insn.opcode.inputs);
+                for i in 0..inputs {
+                    let arg = self.pop(path);
+                    if let Some(slot) = args.get_mut(i) {
+                        *slot = arg;
+                    }
+                }
+                let written = match op {
+                    0x53 => Some((args[0], constant(1))),
+                    0x37 | 0x39 | 0x3e | 0x5e => Some((args[0], args[2])),
+                    0x3c => Some((args[1], args[3])),
+                    0xf1 | 0xf2 => Some((args[5], args[6])),
+                    0xf4 | 0xfa => Some((args[4], args[5])),
+                    _ => None,
+                };
+                if let Some((at, len)) = written {
+                    path.record(at, as_u64(&len), Access::Write(None));
+                }
+                let folded = match (inputs, args[0], args[1]) {
+                    (1, Val::Const(a), _) => fold_unary(op, &a),
+                    (2, Val::Const(a), Val::Const(b)) => fold_binary(op, &a, &b),
+                    _ => None,
+                };
+                for _ in 0..insn.opcode.outputs {
+                    let value = folded.map_or_else(|| self.fresh(), Val::Const);
+                    path.push(value);
+                }
+            }
+        }
+        None
+    }
+
+    fn record_revert(&mut self, path: &Path, at: Val, len: Val) {
+        if self.min(len) < 4 {
+            return;
+        }
+        let Some((Val::Const(word), offset)) = self.lookup(path, at, 4) else {
             return;
         };
-        if min_size < 4 {
+        // The selector must be all the word holds, or it is some other left-aligned data.
+        let offset = offset as usize;
+        let (before, rest) = word.split_at(offset);
+        if let Some((selector, after)) = rest.split_first_chunk::<4>()
+            && *selector != [0; 4]
+            && before.iter().chain(after).all(|&b| b == 0)
+        {
+            self.selectors.insert(*selector);
+        }
+    }
+
+    fn fresh(&mut self) -> Val {
+        self.root(Kind::Word, 0)
+    }
+
+    fn root(&mut self, kind: Kind, min: u64) -> Val {
+        self.symbol(self.symbols.len(), 0, min, kind)
+    }
+
+    fn symbol(&mut self, root: usize, floor: i64, min: u64, kind: Kind) -> Val {
+        self.symbols.push(Symbol {
+            root,
+            floor,
+            min,
+            kind,
+        });
+        Val::Sym {
+            id: self.symbols.len() - 1,
+            off: 0,
+        }
+    }
+
+    /// Materialize missing stack items as unknowns; returns the index of the top.
+    fn require(&mut self, path: &mut Path, depth: usize) -> usize {
+        while path.stack.len() < depth {
+            let unknown = self.fresh();
+            path.stack.insert(0, unknown);
+        }
+        path.stack.len() - 1
+    }
+
+    fn pop(&mut self, path: &mut Path) -> Val {
+        path.stack.pop().unwrap_or_else(|| self.fresh())
+    }
+
+    /// Lower bound of an unsigned word.
+    fn min(&self, v: Val) -> u64 {
+        match v {
+            Val::Const(_) => as_u64(&v).unwrap_or(u64::MAX),
+            Val::Sym { id, off } => self.symbols[id].min.saturating_add_signed(off),
+        }
+    }
+
+    /// `(root, floor)` with `v >= root + floor`.
+    fn floor(&self, id: usize, off: i64) -> (usize, i64) {
+        let s = &self.symbols[id];
+        (s.root, s.floor.saturating_add(off))
+    }
+
+    fn add(&mut self, a: Val, b: Val) -> Val {
+        match (a, b) {
+            (Val::Const(x), Val::Const(y)) => {
+                fold_binary(0x01, &x, &y).map_or_else(|| self.fresh(), Val::Const)
+            }
+            (Val::Sym { id, off }, Val::Const(c)) | (Val::Const(c), Val::Sym { id, off }) => {
+                self.shift(id, off, as_offset(&c))
+            }
+            (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
+                let min = self.min(a).saturating_add(self.min(b));
+                // The operand known to be a pointer is the base, the other one an index.
+                let (kind_x, kind_y) = (self.symbols[x].kind, self.symbols[y].kind);
+                let (id, off, index) = match kind_x.cmp(&kind_y) {
+                    Ordering::Greater => (x, dx, b),
+                    Ordering::Less => (y, dy, a),
+                    Ordering::Equal => return self.root(Kind::Word, min),
+                };
+                let (root, floor) = self.floor(id, off);
+                let advance = i64::try_from(self.min(index)).unwrap_or(MAX_OFFSET);
+                self.symbol(root, floor.saturating_add(advance), min, kind_x.max(kind_y))
+            }
+        }
+    }
+
+    fn sub(&mut self, a: Val, b: Val) -> Val {
+        match (a, b) {
+            (Val::Const(x), Val::Const(y)) => {
+                fold_binary(0x03, &x, &y).map_or_else(|| self.fresh(), Val::Const)
+            }
+            (Val::Sym { id, off }, Val::Const(c)) => self.shift(id, off, as_offset(&c).map(|c| -c)),
+            (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
+                let (root, floor) = self.floor(x, dx);
+                let least = |len: i64| u64::try_from(len).unwrap_or(0);
+                if x == y && dx >= dy {
+                    constant(least(dx - dy))
+                } else if root == y {
+                    self.root(Kind::Word, least(floor.saturating_sub(dy)))
+                } else {
+                    self.fresh()
+                }
+            }
+            (Val::Const(_), Val::Sym { .. }) => self.fresh(),
+        }
+    }
+
+    fn shift(&mut self, id: usize, off: i64, by: Option<i64>) -> Val {
+        by.and_then(|by| off.checked_add(by))
+            .filter(|off| (-MAX_OFFSET..=MAX_OFFSET).contains(off))
+            .map_or_else(|| self.fresh(), |off| Val::Sym { id, off })
+    }
+
+    fn load(&mut self, path: &mut Path, at: Val) -> Val {
+        let free_pointer = as_u64(&at) == Some(FREE_POINTER_SLOT);
+        let known = self.lookup(path, at, 32).map(|(value, _)| value);
+        let known = known.filter(|value| match *value {
+            // A new allocation is measured from its own start, not from the one before.
+            Val::Sym { id, .. } if free_pointer => {
+                self.symbols[id].kind == Kind::Heap && self.symbols[id].root == id
+            }
+            _ => true,
+        });
+        known.unwrap_or_else(|| {
+            let kind = if free_pointer { Kind::Heap } else { Kind::Word };
+            let value = self.root(kind, 0);
+            path.record(at, Some(32), Access::Read(value));
+            value
+        })
+    }
+
+    /// The value last stored over all of `[at, at + len)` and the range's offset in it.
+    fn lookup(&self, path: &Path, at: Val, len: u64) -> Option<(Val, u64)> {
+        for entry in path.log.iter().rev() {
+            match (self.overlap(entry, at, len), entry.access) {
+                (Overlap::Covers(offset), Access::Write(value)) => {
+                    return value.map(|value| (value, offset));
+                }
+                (Overlap::Covers(offset), Access::Read(value)) => return Some((value, offset)),
+                (Overlap::Unknown, Access::Write(_)) => return None,
+                (Overlap::Disjoint, _) | (Overlap::Unknown, Access::Read(_)) => {}
+            }
+        }
+        None
+    }
+
+    fn overlap(&self, entry: &LogEntry, at: Val, len: u64) -> Overlap {
+        let end = |start: i128, len: Option<u64>| len.map(|l| start + i128::from(l));
+        let exact = |start: i128, query: i128| {
+            let query_end = query + i128::from(len);
+            let entry_end = end(start, entry.len);
+            if entry_end.is_some_and(|e| e <= query) || query_end <= start {
+                Overlap::Disjoint
+            } else if start <= query && entry_end.is_some_and(|e| query_end <= e) {
+                Overlap::Covers((query - start) as u64)
+            } else {
+                Overlap::Unknown
+            }
+        };
+        let disjoint_if = |c: bool| {
+            if c {
+                Overlap::Disjoint
+            } else {
+                Overlap::Unknown
+            }
+        };
+        match (entry.at, at) {
+            (Val::Const(_), Val::Const(_)) => match (as_u64(&entry.at), as_u64(&at)) {
+                (Some(start), Some(query)) => exact(start.into(), query.into()),
+                // Memory never grows that far: one of the two accesses cannot happen.
+                _ => Overlap::Disjoint,
+            },
+            (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) if x == y => {
+                exact(dx.into(), dy.into())
+            }
+            (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
+                let (entry_root, entry_floor) = self.floor(x, dx);
+                let (query_root, query_floor) = self.floor(y, dy);
+                disjoint_if(
+                    (entry_root == y && entry_floor >= dy.saturating_add_unsigned(len))
+                        || (query_root == x
+                            && end(dx.into(), entry.len).is_some_and(|e| e <= query_floor.into())),
+                )
+            }
+            (Val::Const(_), Val::Sym { id, off }) => {
+                disjoint_if(self.is_heap(id, off) && is_reserved(&entry.at, entry.len))
+            }
+            (Val::Sym { id, off }, Val::Const(_)) => {
+                disjoint_if(self.is_heap(id, off) && is_reserved(&at, Some(len)))
+            }
+        }
+    }
+
+    fn is_heap(&self, id: usize, off: i64) -> bool {
+        self.symbols[id].kind == Kind::Heap && self.floor(id, off).1 >= 0
+    }
+}
+
+impl Path {
+    fn push(&mut self, v: Val) {
+        if self.stack.len() >= MAX_STACK {
+            self.stack.remove(0);
+        }
+        self.stack.push(v);
+    }
+
+    fn record(&mut self, at: Val, len: Option<u64>, access: Access) {
+        if len == Some(0) {
             return;
         }
-        if let Some(word) = mem.load(offset) {
-            self.record_word(word);
+        if self.log.len() >= MAX_LOG {
+            self.log.remove(0);
         }
+        self.log.push(LogEntry { at, len, access });
     }
 
-    fn record_word(&mut self, word: &SymExpr) {
-        if let Some(selector) = extract_error_selector(word)
-            && selector != [0, 0, 0, 0]
-        {
-            self.selectors.insert(selector);
-        }
-    }
-
-    pub(crate) fn finish(self) -> Vec<String> {
-        self.selectors
-            .into_iter()
-            .map(|selector| format!("0x{}", hex::encode(selector)))
-            .collect()
+    /// Whether any value that could still become an error selector is alive on this path.
+    fn carries_selector(&self) -> bool {
+        let stored = self.log.iter().filter_map(|e| match e.access {
+            Access::Write(value) => value,
+            Access::Read(_) => None,
+        });
+        self.stack.iter().copied().chain(stored).any(|v| match v {
+            // Low values up to 16 bits are offsets, lengths, and code addresses.
+            Val::Const(w) => {
+                (w[..4] != [0; 4] && w[4..] == [0; 28])
+                    || (w[28..30] != [0; 2] && w[..28] == [0; 28])
+            }
+            Val::Sym { .. } => false,
+        })
     }
 }
 
-/// Conservative lower bound on the runtime value of a revert length expression.
-///
-/// EVM words are unsigned, so `ADD(x, c)` is at least `c` even when `x` is unknown.
-/// Returning `None` means the length could be zero.
-fn min_revert_size(expr: &SymExpr) -> Option<u64> {
-    match expr {
-        SymExpr::ConstU64(v) => Some(*v),
-        SymExpr::BinOp {
-            op: "ADD",
-            lhs,
-            rhs,
-        } => match (min_revert_size(lhs), min_revert_size(rhs)) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        },
-        _ => None,
-    }
+fn constant(v: u64) -> Val {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&v.to_be_bytes());
+    Val::Const(word)
 }
 
-/// Extract the leading 4-byte error selector from a memory word.
-///
-/// Handles:
-/// - legacy Solidity `SHL(224, PUSH1..4 <selector>)` (left-aligned word)
-/// - via-ir right-padded `PUSH32 <selector || 28 zero bytes>`
-pub(crate) fn extract_error_selector(word: &SymExpr) -> Option<[u8; 4]> {
-    match word {
-        SymExpr::Const(h) => selector_from_right_padded_const(h),
-        SymExpr::BinOp {
-            op: "SHL",
-            lhs,
-            rhs,
-        } if lhs.as_u64() == Some(224) => selector_from_shifted_value(rhs),
-        _ => None,
-    }
+/// Whether `[at, at + len)` lies in the memory solc never allocates from.
+fn is_reserved(at: &Val, len: Option<u64>) -> bool {
+    let end = as_u64(at)
+        .zip(len)
+        .and_then(|(at, len)| at.checked_add(len));
+    end.is_some_and(|end| end <= HEAP_START)
 }
 
-fn selector_from_shifted_value(value: &SymExpr) -> Option<[u8; 4]> {
-    match value {
-        SymExpr::ConstU64(v) if *v <= u32::MAX as u64 => Some((*v as u32).to_be_bytes()),
-        _ => None,
-    }
+fn as_u64(v: &Val) -> Option<u64> {
+    let Val::Const(word) = v else { return None };
+    let (high, low) = word.split_last_chunk::<8>()?;
+    high.iter()
+        .all(|&b| b == 0)
+        .then(|| u64::from_be_bytes(*low))
 }
 
-fn selector_from_right_padded_const(hex_word: &str) -> Option<[u8; 4]> {
-    let digits = hex_word.strip_prefix("0x")?;
-    if digits.len() != 64 {
-        return None;
-    }
-    let bytes = hex::decode(digits).ok()?;
-    if bytes.len() != 32 || bytes[4..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+/// A word as a small signed offset (`ADD` with a two's-complement constant moves a pointer back).
+fn as_offset(word: &Word) -> Option<i64> {
+    let (high, low) = word.split_last_chunk::<8>()?;
+    let low = i64::from_be_bytes(*low);
+    let sign = if low < 0 { 0xff } else { 0 };
+    let small = (-MAX_OFFSET..=MAX_OFFSET).contains(&low);
+    (small && high.iter().all(|&b| b == sign)).then_some(low)
 }
