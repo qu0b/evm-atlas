@@ -1,0 +1,50 @@
+# Mappings with `string` or `bytes` keys hash a region whose length is only known at run time.
+id = "dynamic-mapping-keys"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+For a value-type key, solc hashes 64 bytes at memory 0: `keccak(key . slot)`. A `string` or `bytes` key
+is not padded, so the slot goes right behind its last byte, at an address that is not constant:
+
+    ptr = MLOAD(0x40)
+    copy the key to ptr                  a loop, CALLDATACOPY, or MCOPY
+    MSTORE(ptr + length, slot)
+    KECCAK256(ptr, length + 32)
+
+The copy, the MSTORE, and the hash are usually in different blocks.
+"""
+
+rule = """
+The hash input ends with a word stored at `p`, and the hashed region ends at `p + 32`. If that word is
+a constant, it is the slot of a mapping. Track addresses as `base + constant` with a symbolic `base`,
+which here is `ptr + length`; the content of the key does not matter.
+"""
+
+counterexamples = [
+  "`keccak256(abi.encodePacked(name, uint256(5)))` hashes the same bytes. Only its use as a storage slot makes 5 a slot.",
+  "Any store between the MSTORE and the hash whose address is not known to differ can replace the slot.",
+  "Vyper hashes the key first and then `slot . keccak(key)`, which is a mapping with a 32-byte key.",
+]
+
+# Executed: these are the slots of all variables, each written by one of the three functions.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = [1, 2, 3]
+values = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.4.22 <0.9.0;
+contract Names {
+    uint256 total;
+    mapping(address => uint256) balance;
+    mapping(string => uint256) named;
+    mapping(address => mapping(bytes => uint256)) nested;
+    function credit(uint256 x) external { balance[msg.sender] += x; total += x; }
+    function setName(string calldata name, uint256 x) external { named[name] = x; }
+    function setNested(bytes calldata name, uint256 x) external { nested[msg.sender][name] = x; }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b506004361061003f575f3560e01c80630297963d146100435780633baa81701461005857806378da744b1461006b575b5f5ffd5b61005661005136600461014a565b61007e565b005b61005661006636600461014a565b6100b5565b610056610079366004610192565b6100c8565b335f908152600360205260409081902090518291906100a090869086906101a9565b90815260405190819003602001902055505050565b80600284846040516100a09291906101a9565b335f90815260016020526040812080548392906100e69084906101b8565b92505081905550805f5f8282546100fd91906101b8565b909155505050565b5f5f83601f840112610115575f5ffd5b50813567ffffffffffffffff81111561012c575f5ffd5b602083019150836020828501011115610143575f5ffd5b9250929050565b5f5f5f6040848603121561015c575f5ffd5b833567ffffffffffffffff811115610172575f5ffd5b61017e86828701610105565b909790965060209590950135949350505050565b5f602082840312156101a2575f5ffd5b5035919050565b818382375f9101908152919050565b808201808211156101d757634e487b7160e01b5f52601160045260245ffd5b9291505056fea2646970667358221220c9df93ace3afc9fef6cc236ab70ead078ab917ce31eb737bbec32811501eadc164736f6c634300081c0033"
+runtime_via_ir = "0x6080806040526004361015610012575f80fd5b5f3560e01c9081630297963d146100a7575080633baa81701461007c576378da744b1461003d575f80fd5b3461007857602036600319011261007857610074600435335f52600160205260405f2061006b82825461012b565b90555f5461012b565b5f55005b5f80fd5b3461007857602061008c366100d6565b92909182604051938492833781016002815203019020555f80f35b34610078578060206100b8366100d6565b949190335f52600384528060405f2092843782019081520301902055005b9060406003198301126100785760043567ffffffffffffffff81116100785760040182601f820112156100785780359267ffffffffffffffff8411610078576020848184019301011161007857919060243590565b9190820180921161013857565b634e487b7160e01b5f52601160045260245ffdfea264697066735822122051f9ace5b10ea4ab94dad2269648ebfa01b0a44c41d40746e3ca6f33d03140b464736f6c634300081c0033"

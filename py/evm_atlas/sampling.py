@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .proxy_truth import find_proxies
 from .rpc import ArchiveRpcClient
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
@@ -39,6 +40,14 @@ DEFAULT_QUOTAS: dict[str, int] = {
     "vyper 0.2": 12,
     "vyper 0.3": 20,
     "vyper 0.4": 12,
+}
+# Few verified contracts are proxies and most of those are clones, so smaller quotas are realistic.
+PROXY_QUOTAS: dict[str, int] = {
+    "solidity 0.4": 5,
+    "solidity 0.5": 5,
+    "solidity 0.6": 5,
+    "solidity 0.7": 5,
+    "solidity 0.8": 15,
 }
 
 
@@ -65,6 +74,7 @@ class Details:
     name: str
     abi: list[dict[str, Any]]
     settings: dict[str, Any]
+    storage_layout: dict[str, Any] | None = None
 
 
 class ContractSource(Protocol):
@@ -138,13 +148,14 @@ class SourcifyExport:
         return [Candidate(row[0], f"0x{row[1]}", *row[2:]) for row in rows]
 
     def details(self, candidates: list[Candidate]) -> dict[str, Details]:
-        """Read names, ABIs, and compiler settings; unusable rows are omitted."""
+        """Read names, ABIs, settings, and storage layouts; rows without an ABI are omitted."""
         if not candidates:
             return {}
         # The timestamps let DuckDB skip row groups: the artifacts column is ~40 GB overall.
         rows = self._db.execute(
             """
-            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings
+            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings,
+                   compilation_artifacts->'$.storageLayout'
             FROM read_parquet($files)
             WHERE created_at IN (SELECT unnest($created)::TIMESTAMP_NS) AND id IN (SELECT unnest($ids))
             """,
@@ -155,11 +166,11 @@ class SourcifyExport:
             },
         ).fetchall()
         result: dict[str, Details] = {}
-        for compilation_id, name, abi_json, settings_json in rows:
-            abi, settings = json.loads(abi_json or "null"), json.loads(settings_json or "null")
+        for compilation_id, name, *columns in rows:
+            abi, settings, layout = (json.loads(column or "null") for column in columns)
             if isinstance(name, str) and isinstance(abi, list):
                 settings = settings if isinstance(settings, dict) else {}
-                result[compilation_id] = Details(name, abi, settings)
+                result[compilation_id] = Details(name, abi, settings, layout)
         return result
 
 
@@ -188,25 +199,27 @@ def sample_catalog(
     *,
     source: ContractSource,
     rpc: ArchiveRpcClient,
+    proxies_only: bool = False,
     seed: int | None = None,
     progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     """Fill per-stratum quotas with randomly ordered candidates from `source`.
 
     Contracts sharing a codehash, opcode skeleton, or name+ABI with the excluded catalogs, the
-    golden corpus, or anything already sampled are rejected. Progress and the returned stats
+    golden corpus, or anything already sampled are rejected, and so are contracts that do not
+    behave as a proxy if `proxies_only` is set. Progress and the returned stats
     contain counts only. `seed` is for tests: publishing the seed of a holdout would publish
     the holdout.
     """
     cli_bin = find_rust_cli()
     seen = golden_fingerprints(golden_dir)
     for path in exclude_dbs:
-        seen.update(catalog_fingerprints(path, rpc))
+        seen.update(catalog_fingerprints(path))
     mark_split(db_path, split)
-    seen.update(catalog_fingerprints(db_path, rpc))
+    seen.update(catalog_fingerprints(db_path))
 
     counts = stratum_counts(db_path)
-    stats: Counter[str] = Counter(without_skeleton=seen.without_skeleton)
+    stats: Counter[str] = Counter()
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
     queues: dict[str, list[Candidate]] = {stratum: [] for stratum in quotas}
     for candidate in source.candidates(rng):
@@ -220,9 +233,10 @@ def sample_catalog(
         missing = {s: quota - counts[s] for s, quota in quotas.items() if counts[s] < quota}
         batch: list[Candidate] = []
         for stratum, wanted in missing.items():
-            # Take spares, since many candidates turn out to be clones.
-            batch += queues[stratum][: 2 * wanted]
-            del queues[stratum][: 2 * wanted]
+            # Take spares: many candidates turn out to be clones, and few are proxies.
+            size = (20 if proxies_only else 2) * wanted
+            batch += queues[stratum][:size]
+            del queues[stratum][:size]
         if not batch:
             break
         progress(f"still needed: {missing}")
@@ -242,6 +256,11 @@ def sample_catalog(
             else:
                 batch_seen.add(code)
                 fresh.append(candidate)
+
+        if proxies_only:
+            proxies = find_proxies(rpc, {c.address: codes[c.address] for c in fresh})
+            stats["not_proxy"] += len(fresh) - len(proxies)
+            fresh = [c for c in fresh if c.address in proxies]
 
         details = source.details(fresh)
         rows: list[dict[str, Any]] = []
@@ -271,7 +290,13 @@ def sample_catalog(
                 "compiler": candidate.compiler,
                 "compiler_version": candidate.version,
                 "abi_json": json.dumps(info.abi),
-                "sources_json": json.dumps({"files": {}, "compilerSettings": info.settings}),
+                "sources_json": json.dumps(
+                    {
+                        "files": {},
+                        "storageLayout": info.storage_layout,
+                        "compilerSettings": info.settings,
+                    }
+                ),
                 "match_type": "exact_match" if candidate.exact_match else "match",
             }
             seen.add(code, info.name, info.abi)
@@ -288,18 +313,14 @@ def sample_catalog(
     }
 
 
-def check_split(
-    db_path: Path, against: list[Path], golden_dir: Path, rpc: ArchiveRpcClient | None
-) -> dict[str, Any]:
+def check_split(db_path: Path, against: list[Path], golden_dir: Path) -> dict[str, Any]:
     """Count contracts shared between `db_path` and each other catalog and the golden corpus."""
-    prints = catalog_fingerprints(db_path, rpc)
+    prints = catalog_fingerprints(db_path)
     others: list[tuple[str, Fingerprints]] = [("golden", golden_fingerprints(golden_dir))]
-    others += [(f"catalog {n}", catalog_fingerprints(p, rpc)) for n, p in enumerate(against, 1)]
+    others += [(f"catalog {n}", catalog_fingerprints(p)) for n, p in enumerate(against, 1)]
     overlaps = {label: prints.overlap(other) for label, other in others}
-    unchecked = prints.without_skeleton + sum(other.without_skeleton for _, other in others)
     return {
         "contracts": len(prints.codehashes),
         "disjoint": not any(any(overlap.values()) for overlap in overlaps.values()),
         "overlaps": overlaps,
-        "without_skeleton": unchecked,
     }

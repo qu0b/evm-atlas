@@ -1,0 +1,51 @@
+# Contracts also accept selectors that they test themselves, after the compiler's dispatcher.
+id = "selector-tests-in-fallback"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir", "vyper"]
+
+mechanism = """
+`fallback()` often compares `msg.sig` by hand: for callbacks of several exchanges, for calls a proxy
+answers itself, and in contracts whose dispatch is written in assembly. The compiler does not turn
+these comparisons into the usual `DUP1 PUSH4 <selector> EQ PUSH2 <function> JUMPI`. solc emits
+
+    PUSH1 1 PUSH1 1 PUSH1 0xe0 SHL SUB NOT PUSH0 CALLDATALOAD AND   msg.sig, left-aligned
+    PUSH4 <selector without trailing zero bits> PUSH1 <shift> SHL
+    SUB PUSH1 <not equal> JUMPI                                     or EQ
+
+and `msg.sig == A || msg.sig == B` combines both results before, or without, a second JUMPI. Assembly
+uses `OR(EQ(s, A), EQ(s, B))`, or copies the selector to memory before comparing.
+"""
+
+rule = """
+The contract accepts selector `s` if execution with `s` as the first calldata word reaches a successful
+end that an unknown selector does not reach. Evaluate comparisons and boolean operators on the
+calldata word, in either alignment, instead of matching one instruction sequence. Continue into the
+fallback: the first code that no selector of the dispatcher reaches can still test the selector.
+"""
+
+counterexamples = [
+  "Four-byte constants stored for an outgoing call, or as the callback expected from it, are not compared with calldata.",
+  "In `msg.sig == A || caller == owner`, an unknown selector can succeed too. A is not a function.",
+  "The shift amount next to a shifted selector is not a selector.",
+]
+
+# Executed: these four selectors succeed, 0xdeadbeef and 0x00000000 revert.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+selectors = ["0x773acdef", "0x11223344", "0x55667788", "0x99aabbcc"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+contract Callbacks {
+    uint256 total;
+    function ping(uint256 x) external { total += x; }
+    fallback() external {
+        if (msg.sig == 0x11223344) { total += 5; return; }
+        require(msg.sig == 0x55667788 || msg.sig == 0x99aabbcc);
+        total += 7;
+    }
+}
+"""
+runtime_legacy = "0x6080604052348015600e575f5ffd5b50600436106026575f3560e01c8063773acdef14609b575b6001600160e01b03195f35166304488cd160e21b0360555760055f5f828254604d919060c2565b925050819055005b630aaccef160e31b6001600160e01b03195f351614806085575063266aaef360e21b6001600160e01b03195f3516145b608c575f5ffd5b60075f5f828254604d919060c2565b60aa60a636600460e6565b60ac565b005b805f5f82825460ba919060c2565b909155505050565b8082018082111560e057634e487b7160e01b5f52601160045260245ffd5b92915050565b5f6020828403121560f5575f5ffd5b503591905056"
+runtime_via_ir = "0x60806040526004361015601d575b346019576017605f565b005b5f80fd5b5f3560e01c63773acdef03600d573460195760203660031901126019575f546004358101809111604b575f55005b634e487b7160e01b5f52601160045260245ffd5b5f356001600160e01b0319166304488cd160e21b811460ae57630aaccef160e31b8114908115609e575b50156019575f5460078101809111604b575f55565b63266aaef360e21b1490505f6089565b505f5460058101809111604b575f5556"

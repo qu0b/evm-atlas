@@ -12,19 +12,23 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .compile_rate import measure_compile_rate
 from .eval_loop import evaluate_store, fresh_catalog
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
+from .proxy_truth import evaluate_proxies
 from .rpc import ArchiveRpcClient
 from .sampling import (
     DEFAULT_QUOTAS,
     DEFAULT_RANGES,
+    PROXY_QUOTAS,
     SourcifyExport,
     check_split,
     sample_catalog,
 )
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
+from .storage_truth import KINDS
 
 MAX_BLOCK_RANGE = 100_000
 GOLDEN_DIR = Path(__file__).resolve().parents[2] / "corpus" / "golden"
@@ -73,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eval = sub.add_parser(
         "eval",
-        help="Score evm-re recovered selectors, events, and mutability against verified ground truth",
+        help="Score recovered selectors, events, errors, mutability, and storage slots",
     )
     p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_eval.add_argument("--json", action="store_true")
@@ -88,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude-db",
         type=Path,
         nargs="+",
+        action="extend",
         required=True,
         help="The other split's catalog(s); their contracts and clones are never sampled",
     )
@@ -98,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="STRATUM=COUNT",
         help="Total contracts wanted per stratum, e.g. 'solidity 0.8 via-ir=35' (repeatable)",
+    )
+    p_sample.add_argument(
+        "--proxies",
+        action="store_true",
+        help="Keep only contracts that behave as proxies when called (see proxy-eval)",
     )
     p_sample.add_argument(
         "--ranges",
@@ -111,21 +121,40 @@ def build_parser() -> argparse.ArgumentParser:
         "check-split", help="Exit 1 if a catalog shares contracts or clones with other catalogs"
     )
     p_check.add_argument("--db", type=Path, required=True)
-    p_check.add_argument("--against", type=Path, nargs="+", required=True)
+    p_check.add_argument("--against", type=Path, nargs="+", action="extend", required=True)
     p_check.add_argument("--golden", type=Path, default=GOLDEN_DIR)
-    p_check.add_argument("--rpc", default=None)
-    p_check.add_argument(
-        "--no-rpc", action="store_true", help="Skip opcode skeletons, which need bytecode"
-    )
 
     p_compile = sub.add_parser(
-        "compile-rate", help="Measure how often emitted Solidity compiles with solc"
+        "compile-rate",
+        help="Measure how often emitted Solidity compiles, and score the ABI it declares",
     )
     p_compile.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_compile.add_argument("--solc", default="solc")
     p_compile.add_argument("--no-sigs", action="store_true")
 
-    for p_measure in (p_eval, p_compile):
+    p_proxy = sub.add_parser(
+        "proxy-eval", help="Score proxy detection against calls traced on an archive RPC"
+    )
+    p_proxy.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_proxy.add_argument("--rpc", default=None)
+
+    p_active = sub.add_parser(
+        "sample-active",
+        help="Add all code that ran in random blocks, and what it was seen doing, to a catalog",
+    )
+    p_active.add_argument("--db", type=Path, required=True)
+    p_active.add_argument("--split", choices=SPLITS, required=True)
+    p_active.add_argument("--exclude-db", type=Path, nargs="+", action="extend", required=True)
+    p_active.add_argument("--golden", type=Path, default=GOLDEN_DIR)
+    p_active.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
+    p_active.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_activity = sub.add_parser(
+        "activity-eval", help="Score analyses against activity stored by sample-active"
+    )
+    p_activity.add_argument("--db", type=Path, required=True)
+
+    for p_measure in (p_eval, p_compile, p_proxy, p_activity):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -192,6 +221,19 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    if "storage" in report:
+        lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
+        for kind in KINDS:
+            k = report["storage"][kind]
+            ceiling = (
+                f"  attainable R={k['attainable_recall']:.4f} of {k['attainable']}"
+                if "attainable" in k
+                else ""
+            )
+            lines.append(
+                f"    {kind:<8}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
+                f"(correct={k['correct']}/{k['pred']} found={k['found']}/{k['gt']}){ceiling}"
+            )
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")
     for stratum, b in report.get("by_stratum", {}).items():
@@ -359,28 +401,48 @@ def _dispatch(args: argparse.Namespace) -> int:
             result = sample_catalog(
                 args.db,
                 args.split,
-                dict(args.quota) if args.quota else DEFAULT_QUOTAS,
+                dict(args.quota or (PROXY_QUOTAS if args.proxies else DEFAULT_QUOTAS)),
                 args.exclude_db,
                 args.golden,
                 source=SourcifyExport(ranges=args.ranges),
                 rpc=rpc,
+                proxies_only=args.proxies,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(result, indent=2))
         return 0 if result["complete"] else 1
 
+    if args.cmd == "sample-active":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            result = sample_active(
+                args.db,
+                args.split,
+                args.exclude_db,
+                args.golden,
+                rpc=rpc,
+                blocks=args.blocks,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if args.cmd == "activity-eval":
+        print(json.dumps(evaluate_activity(args.db), indent=2))
+        return 0
+
     if args.cmd == "check-split":
-        if args.no_rpc:
-            result = check_split(args.db, args.against, args.golden, None)
-        else:
-            with ArchiveRpcClient(url=args.rpc) as rpc:
-                result = check_split(args.db, args.against, args.golden, rpc)
+        result = check_split(args.db, args.against, args.golden)
         print(json.dumps(result, indent=2))
         return 0 if result["disjoint"] else 1
 
     if args.cmd == "compile-rate":
         report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)
         print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "proxy-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            print(json.dumps(evaluate_proxies(args.db, rpc), indent=2))
         return 0
 
     if args.cmd == "llm-status":

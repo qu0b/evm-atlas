@@ -15,7 +15,9 @@ Run from `py/`:
 
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
-uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28
+uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
+uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
+uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
 ```
 
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
@@ -31,9 +33,48 @@ uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
   always an error from solc 0.5 on.
+- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on), separately
+  for mappings and for all other variables. A slot of the wrong kind is wrong. Layouts omit slots that
+  inline assembly picks: undeclared hashes, such as EIP-1967 slots, are therefore counted as
+  `unlisted_slots` and not judged, while an undeclared small slot counts as wrong although it can be
+  real. Check it in the bytecode before calling it an engine error.
+- `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
+  delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
+  that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
+  proxies whose current implementation can be found from the analysis: embedded in the code, in a
+  slot to probe, or behind a beacon in such a slot.
+- `compile-rate` also scores what the compiled skeletons declare, because a skeleton without a single
+  name, parameter, or return type compiles too:
+  - `interface` compares solc's ABI of the skeleton with the verified ABI by full signature. An
+    `unresolved_<selector>()` declaration is a wrong signature. `wrong_name` counts names that share
+    the right selector but are not the declared function. Skeletons that do not compile declare nothing.
+  - `returns` covers every function, `unnamed_parameters` only those without a name. A signature
+    database cannot supply either, so these two measure type recovery from bytecode. Two empty type
+    lists are not counted as a match.
+  - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
+    database that contains the evaluated contracts' own verified signatures makes these scores
+    circular. Always state which database was used.
+  - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
+    recovered slots must hold a variable. Anything below 100% is an emitter error.
+- `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it
+  also covers unverified contracts and cannot be wrong about what a declaration implies. Every entry
+  in `failures` is something that happened on chain and that the analysis misses or rules out:
+  - `selectors`, `events`, `errors`: called, logged, or raised, and not found. Again compare
+    `attainable_recall` with 1.0. `observed` also counts calls to contracts that do not dispatch on a
+    selector, whose first four bytes mean something else.
+  - `mappings`, `values`: storage variables that were accessed, and not found with the right kind. The
+    slot number comes from the preimages of the hashes that the code computed, so this works for every
+    compiler, while a `storageLayout` needs solc 0.5.13. Only slots that are constants of the code
+    count. An element of a fixed-size array can still be counted as a variable of its own, when its
+    slot happens to equal some other constant.
+  - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
+  - `readers`: functions that accessed storage, but are labelled `pure`.
+  - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
+  - There is no precision, because functions nobody called are unknown. A selector that the code uses
+    for an outgoing call or an expected callback can be counted as missed by mistake.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
-On a holdout both commands omit per-contract output and pool strata smaller than five contracts,
+On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
 and `llm-lift` / `llm-diagnose` refuse to run. This prevents accidental leaks. It is not access
 control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
 
@@ -49,10 +90,28 @@ Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/r
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
 API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
 
-Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
-order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
-contracts, which is how the holdout is rotated. Totals therefore weight strata by quota, not by
-mainnet frequency; compare strata, or the same catalog across engine versions.
+Unique proxies are rare among random contracts, so measure them on their own catalogs, built with
+`sample-catalog --proxies`. Those contain no other contracts: take precision from the general
+catalogs and recall from these. Pass every catalog of the other split to `--exclude-db`.
+
+```bash
+uv run evm-atlas-py sample-active --split dev --db "$ACTIVE_DEV" --exclude-db "$HOLDOUT"
+uv run evm-atlas-py sample-active --split holdout --db "$ACTIVE_HOLDOUT" --exclude-db "$DEV"
+```
+
+`sample-active` instead takes all code that ran in random blocks (`--blocks`) and records what it
+did. It needs `debug_traceBlockByNumber` and no other source. The hash of its opcode skeleton assigns
+each code to one split, so the splits are equally distributed and new draws never overlap.
+
+Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
+candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`
+adds fresh contracts, which is how the holdout is rotated. Before adding a new draw to the holdout,
+sample it into its own catalog and score it once: a gap between the two draws shows what the old one
+no longer measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and
+diagnose on dev.
+
+Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
+engine versions.
 
 Distinct codehashes do not make two sets independent, because clones differ only in immutables or
 metadata. A candidate is rejected if it matches the other split, the golden corpus, or an already
@@ -62,5 +121,8 @@ sampled contract on any of:
 2. opcode skeleton (opcodes without PUSH immediates or the metadata trailer);
 3. contract name plus ABI, which catches the same source rebuilt with other compiler settings.
 
-Known limits: the population is Sourcify-verified contracts, not all deployments; a fork that
+The third test needs an ABI, so `sample-active` applies only the first two.
+
+Known limits: the population of `sample-catalog` is Sourcify-verified contracts, and that of
+`sample-active` is code in use, neither of which is all deployments; a fork that
 renames the contract and changes its opcodes is not recognized as a clone.

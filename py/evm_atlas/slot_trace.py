@@ -1,0 +1,182 @@
+"""Recover from an execution which storage variables a contract used, whatever compiled it.
+
+A compiler's `storageLayout` says the same, but only solc from 0.5.13 on prints one. An execution
+shows the slot of every access and the preimage of every hash, and following the preimages back
+leads to the slot number in the source: `keccak(key . 5)` is a mapping at slot 5, and `keccak(3) + 7`
+an element of an array at slot 3.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections.abc import Iterable
+from functools import lru_cache
+from typing import Any
+
+from .rpc import (
+    EIP1822_PROXIABLE_SLOT,
+    EIP1967_ADMIN_SLOT,
+    EIP1967_BEACON_SLOT,
+    EIP1967_IMPL_SLOT,
+    ZEPPELINOS_IMPL_SLOT,
+)
+from .split import instructions, keccak_hex, strip_cbor_metadata
+
+# Struct members and array elements lie this close behind the hash that locates them.
+_MAX_OFFSET = 1 << 64
+_MAX_NESTING = 16
+# `fold_precomputed` tries only smaller slots, because it hashes each with every constant.
+_MAX_FOLDED_SLOT = 1024
+_PROXY_SLOTS = {
+    int(slot, 16)
+    for slot in (
+        EIP1822_PROXIABLE_SLOT,
+        EIP1967_ADMIN_SLOT,
+        EIP1967_BEACON_SLOT,
+        EIP1967_IMPL_SLOT,
+        ZEPPELINOS_IMPL_SLOT,
+    )
+}
+
+# Per call frame, in the order in which `callTracer` lists them: slots read and written, preimages
+# hashed, and whether transient storage was read or written.
+TRACER = """{
+  all: [], open: [],
+  push: function() {
+    var f = {r: {}, w: {}, h: {}, tr: false, tw: false};
+    this.all.push(f); this.open.push(f);
+    return f;
+  },
+  enter: function(call) { if (!this.all.length) this.push(); this.push(); },
+  exit: function(res) { this.open.pop(); },
+  step: function(log, db) {
+    var op = log.op.toNumber();
+    if (op != 0x20 && op != 0x54 && op != 0x55 && op != 0x5c && op != 0x5d) return;
+    var f = this.all.length ? this.open[this.open.length - 1] : this.push();
+    if (op == 0x54) f.r[log.stack.peek(0).toString(16)] = 1;
+    else if (op == 0x55) f.w[log.stack.peek(0).toString(16)] = 1;
+    else if (op == 0x5c) f.tr = true;
+    else if (op == 0x5d) f.tw = true;
+    else {
+      var at = log.stack.peek(0).valueOf(), size = log.stack.peek(1).valueOf();
+      if (size >= 32 && size <= 160 && at + size <= log.memory.length())
+        f.h[toHex(log.memory.slice(at, at + size))] = 1;
+    }
+  },
+  fault: function(log, db) {},
+  result: function(ctx, db) {
+    if (!this.all.length) this.push();
+    return this.all.map(function(f) {
+      return {read: Object.keys(f.r), written: Object.keys(f.w), hashed: Object.keys(f.h),
+              tload: f.tr, tstore: f.tw};
+    });
+  }
+}"""
+
+
+@lru_cache(maxsize=1024)
+def _literals(code: bytes) -> set[int]:
+    """Constants a slot can come from. Zero has many encodings, such as PUSH0."""
+    body = strip_cbor_metadata(code)
+    return {0} | {int.from_bytes(immediate, "big") for _, immediate in instructions(body)}
+
+
+def _is_vyper(code: bytes) -> bool | None:
+    """None if the metadata does not tell."""
+    if b"evyper\x83" in code:
+        return True
+    return False if b"solcC\x00" in code or b"bzzr" in code else None
+
+
+def is_constant(slot: int, code: bytes) -> bool:
+    """Whether the code contains `slot`; a large one can also be in a data section."""
+    return slot in _literals(code) or (slot >= _MAX_OFFSET and slot.to_bytes(32, "big") in code)
+
+
+class SlotResolver:
+    """Attributes the slots that one call frame accessed to variables of the code it ran."""
+
+    def __init__(self, code: bytes, preimages: Iterable[bytes]) -> None:
+        self._code, self._vyper = code, _is_vyper(code)
+        self._preimages = {int(keccak_hex(raw), 16): raw for raw in preimages}
+        self._hashes = sorted(self._preimages)
+
+    def _origin(self, slot: int) -> bytes | None:
+        """Preimage of the hash that `slot` is, or is a small offset from."""
+        at = bisect_right(self._hashes, slot) - 1
+        if at < 0 or slot - self._hashes[at] >= _MAX_OFFSET:
+            return None
+        return self._preimages[self._hashes[at]]
+
+    def _mapping_slot(self, raw: bytes) -> int | None:
+        """The slot word of a mapping hash: solc hashes `key . slot`, Vyper `slot . key`."""
+        first, last = int.from_bytes(raw[:32], "big"), int.from_bytes(raw[-32:], "big")
+        if len(raw) != 64:
+            return last  # solc does not pad `string` and `bytes` keys
+        possible = [
+            slot
+            for slot in (first, last)
+            if slot < _MAX_OFFSET or self._origin(slot) or is_constant(slot, self._code)
+        ]
+        if len(possible) == 2 and self._vyper is not None:
+            return first if self._vyper else last
+        return possible[0] if len(possible) == 1 else None
+
+    def resolve(self, slot: int) -> tuple[str, int] | None:
+        """Return the kind and slot of the variable, or None if the code does not determine it."""
+        kind = "values"
+        for _ in range(_MAX_NESTING):
+            raw = self._origin(slot)
+            if raw is None:
+                # Anything else was computed, or passed in.
+                return (kind, slot) if is_constant(slot, self._code) else None
+            is_array = len(raw) == 32
+            base = int.from_bytes(raw, "big") if is_array else self._mapping_slot(raw)
+            if base is None:
+                return None
+            kind, slot = "values" if is_array else "mappings", base
+        return None
+
+
+def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[str, set[int]]:
+    """Slots of the variables that one frame of a `TRACER` result accessed, by kind.
+
+    A slot that is also a word of the calldata is dropped: an external library is passed the slots
+    of its caller's variables, and only the caller declares those.
+    """
+    resolver = SlotResolver(code, (bytes.fromhex(raw[2:]) for raw in trace["hashed"]))
+    words = {calldata[at : at + 64] for at in range(10, len(calldata), 64)}
+    found: dict[str, set[int]] = {"mappings": set(), "values": set()}
+    for slot in {int(s, 16) for s in (*trace["read"], *trace["written"])}:
+        variable = resolver.resolve(slot)
+        if variable and f"{variable[1]:064x}" not in words:
+            found[variable[0]].add(variable[1])
+    return found
+
+
+def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[int]]:
+    """Attribute slots whose hash the compiler evaluated to the variable they belong to.
+
+    solc's optimizer turns `keccak(key . slot)` with a constant key into a constant, such as the
+    0xad3228b6.. of `m[0]` for a mapping `m` at slot 0. No execution shows that hash, but hashing
+    pairs of constants from the code reproduces it.
+    """
+    hashes = {
+        slot
+        for slots in found.values()
+        for slot in slots - _PROXY_SLOTS
+        if slot >= _MAX_OFFSET and slot & 0xFF  # ERC-7201 clears the low byte
+    }
+    if not hashes:
+        return found
+    keys = [key.to_bytes(32, "big") for key in _literals(code)]
+    slots = [key for key in keys if int.from_bytes(key, "big") < _MAX_FOLDED_SLOT]
+    resolver = SlotResolver(code, [*slots, *(key + slot for slot in slots for key in keys)])
+    folded: dict[str, set[int]] = {kind: set() for kind in found}
+    for kind, used in found.items():
+        for slot in used:
+            variable = resolver.resolve(slot) if slot in hashes else (kind, slot)
+            if variable:
+                # Unresolved slots keep the kind the execution showed.
+                folded[variable[0] if variable[1] != slot else kind].add(variable[1])
+    return folded
