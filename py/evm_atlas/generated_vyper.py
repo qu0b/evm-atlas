@@ -1,0 +1,513 @@
+"""Random Vyper programs with exact ground truth, for `generated.generate_catalog`.
+
+Vyper has no warning for a loose mutability, so the generator itself keeps every declaration tight: a
+`pure` function gets no expression that reads state, a `view` function returns something it reads
+from storage, and every other function stores, logs, calls, or creates.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import subprocess
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .split import keccak_hex
+
+Version = tuple[int, int, int]
+
+OLDEST_VYPER: Version = (0, 2, 4)
+_FIRST_LAYOUT: Version = (0, 2, 16)
+_FIRST_IMMUTABLE: Version = (0, 3, 1)
+# Before, each `@nonreentrant` function had a lock slot of its own in front of the variables, and the
+# printed layout listed only the last one per key.
+_FIRST_SHARED_LOCK: Version = (0, 3, 1)
+_FIRST_DYNARRAY: Version = (0, 3, 2)
+_FIRST_OPTIMIZE_MODE: Version = (0, 3, 10)
+_FIRST_VENOM: Version = (0, 4, 1)
+# Until then, functions had to be declared before use, internal ones could not read `msg.sender`, and
+# `pure` ones could not call others.
+_FIRST_FREE_CALLS: Version = (0, 3, 4)
+_NEWEST: Version = (9, 9, 9)
+_TIMEOUT_SECONDS = 60
+# Forks with the first and last Vyper that can target them. For Cancun, 0.3.8 and 0.3.9 emit the
+# draft opcodes 0xb3 and 0xb4 for transient storage, which no chain executes.
+_EVM_VERSIONS: dict[str, tuple[Version, Version]] = {
+    "istanbul": ((0, 2, 0), (0, 3, 10)),
+    "berlin": ((0, 2, 12), (0, 3, 10)),
+    "paris": ((0, 3, 7), _NEWEST),
+    "shanghai": ((0, 3, 8), _NEWEST),
+    "cancun": ((0, 3, 10), _NEWEST),
+    "prague": ((0, 4, 3), _NEWEST),
+}
+_TEXT = "String[20]"  # of every parameter and literal; storage strings are at least as long
+_RECORD = {"count": "uint256", "owner": "address", "open": "bool"}
+_KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "int128", _TEXT)
+_DECORATORS = {"write": "", "payable": "@payable\n", "view": "@view\n", "pure": "@pure\n"}
+
+
+def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
+    """Draw settings that `version` accepts, named as in Vyper's standard JSON input."""
+    settings: dict[str, Any] = {}
+    if rng.random() < 0.6:
+        forks = [f for f, (first, last) in _EVM_VERSIONS.items() if first <= version <= last]
+        settings["evmVersion"] = rng.choice(forks)
+    if version >= _FIRST_OPTIMIZE_MODE:
+        settings["optimize"] = rng.choice(("gas", "codesize", "none"))
+    elif version >= _FIRST_IMMUTABLE and rng.random() < 0.25:
+        settings["optimize"] = False
+    if version >= _FIRST_VENOM and rng.random() < 0.4:
+        settings["experimentalCodegen"] = True
+    return settings
+
+
+def _arguments(settings: dict[str, Any]) -> list[str]:
+    arguments = []
+    if "evmVersion" in settings:
+        arguments += ["--evm-version", settings["evmVersion"]]
+    if settings.get("optimize") is False:
+        arguments.append("--no-optimize")
+    elif "optimize" in settings:
+        arguments += ["--optimize", settings["optimize"]]
+    if settings.get("experimentalCodegen"):
+        arguments.append("--experimental-codegen")
+    return arguments
+
+
+def checksummed(address: str) -> str:
+    """Apply EIP-55, which Vyper requires of address literals."""
+    digest = keccak_hex(address[2:].encode())[2:]
+    pairs = zip(address[2:], digest, strict=False)
+    return "0x" + "".join(c.upper() if int(d, 16) > 7 else c for c, d in pairs)
+
+
+@dataclass(frozen=True)
+class Variable:
+    name: str
+    keys: tuple[str, ...]  # of nested mappings, from the outside in
+    length: int  # of the array, or 0
+    dynamic: bool
+    value: str  # a type, or "Record"
+
+    @property
+    def type(self) -> str:
+        text = self.value
+        if self.length:
+            text = f"DynArray[{text}, {self.length}]" if self.dynamic else f"{text}[{self.length}]"
+        for key in reversed(self.keys):
+            text = f"HashMap[{key}, {text}]"
+        return text
+
+    def layout_types(self) -> dict[str, Any]:
+        """Describe the type in the terms of solc's `storageLayout`; the entry is the name.
+
+        Vyper packs nothing, and keeps the elements of a `DynArray` and the bytes of a `String` right
+        behind the length instead of behind a hash.
+        """
+        if self.keys:
+            return {self.name: {"encoding": "mapping", "numberOfBytes": "32"}}
+        word = {"encoding": "inplace", "numberOfBytes": "32"}
+        members = [{"type": "word", "slot": str(n)} for n in range(len(_RECORD))]
+        record = {
+            "encoding": "inplace",
+            "numberOfBytes": str(32 * len(_RECORD)),
+            "members": members,
+        }
+        element, slots = ("Record", len(_RECORD)) if self.value == "Record" else ("word", 1)
+        types = {"word": word, "Record": record}
+        if self.value.startswith("String"):
+            element, slots = "word", 1 + (int(self.value[7:-1]) + 31) // 32
+        elif self.dynamic:
+            element, slots = "word", 1 + self.length * slots
+        elif self.length:
+            slots *= self.length
+        else:
+            return {**types, self.name: types[element]}
+        array = {"encoding": "inplace", "numberOfBytes": str(32 * slots), "base": element}
+        return {**types, self.name: array}
+
+
+class Generator:
+    """Builds one random contract. Expressions only use names in `scope`, a list of (type, name)."""
+
+    def __init__(self, rng: random.Random, version: Version) -> None:
+        self.rng, self.version = rng, version
+        self.value_types = ["uint256", "uint256", "address", "address", "bool", "bytes32", "int128"]
+        if version >= (0, 3, 10):
+            self.value_types += ["uint8", "uint64", "uint128", "int256", "bytes4"]
+        self.scope: list[tuple[str, str]] = []
+        # Parameters with one use each, so that the check using them can go either way.
+        self.free: list[str] = []
+        self.level = "write"
+        self.is_split = False
+        self.functions: list[str] = []
+        self.variables = [self._variable(f"var{n}") for n in range(rng.randint(3, 12))]
+        self.plain = [v for v in self.variables if not v.keys and not v.length]
+        self.events = [
+            (f"Event{n}_{rng.getrandbits(32):x}", self._types()) for n in range(rng.randint(1, 5))
+        ]
+        self.immutables = [
+            (rng.choice(("address", "uint256")), f"IMMUTABLE{n}")
+            for n in range(rng.randint(0, 3) * (version >= _FIRST_IMMUTABLE))
+        ]
+        self.constants = [("bytes32", f"CONSTANT{n}") for n in range(rng.randint(0, 2))]
+        self.helpers = [f"_helper{n}" for n in range(rng.randint(0, 2))]
+
+    def _types(self) -> list[str]:
+        return [self.rng.choice((*self.value_types, _TEXT)) for _ in range(self.rng.randint(0, 4))]
+
+    def _variable(self, name: str) -> Variable:
+        rng = self.rng
+        keys = tuple(rng.choice(_KEY_TYPES) for _ in range(rng.choice((0, 0, 0, 1, 1, 2))))
+        text = f"String[{rng.choice((20, 40, 100))}]"
+        length = rng.choice((0, 0, 0, rng.randint(2, 5), rng.randint(2, 5), 10**9))
+        # An array of strings needs a recent Vyper, so strings stand alone.
+        value = rng.choice((*self.value_types, "Record", *([] if length else [text])))
+        dynamic = length > 0 and self.version >= _FIRST_DYNARRAY and rng.random() < 0.5
+        return Variable(name, keys, min(length, 50) if dynamic else length, dynamic, value)
+
+    # Expressions
+
+    def literal(self, kind: str) -> str:
+        rng = self.rng
+        if kind == "bool":
+            return rng.choice(("True", "False"))
+        if kind == _TEXT:
+            return f'"text {rng.getrandbits(32)}"'
+        if kind == "address":
+            return checksummed(f"0x{rng.getrandbits(152):040x}")
+        if kind.startswith("bytes"):
+            size = int(kind[5:])
+            return f"0x{rng.getrandbits(rng.choice((8, 8 * size))):0{2 * size}x}"
+        bits = int(kind.split("int")[1]) - 1
+        return str(rng.getrandbits(rng.choice((4, bits))))
+
+    def convert(self, expression: str, source: str, target: str) -> str | None:
+        """Convert between value types, or return None if not every Vyper can."""
+        if source == target:
+            return expression
+        if source != "uint256":
+            if source == "address":
+                expression = f"convert({expression}, bytes32)"
+            elif source not in ("bool", "bytes32", "uint8", "uint64", "uint128"):
+                return None
+            expression = f"convert({expression}, uint256)"
+        if target in ("address", "bytes4", _TEXT):
+            return None
+        if target == "bool":
+            return f"({expression} > 7)"
+        if "int" in target and target != "uint256":
+            return f"convert({expression} % 100, {target})"
+        return expression if target == "uint256" else f"convert({expression}, {target})"
+
+    def _pick(self, choices: list[tuple[str, str]], wanted: str) -> str | None:
+        converted = [self.convert(name, kind, wanted) for kind, name in choices]
+        usable = [text for text in converted if text is not None]
+        return self.rng.choice(usable) if usable else None
+
+    def place(self, variable: Variable, *, whole_array: bool = False) -> str:
+        """Name one random element of `variable`, or one whole array."""
+        text = f"self.{variable.name}"
+        for key in variable.keys:
+            text += f"[{self.unknown(key)}]"
+        if variable.length and not whole_array:
+            text += f"[{self.unknown('uint256')} % {variable.length}]"
+        return text
+
+    def _loaded(self, variable: Variable) -> tuple[str, str]:
+        text, kind = self.place(variable), variable.value
+        if kind == "Record":
+            member = self.rng.choice(tuple(_RECORD))
+            return _RECORD[member], f"{text}.{member}"
+        return ("uint256", f"len({text})") if kind.startswith("String") else (kind, text)
+
+    def read(self, variable: Variable) -> tuple[str, str]:
+        """Return the type and text of an expression that reads `variable`, with all its members."""
+        if variable.value == "Record":
+            place = self.place(variable)
+            members = [
+                self.convert(f"{place}.{name}", kind, "uint256") for name, kind in _RECORD.items()
+            ]
+            return "uint256", f"max(max({members[0]}, {members[1]}), {members[2]})"
+        kind, text = self._loaded(variable)
+        number = self.convert(text, kind, "uint256")
+        return (kind, text) if number is None else ("uint256", number)
+
+    def unknown(self, wanted: str) -> str:
+        """Return a mapping key or index that Vyper cannot fold together with the slot."""
+        arguments = [(k, n) for k, n in self.scope if n.startswith("argument")]
+        if arguments and self.rng.random() < 0.7:
+            text = self._pick(arguments, wanted)
+            if text is not None:
+                return text
+        return self.literal(wanted) if wanted == _TEXT else self.environment(wanted)
+
+    def environment(self, wanted: str) -> str:
+        """Read something a `pure` function may not."""
+        choices = [("uint256", "block.timestamp"), *self.immutables]
+        if not self.is_split or self.version >= _FIRST_FREE_CALLS:
+            choices.append(("address", "msg.sender"))
+        if self.level == "payable" and not self.is_split:
+            choices += [("uint256", "msg.value")] * 2
+        if self.plain and self.rng.random() < 0.5:
+            text = self._pick([self._loaded(self.rng.choice(self.plain))], wanted)
+            if text is not None:
+                return text
+        text = self._pick(choices, wanted)
+        return self.literal(wanted) if text is None else text
+
+    def expression(self, wanted: str, depth: int = 0) -> str:
+        rng, roll = self.rng, self.rng.random()
+        if roll < 0.5:
+            known = self._pick(self.scope, wanted)
+            if known is not None:
+                return known
+        if wanted == _TEXT:
+            return self.literal(wanted)
+        if roll < 0.65 and depth < 2 and self.level != "pure":
+            return self.environment(wanted)
+        if roll < 0.9 and depth < 2 and wanted not in ("address", "bytes4"):
+            left, right = (self.expression("uint256", depth + 1) for _ in range(2))
+            if self._may_call_helpers() and rng.random() < 0.3:
+                text = f"self.{rng.choice(self.helpers)}({left}, {right})"
+            else:  # none of these overflows
+                text = rng.choice(("({} % 1000 + {} % 77)", "max({}, {})", "min({}, {})"))
+                text = text.format(left, right)
+            return self.convert(text, "uint256", wanted) or self.literal(wanted)
+        if self.constants and roll > 0.95:
+            return self._pick(self.constants, wanted) or self.literal(wanted)
+        return self.literal(wanted)
+
+    def _may_call_helpers(self) -> bool:
+        allowed = self.level != "pure" or self.version >= _FIRST_FREE_CALLS
+        return bool(self.helpers) and allowed
+
+    def condition(self) -> str:
+        """Return a condition that can be true and can be false, whatever happened before."""
+        name = f"free{len(self.free)}"
+        self.free.append(name)
+        if self.rng.random() < 0.5:
+            return f"{name} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
+        return f"{name} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
+
+    # Statements, as lists of lines
+
+    def check(self) -> list[str]:
+        reason = self.literal(_TEXT)
+        if self.rng.random() < 0.5:
+            return [f"assert {self.condition()}, {reason}"]
+        return [f"if {self.condition()}:", f"    raise {reason}"]
+
+    def record(self) -> str:
+        members = [(name, self.expression(kind, 1)) for name, kind in _RECORD.items()]
+        if self.version >= (0, 4, 0):
+            return f"Record({', '.join(f'{name}={value}' for name, value in members)})"
+        return f"Record({{{', '.join(f'{name}: {value}' for name, value in members)}}})"
+
+    def write(self, variable: Variable) -> list[str]:
+        kind = _TEXT if variable.value.startswith("String") else variable.value
+        value = self.record() if kind == "Record" else self.expression(kind, 1)
+        if variable.dynamic and self.rng.random() < 0.5:
+            return [f"{self.place(variable, whole_array=True)}.append({value})"]
+        place = self.place(variable)
+        return [f"{place} = {value if value != place else self.literal(kind)}"]
+
+    def log(self, event: tuple[str, list[str]]) -> list[str]:
+        values = [self.expression(kind, 1) for kind in event[1]]
+        if self.version >= (0, 4, 1):
+            values = [f"field{n}={value}" for n, value in enumerate(values)]
+        return [f"log {event[0]}({', '.join(values)})"]
+
+    def interact(self) -> list[str]:
+        """Affect another account, which also puts a selector in memory without reverting."""
+        roll, target = self.rng.random(), self.expression("address", 1)
+        if roll < 0.2:
+            return [f"send({target}, {self.expression('uint256', 1)})"]
+        if roll < 0.4:
+            create = "minimal_proxy" if self.version >= (0, 3, 4) else "forwarder"
+            self.scope.append(("address", f"local{len(self.scope)}"))
+            return [f"{self.scope[-1][1]}: address = create_{create}_to({target})"]
+        call = "extcall " if self.version >= (0, 4, 0) else ""
+        return [f"{call}Callee({target}).notify({self.expression('uint256', 1)})"]
+
+    def local(self) -> list[str]:
+        kind = self.rng.choice(self.value_types)
+        value = self.expression(kind)
+        self.scope.append((kind, f"local{len(self.scope)}"))
+        return [f"{self.scope[-1][1]}: {kind} = {value}"]
+
+    def _loop(self, body: list[str]) -> list[str]:
+        kind = ": uint256" if self.version >= (0, 4, 0) else ""
+        return [f"for i{kind} in range({self.rng.randint(2, 9)}):", *("    " + b for b in body)]
+
+    def function(
+        self,
+        level: str,
+        statement: Callable[[], list[str]] | None,
+        result: Callable[[], tuple[str, str]] | None = None,
+    ) -> None:
+        """Add an external function that runs `statement`, or returns the typed `result`."""
+        rng = self.rng
+        may_split = level != "pure" or self.version >= _FIRST_FREE_CALLS
+        self.level, self.is_split = level, may_split and rng.random() < 0.25
+        self.scope = [(kind, f"argument{n}") for n, kind in enumerate(self._types())]
+        self.free = []
+        parameters = list(self.scope)
+        lines = [line for _ in range(rng.choice((0, 0, 1, 2, 8))) for line in self.local()]
+        for _ in range(rng.choice((0, 0, 1, 2))):
+            lines += self.check()
+        returns = ""
+        if result:
+            kind, text = result()
+            returns = f" -> {kind}"
+            lines.append(f"return {text}")
+        elif statement:
+            body = statement()
+            lines += self._loop(body) if rng.random() < 0.2 else body
+        # A default would decide the check that uses a free parameter, so those come first.
+        optional = rng.randint(0, len(parameters)) if rng.random() < 0.4 else 0
+        parameters = [("uint256", name) for name in self.free] + parameters
+        name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
+        declared = [f"{name}: {kind}" for kind, name in parameters]
+        # Vyper gives a function one selector for each number of optional arguments.
+        external = [
+            text + (f" = {self.literal(kind)}" if len(declared) - n <= optional else "")
+            for n, (text, (kind, _)) in enumerate(zip(declared, parameters, strict=True))
+        ]
+        decorators = "@external\n" + _DECORATORS[level]
+        if level in ("write", "payable") and rng.random() < 0.2:
+            key = "" if self.version >= (0, 4, 0) else f'("{rng.choice(("lock", "other"))}")'
+            decorators += f"@nonreentrant{key}\n"
+        if self.is_split:
+            inner = _DECORATORS[level].replace("@payable\n", "")
+            self.functions.append(
+                f"@internal\n{inner}def _{name}({', '.join(declared)}){returns}:\n"
+                + "\n".join("    " + line for line in lines)
+            )
+            call = f"self._{name}({', '.join(name for _, name in parameters)})"
+            lines = [f"return {call}" if result else call]
+        self.functions.append(
+            f"{decorators}def {name}({', '.join(external)}){returns}:\n"
+            + "\n".join("    " + line for line in lines)
+        )
+
+    # Contract
+
+    def source(self) -> str:
+        """Return Vyper source in which every declared item is used by some function."""
+        rng, modern = self.rng, self.version >= (0, 4, 0)
+        declarations = ["interface Callee:\n    def notify(x: uint256): nonpayable"]
+        for name, types in self.events:
+            candidates = [n for n, kind in enumerate(types) if kind != _TEXT]
+            indexed = set(rng.sample(candidates, min(len(candidates), rng.randint(0, 3))))
+            fields = [
+                f"    field{n}: " + (f"indexed({kind})" if n in indexed else kind)
+                for n, kind in enumerate(types)
+            ]
+            declarations.append("\n".join([f"event {name}:", *(fields or ["    pass"])]))
+            self.function("write", lambda e=(name, types): self.log(e))
+        fields = [f"    {name}: {kind}" for name, kind in _RECORD.items()]
+        declarations.append("\n".join(["struct Record:", *fields]))
+        for kind, name in self.constants:
+            declarations.append(f"{name}: constant({kind}) = {self.literal(kind)}")
+        for kind, name in self.immutables:
+            declarations.append(f"{name}: immutable({kind})")
+        for variable in self.variables:
+            public = rng.random() < 0.3
+            kind = f"public({variable.type})" if public else variable.type
+            declarations.append(f"{variable.name}: {kind}")
+            if rng.random() < 0.7:
+                level = "payable" if rng.random() < 0.2 else "write"
+                self.function(level, lambda v=variable: self.write(v))
+            elif not public:
+                self.function("view", None, lambda v=variable: self.read(v))
+        for _ in range(rng.randint(0, 2)):
+            self.function("write", self.interact)
+        for _ in range(rng.randint(0, 2)):
+            self.function("pure", None, lambda: ("uint256", self.expression("uint256")))
+        helpers = [
+            f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"
+            f"    c: uint256 = max(a, b)\n    return c % {rng.randint(2, 999)} + b % 1000"
+            for name in self.helpers
+        ]
+        rng.shuffle(self.functions)
+        if self.version < _FIRST_FREE_CALLS:
+            self.functions.sort(key=lambda text: not text.startswith("@internal"))
+        self.functions = helpers + self.functions
+        if self.immutables:
+            values = [f"    {name} = {self.literal(kind)}" for kind, name in self.immutables]
+            decorator = "@deploy" if modern else "@external"
+            self.functions.append("\n".join([decorator, "def __init__():", *values]))
+        if rng.random() < 0.3:
+            self.functions.append("@external\n@payable\ndef __default__():\n    pass")
+        return "\n\n".join([*declarations, *self.functions]) + "\n"
+
+
+def storage_layout(
+    variables: list[Variable], printed: dict[str, Any], version: Version, settings: dict[str, Any]
+) -> dict[str, Any]:
+    """Translate the layout that Vyper prints into the format of solc's `storageLayout`."""
+    slots = printed.get("storage_layout", printed)  # nested from 0.3.4 on
+    types: dict[str, Any] = {"word": {"encoding": "inplace", "numberOfBytes": "32"}}
+    storage = []
+    for variable in variables:
+        types.update(variable.layout_types())
+        slot = str(slots[variable.name]["slot"])
+        storage.append({"label": variable.name, "type": variable.name, "slot": slot})
+    locks = {entry["slot"] for name, entry in slots.items() if "nonreentrant" in name}
+    if locks and version < _FIRST_SHARED_LOCK:
+        locks = set(range(min(int(entry["slot"]) for entry in storage)))
+    if version < (0, 4, 0) and settings.get("evmVersion") == "cancun":
+        locks = set()  # transient, although 0.3.10 lists them as storage
+    for slot in sorted(locks):
+        storage.append({"label": "lock", "type": "word", "slot": str(slot)})
+    return {"storage": storage, "types": types}
+
+
+def _deploy(runtime: str, immutables: list[tuple[str, str]]) -> bytes:
+    """Return runtime code as a constructor would leave it: immutables follow the code.
+
+    Their values are arbitrary, since the runtime code does not contain the ones from the source.
+    """
+    code = bytes.fromhex(runtime.removeprefix("0x"))
+    for _, name in immutables:
+        code += bytes.fromhex(keccak_hex(name.encode())[2:42]).rjust(32, b"\0")
+    return code
+
+
+def generate_vyper(
+    path: str, version: Version, rng: random.Random
+) -> tuple[dict[str, Any], str, bytes, list[dict[str, Any]], Any] | str:
+    """Generate and compile one contract; return why Vyper rejected it otherwise.
+
+    The result is the settings, source, deployed code, ABI, and storage layout.
+    """
+    settings = random_settings(rng, version)
+    generator = Generator(rng, version)
+    source = generator.source()
+    outputs = "abi,bytecode_runtime" + ",layout" * (version >= _FIRST_LAYOUT)
+    with tempfile.TemporaryDirectory(prefix="evm-atlas-vyper-") as directory:
+        file = Path(directory) / "generated.vy"
+        file.write_text(source)
+        try:
+            result = subprocess.run(
+                [path, "-f", outputs, *_arguments(settings), str(file)],
+                capture_output=True,
+                text=True,
+                timeout=_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return "vyper timed out"
+    if result.returncode:
+        reasons = [line for line in result.stderr.splitlines() if "vyper.exceptions." in line]
+        return reasons[-1].split("vyper.exceptions.")[1] if reasons else "vyper crashed"
+    lines = [line for line in result.stdout.splitlines() if line.startswith(("[", "{", "0x"))]
+    abi, runtime = json.loads(lines[0]), lines[1]
+    layout = None
+    if version >= _FIRST_LAYOUT:
+        layout = storage_layout(generator.variables, json.loads(lines[2]), version, settings)
+    return settings, source, _deploy(runtime, generator.immutables), abi, layout

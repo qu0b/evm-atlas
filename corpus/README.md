@@ -34,11 +34,11 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
   always an error from solc 0.5 on.
-- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on), separately
-  for mappings and for all other variables. A slot of the wrong kind is wrong. Layouts omit slots that
-  inline assembly picks: undeclared hashes, such as EIP-1967 slots, are therefore counted as
-  `unlisted_slots` and not judged, while an undeclared small slot counts as wrong although it can be
-  real. Check it in the bytecode before calling it an engine error.
+- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on; generated Vyper
+  contracts have one too), separately for mappings and for all other variables. A slot of the wrong
+  kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
+  slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
+  as wrong although it can be real. Check it in the bytecode before calling it an engine error.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
   that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
@@ -115,16 +115,19 @@ diagnose on dev.
 
 ```bash
 uv run evm-atlas-py generate-catalog --db "$GENERATED" --seed 1 --solc /path/to/solc-0.5.17 /path/to/solc-0.8.28
+uv run evm-atlas-py generate-catalog --db "$GENERATED_VYPER" --seed 1 --vyper /path/to/vyper-0.2.8 /path/to/vyper-0.4.3
 uv run evm-atlas-py eval --fresh --db "$GENERATED"
 ```
 
-`generate-catalog` writes random Solidity and compiles it with random settings: optimizer off or at
-extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on. Real contracts rarely use
-most of these. The ground truth is exact: every declared event, error, and variable is used, and
+`generate-catalog` writes random Solidity and Vyper and compiles it with random settings: optimizer off
+or at extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on, and every optimizer
+mode and Venom for any Vyper from 0.2.4 on. Real contracts rarely use most of these. The ground truth is exact: every declared event, error, and variable is used, and
 every mutability is as strict as possible. A miss, an extra event, or a wrong mutability is therefore
 an engine error, not a limit of the ABI, and 1.0 is reachable. It needs no network and takes
-about half a minute for 400 contracts.
+about half a minute for 400 Solidity contracts. Vyper starts slowly: allow 2 CPU seconds per contract.
 
+- Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
+  is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.

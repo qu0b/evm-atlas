@@ -1,9 +1,10 @@
-"""Catalogs of randomly generated Solidity, compiled with randomly chosen settings.
+"""Catalogs of randomly generated Solidity and Vyper, compiled with randomly chosen settings.
 
 Real contracts cluster on a few compiler settings, so a sample of them says little about the rest.
 Generated ones cover the settings evenly, never run out, and carry no license. Ground truth is
-solc's own ABI and storage layout. It is tighter than for real contracts: every declared variable,
-event, and error is used, and solc confirms that no function could declare a stricter mutability.
+the compiler's own ABI and storage layout. It is tighter than for real contracts: every declared
+variable, event, and error is used, and no function could declare a stricter mutability, which solc
+confirms. `generated_vyper` has the Vyper programs, this module the Solidity ones and the catalog.
 That only holds while every statement can be reached and has an effect, because the optimizer deletes
 the others and the ground truth still lists what they use. Keep this in mind when adding statements.
 """
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .generated_vyper import OLDEST_VYPER, generate_vyper
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import keccak_hex, mark_split
 
@@ -52,8 +54,9 @@ _MODIFIERS = {"write": "", "payable": " payable", "view": " view", "pure": " pur
 @dataclass(frozen=True)
 class Compiler:
     path: str
-    # As solc reports it, such as `0.8.28+commit.7893614a`.
+    # As the compiler reports it, such as `0.8.28+commit.7893614a`.
     full_version: str
+    name: str = "solc"  # or "vyper"
 
     @property
     def version(self) -> Version:
@@ -63,12 +66,14 @@ class Compiler:
 
 def load_compiler(path: str) -> Compiler:
     result = subprocess.run([path, "--version"], capture_output=True, text=True, check=True)
-    match = re.search(r"Version: (\d+\.\d+\.\d+\S*)", result.stdout)
+    # Vyper prints nothing but the version.
+    match = re.search(r"(Version: |\A)(\d+\.\d+\.\d+\S*)", result.stdout)
     if match is None:
-        raise ValueError(f"{path} does not report a solc version")
-    compiler = Compiler(path, match.group(1))
-    if compiler.version < OLDEST_SOLC:
-        raise ValueError(f"{path} is older than {'.'.join(map(str, OLDEST_SOLC))}")
+        raise ValueError(f"{path} does not report a solc or Vyper version")
+    compiler = Compiler(path, match.group(2), "solc" if match.group(1) else "vyper")
+    oldest = OLDEST_SOLC if compiler.name == "solc" else OLDEST_VYPER
+    if compiler.version < oldest:
+        raise ValueError(f"{path} is older than {'.'.join(map(str, oldest))}")
     return compiler
 
 
@@ -406,7 +411,10 @@ def _deploy(contract: dict[str, Any]) -> bytes:
 
 
 def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str:
-    """Generate and compile one contract; return why solc rejected it otherwise."""
+    """Generate and compile one contract; return why the compiler rejected it otherwise."""
+    if compiler.name == "vyper":
+        outcome = generate_vyper(compiler.path, compiler.version, rng)
+        return outcome if isinstance(outcome, str) else Generated(compiler, *outcome)
     settings = random_settings(rng, compiler.version)
     source = _Generator(rng, compiler.version).source()
     outputs = ["abi", "evm.deployedBytecode"]
@@ -450,7 +458,7 @@ def generate_catalog(
 ) -> dict[str, Any]:
     """Add `count` contracts to a dev catalog, spread evenly over `compilers`.
 
-    The same seed and compilers give the same contracts. A program solc rejects is replaced.
+    The same seed and compilers give the same contracts. A program its compiler rejects is replaced.
     """
     cli_bin = find_rust_cli()
     mark_split(db_path, "dev")
@@ -473,7 +481,7 @@ def generate_catalog(
         ground_truth[address] = {
             "source_provider": "generated",
             "contract_name": f"Generated{index}",
-            "compiler": "solc",
+            "compiler": contract.compiler.name,
             "compiler_version": contract.compiler.full_version,
             "abi_json": json.dumps(contract.abi),
             "sources_json": json.dumps(

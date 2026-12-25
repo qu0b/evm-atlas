@@ -157,11 +157,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_generate = sub.add_parser(
         "generate-catalog",
-        help="Fill a dev catalog with random Solidity compiled with random settings",
+        help="Fill a dev catalog with random Solidity and Vyper compiled with random settings",
     )
     p_generate.add_argument("--db", type=Path, required=True)
     p_generate.add_argument(
-        "--solc", nargs="+", action="extend", required=True, help="solc binaries to spread over"
+        *("--solc", "--vyper"),
+        dest="compilers",
+        nargs="+",
+        action="extend",
+        required=True,
+        help="Compiler binaries to spread over",
     )
     p_generate.add_argument("--count", type=int, default=300)
     p_generate.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
@@ -410,7 +415,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "generate-catalog":
-        compilers = [load_compiler(path) for path in args.solc]
+        compilers = [load_compiler(path) for path in args.compilers]
         stats = generate_catalog(args.db, compilers, args.count, seed=args.seed, jobs=args.jobs)
         print(json.dumps(stats, indent=2))
         return 0
