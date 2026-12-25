@@ -103,7 +103,7 @@ fn explore_function(
     let mut frontier = Frontier::new(
         max_states,
         precise_visits,
-        &cfg.valid_jumpdests,
+        program.return_pcs(&cfg.valid_jumpdests),
         BTreeSet::new(),
     );
     frontier.push(entry_pc, entry_pc, AbsState::new());
@@ -341,7 +341,7 @@ fn explore(
     let mut frontier = Frontier::new(
         max_states,
         PRECISE_VISITS_PER_KEY,
-        &cfg.valid_jumpdests,
+        program.return_pcs(&cfg.valid_jumpdests),
         topics,
     );
     let mut effort = Effort::default();

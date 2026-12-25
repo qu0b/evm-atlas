@@ -18,6 +18,8 @@ const MAX_CONST_MEM_ENTRIES: usize = 128;
 const MAX_CONST_MEM_OFFSET: u16 = 0x4000;
 /// Bytes of the longest string whose hash is computed.
 const MAX_CONST_STRING: u64 = 0x80;
+/// Known stack items per state.
+pub(super) const MAX_STACK: usize = 128;
 
 /// Abstract value tracked on the operand stack and constant-offset static memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -703,8 +705,6 @@ fn join_stack(
 pub(super) struct Frontier {
     pub(super) values: Values,
     precise_visits: usize,
-    /// States that hold different ones of these words are never joined.
-    literals: BTreeSet<Word>,
     precise: VecDeque<(usize, AbsState)>,
     widened: BTreeSet<Box<ContextKey>>,
     seen: HashMap<Box<ContextKey>, Seen>,
@@ -738,17 +738,17 @@ struct Seen {
 
 impl Frontier {
     /// For an exploration of up to `max_states`. Fine contexts get a third of them, so that a contract
-    /// that has many still gets most of its code explored.
+    /// that has many still gets most of its code explored. States that hold different ones of the
+    /// `literals` are never joined.
     pub(super) fn new(
         max_states: usize,
         precise_visits: usize,
-        jumpdests: &BTreeSet<usize>,
+        return_pcs: Rc<[u64]>,
         literals: BTreeSet<Word>,
     ) -> Self {
         Self {
-            values: Values::new(jumpdests),
+            values: Values::new(return_pcs, literals),
             precise_visits,
-            literals,
             precise: VecDeque::new(),
             widened: BTreeSet::new(),
             seen: HashMap::new(),
@@ -806,15 +806,11 @@ impl Frontier {
         key.extend(mem_returns.map(|(slot, pc)| entry(u64::from(slot), pc)));
         key.push(0);
 
-        if self.literals.is_empty() {
+        if !values.has_literals() {
             return;
         }
-        let words = state
-            .stack
-            .iter()
-            .rev()
-            .filter_map(|&v| values.long_word(v));
-        let literals = words.filter(|w| self.literals.contains(w));
+        let stack = state.stack.iter().rev();
+        let literals = stack.filter_map(|&v| values.literal(v));
         for word in literals.take(MAX_KEY_LITERALS) {
             let (parts, _) = word.as_chunks::<8>();
             key.extend(parts.iter().map(|part| u64::from_be_bytes(*part)));

@@ -7,10 +7,14 @@
 use super::domain::AbsVal;
 use super::word::Word;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// Different values one exploration may tell apart. Hostile code can compute a new one with every
 /// instruction, and compiled contracts stay below a thousand.
 const MAX_VALUES: usize = 1 << 17;
+
+/// Results of joins that are kept. Two states often differ in the same way in many words.
+const RECENT_JOINS: usize = 256;
 
 /// Marks a `ValueId` that is itself the constant.
 const INLINE: u32 = 1 << 31;
@@ -46,23 +50,39 @@ pub(super) struct Values {
     ids: HashMap<AbsVal, ValueId>,
     limit: usize,
     /// One bit per code address: whether a value with this number can act as a return address.
-    return_pcs: Vec<u64>,
+    return_pcs: Rc<[u64]>,
+    /// Constants of at least 2^248 that tell contexts apart, and by `ValueId` whether it is one of them.
+    literals: BTreeSet<Word>,
+    is_literal: Vec<bool>,
+    recent_joins: Vec<Option<Join>>,
+}
+
+/// The operands of `Values::join`, and its result.
+type Join = ((ValueId, ValueId, bool), ValueId);
+
+/// One bit per code address: whether a value with this number can act as a return address.
+pub(super) fn return_pcs(jumpdests: &BTreeSet<usize>) -> Rc<[u64]> {
+    let words = jumpdests.last().map_or(0, |last| last / 64 + 1);
+    let mut return_pcs = vec![0; words];
+    for &pc in jumpdests {
+        // These are overwhelmingly memory offsets and lengths.
+        if pc > 0x04 && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80) {
+            return_pcs[pc / 64] |= 1 << (pc % 64);
+        }
+    }
+    return_pcs.into()
 }
 
 impl Values {
-    pub(super) fn new(jumpdests: &BTreeSet<usize>) -> Self {
-        Self::with_limit(jumpdests, MAX_VALUES)
+    pub(super) fn new(return_pcs: Rc<[u64]>, literals: BTreeSet<Word>) -> Self {
+        Self::with_limit(return_pcs, literals, MAX_VALUES)
     }
 
-    pub(super) fn with_limit(jumpdests: &BTreeSet<usize>, limit: usize) -> Self {
-        let words = jumpdests.last().map_or(0, |last| last / 64 + 1);
-        let mut return_pcs = vec![0; words];
-        for &pc in jumpdests {
-            // These are overwhelmingly memory offsets and lengths.
-            if pc > 0x04 && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80) {
-                return_pcs[pc / 64] |= 1 << (pc % 64);
-            }
-        }
+    pub(super) fn with_limit(
+        return_pcs: Rc<[u64]>,
+        literals: BTreeSet<Word>,
+        limit: usize,
+    ) -> Self {
         Self {
             // In the order of the `ValueId` constants.
             stored: vec![
@@ -74,6 +94,9 @@ impl Values {
             ids: HashMap::new(),
             limit,
             return_pcs,
+            literals,
+            is_literal: vec![false; 4],
+            recent_joins: vec![None; RECENT_JOINS],
         }
     }
 
@@ -100,6 +123,9 @@ impl Values {
             return ValueId::VARYING;
         };
         self.stored.push(value);
+        let word = value.as_word32();
+        let is_literal = word.is_some_and(|w| w[0] != 0 && self.literals.contains(&w));
+        self.is_literal.push(is_literal);
         self.ids.insert(value, ValueId(next));
         ValueId(next)
     }
@@ -115,12 +141,14 @@ impl Values {
         self.get(id).as_word32()
     }
 
-    /// A constant that is at least 2^248, which no address or number in ordinary code is.
-    pub(super) fn long_word(&self, id: ValueId) -> Option<Word> {
-        if id.as_inline().is_some() {
-            return None;
-        }
-        self.word(id).filter(|w| w[0] != 0)
+    pub(super) fn has_literals(&self) -> bool {
+        !self.literals.is_empty()
+    }
+
+    /// The constant, if it is one of those that tell contexts apart.
+    pub(super) fn literal(&self, id: ValueId) -> Option<Word> {
+        let is_literal = id.as_inline().is_none() && self.is_literal[id.0 as usize];
+        is_literal.then(|| self.word(id))?
     }
 
     /// The value as a `JUMPDEST` that can act as a return address.
@@ -139,8 +167,17 @@ impl Values {
         if a == b {
             return a;
         }
+        let at = (a.0 ^ b.0.rotate_left(5)) as usize % RECENT_JOINS;
+        let operands = (a, b, range);
+        if let Some((known, joined)) = self.recent_joins[at]
+            && known == operands
+        {
+            return joined;
+        }
         let joined = self.get(a).join(self.get(b), range);
-        self.id(joined)
+        let joined = self.id(joined);
+        self.recent_joins[at] = Some((operands, joined));
+        joined
     }
 }
 
@@ -154,7 +191,7 @@ mod tests {
 
     #[test]
     fn equal_values_have_equal_numbers_and_read_back() {
-        let mut values = Values::new(&BTreeSet::new());
+        let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
         let numbers = [0, 1, 0x80, 0x7fff_ffff, 0x8000_0000, u64::MAX];
         let mut all: Vec<AbsVal> = numbers.map(AbsVal::from_u64).to_vec();
         all.extend(numbers.map(|n| AbsVal::DeployConst(AbsVal::from_u64(n).as_word32().unwrap())));
@@ -173,7 +210,7 @@ mod tests {
 
     #[test]
     fn a_full_table_claims_nothing_about_new_values() {
-        let mut values = Values::with_limit(&BTreeSet::new(), 5);
+        let mut values = Values::with_limit(return_pcs(&BTreeSet::new()), BTreeSet::new(), 5);
         let known = values.id(AbsVal::Const(word(1)));
         assert_eq!(values.id(AbsVal::Const(word(2))), ValueId::VARYING);
         assert_eq!(values.id(AbsVal::Const(word(1))), known);
@@ -186,7 +223,7 @@ mod tests {
     #[test]
     fn return_addresses_are_jumpdests_that_are_no_memory_offsets() {
         let jumpdests = BTreeSet::from([0x03, 0x40, 0x41, 0x1234]);
-        let mut values = Values::new(&jumpdests);
+        let mut values = Values::new(return_pcs(&jumpdests), BTreeSet::new());
         let is_return = |values: &mut Values, v: AbsVal| {
             let id = values.id(v);
             values.return_pc(id).is_some()

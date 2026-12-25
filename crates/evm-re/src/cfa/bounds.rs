@@ -4,9 +4,10 @@
 //! The check consumes a copy, so what it proves has to be carried over to the other copies.
 //! Legacy solc also tests the result of a `try` twice, with the copies one `DUP1` apart.
 
-use super::domain::{AbsState, AbsVal};
+use super::domain::{AbsState, AbsVal, MAX_STACK};
 use super::values::Values;
 use crate::disasm::Instruction;
+use std::collections::HashMap;
 
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
@@ -94,16 +95,21 @@ impl Names {
 /// depends on the instructions, so all states share it.
 #[derive(Debug, Default)]
 pub(super) struct BlockTest {
-    /// The condition, then the operand of the `ISZERO` that computed it, and so on.
+    /// The condition, then the operand of the `ISZERO` that computed it, and so on. Those without a copy
+    /// are left out.
     conditions: Vec<Condition>,
     /// The innermost condition, if it is an `LT` or `GT`.
     comparison: Option<Compared>,
+    /// Whether an odd number of `ISZERO` lies between that condition and the first one.
+    is_negated: bool,
 }
 
 #[derive(Debug)]
 struct Condition {
     /// Depths of its copies.
     copies: Vec<usize>,
+    /// Whether an odd number of `ISZERO` lies between it and the first one.
+    is_negated: bool,
     /// Whether it is 1 if it is not zero.
     is_flag: bool,
 }
@@ -130,20 +136,26 @@ impl BlockTest {
         let mut condition = jump.map_or(usize::MAX, |(_, [_, condition])| *condition);
 
         let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
-        let copies = |of: usize| {
-            let stack = names.stack.iter().rev().enumerate();
-            let copies = stack.filter(|(_, name)| **name == of);
-            copies.map(|(depth, _)| depth).collect::<Vec<_>>()
-        };
+        // A block can hold thousands of items and as many `ISZERO`, so do not search the stack for each.
+        let mut depths: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (depth, name) in names.stack.iter().rev().take(MAX_STACK).enumerate() {
+            depths.entry(*name).or_default().push(depth);
+        }
+        let copies = |of: usize| depths.get(&of).cloned().unwrap_or_default();
         let mut test = Self::default();
         loop {
-            test.conditions.push(Condition {
-                copies: copies(condition),
-                is_flag: matches!(opcode(condition), Some(LT..=EQ | ISZERO)),
-            });
+            let copies = copies(condition);
+            if !copies.is_empty() {
+                test.conditions.push(Condition {
+                    copies,
+                    is_negated: test.is_negated,
+                    is_flag: matches!(opcode(condition), Some(LT..=EQ | ISZERO)),
+                });
+            }
             if opcode(condition) != Some(ISZERO) {
                 break;
             }
+            test.is_negated = !test.is_negated;
             condition = operands[condition][0];
         }
         if let Some(op @ (LT | GT)) = opcode(condition) {
@@ -177,11 +189,8 @@ pub(super) fn assume(
             state.stack[at] = values.id(value);
         }
     };
-    let mut holds = taken;
-    for (i, condition) in test.conditions.iter().enumerate() {
-        if i > 0 {
-            holds = !holds;
-        }
+    for condition in &test.conditions {
+        let holds = taken != condition.is_negated;
         // What is not zero is only known if it is a flag.
         if !holds || condition.is_flag {
             let known = AbsVal::from_u64(u64::from(holds));
@@ -190,6 +199,7 @@ pub(super) fn assume(
             });
         }
     }
+    let holds = taken != test.is_negated;
     let (Some(test), Some(compared)) = (&test.comparison, compared) else {
         return;
     };

@@ -4,7 +4,7 @@
 use super::bounds::{BlockTest, MAX_STORED_BOUND, assume};
 use super::domain::{AbsState, AbsVal, HashOrder};
 use super::step::{Exit, Program, step_insn};
-use super::values::Values;
+use super::values::{Values, return_pcs};
 use crate::disasm::disassemble;
 use crate::selector::analyze_dispatch_and_events;
 use oracle::generate::{Rng, interesting_words, program};
@@ -64,7 +64,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
         .map(|insn| insn.pc)
         .collect();
     let program = Program::new(&insns, HashOrder::default());
-    let mut values = Values::with_limit(&jumpdests, limit);
+    let mut values = Values::with_limit(return_pcs(&jumpdests), BTreeSet::new(), limit);
     let mut machine = Machine::new(code, input);
     let mut state = AbsState::new();
     let mut claims = 0;

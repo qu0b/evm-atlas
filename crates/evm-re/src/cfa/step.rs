@@ -1,10 +1,10 @@
 use super::bounds::{BlockTest, Comparison};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, HashedRange, Layout, OrderEvidence, ResolvedLogTopic,
+    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, ResolvedLogTopic,
     StorageAccess, is_likely_bitmask,
 };
 use super::hash_end::hash_ends;
-use super::values::{ValueId, Values};
+use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
@@ -31,6 +31,7 @@ pub(super) struct Program<'a> {
     /// By the index of the first instruction of a block.
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
+    return_pcs: OnceCell<Rc<[u64]>>,
 }
 
 impl<'a> Program<'a> {
@@ -42,7 +43,13 @@ impl<'a> Program<'a> {
             hash_ends: OnceCell::new(),
             tests: RefCell::new(HashMap::new()),
             hash_order,
+            return_pcs: OnceCell::new(),
         }
+    }
+
+    /// The addresses that can act as return addresses. All explorations of a contract share them.
+    pub(super) fn return_pcs(&self, jumpdests: &BTreeSet<usize>) -> Rc<[u64]> {
+        Rc::clone(self.return_pcs.get_or_init(|| return_pcs(jumpdests)))
     }
 
     fn code(&self) -> &[u8] {
@@ -276,10 +283,17 @@ pub(super) fn step_insn(
             }
         }
     }
-    if state.stack.len() > 128 {
-        let drop_n = state.stack.len() - 128;
+    if state.stack.len() > MAX_STACK {
+        let drop_n = state.stack.len() - MAX_STACK;
         state.stack.drain(0..drop_n);
     }
+}
+
+/// `fold_binary`, except for an `EXP` with an exponent of 256 or more. It overflows unless the base is 0
+/// or 1, and takes hundreds of multiplications, but limits on instructions count it as one.
+fn fold_words(op: u8, a: &Word, b: &Word) -> Option<Word> {
+    let is_slow = op == 0x0a && b[..31].iter().any(|&byte| byte != 0);
+    if is_slow { None } else { fold_binary(op, a, b) }
 }
 
 /// Result of a two-operand opcode. `a` is the top of the stack and `c` the second item.
@@ -302,15 +316,48 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         // A struct member or array element stays within its variable.
         (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if op == 0x01 => AbsVal::Region(*r),
         (AbsVal::Const(x), AbsVal::Const(y)) => {
-            fold_binary(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
+            fold_words(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
         }
         _ => match (a.as_word32(), c.as_word32()) {
-            (Some(x), Some(y)) => fold_binary(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
+            (Some(x), Some(y)) => fold_words(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
             _ => AbsVal::fold_range(op, a, c).unwrap_or(if a.is_varying() || c.is_varying() {
                 AbsVal::Varying
             } else {
                 AbsVal::Top
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: Word = [0xff; 32];
+
+    fn word(n: u8) -> Word {
+        let mut word = [0; 32];
+        word[31] = n;
+        word
+    }
+
+    #[test]
+    fn powers_are_folded_if_their_exponent_is_a_byte() {
+        let shift = fold_words(0x0a, &word(2), &word(160)).expect("a mask for addresses");
+        assert_eq!(
+            (shift[11], shift.iter().map(|&b| u32::from(b)).sum()),
+            (1, 1)
+        );
+        assert_eq!(fold_words(0x0a, &MAX, &word(255)), Some(MAX));
+        let mut exponent = word(0);
+        exponent[30] = 1;
+        assert_eq!(fold_words(0x0a, &word(2), &exponent), None);
+        assert_eq!(fold_words(0x0a, &MAX, &MAX), None);
+    }
+
+    #[test]
+    fn other_operations_take_words_of_any_size() {
+        assert_eq!(fold_words(0x16, &word(7), &MAX), Some(word(7)));
+        assert_eq!(fold_words(0x03, &word(7), &MAX), Some(word(8)));
     }
 }
