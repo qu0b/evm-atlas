@@ -11,6 +11,12 @@ const V2_MAX_SLOTS: usize = 11;
 /// Most parameter stack slots the ABI coder v1 decoder can handle.
 const V1_MAX_SLOTS: usize = 16;
 
+/// Most parameter and return slots together, for either coder.
+const MAX_SLOTS: usize = 16;
+/// Most values the encoder of ABI coder v2 returns, and most that v1 returns whatever their types.
+const V2_MAX_RETURNS: usize = 12;
+const V1_MAX_RETURNS: usize = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AbiCoder {
     V2,
@@ -64,5 +70,30 @@ impl AbiCoder {
                 }
             })
             .collect()
+    }
+
+    /// The return types to declare so that the function compiles, or `None` if no declaration does.
+    ///
+    /// A struct of static members is encoded like its members, but takes one slot. A function that
+    /// returns more values than solc can handle must have been declared with one, or with an array.
+    pub(crate) fn declarable_returns(
+        self,
+        params: &[AbiType],
+        returns: Vec<AbiType>,
+    ) -> Option<Vec<AbiType>> {
+        let locations = self.data_locations(params);
+        let slices = (params.iter().zip(locations))
+            .filter(|(ty, location)| ty.is_calldata_slice() && *location == " calldata")
+            .count();
+        let left = MAX_SLOTS.saturating_sub(params.len() + slices);
+        match self {
+            Self::ViaIr => Some(returns),
+            Self::V1 => (returns.len() <= left.min(V1_MAX_RETURNS)).then_some(returns),
+            Self::V2 if returns.len() <= left.min(V2_MAX_RETURNS) => Some(returns),
+            Self::V2 => {
+                let is_static = returns.iter().all(|ty| !ty.is_reference());
+                (is_static && left > 0).then(|| vec![AbiType::tuple(returns)])
+            }
+        }
     }
 }

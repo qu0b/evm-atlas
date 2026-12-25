@@ -1,0 +1,314 @@
+//! Return types read from the code that encodes them.
+//!
+//! `fixtures/return_types/matrix.txt` holds runtimes compiled from the sources next to it. The expected
+//! types come from the ABI that the compiler reported. Types that look the same in the code have one
+//! name there: `uint256` for `int256` and `bytes32`, `string` for `bytes`, and a list of members for a
+//! struct.
+
+use evm_re::analyze_bytecode;
+use evm_re::emit::{emit_solidity_skeleton, emit_solidity_skeleton_with_code, return_types};
+use std::collections::BTreeMap;
+
+const MATRIX: &str = include_str!("fixtures/return_types/matrix.txt");
+
+struct Function {
+    selector: String,
+    name: String,
+    returns: String,
+}
+
+struct Row {
+    contract: String,
+    compiler: String,
+    functions: Vec<Function>,
+    runtime: Vec<u8>,
+}
+
+fn rows() -> Vec<Row> {
+    (MATRIX.lines().filter(|line| !line.starts_with('#')))
+        .map(|line| {
+            let fields: Vec<&str> = line.split('|').collect();
+            let [contract, compiler, functions, runtime] = fields[..] else {
+                panic!("malformed row: {line:.80}");
+            };
+            let functions = functions.split(';').map(|function| {
+                let parts: Vec<&str> = function.split(':').collect();
+                Function {
+                    selector: format!("0x{}", parts[0]),
+                    name: parts[1].split('(').next().unwrap().to_string(),
+                    returns: parts[2].to_string(),
+                }
+            });
+            Row {
+                contract: contract.to_string(),
+                compiler: compiler.to_string(),
+                functions: functions.collect(),
+                runtime: hex::decode(runtime).expect("hex runtime"),
+            }
+        })
+        .collect()
+}
+
+/// `None` if nothing is claimed, `?` for each word of unknown type.
+fn found(code: &[u8]) -> BTreeMap<String, String> {
+    let types = return_types(code, &analyze_bytecode(code).0);
+    (types.into_iter())
+        .map(|(selector, types)| (selector, types.join(",")))
+        .collect()
+}
+
+/// Functions of `Types` and `Structs` whose type the code does not show, sorted.
+fn not_shown(row: &Row) -> Vec<&'static str> {
+    let compiler = row.compiler.as_str();
+    let is_ir = compiler.ends_with("via-ir");
+    let mut names = Vec::new();
+    if row.contract == "Structs" {
+        // Elements of several words, dynamic elements, and more than one dynamic part.
+        names.extend(["allNames", "allPairs", "allPositions", "named"]);
+        if is_ir {
+            names.extend(["first", "position"]);
+        }
+    } else {
+        names.push("never"); // It always reverts.
+        if compiler < "solc 0.8" {
+            // ABI coder v1 copies the elements of an array as they are.
+            names.extend(["members", "numbers"]);
+            // A text of one byte and a `bytes1[]` with one element are the same.
+            names.push("letter");
+        }
+        if compiler > "solc 0.8.2" {
+            // The optimizer may have dropped a cleanup.
+            names.extend(["constantWord", "maskedWord", "widened"]);
+            if is_ir {
+                names.extend(["constantFlag", "decimals"]);
+                names.extend(["packed", "small", "tag", "tick", "votes"]);
+            } else {
+                names.push("widenedOwner");
+            }
+        }
+    }
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn types_are_the_declared_ones_or_not_claimed() {
+    for row in rows().iter().filter(|row| row.contract != "Words") {
+        let label = format!("{} ({})", row.contract, row.compiler);
+        let found = found(&row.runtime);
+        let mut unknown = Vec::new();
+        for function in &row.functions {
+            let name = function.name.as_str();
+            match found.get(&function.selector) {
+                Some(types) if !types.contains('?') => {
+                    let same_code = row.compiler.ends_with("via-ir") && name == "widenedOwner";
+                    // The conversion to a number leaves no trace: this compiles to what `owner` does.
+                    let expected = if same_code {
+                        "address"
+                    } else {
+                        &function.returns
+                    };
+                    // solc 0.4 cleans a `bytes32` too, which tells it from a number.
+                    assert_eq!(
+                        types.replace("bytes32", "uint256"),
+                        expected,
+                        "{label} {name}"
+                    );
+                }
+                _ => unknown.push(name),
+            }
+        }
+        unknown.sort_unstable();
+        assert_eq!(unknown, not_shown(row), "{label}");
+    }
+}
+
+/// Vyper returns words as they are, so an `address` looks like a number.
+#[test]
+fn nothing_is_claimed_for_other_compilers() {
+    let rows = rows();
+    let mut vyper = rows.iter().filter(|row| row.contract == "Words").peekable();
+    assert!(vyper.peek().is_some());
+    for row in vyper {
+        assert!(
+            !analyze_bytecode(&row.runtime)
+                .0
+                .dispatch
+                .functions
+                .is_empty()
+        );
+        assert!(found(&row.runtime).is_empty(), "{}", row.compiler);
+    }
+}
+
+/// Assemble hex, `@name` (pushes the address of a label), and `name:` (a `JUMPDEST`).
+fn asm(source: &str) -> Vec<u8> {
+    let mut code = Vec::new();
+    let mut labels = BTreeMap::new();
+    let mut uses = Vec::new();
+    for token in source.split_whitespace() {
+        if let Some(name) = token.strip_prefix('@') {
+            uses.push((code.len() + 1, name));
+            code.extend([0x61, 0, 0]);
+        } else if let Some(name) = token.strip_suffix(':') {
+            labels.insert(name, code.len() as u16);
+            code.push(0x5b);
+        } else {
+            code.extend(hex::decode(token).expect("hex token"));
+        }
+    }
+    for (at, name) in uses {
+        code[at..at + 2].copy_from_slice(&labels[name].to_be_bytes());
+    }
+    code
+}
+
+const SELECTOR: &str = "0xaabbccdd";
+
+/// A contract in the manner of solc, without metadata, whose only function runs `body`.
+fn contract(body: &str) -> Vec<u8> {
+    asm(&format!(
+        "6080 6040 52 5f35 60e0 1c 63aabbccdd 14 @f 57 5f5ffd f: {body}"
+    ))
+}
+
+fn returned(body: &str) -> Option<String> {
+    found(&contract(body)).remove(SELECTOR)
+}
+
+/// Loads the free memory pointer, stores what `value` computes there, and returns it.
+fn encode(value: &str) -> String {
+    format!("6040 51 {value} 81 52 6020 90 f3")
+}
+
+#[test]
+fn the_cleanup_is_the_type() {
+    for (value, expected) in [
+        ("5f54 15 15", "bool"),
+        ("5f54 60ff 16", "uint8"),
+        ("5f54 6001 6001 60a0 1b 03 16", "address"),
+        ("5f54 6002 0b", "int24"),
+        ("5f54 6001 6001 60e0 1b 03 19 16", "bytes4"),
+        ("5f54", "uint256"),
+        // Not masks of a type.
+        ("5f54 600f 16", "?"),
+        ("5f54 61ff00 16", "?"),
+        // Half a word, moved to the low end: narrow, but the reason is not known.
+        ("5f54 6080 1c", "?"),
+        // A constant whose cleanup may have been folded.
+        ("6001", "?"),
+    ] {
+        assert_eq!(
+            returned(&encode(value)).as_deref(),
+            Some(expected),
+            "{value}"
+        );
+    }
+}
+
+/// What happened before the code that encodes the result may belong to a conversion.
+#[test]
+fn an_earlier_cleanup_is_not_the_type() {
+    let early = "5f54 60ff 16 6040 51 90 81 52 6020 90 f3";
+    assert_eq!(returned(early).as_deref(), Some("?"));
+}
+
+#[test]
+fn paths_must_agree() {
+    let paths = |first: &str, second: &str| returned(&format!("5f35 @g 57 {first} g: {second}"));
+    let (flag, byte, word) = ("5f54 15 15", "5f54 60ff 16", "5f54");
+    // `false` is a bool on one path and cleaned on the other.
+    let same = paths(&encode(flag), &encode("5f"));
+    assert_eq!(same.as_deref(), Some("bool"));
+    for (first, second) in [(flag, byte), (flag, word), (flag, "6002")] {
+        let types = paths(&encode(first), &encode(second));
+        assert_eq!(types.as_deref(), Some("?"), "{first} / {second}");
+    }
+    // Results of different lengths come from inline assembly.
+    assert_eq!(paths(&encode(flag), "5f 5f f3"), None);
+}
+
+/// The result of a forwarded call is not known.
+#[test]
+fn copied_return_data_has_no_type() {
+    let forward = "36 5f 5f 37 5f 5f 36 5f 5f54 5a f4 3d 5f 5f 3e 50 3d 5f f3";
+    assert_eq!(returned(forward), None);
+}
+
+/// solc cannot return this many values one by one, so the source had a struct.
+#[test]
+fn wide_results_are_declared_as_a_struct() {
+    let declaration = |words: usize, value: &str| {
+        let stores: String = (0..words)
+            .map(|i| format!("{value} 81 61{:04x} 01 52 ", 32 * i))
+            .collect();
+        let code = contract(&format!("6040 51 {stores} 61{:04x} 90 f3", 32 * words));
+        let analysis = analyze_bytecode(&code).0;
+        let none = BTreeMap::new();
+        emit_solidity_skeleton_with_code(&code, &analysis, &none, &none)
+    };
+    let narrow = declaration(12, "5f54 15 15");
+    let list = vec!["bool"; 12].join(",");
+    assert!(narrow.contains(&format!("returns ({list}) {{")), "{narrow}");
+    let wide = declaration(13, "5f54 15 15");
+    assert!(wide.contains("returns (Struct_0 memory) {"), "{wide}");
+    assert!(wide.contains("bool field12; }"), "{wide}");
+    // Nothing is declared unless every type is known, but the comment has what is.
+    let unknown = declaration(2, "6001");
+    assert!(!unknown.contains("returns ("), "{unknown}");
+    assert!(unknown.contains(" returns=?,? */"), "{unknown}");
+}
+
+#[test]
+fn a_skeleton_without_code_has_no_return_types() {
+    let code = contract(&encode("5f54 15 15"));
+    let analysis = analyze_bytecode(&code).0;
+    let none = BTreeMap::new();
+    let with_code = emit_solidity_skeleton_with_code(&code, &analysis, &none, &none);
+    assert!(with_code.contains("returns (bool) {"), "{with_code}");
+    let without = emit_solidity_skeleton(&analysis, &none, &none);
+    assert!(!without.to_lowercase().contains("return"), "{without}");
+}
+
+#[test]
+fn truncated_runtimes_never_panic() {
+    for row in rows().iter().step_by(3) {
+        let whole = analyze_bytecode(&row.runtime).0;
+        for len in (0..row.runtime.len()).step_by(293) {
+            found(&row.runtime[..len]);
+            // The analysis of other code.
+            return_types(&row.runtime[..len], &whole);
+        }
+    }
+}
+
+#[test]
+fn corrupted_runtimes_never_panic() {
+    for row in rows().iter().skip(1).step_by(3) {
+        for at in (0..row.runtime.len()).step_by(211) {
+            let mut code = row.runtime.clone();
+            code[at] ^= 0xff;
+            found(&code);
+        }
+    }
+}
+
+/// Hostile addresses and lengths, and loops that never settle.
+#[test]
+fn extreme_operands_never_panic() {
+    let max = format!("7f{}", "ff".repeat(32));
+    for body in [
+        format!("{max} {max} f3"),
+        format!("{max} 5f f3"),
+        format!("5f {max} f3"),
+        format!("5f54 {max} 52 6020 {max} f3"),
+        format!("6040 51 {max} 01 5f54 90 52 6040 51 {max} 01 f3"),
+        "637fffffe0 5f f3".to_string(),
+        "6020 5f 52 637fffffe0 6020 52 637fffffe0 5f f3".to_string(),
+        "6040 51 l: 6020 90 03 80 5f54 90 52 @l 56".to_string(),
+        "6040 51 l: 6020 01 80 5f54 90 52 80 6040 52 @l 56".to_string(),
+        "l: 80 @l 56".to_string(),
+    ] {
+        returned(&body);
+    }
+}

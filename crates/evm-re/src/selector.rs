@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod dispatcher;
 mod events;
-mod word;
+pub(crate) mod word;
 
 use dispatcher::{Dispatcher, Entry};
 

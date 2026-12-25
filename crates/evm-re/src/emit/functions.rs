@@ -1,5 +1,7 @@
 use super::abicoder::AbiCoder;
+use super::returns::UNKNOWN;
 use super::structs::StructRegistry;
+use super::types::AbiType;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_block_comment, selector_identifier};
 use crate::ContractAnalysis;
 use crate::selector::{FunctionEntry, Mutability};
@@ -131,11 +133,19 @@ pub(crate) fn write_functions(
     out: &mut String,
     analysis: &ContractAnalysis,
     rows: &[FunctionDecl],
+    returns: &BTreeMap<String, Vec<String>>,
     coder: AbiCoder,
     structs: &mut StructRegistry,
 ) {
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
+    }
+    if returns.values().any(|types| !types.is_empty()) {
+        let _ = writeln!(
+            out,
+            "    // Return types are read from the code, where some look the same: `uint256` can be `int256` or
+    // `bytes32`, `address` can be `uint160`, `string` can be `bytes`, and an enum is a `uint8`."
+        );
     }
     for row in rows {
         let func = row.func;
@@ -146,6 +156,9 @@ pub(crate) fn write_functions(
                 .map(|(ty, location)| structs.render(ty) + location)
                 .collect()
         });
+        let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
+        let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
+        let (results, note) = render_returns(sig_params, returned, coder, structs);
         let alts = if row.alts.is_empty() {
             String::new()
         } else {
@@ -153,7 +166,7 @@ pub(crate) fn write_functions(
         };
         let _ = writeln!(
             out,
-            "    function {}({}) external{} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{alts} */ }}",
+            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{note}{alts} */ }}",
             row.name,
             params.join(","),
             mutability_keyword(func.mutability),
@@ -166,5 +179,31 @@ pub(crate) fn write_functions(
 
     if analysis.dispatch.has_fallback_or_receive {
         let _ = writeln!(out, "    fallback() external payable {{ /* detected */ }}");
+    }
+}
+
+/// The `returns (...)` clause, or a remark for the comment if the types cannot be declared.
+fn render_returns(
+    params: &[AbiType],
+    returned: &[String],
+    coder: AbiCoder,
+    structs: &mut StructRegistry,
+) -> (String, String) {
+    if returned.is_empty() {
+        return Default::default();
+    }
+    let is_known = returned.iter().all(|name| !name.contains(UNKNOWN));
+    let types = returned.iter().map(|name| AbiType::from_return(name));
+    match coder.declarable_returns(params, types.collect()) {
+        Some(types) if is_known => {
+            let types: Vec<String> = (types.iter())
+                .map(|ty| {
+                    let location = if ty.is_reference() { " memory" } else { "" };
+                    structs.render(ty) + location
+                })
+                .collect();
+            (format!(" returns ({})", types.join(",")), String::new())
+        }
+        _ => (String::new(), format!(" returns={}", returned.join(","))),
     }
 }

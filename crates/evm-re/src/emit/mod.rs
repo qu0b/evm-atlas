@@ -7,6 +7,7 @@
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
+//! - [`returns`]: return types, read from how the code encodes its results
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
 //!
 //! The output is meant to compile. Solidity puts functions, events, errors, structs, and state
@@ -18,12 +19,14 @@ mod errors;
 mod events;
 mod functions;
 mod header;
+mod returns;
 mod storage;
 mod structs;
 mod types;
 
 use crate::ContractAnalysis;
 use abicoder::AbiCoder;
+pub use returns::return_types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use structs::StructRegistry;
@@ -36,8 +39,31 @@ use types::{AbiType, TypeBase, canonical_list};
 ///
 /// Candidate signatures may come from untrusted external 4-byte/event databases, so they are
 /// parsed and re-rendered as canonical Solidity declarations instead of being interpolated raw.
+///
+/// Functions are declared without return types, which the analysis does not hold. Use
+/// [`emit_solidity_skeleton_with_code`] if the bytecode is at hand.
 pub fn emit_solidity_skeleton(
     analysis: &ContractAnalysis,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    emit(analysis, &BTreeMap::new(), fn_names, ev_names)
+}
+
+/// Like [`emit_solidity_skeleton`], with the return types that the bytecode shows. `code` is the
+/// runtime that `analysis` describes.
+pub fn emit_solidity_skeleton_with_code(
+    code: &[u8],
+    analysis: &ContractAnalysis,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    emit(analysis, &return_types(code, analysis), fn_names, ev_names)
+}
+
+fn emit(
+    analysis: &ContractAnalysis,
+    returns: &BTreeMap<String, Vec<String>>,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
@@ -72,7 +98,14 @@ pub fn emit_solidity_skeleton(
     let mut body = String::new();
     events::write_events(&mut body, &events, &mut structs);
     errors::write_errors(&mut body, &errors, &mut structs);
-    functions::write_functions(&mut body, analysis, &functions, coder, &mut structs);
+    functions::write_functions(
+        &mut body,
+        analysis,
+        &functions,
+        returns,
+        coder,
+        &mut structs,
+    );
 
     let mut out = String::new();
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");

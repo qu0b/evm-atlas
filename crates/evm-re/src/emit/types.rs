@@ -18,6 +18,25 @@ pub(crate) struct AbiType {
 }
 
 impl AbiType {
+    pub(crate) fn tuple(members: Vec<AbiType>) -> Self {
+        Self {
+            base: TypeBase::Tuple(members),
+            dims: Vec::new(),
+        }
+    }
+
+    /// An elementary type or a dynamic array of one, as [`super::return_types`] names them.
+    pub(crate) fn from_return(name: &str) -> Self {
+        let (base, dims) = match name.strip_suffix("[]") {
+            Some(base) => (base, vec![None]),
+            None => (name, Vec::new()),
+        };
+        Self {
+            base: TypeBase::Elementary(base.to_string()),
+            dims,
+        }
+    }
+
     /// Canonical ABI spelling, with tuples as `(a,b)`.
     pub(crate) fn canonical(&self) -> String {
         let base = match &self.base {

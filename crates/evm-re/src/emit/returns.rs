@@ -1,0 +1,1133 @@
+//! Return types, read from how the code encodes its results.
+//!
+//! A selector does not cover the return types, so no signature database knows them. The code does:
+//! before solc returns a value whose type is narrower than a word, it cleans the unused bits, and
+//! how it does that is the type. `ISZERO ISZERO` is a `bool`, `AND` with 160 ones an `address`,
+//! `SIGNEXTEND(2, x)` an `int24`.
+//!
+//! Each function is run from PC 0 with its selector as the only known input. The run follows both
+//! sides of every branch that it cannot decide, and records what memory holds at each `RETURN`.
+//! All of them encode the same type, so one that is understood is enough, and a path that cannot be
+//! followed only loses evidence.
+//!
+//! Some types have the same encoding and cleanup. Those get the most common name of their group:
+//! `uint256` for `int256` and `bytes32`, `address` for `uint160`, `string` for `bytes`, and `uint8`
+//! for enums. Where the code does not show the type at all, for example because the optimizer
+//! folded the cleanup of a constant, nothing is claimed.
+
+use crate::ContractAnalysis;
+use crate::cfg::ControlFlowGraph;
+use crate::disasm::{Instruction, disassemble};
+use crate::selector::word::Word;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+/// Instructions evaluated per function and per contract. Entering a block costs extra for its state.
+/// None of 1,518 deployed and generated contracts needs more than 670,000 in total.
+const MAX_FUNCTION_WORK: usize = 40_000;
+const MAX_CONTRACT_WORK: usize = 1_200_000;
+/// Visits of one block with exact state before its states are merged, so that short loops over a
+/// fixed number of results are unrolled.
+const MAX_EXACT_VISITS: usize = 8;
+/// Largest number of returned words that are declared one by one.
+const MAX_RETURNED_WORDS: usize = 32;
+/// Different results kept per function.
+const MAX_OBSERVED: usize = 64;
+/// Memory words tracked per path.
+const MAX_CELLS: usize = 256;
+
+/// How the code cut a value down to its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Cleanup {
+    Bool,
+    Uint(u16),
+    Int(u16),
+    /// The number of leading bytes that are kept.
+    Bytes(u16),
+    /// Not a cleanup: the distance between two places in memory, such as the offset of an encoded
+    /// element. Never a result by itself.
+    Distance,
+}
+
+/// What is known about a word whose value is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Evidence {
+    cleanup: Option<Cleanup>,
+    /// The cleanup came before the code that encodes the result, so it may belong to a conversion such
+    /// as `uint256(uint8(x))`.
+    early: bool,
+    /// Two paths disagree.
+    mixed: bool,
+    /// Some path gives a value that may use all bits and was not cleaned.
+    full: bool,
+    /// Some path gives a value that fits a narrower type, so a cleanup would have been redundant.
+    narrow: bool,
+    /// The bits of all constants that were not cleaned.
+    literals: Word,
+}
+
+impl Evidence {
+    const NONE: Self = Self {
+        cleanup: None,
+        early: false,
+        mixed: false,
+        full: false,
+        narrow: false,
+        literals: Word::ZERO,
+    };
+    const FULL: Self = Self {
+        full: true,
+        ..Self::NONE
+    };
+    const NARROW: Self = Self {
+        narrow: true,
+        ..Self::NONE
+    };
+
+    fn cleaned(cleanup: Cleanup) -> Self {
+        Self {
+            cleanup: Some(cleanup),
+            ..Self::NONE
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        let clash = matches!((self.cleanup, other.cleanup), (Some(a), Some(b)) if a != b);
+        Self {
+            cleanup: self.cleanup.or(other.cleanup),
+            early: self.early || other.early,
+            mixed: self.mixed || other.mixed || clash,
+            full: self.full || other.full,
+            narrow: self.narrow || other.narrow,
+            literals: Word::apply(0x17, self.literals, other.literals).unwrap_or(Word::ZERO),
+        }
+    }
+
+    /// `None` if the evidence does not decide the type. `encoder_cleans` as in [`Compiler`].
+    fn type_name(self, encoder_cleans: bool) -> Option<String> {
+        if self.mixed {
+            return None;
+        }
+        let full = || Some("uint256".to_string());
+        let cleanup = match self.cleanup {
+            Some(_) if self.early && encoder_cleans => return full(),
+            // Solidity does not convert a `bool` to anything else.
+            Some(cleanup) if !self.early || cleanup == Cleanup::Bool => cleanup,
+            None if !self.narrow && (self.full || encoder_cleans) => return full(),
+            _ => return None,
+        };
+        // An uncleaned constant must be a value of the type.
+        let excess = |op, by: u16| Word::apply(op, Word::new(by.into()), self.literals);
+        let (fits, name) = match cleanup {
+            Cleanup::Bool => (excess(0x1c, 1), "bool".to_string()),
+            Cleanup::Uint(160) => (excess(0x1c, 160), "address".to_string()),
+            Cleanup::Uint(bits) => (excess(0x1c, bits), format!("uint{bits}")),
+            Cleanup::Int(bits) => (excess(0x1c, bits - 1), format!("int{bits}")),
+            Cleanup::Bytes(len) => (excess(0x1b, 8 * len), format!("bytes{len}")),
+            Cleanup::Distance => return None,
+        };
+        (!self.full && fits == Some(Word::ZERO)).then_some(name)
+    }
+}
+
+/// Memory that is addressed on its own: fixed addresses, or what a free memory pointer that is not
+/// known pointed to when it was read at this PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Region {
+    Fixed,
+    Allocated(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Value {
+    Const(Word, Option<Cleanup>),
+    Unknown(Evidence),
+    /// `at` bytes into `region`, or any distance further on if not `exact`.
+    Pointer {
+        region: Region,
+        at: usize,
+        exact: bool,
+    },
+    /// The sum of an address and an unknown length, computed at this PC. Storing it as the free
+    /// memory pointer shows that it was one.
+    End(usize),
+    /// The first word of the calldata, which starts with the selector.
+    CalldataHead,
+    /// At least four.
+    CalldataSize,
+}
+
+impl Value {
+    const FULL: Self = Self::Unknown(Evidence::FULL);
+
+    fn number(n: usize) -> Self {
+        Self::Const(Word::new(n as u128), None)
+    }
+
+    fn cleaned(cleanup: Cleanup) -> Self {
+        Self::Unknown(Evidence::cleaned(cleanup))
+    }
+
+    /// This value where a cleanup of the past does not count as one for the encoder.
+    fn cleaned_earlier(self) -> Self {
+        match self {
+            Self::Const(word, _) => Self::Const(word, None),
+            Self::Unknown(evidence) => Self::Unknown(Evidence {
+                early: evidence.cleanup.is_some(),
+                ..evidence
+            }),
+            other => other,
+        }
+    }
+
+    fn word(self) -> Option<Word> {
+        match self {
+            Self::Const(word, _) => Some(word),
+            _ => None,
+        }
+    }
+
+    fn evidence(self) -> Evidence {
+        match self {
+            Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
+            Self::Const(literals, None) => Evidence {
+                literals,
+                ..Evidence::NONE
+            },
+            Self::Unknown(evidence) => evidence,
+            _ => Evidence::FULL,
+        }
+    }
+
+    /// Where in memory this points: `(region, at, exact)`.
+    fn address(self) -> Option<(Region, usize, bool)> {
+        match self {
+            Self::Const(word, _) => Some((Region::Fixed, small(word)?, true)),
+            Self::Pointer { region, at, exact } => Some((region, at, exact)),
+            _ => None,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        let is_pointer = |value| matches!(value, Self::Pointer { .. });
+        if (is_pointer(self) || is_pointer(other))
+            && let (Some((region, a, x)), Some((other, b, y))) = (self.address(), other.address())
+            && region == other
+        {
+            return Self::Pointer {
+                region,
+                at: a.min(b),
+                exact: x && y && a == b,
+            };
+        }
+        Self::Unknown(self.evidence().join(other.evidence()))
+    }
+
+    fn is_nonzero(self) -> Option<bool> {
+        match self {
+            Self::Const(word, _) => Some(word != Word::ZERO),
+            Self::Pointer { .. } | Self::CalldataSize => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Where solc keeps the free memory pointer.
+const FREE_POINTER: Value = Value::Const(Word::new(0x40), None);
+
+/// A word as a memory address or length. No call can pay for more than this.
+fn small(word: Word) -> Option<usize> {
+    word.as_usize().filter(|&n| n < 1 << 31)
+}
+
+/// The type that `AND` with this word cuts a value down to.
+fn mask_cleanup(mask: Word) -> Option<Cleanup> {
+    let bytes = mask.to_be_bytes();
+    if bytes.iter().any(|b| !matches!(b, 0x00 | 0xff)) {
+        return None;
+    }
+    let ones = bytes.iter().filter(|&&b| b == 0xff).count();
+    let run_at = |start: usize| bytes[start..start + ones].iter().all(|&b| b == 0xff);
+    match ones {
+        1..32 if run_at(32 - ones) => Some(Cleanup::Uint(8 * ones as u16)),
+        // solc 0.4 cleans even a `bytes32`, which keeps all bits.
+        1..=32 if run_at(0) => Some(Cleanup::Bytes(ones as u16)),
+        _ => None,
+    }
+}
+
+/// `op(a, b)` with `a` on top of the stack.
+fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
+    let head = Word::apply(0x1b, Word::new(224), Word::new(selector.into())).unwrap_or(Word::ZERO);
+    let is_comparison = matches!(op, 0x10..=0x14);
+    if let (Value::Const(x, _), Value::Const(y, _)) = (a, b) {
+        let cleanup = match op {
+            _ if is_comparison => Some(Cleanup::Bool),
+            0x16 => mask_cleanup(x).or(mask_cleanup(y)),
+            _ => None,
+        };
+        if let Some(word) = Word::apply(op, x, y) {
+            return Value::Const(word, cleanup);
+        }
+    }
+    match (op, a, b) {
+        // The selector: `SHR(224, head)`, `DIV(head, 2**224)`, or `AND(head, 0xffffffff << 224)`.
+        (0x1c, Value::Const(..), Value::CalldataHead)
+        | (0x04, Value::CalldataHead, Value::Const(..)) => {
+            let known = match op {
+                0x1c => a.word().filter(|by| *by >= Word::new(224)),
+                _ => b.word().filter(|by| {
+                    Word::apply(0x1c, Word::new(224), *by).is_some_and(|w| w != Word::ZERO)
+                }),
+            };
+            let word = known
+                .and_then(|_| Word::apply(op, a.word().unwrap_or(head), b.word().unwrap_or(head)));
+            return word.map_or(Value::FULL, |word| Value::Const(word, None));
+        }
+        (0x16, Value::Const(mask, _), Value::CalldataHead)
+        | (0x16, Value::CalldataHead, Value::Const(mask, _)) => {
+            let rest = Word::apply(0x1b, Word::new(32), mask);
+            return match Word::apply(0x16, mask, head) {
+                Some(word) if rest == Some(Word::ZERO) => Value::Const(word, None),
+                _ => mask_cleanup(mask).map_or(Value::FULL, Value::cleaned),
+            };
+        }
+        // At least four bytes of calldata.
+        (0x10, Value::CalldataSize, Value::Const(c, _))
+        | (0x11, Value::Const(c, _), Value::CalldataSize)
+            if c <= Word::new(4) =>
+        {
+            return Value::Const(Word::ZERO, Some(Cleanup::Bool));
+        }
+        (0x11, Value::CalldataSize, Value::Const(c, _))
+        | (0x10, Value::Const(c, _), Value::CalldataSize)
+            if c < Word::new(4) =>
+        {
+            return Value::Const(Word::ONE, Some(Cleanup::Bool));
+        }
+        _ => {}
+    }
+    if let Some(value) = pointer_arithmetic(op, a, b) {
+        return value;
+    }
+    let constant = a.word().or(b.word());
+    // solc never allocates below 0x80, and a length is not known if the address is.
+    if op == 0x01
+        && constant
+            .and_then(small)
+            .is_some_and(|n| n >= 0x80 && n % 32 == 0)
+        && (a.word().is_none() || b.word().is_none())
+    {
+        return Value::End(pc);
+    }
+    let is = |value: Value, cleanup| value.evidence().cleanup == Some(cleanup);
+    Value::Unknown(match (op, constant) {
+        _ if is_comparison => Evidence::cleaned(Cleanup::Bool),
+        (0x01 | 0x03, Some(_)) if is(a, Cleanup::Distance) || is(b, Cleanup::Distance) => {
+            Evidence::cleaned(Cleanup::Distance)
+        }
+        (0x16 | 0x17, None) if is(a, Cleanup::Bool) && is(b, Cleanup::Bool) => {
+            Evidence::cleaned(Cleanup::Bool)
+        }
+        (0x16, Some(mask)) => mask_cleanup(mask).map_or(Evidence::NARROW, Evidence::cleaned),
+        (0x0b, _) => match a.word().and_then(small) {
+            Some(last @ 0..31) => Evidence::cleaned(Cleanup::Int(8 * (last as u16 + 1))),
+            _ => Evidence::FULL,
+        },
+        // `x + 0` and the like.
+        (0x01 | 0x17 | 0x18, Some(Word::ZERO)) => {
+            let other = if a.word().is_some() { b } else { a };
+            return other;
+        }
+        // Moving a packed field to either end of the word leaves the other bits zero.
+        (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => Evidence::NARROW,
+        (0x04, _) if b.word().is_some_and(is_byte_shift) => Evidence::NARROW,
+        (0x02, Some(factor)) if is_byte_shift(factor) => Evidence::NARROW,
+        (0x1a, _) => Evidence::NARROW,
+        _ => Evidence::FULL,
+    })
+}
+
+/// `2**8`, `2**16`, ...: how compilers before Constantinople shift by whole bytes.
+fn is_byte_shift(word: Word) -> bool {
+    let bytes = word.to_be_bytes();
+    bytes[31] == 0
+        && bytes.iter().filter(|&&b| b == 1).count() == 1
+        && bytes.iter().filter(|&&b| b == 0).count() == 31
+}
+
+/// Operations on memory addresses. `None` if this is not one.
+fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
+    let (pointer, other, pointer_on_top) = match (a, b) {
+        (Value::Pointer { .. }, _) => (a, b, true),
+        (_, Value::Pointer { .. }) => (b, a, false),
+        _ => return None,
+    };
+    let (region, at, exact) = pointer.address()?;
+    let moved = |at: Option<usize>, exact| {
+        at.map_or(Value::FULL, |at| Value::Pointer { region, at, exact })
+    };
+    // A number, or a small negative one.
+    let forward = other.word().and_then(small);
+    let back = (other.word())
+        .and_then(|word| Word::apply(0x03, Word::ZERO, word))
+        .and_then(small);
+    Some(match op {
+        0x01 => match (forward, back) {
+            (Some(n), _) => moved(at.checked_add(n), exact),
+            (_, Some(n)) => moved(at.checked_sub(n), exact),
+            // Two addresses are never added.
+            _ if other.address().is_some() => Value::FULL,
+            _ => moved(Some(at), false),
+        },
+        0x03 if pointer_on_top => match (other, forward, back) {
+            (
+                Value::Pointer {
+                    region: from,
+                    at: start,
+                    exact: known,
+                },
+                ..,
+            ) if from == region => match at.checked_sub(start) {
+                Some(distance) if exact && known => Value::number(distance),
+                _ => Value::cleaned(Cleanup::Distance),
+            },
+            (Value::Pointer { .. }, ..) => Value::cleaned(Cleanup::Distance),
+            (_, Some(n), _) if region == Region::Fixed && exact && at >= n && n >= 0x80 => {
+                Value::number(at - n)
+            }
+            (_, Some(n), _) => moved(at.checked_sub(n), exact),
+            (_, _, Some(n)) => moved(at.checked_add(n), exact),
+            _ => Value::FULL,
+        },
+        // Allocations are aligned, so rounding only concerns the distance.
+        0x16 if back == Some(32) => moved(Some(at & !31), exact),
+        0x16 if forward == Some(31) && exact => Value::number(at & 31),
+        0x10 | 0x11 | 0x14 => match (a.address(), b.address()) {
+            (Some((r, x, true)), Some((s, y, true))) if r == s => {
+                let holds = match op {
+                    0x10 => x < y,
+                    0x11 => x > y,
+                    _ => x == y,
+                };
+                Value::Const(Word::from_bool(holds), Some(Cleanup::Bool))
+            }
+            _ => Value::cleaned(Cleanup::Bool),
+        },
+        _ => return None,
+    })
+}
+
+/// Memory as whole words, which is how solc encodes results.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Memory {
+    cells: BTreeMap<(Region, usize), Value>,
+    /// Words stored at this address or further on, as in a loop.
+    beyond: BTreeMap<(Region, usize), Evidence>,
+    /// Where offsets of dynamic elements were stored on some path. They tell a list of texts from a
+    /// list of numbers, so vague stores and merged paths do not remove them.
+    offsets: BTreeSet<(Region, usize)>,
+}
+
+impl Memory {
+    /// Make the bytes from `start` to `end` unknown.
+    fn forget(&mut self, region: Region, start: usize, end: usize) {
+        let first = (region, start.saturating_sub(31));
+        let overlapping: Vec<_> = (self.cells.range(first..))
+            .map(|(key, _)| *key)
+            .take_while(|&(r, at)| r == region && at < end)
+            .collect();
+        for key in overlapping {
+            self.cells.remove(&key);
+        }
+    }
+
+    /// A write to `to` of `len` bytes. If the address is not known, it may be any allocation, but
+    /// not the words below `0x80` that solc reserves.
+    fn clobber(&mut self, to: Value, len: Value) {
+        let len = len.word().map(|word| small(word).unwrap_or(usize::MAX));
+        match to.address() {
+            _ if len == Some(0) => {}
+            Some((region, at, true)) => {
+                let end = len.map_or(usize::MAX, |len| at.saturating_add(len));
+                self.forget(region, at, end);
+                self.offsets
+                    .retain(|&(r, offset)| r != region || offset + 32 <= at || offset >= end);
+            }
+            Some((region, at, false)) => self.forget(region, at, usize::MAX),
+            None => {
+                self.cells
+                    .retain(|&(region, at), _| region == Region::Fixed && at < 0x80);
+                self.beyond.clear();
+            }
+        }
+    }
+
+    fn store(&mut self, to: Value, value: Value) {
+        self.clobber(to, Value::number(32));
+        match to.address() {
+            Some((region, at, true)) if self.cells.len() < MAX_CELLS => {
+                self.cells.insert((region, at), value);
+            }
+            Some((region, at, false)) if self.beyond.len() < MAX_CELLS => {
+                let known = self.beyond.entry((region, at)).or_insert(Evidence::NONE);
+                *known = known.join(value.evidence());
+            }
+            _ => {}
+        }
+        if let Some((region, at, _)) = to.address()
+            && value.evidence().cleanup == Some(Cleanup::Distance)
+            && self.offsets.len() < MAX_CELLS
+        {
+            self.offsets.insert((region, at));
+        }
+    }
+
+    fn load(&self, from: Value) -> Value {
+        match from.address() {
+            Some((region, at, true)) => self.cells.get(&(region, at)).copied(),
+            _ => None,
+        }
+        .unwrap_or(Value::FULL)
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.cells.retain(|key, value| {
+            let Some(other) = other.cells.get(key) else {
+                return false;
+            };
+            *value = value.join(*other);
+            true
+        });
+        for (key, evidence) in &other.beyond {
+            let known = self.beyond.entry(*key).or_insert(Evidence::NONE);
+            *known = known.join(*evidence);
+        }
+        self.offsets.extend(&other.offsets);
+    }
+
+    fn forget_allocation(&mut self, region: Region) {
+        self.cells.retain(|(r, _), _| *r != region);
+        self.beyond.retain(|(r, _), _| *r != region);
+        self.offsets.retain(|(r, _)| *r != region);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Machine {
+    stack: Vec<Value>,
+    memory: Memory,
+    /// A length was rounded to whole words since the last offset of a dynamic result was stored.
+    /// Only `bytes` and `string` need that.
+    rounded: bool,
+}
+
+/// What a call can return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Returned {
+    Words(Vec<Evidence>),
+    /// `bytes` or `string`.
+    Text,
+    /// A dynamic array. `words` is the encoded size of its elements, if that is known and could be a
+    /// multiple of the number of elements.
+    Array {
+        element: Evidence,
+        words: Option<usize>,
+    },
+    /// A dynamic array of dynamic elements, which are not followed.
+    Nested,
+    Unclear,
+}
+
+impl Machine {
+    fn pop(&mut self) -> Value {
+        self.stack.pop().unwrap_or(Value::FULL)
+    }
+
+    /// The word at the free memory pointer's address, as a pointer.
+    ///
+    /// The code that encodes a result starts by reading it, so whatever was cleaned before was cleaned
+    /// for another reason.
+    fn free_memory(&mut self, pc: usize) -> Value {
+        for value in &mut self.stack {
+            *value = value.cleaned_earlier();
+        }
+        if let Some((region, at, true)) = self.memory.load(FREE_POINTER).address() {
+            return Value::Pointer {
+                region,
+                at,
+                exact: true,
+            };
+        }
+        self.allocate(pc)
+    }
+
+    /// Let the free memory pointer point to memory that nothing was written to, named after `pc`.
+    fn allocate(&mut self, pc: usize) -> Value {
+        let region = Region::Allocated(pc);
+        let start = Value::Pointer {
+            region,
+            at: 0,
+            exact: true,
+        };
+        self.memory.forget_allocation(region);
+        for value in self.stack.iter_mut().chain(self.memory.cells.values_mut()) {
+            if *value == Value::End(pc) {
+                *value = start;
+            } else if matches!(value, Value::Pointer { region: r, .. } if *r == region) {
+                *value = Value::FULL;
+            }
+        }
+        self.memory.store(FREE_POINTER, start);
+        start
+    }
+
+    fn join(&mut self, other: &Self) {
+        let len = self.stack.len().min(other.stack.len());
+        self.stack.drain(..self.stack.len() - len);
+        for (value, other) in self
+            .stack
+            .iter_mut()
+            .zip(&other.stack[other.stack.len() - len..])
+        {
+            *value = value.join(*other);
+        }
+        self.memory.join(&other.memory);
+        self.rounded |= other.rounded;
+    }
+
+    /// Read the result that `RETURN(from, len)` hands to the caller.
+    fn returned(&self, from: Value, len: Value) -> Returned {
+        let len = match len {
+            Value::Const(word, _) => match small(word) {
+                Some(0) => return Returned::Words(Vec::new()),
+                Some(len) if len % 32 == 0 => Some(len),
+                _ => return Returned::Unclear,
+            },
+            _ => None,
+        };
+        let Some((region, start, true)) = from.address() else {
+            return Returned::Unclear;
+        };
+        let cell = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
+        let starts_dynamic =
+            matches!(cell(0), Some(Value::Const(word, None)) if *word == Word::new(32));
+        if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
+            return self.returned_dynamic(region, start, len);
+        }
+        match len {
+            Some(len) if len / 32 <= MAX_RETURNED_WORDS => Returned::Words(
+                (0..len / 32)
+                    .map(|i| cell(i).map_or(Evidence::FULL, |value| value.evidence()))
+                    .collect(),
+            ),
+            _ => Returned::Unclear,
+        }
+    }
+
+    fn returned_dynamic(&self, region: Region, start: usize, len: Option<usize>) -> Returned {
+        let data = start + 0x40;
+        let end = len.map_or(usize::MAX, |len| start + len);
+        let words = len.map(|len| len / 32 - 2);
+        let holds_offsets = (self.memory.offsets.range((region, data)..))
+            .next()
+            .is_some_and(|&(r, at)| r == region && at < end);
+        if holds_offsets {
+            return Returned::Nested;
+        }
+        let cells = (self.memory.cells.range((region, data)..))
+            .take_while(|((r, at), _)| *r == region && *at < end);
+        let beyond: Vec<Evidence> = (self.memory.beyond.range((region, data)..))
+            .take_while(|((r, _), _)| *r == region)
+            .map(|(_, evidence)| *evidence)
+            .collect();
+        let element = (cells.clone().map(|(_, value)| value.evidence()))
+            .chain(beyond.iter().copied())
+            .fold(Evidence::NONE, Evidence::join);
+        // Only a text has a terminator right behind its last byte, which is not where a word starts.
+        let is_terminated = cells.clone().any(|((_, at), _)| (at - data) % 32 != 0);
+        // The unused end of its last word may have been cleared.
+        let is_empty = beyond.is_empty() && cells.clone().next().is_none();
+        let could_be_text = matches!(element.cleanup, None | Some(Cleanup::Bytes(_)));
+
+        let stated = self.memory.cells.get(&(region, start + 0x20));
+        if let (Some(words), Some(Value::Const(stated, _))) = (words, stated) {
+            // The length counts the bytes of a text or the elements of an array. If it is one, only the
+            // terminator tells them apart.
+            let stated = small(*stated).unwrap_or(usize::MAX);
+            let is_text = stated.div_ceil(32) == words && (stated > 1 || is_terminated);
+            return if is_text && could_be_text {
+                Returned::Text
+            } else if stated == words && stated > 1 {
+                Returned::Array {
+                    element,
+                    words: None,
+                }
+            } else {
+                Returned::Unclear
+            };
+        }
+        if self.rounded && could_be_text {
+            return Returned::Text;
+        }
+        // Elements of several words are stored at several distances from the loop's pointer.
+        if self.rounded || is_empty || beyond.len() > 1 {
+            return Returned::Unclear;
+        }
+        Returned::Array { element, words }
+    }
+}
+
+/// What the compiler that built the code is known to do.
+#[derive(Debug, Clone, Copy)]
+struct Compiler {
+    /// The code that encodes a result cleans it, whatever happened to the value before.
+    ///
+    /// solc 0.8.2 got an inliner, which can move a value into the block that encodes it, and then the
+    /// optimizer drops a cleanup that changes nothing. So does the via-IR pipeline.
+    encoder_cleans: bool,
+    /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
+    /// v1 copies them as they are.
+    cleans_elements: bool,
+}
+
+impl Compiler {
+    /// `None` if this is not solc. Others return words as they are, which says nothing about types.
+    fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
+        let metadata = analysis.metadata.as_ref();
+        let name = metadata.and_then(|m| m.compiler.as_deref());
+        if name.is_some_and(|name| name != "solc")
+            || (name.is_none() && !program.sets_free_pointer())
+        {
+            return None;
+        }
+        let version = metadata.and_then(|m| m.compiler_version.as_deref());
+        let parts = version.map(|version| {
+            let mut parts = version
+                .split('.')
+                .map_while(|part| part.parse::<u32>().ok());
+            std::array::from_fn(|_| parts.next().unwrap_or(0))
+        });
+        // Metadata without a version is older than 0.5.9.
+        let parts: Option<[u32; 3]> = parts.or(name.map(|_| [0, 0, 0]));
+        Some(Self {
+            encoder_cleans: parts.is_some_and(|parts| parts < [0, 8, 2]),
+            cleans_elements: parts.is_some_and(|parts| parts >= [0, 8, 0]),
+        })
+    }
+}
+
+/// The return types that all observations of one function agree on. `?` stands for a word whose type
+/// the code does not show.
+fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>> {
+    let name = |evidence: Evidence| evidence.type_name(compiler.encoder_cleans);
+    let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
+    let mut words: Option<Vec<Evidence>> = None;
+    let (mut texts, mut arrays) = (false, Vec::new());
+    for returned in observed {
+        match returned {
+            Returned::Unclear => {}
+            Returned::Nested => return None,
+            Returned::Text => texts = true,
+            Returned::Array { element, words } => arrays.push((*element, *words)),
+            Returned::Words(found) => match &mut words {
+                Some(known) if known.len() == found.len() => {
+                    for (known, found) in known.iter_mut().zip(found) {
+                        *known = known.join(*found);
+                    }
+                }
+                Some(_) => return None,
+                None => words = Some(found.clone()),
+            },
+        }
+    }
+    match (words, texts, arrays.is_empty()) {
+        (Some(words), false, true) => {
+            Some(words.into_iter().map(|w| or_unknown(name(w))).collect())
+        }
+        (None, true, true) => Some(vec!["string".to_string()]),
+        (None, false, false) => {
+            // Unrolled rounds of a loop show the size of an element.
+            let sizes = arrays.iter().filter_map(|(_, words)| *words);
+            if sizes.reduce(gcd).is_some_and(|size| size > 1) {
+                return None;
+            }
+            let element = (arrays.into_iter())
+                .map(|(element, _)| element)
+                .reduce(Evidence::join)?;
+            let is_known =
+                compiler.cleans_elements || (element.cleanup.is_some() && !element.early);
+            Some(vec![or_unknown(name(element).filter(|_| is_known)) + "[]"])
+        }
+        _ => None,
+    }
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+struct Program<'a> {
+    code: &'a [u8],
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+}
+
+/// States seen at one block and set of return addresses.
+#[derive(Default)]
+struct Visits {
+    exact: HashSet<u64>,
+    merged: Option<Machine>,
+}
+
+impl Program<'_> {
+    /// Whether the first block sets up solc's free memory pointer.
+    fn sets_free_pointer(&self) -> bool {
+        let Some(block) = self.cfg.blocks.get(&0) else {
+            return false;
+        };
+        let mut machine = Machine::default();
+        for insn in &self.insns[block.insn_start..block.insn_end] {
+            if !matches!(self.step(0, &mut machine, insn), Step::Next) {
+                break;
+            }
+        }
+        let start = machine.memory.load(FREE_POINTER).word().and_then(small);
+        start.is_some_and(|start| start >= 0x60)
+    }
+
+    /// Everything a call with `selector` was seen to return. `exact_visits` as [`MAX_EXACT_VISITS`].
+    fn run(&self, selector: u32, exact_visits: usize, budget: &mut usize) -> Vec<Returned> {
+        let mut observed = Vec::new();
+        let mut visits: HashMap<(usize, Vec<(usize, usize)>), Visits> = HashMap::new();
+        let mut work = vec![(0, Machine::default())];
+        let mut left = MAX_FUNCTION_WORK.min(*budget);
+        let limit = left;
+        while let Some((pc, mut machine)) = work.pop() {
+            let Some(block) = self.cfg.blocks.get(&pc) else {
+                continue; // Running off the end of the code is an implicit `STOP`.
+            };
+            let cost = block.insn_end - block.insn_start
+                + (machine.stack.len() + machine.memory.cells.len()) / 8;
+            let Some(rest) = left.checked_sub(cost) else {
+                left = 0;
+                break;
+            };
+            left = rest;
+            let addresses = (machine.stack.iter().rev().enumerate())
+                .filter_map(|(depth, value)| match value {
+                    Value::Const(word, None) => Some((depth, small(*word)?)),
+                    _ => None,
+                })
+                .filter(|(_, address)| self.cfg.valid_jumpdests.contains(address))
+                .collect();
+            let seen = visits.entry((pc, addresses)).or_default();
+            if seen.exact.len() < exact_visits {
+                let mut hasher = DefaultHasher::new();
+                machine.hash(&mut hasher);
+                if !seen.exact.insert(hasher.finish()) {
+                    continue;
+                }
+            } else if let Some(merged) = &mut seen.merged {
+                let before = merged.clone();
+                merged.join(&machine);
+                if *merged == before {
+                    continue;
+                }
+                machine = merged.clone();
+            } else {
+                seen.merged = Some(machine.clone());
+            }
+            let insns = &self.insns[block.insn_start..block.insn_end];
+            let mut next = vec![block.end_pc];
+            for insn in insns {
+                match self.step(selector, &mut machine, insn) {
+                    Step::Next => {}
+                    Step::Return(returned) => {
+                        if observed.len() < MAX_OBSERVED && !observed.contains(&returned) {
+                            observed.push(returned);
+                        }
+                        next.clear();
+                        break;
+                    }
+                    Step::Halt => {
+                        next.clear();
+                        break;
+                    }
+                    Step::Jump(target, condition) => {
+                        if condition.is_nonzero() == Some(true) {
+                            next.clear();
+                        }
+                        if condition.is_nonzero() != Some(false) {
+                            let target = target.word().and_then(small);
+                            next.extend(target.filter(|pc| self.cfg.valid_jumpdests.contains(pc)));
+                        }
+                        break;
+                    }
+                }
+            }
+            work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+        }
+        *budget -= limit - left;
+        observed
+    }
+
+    fn step(&self, selector: u32, machine: &mut Machine, insn: &Instruction) -> Step {
+        let op = insn.opcode;
+        if op.is_push() {
+            // Deployment fills in immutables, which solc leaves room for with a `PUSH32`. Literals
+            // are pushed at their minimal width, so a leading zero byte gives one away.
+            let is_immutable = op.byte == 0x7f && insn.immediate.first() == Some(&0);
+            let word = insn.imm_as_word32().filter(|_| !is_immutable);
+            machine
+                .stack
+                .push(word.map_or(Value::FULL, |w| Value::Const(Word::from_be_bytes(w), None)));
+            return Step::Next;
+        }
+        if let Some(depth) = op.dup_depth() {
+            let at = machine.stack.len().checked_sub(depth.into());
+            let value = at.map_or(Value::FULL, |at| machine.stack[at]);
+            machine.stack.push(value);
+            return Step::Next;
+        }
+        if let Some(depth) = op.swap_depth() {
+            let depth = usize::from(depth);
+            if machine.stack.len() <= depth {
+                let missing = depth + 1 - machine.stack.len();
+                machine.stack.splice(0..0, vec![Value::FULL; missing]);
+            }
+            let top = machine.stack.len() - 1;
+            machine.stack.swap(top, top - depth);
+            return Step::Next;
+        }
+        let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
+        let result = match (op.byte, inputs.as_slice()) {
+            (0x00 | 0xfe | 0xff, _) => {
+                return if op.byte == 0x00 {
+                    Step::Return(Returned::Words(Vec::new()))
+                } else {
+                    Step::Halt
+                };
+            }
+            (0xf3, &[from, len]) => return Step::Return(machine.returned(from, len)),
+            (0xfd, _) => return Step::Halt,
+            (0x56, &[target]) => return Step::Jump(target, Value::number(1)),
+            (0x57, &[target, condition]) => return Step::Jump(target, condition),
+            // An enum is not cleaned but checked: a value past its last member is an error.
+            (0x10 | 0x11, &[value @ Value::Unknown(evidence), Value::Const(members, _)])
+            | (0x10 | 0x11, &[Value::Const(members, _), value @ Value::Unknown(evidence)])
+                if evidence.cleanup == Some(Cleanup::Uint(8)) && members <= Word::new(256) =>
+            {
+                let checked = Value::Unknown(Evidence {
+                    early: false,
+                    ..evidence
+                });
+                for copy in machine.stack.iter_mut().filter(|copy| **copy == value) {
+                    *copy = checked;
+                }
+                Value::cleaned(Cleanup::Bool)
+            }
+            (0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d, &[a, b]) => {
+                if op.byte == 0x16 && is_rounding(a, b) {
+                    machine.rounded = true;
+                }
+                binary(op.byte, a, b, selector, insn.pc)
+            }
+            (0x15, &[value]) => match value.is_nonzero() {
+                Some(nonzero) => Value::Const(Word::from_bool(!nonzero), Some(Cleanup::Bool)),
+                None => Value::cleaned(Cleanup::Bool),
+            },
+            (0x19, &[value]) => match value.word().and_then(|w| Word::apply_unary(0x19, w)) {
+                Some(word) => Value::Const(word, None),
+                None => Value::FULL,
+            },
+            // Addresses need no cleanup, and the optimizer knows.
+            (0x30 | 0x32 | 0x33 | 0x41, _) => Value::cleaned(Cleanup::Uint(160)),
+            (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
+            (0x36, _) => Value::CalldataSize,
+            (0x58, _) => Value::number(insn.pc),
+            (0x51, &[from]) if from.word() == Some(Word::new(0x40)) => machine.free_memory(insn.pc),
+            (0x51, &[from]) => machine.memory.load(from).cleaned_earlier(),
+            (0x52, &[to, Value::End(at)]) if to.word() == Some(Word::new(0x40)) => {
+                machine.allocate(at);
+                return Step::Next;
+            }
+            (0x52, &[to, value]) => {
+                if value == Value::number(32) {
+                    machine.rounded = false;
+                }
+                machine.memory.store(to, value);
+                return Step::Next;
+            }
+            (0x53, &[to, _]) => {
+                machine.memory.clobber(to, Value::number(1));
+                return Step::Next;
+            }
+            (0x39, &[to, from, len]) => {
+                machine.memory.clobber(to, len);
+                if let Some(word) = self.code_word(from, len) {
+                    machine.memory.store(to, Value::Const(word, None));
+                }
+                return Step::Next;
+            }
+            (0x37 | 0x3e | 0x5e, &[to, _, len]) | (0x3c, &[_, to, _, len]) => {
+                machine.memory.clobber(to, len);
+                return Step::Next;
+            }
+            (0xf1 | 0xf2, &[.., to, len]) | (0xf4 | 0xfa, &[.., to, len]) => {
+                machine.memory.clobber(to, len);
+                Value::FULL
+            }
+            _ if op.is_unknown() => return Step::Halt,
+            _ => Value::FULL,
+        };
+        machine
+            .stack
+            .extend(std::iter::repeat_n(result, op.outputs.into()));
+        Step::Next
+    }
+
+    /// One word that `CODECOPY` reads. solc keeps constants that are used often behind the code.
+    fn code_word(&self, from: Value, len: Value) -> Option<Word> {
+        let from = from.word().and_then(small)?;
+        let bytes = self.code.get(from..from.checked_add(32)?)?;
+        let is_word = len.word() == Some(Word::new(32));
+        is_word.then(|| Word::from_be_bytes(std::array::from_fn(|i| bytes[i])))
+    }
+}
+
+/// Whether `AND(a, b)` rounds a length that is not known to whole words, or takes the remainder.
+fn is_rounding(a: Value, b: Value) -> bool {
+    let is_mask = |value: Value| {
+        value.word().is_some_and(|word| {
+            word == Word::new(31) || Word::apply_unary(0x19, word) == Some(Word::new(31))
+        })
+    };
+    (is_mask(a) && b.word().is_none()) || (is_mask(b) && a.word().is_none())
+}
+
+enum Step {
+    Next,
+    Jump(Value, Value),
+    Return(Returned),
+    Halt,
+}
+
+/// Stands for a word whose type the code does not show.
+pub(super) const UNKNOWN: &str = "?";
+
+/// The return types of each selector of `analysis`, as far as `code` shows them.
+///
+/// `code` is the runtime that `analysis` describes. Selectors whose result is not understood are left
+/// out. An empty list means that nothing is returned, and `?` is a word of unknown type.
+pub fn return_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<String, Vec<String>> {
+    let mut budget = MAX_CONTRACT_WORK;
+    return_types_within(code, analysis, &mut budget)
+}
+
+/// Functions that `budget` does not cover are left out.
+fn return_types_within(
+    code: &[u8],
+    analysis: &ContractAnalysis,
+    budget: &mut usize,
+) -> BTreeMap<String, Vec<String>> {
+    let mut types = BTreeMap::new();
+    let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = Program {
+        code,
+        insns: &insns,
+        cfg: &cfg,
+    };
+    let Some(compiler) = Compiler::detect(analysis, &program) else {
+        return types;
+    };
+    for function in &analysis.dispatch.functions {
+        let digits = function.selector.trim_start_matches("0x");
+        let Ok(selector) = u32::from_str_radix(digits, 16) else {
+            continue;
+        };
+        let mut observed = program.run(selector, MAX_EXACT_VISITS, budget);
+        if observed.is_empty() {
+            observed = program.run(selector, 0, budget);
+        }
+        if let Some(found) = agreed_types(&observed, compiler) {
+            types.insert(function.selector.clone(), found);
+        }
+    }
+    types
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze_bytecode;
+
+    /// A contract in the manner of solc whose functions all run `body`, which starts at the returned PC.
+    fn contract(functions: u32, body: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
+        let mut code = hex::decode("60806040525f3560e01c").unwrap();
+        let start = (code.len() + 11 * functions as usize + 3) as u16;
+        for i in 0..functions {
+            code.extend([0x80, 0x63]);
+            code.extend((0x1000 + i).to_be_bytes());
+            code.extend([0x14, 0x61]);
+            code.extend(start.to_be_bytes());
+            code.push(0x57);
+        }
+        code.extend([0x5f, 0x5f, 0xfd]);
+        code.extend(body(start));
+        code
+    }
+
+    /// `JUMPDEST`, and `return sload(0)`.
+    const RETURN_WORD: [u8; 13] = [
+        0x5b, 0x60, 0x40, 0x51, 0x5f, 0x54, 0x81, 0x52, 0x60, 0x20, 0x90, 0xf3, 0x00,
+    ];
+
+    #[test]
+    fn the_budget_covers_all_functions_together() {
+        let code = contract(60, |_| RETURN_WORD.to_vec());
+        let analysis = analyze_bytecode(&code).0;
+        assert_eq!(return_types(&code, &analysis).len(), 60);
+
+        let mut budget = 2_000;
+        let found = return_types_within(&code, &analysis, &mut budget);
+        assert!((1..60).contains(&found.len()), "{}", found.len());
+        assert!(found.values().all(|types| types == &["uint256"]));
+    }
+
+    /// Each of the branches leaves one of two addresses on the stack, so no two paths are alike.
+    #[test]
+    fn one_function_cannot_use_up_the_budget() {
+        let code = contract(1, |start| {
+            let mut body = Vec::new();
+            for _ in 0..16 {
+                let this = start + body.len() as u16;
+                let (other, next) = (this + 13, this + 21);
+                let push = |to: u16| [0x61, (to >> 8) as u8, to as u8];
+                // if (timestamp) goto other; push this; goto next;
+                body.extend([0x5b, 0x42]);
+                body.extend(push(other));
+                body.push(0x57);
+                body.extend([push(this), push(next)].concat());
+                body.push(0x56);
+                // other: push other; goto next;
+                body.push(0x5b);
+                body.extend([push(other), push(next)].concat());
+                body.push(0x56);
+            }
+            body.extend(RETURN_WORD);
+            body
+        });
+        let analysis = analyze_bytecode(&code).0;
+        let mut budget = MAX_CONTRACT_WORK;
+        return_types_within(&code, &analysis, &mut budget);
+        let spent = MAX_CONTRACT_WORK - budget;
+        let limits = MAX_FUNCTION_WORK / 2..=2 * MAX_FUNCTION_WORK;
+        assert!(limits.contains(&spent), "{spent}");
+    }
+}
