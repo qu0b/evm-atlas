@@ -7,6 +7,9 @@
 //! - ABI coder v1 clears the unused bits when it loads the value. A value that is used as it is uses
 //!   all bits, and one that is never used says nothing.
 //!
+//! ABI coder v1 copies arrays to memory as they are, and solc does not clean what it loads from there. Then
+//! the element is followed to where it is used. Arithmetic, and a copy of the whole array, say nothing.
+//!
 //! An offset is recognized by the calldata that is read behind it, and what lies there by the factor
 //! between the length and the bytes it stands for: 1 for `bytes`, 32 per word of an array element.
 //!
@@ -37,6 +40,11 @@ const MAX_CONTRACT_STEPS: usize = 1_000_000;
 const MAX_VISITS: usize = 12;
 const MAX_PENDING: usize = 256;
 const MAX_MEMORY_WORDS: usize = 128;
+/// Arrays in memory that one path keeps track of, and elements of them that one function stores.
+const MAX_COPIED: usize = 16;
+const MAX_ELEMENT_STORES: usize = 256;
+/// Where solc keeps the address of the free memory.
+const FREE_POINTER: usize = 0x40;
 const MAX_STACK: usize = 1024;
 /// Stack items that take as long to copy as one instruction.
 const ITEMS_PER_STEP: usize = 8;
@@ -102,8 +110,10 @@ type WordId = u16;
 enum Value {
     Const(Word),
     Unknown,
-    /// An unknown number of elements of this many bytes.
-    Index(u32),
+    /// An unknown number of elements of this many bytes, plus the second.
+    Index(u32, i64),
+    /// A place in memory behind an array of unknown size.
+    Memory(Place),
     /// `CALLDATASIZE` minus this.
     Size(i64),
     /// `CALLDATASIZE` minus a [`Value::Pointer`].
@@ -130,6 +140,26 @@ enum Value {
     },
 }
 
+/// A place in memory. solc puts each array behind the one before, so that all but the first are at an
+/// unknown distance from the start. Each unknown distance begins a new region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    /// 0 counts from the start of the memory.
+    region: u16,
+    at: i64,
+    /// An unknown number of elements lies in between.
+    repeated: bool,
+}
+
+/// Elements behind an offset in the calldata that were copied to memory.
+#[derive(Debug, Clone, Copy)]
+struct Copied {
+    source: WordId,
+    /// Where they start in the calldata, counted like [`Value::Pointer`], and in memory.
+    from: i64,
+    to: Place,
+}
+
 const ZERO: Value = Value::Const([0; 32]);
 
 fn number(n: usize) -> Value {
@@ -151,6 +181,13 @@ fn small(word: &Word) -> Option<i64> {
 
 fn offset(word: &Word) -> Option<usize> {
     small(word).and_then(|n| usize::try_from(n).ok())
+}
+
+/// A distance times a factor. What is larger than any calldata or memory is no distance, and a function has
+/// too few steps to leave the number range by adding up the others.
+fn scaled(distance: i64, factor: u32) -> Option<i64> {
+    let product = distance.checked_mul(factor.into())?;
+    (product.unsigned_abs() <= u32::MAX.into()).then_some(product)
 }
 
 /// `n` if the word is `2**n`.
@@ -192,6 +229,8 @@ struct Evidence {
     unit_in_memory: Option<u32>,
     /// The elements behind the length are copied as they are.
     copied: bool,
+    /// Loaded from such a copy.
+    is_in_memory: bool,
     /// Bytes behind the length that are copied whatever it is, and the largest length. Vyper has a limit
     /// for each `Bytes[limit]` and copies all of it.
     capacity: Option<u32>,
@@ -288,9 +327,55 @@ struct Calldata {
     words: Vec<Loaded>,
     /// Size of the parameters that the code asks for.
     size: Option<i64>,
+    /// Elements of arrays in memory that are stored as they are: by which instruction, and where to.
+    element_stores: Vec<(usize, WordId, Option<Place>)>,
 }
 
 impl Calldata {
+    /// An element that is stored as it is uses all bits, unless the whole array is copied. Then the same
+    /// instruction stores the next element behind it, and ABI coder v1 cleans none of them.
+    fn use_stored_elements(&mut self) {
+        let stores = std::mem::take(&mut self.element_stores);
+        for &(pc, word, to) in &stores {
+            let element = self.words[usize::from(word)];
+            let is_copy = stores.iter().any(|&(other_pc, other, other_to)| {
+                let next = self.words[usize::from(other)];
+                let distance = next.at - element.at;
+                other_pc == pc
+                    && next.parent == element.parent
+                    && distance != 0
+                    && match (to, other_to) {
+                        (Some(to), Some(other_to)) => {
+                            to.region == other_to.region && other_to.at - to.at == distance
+                        }
+                        _ => true,
+                    }
+            });
+            if to.is_some_and(|to| !to.repeated) && !is_copy {
+                self.evidence(word).used = true;
+            }
+        }
+    }
+
+    /// The value as a place in memory.
+    fn place(&self, value: Value) -> Option<Place> {
+        let (at, repeated) = match value {
+            Value::Const(word) => (small(&word).filter(|&at| at >= 0)?, false),
+            Value::Index(unit, at) if unit % 32 == 0 => (at, true),
+            // An index that is a parameter. The length of an array leads to the end of it.
+            Value::Linear(word, times, at) if times % 32 == 0 && self.array_of(word).is_none() => {
+                (at, true)
+            }
+            Value::Memory(place) => return Some(place),
+            _ => return None,
+        };
+        Some(Place {
+            region: 0,
+            at,
+            repeated,
+        })
+    }
+
     fn load(&mut self, parent: Option<WordId>, at: i64, repeated: bool) -> Value {
         let known = (self.words.iter())
             .position(|w| (w.parent, w.at, w.repeated) == (parent, at, repeated));
@@ -311,6 +396,18 @@ impl Calldata {
 
     fn evidence(&mut self, word: WordId) -> &mut Evidence {
         &mut self.words[usize::from(word)].evidence
+    }
+
+    /// An element of an array in memory, as it was loaded.
+    fn is_in_memory(&mut self, value: Value) -> bool {
+        matches!(value, Value::Raw(word) if self.evidence(word).is_in_memory)
+    }
+
+    /// The value is an operand that the EVM takes for an address: it ignores all other bits.
+    fn use_address(&mut self, value: Value) {
+        if let Value::Raw(word) = value {
+            self.evidence(word).clean(Cleanup::Uint(160));
+        }
     }
 
     /// The value is an operand of something that needs all bits of its type.
@@ -377,7 +474,11 @@ impl Calldata {
             },
             Value::Size(m) => Value::Size(m - n),
             Value::Room(word, at) => Value::Room(word, at - n),
-            Value::Index(unit) => Value::Index(unit),
+            Value::Index(unit, m) => Value::Index(unit, m + n),
+            Value::Memory(place) => Value::Memory(Place {
+                at: place.at + n,
+                ..place
+            }),
             _ => Value::Unknown,
         };
         match (a, b) {
@@ -387,11 +488,25 @@ impl Calldata {
             _ => {}
         }
         for (a, b) in [(a, b), (b, a)] {
+            if let Value::Memory(place) = a {
+                let more = match b {
+                    Value::Index(_, more) => more,
+                    Value::Linear(word, _, more) if self.array_of(word).is_none() => more,
+                    Value::Unknown => 0,
+                    _ => return Value::Unknown,
+                };
+                return Value::Memory(Place {
+                    at: place.at + more,
+                    repeated: true,
+                    ..place
+                });
+            }
             let Some((word, at, _)) = self.pointer(a) else {
                 continue;
             };
             match b {
-                Value::Index(_) => {
+                Value::Index(_, more) => {
+                    let at = at + more;
                     let repeated = true;
                     return Value::Pointer { word, at, repeated };
                 }
@@ -450,10 +565,14 @@ impl Calldata {
         let (word, times, plus) = match value {
             Value::Raw(word) => (word, 1, 0),
             Value::Linear(word, times, plus) => (word, times, plus),
-            Value::Index(unit) => return Value::Index(unit.saturating_mul(factor)),
-            _ => return Value::Index(factor),
+            Value::Index(unit, plus) => {
+                return scaled(plus, factor).map_or(Value::Unknown, |plus| {
+                    Value::Index(unit.saturating_mul(factor), plus)
+                });
+            }
+            _ => return Value::Index(factor, 0),
         };
-        match (times.checked_mul(factor), plus.checked_mul(factor.into())) {
+        match (times.checked_mul(factor), scaled(plus, factor)) {
             (Some(times), Some(plus)) => {
                 if let Some(array) = self.array_of(word)
                     && times % 32 == 0
@@ -660,6 +779,13 @@ impl Calldata {
             (Value::Const(word), other) | (other, Value::Const(word)) => (Some(word), other),
             _ => (None, Value::Unknown),
         };
+        // solc does not clean what it loads from memory. The low bits of these results do not depend on
+        // the high bits of the operands, so it cleans the result, if at all.
+        let is_modular = matches!(op, 0x01..=0x03 | 0x16..=0x18 | 0x1b);
+        let is_mask = op == 0x16 && constant.is_some();
+        if is_modular && !is_mask && (self.is_in_memory(a) || self.is_in_memory(b)) {
+            return Value::Unknown;
+        }
         let amount = |word: Word| offset(&word).filter(|n| *n < 256).map(|n| n as u16);
         match (op, constant, other) {
             (0x16, Some(mask), Value::Raw(word)) => {
@@ -678,7 +804,7 @@ impl Calldata {
                 self.set_unit(word, 1);
                 return Value::Unknown;
             }
-            (0x16, Some(_), Value::Index(unit)) => return Value::Index(unit),
+            (0x16, Some(_), Value::Index(..)) => return other,
             (0x0b, _, Value::Raw(word)) => {
                 if let Value::Const(last) = a
                     && let Some(last @ 0..31) = amount(last)
@@ -899,6 +1025,9 @@ struct Machine {
     pc: usize,
     stack: Vec<Value>,
     memory: BTreeMap<usize, Stored>,
+    copied: Vec<Copied>,
+    /// The last region of the memory that this path has reached.
+    region: u16,
     /// Something that is not in `memory` was written, so what is missing there need not be zero.
     is_written: bool,
 }
@@ -950,6 +1079,34 @@ impl Machine {
             return Value::Unknown;
         }
         Value::Const(word)
+    }
+
+    /// The word of the calldata that was copied to this place, as an element of an array.
+    fn load_copied(&self, calldata: &mut Calldata, place: Option<Place>) -> Value {
+        let Some(place) = place else {
+            return Value::Unknown;
+        };
+        let array = (self.copied.iter())
+            .filter(|c| c.to.region == place.region && c.to.at <= place.at)
+            .max_by_key(|c| c.to.at);
+        let Some(array) = array else {
+            return Value::Unknown;
+        };
+        let at = array.from + place.at - array.to.at;
+        let element = calldata.load(Some(array.source), at, place.repeated);
+        if let Value::Raw(word) = element {
+            calldata.evidence(word).is_in_memory = true;
+        }
+        element
+    }
+
+    /// Something else is stored in the arrays that were copied to around here.
+    fn overwrite_copied(&mut self, place: Option<Place>) {
+        if let Some(place) = place
+            && (place.region != 0 || place.repeated)
+        {
+            (self.copied).retain(|c| c.to.region != place.region || c.to.at > place.at);
+        }
     }
 
     /// Store the first `len` bytes of the value.
@@ -1010,6 +1167,8 @@ impl<'a> Runner<'a> {
             pc: 0,
             stack: Vec::new(),
             memory: BTreeMap::new(),
+            copied: Vec::new(),
+            region: 0,
             is_written: false,
         }]);
         let mut steps = MAX_FUNCTION_STEPS.min(self.steps);
@@ -1044,6 +1203,7 @@ impl<'a> Runner<'a> {
             }
         }
         self.steps += steps;
+        calldata.use_stored_elements();
         calldata.is_cut_off = steps == 0 && !is_full;
         calldata
     }
@@ -1157,24 +1317,59 @@ impl<'a> Runner<'a> {
             0x36 => Value::Size(0),
             0x38 => number(self.code.len()),
             0x51 => {
-                let at = known(machine.stack.pop()?);
-                at.map_or(Value::Unknown, |at| machine.load(at))
+                let address = machine.stack.pop()?;
+                let stored = known(address).map(|at| machine.load(at));
+                match stored.filter(|&value| value != Value::Unknown) {
+                    Some(value) => value,
+                    None => machine.load_copied(calldata, calldata.place(address)),
+                }
             }
             0x52 => {
-                let at = known(machine.stack.pop()?);
-                let value = machine.stack.pop()?;
-                calldata.use_value(value);
-                if let Some(at) = at {
+                let address = machine.stack.pop()?;
+                let mut value = machine.stack.pop()?;
+                let place = calldata.place(address);
+                match value {
+                    Value::Raw(word) if calldata.evidence(word).is_in_memory => {
+                        let store = (pc, word, place);
+                        let stores = &mut calldata.element_stores;
+                        if stores.len() < MAX_ELEMENT_STORES && !stores.contains(&store) {
+                            stores.push(store);
+                        }
+                    }
+                    _ => calldata.use_value(value),
+                }
+                machine.overwrite_copied(place);
+                if known(address) == Some(FREE_POINTER)
+                    && self.sets_free_pointer
+                    && !matches!(value, Value::Const(_))
+                    && !matches!(value, Value::Memory(place) if !place.repeated)
+                {
+                    machine.region = machine.region.saturating_add(1);
+                    let (region, at, repeated) = (machine.region, 0, false);
+                    value = Value::Memory(Place {
+                        region,
+                        at,
+                        repeated,
+                    });
+                }
+                if let Some(at) = known(address) {
                     machine.store(at, value, 32);
                 }
                 return Some(None);
             }
             0x37 | 0x39 => {
-                let to = known(machine.stack.pop()?);
+                let address = machine.stack.pop()?;
+                let to = known(address);
                 let from = machine.stack.pop()?;
                 let len = machine.stack.pop()?;
-                if op == 0x37 {
-                    copy_calldata(calldata, from, len);
+                let to_place = calldata.place(address);
+                machine.overwrite_copied(to_place);
+                if op == 0x37
+                    && let Some((source, from)) = copy_calldata(calldata, from, len)
+                    && let Some(to) = to_place.filter(|to| !to.repeated && self.sets_free_pointer)
+                    && machine.copied.len() < MAX_COPIED
+                {
+                    machine.copied.push(Copied { source, from, to });
                 }
                 if let (Some(to), Some(len)) = (to, known(len)) {
                     // Vyper copies the selector to the end of a word.
@@ -1215,8 +1410,19 @@ impl<'a> Runner<'a> {
                 let info = crate::opcode::decode_opcode(op);
                 let (inputs, outputs) = (info.inputs, info.outputs);
                 let rest = (machine.stack.len()).checked_sub(usize::from(inputs))?;
-                for value in machine.stack.split_off(rest) {
-                    calldata.use_value(value);
+                let address = match op {
+                    // BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH
+                    0x31 | 0x3b | 0x3c | 0x3f => Some(0),
+                    // CALL, CALLCODE, DELEGATECALL, STATICCALL
+                    0xf1 | 0xf2 | 0xf4 | 0xfa => Some(1),
+                    _ => None,
+                };
+                for (i, value) in machine.stack.split_off(rest).into_iter().rev().enumerate() {
+                    if address == Some(i) {
+                        calldata.use_address(value);
+                    } else {
+                        calldata.use_value(value);
+                    }
                 }
                 if info.is_terminator {
                     return None;
@@ -1252,11 +1458,10 @@ fn push_len(op: u8) -> usize {
     usize::from(op.wrapping_sub(0x5f)) * usize::from(matches!(op, 0x60..=0x7f))
 }
 
-/// `CALLDATACOPY` of data behind an offset shows what its length counts.
-fn copy_calldata(calldata: &mut Calldata, from: Value, len: Value) {
-    let Some((source, at, _)) = calldata.pointer(from) else {
-        return;
-    };
+/// `CALLDATACOPY` of data behind an offset shows what its length counts. If these are the elements of an
+/// array, this is the offset, and where the elements start behind it.
+fn copy_calldata(calldata: &mut Calldata, from: Value, len: Value) -> Option<(WordId, i64)> {
+    let (source, at, _) = calldata.pointer(from)?;
     let (length, unit) = match len {
         Value::Const(size) => {
             let capacity = offset(&size).and_then(|size| u32::try_from(size).ok()?.checked_sub(32));
@@ -1264,17 +1469,19 @@ fn copy_calldata(calldata: &mut Calldata, from: Value, len: Value) {
                 calldata.evidence(source).is_offset = true;
                 calldata.evidence(source).capacity = capacity.filter(|&n| n > 0);
             }
-            return;
+            return None;
         }
         Value::Raw(word) => (word, 1),
         Value::Linear(word, unit, _) => (word, unit),
-        _ => return,
+        _ => return None,
     };
-    if calldata.words[usize::from(length)].parent == Some(source) {
-        calldata.evidence(source).is_offset = true;
-        calldata.set_unit(length, unit);
-        calldata.evidence(source).copied |= unit > 1;
+    if calldata.words[usize::from(length)].parent != Some(source) {
+        return None;
     }
+    calldata.evidence(source).is_offset = true;
+    calldata.set_unit(length, unit);
+    calldata.evidence(source).copied |= unit > 1;
+    (unit > 1).then_some((source, at))
 }
 
 fn hash(machine: &Machine, start: Option<usize>, len: Option<usize>) -> Value {

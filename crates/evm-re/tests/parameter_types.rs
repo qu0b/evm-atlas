@@ -14,6 +14,7 @@ const MATRIX: &str = include_str!("fixtures/parameters/matrix.txt");
 const STOP: u8 = 0x00;
 const ADD: u8 = 0x01;
 const MUL: u8 = 0x02;
+const DIV: u8 = 0x04;
 const EXP: u8 = 0x0a;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
@@ -23,12 +24,15 @@ const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const NOT: u8 = 0x19;
 const SHR: u8 = 0x1c;
+const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const EXTCODESIZE: u8 = 0x3b;
 const POP: u8 = 0x50;
 const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
+const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
@@ -39,6 +43,7 @@ const PUSH2: u8 = 0x61;
 const PUSH4: u8 = 0x63;
 const PUSH20: u8 = 0x73;
 const DUP1: u8 = 0x80;
+const SWAP1: u8 = 0x90;
 const REVERT: u8 = 0xfd;
 
 /// The functions of the probes and what is known about them. `bytes32` cannot be told from `uint256`,
@@ -63,6 +68,16 @@ const SOLC_STRUCTS: &[(&str, &str)] = &[
     ("accounts(address[],bytes[])", "address[] bytes[]"),
     ("converted(uint256,uint256)", "uint256 uint256"),
     ("unread(uint256,address)", "uint256 address"),
+];
+const SOLC_ARRAYS: &[(&str, &str)] = &[
+    ("pay(address[],uint256[])", "address[] uint256[]"),
+    ("mixed(bytes,uint16[])", "bytes uint16[]"),
+    ("flags(bool[],bytes4[])", "bool[] bytes4[]"),
+    ("chosen(uint256,uint64[])", "uint256 uint64[]"),
+    ("since(uint32[])", "uint32[]"),
+    ("sizes(address[])", "address[]"),
+    ("passedOn(address[])", "address[]"),
+    ("counted(address[])", "address[]"),
 ];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
@@ -98,8 +113,10 @@ fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String])
 fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Option<&'static str> {
     let minor: u32 = compiler.split('.').nth(1)?.parse().ok()?;
     match (signature, contract) {
-        // ABI coder v1 copies the elements to memory without a look at them.
-        ("numberList(uint256[],address)", _) if minor < 8 => Some("?[] address"),
+        // ABI coder v1 copies the elements to memory without a look at them, and so does the function.
+        ("passedOn(address[])" | "counted(address[])", _) if minor < 8 => Some("?[]"),
+        // Only the difference is cleaned, which can also be a conversion.
+        ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // An index into two elements, checked like an enum with two members.
         ("index(uint256)", "ValueProbe") if mode == "via-ir-optimized" => Some("?"),
         ("index(uint256)", "VyperProbe") if minor >= 3 && compiler != "0.3.1" => Some("?"),
@@ -119,6 +136,7 @@ fn compiled_functions_have_the_types_of_their_source() {
         let functions = match contract {
             "ValueProbe" => SOLC_VALUES,
             "StructProbe" => SOLC_STRUCTS,
+            "ArrayProbe" => SOLC_ARRAYS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -134,7 +152,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 41);
+    assert_eq!(rows, 58);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -324,6 +342,87 @@ fn functions_that_were_not_run_have_unknown_parameters() {
     assert_eq!((&found[0][..], &found[199][..]), ("", "?"));
 }
 
+/// Where [`copy_list`] puts the first element.
+const LIST: u8 = 0xa0;
+
+/// `calldatacopy(LIST, start + 32, 32 * calldata[start])` with `start = 4 + calldata[4]`.
+fn copy_list() -> Vec<u8> {
+    let mut code = first_parameter();
+    code.extend([PUSH1, 4, ADD, DUP1, CALLDATALOAD, PUSH1, 32, MUL, SWAP1]);
+    code.extend([PUSH1, 32, ADD, PUSH1, LIST, CALLDATACOPY]);
+    code
+}
+
+fn list_type(body: &[u8]) -> String {
+    types(&solc(&[&copy_list(), body].concat()))
+}
+
+const FIRST_ELEMENT: [u8; 3] = [PUSH1, LIST, MLOAD];
+
+#[test]
+fn an_element_in_memory_has_not_been_cleaned() {
+    let with = |rest: &[u8]| list_type(&[&FIRST_ELEMENT, rest].concat());
+    assert_eq!(
+        with(&[&address_mask()[..], &[AND], &KEEP].concat()),
+        "address[]"
+    );
+    assert_eq!(with(&KEEP), "uint256[]");
+    // A sum is cleaned after it is calculated, a quotient cannot be.
+    assert_eq!(with(&[&[PUSH1, 3, ADD][..], &KEEP].concat()), "?[]");
+    assert_eq!(
+        with(&[&[PUSH1, 3, SWAP1, DIV][..], &KEEP].concat()),
+        "uint256[]"
+    );
+    // A parameter would have been cleaned before the sum.
+    let sum = [&first_parameter()[..], &[PUSH1, 3, ADD], &KEEP].concat();
+    assert_eq!(types(&solc(&sum)), "uint256");
+}
+
+#[test]
+fn the_evm_ignores_the_upper_bits_of_an_address() {
+    let with = |op: u8| list_type(&[&FIRST_ELEMENT[..], &[op], &KEEP].concat());
+    assert_eq!(with(EXTCODESIZE), "address[]");
+    assert_eq!(with(SLOAD), "uint256[]");
+    // Next to a use of all bits, it is only a conversion.
+    let both = [
+        &FIRST_ELEMENT[..],
+        &KEEP,
+        &FIRST_ELEMENT,
+        &[EXTCODESIZE],
+        &KEEP,
+    ]
+    .concat();
+    assert_eq!(list_type(&both), "uint256[]");
+}
+
+#[test]
+fn a_copy_of_the_whole_list_is_no_use_of_its_elements() {
+    // for (i = 0; ; i += 32) memory[target] = list[i], where the target can move as well.
+    let program = |target: &[u8]| {
+        let start = 21 + copy_list().len() as u8 + 1;
+        let load = [PUSH0, JUMPDEST, DUP1, PUSH1, LIST, ADD, MLOAD];
+        let next = [MSTORE, PUSH1, 32, ADD, CALLER, PUSH1, start, JUMPI];
+        list_type(&[&load[..], target, &next].concat())
+    };
+    assert_eq!(program(&[DUP1 + 1, PUSH2, 0x10, 0, ADD]), "?[]");
+    assert_eq!(program(&[PUSH0]), "uint256[]");
+}
+
+#[test]
+fn what_is_stored_in_a_list_is_not_its_type() {
+    // list[caller] = 1
+    let index = [CALLER, PUSH1, 32, MUL, PUSH1, LIST, ADD];
+    let store = [&[PUSH1, 1][..], &index, &[MSTORE]].concat();
+    let load = [&index[..], &[MLOAD], &KEEP].concat();
+    assert_eq!(list_type(&load), "uint256[]");
+    assert_eq!(list_type(&[&store[..], &load].concat()), "?[]");
+    // Memory in front of the list is something else.
+    assert_eq!(
+        list_type(&[&[PUSH1, LIST - 32, MLOAD][..], &KEEP].concat()),
+        "?[]"
+    );
+}
+
 /// `length = calldata[4 + calldata[4]]; storage[0] = length * factor`, and for a list, `storage[0]` is the
 /// first element too.
 fn scaled_length(factor: u8, reads_element: bool) -> Vec<u8> {
@@ -358,6 +457,42 @@ fn a_length_limit_near_the_end_of_the_number_range_is_no_error() {
     assert_eq!(program(u32::MAX - 32, u32::MAX - 32), "bytes");
     // One word more than is copied. Rounding this limit up to whole words left the number range.
     assert_eq!(program(u32::MAX - 32, u32::MAX), "?");
+}
+
+#[test]
+fn distances_that_leave_the_number_range_are_unknown() {
+    let push = |n: u32| [&[PUSH4][..], &n.to_be_bytes()].concat();
+    let grow = [
+        &push(u32::MAX)[..],
+        &[ADD],
+        &push(1 << 31),
+        &[MUL],
+        &push(u32::MAX),
+        &[ADD],
+    ]
+    .concat();
+    let element = [CALLER, PUSH1, 32, MUL];
+    // Of a parameter, an index, a place in the calldata, and a place in memory.
+    assert_eq!(
+        types(&solc(&[&first_parameter()[..], &grow, &KEEP].concat())),
+        "uint256"
+    );
+    for start in [&first_parameter()[..], &[PUSH1, LIST]] {
+        for uses in [CALLDATALOAD, MLOAD] {
+            let body = [
+                &element[..],
+                &grow,
+                &grow,
+                start,
+                &[ADD],
+                &grow,
+                &[uses],
+                &KEEP,
+            ]
+            .concat();
+            types(&solc(&[&copy_list()[..], &body].concat()));
+        }
+    }
 }
 
 #[test]
