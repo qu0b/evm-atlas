@@ -38,6 +38,8 @@ _LEGACY_TYPE_ALIASES = {
 }
 # `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
+# Far above the 24,576 bytes of EIP-170, for older contracts and later limits.
+_MAX_CODE_LEN = 1 << 20
 _COMPILER_FAMILY_TOKENS = (
     ("vyper", "vyper"),
     ("solc", "solidity"),
@@ -230,7 +232,14 @@ def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int 
 
 
 def _decompress(blob: bytes | None) -> bytes | None:
-    return None if blob is None else zstandard.ZstdDecompressor().decompressobj().decompress(blob)
+    """Decode stored runtime bytecode, refusing a small blob that expands to more than any code."""
+    if blob is None:
+        return None
+    with zstandard.ZstdDecompressor().stream_reader(blob) as reader:
+        code = reader.read(_MAX_CODE_LEN + 1)
+    if len(code) > _MAX_CODE_LEN:
+        raise ValueError(f"stored bytecode is longer than {_MAX_CODE_LEN} bytes")
+    return code
 
 
 def evaluate_contract(

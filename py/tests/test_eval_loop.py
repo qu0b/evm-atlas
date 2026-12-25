@@ -949,6 +949,23 @@ def test_store_reports_attainable_recall_only_with_all_bytecode(tmp_path):
     assert report["by_stratum"]["solidity 0.8"]["events"] == report["events"]
 
 
+def test_stored_bytecode_that_expands_beyond_any_code_is_refused(tmp_path):
+    db = tmp_path / "eval.db"
+    _create_eval_db(db, [("0x01", "A", "0.8.20", [], {})])
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE bytecodes ADD COLUMN bytecode_zstd BLOB")
+    for length, refused in ((1 << 20, False), ((1 << 20) + 1, True), (1 << 28, True)):
+        blob = zstandard.ZstdCompressor().compress(bytes(length))
+        conn.execute("UPDATE bytecodes SET bytecode_zstd = ?", (blob,))
+        conn.commit()
+        if refused:
+            with pytest.raises(ValueError, match="longer than 1048576 bytes"):
+                evaluate_store(db)
+        else:
+            evaluate_store(db)
+    conn.close()
+
+
 def test_llm_config_defaults(monkeypatch):
     from evm_atlas.llm import DEFAULT_OPENAI_BASE_URL, resolve_llm_config
 
