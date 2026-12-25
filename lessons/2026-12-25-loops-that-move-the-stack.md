@@ -35,5 +35,10 @@
 - Watch out: once every jump is resolved, unreached code counts as dead. OpenZeppelin's `ShortStrings`
   keeps a storage fallback for long names that such a deployment never reads, so `_nameFallback` and
   `_versionFallback` are no longer reported there.
+- Watch out: a path that no execution takes can hide a gap elsewhere. Legacy solc tests the result of a
+  `try` twice, and following the impossible combination lost return addresses. Without it, one mapping
+  was no longer found: `mapping(uint8 => mapping(string => ..))` at slot 0 had only been seen from code
+  that was entered with an unknown state. The rule that a zero may end a string had rejected the hash
+  of the outer key too.
 - Evidence: `crates/evm-re/tests/cfa_const_prop.rs`,
   `crates/evm-re/tests/fixtures/const_prop/spill_probe.vy`.

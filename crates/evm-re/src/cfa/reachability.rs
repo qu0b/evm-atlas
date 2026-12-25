@@ -134,17 +134,13 @@ fn explore_function(
                     && let Some(tpc) = true_pc
                 {
                     let mut state = state.clone();
-                    if let Some(compared) = &exit.compared {
-                        assume(&mut state, b_insns, compared, true);
-                    }
+                    assume(&mut state, b_insns, exit.compared.as_ref(), true);
                     frontier.push(block_pc, tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
-                    if let Some(compared) = &exit.compared {
-                        assume(&mut state, b_insns, compared, false);
-                    }
+                    assume(&mut state, b_insns, exit.compared.as_ref(), false);
                     frontier.push(block_pc, fpc, state);
                 }
             }
@@ -412,10 +408,8 @@ fn explore<'a>(
                     let mut true_state = state.clone();
                     let mut false_state = state;
 
-                    if let Some(compared) = &exit.compared {
-                        assume(&mut true_state, b_insns, compared, true);
-                        assume(&mut false_state, b_insns, compared, false);
-                    }
+                    assume(&mut true_state, b_insns, exit.compared.as_ref(), true);
+                    assume(&mut false_state, b_insns, exit.compared.as_ref(), false);
                     match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!

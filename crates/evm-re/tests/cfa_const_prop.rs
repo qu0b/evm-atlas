@@ -109,8 +109,13 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
         ("peek(uint256)", "view"),
         ("mix(uint256)", "pure"),
     ];
+    let attempts: &[(&str, &str)] = &[
+        ("attempt(address)", "nonpayable"),
+        ("explain(address)", "nonpayable"),
+        ("probe(address)", "view"),
+    ];
     let rows = matrix();
-    assert_eq!(rows.len(), 33);
+    assert_eq!(rows.len(), 45);
     for (contract, label, code) in rows {
         let (functions, events): (_, &[&str]) = match contract {
             "FlowProbe" => (
@@ -119,6 +124,10 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
             ),
             "DataProbe" => (data, &["Moved(address,address,uint256)"]),
             "SpillProbe" => (spill, &["Moved(uint256)", "Turned(uint256)"]),
+            "TryProbe" => (
+                attempts,
+                &["Got(uint256)", "Failed(uint256)", "Refused(bytes)"],
+            ),
             _ => (immutable, &[]),
         };
         let analysis = analyze_bytecode(&hex::decode(code).expect("hex runtime")).0;
@@ -216,6 +225,76 @@ fn branch_conditions_wider_than_64_bits_are_decided() {
     // The same word shifted out entirely is zero, so the branch is never taken.
     let (code, pc) = with_target(&[0x60, 1, 0x61, 1, 0, 0x1b], &[0x57]);
     assert!(!reaches(&code, pc));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values that a branch tested before
+// ---------------------------------------------------------------------------------------------
+
+/// `<first>; JUMPI`, then `<second>; PUSH2 <sink>; JUMPI` on the branch that is `taken` or not.
+fn tested_twice(first: &[u8], taken: bool, second: &[u8]) -> bool {
+    let mut prefix = first.to_vec();
+    let at = prefix.len() as u8;
+    if taken {
+        prefix.extend([0x60, at + 4, 0x57, 0x00, JUMPDEST]);
+    } else {
+        // The other branch stops.
+        prefix.extend([0x60, at + 6, 0x57, 0x60, at + 8, 0x56, JUMPDEST, 0x00]);
+        prefix.push(JUMPDEST);
+    }
+    prefix.extend(second);
+    let (code, sink) = with_target(&prefix, &[0x57]);
+    reaches(&code, sink)
+}
+
+const DUP1: u8 = 0x80;
+const ISZERO: u8 = 0x15;
+const EQ: u8 = 0x14;
+const LT: u8 = 0x10;
+/// Something that is not known: `CALLDATASIZE`.
+const X: u8 = 0x36;
+
+#[test]
+fn a_value_that_was_tested_to_be_zero_stays_zero() {
+    // The value itself or its negation was the condition.
+    assert!(!tested_twice(&[X, DUP1, ISZERO], true, &[]));
+    assert!(!tested_twice(&[X, DUP1], false, &[]));
+    assert!(!tested_twice(&[X, DUP1, ISZERO, ISZERO], false, &[]));
+    assert!(tested_twice(&[X, DUP1], false, &[ISZERO]));
+    // The copy may lie below others: `x y -> y x` with `x` tested.
+    let below = [X, 0x5a, 0x81, ISZERO];
+    assert!(!tested_twice(&below, true, &[0x90]));
+    assert!(tested_twice(&below, true, &[]), "GAS was not tested");
+}
+
+#[test]
+fn a_value_that_is_not_zero_may_be_any_other_number() {
+    let is_not_one = [0x60, 1, EQ, ISZERO];
+    assert!(tested_twice(&[X, DUP1], true, &is_not_one));
+    assert!(tested_twice(&[X, DUP1, ISZERO], false, &is_not_one));
+    assert!(tested_twice(&[X, DUP1], true, &[]));
+    // Neither is the result of arithmetic, such as `x & 3`: AND, OR, XOR, NOT, BYTE, SHR, SUB, MOD.
+    for op in [0x16, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x03, 0x06] {
+        let first = [X, 0x5a, op, DUP1];
+        assert!(tested_twice(&first, true, &is_not_one), "{op:#x}");
+    }
+    // A comparison or a negation is 0 or 1.
+    for flag in [&[X, 0x5a, LT][..], &[X, 0x5a, EQ], &[X, ISZERO]] {
+        let first = [flag, &[DUP1]].concat();
+        assert!(!tested_twice(&first, true, &is_not_one), "{flag:x?}");
+        assert!(!tested_twice(&first, true, &[ISZERO]), "{flag:x?}");
+        assert!(!tested_twice(&first, false, &[]), "{flag:x?}");
+    }
+}
+
+#[test]
+fn a_test_says_nothing_about_other_values() {
+    // The tested value is gone, and the one below it is another one.
+    assert!(tested_twice(&[X, 0x5a, ISZERO], true, &[]));
+    assert!(tested_twice(&[X, 0x5a], false, &[]));
+    // `x + 1` was tested, or `x == 7`, and the copy is `x`.
+    assert!(tested_twice(&[X, DUP1, 0x60, 1, 0x01, ISZERO], true, &[]));
+    assert!(tested_twice(&[X, DUP1, 0x60, 7, EQ, ISZERO], true, &[]));
 }
 
 // ---------------------------------------------------------------------------------------------

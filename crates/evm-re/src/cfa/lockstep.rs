@@ -87,10 +87,15 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
         }
         step_insn(&mut state, insn, &program, &mut exit, None);
         if insn.opcode.byte == 0x57
-            && let (Some(compared), Some(condition)) = (&exit.compared, machine.peek(1))
+            && let Some(condition) = machine.peek(1)
         {
             let block = &insns[block_start..=at];
-            assume(&mut state, block, compared, !condition.is_zero());
+            assume(
+                &mut state,
+                block,
+                exit.compared.as_ref(),
+                !condition.is_zero(),
+            );
         }
         if machine.step().is_some() {
             break;
