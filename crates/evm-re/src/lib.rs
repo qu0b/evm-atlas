@@ -52,12 +52,23 @@ pub fn decode_hex_bytecode(input: &str) -> Result<Vec<u8>, hex::FromHexError> {
     hex::decode(stripped)
 }
 
+/// Split runtime bytecode into the bytes that the EVM can execute and the compiler metadata.
+///
+/// An EIP-7702 delegation designator (`0xef0100 || address`) has neither: a call to the account runs
+/// the code at `address`, so the address bytes are data and must not be read as opcodes or CBOR.
+pub fn split_executable(raw_bytecode: &[u8]) -> (&[u8], Option<ContractMetadata>) {
+    match raw_bytecode {
+        [0xef, 0x01, 0x00, address @ ..] if address.len() == 20 => (&[], None),
+        _ => strip_metadata(raw_bytecode),
+    }
+}
+
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
 pub fn analyze_bytecode(
     raw_bytecode: &[u8],
 ) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
     let codehash = keccak256_hex(raw_bytecode);
-    let (exec_slice, metadata) = strip_metadata(raw_bytecode);
+    let (exec_slice, metadata) = split_executable(raw_bytecode);
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
     let proxy = detect_proxy(raw_bytecode, &insns);
