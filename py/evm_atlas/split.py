@@ -25,6 +25,8 @@ T = TypeVar("T")
 SPLITS = ("dev", "holdout")
 MIN_BLIND_STRATUM = 5
 OTHER_STRATUM = "other"
+# Far above the 24,576 bytes of EIP-170, for older contracts and later limits.
+_MAX_CODE_LEN = 1 << 20
 _RPC_CODE_BATCH = 10
 _RPC_RATE_LIMITED = -32005
 _RPC_ATTEMPTS = 7
@@ -122,7 +124,12 @@ def parse_code(raw: Any) -> bytes:
 
 
 def decompress_code(blob: bytes) -> bytes:
-    return zstandard.ZstdDecompressor().decompressobj().decompress(blob)
+    """Decode stored runtime bytecode, refusing a small blob that expands to more than any code."""
+    with zstandard.ZstdDecompressor().stream_reader(blob) as reader:
+        code = reader.read(_MAX_CODE_LEN + 1)
+    if len(code) > _MAX_CODE_LEN:
+        raise ValueError(f"stored bytecode is longer than {_MAX_CODE_LEN} bytes")
+    return code
 
 
 def strip_cbor_metadata(code: bytes) -> bytes:
