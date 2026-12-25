@@ -52,6 +52,8 @@ fn a_deployed_contract_is_not_reported_for_its_factory() {
                 "{build}"
             );
         }
+        // Only the child has an event.
+        assert_eq!(analysis.dispatch.events, [], "{build}");
         assert_eq!(analysis.proxy.kind, ProxyKind::None, "{build}");
         assert!(!analysis.proxy.has_delegatecall, "{build}");
         assert_eq!(analysis.block_count, cfg.blocks.len(), "{build}");
@@ -170,6 +172,37 @@ fn without_a_computed_jump_only_static_paths_run() {
     assert!(tail_is_reported(&[0x34, 0x60, 6], &[0x57]));
     // An undefined opcode may get a meaning, so it does not hide what follows.
     assert!(tail_is_reported(&[0x34, 0x50], &[0x0c]));
+}
+
+/// The same tail with an event in place of the selfdestruct: `PUSH32 topic; PUSH0; PUSH0; LOG1; STOP`.
+/// Whether it can run decides about the event, and not how close topic and `LOG` are.
+#[test]
+fn an_event_is_reported_only_if_its_log_can_run() {
+    let topic: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let logs = |head: &[u8], end: &[u8], topics: &[[u8; 32]]| {
+        let mut code = [head, end, &[0x60, 0x00]].concat();
+        for topic in topics {
+            code.extend([&[0x5b, 0x7f][..], topic, &[0x5f, 0x5f, 0xa1, 0x00]].concat());
+        }
+        let events = analyze_bytecode(&code).0.dispatch.events;
+        events.into_iter().map(|e| e.topic0).collect::<Vec<_>>()
+    };
+    let hex = |topic: &[u8; 32]| format!("0x{}", hex::encode(topic));
+
+    // Data that the code mentions, and code that only a computed jump leads to.
+    assert!(logs(&[0x60, 6, 0x50], &COMPUTED_JUMP, &[topic]).is_empty());
+    assert_eq!(
+        logs(&[0x60, 0, 0x50], &COMPUTED_JUMP, &[topic]),
+        [hex(&topic)]
+    );
+    // No jump leads there, a static one does, and an undefined opcode may continue there.
+    assert!(logs(&[0x34, 0x50], &[0x00], &[topic]).is_empty());
+    assert_eq!(logs(&[0x60, 5], &[0x56], &[topic]), [hex(&topic)]);
+    assert_eq!(logs(&[0x34, 0x50], &[0x0c], &[topic]), [hex(&topic)]);
+    // Of two events, a static jump leads to the first or to the second.
+    let other = topic.map(|byte| byte ^ 0x55);
+    assert_eq!(logs(&[0x60, 5], &[0x56], &[topic, other]), [hex(&topic)]);
+    assert_eq!(logs(&[0x60, 43], &[0x56], &[topic, other]), [hex(&other)]);
 }
 
 /// Deterministic pseudo-random bytes, with enough jumps and small constants to form paths.

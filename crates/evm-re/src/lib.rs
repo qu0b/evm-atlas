@@ -70,7 +70,9 @@ pub fn analyze_bytecode(
     };
     let proxy = detect_proxy(raw_bytecode, &running_insns(code, &runnable));
     // These two may read the data that the code loads, so they get all instructions.
-    let dispatch = analyze_dispatch_and_events(code, &runnable);
+    let mut dispatch = analyze_dispatch_and_events(code, &runnable);
+    // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
+    (dispatch.events).retain(|event| runnable.block_containing_pc(event.pc).is_some());
     let symbolic = analyze_symbolic(code, &runnable);
 
     let analysis = ContractAnalysis {
