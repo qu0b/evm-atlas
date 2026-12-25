@@ -159,6 +159,21 @@ mod tests {
 
     const KEY: &str = "11111111";
 
+    /// For steps that must succeed. A released lock can stay for a moment: if another test starts a
+    /// process, that process has a copy of every open file until it runs its program.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Open the database as other programs do, which does not wait for locks.
+    fn open_directly(path: &Path) -> Database {
+        let start = std::time::Instant::now();
+        loop {
+            match Database::open(path) {
+                Ok(db) => return db,
+                Err(err) => assert!(start.elapsed() < WAIT, "{err}"),
+            }
+        }
+    }
+
     struct Dir(PathBuf);
 
     impl Dir {
@@ -200,7 +215,7 @@ mod tests {
     }
 
     fn name_in(path: &Path) -> String {
-        let sigs = SigLookup::open_with_wait(path, Duration::ZERO).unwrap();
+        let sigs = SigLookup::open_with_wait(path, WAIT).unwrap();
         sigs.try_lookup_functions(&[KEY.to_string()]).unwrap()[KEY].join(";")
     }
 
@@ -210,7 +225,7 @@ mod tests {
         let path = dir.0.join("sigs.redb");
         write_signatures(&path, &[(KEY, &["old()"])], &[]).unwrap();
         let early = SigLookup::open(&path).unwrap();
-        replace(&path, Duration::ZERO, |db| {
+        replace(&path, WAIT, |db| {
             assert_eq!(name_in(&path), "old()");
             insert(db, "new()")?;
             assert_eq!(name_in(&path), "old()");
@@ -231,7 +246,7 @@ mod tests {
         write_signatures(&path, &[(KEY, &["old()"])], &[]).unwrap();
         let before = std::fs::read(&path).unwrap();
         for panics in [false, true] {
-            let result: Result<()> = replace(&path, Duration::ZERO, |db| {
+            let result: Result<()> = replace(&path, WAIT, |db| {
                 insert(db, "new()")?;
                 assert!(!panics, "expected by the test");
                 bail!("stopped")
@@ -250,7 +265,7 @@ mod tests {
         // Without a database, then with one.
         for name in ["first()", "second()"] {
             write_signatures(&copy, &[("22222222", &["leftover()"])], &[]).unwrap();
-            replace(&path, Duration::ZERO, |db| insert(db, name)).unwrap();
+            replace(&path, WAIT, |db| insert(db, name)).unwrap();
             assert_eq!(name_in(&path), name);
             assert_eq!(SigLookup::open(&path).unwrap().counts(), (1, 0));
         }
@@ -264,11 +279,11 @@ mod tests {
         let had_old_format = |path: &Path| {
             let probe = dir.0.join("probe.redb");
             std::fs::copy(path, &probe).unwrap();
-            Database::open(&probe).unwrap().upgrade().unwrap()
+            open_directly(&probe).upgrade().unwrap()
         };
         assert!(had_old_format(&old));
         for (path, entries) in [(&new, 1), (&old, 2)] {
-            replace(path, Duration::ZERO, |db| insert(db, "added()")).unwrap();
+            replace(path, WAIT, |db| insert(db, "added()")).unwrap();
             assert_eq!(name_in(path), "added()");
             assert_eq!(SigLookup::open(path).unwrap().counts(), (entries, 0));
             assert!(!had_old_format(path));
@@ -285,19 +300,19 @@ mod tests {
             assert!(locked, "{err:#}");
         };
         let nested = || replace(&path, Duration::from_millis(30), |db| insert(db, "b()"));
-        replace(&path, Duration::ZERO, |db| {
+        replace(&path, WAIT, |db| {
             assert_locked(nested());
             insert(db, "a()")
         })
         .unwrap();
         assert_eq!(name_in(&path), "a()");
 
-        let direct = Database::open(&path).unwrap();
+        let direct = open_directly(&path);
         assert_locked(nested());
         drop(direct);
-        nested().unwrap();
+        replace(&path, WAIT, |db| insert(db, "b()")).unwrap();
         // A direct writer is kept out as well, or its changes would be lost.
-        replace(&path, Duration::ZERO, |_| {
+        replace(&path, WAIT, |_| {
             assert!(write_signatures(&path, &[(KEY, &["lost()"])], &[]).is_err());
             Ok(())
         })
@@ -312,9 +327,9 @@ mod tests {
         for still_open in [false, true] {
             let path = dir.0.join(format!("{still_open}.redb"));
             let mut writer = None;
-            let result = replace(&path, Duration::ZERO, |db| {
+            let result = replace(&path, WAIT, |db| {
                 direct(&path);
-                writer = still_open.then(|| Database::open(&path).unwrap());
+                writer = still_open.then(|| open_directly(&path));
                 insert(db, "imported()")
             });
             let err = format!("{:#}", result.unwrap_err());
@@ -322,7 +337,7 @@ mod tests {
             drop(writer);
             assert_eq!(name_in(&path), "direct()");
             // The next attempt starts from that database.
-            replace(&path, Duration::ZERO, |db| {
+            replace(&path, WAIT, |db| {
                 assert!(db.begin_read()?.open_table(super::super::FN_TABLE).is_ok());
                 insert(db, "imported()")
             })
@@ -337,7 +352,7 @@ mod tests {
         let dir = Dir::new();
         let path = dir.0.join("sigs.redb");
         File::create(&path).unwrap();
-        replace(&path, Duration::ZERO, |db| insert(db, "new()")).unwrap();
+        replace(&path, WAIT, |db| insert(db, "new()")).unwrap();
         assert_eq!(name_in(&path), "new()");
     }
 
@@ -345,7 +360,7 @@ mod tests {
     fn a_failed_change_does_not_create_a_database() {
         let dir = Dir::new();
         let path = dir.0.join("sigs.redb");
-        let result: Result<()> = replace(&path, Duration::ZERO, |_| bail!("stopped"));
+        let result: Result<()> = replace(&path, WAIT, |_| bail!("stopped"));
         assert!(result.is_err());
         assert_eq!(dir.files(), ["sigs.redb.import.lock"]);
     }
@@ -363,7 +378,7 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         set_mode(0o640);
-        replace(&link, Duration::ZERO, |db| insert(db, "new()")).unwrap();
+        replace(&link, WAIT, |db| insert(db, "new()")).unwrap();
         assert!(link.is_symlink());
         assert_eq!(name_in(&path), "new()");
         let mode = path.metadata().unwrap().permissions().mode();
@@ -372,15 +387,15 @@ mod tests {
         set_mode(0o440);
         // The superuser may write to it anyway.
         if OpenOptions::new().write(true).open(&path).is_err() {
-            assert!(replace(&path, Duration::ZERO, |db| insert(db, "no()")).is_err());
+            assert!(replace(&path, WAIT, |db| insert(db, "no()")).is_err());
             assert_eq!(name_in(&path), "new()");
         }
 
         let dangling = dir.0.join("dangling.redb");
         symlink("missing.redb", &dangling).unwrap();
-        assert!(replace(&dangling, Duration::ZERO, |db| insert(db, "no()")).is_err());
+        assert!(replace(&dangling, WAIT, |db| insert(db, "no()")).is_err());
         assert!(dangling.is_symlink());
-        assert!(replace(&dir.0, Duration::ZERO, |db| insert(db, "no()")).is_err());
+        assert!(replace(&dir.0, WAIT, |db| insert(db, "no()")).is_err());
         assert!(!sibling(&dir.0, ".import.lock").exists());
     }
 }
