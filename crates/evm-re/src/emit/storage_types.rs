@@ -10,6 +10,9 @@
 //! spell them, only move and clear bytes, so what remains of a slot when it is used is one variable,
 //! and what does not come from the slot itself when it is written is another.
 //!
+//! An array of fixed size has its length in the code only: solc compares each index with it and fails
+//! if the index is not lower. An index that passed such a check, added to a slot, addresses an element.
+//!
 //! Some types have the same accesses. Those get the most common name of their group: `uint256` for
 //! `int256` and `bytes32`, `address` for `uint160` and contracts, `string` for `bytes`, and `uint8`
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
@@ -42,6 +45,8 @@ const MAX_TARGETS: usize = 64;
 /// Depth of nested mappings, arrays, and structs, words of one struct, and variables in it.
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_STRUCT_WORDS: u64 = 64;
+/// Indices per path that are known to be lower than the length of an array.
+const MAX_CHECKED: usize = 4;
 
 /// The type of a variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,8 @@ pub(super) enum StorageType {
     Text,
     Mapping(String, Box<StorageType>),
     Array(Box<StorageType>),
+    /// An array of fixed size, with its length.
+    Fixed(Box<StorageType>, u64),
     Struct(Vec<Field>),
 }
 
@@ -67,6 +74,33 @@ pub(super) struct Field {
 impl StorageType {
     fn word() -> Self {
         Self::Value("uint256".to_string(), 32)
+    }
+
+    /// What is `word` slots behind the start of this, if that is known.
+    fn at(&self, word: u64) -> Option<&Self> {
+        match self {
+            Self::Fixed(element, _) => element.at(word % element.slots()),
+            Self::Struct(fields) => {
+                let field = fields.iter().rfind(|field| field.word <= word)?;
+                let word = word - field.word;
+                (word < field.ty.slots()).then(|| field.ty.at(word))?
+            }
+            _ => Some(self),
+        }
+    }
+
+    /// The slots that a variable of this type takes if it starts one.
+    pub(super) fn slots(&self) -> u64 {
+        match self {
+            Self::Value(..) | Self::Text | Self::Mapping(..) | Self::Array(_) => 1,
+            Self::Fixed(element, len) => match **element {
+                Self::Value(_, size) => len.div_ceil(32 / u64::from(size)),
+                _ => len.saturating_mul(element.slots()),
+            },
+            Self::Struct(fields) => {
+                (fields.last()).map_or(1, |last| last.word.saturating_add(last.ty.slots()))
+            }
+        }
     }
 }
 
@@ -90,8 +124,19 @@ enum Base {
     Mapping(Location),
     /// `keccak256(slot)`, where solc keeps the elements of a dynamic array.
     Data(Location),
+    /// The elements of an array of fixed size at this location.
+    Fixed(Location, Elements),
     /// One of several slots, all of which this code accesses. The number of a [`Source::OneOf`].
     OneOf(u32),
+}
+
+/// How the elements of an array of fixed size are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Elements {
+    len: u64,
+    /// Words from one element to the next, or 1 if several share a word.
+    stride: u64,
+    per_word: u64,
 }
 
 /// Index into [`Terms::words`]: equal words have equal numbers.
@@ -195,7 +240,8 @@ impl Traits {
         let bits = 8 * u32::from(size);
         let name = match size {
             32 => "uint256".to_string(),
-            20 => "address".to_string(),
+            // Not `bytes20`: addresses are moved to the high end as well, to be packed or hashed.
+            20 if !self.signed => "address".to_string(),
             _ if self.signed => format!("int{bits}"),
             _ if self.left => format!("bytes{size}"),
             1 if self.truth && !self.number => "bool".to_string(),
@@ -388,6 +434,10 @@ struct Terms {
     /// Words from one element of an array to the next.
     strides: BTreeMap<usize, u64>,
     recorded: HashSet<(Term, Use)>,
+    /// Sums of a slot and a checked index, and the elements they address. `None` if the checks differ.
+    elements: HashMap<Term, Option<usize>>,
+    /// The arrays of fixed size at each location, and their elements.
+    fixed: BTreeMap<Location, BTreeMap<Elements, usize>>,
     /// Results of [`Self::locate`].
     located: HashMap<Term, Option<Location>>,
     /// Words and what they are after a cleanup that is not a mask.
@@ -424,6 +474,8 @@ impl Terms {
             keys: BTreeMap::new(),
             strides: BTreeMap::new(),
             recorded: HashSet::new(),
+            elements: HashMap::new(),
+            fixed: BTreeMap::new(),
             located: HashMap::new(),
             cleaned: HashSet::new(),
         }
@@ -540,6 +592,9 @@ impl Terms {
             if let Base::Mapping((outer, at)) | Base::Data((outer, at)) = base {
                 self.parents.entry(outer).or_default().insert(at);
             }
+            if let Base::Fixed(location, elements) = base {
+                (self.fixed.entry(location).or_default()).insert(elements, number);
+            }
         }
         number
     }
@@ -555,6 +610,9 @@ impl Terms {
     }
 
     fn locate_uncached(&mut self, slot: Term) -> Option<Location> {
+        if let Some(&Some(elements)) = self.elements.get(&slot) {
+            return Some((elements, 0));
+        }
         if let Some(word) = self.word(slot) {
             if let Some(slot) = word.as_u128().and_then(|n| u64::try_from(n).ok()) {
                 return Some((self.base(Base::Slot(slot)), 0));
@@ -571,10 +629,19 @@ impl Terms {
                 _ => None,
             };
         };
+        for (address, offset) in [(a, b), (b, a)] {
+            if let Some(found) = self.locate_member_array(address, offset) {
+                return Some(found);
+            }
+        }
         for (address, index) in [(a, b), (b, a)] {
             // A number is only an address if the other one is not. If that is not known, the number
             // can also be the place of a member in a struct.
-            if self.word(address).is_some() && (self.is_hashed(index) || self.is_vague(index)) {
+            let is_number = self.word(address).is_some();
+            let is_vague = is_number && (self.is_hashed(index) || self.is_vague(index));
+            // Behind an element, that can only be a number. Every other index was checked.
+            let is_element = self.numbered_array(address).is_some() && self.word(index).is_none();
+            if is_vague || is_element {
                 continue;
             }
             let Some((base, at)) = self.locate(address) else {
@@ -599,6 +666,110 @@ impl Terms {
         None
     }
 
+    /// The slot and layout of the array that `sum` addresses an element of, if the slot is a literal.
+    fn numbered_array(&self, sum: Term) -> Option<(u64, Elements)> {
+        let base = (*self.elements.get(&sum)?)?;
+        let Base::Fixed((outer, at), elements) = self.bases[base] else {
+            return None;
+        };
+        let Base::Slot(slot) = self.bases[outer] else {
+            return None;
+        };
+        Some((slot.checked_add(at)?, elements))
+    }
+
+    /// The optimizer may add the place of an array in a struct to the index first, which looks like an
+    /// array in a slot with a low number, and `address` last.
+    fn locate_member_array(&mut self, address: Term, offset: Term) -> Option<Location> {
+        let (place, elements) = self.numbered_array(offset)?;
+        if !self.is_hashed(address) {
+            return None;
+        }
+        let (base, start) = self.locate(address)?;
+        let start = start.checked_add(place)?;
+        Some((self.base(Base::Fixed((base, start), elements)), 0))
+    }
+
+    /// As [`Self::locate`]. Nothing is added to the index of an array in slot 0, so it is only an address
+    /// where it is used as one.
+    fn locate_element(&mut self, slot: Term, checked: &[(Term, u64)]) -> Option<Location> {
+        if let Some(elements) = self.elements_at(slot, checked) {
+            let zero = self.base(Base::Slot(0));
+            return Some((self.base(Base::Fixed((zero, 0), elements)), 0));
+        }
+        self.locate(slot)
+    }
+
+    /// The array of fixed size of which `offset` selects an element, if it was computed from an index in
+    /// `checked`.
+    fn elements_at(&self, offset: Term, checked: &[(Term, u64)]) -> Option<Elements> {
+        let index_and_layout = match self.whole(offset) {
+            _ if checked.iter().any(|&(index, _)| index == offset) => (offset, 1, 1),
+            Some(Source::Operation(0x02, x, y)) => match (self.small(x), self.small(y)) {
+                (Some(by), _) => (y, by, 1),
+                (_, Some(by)) => (x, by, 1),
+                _ => return None,
+            },
+            Some(Source::Operation(0x04, index, by)) => (index, 1, self.small(by)?),
+            Some(Source::Operation(op @ (0x1b | 0x1c), by, index)) => {
+                let by = 1 << self.small(by).filter(|&by| by < 8)?;
+                if op == 0x1b {
+                    (index, by, 1)
+                } else {
+                    (index, 1, by)
+                }
+            }
+            _ => return None,
+        };
+        let (index, stride, per_word) = index_and_layout;
+        let &(_, len) = checked.iter().find(|&&(known, _)| known == index)?;
+        let is_possible = (1..=32).contains(&per_word) && stride > 0 && len > 0;
+        is_possible.then_some(Elements {
+            len,
+            stride: stride as u64,
+            per_word: per_word as u64,
+        })
+    }
+
+    /// Remember that `sum`, which is `address + offset`, addresses an element of an array of fixed size
+    /// if `offset` selects one.
+    fn record_element(&mut self, sum: Term, address: Term, offset: Term, checked: &[(Term, u64)]) {
+        let (address, elements) = if let Some(elements) = self.elements_at(offset, checked) {
+            (address, elements)
+        } else {
+            // The optimizer may add up the indices of nested arrays before it adds the address.
+            let Some(Source::Operation(0x01, x, y)) = self.whole(offset) else {
+                return;
+            };
+            let inner = [(x, y), (y, x)]
+                .into_iter()
+                .filter_map(|(outer, inner)| Some((self.elements_at(inner, checked)?, outer)))
+                .min_by_key(|(elements, _)| elements.stride);
+            let Some((elements, outer)) = inner else {
+                return;
+            };
+            if self.locate(address).is_none() {
+                return;
+            }
+            let start = self.binary(0x01, address, outer);
+            self.record_element(start, address, outer, checked);
+            (start, elements)
+        };
+        let Some(location) = self.locate(address) else {
+            return;
+        };
+        // An index that was not checked is none: the slot is the place of a member in a struct then.
+        if matches!(self.bases[location.0], Base::Slot(_)) && self.word(address).is_none() {
+            return;
+        }
+        let base = self.base(Base::Fixed(location, elements));
+        let known = self.elements.entry(sum).or_insert(Some(base));
+        if *known != Some(base) {
+            *known = None;
+        }
+        self.located.remove(&sum);
+    }
+
     /// Where this comes from if it is an exact copy.
     fn origin(&self, term: Term) -> Option<&Origin> {
         self.copies[term as usize]?;
@@ -608,11 +779,23 @@ impl Terms {
         }
     }
 
+    /// Whether `term` can be told from other words: words that nothing is known about are all equal.
+    fn is_distinct(&self, term: Term) -> bool {
+        self.word(term).is_none()
+            && !runs(&self.words[term as usize]).iter().any(|run| {
+                let source = self.sources[run.source as usize].source;
+                matches!(source, Source::Unknown | Source::Full)
+            })
+    }
+
     fn is_vague(&self, term: Term) -> bool {
         self.origin(term).is_some_and(|origin| origin.is_vague)
     }
 
     fn is_hashed(&self, term: Term) -> bool {
+        if self.elements.contains_key(&term) {
+            return true;
+        }
         match self.word(term) {
             Some(word) => word.as_u128().is_none(),
             None => self.origin(term).is_some_and(|origin| origin.is_hashed),
@@ -793,10 +976,7 @@ impl Terms {
         }
     }
 
-    fn record_store(&mut self, slot: Term, value: Term) {
-        let Some(location) = self.locate(slot) else {
-            return;
-        };
+    fn record_store(&mut self, location: Location, value: Term) {
         self.evidence(location);
         let bytes = self.words[value as usize];
         let is_kept = |at: usize| {
@@ -1139,11 +1319,14 @@ impl Terms {
     /// The words of one element that starts at `base`. Elements that are not in an array of structs
     /// have one word, unless something is known to be further behind.
     fn stride(&self, base: usize) -> Option<u64> {
-        matches!(self.bases[base], Base::Data(_)).then(|| {
-            self.strides
-                .get(&base)
-                .map_or(1, |&words| words.min(MAX_STRUCT_WORDS))
-        })
+        match self.bases[base] {
+            Base::Data(_) => {
+                let known = self.strides.get(&base);
+                Some(known.map_or(1, |&words| words.min(MAX_STRUCT_WORDS)))
+            }
+            Base::Fixed(_, elements) => Some(elements.stride),
+            _ => None,
+        }
     }
 
     /// Everything that was recorded about the word at `at` behind one of `bases`, which stand for the
@@ -1176,6 +1359,8 @@ impl Terms {
             let places = (self.evidence.range((base, 0)..(base + 1, 0))).map(|((_, at), _)| *at);
             words.extend(places.map(|at| stride.map_or(at, |stride| at % stride)));
             words.extend(self.parents.get(&base).into_iter().flatten());
+            let arrays = self.fixed.range((base, 0)..(base + 1, 0));
+            words.extend(arrays.map(|((_, at), _)| *at));
             if let Some(stride) = stride {
                 words.retain(|&at| at < stride);
             }
@@ -1187,7 +1372,19 @@ impl Terms {
             let fields = self.variables(bases, word, depth).into_iter();
             fields.map(move |field| Field { word, ..field })
         };
-        words.into_iter().flat_map(variables).collect()
+        let mut fields: Vec<Field> = Vec::new();
+        for field in words.into_iter().flat_map(variables) {
+            // Elements of an array at a known index have slots of their own.
+            let is_covered = |last: &Field| field.word - last.word >= last.ty.slots();
+            if field.word == 0
+                || fields
+                    .last()
+                    .is_none_or(|last| field.word == last.word || is_covered(last))
+            {
+                fields.push(field);
+            }
+        }
+        fields
     }
 
     /// The type of an element that starts at `bases`.
@@ -1195,6 +1392,13 @@ impl Terms {
         let mut fields = self.members(bases, depth);
         let stride = bases.iter().filter_map(|&base| self.stride(base)).max();
         let last = stride.unwrap_or(1) - 1;
+        if stride.is_some() {
+            for field in &mut fields {
+                if field.word.saturating_add(field.ty.slots() - 1) > last {
+                    field.ty = StorageType::word();
+                }
+            }
+        }
         match fields.as_slice() {
             [] if last == 0 => return StorageType::word(),
             [
@@ -1206,7 +1410,7 @@ impl Terms {
             ] if last == 0 => return ty.clone(),
             _ => {}
         }
-        if fields.iter().all(|field| field.word < last) {
+        if (fields.iter()).all(|field| field.word.saturating_add(field.ty.slots()) <= last) {
             fields.push(Field {
                 word: last,
                 byte: 0,
@@ -1214,6 +1418,75 @@ impl Terms {
             });
         }
         StorageType::Struct(fields)
+    }
+
+    /// The type of the array of fixed size in the word at `at` behind `bases`, if there is one.
+    fn fixed_type(&self, bases: &[usize], at: u64, depth: usize) -> Option<StorageType> {
+        let arrays = (bases.iter()).filter_map(|&base| self.fixed.get(&(base, at)));
+        // Indices are also added to other numbers, which then are not used as a slot.
+        let found: Vec<(Elements, usize)> = arrays
+            .flatten()
+            .filter(|&(_, &base)| !self.members(&[base], depth).is_empty())
+            .map(|(&elements, &base)| (elements, base))
+            .collect();
+        let (first, _) = *found.first()?;
+        if found.iter().any(|(elements, _)| *elements != first) {
+            return None;
+        }
+        let bases: Vec<usize> = found.into_iter().map(|(_, base)| base).collect();
+        let element = match self.element(&bases, depth) {
+            // solc puts as many elements into a word as fit.
+            StorageType::Value(_, size) if 32 / u64::from(size) != first.per_word => {
+                let size = 32 / first.per_word as u8;
+                StorageType::Value(format!("uint{}", 8 * u32::from(size)), size)
+            }
+            element @ StorageType::Value(..) => element,
+            element if first.per_word == 1 => element,
+            _ => return None,
+        };
+        Some(StorageType::Fixed(Box::new(element), first.len))
+    }
+
+    /// The optimizer adds the place of a member to the slot of the array, so each member of the
+    /// structs in it seems to be an array of its own. Move them all to the first.
+    fn join_members(&mut self) {
+        // What they are in, layout, and place. All slots are in the same thing.
+        type Place = (Option<usize>, Elements, u64);
+        let mut arrays: BTreeMap<Place, usize> = BTreeMap::new();
+        for (&(outer, at), found) in &self.fixed {
+            let (outer, at) = match self.bases[outer] {
+                Base::Slot(slot) => (None, slot.saturating_add(at)),
+                _ => (Some(outer), at),
+            };
+            arrays.extend(
+                found
+                    .iter()
+                    .map(|(&elements, &base)| ((outer, elements, at), base)),
+            );
+        }
+        let mut moves = Vec::new();
+        let mut first: Option<(Place, usize)> = None;
+        for (&key, &base) in &arrays {
+            let (outer, elements, at) = key;
+            match first {
+                Some(((o, e, start), target))
+                    if (o, e) == (outer, elements) && at - start < elements.stride =>
+                {
+                    moves.push((base, target, at - start));
+                }
+                _ => first = Some((key, base)),
+            }
+        }
+        for (from, target, by) in moves {
+            let places: Vec<Location> = (self.evidence.range((from, 0)..(from + 1, 0)))
+                .map(|(&place, _)| place)
+                .collect();
+            for (_, at) in places {
+                if let Some(evidence) = self.evidence.remove(&(from, at)) {
+                    self.evidence((target, at + by)).merge(&evidence);
+                }
+            }
+        }
     }
 
     /// How the slot at the start of `base` is used. `None` if that does not say what it holds.
@@ -1294,7 +1567,10 @@ impl Terms {
                 self.element(&elements, depth - 1),
             )));
         }
-        found
+        match self.fixed_type(bases, at, depth - 1) {
+            Some(array) if !is_text => one(array),
+            _ => found,
+        }
     }
 
     /// The narrowest type that covers all keys: solc cleans each of them to the declared one.
@@ -1317,6 +1593,8 @@ impl Terms {
         };
         match widest {
             Some(Key::Bool) => "bool".to_string(),
+            // An address is hashed at the low end of the word.
+            Some(Key::Value(20, false, true)) => "bytes20".to_string(),
             Some(&Key::Value(size, signed, left)) => match traits(signed, left).value(size) {
                 StorageType::Value(name, _) => name,
                 _ => "uint256".to_string(),
@@ -1341,9 +1619,22 @@ struct Machine {
     /// The words that this block stored last at addresses other than solc's scratch space, with
     /// their addresses. A text that is hashed as the key of a mapping is followed by the slot.
     appended: [Option<(Term, Term)>; 2],
+    /// Indices that passed the check for an array of fixed size, with its length.
+    checked: Vec<(Term, u64)>,
 }
 
 impl Machine {
+    /// `index` was compared with the length of an array, which is a literal if the size is fixed.
+    fn check(&mut self, index: Term, len: Option<u64>) {
+        self.checked.retain(|&(known, _)| known != index);
+        if let Some(len) = len {
+            if self.checked.len() == MAX_CHECKED {
+                self.checked.remove(0);
+            }
+            self.checked.push((index, len));
+        }
+    }
+
     /// Forget `len` bytes of memory from `to`. An address that is not known is that of an
     /// allocation, not of the words below `0x80` that solc reserves.
     fn clobber(&mut self, to: Option<usize>, len: Option<usize>) {
@@ -1387,7 +1678,9 @@ impl Machine {
             }
             other.is_some()
         });
-        is_changed || self.memory.len() < cells
+        let checks = self.checked.len();
+        (self.checked).retain(|check| other.checked.contains(check));
+        is_changed || self.memory.len() < cells || self.checked.len() < checks
     }
 }
 
@@ -1401,6 +1694,92 @@ struct Program<'a> {
     code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
+    /// PCs of the comparisons of an index with the length of an array.
+    checks: HashSet<usize>,
+}
+
+/// Whether the block at `pc` is where solc goes with an index that is out of bounds: `INVALID` before
+/// solc 0.8, and `Panic(0x32)` since.
+fn is_index_error(insns: &[Instruction], cfg: &ControlFlowGraph, mut pc: usize) -> bool {
+    // The panic can be in a function, which is called with a return address.
+    for _ in 0..3 {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            return false;
+        };
+        let body = &insns[block.insn_start..block.insn_end];
+        let body = match body {
+            [first, rest @ ..] if first.opcode.byte == 0x5b => rest,
+            _ => body,
+        };
+        let pushes = |value: &[u8]| {
+            (body.iter()).any(|insn| insn.opcode.is_push() && insn.immediate.starts_with(value))
+        };
+        match body {
+            [only] if only.opcode.byte == 0xfe => return true,
+            // `revert(0, 0)`, with which solc's getters fail. If it is a `require` instead, the check
+            // of the array itself follows and counts.
+            [first, second, revert]
+                if revert.opcode.byte == 0xfd
+                    && [first, second].iter().all(|insn| {
+                        insn.opcode.dup_depth().is_some()
+                            || insn.imm_as_word32() == Some([0; 32])
+                            || insn.opcode.byte == 0x5f
+                    }) =>
+            {
+                return true;
+            }
+            [pushed @ .., target, jump]
+                if jump.opcode.byte == 0x56
+                    && target.opcode.is_push()
+                    && pushed.iter().all(|insn| insn.opcode.is_push()) =>
+            {
+                let Some(target) = target.imm_as_word32() else {
+                    return false;
+                };
+                let Some(target) = Word::from_be_bytes(target).as_usize() else {
+                    return false;
+                };
+                pc = target;
+            }
+            _ => {
+                return block.ends_with_revert
+                    && pushes(&[0x4e, 0x48, 0x7b, 0x71])
+                    && pushes(&[0x32]);
+            }
+        }
+    }
+    false
+}
+
+/// PCs of all `index < length` that are followed by a jump which fails if it does not hold.
+fn index_checks(insns: &[Instruction], cfg: &ControlFlowGraph) -> HashSet<usize> {
+    let mut checks = HashSet::new();
+    for block in cfg.blocks.values() {
+        let body = &insns[block.insn_start..block.insn_end];
+        let [rest @ .., target, jump] = body else {
+            continue;
+        };
+        if jump.opcode.byte != 0x57 || !target.opcode.is_push() {
+            continue;
+        }
+        let negations = (rest.iter().rev())
+            .take_while(|insn| insn.opcode.byte == 0x15)
+            .count();
+        let Some(compare) = rest[..rest.len() - negations].last() else {
+            continue;
+        };
+        let failure = if negations % 2 == 0 {
+            Some(block.end_pc)
+        } else {
+            (target.imm_as_word32()).and_then(|word| Word::from_be_bytes(word).as_usize())
+        };
+        if matches!(compare.opcode.byte, 0x10 | 0x11)
+            && failure.is_some_and(|pc| is_index_error(insns, cfg, pc))
+        {
+            checks.insert(compare.pc);
+        }
+    }
+    checks
 }
 
 impl Program<'_> {
@@ -1464,6 +1843,9 @@ impl Program<'_> {
                 .take(MAX_CONTEXT)
                 .collect();
             machine.appended = [None; 2];
+            // Code that is done with an index is the same for all of them.
+            let stack = &machine.stack;
+            machine.checked.retain(|(index, _)| stack.contains(index));
             for pc in next {
                 let mut context = (pc, addresses.clone(), 0);
                 while context.2 < MAX_VARIANTS
@@ -1537,7 +1919,20 @@ impl Program<'_> {
                         }
                     }
                 }
-                terms.binary(op.byte, a, b)
+                if self.checks.contains(&insn.pc) {
+                    let (index, len) = if op.byte == 0x10 { (a, b) } else { (b, a) };
+                    if terms.is_distinct(index) {
+                        machine.check(index, terms.small(len).map(|len| len as u64));
+                    }
+                }
+                let result = terms.binary(op.byte, a, b);
+                // Nothing was added if the result is one of the operands, see `locate_element`.
+                if op.byte == 0x01 && !machine.checked.is_empty() && result != a && result != b {
+                    for (address, offset) in [(a, b), (b, a)] {
+                        terms.record_element(result, address, offset, &machine.checked);
+                    }
+                }
+                result
             }
             (0x15, &[value]) => match terms.word(value) {
                 Some(word) => terms.constant(Word::from_bool(word == Word::ZERO)),
@@ -1600,7 +1995,7 @@ impl Program<'_> {
                 machine.clobber(terms.small(to), terms.small(len));
                 return Step::Next;
             }
-            (0x54, &[slot]) => match terms.locate(slot) {
+            (0x54, &[slot]) => match terms.locate_element(slot, &machine.checked) {
                 Some(location) => {
                     terms.evidence(location);
                     terms.source(Source::Load(location), 32)
@@ -1608,7 +2003,9 @@ impl Program<'_> {
                 None => terms.unknown(),
             },
             (0x55, &[slot, value]) => {
-                terms.record_store(slot, value);
+                if let Some(location) = terms.locate_element(slot, &machine.checked) {
+                    terms.record_store(location, value);
+                }
                 return Step::Next;
             }
             (0xf1 | 0xf2, &[.., to, len]) | (0xf4 | 0xfa, &[.., to, len]) => {
@@ -1696,12 +2093,14 @@ fn storage_types_within(
         code,
         insns: &insns,
         cfg: &cfg,
+        checks: index_checks(&insns, &cfg),
     };
     let slots = (analysis.symbolic.storage_slots.iter())
         .filter_map(|slot| u64::from_str_radix(slot.slot.strip_prefix("0x")?, 16).ok());
     let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
     let mut terms = Terms::new(slots, targets);
     program.run(&mut terms, budget);
+    terms.join_members();
 
     let mut slots: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (number, base) in terms.bases.iter().enumerate() {
@@ -1724,7 +2123,56 @@ fn storage_types_within(
             types.values.insert(slot, values);
         }
     }
+    drop_contradictions(&mut types, analysis);
     types
+}
+
+/// Declare only the first element of an array if it would cover a variable of another kind, or a part of
+/// another array.
+fn drop_contradictions(types: &mut StorageTypes, analysis: &ContractAnalysis) {
+    let mut others: BTreeMap<u64, StorageType> = BTreeMap::new();
+    for found in &analysis.symbolic.storage_slots {
+        let digits = found.slot.strip_prefix("0x").unwrap_or_default();
+        let Ok(slot) = u64::from_str_radix(digits, 16) else {
+            continue;
+        };
+        if found.is_mapping {
+            let word = || Box::new(StorageType::word());
+            others.insert(slot, StorageType::Mapping(String::new(), word()));
+        } else if let Some([field, ..]) = types.values.get(&slot).map(Vec::as_slice) {
+            others.entry(slot).or_insert_with(|| field.ty.clone());
+        }
+    }
+    for (&slot, fields) in &mut types.values {
+        let [Field { ty: array, .. }] = fields.as_slice() else {
+            continue;
+        };
+        let StorageType::Fixed(element, _) = array else {
+            continue;
+        };
+        let end = slot.saturating_add(array.slots());
+        let mut covered = others.range(slot.saturating_add(1)..end);
+        let is_contradicted = covered.any(|(&other, ty)| match ty {
+            // Elements at a known index look like variables of their own.
+            StorageType::Value(..) => false,
+            StorageType::Fixed(..) => other.saturating_add(ty.slots()) > end,
+            _ => (array.at(other - slot))
+                .is_some_and(|own| std::mem::discriminant(own) != std::mem::discriminant(ty)),
+        });
+        if is_contradicted {
+            *fields = match &**element {
+                StorageType::Struct(members) => {
+                    let first = members.iter().filter(|field| field.word == 0);
+                    first.cloned().collect()
+                }
+                element => vec![Field {
+                    word: 0,
+                    byte: 0,
+                    ty: element.clone(),
+                }],
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1814,9 +2262,9 @@ mod tests {
         let location = terms.locate(slot).unwrap();
         assert!(!terms.keeps_part_of(few, location));
         assert!(terms.keeps_part_of(many, location));
-        terms.record_store(slot, many);
+        terms.record_store(location, many);
         assert!(!terms.evidence[&location].written_whole);
-        terms.record_store(slot, few);
+        terms.record_store(location, few);
         assert!(terms.evidence[&location].written_whole);
     }
 

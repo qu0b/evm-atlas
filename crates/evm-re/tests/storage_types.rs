@@ -90,9 +90,46 @@ const LOOKALIKES: &[&str] = &[
     "mapping(uint256 => uint256) internal mapping_slot_6;",
     "mapping(uint256 => uint256) internal mapping_slot_7;",
     "uint256[] internal slot_8;",
-    // The first element of a fixed array looks like a variable of its own.
-    "uint256 internal slot_9;",
+    "uint256[3] internal slot_9;",
 ];
+
+const ARRAYS: &[&str] = &[
+    "struct Slot_f_Value {",
+    "uint256[3] word_0;",
+    "}",
+    "struct Slot_15_Value {",
+    "address word_0;",
+    "uint96 word_0_byte_20;",
+    "uint256 word_1;",
+    "bool word_2;",
+    "}",
+    "struct Slot_1f_Value {",
+    "uint256 word_0;",
+    "uint256[3] word_1;",
+    "address word_4;",
+    "}",
+    "uint256[4] internal slot_0;",
+    "address internal slot_4;",
+    "address[5] internal slot_5;",
+    "uint64[6] internal slot_a;",
+    "int24[4] internal slot_c;",
+    "bool[40] internal slot_d;",
+    "Slot_f_Value[2] internal slot_f;",
+    "Slot_15_Value[3] internal slot_15;",
+    "mapping(address => uint256[2]) internal mapping_slot_1e;",
+    "mapping(uint256 => Slot_1f_Value) internal mapping_slot_1f;",
+    "mapping(address => uint256)[2] internal slot_20;",
+    "uint128[2][] internal slot_22;",
+    "uint256 internal slot_23;",
+];
+
+fn expected(contract: &str) -> &'static [&'static str] {
+    match contract {
+        "Variables" => VARIABLES,
+        "Arrays" => ARRAYS,
+        _ => LOOKALIKES,
+    }
+}
 
 /// The declarations if the analysis finds exactly the slots in `expected`, whose names tell them. How
 /// many it finds in fact is not the subject here.
@@ -124,12 +161,9 @@ fn declared_for(code: &[u8], expected: &[&str]) -> Vec<String> {
 #[test]
 fn compiled_variables_have_their_declared_types() {
     let rows = rows();
-    assert_eq!(rows.len(), 24);
+    assert_eq!(rows.len(), 36);
     for (contract, compiler, code) in rows {
-        let expected = match contract {
-            "Variables" => VARIABLES,
-            _ => LOOKALIKES,
-        };
+        let expected = expected(contract);
         let found = declared_for(&code, expected);
         assert_eq!(found, expected, "{contract} ({compiler})");
     }
@@ -164,6 +198,26 @@ fn storage(body: &str) -> String {
         "6080 6040 52 5f35 60e0 1c 63aabbccdd 14 @f 57 5f5ffd f: {body} 00"
     ));
     declared(&code).join(" ")
+}
+
+/// As [`storage`], if the analysis finds exactly these slots. Those with an `m` are mappings.
+fn storage_at(slots: &str, body: &str) -> String {
+    let code = asm(&format!(
+        "6080 6040 52 5f35 60e0 1c 63aabbccdd 14 @f 57 5f5ffd f: {body} 00"
+    ));
+    let mut analysis = analyze_bytecode(&code).0;
+    analysis.symbolic.storage_slots = (slots.split_whitespace())
+        .map(|slot| StorageSlotSummary {
+            slot: format!("0x{}", slot.trim_start_matches('m')),
+            access: StorageAccessKind::Write,
+            is_mapping: slot.starts_with('m'),
+        })
+        .collect();
+    let none = BTreeMap::new();
+    let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &none, &none);
+    let lines = declarations(&skeleton).into_iter();
+    let lines = lines.filter(|line| !line.contains(" private "));
+    lines.collect::<Vec<_>>().join(" ")
 }
 
 /// `2**160 - 1`, and using a value as a number.
@@ -257,6 +311,147 @@ fn the_cleanup_of_a_key_is_its_type() {
     assert!(found.contains("mapping(uint256 =>"), "{found}");
 }
 
+/// An address is hashed at the low end of the word and `bytes20` at the high end. In storage both are at
+/// the same place, and code moves addresses to the high end too, so there only the sign tells.
+#[test]
+fn twenty_bytes_are_not_always_an_address() {
+    let key = format!("{ADDRESS} 6060 1b 6004 35 16");
+    assert!(storage(&mapping(&key)).contains("mapping(bytes20 => uint256)"));
+    for (body, expected) in [
+        (format!("5f54 6013 0b {USE}"), "int160 internal slot_0;"),
+        (
+            format!("5f54 {ADDRESS} 16 6060 1b {USE}"),
+            "address internal slot_0;",
+        ),
+    ] {
+        assert_eq!(storage(&body), expected, "{body}");
+    }
+}
+
+/// Leaves the first argument on the stack, and goes to `failure` unless it is lower than `len`.
+fn checked(len: &str, failure: &str) -> String {
+    format!("6004 35 {len} 81 10 @ok 57 {failure} ok:")
+}
+
+/// `Panic(0x32)`
+const PANIC: &str = "634e487b71 60e0 1b 5f52 6032 6004 52 6024 5f fd";
+
+/// Writes the second argument to the slot 3 plus the index on the stack.
+const STORE: &str = "6003 01 6024 35 90 55";
+
+#[test]
+fn a_checked_index_shows_the_length_of_an_array() {
+    for failure in [PANIC, "fe", "5f5ffd", "5f80fd"] {
+        let body = format!("{} {STORE}", checked("6005", failure));
+        assert_eq!(storage_at("3", &body), "uint256[5] internal slot_3;");
+    }
+    // The same check, spelled the other way around.
+    let swapped = format!("6004 35 80 6005 11 15 @bad 57 {STORE} 00 bad: {PANIC}");
+    assert_eq!(storage_at("3", &swapped), "uint256[5] internal slot_3;");
+    // Four elements to a word, whose accesses do not show the type.
+    let packed = format!("{} 6004 90 04 6003 01 54 {USE}", checked("6006", PANIC));
+    assert_eq!(storage_at("3", &packed), "uint64[6] internal slot_3;");
+    // Nothing is added for slot 0.
+    let first = format!("{} 6024 35 90 55", checked("6005", PANIC));
+    assert_eq!(storage_at("0", &first), "uint256[5] internal slot_0;");
+}
+
+/// Without the check of solc, a slot with something added to it is no array of known length.
+#[test]
+fn other_comparisons_are_no_lengths() {
+    let huge = format!("7f{}", "ff".repeat(32));
+    for body in [
+        format!("6004 35 {STORE}"),
+        // Does not fail, fails if the index is lower, or fails with a reason.
+        format!("{} {STORE}", checked("6005", "00")),
+        format!("6004 35 6005 81 10 15 @ok 57 {PANIC} ok: {STORE}"),
+        format!("{} {STORE}", checked("6005", "6001 5f52 6020 5f fd")),
+        // Another panic.
+        format!(
+            "{} {STORE}",
+            checked("6005", &PANIC.replace("6032", "6011"))
+        ),
+        // Another index, or a length that is not known, zero, or more than there are slots.
+        format!("6004 35 6005 6044 35 10 @ok 57 {PANIC} ok: {STORE}"),
+        format!("{} {STORE}", checked("6044 35", PANIC)),
+        format!("{} {STORE}", checked("5f", PANIC)),
+        format!("{} {STORE}", checked(&huge, PANIC)),
+    ] {
+        let found = storage_at("3", &body);
+        assert_eq!(found, "uint256 internal slot_3;", "{body}");
+    }
+}
+
+/// `require(i < 5)` before an access to a dynamic array, whose own check follows.
+#[test]
+fn the_last_check_of_an_index_counts() {
+    // The second word of an element of two.
+    let element = "6002 02 5f5f52 6020 5f 20 01 6001 01";
+    let access = format!("5f54 81 10 @in 57 {PANIC} in: {element} 6024 35 90 55");
+    let dynamic = format!("6004 35 {access}");
+    let required = format!("{} {access}", checked("6005", "5f5ffd"));
+    for body in [dynamic, required] {
+        let found = storage_at("0", &body);
+        assert!(
+            found.ends_with("Slot_0_Value[] internal slot_0;"),
+            "{found}"
+        );
+    }
+}
+
+/// Another variable between the elements shows that there is no array, whatever the check says.
+#[test]
+fn an_array_does_not_cover_other_variables() {
+    let store = format!("{} {STORE}", checked("6005", PANIC));
+    let own = "33 5f52 6007 6020 52 6040 5f 20 54 33 14 5f 52";
+    let both = format!("{store} {own}");
+    assert_eq!(
+        storage_at("3 m7", &both),
+        "uint256 internal slot_3; mapping(address => uint256) internal mapping_slot_7;"
+    );
+    // The slot behind it is free, and elements at a known index are no variables.
+    let behind = both.replace("6007", "6008");
+    assert_eq!(
+        storage_at("3 m8", &behind),
+        "uint256[5] internal slot_3; mapping(address => uint256) internal mapping_slot_8;"
+    );
+    let element = format!("{store} 6024 35 6005 55");
+    assert_eq!(storage_at("3 5", &element), "uint256[5] internal slot_3;");
+}
+
+/// A pointer that is not known plus the place of a member is not a slot with a low number.
+#[test]
+fn a_member_behind_an_unknown_pointer_is_no_array() {
+    // `sload(p + 3 + i)`, with all orders of adding up. `p` is a return value, or a hash of something.
+    let check = checked("6005", PANIC);
+    for pointer in ["5f5f5f5f5f 33 5a f1 50 5f 51", "6060 6080 20"] {
+        for sum in ["90 6003 01 01", "6003 01 01"] {
+            let found = storage_at("3", &format!("{check} {pointer} {sum} 54 50"));
+            assert_eq!(found, "uint256 internal slot_3;", "{pointer} {sum}");
+        }
+    }
+}
+
+/// The optimizer may add the place in the struct to the index, and the hash of the mapping much later.
+#[test]
+fn an_array_in_a_struct_is_found_in_any_order() {
+    let hash = "33 5f52 6007 6020 52 6040 5f 20";
+    let check = checked("6005", PANIC);
+    for sum in [
+        format!("6003 01 @n 56 n: {hash} 01"),
+        format!("{hash} 6003 01 01"),
+        format!("{hash} 01 6003 01"),
+    ] {
+        let found = storage_at("m7", &format!("{check} {sum} 6024 35 90 55"));
+        assert_eq!(
+            found,
+            "struct Slot_7_Value { uint256[3] __gap_0; uint256[5] word_3; } \
+             mapping(address => Slot_7_Value) internal mapping_slot_7;",
+            "{sum}"
+        );
+    }
+}
+
 /// Since 0.8, solc compares an argument with its cleaned value, reverts if they differ, and then uses it
 /// as it is.
 #[test]
@@ -327,32 +522,56 @@ fn size(ty: &str) -> u32 {
     }
 }
 
+/// Slots of a variable that is not a value type alone, by solc's rules.
+fn slots(ty: &str, structs: &BTreeMap<String, u64>) -> u64 {
+    let array = (ty.strip_suffix(']')).and_then(|rest| rest.rsplit_once('['));
+    match array.map(|(element, len)| (element, len.parse::<u64>())) {
+        Some((element, Ok(len))) if is_value(element) => {
+            len.div_ceil(32 / u64::from(size(element)))
+        }
+        Some((element, Ok(len))) => len * slots(element, structs),
+        _ => structs.get(ty).copied().unwrap_or(1),
+    }
+}
+
+fn is_value(ty: &str) -> bool {
+    !ty.ends_with(']') && !ty.starts_with("mapping") && !ty.starts_with("Slot_") && ty != "string"
+}
+
 /// Slot and byte that solc gives each variable: a value shares the slot of the one before if it fits,
-/// everything else starts a slot.
+/// everything else starts a slot, and so does what follows an array or struct.
 fn solc_layout(declarations: &[String]) -> BTreeMap<String, (u64, u32)> {
     let (mut slot, mut byte) = (0, 0);
     let mut layout = BTreeMap::new();
+    let mut structs = BTreeMap::new();
+    let mut inside = None;
     for line in declarations {
-        let Some((ty, name)) = (line.split_once(" internal ")).or(line.split_once(" private "))
-        else {
+        if let Some(name) = line.strip_prefix("struct ") {
+            inside = name.strip_suffix(" {");
+            continue;
+        }
+        if line == "}" {
+            let name = inside.take().expect("a struct that ends");
+            structs.insert(name.to_string(), slot + u64::from(byte > 0));
+            (slot, byte) = (0, 0);
+            continue;
+        }
+        let split = (line.split_once(" internal ")).or(line.split_once(" private "));
+        let member = || inside.and(line.rsplit_once(' '));
+        let Some((ty, name)) = split.or_else(member) else {
             continue;
         };
-        let words = (ty.strip_prefix("uint256["))
-            .and_then(|rest| rest.strip_suffix(']'))
-            .and_then(|count| count.parse::<u64>().ok());
-        let is_value = words.is_none()
-            && !ty.ends_with(']')
-            && !ty.starts_with("mapping")
-            && !ty.starts_with("Slot_")
-            && ty != "string";
-        let bytes = if is_value { size(ty) } else { 32 };
+        let bytes = if is_value(ty) { size(ty) } else { 32 };
         if byte + bytes > 32 {
             (slot, byte) = (slot + 1, 0);
         }
-        layout.insert(name.trim_end_matches(';').to_string(), (slot, byte));
-        byte += bytes;
-        if let Some(words) = words {
-            (slot, byte) = (slot + words, 0);
+        if inside.is_none() {
+            layout.insert(name.trim_end_matches(';').to_string(), (slot, byte));
+        }
+        if is_value(ty) {
+            byte += bytes;
+        } else {
+            (slot, byte) = (slot + slots(ty, &structs), 0);
         }
     }
     layout
@@ -377,10 +596,7 @@ fn variables_are_laid_out_at_their_recovered_bytes() {
         }
     };
     for (contract, _, code) in rows() {
-        let expected = match contract {
-            "Variables" => VARIABLES,
-            _ => LOOKALIKES,
-        };
+        let expected = expected(contract);
         check(&declared_for(&code, expected));
         // Whatever the analysis finds by itself.
         check(&declared(&code));
@@ -461,9 +677,19 @@ fn extreme_operands_never_panic() {
         "5f l: 5f52 6020 5f 20 80 54 01 80 5f55 @l 56".to_string(),
         "5f l: 6001 01 80 54 81 55 @l 56".to_string(),
         "5f l: 6020 52 33 5f52 6040 5f 20 80 54 50 @l 56".to_string(),
+        // Arrays of arrays without end, and strides and lengths of any size.
+        format!("{} 5f l: 81 01 80 54 50 @l 56", checked("6005", PANIC)),
+        format!("{} {max} 02 6001 01 54 50", checked("6005", PANIC)),
+        format!("{} 5f 02 6001 01 54 50", checked("6005", PANIC)),
+        format!("{} 5f 90 04 6001 01 54 50", checked("63ffffffff", PANIC)),
         // Texts of texts.
         "5f54 80 6001 16 15 610100 02 6001 90 03 16 6002 90 04 5f55".to_string(),
     ] {
         storage(&body);
+        storage_at("0 1 m2 3", &body);
     }
+    // At the end of the slots that are declared.
+    let last = format!("{} 67{} 01 54 50", checked("6005", PANIC), "ff".repeat(8));
+    let found = storage_at("ffffffffffffffff", &last);
+    assert_eq!(found, "uint256[5] internal slot_ffffffffffffffff;");
 }

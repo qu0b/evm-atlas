@@ -27,6 +27,5 @@
     declared slots to the emitter and compare only the types.
 - Retry of: no
 - Killed by: -
-- Worth retrying: arrays of fixed size. Their elements look like single variables, and only an access with
-  an unknown index and its bounds check shows the length.
+- Worth retrying: arrays of fixed size. Done, see `2026-12-25-a-failed-check-tells-the-length.md`.
 - Evidence: `work/re-emit-storage-types`, `crates/evm-re/tests/storage_types.rs`

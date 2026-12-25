@@ -155,7 +155,10 @@ impl Cursor {
                 byte: target.byte + size,
                 ..target
             },
-            _ => target.next_slot(),
+            _ => Self {
+                slot: target.slot + u128::from(ty.slots()),
+                byte: 0,
+            },
         };
     }
 }
@@ -169,6 +172,9 @@ fn spell(ty: &StorageType, id: &str, names: &mut Names<'_>, structs: &mut String
             format!("mapping({key} => {})", spell(value, id, names, structs))
         }
         StorageType::Array(element) => spell(element, id, names, structs) + "[]",
+        StorageType::Fixed(element, len) => {
+            format!("{}[{len}]", spell(element, id, names, structs))
+        }
         StorageType::Struct(fields) => {
             let mut members = String::new();
             let mut cursor = Cursor::default();
@@ -275,6 +281,13 @@ pub(crate) fn write_storage(
             continue;
         }
         last = Some(index);
+        if u128::from(index) < cursor.slot {
+            let _ = writeln!(
+                lines,
+                "    // {base}: part of the array above (slot={safe_slot} access={access})"
+            );
+            continue;
+        }
         let one = |ty| {
             vec![Field {
                 word: 0,
