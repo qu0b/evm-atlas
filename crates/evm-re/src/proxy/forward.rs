@@ -1,0 +1,709 @@
+//! Does an unmatched call reach a `DELEGATECALL` that passes the caller's calldata on, and where
+//! does the target address come from?
+//!
+//! The walk starts at PC 0 with a selector the bytecode never mentions, so dispatchers of any shape
+//! fall through to the fallback. Only the first calldata word has a concrete value. Everything else
+//! the caller or the chain controls is symbolic, and a branch on it is followed both ways.
+//!
+//! Because the walk is an execution, creation code embedded in a factory, library calls with
+//! re-encoded arguments, and slot constants that are merely mentioned are not evidence.
+//!
+//! Two approximations: memory writes whose distance is not a constant are assumed not to overlap,
+//! and the walk stops after [`MAX_STEPS`], in which case targets found so far are kept.
+
+use super::word::Word;
+use crate::disasm::Instruction;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use tiny_keccak::{Hasher, Keccak};
+
+/// Instruction budget. Copying or scanning a state is charged by its size.
+const MAX_STEPS: usize = 100_000;
+const MAX_STACK: usize = 1024;
+/// Words tracked in memory per path; later writes are forgotten.
+const MAX_MEMORY_WORDS: usize = 128;
+/// Terms in a linear expression before it becomes opaque.
+const MAX_TERMS: usize = 4;
+/// Words read from one `CODECOPY`.
+const MAX_CODE_WORDS: usize = 4;
+
+/// Longest constant preimage hashed exactly.
+const MAX_HASHED_BYTES: usize = 256;
+
+const LOW_160: Word = Word::from_halves(0xffff_ffff, u128::MAX);
+
+/// Where the address of a forwarding `DELEGATECALL` comes from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Origin {
+    /// Embedded in the code: a literal, or an immutable.
+    Constant([u8; 20]),
+    /// Low 160 bits of the storage word at a fixed slot.
+    Slot([u8; 32]),
+    /// Chosen by the function selector, as in an EIP-2535 facet table.
+    Selector,
+    /// Returned by another contract. `slot` is where that contract's address is stored, and
+    /// `implementation` says that it was asked for `implementation()`.
+    Answer {
+        slot: Option<[u8; 32]>,
+        implementation: bool,
+    },
+    /// Anything else, such as a packed slot, a mapping entry, or an unmodeled value.
+    Unresolved,
+}
+
+/// What a call with an unknown selector can do.
+#[derive(Debug, Default)]
+pub(crate) struct Forwarding {
+    pub origins: BTreeSet<Origin>,
+    /// Fixed storage slots read on the way.
+    pub slots_read: BTreeSet<[u8; 32]>,
+}
+
+pub(crate) fn walk(code: &[u8], insns: &[Instruction]) -> Forwarding {
+    let mut walker = Walker::new(code, insns);
+    walker.run();
+    walker.found
+}
+
+type Id = u32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Expr {
+    Const(Word),
+    /// `CALLDATALOAD(0)`.
+    Head,
+    CalldataSize,
+    /// `sum(coefficient * term) + constant`, modulo 2**256.
+    Sum(Vec<(Id, Word)>, Word),
+    /// A pure function of its operands.
+    Op(u8, Id, Id),
+    /// Storage word at a slot.
+    Load(Id),
+    /// First word returned by a call to a contract with this selector.
+    Answer(Id, Option<u32>),
+    /// Only this many leading bytes of the word are known: the end of a string copied from code.
+    Prefix(Word, usize),
+    /// `ADDRESS`.
+    This,
+    /// Unmodeled value produced at a PC.
+    Opaque(usize),
+}
+
+struct Node {
+    expr: Expr,
+    /// Value in the walked call, if it depends only on the code and the first calldata word.
+    value: Option<Word>,
+    /// Depends on the first calldata word.
+    from_head: bool,
+}
+
+#[derive(Default)]
+struct Arena {
+    nodes: Vec<Node>,
+    ids: HashMap<Expr, Id>,
+    head_value: Option<Word>,
+}
+
+impl Arena {
+    fn node(&self, id: Id) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    fn value(&self, id: Id) -> Option<Word> {
+        self.node(id).value
+    }
+
+    fn constant(&self, id: Id) -> Option<Word> {
+        match self.node(id).expr {
+            Expr::Const(word) => Some(word),
+            _ => None,
+        }
+    }
+
+    fn add(&mut self, expr: Expr) -> Id {
+        if let Some(&id) = self.ids.get(&expr) {
+            return id;
+        }
+        let (value, from_head) = match &expr {
+            Expr::Const(word) => (Some(*word), false),
+            Expr::Head => (self.head_value, true),
+            Expr::Sum(terms, _) => (None, terms.iter().any(|&(t, _)| self.node(t).from_head)),
+            Expr::Op(op, a, b) => (
+                self.value(*a)
+                    .zip(self.value(*b))
+                    .and_then(|(a, b)| Word::apply(*op, a, b)),
+                self.node(*a).from_head || self.node(*b).from_head,
+            ),
+            Expr::Load(slot) => (None, self.node(*slot).from_head),
+            Expr::CalldataSize
+            | Expr::Answer(..)
+            | Expr::Prefix(..)
+            | Expr::This
+            | Expr::Opaque(_) => (None, false),
+        };
+        self.insert(expr, value, from_head)
+    }
+
+    fn insert(&mut self, expr: Expr, value: Option<Word>, from_head: bool) -> Id {
+        let id = self.nodes.len() as Id;
+        self.ids.insert(expr.clone(), id);
+        self.nodes.push(Node {
+            expr,
+            value,
+            from_head,
+        });
+        id
+    }
+
+    fn word(&mut self, word: Word) -> Id {
+        self.add(Expr::Const(word))
+    }
+
+    /// `word`, read from code at an offset that depends on the selector.
+    fn looked_up(&mut self, from: Id, word: Word) -> Id {
+        let found = self.word(word);
+        let expr = Expr::Op(0x39, from, found);
+        match self.ids.get(&expr) {
+            Some(&id) => id,
+            None => self.insert(expr, Some(word), true),
+        }
+    }
+
+    fn unary(&mut self, op: u8, a: Id) -> Id {
+        if let Some(word) = self.constant(a).and_then(|a| Word::apply_unary(op, a)) {
+            return self.word(word);
+        }
+        let expr = Expr::Op(op, a, a);
+        if let Some(&id) = self.ids.get(&expr) {
+            return id;
+        }
+        let value = self.value(a).and_then(|a| Word::apply_unary(op, a));
+        let from_head = self.node(a).from_head;
+        self.insert(expr, value, from_head)
+    }
+
+    /// `a` is the top of the stack and `b` the item below it.
+    fn binary(&mut self, op: u8, a: Id, b: Id) -> Id {
+        if let (Some(x), Some(y)) = (self.constant(a), self.constant(b))
+            && let Some(word) = Word::apply(op, x, y)
+        {
+            return self.word(word);
+        }
+        if matches!(op, 0x01 | 0x03)
+            && let Some(id) = self.linear(op, a, b)
+        {
+            return id;
+        }
+        self.add(Expr::Op(op, a, b))
+    }
+
+    /// `ADD`/`SUB` in canonical form, so that `(p + n) - p` is `n` again.
+    fn linear(&mut self, op: u8, a: Id, b: Id) -> Option<Id> {
+        let (left, x) = self.terms(a);
+        let (right, y) = self.terms(b);
+        let mut terms: BTreeMap<Id, Word> = left.into_iter().collect();
+        for (term, coefficient) in right {
+            let entry = terms.entry(term).or_insert(Word::ZERO);
+            *entry = Word::apply(op, *entry, coefficient)?;
+        }
+        terms.retain(|_, coefficient| *coefficient != Word::ZERO);
+        let constant = Word::apply(op, x, y)?;
+        let terms: Vec<_> = terms.into_iter().collect();
+        match terms.as_slice() {
+            [] => Some(self.word(constant)),
+            [(term, Word::ONE)] if constant == Word::ZERO => Some(*term),
+            _ if terms.len() > MAX_TERMS => None,
+            _ => {
+                let expr = Expr::Sum(terms, constant);
+                if let Some(&id) = self.ids.get(&expr) {
+                    return Some(id);
+                }
+                let value = self
+                    .value(a)
+                    .zip(self.value(b))
+                    .and_then(|(a, b)| Word::apply(op, a, b));
+                let from_head = self.node(a).from_head || self.node(b).from_head;
+                Some(self.insert(expr, value, from_head))
+            }
+        }
+    }
+
+    fn terms(&self, id: Id) -> (Vec<(Id, Word)>, Word) {
+        match &self.node(id).expr {
+            Expr::Const(word) => (Vec::new(), *word),
+            Expr::Sum(terms, constant) => (terms.clone(), *constant),
+            _ => (vec![(id, Word::ONE)], Word::ZERO),
+        }
+    }
+
+    /// `a - b` if it is the same on every path.
+    fn distance(&mut self, a: Id, b: Id) -> Option<Word> {
+        let difference = self.binary(0x03, a, b);
+        self.constant(difference)
+    }
+
+    /// Whether `size` bytes hold all calldata, possibly followed by appended data.
+    fn covers_calldata(&self, size: Id) -> bool {
+        let (terms, constant) = self.terms(size);
+        !constant.is_negative()
+            && terms
+                .iter()
+                .any(|&(t, c)| c == Word::ONE && self.node(t).expr == Expr::CalldataSize)
+    }
+
+    fn origin(&self, target: Id) -> Origin {
+        if self.node(target).from_head {
+            return Origin::Selector;
+        }
+        if let Some(word) = self.constant(target) {
+            let address = low_address(word);
+            return if address == [0; 20] {
+                Origin::Unresolved
+            } else {
+                Origin::Constant(address)
+            };
+        }
+        match &self.node(self.address_source(target)).expr {
+            Expr::Load(slot) => self
+                .constant(*slot)
+                .map_or(Origin::Unresolved, |s| Origin::Slot(s.to_be_bytes())),
+            Expr::Answer(callee, selector) => Origin::Answer {
+                slot: match self.origin(*callee) {
+                    Origin::Slot(slot) => Some(slot),
+                    _ => None,
+                },
+                implementation: *selector == Some(0x5c60_da1b),
+            },
+            _ => Origin::Unresolved,
+        }
+    }
+
+    /// Strip masks and shifts under which the low 160 bits of the result are still the low 160 bits
+    /// of the source. An address packed at another offset is not stripped and stays unresolved.
+    fn address_source(&self, id: Id) -> Id {
+        /// Highest position at which 160 bits still fit in a word.
+        const HIGHEST: u32 = 96;
+        let mut source = id;
+        // The address is bits `at..at + 160` of `source`.
+        let mut at = 0u32;
+        while let Expr::Op(op, a, b) = self.node(source).expr {
+            let (x, y) = (self.constant(a), self.constant(b));
+            let distance = |n: Word| n.as_usize().and_then(|n| u32::try_from(n).ok());
+            let power = |w: Word| w.is_power_of_two().then(|| w.trailing_zeros());
+            let (next, moved) = match (op, x, y) {
+                (0x16, Some(mask), _) if covers(mask, at) => (b, Some(at)),
+                (0x16, _, Some(mask)) if covers(mask, at) => (a, Some(at)),
+                (0x1c, Some(n), _) => (b, distance(n).and_then(|n| at.checked_add(n))),
+                (0x1b, Some(n), _) => (b, distance(n).and_then(|n| at.checked_sub(n))),
+                // Before Constantinople, solc shifted with DIV and MUL.
+                (0x04, _, Some(d)) => (a, power(d).and_then(|n| at.checked_add(n))),
+                (0x02, Some(m), _) => (b, power(m).and_then(|n| at.checked_sub(n))),
+                (0x02, _, Some(m)) => (a, power(m).and_then(|n| at.checked_sub(n))),
+                _ => return id,
+            };
+            match moved {
+                Some(moved) if moved <= HIGHEST => (source, at) = (next, moved),
+                _ => return id,
+            }
+        }
+        if at == 0 { source } else { id }
+    }
+}
+
+/// Whether `mask` keeps all of the bits `at..at + 160`.
+fn covers(mask: Word, at: u32) -> bool {
+    Word::apply(0x1c, Word::new(at.into()), mask).and_then(|mask| Word::apply(0x16, mask, LOW_160))
+        == Some(LOW_160)
+}
+
+fn low_address(word: Word) -> [u8; 20] {
+    let mut address = [0; 20];
+    address.copy_from_slice(&word.to_be_bytes()[12..]);
+    address
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct State {
+    /// Index of the next instruction.
+    at: usize,
+    stack: Vec<Id>,
+    /// Memory words by offset expression.
+    memory: BTreeMap<Id, Id>,
+    /// First word returned by the latest call, or `None` before any call.
+    answer: Option<Id>,
+    /// Whether anything was written to memory, which starts out zeroed.
+    written: bool,
+}
+
+impl State {
+    fn pop(&mut self) -> Option<Id> {
+        self.stack.pop()
+    }
+
+    fn size(&self) -> usize {
+        self.stack.len() + self.memory.len()
+    }
+}
+
+struct Walker<'a> {
+    code: &'a [u8],
+    insns: &'a [Instruction],
+    /// Instruction index of every `JUMPDEST`.
+    destinations: HashMap<usize, usize>,
+    arena: Arena,
+    queue: VecDeque<State>,
+    seen: HashSet<State>,
+    steps: usize,
+    found: Forwarding,
+}
+
+impl<'a> Walker<'a> {
+    fn new(code: &'a [u8], insns: &'a [Instruction]) -> Self {
+        let destinations = insns
+            .iter()
+            .enumerate()
+            .filter(|(_, insn)| insn.opcode.byte == 0x5b)
+            .map(|(idx, insn)| (insn.pc, idx))
+            .collect();
+        let selector = Word::new(unmentioned_selector(code).into());
+        Self {
+            code,
+            insns,
+            destinations,
+            arena: Arena {
+                head_value: Word::apply(0x1b, Word::new(224), selector),
+                ..Arena::default()
+            },
+            queue: VecDeque::new(),
+            seen: HashSet::new(),
+            steps: 0,
+            found: Forwarding::default(),
+        }
+    }
+
+    /// Breadth-first, so a loop with a symbolic bound cannot starve the paths that leave it.
+    fn run(&mut self) {
+        self.queue.push_back(State {
+            at: 0,
+            stack: Vec::new(),
+            memory: BTreeMap::new(),
+            answer: None,
+            written: false,
+        });
+        while let Some(mut state) = self.queue.pop_front() {
+            while self.step(&mut state).is_some() {
+                if self.steps >= MAX_STEPS {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn enqueue(&mut self, state: State) {
+        self.steps += state.size();
+        if self.seen.insert(state.clone()) {
+            self.queue.push_back(state);
+        }
+    }
+
+    /// Execute one instruction. `None` ends the path, including every exceptional halt.
+    fn step(&mut self, state: &mut State) -> Option<()> {
+        self.steps += 1;
+        let insn = self.insns.get(state.at)?;
+        state.at += 1;
+        let op = insn.opcode.byte;
+        match op {
+            0x5f..=0x7f => {
+                let word = Word::from_be_bytes(insn.imm_as_word32()?);
+                state.stack.push(self.arena.word(word));
+            }
+            0x80..=0x8f => {
+                let index = state.stack.len().checked_sub(usize::from(op - 0x7f))?;
+                state.stack.push(state.stack[index]);
+            }
+            0x90..=0x9f => {
+                let top = state.stack.len().checked_sub(1)?;
+                let other = top.checked_sub(usize::from(op - 0x8f))?;
+                state.stack.swap(top, other);
+            }
+            0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
+                let (a, b) = (state.pop()?, state.pop()?);
+                state.stack.push(self.arena.binary(op, a, b));
+            }
+            0x15 | 0x19 => {
+                let a = state.pop()?;
+                state.stack.push(self.arena.unary(op, a));
+            }
+            0x20 => {
+                let (offset, len) = (state.pop()?, state.pop()?);
+                let hash = self.hash(state, offset, len, insn.pc);
+                state.stack.push(hash);
+            }
+            0x30 => state.stack.push(self.arena.add(Expr::This)),
+            0x35 => {
+                let offset = state.pop()?;
+                let expr = if self.arena.value(offset) == Some(Word::ZERO) {
+                    Expr::Head
+                } else {
+                    Expr::Opaque(insn.pc)
+                };
+                state.stack.push(self.arena.add(expr));
+            }
+            0x36 => state.stack.push(self.arena.add(Expr::CalldataSize)),
+            0x37 | 0x39 | 0x3e | 0x5e => {
+                let (to, from, len) = (state.pop()?, state.pop()?, state.pop()?);
+                self.copy(state, op, to, from, len);
+            }
+            0x38 => {
+                let len = Word::new(self.code.len() as u128);
+                state.stack.push(self.arena.word(len));
+            }
+            0x3c => {
+                state.pop()?;
+                let (to, _, len) = (state.pop()?, state.pop()?, state.pop()?);
+                self.clobber(state, to, self.arena.constant(len));
+            }
+            // Zero until the first call. Clones use it as a one-byte zero.
+            0x3d if state.answer.is_none() => state.stack.push(self.arena.word(Word::ZERO)),
+            0x51 => {
+                let offset = state.pop()?;
+                let word = match state.memory.get(&offset) {
+                    Some(&word) => word,
+                    None => self.arena.add(Expr::Opaque(insn.pc)),
+                };
+                state.stack.push(word);
+            }
+            0x52 => {
+                let (offset, word) = (state.pop()?, state.pop()?);
+                self.clobber(state, offset, Some(Word::new(32)));
+                self.remember(state, offset, word);
+            }
+            0x53 => {
+                let (offset, _) = (state.pop()?, state.pop()?);
+                self.clobber(state, offset, Some(Word::ONE));
+            }
+            0x54 => {
+                let slot = state.pop()?;
+                if let Some(slot) = self.arena.constant(slot) {
+                    self.found.slots_read.insert(slot.to_be_bytes());
+                }
+                state.stack.push(self.arena.add(Expr::Load(slot)));
+            }
+            0x56 => {
+                let target = state.pop()?;
+                state.at = self.destination(target)?;
+                self.enqueue(state.clone());
+                return None;
+            }
+            0x57 => {
+                let (target, condition) = (state.pop()?, state.pop()?);
+                let taken = self.arena.value(condition).map(|c| c != Word::ZERO);
+                if taken != Some(true) {
+                    self.enqueue(state.clone());
+                }
+                if taken != Some(false) {
+                    state.at = self.destination(target)?;
+                    self.enqueue(state.clone());
+                }
+                return None;
+            }
+            0xf1 | 0xf2 | 0xf4 | 0xfa => self.call(state, op, insn.pc)?,
+            _ if insn.opcode.is_terminator || insn.opcode.is_unknown() => return None,
+            _ => {
+                for _ in 0..insn.opcode.inputs {
+                    state.pop()?;
+                }
+                for _ in 0..insn.opcode.outputs {
+                    state.stack.push(self.arena.add(Expr::Opaque(insn.pc)));
+                }
+            }
+        }
+        (state.stack.len() <= MAX_STACK).then_some(())
+    }
+
+    fn destination(&self, target: Id) -> Option<usize> {
+        let pc = self.arena.value(target)?.as_usize()?;
+        self.destinations.get(&pc).copied()
+    }
+
+    fn call(&mut self, state: &mut State, op: u8, pc: usize) -> Option<()> {
+        state.pop()?;
+        let callee = state.pop()?;
+        if matches!(op, 0xf1 | 0xf2) {
+            state.pop()?;
+        }
+        let (input, input_len) = (state.pop()?, state.pop()?);
+        let (output, output_len) = (state.pop()?, state.pop()?);
+
+        let head = self.arena.add(Expr::Head);
+        if op == 0xf4
+            && state.memory.get(&input) == Some(&head)
+            && self.arena.covers_calldata(input_len)
+            && self.arena.node(self.arena.address_source(callee)).expr != Expr::This
+        {
+            let origin = self.arena.origin(callee);
+            self.found.origins.insert(origin);
+            return None;
+        }
+
+        let selector = self.outgoing_selector(state, input);
+        let answer = self.arena.add(Expr::Answer(callee, selector));
+        let len = self.arena.constant(output_len);
+        self.clobber(state, output, len);
+        if len.is_some_and(|n| n >= Word::new(32)) {
+            self.remember(state, output, answer);
+        }
+        state.answer = Some(answer);
+        state.stack.push(self.arena.add(Expr::Opaque(pc)));
+        Some(())
+    }
+
+    /// Selector at the start of call input: the high bytes of a word written there, or the low
+    /// bytes of a word written 28 bytes earlier (`mstore(0, selector)` with input at `0x1c`).
+    fn outgoing_selector(&mut self, state: &State, input: Id) -> Option<u32> {
+        let word_at = |arena: &Arena, offset: Id| {
+            let word = arena.constant(*state.memory.get(&offset)?)?;
+            Some(word.to_be_bytes())
+        };
+        let be = |bytes: &[u8]| bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+        if let Some(word) = word_at(&self.arena, input) {
+            return Some(be(&word[..4]));
+        }
+        let gap = self.arena.word(Word::new(28));
+        let earlier = self.arena.binary(0x03, input, gap);
+        word_at(&self.arena, earlier).map(|word| be(&word[28..]))
+    }
+
+    fn copy(&mut self, state: &mut State, op: u8, to: Id, from: Id, len: Id) {
+        let moved = state.memory.get(&from).copied();
+        let zeroed = !state.written;
+        let len = self.arena.constant(len);
+        self.clobber(state, to, len);
+        let from_start = self.arena.value(from) == Some(Word::ZERO);
+        let whole_word = len.is_none_or(|n| n >= Word::new(32));
+        let word = match op {
+            0x37 if from_start && whole_word => Some(self.arena.add(Expr::Head)),
+            0x3e if from_start && whole_word => state.answer,
+            0x5e if whole_word => moved,
+            0x39 => return self.copy_code(state, to, from, len, zeroed),
+            _ => None,
+        };
+        if let Some(word) = word {
+            self.remember(state, to, word);
+        }
+    }
+
+    /// Constants and strings that solc keeps in data, Vyper immutables, and Vyper jump tables. A
+    /// table entry is two bytes copied to the end of a word that is still `zeroed`.
+    fn copy_code(&mut self, state: &mut State, to: Id, from: Id, len: Option<Word>, zeroed: bool) {
+        let (Some(start), Some(len)) = (
+            self.arena.value(from).and_then(Word::as_usize),
+            len.and_then(Word::as_usize),
+        ) else {
+            return;
+        };
+        let aligned = self.arena.constant(to).and_then(Word::as_usize);
+        let (lead, zeroed) = match aligned {
+            Some(to) if zeroed => (to % 32, true),
+            _ => (0, false),
+        };
+        let back = self.arena.word(Word::new(lead as u128));
+        let first = self.arena.binary(0x03, to, back);
+        let end = len.saturating_add(lead);
+        for word_index in 0..end.div_ceil(32).min(MAX_CODE_WORDS) {
+            let mut bytes = [0u8; 32];
+            let known = end - 32 * word_index;
+            for (i, byte) in bytes.iter_mut().enumerate().take(known) {
+                let at = (32 * word_index + i).checked_sub(lead);
+                let at = at.and_then(|at| at.checked_add(start));
+                *byte = at.and_then(|at| self.code.get(at)).copied().unwrap_or(0);
+            }
+            let word = Word::from_be_bytes(bytes);
+            let id = if known < 32 && !zeroed {
+                self.arena.add(Expr::Prefix(word, known))
+            } else if self.arena.node(from).from_head {
+                self.arena.looked_up(from, word)
+            } else {
+                self.arena.word(word)
+            };
+            let by = self.arena.word(Word::new(32 * word_index as u128));
+            let offset = self.arena.binary(0x01, first, by);
+            self.remember(state, offset, id);
+        }
+    }
+
+    /// `KECCAK256`: exact if every hashed byte is a constant, as in `keccak256("app.proxy.slot")`.
+    /// Otherwise only what the hashed words depend on is kept.
+    fn hash(&mut self, state: &State, offset: Id, len: Id, pc: usize) -> Id {
+        let len = self.arena.constant(len);
+        self.steps += state.memory.len();
+        if let Some(bytes) = self.constant_bytes(state, offset, len) {
+            let mut hash = [0u8; 32];
+            let mut hasher = Keccak::v256();
+            hasher.update(&bytes);
+            hasher.finalize(&mut hash);
+            return self.arena.word(Word::from_be_bytes(hash));
+        }
+        let mut hash = self.arena.add(Expr::Opaque(pc));
+        for (&at, &word) in &state.memory {
+            if let Some(distance) = self.arena.distance(at, offset)
+                && len.is_none_or(|len| distance < len)
+            {
+                hash = self.arena.add(Expr::Op(0x20, hash, word));
+            }
+        }
+        hash
+    }
+
+    fn constant_bytes(&mut self, state: &State, offset: Id, len: Option<Word>) -> Option<Vec<u8>> {
+        let len = len?.as_usize().filter(|&n| n <= MAX_HASHED_BYTES)?;
+        let mut bytes = Vec::with_capacity(len.next_multiple_of(32));
+        while bytes.len() < len {
+            let by = self.arena.word(Word::new(bytes.len() as u128));
+            let at = self.arena.binary(0x01, offset, by);
+            let word = match self.arena.node(*state.memory.get(&at)?).expr {
+                Expr::Const(word) => word,
+                Expr::Prefix(word, known) if len - bytes.len() <= known => word,
+                _ => return None,
+            };
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.truncate(len);
+        Some(bytes)
+    }
+
+    fn remember(&self, state: &mut State, offset: Id, word: Id) {
+        if state.memory.len() < MAX_MEMORY_WORDS {
+            state.memory.insert(offset, word);
+        }
+    }
+
+    /// Forget words overlapping `len` bytes at `offset` (to the end of memory if unknown).
+    fn clobber(&mut self, state: &mut State, offset: Id, len: Option<Word>) {
+        if len == Some(Word::ZERO) {
+            return;
+        }
+        state.written = true;
+        self.steps += state.memory.len();
+        let arena = &mut self.arena;
+        state.memory.retain(|&at, _| {
+            let Some(distance) = arena.distance(at, offset) else {
+                return true;
+            };
+            let ends_before = distance.is_negative()
+                && Word::apply(0x01, distance, Word::new(32))
+                    .is_some_and(|end| end.is_negative() || end == Word::ZERO);
+            let starts_after = !distance.is_negative() && len.is_some_and(|len| distance >= len);
+            ends_before || starts_after
+        });
+    }
+}
+
+/// Four bytes that occur nowhere in the code, so that no dispatcher can match them.
+fn unmentioned_selector(code: &[u8]) -> u32 {
+    let mentioned: HashSet<&[u8]> = code.windows(4).collect();
+    let mut selector = 0x9e37_79b9u32;
+    while mentioned.contains(selector.to_be_bytes().as_slice()) {
+        selector = selector.wrapping_add(0x9e37_79b9);
+    }
+    selector
+}

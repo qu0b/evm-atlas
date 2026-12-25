@@ -17,7 +17,7 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
         ev.slots_to_probe
             .push(format!("0x{EIP1822_PROXIABLE_SLOT}"));
     }
-    if ctx.has_delegatecall() && has_slot {
+    if ctx.forwards_to_slot(EIP1822_PROXIABLE_SLOT) {
         ev.kind = Some(ProxyKind::Eip1822Uups);
     }
     ev
@@ -26,16 +26,13 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
 #[cfg(test)]
 mod tests {
     use crate::disasm::disassemble;
+    use crate::proxy::idioms::forwarder;
+    use crate::proxy::slots::EIP1822_PROXIABLE_SLOT;
     use crate::proxy::{detect_proxy, ProxyKind};
 
     #[test]
     fn detects_uups_slot() {
-        let raw = hex::decode(concat!(
-            "7fc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7",
-            "54",
-            "f4"
-        ))
-        .unwrap();
+        let raw = forwarder(&format!("7f{EIP1822_PROXIABLE_SLOT}54"));
         let info = detect_proxy(&raw, &disassemble(&raw));
         assert_eq!(info.kind, ProxyKind::Eip1822Uups);
         assert!(info
