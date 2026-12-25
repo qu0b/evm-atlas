@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 mod dispatcher;
+mod events;
 mod word;
 
 use dispatcher::Entry;
@@ -65,7 +66,7 @@ pub struct DispatchAnalysis {
 }
 
 /// Evaluate the dispatcher from PC 0 to recover function selectors, entry PCs, and mutability, and
-/// scan all blocks for static `LOG1`..`LOG4` event topic0 hashes.
+/// collect the constant topic0 of every `LOG1`..`LOG4` the contract may execute.
 pub fn analyze_dispatch_and_events(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -76,7 +77,9 @@ pub fn analyze_dispatch_and_events(
     // Run Stage 3A RC-CFA to resolve dynamic jumps, global/dominating CALLVALUE guards,
     // and cross-block LOG1..LOG4 topic0 values!
     let entry_pcs: Vec<usize> = dispatcher.entries.values().map(|e| e.pc).collect();
-    let cfa = run_rc_cfa(insns, cfg, &entry_pcs);
+    let runnable = events::runnable_blocks(insns, cfg, &entry_pcs);
+    let roots: Vec<usize> = entry_pcs.iter().chain(&runnable).copied().collect();
+    let cfa = run_rc_cfa(insns, cfg, &roots);
 
     // Build FunctionEntry list with RC-CFA-backed mutability inference.
     let traits = Traits {
@@ -100,7 +103,7 @@ pub fn analyze_dispatch_and_events(
         });
     }
 
-    // Merge RC-CFA inter-block LOG topic0s (primary) with local window fallback.
+    // RC-CFA follows topics across blocks. If it ran out of states, the rest is read block by block.
     let mut seen_topics = BTreeSet::new();
     let mut events = Vec::new();
     for ev in &cfa.resolved_log_topics {
@@ -112,7 +115,7 @@ pub fn analyze_dispatch_and_events(
             });
         }
     }
-    for ev in extract_event_topics(insns) {
+    for ev in events::topics_within_blocks(insns, cfg, &runnable) {
         if seen_topics.insert(ev.topic0.clone()) {
             events.push(ev);
         }
@@ -245,52 +248,6 @@ fn compares_selectors_like_vyper(
                 .any(|i| i.opcode.byte == 0x18)
         })
     })
-}
-
-/// Extract static 32-byte event topic0 constants feeding `LOG1`..`LOG4`.
-fn extract_event_topics(insns: &[Instruction]) -> Vec<EventTopic> {
-    let mut seen = BTreeSet::new();
-    let mut events = Vec::new();
-
-    for (idx, insn) in insns.iter().enumerate() {
-        let byte = insn.opcode.byte;
-        if !(0xa1..=0xa4).contains(&byte) {
-            continue;
-        }
-        let log_arity = byte - 0xa0;
-        // Scan backward within a small local window for PUSH32 topic0 constants.
-        // In Solidity, topic0 is typically pushed within ~20 instructions before LOGn.
-        let window_start = idx.saturating_sub(24);
-        for prev in insns[window_start..idx].iter().rev() {
-            // Stop at basic-block boundary
-            if prev.opcode.is_terminator || prev.opcode.byte == 0x5b {
-                break;
-            }
-            if prev.opcode.byte == 0x7f && prev.immediate.len() == 32 {
-                // Skip obvious bitmasks (e.g. 0x0000...ffff or 0xffff...0000) and EIP-1967 slots
-                if is_likely_bitmask(&prev.immediate) {
-                    continue;
-                }
-                let topic0 = format!("0x{}", hex::encode(&prev.immediate));
-                if seen.insert(topic0.clone()) {
-                    events.push(EventTopic {
-                        topic0,
-                        log_arity,
-                        pc: insn.pc,
-                    });
-                }
-                break;
-            }
-        }
-    }
-
-    events
-}
-
-fn is_likely_bitmask(bytes: &[u8]) -> bool {
-    let zeros = bytes.iter().filter(|&&b| b == 0x00).count();
-    let ffs = bytes.iter().filter(|&&b| b == 0xff).count();
-    zeros + ffs >= 28
 }
 
 #[cfg(test)]

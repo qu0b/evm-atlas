@@ -928,6 +928,23 @@ pub(super) fn state_access(block: &[Instruction]) -> (bool, bool) {
     (writes, reads)
 }
 
+/// The `LOG1`..`LOG4` instructions of a block whose topic0 is the same for every entry state.
+pub(super) fn logged_topics(block: &[Instruction]) -> Vec<(&Instruction, [u8; 32])> {
+    let mut machine = Machine::anywhere();
+    let mut found = Vec::new();
+    for insn in block {
+        if matches!(insn.opcode.byte, 0xa1..=0xa4) {
+            // Operands: offset, size, topic0, ...
+            let topic = machine.peek(2).and_then(Value::as_word);
+            found.extend(topic.map(|word| (insn, word.to_be_bytes())));
+        }
+        if matches!(execute(&[], &mut machine, insn), Step::Fork(..)) {
+            machine.push(Value::Unknown);
+        }
+    }
+    found
+}
+
 /// Whether the runtime is a solc library: before dispatching, it compares `ADDRESS` with its own
 /// address, which deployment patched into the code, to tell delegated calls from direct ones.
 pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
