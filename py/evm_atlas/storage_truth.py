@@ -12,6 +12,7 @@ each variable whether some function writes it.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ KINDS = ("mappings", "values")
 # layout is exact it omits those, so they are neither right nor wrong. Declared slots can be this
 # large too, after an array.
 FIRST_HASHED_SLOT = 1 << 64
+# Upgradeable contracts reserve slots for later versions with arrays such as `uint256[50] __gap`.
+_RESERVED_NAME = re.compile(r"_+gap", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -142,6 +145,17 @@ def _score_namespaces(layout: Any, analysis: Any, counts: Counter[str]) -> dict[
     }
 
 
+def _reserved_roots(layout: Any) -> set[int]:
+    """Slots where fixed-size arrays start that only keep room, so no code accesses them."""
+    return {
+        int(entry["slot"])
+        for entry in layout["storage"]
+        if _RESERVED_NAME.match(str(entry.get("label", "")))
+        and layout["types"][entry["type"]]["encoding"] == "inplace"
+        and "base" in layout["types"][entry["type"]]
+    }
+
+
 def _occurs(variable: Variable, literals: set[int], code: bytes) -> bool:
     slot, root = variable.slots.start, variable.root
     # solc moves long constants that it needs repeatedly to a data section.
@@ -155,9 +169,10 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
     That includes layouts without variables: any slot such a contract uses comes from assembly.
 
     `attainable` counts variables that were found or whose slot occurs in the code, as one literal
-    or as the state variable's slot plus an offset. Layouts also list unused variables, such as
-    `uint256[50] __gap`. It needs the runtime bytecode, and it is an upper bound because small
-    numbers occur in any code.
+    or as the state variable's slot plus an offset. Arrays such as `uint256[50] __gap` only count if
+    they were found. It needs the runtime bytecode, and it is an upper bound: small numbers occur in
+    any code, so unused variables at low slots count, and so do those that only the constructor or
+    an external library accesses.
     """
     variables = declared_variables(layout)
     if not variables:
@@ -167,6 +182,7 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         int.from_bytes(immediate, "big")
         for _, immediate in instructions(strip_cbor_metadata(code or b""))
     }
+    reserved = _reserved_roots(layout)
     counts = Counter(contracts=1, with_code=int(code is not None))
     errors: dict[str, list[str]] = {}
     for kind in KINDS:
@@ -175,7 +191,7 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         unmatched = {slot for slot in slots if not any(slot in v.slots for v in declared)}
         extra = {s for s in unmatched if s < FIRST_HASHED_SLOT or layout.get("exact")}
         missed = [v for v in declared if not any(slot in v.slots for slot in slots)]
-        unused = [v for v in missed if not _occurs(v, literals, code or b"")]
+        unused = [v for v in missed if v.root in reserved or not _occurs(v, literals, code or b"")]
         counts[f"correct_{kind}"] = len(slots) - len(unmatched)
         counts[f"pred_{kind}"] = len(slots) - len(unmatched) + len(extra)
         counts[f"gt_{kind}"] = len(declared)

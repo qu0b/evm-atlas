@@ -39,13 +39,17 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
   because a declared fallback may do nothing but revert, which is common in solc 0.4.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
-  reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
-  always an error from solc 0.5 on.
+  reading of a constant getter or a missed read. `nonpayable` predicted for a declared `view` is an
+  error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
+  and no bytecode shows that the library only reads.
 - Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on; generated Vyper
   contracts have one too), separately for mappings and for all other variables. A slot of the wrong
   kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
   as wrong although it can be real. Check it in the bytecode before calling it an engine error.
+- Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
+  low slots that no deployed code accesses: unused variables, those that only the constructor sets,
+  and those that are only handed to external libraries. Take recall from `activity-eval`.
 - Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
   add two scores: `namespaces` for `erc7201_slots`, and `writes` for the `access` of each recovered
   variable. A variable reported as read-only although some function writes it is a missed write.

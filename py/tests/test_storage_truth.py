@@ -227,6 +227,35 @@ def test_attainable_slots_in_a_data_section():
     score([("uint", base + 1)], {}, data, attainable_values=0)
 
 
+@pytest.mark.parametrize(
+    ("label", "variable", "attainable"),
+    [
+        ("__gap", "gap", 0),
+        ("______gap", "gap", 0),
+        ("__GAP", "gap", 0),
+        ("__gapUUPS", "gap", 0),
+        # Only the name and the type together say that an array is a reserve.
+        ("gaps", "gap", 1),
+        ("balances", "gap", 1),
+        ("total__gap", "gap", 1),
+        ("__gap", "uint", 1),
+        ("__gap", "uint[]", 1),
+    ],
+)
+def test_reserved_slots_are_not_attainable(label, variable, attainable):
+    declared = layout((variable, 1))
+    declared["storage"][0]["label"] = label
+    code = bytes.fromhex("6001")
+    result = score_storage(declared, analysis(), code)
+    assert result["counts"]["gt_values"] == 1
+    assert result["counts"]["attainable_values"] == attainable
+    assert len(result["missed_values"]) == attainable
+
+    # One that the analysis does report is found like any other variable.
+    counts = score_storage(declared, analysis(values=[1]), code)["counts"]
+    assert counts["found_values"] == counts["attainable_values"] == 1
+
+
 def test_attainable_never_falls_below_what_was_found():
     # solc may precompute keccak256(key . slot), which leaves no literal for the slot.
     score([("map", 9)], analysis(mappings=[9]), found_mappings=1, attainable_mappings=1)
