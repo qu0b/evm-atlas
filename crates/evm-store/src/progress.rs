@@ -9,14 +9,18 @@
 //! into a single deduplicated `codehash -> best_tier` global progress report (`index/progress.json`)
 //! and content-addressed segment manifest (`index/manifest.json`).
 
-use crate::verify::{VerificationTier, is_allowed_submission_license, sha256_hex};
-use crate::{AtlasStore, normalize_address, normalize_hex_lower};
-use anyhow::{Context, Result, bail};
+use crate::segment::{
+    Address, Codehash, NO_ADDRESS, Row, collect_segment_files, parse_codehash, read_segment,
+};
+use crate::verify::VerificationTier;
+use crate::{AtlasStore, normalize_address};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::hash::Hash;
+use std::path::PathBuf;
 
 /// External canonical pointer for a runtime bytecode blob (avoids duplicating Xatu/Sourcify data).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,76 +234,6 @@ fn pct(num: u64, den: u64) -> f64 {
     }
 }
 
-fn is_valid_codehash(norm: &str) -> bool {
-    norm.len() == 66 && norm.starts_with("0x") && norm[2..].bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for input in inputs {
-        if input.is_file() {
-            files.push(input.clone());
-        } else if input.is_dir() {
-            collect_dir_recursive(input, &mut files)?;
-        } else {
-            bail!("segment path does not exist: {}", input.display());
-        }
-    }
-    files.sort();
-    files.dedup();
-    Ok(files)
-}
-
-fn collect_dir_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_dir_recursive(&path, out)?;
-        } else if is_ndjson_segment(&path) {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn is_ndjson_segment(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    !name.starts_with('.')
-        && (name.ends_with(".ndjson")
-            || name.ends_with(".jsonl")
-            || name.ends_with(".ndjson.zst")
-            || name.ends_with(".jsonl.zst"))
-}
-
-fn read_segment_bytes(path: &Path) -> Result<(Vec<u8>, String, String, u64)> {
-    let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let transport_sha256 = sha256_hex(&raw);
-    let compressed_bytes = raw.len() as u64;
-    let is_zst = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".zst"));
-    let decompressed = if is_zst {
-        zstd::stream::decode_all(raw.as_slice())
-            .with_context(|| format!("failed to zstd-decode {}", path.display()))?
-    } else {
-        raw
-    };
-    let content_sha256 = sha256_hex(&decompressed);
-    Ok((
-        decompressed,
-        transport_sha256,
-        content_sha256,
-        compressed_bytes,
-    ))
-}
-
 fn compute_block_coverage(blocks: &BTreeSet<u64>) -> BlockCoverage {
     let Some(&min_block) = blocks.first() else {
         return BlockCoverage::default();
@@ -339,489 +273,323 @@ fn compute_block_coverage(blocks: &BTreeSet<u64>) -> BlockCoverage {
     }
 }
 
-#[derive(Debug, Clone)]
 struct CodehashState {
+    codehash: Codehash,
     tier: VerificationTier,
     submitter: Option<String>,
     model: Option<String>,
 }
 
+/// What one row says about the code at an address. Codehash and source are positions in the tables
+/// of [`Rollup`], because there can be tens of millions of these.
+struct Sighting {
+    indexed: bool,
+    block: Option<u64>,
+    codehash: u32,
+    source: u32,
+}
+
+/// Everything known so far, by address (`A`) and codehash.
+struct Rollup<A> {
+    codehash_ids: HashMap<Codehash, u32>,
+    codehashes: Vec<CodehashState>,
+    sources: Vec<String>,
+    addresses: HashMap<A, Sighting>,
+    blocks: BTreeSet<u64>,
+    dedup_stats: DedupStats,
+}
+
+impl<A: Eq + Hash> Rollup<A> {
+    fn new() -> Self {
+        Self {
+            codehash_ids: HashMap::new(),
+            codehashes: Vec::new(),
+            sources: Vec::new(),
+            addresses: HashMap::new(),
+            blocks: BTreeSet::new(),
+            dedup_stats: DedupStats::default(),
+        }
+    }
+
+    fn see_codehash(&mut self, codehash: Codehash) -> u32 {
+        *self.codehash_ids.entry(codehash).or_insert_with(|| {
+            self.codehashes.push(CodehashState {
+                codehash,
+                tier: VerificationTier::Unresolved,
+                submitter: None,
+                model: None,
+            });
+            (self.codehashes.len() - 1) as u32
+        })
+    }
+
+    /// An address has one code, although it can get another one (`CREATE2` after `SELFDESTRUCT`,
+    /// EIP-7702). The newest indexed row counts. Without an indexed row, a Sourcify reference does.
+    /// Rows that contradict each other in the same block are ordered by content, so the result
+    /// does not depend on the order of the files.
+    fn see_address(
+        &mut self,
+        address: A,
+        indexed: bool,
+        block: Option<u64>,
+        codehash: u32,
+        source: &str,
+    ) {
+        self.blocks.extend(block);
+        let source = match self.sources.iter().position(|s| s == source) {
+            Some(at) => at,
+            None => {
+                self.sources.push(source.to_string());
+                self.sources.len() - 1
+            }
+        } as u32;
+        let new = Sighting {
+            indexed,
+            block,
+            codehash,
+            source,
+        };
+        let key = |s: &Sighting| {
+            (
+                s.indexed,
+                s.block,
+                self.codehashes[s.codehash as usize].codehash,
+                &self.sources[s.source as usize],
+            )
+        };
+        match self.addresses.entry(address) {
+            Entry::Vacant(entry) => {
+                entry.insert(new);
+            }
+            Entry::Occupied(mut entry) => {
+                if key(&new) > key(entry.get()) {
+                    entry.insert(new);
+                }
+            }
+        }
+    }
+
+    fn see_submission(
+        &mut self,
+        codehash: Codehash,
+        tier: VerificationTier,
+        submitter: Option<String>,
+        model: Option<String>,
+    ) {
+        let Some(&id) = self.codehash_ids.get(&codehash) else {
+            self.dedup_stats.unindexed_submissions_skipped += 1;
+            return;
+        };
+        let current = &mut self.codehashes[id as usize];
+        if current.tier == VerificationTier::SourcifyRef {
+            self.dedup_stats.sourcify_superseded_submissions_skipped += 1;
+        } else if tier.rank() <= current.tier.rank() {
+            self.dedup_stats.duplicate_submissions_skipped += 1;
+        } else {
+            current.tier = tier;
+            current.submitter = submitter;
+            current.model = model;
+        }
+    }
+
+    fn finish(self, chain_id: u64) -> ProgressReport {
+        let mut address_counts = vec![0u64; self.codehashes.len()];
+        let mut source_counts = vec![0u64; self.sources.len()];
+        for sighting in self.addresses.values() {
+            address_counts[sighting.codehash as usize] += 1;
+            source_counts[sighting.source as usize] += 1;
+        }
+
+        let mut tiers = TierBreakdown::default();
+        let mut contributors: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut models: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (state, &addresses) in self.codehashes.iter().zip(&address_counts) {
+            let bucket = match state.tier {
+                VerificationTier::SourcifyRef => &mut tiers.sourcify_ref,
+                VerificationTier::BytecodeExact => &mut tiers.bytecode_exact,
+                VerificationTier::BytecodeExecMatch => &mut tiers.bytecode_exec_match,
+                VerificationTier::RevmEquivalent => &mut tiers.revm_equivalent,
+                VerificationTier::CandidateCompiled => &mut tiers.candidate_compiled,
+                VerificationTier::Unresolved => &mut tiers.unresolved,
+            };
+            bucket.unique_codehashes += 1;
+            bucket.addresses += addresses;
+            for (name, totals) in [
+                (&state.submitter, &mut contributors),
+                (&state.model, &mut models),
+            ] {
+                if let Some(name) = name {
+                    let total = totals.entry(name.clone()).or_default();
+                    total.0 += 1;
+                    total.1 += addresses;
+                }
+            }
+        }
+
+        let unique_codehashes = self.codehashes.len() as u64;
+        let total_addresses = self.addresses.len() as u64;
+        let covered_unique_codehashes = unique_codehashes - tiers.unresolved.unique_codehashes;
+        let covered_addresses = total_addresses - tiers.unresolved.addresses;
+        let unverified_unique_codehashes = unique_codehashes - tiers.sourcify_ref.unique_codehashes;
+        let decompiled_non_sourcify =
+            covered_unique_codehashes - tiers.sourcify_ref.unique_codehashes;
+        ProgressReport {
+            schema_version: 1,
+            chain_id,
+            indexed_blocks: compute_block_coverage(&self.blocks),
+            totals: ProgressTotals {
+                unique_codehashes,
+                total_addresses,
+                unverified_unique_codehashes,
+                covered_unique_codehashes,
+                covered_addresses,
+                unique_coverage_pct: pct(covered_unique_codehashes, unique_codehashes),
+                address_coverage_pct: pct(covered_addresses, total_addresses),
+                unverified_backlog_covered_pct: pct(
+                    decompiled_non_sourcify,
+                    unverified_unique_codehashes,
+                ),
+            },
+            tiers,
+            by_bytecode_source: self
+                .sources
+                .into_iter()
+                .zip(source_counts)
+                .filter(|(_, count)| *count > 0)
+                .collect(),
+            contributors: attribution(contributors),
+            models: attribution(models),
+            dedup_stats: self.dedup_stats,
+        }
+    }
+}
+
+fn attribution(totals: BTreeMap<String, (u64, u64)>) -> Vec<AttributionEntry> {
+    let mut entries: Vec<AttributionEntry> = totals
+        .into_iter()
+        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
+            name,
+            unique_codehashes,
+            addresses,
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.unique_codehashes
+            .cmp(&a.unique_codehashes)
+            .then_with(|| b.addresses.cmp(&a.addresses))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries
+}
+
 /// Deterministically roll up indexed contract refs, Sourcify refs, and verified submissions
 /// into a deduplicated [`ProgressReport`] and content-addressed [`SegmentManifest`].
+///
+/// Rows of other chains are checked, but do not count. The manifest describes whole files.
 pub fn rollup_segments(
     indexed_inputs: &[PathBuf],
     sourcify_inputs: &[PathBuf],
     submission_inputs: &[PathBuf],
     chain_id: u64,
 ) -> Result<(ProgressReport, SegmentManifest)> {
-    let indexed_files = collect_segment_files(indexed_inputs)?;
-    let sourcify_files = collect_segment_files(sourcify_inputs)?;
-    let submission_files = collect_segment_files(submission_inputs)?;
-
-    let mut manifest_entries = Vec::new();
-    // codehash -> set of unique addresses pointing to it
-    let mut codehash_addresses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // address -> (codehash, bytecode_source) to ensure each address is counted once cleanly
-    let mut address_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut blocks: BTreeSet<u64> = BTreeSet::new();
-    let mut states: BTreeMap<String, CodehashState> = BTreeMap::new();
-    let mut dedup_stats = DedupStats::default();
-
-    // 1. Indexed contract references (Xatu / Sourcify / RPC / Blob)
-    for path in &indexed_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-        let mut seg_min_blk: Option<u64> = None;
-        let mut seg_max_blk: Option<u64> = None;
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: IndexedContractRef = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid IndexedContractRef at {}:{}",
-                    path.display(),
-                    line_no + 1
-                )
-            })?;
-            if row.chain_id != chain_id {
-                continue;
-            }
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            let addr = normalize_address(&row.address);
-            if let Some(b) = row.block_number {
-                blocks.insert(b);
-                seg_min_blk = Some(seg_min_blk.map_or(b, |m| m.min(b)));
-                seg_max_blk = Some(seg_max_blk.map_or(b, |m| m.max(b)));
-            }
-            let source_name = row.bytecode_ref.source_name().to_string();
-            if let Some((prev_ch, _)) = address_map.insert(addr.clone(), (ch.clone(), source_name))
-                && prev_ch != ch
-                && let Some(prev_set) = codehash_addresses.get_mut(&prev_ch)
-            {
-                prev_set.remove(&addr);
-            }
-            codehash_addresses
-                .entry(ch.clone())
-                .or_default()
-                .insert(addr);
-            states.entry(ch.clone()).or_insert(CodehashState {
-                tier: VerificationTier::Unresolved,
-                submitter: None,
-                model: None,
-            });
-            seg_codehashes.insert(ch);
-            row_count += 1;
+    let mut rollup = Rollup::<Address>::new();
+    let mut segments = Vec::new();
+    // Submissions come last: they only count for codehashes that are known by then.
+    for (inputs, kind) in [
+        (indexed_inputs, SegmentKind::Indexed),
+        (sourcify_inputs, SegmentKind::SourcifyRefs),
+        (submission_inputs, SegmentKind::Submissions),
+    ] {
+        for path in collect_segment_files(inputs)? {
+            segments.push(read_segment(&path, kind, |row| match row {
+                Row::Indexed {
+                    chain_id: chain,
+                    address,
+                    codehash,
+                    block_number,
+                    source,
+                } if chain == chain_id => {
+                    let codehash = rollup.see_codehash(codehash);
+                    rollup.see_address(address, true, block_number, codehash, source);
+                }
+                Row::Sourcify {
+                    chain_id: chain,
+                    address,
+                    codehash,
+                } if chain == chain_id => {
+                    let id = rollup.see_codehash(codehash);
+                    rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
+                    if address != NO_ADDRESS {
+                        rollup.see_address(address, false, None, id, "sourcify");
+                    }
+                }
+                Row::Submission { codehash, record } => rollup.see_submission(
+                    codehash,
+                    record.tier,
+                    Some(record.submitter),
+                    record.model,
+                ),
+                Row::Indexed { .. } | Row::Sourcify { .. } => {}
+            })?);
         }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::Indexed,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: seg_min_blk,
-            max_block: seg_max_blk,
-            cid: None,
-        });
     }
-
-    // 2. Sourcify verified references (Tier S — zero source duplication)
-    for path in &sourcify_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: SourcifyRef = serde_json::from_str(line).with_context(|| {
-                format!("invalid SourcifyRef at {}:{}", path.display(), line_no + 1)
-            })?;
-            if row.chain_id != chain_id {
-                continue;
-            }
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            let addr = normalize_address(&row.address);
-            address_map
-                .entry(addr.clone())
-                .or_insert_with(|| (ch.clone(), "sourcify".to_string()));
-            codehash_addresses
-                .entry(ch.clone())
-                .or_default()
-                .insert(addr);
-            states.insert(
-                ch.clone(),
-                CodehashState {
-                    tier: VerificationTier::SourcifyRef,
-                    submitter: None,
-                    model: None,
-                },
-            );
-            seg_codehashes.insert(ch);
-            row_count += 1;
-        }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::SourcifyRefs,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: None,
-            max_block: None,
-            cid: None,
-        });
-    }
-
-    // 3. Verified decompilation / source submissions (T0..T3; never duplicate Sourcify or lower tiers)
-    for path in &submission_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: VerifiedSubmissionRecord = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid VerifiedSubmissionRecord at {}:{}",
-                    path.display(),
-                    line_no + 1
-                )
-            })?;
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            if !is_allowed_submission_license(&row.license) {
-                bail!(
-                    "disallowed license {:?} at {}:{}",
-                    row.license,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            if matches!(
-                row.tier,
-                VerificationTier::Unresolved | VerificationTier::SourcifyRef
-            ) {
-                bail!(
-                    "invalid submission tier {:?} at {}:{} (submissions must be T0..T3)",
-                    row.tier,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            row_count += 1;
-            seg_codehashes.insert(ch.clone());
-
-            let Some(current) = states.get_mut(&ch) else {
-                dedup_stats.unindexed_submissions_skipped += 1;
-                continue;
-            };
-            if current.tier == VerificationTier::SourcifyRef {
-                dedup_stats.sourcify_superseded_submissions_skipped += 1;
-                continue;
-            }
-            if row.tier.rank() <= current.tier.rank() {
-                dedup_stats.duplicate_submissions_skipped += 1;
-                continue;
-            }
-            current.tier = row.tier;
-            current.submitter = Some(row.submitter);
-            current.model = row.model;
-        }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::Submissions,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: None,
-            max_block: None,
-            cid: None,
-        });
-    }
-
-    let report = finalize_progress(
-        chain_id,
-        &blocks,
-        &codehash_addresses,
-        &address_map,
-        &states,
-        dedup_stats,
-    );
     let manifest = SegmentManifest {
         schema_version: 1,
-        segments: manifest_entries,
+        segments,
     };
-    Ok((report, manifest))
-}
-
-fn finalize_progress(
-    chain_id: u64,
-    blocks: &BTreeSet<u64>,
-    codehash_addresses: &BTreeMap<String, BTreeSet<String>>,
-    address_map: &BTreeMap<String, (String, String)>,
-    states: &BTreeMap<String, CodehashState>,
-    dedup_stats: DedupStats,
-) -> ProgressReport {
-    let mut tiers = TierBreakdown::default();
-    let mut contributors_acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut models_acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-
-    for (ch, st) in states {
-        let addr_count = codehash_addresses
-            .get(ch)
-            .map_or(0u64, |set| set.len() as u64);
-        let bucket = match st.tier {
-            VerificationTier::SourcifyRef => &mut tiers.sourcify_ref,
-            VerificationTier::BytecodeExact => &mut tiers.bytecode_exact,
-            VerificationTier::BytecodeExecMatch => &mut tiers.bytecode_exec_match,
-            VerificationTier::RevmEquivalent => &mut tiers.revm_equivalent,
-            VerificationTier::CandidateCompiled => &mut tiers.candidate_compiled,
-            VerificationTier::Unresolved => &mut tiers.unresolved,
-        };
-        bucket.unique_codehashes += 1;
-        bucket.addresses += addr_count;
-
-        if let Some(sub) = &st.submitter {
-            let entry = contributors_acc.entry(sub.clone()).or_default();
-            entry.0 += 1;
-            entry.1 += addr_count;
-        }
-        if let Some(model) = &st.model {
-            let entry = models_acc.entry(model.clone()).or_default();
-            entry.0 += 1;
-            entry.1 += addr_count;
-        }
-    }
-
-    let mut by_bytecode_source: BTreeMap<String, u64> = BTreeMap::new();
-    for (_, src) in address_map.values() {
-        *by_bytecode_source.entry(src.clone()).or_default() += 1;
-    }
-
-    let unique_codehashes = states.len() as u64;
-    let total_addresses = address_map.len() as u64;
-    let covered_unique_codehashes =
-        unique_codehashes.saturating_sub(tiers.unresolved.unique_codehashes);
-    let covered_addresses = total_addresses.saturating_sub(tiers.unresolved.addresses);
-    let unverified_unique_codehashes =
-        unique_codehashes.saturating_sub(tiers.sourcify_ref.unique_codehashes);
-    let decompiled_non_sourcify =
-        covered_unique_codehashes.saturating_sub(tiers.sourcify_ref.unique_codehashes);
-
-    let totals = ProgressTotals {
-        unique_codehashes,
-        total_addresses,
-        unverified_unique_codehashes,
-        covered_unique_codehashes,
-        covered_addresses,
-        unique_coverage_pct: pct(covered_unique_codehashes, unique_codehashes),
-        address_coverage_pct: pct(covered_addresses, total_addresses),
-        unverified_backlog_covered_pct: pct(decompiled_non_sourcify, unverified_unique_codehashes),
-    };
-
-    let mut contributors: Vec<AttributionEntry> = contributors_acc
-        .into_iter()
-        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
-            name,
-            unique_codehashes,
-            addresses,
-        })
-        .collect();
-    contributors.sort_by(|a, b| {
-        b.unique_codehashes
-            .cmp(&a.unique_codehashes)
-            .then_with(|| b.addresses.cmp(&a.addresses))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let mut models: Vec<AttributionEntry> = models_acc
-        .into_iter()
-        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
-            name,
-            unique_codehashes,
-            addresses,
-        })
-        .collect();
-    models.sort_by(|a, b| {
-        b.unique_codehashes
-            .cmp(&a.unique_codehashes)
-            .then_with(|| b.addresses.cmp(&a.addresses))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    ProgressReport {
-        schema_version: 1,
-        chain_id,
-        indexed_blocks: compute_block_coverage(blocks),
-        totals,
-        tiers,
-        by_bytecode_source,
-        contributors,
-        models,
-        dedup_stats,
-    }
+    Ok((rollup.finish(chain_id), manifest))
 }
 
 impl AtlasStore {
     /// Compute an overarching [`ProgressReport`] directly from the local SQLite store
     /// (`bytecodes`, `addresses`, `verified_ground_truth`, and `decompilations`).
     pub fn progress_report(&self) -> Result<ProgressReport> {
-        let mut codehash_addresses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut address_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut blocks: BTreeSet<u64> = BTreeSet::new();
-        let mut states: BTreeMap<String, CodehashState> = BTreeMap::new();
+        // Addresses stay text: `ingest-jsonl` stores whatever the input calls an address.
+        let mut rollup = Rollup::<String>::new();
 
-        {
-            let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let ch = normalize_hex_lower(&row?);
-                codehash_addresses.entry(ch.clone()).or_default();
-                states.entry(ch).or_insert(CodehashState {
-                    tier: VerificationTier::Unresolved,
-                    submitter: None,
-                    model: None,
-                });
-            }
+        let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
         }
 
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT address, codehash, block_number, source FROM addresses")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (addr_raw, ch_raw, blk_opt, src) = row?;
-                let addr = normalize_address(&addr_raw);
-                let ch = normalize_hex_lower(&ch_raw);
-                if let Some(b) = blk_opt
-                    && b >= 0
-                {
-                    blocks.insert(b as u64);
-                }
-                address_map.insert(addr.clone(), (ch.clone(), src));
-                codehash_addresses
-                    .entry(ch.clone())
-                    .or_default()
-                    .insert(addr);
-                states.entry(ch).or_insert(CodehashState {
-                    tier: VerificationTier::Unresolved,
-                    submitter: None,
-                    model: None,
-                });
-            }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, codehash, block_number, source FROM addresses")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let address = normalize_address(row.get_ref(0)?.as_str()?);
+            let codehash = rollup.see_codehash(parse_codehash(row.get_ref(1)?.as_str()?)?);
+            let block = row
+                .get::<_, Option<i64>>(2)?
+                .and_then(|b| u64::try_from(b).ok());
+            rollup.see_address(address, true, block, codehash, row.get_ref(3)?.as_str()?);
         }
 
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT codehash FROM verified_ground_truth")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let ch = normalize_hex_lower(&row?);
-                if let Some(st) = states.get_mut(&ch) {
-                    st.tier = VerificationTier::SourcifyRef;
-                }
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash FROM verified_ground_truth WHERE source_provider GLOB 'sourcify*'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
+            rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
         }
 
-        let mut dedup_stats = DedupStats::default();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT codehash, pass_name, model FROM decompilations ORDER BY created_at ASC, codehash ASC")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (ch_raw, pass_name, model) = row?;
-                let ch = normalize_hex_lower(&ch_raw);
-                let tier = infer_local_pass_tier(&pass_name);
-                let Some(st) = states.get_mut(&ch) else {
-                    dedup_stats.unindexed_submissions_skipped += 1;
-                    continue;
-                };
-                if st.tier == VerificationTier::SourcifyRef {
-                    dedup_stats.sourcify_superseded_submissions_skipped += 1;
-                    continue;
-                }
-                if tier.rank() <= st.tier.rank() {
-                    dedup_stats.duplicate_submissions_skipped += 1;
-                    continue;
-                }
-                st.tier = tier;
-                st.model = Some(model);
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash, pass_name, model FROM decompilations \
+             ORDER BY created_at ASC, codehash ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            rollup.see_submission(
+                parse_codehash(row.get_ref(0)?.as_str()?)?,
+                infer_local_pass_tier(row.get_ref(1)?.as_str()?),
+                None,
+                Some(row.get(2)?),
+            );
         }
 
-        Ok(finalize_progress(
-            1,
-            &blocks,
-            &codehash_addresses,
-            &address_map,
-            &states,
-            dedup_stats,
-        ))
+        Ok(rollup.finish(1))
     }
 }
 
@@ -993,6 +761,7 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
 mod tests {
     use super::*;
     use crate::verify::keccak256_hex;
+    use std::fs;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1301,5 +1070,120 @@ mod tests {
         assert_eq!(report.tiers.bytecode_exact.unique_codehashes, 1);
         assert_eq!(report.tiers.bytecode_exact.addresses, 2);
         assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
+    }
+
+    /// Roll up `(address, block, code)` rows, one file each, and `(address, code)` references.
+    fn roll_up(indexed: &[(u8, Option<u64>, u8)], refs: &[(u8, u8)]) -> ProgressReport {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = temp_dir(&format!("addresses_{n}"));
+        let address = |a: u8| format!("0x{}", hex::encode([a; 20]));
+        let codehash = |c: u8| format!("0x{}", hex::encode([c; 32]));
+        let mut inputs = [vec![], vec![]];
+        for (i, &(a, block_number, c)) in indexed.iter().enumerate() {
+            let row = IndexedContractRef {
+                chain_id: 1,
+                address: address(a),
+                codehash: codehash(c),
+                block_number,
+                bytecode_ref: BytecodeRef::Rpc {
+                    block_number,
+                    tx_hash: None,
+                },
+            };
+            inputs[0].push((format!("i{i}.ndjson"), serde_json::to_string(&row)));
+        }
+        for (i, &(a, c)) in refs.iter().enumerate() {
+            let row = SourcifyRef {
+                chain_id: 1,
+                address: address(a),
+                codehash: codehash(c),
+                match_type: "match".into(),
+                compiler: None,
+                compiler_version: None,
+                metadata_cid: None,
+            };
+            inputs[1].push((format!("s{i}.ndjson"), serde_json::to_string(&row)));
+        }
+        let [indexed, refs] = inputs.map(|files| -> Vec<PathBuf> {
+            files
+                .into_iter()
+                .map(|(name, row)| {
+                    fs::write(root.join(&name), row.unwrap()).unwrap();
+                    root.join(name)
+                })
+                .collect()
+        });
+        let (report, _) = rollup_segments(&indexed, &refs, &[], 1).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        // Every address counts in exactly one tier and one source.
+        let t = &report.tiers;
+        assert_eq!(
+            t.sourcify_ref.addresses + t.unresolved.addresses,
+            report.totals.total_addresses
+        );
+        assert_eq!(
+            report.by_bytecode_source.values().sum::<u64>(),
+            report.totals.total_addresses
+        );
+        assert_eq!(report.totals.covered_addresses, t.sourcify_ref.addresses);
+        report
+    }
+
+    #[test]
+    fn an_address_counts_once_with_its_newest_code() {
+        // Redeployed: code 1, later code 2, which is verified (by a reference without address).
+        let rows = [(9, None, 1), (9, Some(5), 1), (9, Some(8), 2)];
+        let report = roll_up(&rows, &[(0, 2)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_addresses, 1);
+        assert_eq!(report.totals.unique_codehashes, 2);
+        // The other way round, only code that is gone is verified.
+        let report = roll_up(&rows, &[(0, 1)]);
+        assert_eq!(report.totals.covered_addresses, 0);
+        assert_eq!(report.totals.covered_unique_codehashes, 1);
+    }
+
+    #[test]
+    fn a_reference_adds_an_address_only_if_the_index_does_not_have_it() {
+        // The index says that address 9 has other code than the reference claims.
+        let report = roll_up(&[(9, None, 1)], &[(9, 2)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_addresses, 0);
+        assert_eq!(report.by_bytecode_source["rpc"], 1);
+
+        let report = roll_up(&[(9, None, 1)], &[(8, 1)]);
+        assert_eq!(report.totals.covered_addresses, 2);
+        assert_eq!(report.by_bytecode_source["sourcify"], 1);
+
+        // References without a known address are no addresses, however many there are.
+        let report = roll_up(&[(9, None, 1)], &[(0, 2), (0, 3)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_unique_codehashes, 2);
+    }
+
+    #[test]
+    fn the_report_does_not_depend_on_the_order_of_the_files() {
+        // Includes contradictions: two codes in one block, and two references for one address.
+        let mut indexed = vec![
+            (1, Some(5), 1),
+            (1, Some(7), 2),
+            (1, Some(7), 3),
+            (1, None, 4),
+            (2, None, 5),
+            (2, None, 6),
+            (3, Some(1), 1),
+        ];
+        let mut refs = vec![(1, 1), (4, 2), (4, 5), (0, 6), (3, 3)];
+        let expected = roll_up(&indexed, &refs);
+        for _ in 0..indexed.len() {
+            indexed.rotate_left(1);
+            refs.rotate_left(1);
+            assert_eq!(roll_up(&indexed, &refs), expected);
+            indexed.reverse();
+            assert_eq!(roll_up(&indexed, &refs), expected);
+            indexed.reverse();
+        }
     }
 }

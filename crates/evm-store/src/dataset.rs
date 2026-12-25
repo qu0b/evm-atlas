@@ -9,14 +9,16 @@ use crate::progress::{
     BytecodeRef, IndexedContractRef, ProgressReport, SegmentKind, SegmentManifest,
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
+use crate::segment::{
+    NO_ADDRESS, Row, collect_segment_files, promote_segment, read_segment, write_segment,
+};
 use crate::verify::{
-    Compilers, SubmissionBundle, VerificationTier, is_allowed_submission_license, sha256_hex,
-    verify_submission_with_compiler,
+    Compilers, SubmissionBundle, VerificationTier, sha256_hex, verify_submission_with_compiler,
 };
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -75,33 +77,6 @@ pub struct RejectedBundle {
     pub reason: String,
 }
 
-fn is_valid_codehash(norm: &str) -> bool {
-    norm.len() == 66 && norm.starts_with("0x") && norm[2..].bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn write_ndjson_segment(out_path: &Path, ndjson_bytes: &[u8]) -> Result<(String, String, u64)> {
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let content_sha256 = sha256_hex(ndjson_bytes);
-    let is_zst = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".zst"));
-    let payload = if is_zst {
-        zstd::stream::encode_all(ndjson_bytes, 3).context("failed to zstd-encode segment")?
-    } else {
-        ndjson_bytes.to_vec()
-    };
-    let transport_sha256 = sha256_hex(&payload);
-    let compressed_bytes = payload.len() as u64;
-    fs::write(out_path, &payload)
-        .with_context(|| format!("failed to write segment {}", out_path.display()))?;
-    Ok((transport_sha256, content_sha256, compressed_bytes))
-}
-
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -121,92 +96,57 @@ pub fn export_indexed_segment(
     out_path: &Path,
     opts: &ExportIndexedOptions,
 ) -> Result<SegmentManifestEntry> {
+    let ref_kind = opts.ref_kind.to_ascii_lowercase();
+    if !["auto", "xatu", "sourcify", "rpc"].contains(&ref_kind.as_str()) {
+        bail!("unknown reference kind {:?}", opts.ref_kind);
+    }
     let mut stmt = store.conn.prepare(
-        "SELECT address, chain_id, codehash, block_number, source \
+        "SELECT address, codehash, block_number, source \
          FROM addresses WHERE chain_id = ?1 ORDER BY address ASC",
     )?;
     let rows = stmt.query_map([opts.chain_id as i64], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })?;
-
-    let mut lines = Vec::new();
-    let mut unique_codehashes = BTreeSet::new();
-    let mut min_block: Option<u64> = None;
-    let mut max_block: Option<u64> = None;
-
-    for row in rows {
-        let (addr_raw, chain_id_raw, ch_raw, blk_opt, src) = row?;
-        let address = normalize_address(&addr_raw);
-        let codehash = normalize_hex_lower(&ch_raw);
-        let block_number = blk_opt.and_then(|b| (b >= 0).then_some(b as u64));
-        if let Some(b) = block_number {
-            min_block = Some(min_block.map_or(b, |m| m.min(b)));
-            max_block = Some(max_block.map_or(b, |m| m.max(b)));
-        }
-
-        let use_kind = if opts.ref_kind.eq_ignore_ascii_case("auto") {
-            src.as_str()
-        } else {
-            opts.ref_kind.as_str()
+        let address = normalize_address(&r.get::<_, String>(0)?);
+        let block_number = r
+            .get::<_, Option<i64>>(2)?
+            .and_then(|b| u64::try_from(b).ok());
+        let source: String = r.get(3)?;
+        let kind = match ref_kind.as_str() {
+            "auto" => source.to_ascii_lowercase(),
+            kind => kind.to_string(),
         };
-        let bytecode_ref = match use_kind.to_ascii_lowercase().as_str() {
-            "xatu" => BytecodeRef::Xatu {
-                network: opts.xatu_network.clone(),
-                table: opts.xatu_table.clone(),
-                partition: None,
-                url: None,
-            },
-            "sourcify" => BytecodeRef::Sourcify {
-                chain_id: chain_id_raw as u64,
-                address: address.clone(),
-                match_type: None,
-            },
-            _ => BytecodeRef::Rpc {
-                block_number,
-                tx_hash: None,
-            },
-        };
-
-        let rec = IndexedContractRef {
-            chain_id: chain_id_raw as u64,
-            address,
-            codehash: codehash.clone(),
+        Ok(IndexedContractRef {
+            chain_id: opts.chain_id,
+            codehash: normalize_hex_lower(&r.get::<_, String>(1)?),
             block_number,
-            bytecode_ref,
-        };
-        lines.push(serde_json::to_string(&rec)?);
-        unique_codehashes.insert(codehash);
-    }
-
-    let mut body = lines.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    let (sha256, content_sha256, compressed_bytes) =
-        write_ndjson_segment(out_path, body.as_bytes())?;
-
-    Ok(SegmentManifestEntry {
-        kind: SegmentKind::Indexed,
-        path: out_path.to_string_lossy().into_owned(),
-        sha256,
-        content_sha256,
-        compressed_bytes,
-        uncompressed_bytes: body.len() as u64,
-        row_count: lines.len() as u64,
-        unique_codehashes: unique_codehashes.len() as u64,
-        min_block,
-        max_block,
-        cid: None,
-    })
+            bytecode_ref: match kind.as_str() {
+                "xatu" => BytecodeRef::Xatu {
+                    network: opts.xatu_network.clone(),
+                    table: opts.xatu_table.clone(),
+                    partition: None,
+                    url: None,
+                },
+                "sourcify" => BytecodeRef::Sourcify {
+                    chain_id: opts.chain_id,
+                    address: address.clone(),
+                    match_type: None,
+                },
+                _ => BytecodeRef::Rpc {
+                    block_number,
+                    tx_hash: None,
+                },
+            },
+            address,
+        })
+    })?;
+    write_segment(
+        out_path,
+        SegmentKind::Indexed,
+        rows.map(|row| row.map_err(Into::into)),
+    )
 }
 
-/// Export zero-source-duplication [`SourcifyRef`] rows from SQLite `verified_ground_truth`.
+/// Export zero-source-duplication [`SourcifyRef`] rows from SQLite `verified_ground_truth`. Ground
+/// truth from elsewhere (contracts compiled for a test catalog, for example) is not on Sourcify.
 pub fn export_sourcify_refs_segment(
     store: &AtlasStore,
     out_path: &Path,
@@ -217,226 +157,50 @@ pub fn export_sourcify_refs_segment(
                 v.compiler, v.compiler_version \
          FROM verified_ground_truth v \
          LEFT JOIN addresses a ON a.codehash = v.codehash AND a.chain_id = ?1 \
+         WHERE v.source_provider GLOB 'sourcify*' \
          ORDER BY v.codehash ASC, a.address ASC",
     )?;
     let rows = stmt.query_map([chain_id as i64], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-        ))
-    })?;
-
-    let mut lines = Vec::new();
-    let mut unique_codehashes = BTreeSet::new();
-
-    for row in rows {
-        let (addr_raw, ch_raw, match_type, compiler, compiler_version) = row?;
-        let codehash = normalize_hex_lower(&ch_raw);
-        let address = if addr_raw.is_empty() {
-            "0x0000000000000000000000000000000000000000".to_string()
-        } else {
-            normalize_address(&addr_raw)
-        };
-        let rec = SourcifyRef {
+        let address: String = r.get(0)?;
+        Ok(SourcifyRef {
             chain_id,
-            address,
-            codehash: codehash.clone(),
-            match_type,
-            compiler,
-            compiler_version,
+            address: if address.is_empty() {
+                format!("0x{}", hex::encode(NO_ADDRESS))
+            } else {
+                normalize_address(&address)
+            },
+            codehash: normalize_hex_lower(&r.get::<_, String>(1)?),
+            match_type: r.get(2)?,
+            compiler: r.get(3)?,
+            compiler_version: r.get(4)?,
             metadata_cid: None,
-        };
-        lines.push(serde_json::to_string(&rec)?);
-        unique_codehashes.insert(codehash);
-    }
-
-    let mut body = lines.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    let (sha256, content_sha256, compressed_bytes) =
-        write_ndjson_segment(out_path, body.as_bytes())?;
-
-    Ok(SegmentManifestEntry {
-        kind: SegmentKind::SourcifyRefs,
-        path: out_path.to_string_lossy().into_owned(),
-        sha256,
-        content_sha256,
-        compressed_bytes,
-        uncompressed_bytes: body.len() as u64,
-        row_count: lines.len() as u64,
-        unique_codehashes: unique_codehashes.len() as u64,
-        min_block: None,
-        max_block: None,
-        cid: None,
-    })
+        })
+    })?;
+    write_segment(
+        out_path,
+        SegmentKind::SourcifyRefs,
+        rows.map(|row| row.map_err(Into::into)),
+    )
 }
 
 /// Deterministically verify a `.ndjson` or `.ndjson.zst` segment file and return its manifest entry.
 pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentManifestEntry> {
-    let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let sha256 = sha256_hex(&raw);
-    let compressed_bytes = raw.len() as u64;
-    let is_zst = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".zst"));
-    let decompressed = if is_zst {
-        zstd::stream::decode_all(raw.as_slice())
-            .with_context(|| format!("failed to zstd-decode {}", path.display()))?
-    } else {
-        raw
-    };
-    let content_sha256 = sha256_hex(&decompressed);
-    let text = std::str::from_utf8(&decompressed)
-        .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-
-    let mut row_count = 0u64;
-    let mut unique_codehashes = BTreeSet::new();
-    let mut min_block: Option<u64> = None;
-    let mut max_block: Option<u64> = None;
-
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        match kind {
-            SegmentKind::Indexed => {
-                let rec: IndexedContractRef = serde_json::from_str(line).with_context(|| {
-                    format!(
-                        "invalid IndexedContractRef at {}:{}",
-                        path.display(),
-                        idx + 1
-                    )
-                })?;
-                let ch = normalize_hex_lower(&rec.codehash);
-                if !is_valid_codehash(&ch) {
-                    bail!(
-                        "invalid codehash {:?} at {}:{}",
-                        rec.codehash,
-                        path.display(),
-                        idx + 1
-                    );
-                }
-                if let Some(b) = rec.block_number {
-                    min_block = Some(min_block.map_or(b, |m| m.min(b)));
-                    max_block = Some(max_block.map_or(b, |m| m.max(b)));
-                }
-                unique_codehashes.insert(ch);
-            }
-            SegmentKind::SourcifyRefs => {
-                let rec: SourcifyRef = serde_json::from_str(line).with_context(|| {
-                    format!("invalid SourcifyRef at {}:{}", path.display(), idx + 1)
-                })?;
-                let ch = normalize_hex_lower(&rec.codehash);
-                if !is_valid_codehash(&ch) {
-                    bail!(
-                        "invalid codehash {:?} at {}:{}",
-                        rec.codehash,
-                        path.display(),
-                        idx + 1
-                    );
-                }
-                unique_codehashes.insert(ch);
-            }
-            SegmentKind::Submissions => {
-                let rec: VerifiedSubmissionRecord =
-                    serde_json::from_str(line).with_context(|| {
-                        format!(
-                            "invalid VerifiedSubmissionRecord at {}:{}",
-                            path.display(),
-                            idx + 1
-                        )
-                    })?;
-                let ch = normalize_hex_lower(&rec.codehash);
-                if !is_valid_codehash(&ch) {
-                    bail!(
-                        "invalid codehash {:?} at {}:{}",
-                        rec.codehash,
-                        path.display(),
-                        idx + 1
-                    );
-                }
-                if !is_allowed_submission_license(&rec.license) {
-                    bail!(
-                        "disallowed license {:?} at {}:{}",
-                        rec.license,
-                        path.display(),
-                        idx + 1
-                    );
-                }
-                if matches!(
-                    rec.tier,
-                    VerificationTier::Unresolved | VerificationTier::SourcifyRef
-                ) {
-                    bail!(
-                        "invalid submission tier {:?} at {}:{}",
-                        rec.tier,
-                        path.display(),
-                        idx + 1
-                    );
-                }
-                unique_codehashes.insert(ch);
-            }
-        }
-        row_count += 1;
-    }
-
-    Ok(SegmentManifestEntry {
-        kind,
-        path: path.to_string_lossy().into_owned(),
-        sha256,
-        content_sha256,
-        compressed_bytes,
-        uncompressed_bytes: decompressed.len() as u64,
-        row_count,
-        unique_codehashes: unique_codehashes.len() as u64,
-        min_block,
-        max_block,
-        cid: None,
-    })
+    read_segment(path, kind, |_| {})
 }
 
-fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
         if path.is_dir() {
-            collect_files_recursive(&path, out)?;
-        } else {
+            collect_bundle_files(&path, out)?;
+        } else if path.extension().is_some_and(|ext| ext == "json") {
             out.push(path);
         }
     }
     Ok(())
-}
-
-fn copy_content_addressed_zst(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(dest_dir)?;
-    let raw = fs::read(src)?;
-    let is_zst = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".zst"));
-    let payload = if is_zst {
-        raw
-    } else {
-        zstd::stream::encode_all(raw.as_slice(), 3)?
-    };
-    let sha = sha256_hex(&payload);
-    let dest = dest_dir.join(format!("{sha}.ndjson.zst"));
-    if !dest.exists() {
-        fs::write(&dest, &payload)?;
-    }
-    Ok(dest)
 }
 
 /// Run the full deterministic promoter pipeline:
@@ -466,34 +230,25 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
         ("sourcify-refs", SegmentKind::SourcifyRefs, &sourcify_dest),
         ("submissions", SegmentKind::Submissions, &submissions_dest),
     ] {
-        let mut files = Vec::new();
-        collect_files_recursive(&opts.staging_dir.join(sub_dir), &mut files)?;
-        for file in files {
-            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !(name.ends_with(".ndjson")
-                || name.ends_with(".jsonl")
-                || name.ends_with(".ndjson.zst")
-                || name.ends_with(".jsonl.zst"))
-            {
-                continue;
-            }
-            let verified = if kind == SegmentKind::Submissions {
+        let staged = opts.staging_dir.join(sub_dir);
+        if !staged.exists() {
+            continue;
+        }
+        for file in collect_segment_files(&[staged])? {
+            let promoted = if kind == SegmentKind::Submissions {
                 Err(anyhow::anyhow!(
                     "submission records cannot be staged; stage the SubmissionBundle under bundles/"
                 ))
             } else {
-                verify_segment_file(&file, kind)
+                promote_segment(&file, kind, dest_dir)?
             };
-            match verified {
-                Ok(_) => {
-                    copy_content_addressed_zst(&file, dest_dir)?;
-                    segments_promoted += 1;
-                }
+            match promoted {
+                Ok(_) => segments_promoted += 1,
                 Err(err) => {
                     segments_rejected += 1;
                     rejected_details.push(RejectedBundle {
                         path: file.to_string_lossy().into_owned(),
-                        reason: format!("invalid staged segment: {err}"),
+                        reason: format!("invalid staged segment: {err:#}"),
                     });
                 }
             }
@@ -507,9 +262,8 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
 
     // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
     let mut bundle_files = Vec::new();
-    collect_files_recursive(&opts.staging_dir.join("bundles"), &mut bundle_files)?;
-    collect_files_recursive(&opts.staging_dir.join("candidates"), &mut bundle_files)?;
-    bundle_files.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("json"));
+    collect_bundle_files(&opts.staging_dir.join("bundles"), &mut bundle_files)?;
+    collect_bundle_files(&opts.staging_dir.join("candidates"), &mut bundle_files)?;
     bundle_files.sort();
     bundle_files.dedup();
 
@@ -654,18 +408,11 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     }
 
     if !promoted_records.is_empty() {
-        let mut lines = Vec::with_capacity(promoted_records.len());
-        for rec in &promoted_records {
-            lines.push(serde_json::to_string(rec)?);
-        }
-        let mut body = lines.join("\n");
-        body.push('\n');
-        let compressed = zstd::stream::encode_all(body.as_bytes(), 3)?;
-        let sha = sha256_hex(&compressed);
-        let dest = submissions_dest.join(format!("{sha}.ndjson.zst"));
-        if !dest.exists() {
-            fs::write(&dest, &compressed)?;
-        }
+        write_segment(
+            &submissions_dest,
+            SegmentKind::Submissions,
+            promoted_records.iter().map(Ok),
+        )?;
         segments_promoted += 1;
     }
 
@@ -714,79 +461,32 @@ fn load_existing_best_tiers(
     sourcify_dir: &Path,
     submissions_dir: &Path,
     chain_id: u64,
-) -> Result<std::collections::BTreeMap<String, VerificationTier>> {
-    let mut tiers = std::collections::BTreeMap::new();
-
-    let mut sourcify_files = Vec::new();
-    collect_files_recursive(sourcify_dir, &mut sourcify_files)?;
-    for path in sourcify_files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.ends_with(".ndjson")
-            || name.ends_with(".jsonl")
-            || name.ends_with(".ndjson.zst")
-            || name.ends_with(".jsonl.zst"))
-        {
-            continue;
-        }
-        let raw = fs::read(&path)?;
-        let bytes = if name.ends_with(".zst") {
-            zstd::stream::decode_all(raw.as_slice())?
-        } else {
-            raw
-        };
-        let text = std::str::from_utf8(&bytes)?;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(row) = serde_json::from_str::<SourcifyRef>(trimmed)
-                && row.chain_id == chain_id
-            {
-                tiers.insert(
-                    normalize_hex_lower(&row.codehash),
-                    VerificationTier::SourcifyRef,
-                );
-            }
-        }
-    }
-
-    let mut sub_files = Vec::new();
-    collect_files_recursive(submissions_dir, &mut sub_files)?;
-    for path in sub_files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.ends_with(".ndjson")
-            || name.ends_with(".jsonl")
-            || name.ends_with(".ndjson.zst")
-            || name.ends_with(".jsonl.zst"))
-        {
-            continue;
-        }
-        let raw = fs::read(&path)?;
-        let bytes = if name.ends_with(".zst") {
-            zstd::stream::decode_all(raw.as_slice())?
-        } else {
-            raw
-        };
-        let text = std::str::from_utf8(&bytes)?;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(row) = serde_json::from_str::<VerifiedSubmissionRecord>(trimmed) {
-                let ch = normalize_hex_lower(&row.codehash);
-                let prev = tiers
-                    .get(&ch)
-                    .copied()
-                    .unwrap_or(VerificationTier::Unresolved);
-                if row.tier.rank() > prev.rank() {
-                    tiers.insert(ch, row.tier);
+) -> Result<BTreeMap<String, VerificationTier>> {
+    let mut tiers = BTreeMap::new();
+    for (dir, kind) in [
+        (sourcify_dir, SegmentKind::SourcifyRefs),
+        (submissions_dir, SegmentKind::Submissions),
+    ] {
+        for path in collect_segment_files(&[dir.to_path_buf()])? {
+            read_segment(&path, kind, |row| {
+                let (codehash, tier) = match row {
+                    Row::Sourcify {
+                        chain_id: chain,
+                        codehash,
+                        ..
+                    } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
+                    Row::Submission { codehash, record } => (codehash, record.tier),
+                    _ => return,
+                };
+                let best = tiers
+                    .entry(format!("0x{}", hex::encode(codehash)))
+                    .or_insert(tier);
+                if tier.rank() > best.rank() {
+                    *best = tier;
                 }
-            }
+            })?;
         }
     }
-
     Ok(tiers)
 }
 
@@ -794,7 +494,6 @@ fn load_existing_best_tiers(
 mod tests {
     use super::*;
     use crate::verify::keccak256_hex;
-    use std::collections::BTreeMap;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1137,6 +836,43 @@ mod tests {
         assert!(reasons[1].contains("--solc"), "{reasons:?}");
         assert_eq!(summary.progress.totals.covered_unique_codehashes, 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_ground_truth_from_sourcify_is_a_sourcify_reference() {
+        let root = temp_dir("providers");
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        for (i, provider) in ["sourcify", "sourcify_v2", "sourcify_export", "generated"]
+            .iter()
+            .enumerate()
+        {
+            let address = format!("0x{}", hex::encode([i as u8 + 1; 20]));
+            let contract = store
+                .upsert_bytecode(&[0x60, i as u8, 0x00], Some(&address), None, "rpc", None)
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO verified_ground_truth (codehash, source_provider, abi_json) VALUES (?1, ?2, '[]')",
+                    [contract.codehash.as_str(), provider],
+                )
+                .unwrap();
+        }
+        let refs = export_sourcify_refs_segment(&store, &root.join("refs.ndjson"), 1).unwrap();
+        assert_eq!(refs.row_count, 3);
+        let report = store.progress_report().unwrap();
+        assert_eq!(report.tiers.sourcify_ref.unique_codehashes, 3);
+        assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
+
+        // A typo must not turn into another kind of reference.
+        let opts = ExportIndexedOptions {
+            ref_kind: "xatuu".into(),
+            ..Default::default()
+        };
+        let out = root.join("indexed.ndjson");
+        assert!(export_indexed_segment(&store, &out, &opts).is_err());
+        assert!(!out.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,5 +1,7 @@
 pub mod dataset;
 pub mod progress;
+mod segment;
+mod sha256;
 pub mod sigs;
 pub mod verify;
 
