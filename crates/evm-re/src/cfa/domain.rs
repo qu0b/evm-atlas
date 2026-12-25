@@ -1,8 +1,10 @@
+use super::word::Word;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 pub(super) const MAX_CALL_STRING: usize = 8;
+const MAX_KEY_LITERALS: usize = 2;
 pub(super) const MAX_MEM_RETS: usize = 4;
 /// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
 /// this, and every selector may explore thousands of states on hostile bytecode.
@@ -84,6 +86,8 @@ pub(super) struct CfaContextKey {
     pub(super) call_string: Vec<usize>,
     /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
     pub(super) mem_rets: Vec<(u64, usize)>,
+    /// Distinguished literals on the operand stack (top-most first).
+    literals: Vec<Word>,
 }
 
 /// Memory offsets in ascending order, copy-on-write so cloning a state on a CFG edge is O(1).
@@ -99,6 +103,11 @@ impl<T: Copy> SlotMap<T> {
     pub(super) fn get(&self, slot: u64) -> Option<T> {
         let idx = self.0.binary_search_by_key(&slot, |e| e.0).ok()?;
         Some(self.0[idx].1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, T)> {
+        self.0.iter().copied()
     }
 
     fn insert(&mut self, slot: u64, value: T) {
@@ -228,6 +237,8 @@ impl AbsState {
 pub(super) struct Frontier<'a> {
     precise_visits: usize,
     valid_jumpdests: &'a BTreeSet<usize>,
+    /// States that hold different ones of these words are never joined.
+    literals: BTreeSet<Word>,
     precise: VecDeque<(usize, AbsState)>,
     widened: BTreeSet<CfaContextKey>,
     seen: HashMap<CfaContextKey, Seen>,
@@ -242,10 +253,15 @@ struct Seen {
 }
 
 impl<'a> Frontier<'a> {
-    pub(super) fn new(precise_visits: usize, valid_jumpdests: &'a BTreeSet<usize>) -> Self {
+    pub(super) fn new(
+        precise_visits: usize,
+        valid_jumpdests: &'a BTreeSet<usize>,
+        literals: BTreeSet<Word>,
+    ) -> Self {
         Self {
             precise_visits,
             valid_jumpdests,
+            literals,
             precise: VecDeque::new(),
             widened: BTreeSet::new(),
             seen: HashMap::new(),
@@ -253,7 +269,7 @@ impl<'a> Frontier<'a> {
     }
 
     pub(super) fn push(&mut self, block_pc: usize, state: AbsState) {
-        let key = build_context_key(block_pc, &state, self.valid_jumpdests);
+        let key = build_context_key(block_pc, &state, self.valid_jumpdests, &self.literals);
         if let Some(seen) = self.seen.get_mut(&key) {
             seen.explored &= !seen.joined.join_from(&state);
             if seen.explored {
@@ -321,18 +337,18 @@ fn build_context_key(
     block_pc: usize,
     state: &AbsState,
     valid_jumpdests: &BTreeSet<usize>,
+    literals: &BTreeSet<Word>,
 ) -> CfaContextKey {
     let mut call_string = Vec::with_capacity(MAX_CALL_STRING);
     // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
     // constants that are overwhelmingly memory offsets rather than return continuations).
     for val in state.stack.iter().rev() {
         if let Some(pc) = mem_return_pc(val, valid_jumpdests) {
-            // Collapse recursive cycles cleanly
-            if !call_string.contains(&pc) {
-                call_string.push(pc);
-                if call_string.len() >= MAX_CALL_STRING {
-                    break;
-                }
+            // Repeats count: nested calls of one helper must not share a context. The length limit
+            // bounds recursion.
+            call_string.push(pc);
+            if call_string.len() >= MAX_CALL_STRING {
+                break;
             }
         }
     }
@@ -340,11 +356,15 @@ fn build_context_key(
     let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);
     mem_rets.extend(state.mem_returns.0.iter().take(MAX_MEM_RETS));
 
+    let words = state.stack.iter().rev().filter_map(AbsVal::as_word32);
+    let literals = words.filter(|w| w[0] != 0 && literals.contains(w));
+
     CfaContextKey {
         block_pc,
         callvalue_guarded: state.callvalue_guarded,
         call_string,
         mem_rets,
+        literals: literals.take(MAX_KEY_LITERALS).collect(),
     }
 }
 

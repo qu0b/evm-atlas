@@ -6,6 +6,8 @@
 //! `CALLVALUE == 0` revert guards.
 
 mod domain;
+#[cfg(test)]
+mod lockstep;
 mod reachability;
 mod step;
 mod word;
