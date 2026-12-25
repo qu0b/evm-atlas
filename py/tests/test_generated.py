@@ -1,0 +1,195 @@
+"""Generated catalogs: reproducible sources, usable ground truth, and what is rejected."""
+
+import json
+import random
+import re
+import shutil
+import sqlite3
+import subprocess
+
+import pytest
+
+from evm_atlas import cli, generated
+from evm_atlas.generated import Compiler, load_compiler, random_settings
+
+VERSIONS = [(0, 4, 22), (0, 5, 0), (0, 6, 0), (0, 7, 0), (0, 8, 0), (0, 8, 13), (0, 8, 28)]
+
+
+def source(seed, version=(0, 8, 28)):
+    return generated._Generator(random.Random(seed), version).source()
+
+
+def body_of(text):
+    """The part that describes `Generated` itself, without the two helper contracts."""
+    return text[text.index("contract Generated {") :]
+
+
+def names(text, pattern):
+    return re.findall(pattern, body_of(text), re.M)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_every_declared_item_is_used(version):
+    for seed in range(30):
+        text = source(seed, version)
+        for variable, visibility in [
+            (name, visibility) for visibility, name in names(text, r" (public|internal) (var\d+);$")
+        ]:
+            assert visibility == "public" or len(re.findall(rf"\b{variable}\b", text)) > 1
+        for event in names(text, r"^event (\w+)"):
+            assert f"emit {event}(" in text
+        for error in names(text, r"^error (\w+)"):
+            assert f"revert {error}(" in text
+
+
+def test_source_depends_only_on_seed_and_version():
+    assert source(1) == source(1)
+    assert source(1) != source(2)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_only_uses_what_the_version_supports(version):
+    text = "\n".join(source(seed, version) for seed in range(30))
+    assert ("\nerror " in text) == (version >= (0, 8, 4))
+    assert (" immutable " in text) == (version >= (0, 6, 5))
+    assert ("unchecked {" in text) == (version >= (0, 8, 0))
+    assert ("receive()" in text) == (version >= (0, 6, 0))
+    drawn = [random_settings(random.Random(seed), version) for seed in range(200)]
+    assert any("viaIR" in s for s in drawn) == (version >= (0, 8, 13))
+    forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
+    assert forks == {f for f, first in generated._EVM_VERSIONS.items() if version >= first}
+
+
+def test_checks_can_pass_and_fail():
+    """Each compares a parameter nothing else uses with something that does not mention it."""
+    for seed in range(30):
+        text = source(seed)
+        conditions = re.findall(r"(?:require\(|if \()(free\d+) (==|!=|<|>) (.*)", text)
+        assert conditions
+        for name, operator, rest in conditions:
+            assert not rest.startswith(name)
+            if operator in "<>":
+                assert int(re.match(r"\d+", rest)[0]) > 0
+        for line in text.splitlines():
+            used = re.findall(r"(?:require\(|if \(|i < )(free\d+)\b", line)
+            assert len(used) == len(set(used))
+
+
+def test_checked_arithmetic_cannot_always_overflow():
+    for seed in range(30):
+        for right in re.findall(r" [-+*] ([^ )]+\)?)", source(seed)):
+            assert right.startswith("argument") or right.startswith("uint256(0)")
+
+
+def test_deploy_fills_in_immutables():
+    runtime = {
+        "object": "7f" + "00" * 32 + "5b" + "7f" + "00" * 32,
+        "immutableReferences": {"7": [{"start": 1, "length": 32}, {"start": 35, "length": 32}]},
+    }
+    code = generated._deploy({"evm": {"deployedBytecode": runtime}})
+    assert code[1:13] == bytes(12) and code[13:33].count(0) < 5  # an address
+    assert code[1:33] == code[35:67]
+    assert (code[0], code[33], code[34]) == (0x7F, 0x5B, 0x7F)
+
+
+def write_solc(path, output, version="0.8.28+commit.7893614a"):
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"if '--version' in sys.argv: print('Version: {version}')\n"
+        f"else: print({json.dumps(output)!r})\n"
+    )
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_load_compiler(tmp_path):
+    solc = write_solc(tmp_path / "solc", {})
+    assert load_compiler(solc) == Compiler(solc, "0.8.28+commit.7893614a")
+    assert load_compiler(solc).version == (0, 8, 28)
+    with pytest.raises(ValueError, match="older than 0.4.22"):
+        load_compiler(write_solc(tmp_path / "old", {}, "0.4.21+commit.dfe3193c"))
+    with pytest.raises(ValueError, match="does not report"):
+        load_compiler(write_solc(tmp_path / "other", {}, "unknown"))
+
+
+@pytest.mark.parametrize(
+    ("severity", "message", "expected"),
+    [
+        ("error", "Stack too deep, try removing locals", "stack too deep"),
+        ("error", "Undeclared identifier.\nmore", "Undeclared identifier."),
+        (
+            "warning",
+            "Function state mutability can be restricted to view",
+            "Function state mutability can be restricted to view",
+        ),
+    ],
+)
+def test_rejects_programs_without_tight_ground_truth(tmp_path, severity, message, expected):
+    output = {"errors": [{"severity": severity, "message": message}]}
+    compiler = load_compiler(write_solc(tmp_path / "solc", output))
+    assert generated.generate_contract(compiler, random.Random(1)) == expected
+
+
+def test_crashing_solc_is_a_rejection(tmp_path):
+    path = tmp_path / "solc"
+    path.write_text("#!/bin/sh\necho Segfault\n")
+    path.chmod(0o755)
+    outcome = generated.generate_contract(Compiler(str(path), "0.8.28"), random.Random(1))
+    assert outcome == "solc crashed or timed out"
+
+
+def test_generate_catalog_replaces_rejected_programs(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    def generate(compiler, rng):
+        calls.append(compiler.path)
+        draw = rng.random()
+        if draw < 0.5:
+            return "stack too deep"
+        return generated.Generated(compiler, {}, "source", repr(draw).encode(), [], None)
+
+    ingested = {}
+
+    def ingest(rows, truth, db_path, cli_bin, source):
+        ingested.update(rows=rows, truth=truth, source=source)
+
+    monkeypatch.setattr(generated, "generate_contract", generate)
+    monkeypatch.setattr(generated, "ingest_verified_contracts", ingest)
+    monkeypatch.setattr(generated, "find_rust_cli", lambda: None)
+    solcs = [write_solc(tmp_path / name, {}) for name in ("a", "b")]
+    db = tmp_path / "generated.db"
+    argv = ["generate-catalog", "--db", str(db), "--solc", *solcs, "--count", "6", "--seed", "1"]
+    assert cli.main(argv) == 0
+    stats = json.loads(capsys.readouterr().out)
+    assert stats == {"generated": 6, "rejected": {"stack too deep": len(calls) - 6}}
+    assert set(calls) == set(solcs)
+    assert ingested["source"] == "generated"
+    assert {row["address"] for row in ingested["rows"]} == set(ingested["truth"])
+    split = sqlite3.connect(db).execute("SELECT value FROM catalog_meta").fetchone()
+    assert split == ("dev",)
+
+    first = ingested["rows"]
+    assert cli.main(argv) == 0
+    assert ingested["rows"] == first
+
+
+def _installed_solc():
+    path = shutil.which("solc")
+    try:
+        return load_compiler(path) if path else None
+    except (ValueError, OSError, subprocess.CalledProcessError):
+        return None
+
+
+@pytest.mark.skipif(_installed_solc() is None, reason="needs solc")
+def test_ground_truth_from_a_real_compiler():
+    compiler = _installed_solc()
+    outcomes = [generated.generate_contract(compiler, random.Random(seed)) for seed in range(6)]
+    contracts = [o for o in outcomes if isinstance(o, generated.Generated)]
+    assert {o for o in outcomes if isinstance(o, str)} <= {"stack too deep"}
+    assert contracts
+    for contract in contracts:
+        assert contract.code
+        functions = [item for item in contract.abi if item["type"] == "function"]
+        assert len({f["name"] for f in functions}) == len(functions) > 0

@@ -15,6 +15,7 @@ from typing import Any
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .compile_rate import measure_compile_rate
 from .eval_loop import evaluate_store, fresh_catalog
+from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .proxy_truth import evaluate_proxies
 from .rpc import ArchiveRpcClient
@@ -153,6 +154,18 @@ def build_parser() -> argparse.ArgumentParser:
         "activity-eval", help="Score analyses against activity stored by sample-active"
     )
     p_activity.add_argument("--db", type=Path, required=True)
+
+    p_generate = sub.add_parser(
+        "generate-catalog",
+        help="Fill a dev catalog with random Solidity compiled with random settings",
+    )
+    p_generate.add_argument("--db", type=Path, required=True)
+    p_generate.add_argument(
+        "--solc", nargs="+", action="extend", required=True, help="solc binaries to spread over"
+    )
+    p_generate.add_argument("--count", type=int, default=300)
+    p_generate.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
+    p_generate.add_argument("--jobs", type=int, default=4)
 
     for p_measure in (p_eval, p_compile, p_proxy, p_activity):
         p_measure.add_argument(
@@ -394,6 +407,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             print(json.dumps(report, indent=2))
             return 0
         print(format_eval_summary(report))
+        return 0
+
+    if args.cmd == "generate-catalog":
+        compilers = [load_compiler(path) for path in args.solc]
+        stats = generate_catalog(args.db, compilers, args.count, seed=args.seed, jobs=args.jobs)
+        print(json.dumps(stats, indent=2))
         return 0
 
     if args.cmd == "sample-catalog":

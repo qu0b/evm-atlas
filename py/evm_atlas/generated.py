@@ -1,0 +1,489 @@
+"""Catalogs of randomly generated Solidity, compiled with randomly chosen settings.
+
+Real contracts cluster on a few compiler settings, so a sample of them says little about the rest.
+Generated ones cover the settings evenly, never run out, and carry no license. Ground truth is
+solc's own ABI and storage layout. It is tighter than for real contracts: every declared variable,
+event, and error is used, and solc confirms that no function could declare a stricter mutability.
+That only holds while every statement can be reached and has an effect, because the optimizer deletes
+the others and the ground truth still lists what they use. Keep this in mind when adding statements.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import subprocess
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .sourcify import find_rust_cli, ingest_verified_contracts
+from .split import keccak_hex, mark_split
+
+Version = tuple[int, int, int]
+
+OLDEST_SOLC: Version = (0, 4, 22)
+_SOLC_TIMEOUT_SECONDS = 60
+_LOOSE_MUTABILITY = "can be restricted to"
+_SOURCE, _CONTRACT = "generated.sol", "Generated"
+# Forks that changed code generation, with the first solc that can target them.
+_EVM_VERSIONS: dict[str, Version] = {
+    "byzantium": (0, 4, 22),
+    "constantinople": (0, 4, 22),
+    "istanbul": (0, 5, 13),
+    "london": (0, 8, 7),
+    "paris": (0, 8, 18),
+    "shanghai": (0, 8, 20),
+    "cancun": (0, 8, 25),
+}
+_VALUE_TYPES = (
+    *("uint256", "uint256", "address", "address", "bool", "bytes32"),
+    *("uint128", "uint64", "uint8", "int256", "int24", "bytes4"),
+)
+_KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "uint8", "string")
+_RECORD = "struct Record { uint256 count; address owner; bool open; }"
+_MODIFIERS = {"write": "", "payable": " payable", "view": " view", "pure": " pure"}
+
+
+@dataclass(frozen=True)
+class Compiler:
+    path: str
+    # As solc reports it, such as `0.8.28+commit.7893614a`.
+    full_version: str
+
+    @property
+    def version(self) -> Version:
+        major, minor, patch = re.findall(r"\d+", self.full_version)[:3]
+        return int(major), int(minor), int(patch)
+
+
+def load_compiler(path: str) -> Compiler:
+    result = subprocess.run([path, "--version"], capture_output=True, text=True, check=True)
+    match = re.search(r"Version: (\d+\.\d+\.\d+\S*)", result.stdout)
+    if match is None:
+        raise ValueError(f"{path} does not report a solc version")
+    compiler = Compiler(path, match.group(1))
+    if compiler.version < OLDEST_SOLC:
+        raise ValueError(f"{path} is older than {'.'.join(map(str, OLDEST_SOLC))}")
+    return compiler
+
+
+def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
+    """Draw settings that `version` accepts, with rare ones as likely as common ones."""
+    settings: dict[str, Any] = {
+        "optimizer": {"enabled": rng.random() < 0.75, "runs": rng.choice([1, 200, 1_000_000])}
+    }
+    if rng.random() < 0.6:
+        settings["evmVersion"] = rng.choice([f for f, v in _EVM_VERSIONS.items() if version >= v])
+    if version >= (0, 8, 13) and rng.random() < 0.5:
+        settings["viaIR"] = True
+    return settings
+
+
+@dataclass(frozen=True)
+class _Variable:
+    name: str
+    keys: tuple[str, ...]  # of nested mappings, from the outside in
+    array: str  # "", "[]", or "[n]"
+    value: str
+
+    def declaration(self, visibility: str) -> str:
+        text = self.value + self.array
+        for key in reversed(self.keys):
+            text = f"mapping({key} => {text})"
+        return f"{text} {visibility} {self.name};"
+
+
+@dataclass(frozen=True)
+class _Signature:
+    name: str
+    types: list[str]
+
+
+class _Generator:
+    """Builds one random contract. Expressions only use names in `scope`, a list of (type, name).
+
+    They all succeed if every parameter is zero and every storage array is long enough.
+    """
+
+    def __init__(self, rng: random.Random, version: Version) -> None:
+        self.rng = rng
+        self.version = version
+        self.scope: list[tuple[str, str]] = []
+        # Parameters with one use each, so that the check or loop using them can go either way.
+        self.free: list[str] = []
+        self.level = "write"
+        self.functions: list[str] = []
+        self.variables = [self._variable(f"var{n}") for n in range(rng.randint(3, 12))]
+        self.events = [self._signature(f"Event{n}") for n in range(rng.randint(1, 5))]
+        has_errors = version >= (0, 8, 4)
+        self.errors = [self._signature(f"Error{n}") for n in range(rng.randint(1, 5) * has_errors)]
+        has_immutables = version >= (0, 6, 5)
+        self.immutables = [
+            (rng.choice(("address", "uint256")), f"IMMUTABLE{n}")
+            for n in range(rng.randint(0, 3) * has_immutables)
+        ]
+        self.constants = [("bytes32", f"CONSTANT{n}") for n in range(rng.randint(0, 2))]
+        self.plain = [v for v in self.variables if not v.keys and not v.array]
+
+    def _variable(self, name: str) -> _Variable:
+        rng = self.rng
+        keys = tuple(rng.choice(_KEY_TYPES) for _ in range(rng.choice((0, 0, 0, 1, 1, 2))))
+        array = rng.choice(("", "", "", "", "[]", f"[{rng.randint(2, 5)}]"))
+        value = rng.choice((*_VALUE_TYPES, "string", "Record"))
+        return _Variable(name, keys, array, value)
+
+    def _signature(self, name: str) -> _Signature:
+        types = [self.rng.choice((*_VALUE_TYPES, "string")) for _ in range(self.rng.randint(0, 4))]
+        return _Signature(f"{name}_{self.rng.getrandbits(32):x}", types)
+
+    # Expressions
+
+    def literal(self, kind: str) -> str:
+        rng = self.rng
+        if kind == "bool":
+            return rng.choice(("true", "false"))
+        if kind == "string":
+            return f'"text {rng.getrandbits(rng.choice((8, 400)))}"'
+        if kind == "address":
+            return f"address(uint160({rng.getrandbits(152)}))"
+        bits = 8 * int(kind[5:]) if kind.startswith("bytes") else int(kind.split("int")[1]) - 1
+        number = rng.getrandbits(rng.choice((4, bits)))
+        return f"{kind}(uint{bits}({number}))" if kind.startswith("bytes") else f"{kind}({number})"
+
+    def convert(self, expression: str, source: str, target: str) -> str:
+        """Convert between value types through uint256, which every solc version accepts."""
+        if source == target:
+            return expression
+        to_number = {
+            "bool": "uint256({} ? 1 : 0)",
+            "address": "uint256(uint160({}))",
+            "bytes4": "uint256(uint32({}))",
+            "int24": "uint256(int256({}))",
+        }.get(source, "uint256({})")
+        from_number = {
+            "bool": "({} > 7)",
+            "address": "address(uint160({}))",
+            "bytes4": "bytes4(uint32({}))",
+            "int24": "int24(int256({}))",
+        }.get(target, target + "({})")
+        number = expression if source == "uint256" else to_number.format(expression)
+        return number if target == "uint256" else from_number.format(number)
+
+    def place(self, variable: _Variable, *, whole_array: bool = False) -> str:
+        """Name one random element of `variable`, or one whole array."""
+        text = variable.name
+        for key in variable.keys:
+            text += f"[{self.unknown(key)}]"
+        if variable.array and not whole_array:
+            index = self.unknown("uint256")
+            bound = variable.array[1:-1]
+            text += f"[{index} % {bound}]" if bound else f"[{index}]"
+        return text
+
+    def read(self, variable: _Variable, wanted: str) -> str:
+        text, kind = self.place(variable), variable.value
+        if kind == "Record":
+            text, kind = f"({text}.count ^ uint256(uint160({text}.owner)))", "uint256"
+        elif kind == "string":
+            text, kind = f"bytes({text}).length", "uint256"
+        return self.convert(text, kind, wanted)
+
+    def unknown(self, wanted: str) -> str:
+        """Return a mapping key or index that solc cannot fold together with the slot."""
+        known = [(k, n) for k, n in self.scope if (k == "string") == (wanted == "string")]
+        known = [(k, n) for k, n in known if n.startswith("argument")]
+        if wanted == "string":
+            return self.rng.choice(known)[1] if known else self.literal("string")
+        if known and self.rng.random() < 0.7:
+            kind, name = self.rng.choice(known)
+            return self.convert(name, kind, wanted)
+        return self.environment(wanted)
+
+    def environment(self, wanted: str) -> str:
+        """Read something a `pure` function may not."""
+        choices = [("address", "msg.sender"), ("uint256", "block.timestamp"), *self.immutables]
+        if self.level == "payable":
+            choices += [("uint256", "msg.value")] * 2
+        if self.plain and self.rng.random() < 0.5:
+            return self.read(self.rng.choice(self.plain), wanted)
+        kind, text = self.rng.choice(choices)
+        return self.convert(text, kind, wanted)
+
+    def expression(self, wanted: str, depth: int = 0) -> str:
+        rng, roll = self.rng, self.rng.random()
+        if wanted == "string":
+            names = [name for kind, name in self.scope if kind == "string"]
+            return rng.choice(names) if names and roll < 0.8 else self.literal("string")
+        values = [(kind, name) for kind, name in self.scope if kind != "string"]
+        if values and roll < 0.5:
+            kind, name = rng.choice(values)
+            return self.convert(name, kind, wanted)
+        if roll < 0.65 and depth < 2 and self.level != "pure":
+            return self.environment(wanted)
+        if roll < 0.9 and depth < 2:
+            left, right = (self.expression("uint256", depth + 1) for _ in range(2))
+            if rng.random() < 0.2:
+                return self.convert(f"keccak256(abi.encode({left}, {right}))", "bytes32", wanted)
+            operator = rng.choice(("+", "-", "*", "&", "|", "^", ">>"))
+            if operator in "+-*":  # these revert on overflow, but not if the right side is zero
+                zeroes = [n for k, n in self.scope if k == "uint256" and n.startswith("argument")]
+                right = rng.choice(zeroes or ["uint256(0)"])
+            return self.convert(f"({left} {operator} {right})", "uint256", wanted)
+        if self.constants and roll > 0.95:
+            return self.convert(rng.choice(self.constants)[1], "bytes32", wanted)
+        return self.literal(wanted)
+
+    def parameter(self, kind: str) -> str:
+        """Add a parameter that nothing else in the function depends on."""
+        self.free.append(f"{kind} free{len(self.free)}")
+        return self.free[-1].split()[1]
+
+    def condition(self) -> str:
+        """Return a condition that can be true and can be false, whatever happened before."""
+        free = self.parameter("uint256")
+        if self.rng.random() < 0.5:
+            return f"{free} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
+        return f"{free} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
+
+    # Statements
+
+    def call(self, signature: _Signature) -> str:
+        return f"{signature.name}({', '.join(self.expression(t, 1) for t in signature.types)})"
+
+    def check(self) -> str:
+        if self.errors and self.rng.random() < 0.6:
+            return f"if ({self.condition()}) revert {self.call(self.rng.choice(self.errors))};"
+        return f"require({self.condition()}, {self.literal('string')});"
+
+    def write(self, variable: _Variable) -> str:
+        kind = variable.value
+        if kind == "Record":
+            members = ("uint256", "address", "bool")
+            value = f"Record({', '.join(self.expression(member, 1) for member in members)})"
+        else:
+            value = self.expression(kind, 1)
+        if variable.array == "[]" and self.rng.random() < 0.5:
+            return f"{self.place(variable, whole_array=True)}.push({value});"
+        place = self.place(variable)
+        # The optimizer deletes `x = x`.
+        return f"{place} = {value if value != place else self.literal(kind)};"
+
+    def interact(self) -> str:
+        """Call another contract, which also puts a selector in memory without reverting."""
+        target = self.expression("address", 1)
+        if self.rng.random() < 0.3:
+            return "new Child();"
+        return f"ICallee({target}).notify{self.rng.randrange(2)}({self.expression('uint256', 1)});"
+
+    def local(self) -> str:
+        kind = self.rng.choice(_VALUE_TYPES)
+        statement = f"{kind} local{len(self.scope)} = {self.expression(kind)};"
+        self.scope.append((kind, f"local{len(self.scope)}"))
+        return statement
+
+    def function(self, level: str, purpose: Callable[[], str], result: str = "") -> None:
+        """Add a function that runs the `purpose` statement and random ones.
+
+        `result` is `return` if `purpose` is an expression to return instead.
+        """
+        rng = self.rng
+        self.level = level
+        types = [rng.choice((*_VALUE_TYPES, "string")) for _ in range(rng.randint(0, 4))]
+        self.scope = [(kind, f"argument{n}") for n, kind in enumerate(types)]
+        self.free = []
+        declared = [f"{k}{' memory' * (k == 'string')} {name}" for k, name in self.scope]
+        lines = [self.local() for _ in range(rng.choice((0, 0, 1, 2, 8)))]
+        lines += [self.check() for _ in range(rng.choice((0, 0, 1, 2)))]
+        statement = purpose()
+        if result:
+            lines.append(f"return {statement};")
+        elif rng.random() < 0.2:
+            bound = self.parameter("uint8")
+            lines.append(f"for (uint256 i = 0; i < {bound}; i++) {{ {statement} }}")
+        else:
+            lines.append(statement)
+        body = " ".join(lines)
+        if self.version >= (0, 8, 0) and rng.random() < 0.2 and not result:
+            body = f"unchecked {{ {body} }}"
+        declared += self.free
+        parameters = ", ".join(declared)
+        arguments = ", ".join(parameter.split()[-1] for parameter in declared)
+        name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
+        returns = " returns (uint256)" if result else ""
+        modifier = _MODIFIERS[level]
+        text = f"function {name}({parameters}) public{modifier}{returns} {{ {body} }}"
+        if rng.random() < 0.25:
+            inner = modifier.replace(" payable", "")
+            text = (
+                f"function {name}({parameters}) public{modifier}{returns} "
+                f"{{ {result} inner_{name}({arguments}); }}\n"
+                f"function inner_{name}({parameters}) internal{inner}{returns} {{ {body} }}"
+            )
+        self.functions.append(text)
+
+    # Contract
+
+    def source(self) -> str:
+        """Return Solidity source in which every declared item is used by some function."""
+        rng = self.rng
+        declarations = [_RECORD]
+        for variable in self.variables:
+            public = rng.random() < 0.3
+            declarations.append(variable.declaration("public" if public else "internal"))
+            if rng.random() < 0.7:
+                level = "payable" if rng.random() < 0.2 else "write"
+                self.function(level, lambda v=variable: self.write(v))
+            elif not public:
+                self.function("view", lambda v=variable: self.read(v, "uint256"), "return")
+        for event in self.events:
+            declarations.append(f"event {event.name}({self._event_parameters(event)});")
+            self.function("write", lambda e=event: f"emit {self.call(e)};")
+        for error in self.errors:
+            declarations.append(f"error {error.name}({', '.join(error.types)});")
+            self.function(
+                "view",
+                lambda e=error: f"if ({self.environment('bool')}) revert {self.call(e)};",
+            )
+        for _ in range(rng.randint(0, 2)):
+            self.function("write", self.interact)
+        for _ in range(rng.randint(0, 2)):
+            self.function("pure", lambda: self.expression("uint256"), "return")
+        for kind, name in self.constants:
+            declarations.append(f"{kind} constant {name} = {self.literal(kind)};")
+        for kind, name in self.immutables:
+            declarations.append(f"{kind} immutable {name} = {self.literal(kind)};")
+        if rng.random() < 0.3:
+            keyword = "receive" if self.version >= (0, 6, 0) else "function"
+            declarations.append(f"{keyword}() external payable {{}}")
+        rng.shuffle(self.functions)
+        return "\n".join(
+            [
+                "pragma solidity >=0.4.22;",
+                "interface ICallee {",
+                "function notify0(uint256) external; function notify1(uint256) external;",
+                "}",
+                "contract Child {",
+                "event Born(address); constructor() public { emit Born(msg.sender); }",
+                "function hatch() public { emit Born(address(this)); }",
+                "}",
+                f"contract {_CONTRACT} {{",
+                *declarations,
+                *self.functions,
+                "}",
+            ]
+        )
+
+    def _event_parameters(self, event: _Signature) -> str:
+        indexed = set(self.rng.sample(range(len(event.types)), min(len(event.types), 3)))
+        indexed = {n for n in indexed if self.rng.random() < 0.5}
+        return ", ".join(kind + " indexed" * (n in indexed) for n, kind in enumerate(event.types))
+
+
+@dataclass(frozen=True)
+class Generated:
+    compiler: Compiler
+    settings: dict[str, Any]
+    source: str
+    code: bytes
+    abi: list[dict[str, Any]]
+    storage_layout: Any
+
+
+def _deploy(contract: dict[str, Any]) -> bytes:
+    """Return runtime code as a constructor would leave it, with nonzero immutables."""
+    runtime = contract["evm"]["deployedBytecode"]
+    code = bytearray.fromhex(runtime["object"])
+    for name, places in runtime.get("immutableReferences", {}).items():
+        value = bytes.fromhex(keccak_hex(name.encode())[2:42]).rjust(32, b"\0")
+        for place in places:
+            code[place["start"] : place["start"] + place["length"]] = value
+    return bytes(code)
+
+
+def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str:
+    """Generate and compile one contract; return why solc rejected it otherwise."""
+    settings = random_settings(rng, compiler.version)
+    source = _Generator(rng, compiler.version).source()
+    outputs = ["abi", "evm.deployedBytecode"]
+    if compiler.version >= (0, 5, 13):
+        outputs.append("storageLayout")
+    request = {
+        "language": "Solidity",
+        "sources": {_SOURCE: {"content": source}},
+        "settings": {**settings, "outputSelection": {_SOURCE: {_CONTRACT: outputs}}},
+    }
+    try:
+        result = subprocess.run(
+            [compiler.path, "--standard-json"],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=_SOLC_TIMEOUT_SECONDS,
+        )
+        output = json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, ValueError):
+        return "solc crashed or timed out"
+    for problem in output.get("errors", []):
+        message = problem["message"]
+        if "too deep" in message:
+            return "stack too deep"
+        if problem["severity"] == "error" or _LOOSE_MUTABILITY in message:
+            return message.splitlines()[0]
+    contract = output["contracts"][_SOURCE][_CONTRACT]
+    return Generated(
+        compiler,
+        settings,
+        source,
+        _deploy(contract),
+        contract["abi"],
+        contract.get("storageLayout"),
+    )
+
+
+def generate_catalog(
+    db_path: Path, compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
+) -> dict[str, Any]:
+    """Add `count` contracts to a dev catalog, spread evenly over `compilers`.
+
+    The same seed and compilers give the same contracts. A program solc rejects is replaced.
+    """
+    cli_bin = find_rust_cli()
+    mark_split(db_path, "dev")
+    rejected: Counter[str] = Counter()
+
+    def generate(index: int) -> Generated:
+        rng = random.Random(f"{seed}:{index}")
+        compiler = compilers[index % len(compilers)]
+        while isinstance(outcome := generate_contract(compiler, rng), str):
+            rejected[outcome] += 1
+        return outcome
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        contracts = list(pool.map(generate, range(count)))
+    rows, ground_truth = [], {}
+    for index, contract in enumerate(contracts):
+        # Not a real address: the catalog links code to its ground truth by address.
+        address = keccak_hex(contract.code)[:42]
+        rows.append({"address": address, "bytecode": "0x" + contract.code.hex()})
+        ground_truth[address] = {
+            "source_provider": "generated",
+            "contract_name": f"Generated{index}",
+            "compiler": "solc",
+            "compiler_version": contract.compiler.full_version,
+            "abi_json": json.dumps(contract.abi),
+            "sources_json": json.dumps(
+                {
+                    "files": {_SOURCE: contract.source},
+                    "storageLayout": contract.storage_layout,
+                    "compilerSettings": contract.settings,
+                }
+            ),
+            "match_type": "exact_match",
+        }
+    ingest_verified_contracts(rows, ground_truth, db_path, cli_bin, source="generated")
+    return {"generated": len(rows), "rejected": dict(rejected.most_common())}

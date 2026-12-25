@@ -5,6 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
+| Generated | made on demand by `generate-catalog` | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -109,6 +110,26 @@ adds fresh contracts, which is how the holdout is rotated. Before adding a new d
 sample it into its own catalog and score it once: a gap between the two draws shows what the old one
 no longer measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and
 diagnose on dev.
+
+### Generated contracts
+
+```bash
+uv run evm-atlas-py generate-catalog --db "$GENERATED" --seed 1 --solc /path/to/solc-0.5.17 /path/to/solc-0.8.28
+uv run evm-atlas-py eval --fresh --db "$GENERATED"
+```
+
+`generate-catalog` writes random Solidity and compiles it with random settings: optimizer off or at
+extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on. Real contracts rarely use
+most of these. The ground truth is exact: every declared event, error, and variable is used, and
+every mutability is as strict as possible. A miss, an extra event, or a wrong mutability is therefore
+an engine error, not a limit of the ABI, and 1.0 is reachable. It needs no network and takes
+about half a minute for 400 contracts.
+
+- After fixing what one seed shows, measure with a new seed.
+- The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
+  causes, and use the holdout, not generated code, to judge whether a change generalizes.
+- Embedded code counts against precision: a generated contract that deploys another one contains
+  that contract's event topics, but never logs them itself.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.
