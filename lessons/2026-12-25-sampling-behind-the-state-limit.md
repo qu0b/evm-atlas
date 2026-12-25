@@ -16,7 +16,7 @@
 - Worth retrying: no for sampling. Yes for summaries: what a helper does to the stack does not depend on
   its caller, so it could be computed once and applied at each call.
 - Also settled: five storage slots that disappeared with the larger budget were never real. #350 stopped
-  early and then entered code that cannot run: the branch for long texts of a constant name of three
-  letters, and data behind the code. A finished exploration knows better.
+  early and then entered code that cannot run: the branch for texts of more than 31 bytes, for constants of
+  at most seven letters, and data behind the code. A finished exploration knows better.
 - Evidence: `code_that_cannot_run_is_left_out_once_all_paths_are_known` in
   `crates/evm-re/tests/cfa_budget.rs`.
