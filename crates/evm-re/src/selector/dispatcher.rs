@@ -59,6 +59,10 @@ const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
 /// Instructions evaluated per function to follow all of its paths.
 const MAX_BODY_INSTRUCTIONS: usize = 20_000;
+/// Limits on the same two walks for all functions of a contract together. Entering a block costs extra
+/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 and 981,000.
+const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
+const MAX_CONTRACT_BODY_WORK: usize = 2_000_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -881,6 +885,31 @@ struct Walker<'a> {
     candidates: BTreeSet<u32>,
 }
 
+/// Work left for the walks that run once per function.
+///
+/// Functions are cut off when it is used up: their value check is not proven, and their paths count as
+/// not followed. Neither can produce a label that is stricter than the code.
+pub(super) struct Limits {
+    value_checks: usize,
+    bodies: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            value_checks: MAX_CONTRACT_VALUE_CHECK_WORK,
+            bodies: MAX_CONTRACT_BODY_WORK,
+        }
+    }
+}
+
+/// Take `cost` from `left`. `None` if there is not enough, and then nothing remains for others.
+fn spend(left: &mut usize, cost: usize) -> Option<()> {
+    let enough = *left >= cost;
+    *left = left.saturating_sub(cost);
+    enough.then_some(())
+}
+
 /// Runtime bytes behind `insns`.
 pub(super) fn assemble(insns: &[Instruction]) -> Vec<u8> {
     let mut code = Vec::new();
@@ -901,6 +930,7 @@ pub(super) fn rejects_value(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pc: usize,
+    limits: &mut Limits,
 ) -> bool {
     let mut paths = vec![(entry_pc, Machine::anywhere())];
     let mut seen = HashSet::new();
@@ -918,6 +948,10 @@ pub(super) fn rejects_value(
         }
         if !seen.insert((pc, machine.clone())) {
             continue;
+        }
+        let cost = machine.weight() + block.insn_end - block.insn_start;
+        if spend(&mut limits.value_checks, cost).is_none() {
+            return false;
         }
         let mut next = vec![block.end_pc];
         for insn in &insns[block.insn_start..block.insn_end] {
@@ -1056,6 +1090,7 @@ pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pc: usize,
+    limits: &mut Limits,
 ) -> Option<Body> {
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
@@ -1082,7 +1117,9 @@ pub(super) fn follow_all_paths(
         }
         body.blocks.insert(pc);
         let insns = &insns[block.insn_start..block.insn_end];
-        budget = budget.checked_sub(insns.len() + machine.stack.len())?;
+        let cost = insns.len() + machine.stack.len();
+        budget = budget.checked_sub(cost)?;
+        spend(&mut limits.bodies, cost)?;
         let mut next = vec![block.end_pc];
         for insn in insns {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {

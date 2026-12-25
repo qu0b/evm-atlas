@@ -270,3 +270,97 @@ fn malformed_and_hostile_bodies_are_bounded() {
     assert!(labels.values().all(|label| label == "nonpayable"));
     assert!(elapsed < LIMIT, "{elapsed:?}");
 }
+
+/// A contract that dispatches to `bodies`, followed by `shared` code.
+fn dispatch_to(bodies: &[String], shared: &str) -> Vec<u8> {
+    let tests: String = (0..bodies.len())
+        .map(|n| format!("80 63aabb{n:04x} 14 @f{n} 57 "))
+        .collect();
+    let bodies: String = (bodies.iter().enumerate())
+        .map(|(n, body)| format!("f{n}: {body} "))
+        .collect();
+    asm(&format!(
+        "5f35 60e0 1c {tests} fail: 5f5ffd {bodies} {shared}"
+    ))
+}
+
+/// CPU time used by this thread, so that other processes on the machine do not count.
+fn cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+/// Every function runs into the next one, and all of them share a maze that ends in a check of the
+/// call value, a write, and a jump that cannot be followed. No walk gets through that.
+///
+/// The functions share one budget, so four times as many must not take four times as long.
+#[test]
+fn many_functions_that_reach_the_whole_contract_share_one_budget() {
+    let maze: String = (0..900)
+        .map(|n| format!("m{n}: 33 @m{} 57 36 ", (n * 389 + 7) % 900))
+        .collect();
+    let shared = format!("{maze} 34 @fail 57 33 @far 57 6001 5f 55 00 far: 5f35 56");
+    let cost = |functions: usize| {
+        let code = dispatch_to(&vec!["36".to_string(); functions], &shared);
+        let before = cpu_time();
+        let started = Instant::now();
+        let labels = labels(&code);
+        let spent = match (before, cpu_time()) {
+            (Some(before), Some(after)) => after - before,
+            _ => started.elapsed(),
+        };
+        assert_eq!(labels.len(), functions);
+        for (selector, label) in labels {
+            // Running out of budget never leads to a claim that the function does not write.
+            let claims_nothing = label == "nonpayable" || label == "payable";
+            assert!(claims_nothing, "{selector}: {label}");
+        }
+        spent
+    };
+    let (few, many) = std::thread::scope(|scope| {
+        let many = scope.spawn(|| cost(1_200));
+        (cost(300), many.join().expect("analysis finishes"))
+    });
+    assert!(many < few * 5 / 2, "{few:?} -> {many:?}");
+}
+
+/// The shared budget is far beyond what as many ordinary functions need.
+#[test]
+fn many_ordinary_functions_keep_exact_labels() {
+    let kinds = [
+        ("6001", Pure),
+        ("5f 54", View),
+        ("6001 5f 55 5f", Nonpayable),
+    ];
+    let bodies: Vec<String> = (0..1_000)
+        .map(|n| {
+            let (body, _) = kinds[n % kinds.len()];
+            format!("34 @fail 57 {body} @b{n} @helper 56 b{n}: 00")
+        })
+        .collect();
+    let labels = labels(&dispatch_to(&bodies, "helper: 5f35 @skip 57 5b skip: 56"));
+    assert_eq!(labels.len(), bodies.len());
+    for (n, label) in labels.into_values().enumerate() {
+        let (_, expected) = kinds[n % kinds.len()];
+        assert_eq!(label, format!("{expected:?}").to_lowercase(), "{n}");
+    }
+}
+
+/// What lies behind a block counts for the functions that reach it, and for no others.
+#[test]
+fn functions_that_cannot_be_followed_differ_by_the_code_behind_them() {
+    let unknown = "33 @lost 57";
+    let bodies = [
+        // The write is in a helper that only a written address leads to, behind a loop.
+        format!("34 @fail 57 @writer 5f 52 {unknown} 00"),
+        format!("34 @fail 57 @reader 5f 52 {unknown} 00"),
+        // Followed to the end: the write next to it says nothing.
+        "34 @fail 57 6001 50 00".to_string(),
+    ];
+    let shared = "lost: 5f35 56 reader: 5f 54 50 00 \
+                  writer: 33 @writer 57 @store 5f 51 56 store: 6001 5f 55 00";
+    let labels = labels(&dispatch_to(&bodies, shared));
+    let labels: Vec<&str> = labels.values().map(String::as_str).collect();
+    assert_eq!(labels, ["nonpayable", "view", "pure"]);
+}

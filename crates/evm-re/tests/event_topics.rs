@@ -161,9 +161,9 @@ fn a_number_that_names_a_block_of_the_creation_code_is_no_mention() {
         topics(&factory("@child", "fe data= 602f 56 fe")),
         [topic(1)].into()
     );
-    // Without data in between, the same number is a function pointer.
+    // Without data in between, the same number is a function pointer, which a later call runs.
     assert_eq!(
-        topics(&factory("@child", "data: 00")),
+        topics(&factory("5f35 @run 57 @child", "data: 00 run: 5f 54 56")),
         [topic(1), topic(2)].into()
     );
 }

@@ -1,20 +1,19 @@
 use crate::cfa::{CfaResult, run_rc_cfa};
-use crate::cfg::{ControlFlowGraph, EdgeKind};
+use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod dispatcher;
 mod events;
 mod word;
 
-use dispatcher::Entry;
+use dispatcher::{Dispatcher, Entry};
 
-/// CFA states explored per function. A contract's functions share one budget, so a contract with
-/// few functions can afford larger ones, while one with many still gets the minimum for each.
-const MIN_FUNCTION_STATES: usize = 2_048;
+/// CFA states explored per function whose paths could not all be followed. These functions share the
+/// budget of the contract evenly, so the work stays bounded however many there are.
 const MAX_FUNCTION_STATES: usize = 16_384;
-const MAX_CONTRACT_STATES: usize = 1 << 20;
+const MAX_CONTRACT_STATES: usize = 1 << 19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,27 +80,7 @@ pub fn analyze_dispatch_and_events(
     let roots: Vec<usize> = entry_pcs.iter().chain(&runnable).copied().collect();
     let cfa = run_rc_cfa(insns, cfg, &roots);
 
-    // Build FunctionEntry list with RC-CFA-backed mutability inference.
-    let traits = Traits {
-        code: &code,
-        vyper: compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks),
-        library: dispatcher::is_solidity_library(insns, cfg),
-        max_states: (MAX_CONTRACT_STATES / dispatcher.entries.len().max(1))
-            .clamp(MIN_FUNCTION_STATES, MAX_FUNCTION_STATES),
-    };
-    let mut functions = Vec::with_capacity(dispatcher.entries.len());
-    for (sel, entry) in dispatcher.entries {
-        let (mutability, has_nonpayable_guard, reachable_blocks, has_dynamic_jumps) =
-            infer_function_mutability(insns, cfg, &cfa, entry, &traits);
-        functions.push(FunctionEntry {
-            selector: format!("0x{}", hex::encode(sel)),
-            entry_pc: entry.pc,
-            mutability,
-            has_nonpayable_guard,
-            reachable_blocks,
-            has_dynamic_jumps,
-        });
-    }
+    let functions = describe_functions(&code, insns, cfg, &cfa, &dispatcher);
 
     // RC-CFA follows topics across blocks. If it ran out of states, the rest is read block by block.
     let mut seen_topics = BTreeSet::new();
@@ -133,108 +112,177 @@ pub fn analyze_dispatch_and_events(
     }
 }
 
-/// Properties of the whole runtime that function mutability depends on.
-struct Traits<'a> {
-    code: &'a [u8],
-    vyper: bool,
-    library: bool,
-    /// CFA states to explore per function.
-    max_states: usize,
-}
-
-/// Infer mutability for a function entrypoint using the call-value check seen while dispatching
-/// (decisive for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, evaluation of the
-/// function with a nonzero call value, and resolved-CFG reachability across dynamic return `JUMP`s.
-fn infer_function_mutability(
+/// Infer the mutability of every function from the call-value check seen while dispatching (decisive
+/// for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, evaluation of the function with
+/// a nonzero call value, and everything that the function can run.
+fn describe_functions(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     cfa: &CfaResult,
-    entry: Entry,
-    traits: &Traits,
-) -> (Mutability, bool, usize, bool) {
-    let entry_pc = entry.pc;
-    let has_nonpayable_guard = entry.value_rejected
-        || !entry.from_table
-            && (cfa.callvalue_guarded_blocks.contains(&entry_pc)
-                || dispatcher::rejects_value(traits.code, insns, cfg, entry_pc));
-    let access = |blocks: &BTreeSet<usize>, builtin_calls: &BTreeSet<usize>| {
-        let (mut writes, mut reads) = (false, false);
-        for blk in blocks.iter().filter_map(|pc| cfg.blocks.get(pc)) {
-            let block = &insns[blk.insn_start..blk.insn_end];
-            let (block_writes, block_reads) = dispatcher::state_access(block, builtin_calls);
-            writes |= block_writes;
-            reads |= block_reads || reads_immutable(block, traits.code.len(), traits.vyper);
+    dispatcher: &Dispatcher,
+) -> Vec<FunctionEntry> {
+    let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
+    let library = dispatcher::is_solidity_library(insns, cfg);
+    let effects_of = |blk: &BasicBlock, builtin_calls: &BTreeSet<usize>| {
+        let block = &insns[blk.insn_start..blk.insn_end];
+        let (writes, reads) = dispatcher::state_access(block, builtin_calls);
+        Effects {
+            writes,
+            reads: reads || reads_immutable(block, code.len(), vyper),
         }
-        (writes, reads)
     };
+    let effects: BTreeMap<usize, Effects> = (cfg.blocks.iter())
+        .map(|(pc, blk)| (*pc, effects_of(blk, &BTreeSet::new())))
+        .collect();
 
-    let (writes, reads, reachable_blocks, has_unresolved_jumps);
-    if let Some(body) = dispatcher::follow_all_paths(insns, cfg, entry_pc) {
-        (writes, reads) = access(&body.blocks, &body.builtin_calls);
-        reachable_blocks = body.blocks.len();
-        has_unresolved_jumps = false;
-    } else {
-        let (reachable, unresolved) =
-            CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, traits.max_states);
-        let mut blocks = unentered_blocks(insns, cfg, &reachable);
-        blocks.extend(&reachable);
-        let accesses = access(&blocks, &BTreeSet::new());
-        // Unexplored code may write, so `view` would be a claim without evidence.
-        let gave_up = reachable.len() >= traits.max_states
-            || stopped_early(cfg, &reachable)
-            || entry.in_source && unresolved;
-        writes = accesses.0 || gave_up;
-        reads = accesses.1 || unresolved;
-        reachable_blocks = reachable.len();
-        has_unresolved_jumps = unresolved;
-    }
+    let mut limits = dispatcher::Limits::default();
+    let bodies: Vec<(bool, Option<Explored>)> = (dispatcher.entries.values())
+        .map(|entry| {
+            let has_nonpayable_guard = entry.value_rejected
+                || !entry.from_table
+                    && (cfa.callvalue_guarded_blocks.contains(&entry.pc)
+                        || dispatcher::rejects_value(code, insns, cfg, entry.pc, &mut limits));
+            let body = dispatcher::follow_all_paths(insns, cfg, entry.pc, &mut limits);
+            let explored = body.map(|body| Explored {
+                effects: (body.blocks.iter().filter_map(|pc| cfg.blocks.get(pc)))
+                    .map(|blk| {
+                        let mut calls = body.builtin_calls.range(blk.start_pc..blk.end_pc);
+                        match calls.next() {
+                            Some(_) => effects_of(blk, &body.builtin_calls),
+                            None => effects[&blk.start_pc],
+                        }
+                    })
+                    .fold(Effects::default(), Effects::or),
+                blocks: body.blocks.len(),
+                has_unresolved_jumps: false,
+            });
+            (has_nonpayable_guard, explored)
+        })
+        .collect();
 
-    // A library cannot declare `payable`, so solc emits no call-value check for it.
-    let mutability = if !has_nonpayable_guard && !traits.library {
-        Mutability::Payable
-    } else if writes {
-        Mutability::Nonpayable
-    } else if reads {
-        Mutability::View
+    let unfinished = bodies.iter().filter(|(_, body)| body.is_none()).count();
+    let behind = if unfinished > 0 {
+        effects_behind(insns, cfg, &effects)
     } else {
-        Mutability::Pure
+        BTreeMap::new()
     };
+    let max_states = (MAX_CONTRACT_STATES / unfinished.max(1)).min(MAX_FUNCTION_STATES);
 
-    (
-        mutability,
-        has_nonpayable_guard,
-        reachable_blocks,
-        has_unresolved_jumps,
-    )
+    (dispatcher.entries.iter().zip(bodies))
+        .map(|((selector, entry), (has_nonpayable_guard, body))| {
+            let body = body.unwrap_or_else(|| explore(insns, cfg, entry, max_states, &behind));
+            // A library cannot declare `payable`, so solc emits no call-value check for it.
+            let mutability = if !has_nonpayable_guard && !library {
+                Mutability::Payable
+            } else if body.effects.writes {
+                Mutability::Nonpayable
+            } else if body.effects.reads {
+                Mutability::View
+            } else {
+                Mutability::Pure
+            };
+            FunctionEntry {
+                selector: format!("0x{}", hex::encode(selector)),
+                entry_pc: entry.pc,
+                mutability,
+                has_nonpayable_guard,
+                reachable_blocks: body.blocks,
+                has_dynamic_jumps: body.has_unresolved_jumps,
+            }
+        })
+        .collect()
 }
 
-/// Blocks that exploration did not enter although the function may run them: the side of a branch or
-/// the target of a jump that was dropped when the states ran out, and everything behind a jump with
-/// an unknown target.
+/// What some code does with chain state. Reading an immutable counts, because it requires `view`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Effects {
+    writes: bool,
+    reads: bool,
+}
+
+impl Effects {
+    fn or(self, other: Self) -> Self {
+        Self {
+            writes: self.writes || other.writes,
+            reads: self.reads || other.reads,
+        }
+    }
+}
+
+/// What a function can run.
+struct Explored {
+    effects: Effects,
+    blocks: usize,
+    has_unresolved_jumps: bool,
+}
+
+/// Explore a function whose paths cannot all be followed.
+fn explore(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry: &Entry,
+    max_states: usize,
+    behind: &BTreeMap<usize, Effects>,
+) -> Explored {
+    let (reachable, unresolved) =
+        CfaResult::reachable_from_context_sensitive(insns, cfg, entry.pc, max_states);
+    let mut effects = (reachable.iter())
+        .filter_map(|pc| behind.get(pc).copied())
+        .fold(Effects::default(), Effects::or);
+    // Unexplored code may write, so `view` would be a claim without evidence.
+    effects.writes |= reachable.len() >= max_states
+        || stopped_early(cfg, &reachable)
+        || entry.in_source && unresolved;
+    effects.reads |= unresolved;
+    Explored {
+        effects,
+        blocks: reachable.len(),
+        has_unresolved_jumps: unresolved,
+    }
+}
+
+/// The effects of each block and of everything that may run after it, whether or not exploration
+/// enters it: the side of a branch or the target of a jump that is dropped when the states run out,
+/// and everything behind a jump with an unknown target.
 ///
 /// A computed jump can only land where some code pointed it. Compilers write a return address in the
 /// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
 /// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
-fn unentered_blocks(
+fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    reachable: &BTreeSet<usize>,
-) -> BTreeSet<usize> {
+    effects: &BTreeMap<usize, Effects>,
+) -> BTreeMap<usize, Effects> {
     let address_width = if insns.last().is_some_and(|i| i.pc > 0xff) {
         2
     } else {
         1
     };
-    let mut unentered = BTreeSet::new();
-    let mut work: Vec<usize> = reachable.iter().copied().collect();
-    while let Some(blk) = work.pop().and_then(|pc| cfg.blocks.get(&pc)) {
-        let mut next: Vec<usize> = blk.edges.iter().map(|e| e.target_pc).collect();
+    let mut before: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (pc, blk) in &cfg.blocks {
         let written = written_addresses(&insns[blk.insn_start..blk.insn_end], address_width);
-        next.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
-        next.retain(|pc| !reachable.contains(pc) && unentered.insert(*pc));
-        work.extend(next);
+        let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
+        for next in blk.edges.iter().map(|e| e.target_pc).chain(written) {
+            before.entry(next).or_default().push(*pc);
+        }
     }
-    unentered
+    let mut behind = effects.clone();
+    let mut work: Vec<usize> = effects.keys().copied().collect();
+    while let Some(pc) = work.pop() {
+        let Some(after) = behind.get(&pc).copied() else {
+            continue;
+        };
+        for previous in before.get(&pc).into_iter().flatten() {
+            let known = behind.entry(*previous).or_default();
+            let joined = known.or(after);
+            if *known != joined {
+                *known = joined;
+                work.push(*previous);
+            }
+        }
+    }
+    behind
 }
 
 /// Constants in `block` that can be the target of a later jump.
