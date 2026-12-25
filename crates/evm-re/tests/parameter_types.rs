@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 const MATRIX: &str = include_str!("fixtures/parameters/matrix.txt");
 
 const STOP: u8 = 0x00;
+const ADD: u8 = 0x01;
+const MUL: u8 = 0x02;
 const EXP: u8 = 0x0a;
 const LT: u8 = 0x10;
+const GT: u8 = 0x11;
 const SLT: u8 = 0x12;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
@@ -319,6 +322,42 @@ fn functions_that_were_not_run_have_unknown_parameters() {
     let selectors: Vec<_> = (0..200).map(|i| format!("0x{i:08x}")).collect();
     let found = types_of(&code, &selectors);
     assert_eq!((&found[0][..], &found[199][..]), ("", "?"));
+}
+
+/// `length = calldata[4 + calldata[4]]; storage[0] = length * factor`, and for a list, `storage[0]` is the
+/// first element too.
+fn scaled_length(factor: u8, reads_element: bool) -> Vec<u8> {
+    let start = [&first_parameter()[..], &[PUSH1, 4, ADD]].concat();
+    let mut body = [&start[..], &[CALLDATALOAD, PUSH1, factor, MUL], &KEEP].concat();
+    if reads_element {
+        body.extend([&start[..], &[PUSH1, 32, ADD, CALLDATALOAD], &KEEP].concat());
+    }
+    body
+}
+
+#[test]
+fn a_length_times_zero_is_no_size_of_an_element() {
+    assert_eq!(types(&solc(&scaled_length(32, true))), "uint256[]");
+    // This divided by the size of the element.
+    assert_eq!(types(&solc(&scaled_length(0, true))), "?");
+    assert_eq!(types(&solc(&scaled_length(0, false))), "?");
+}
+
+#[test]
+fn a_length_limit_near_the_end_of_the_number_range_is_no_error() {
+    // Vyper copies the length and `capacity` bytes: calldatacopy(0, 4 + calldata[4], 32 + capacity),
+    // and rejects larger lengths: if (calldata[4 + calldata[4]] > limit) stop.
+    let program = |capacity: u32, limit: u32| {
+        let start = [&first_parameter()[..], &[PUSH1, 4, ADD]].concat();
+        let number = |n: u32| [&[PUSH4][..], &n.to_be_bytes()].concat();
+        let copy = [&number(capacity + 32)[..], &start, &[PUSH0, CALLDATACOPY]].concat();
+        let check = [&number(limit)[..], &start, &[CALLDATALOAD, GT], &KEEP].concat();
+        types(&dispatch(0, &[copy, check].concat()))
+    };
+    assert_eq!(program(100, 100), "bytes");
+    assert_eq!(program(u32::MAX - 32, u32::MAX - 32), "bytes");
+    // One word more than is copied. Rounding this limit up to whole words left the number range.
+    assert_eq!(program(u32::MAX - 32, u32::MAX), "?");
 }
 
 #[test]

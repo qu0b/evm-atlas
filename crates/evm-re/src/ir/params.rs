@@ -232,9 +232,7 @@ impl Evidence {
         let by_limit = || match (self.capacity?, self.max_length?) {
             // One byte, or one word.
             (_, 1) => None,
-            (capacity, limit) if capacity.next_multiple_of(32) == limit.next_multiple_of(32) => {
-                Some(1)
-            }
+            (capacity, limit) if capacity.div_ceil(32) == limit.div_ceil(32) => Some(1),
             (capacity, limit) if capacity % limit == 0 => Some(capacity / limit),
             _ => None,
         };
@@ -445,6 +443,10 @@ impl Calldata {
         let Some(factor) = offset(factor).and_then(|n| u32::try_from(n).ok()) else {
             return Value::Unknown;
         };
+        // No element has this size, and the product does not depend on the value.
+        if factor == 0 {
+            return ZERO;
+        }
         let (word, times, plus) = match value {
             Value::Raw(word) => (word, 1, 0),
             Value::Linear(word, times, plus) => (word, times, plus),
