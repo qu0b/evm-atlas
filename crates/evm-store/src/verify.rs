@@ -36,6 +36,16 @@ pub struct Compilers {
 }
 
 impl Compilers {
+    /// Fail if one of them cannot be started, so that it does not count against the submissions.
+    pub fn check(&self) -> Result<()> {
+        for (name, path) in [("solc", &self.solc), ("vyper", &self.vyper)] {
+            if let Some(path) = path {
+                compiler::check_compiler(name, path)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The compiler for the language of `submission`, or the option that would provide it.
     pub fn select(
         &self,
