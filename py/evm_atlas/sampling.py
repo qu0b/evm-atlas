@@ -1,31 +1,23 @@
-"""Stratified random sampling of verified mainnet contracts into a dev or blind holdout catalog."""
+"""Stratified random sampling of verified mainnet contracts into a dev or blind holdout catalog.
+
+Contracts come from Sourcify's public Parquet export. Its per-contract API is not for bulk
+collection, so nothing here calls it.
+"""
 
 from __future__ import annotations
 
 import json
 import random
 import sqlite3
-import threading
-import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import Any, Protocol
 
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .rpc import ArchiveRpcClient
-from .sourcify import (
-    RETRYABLE_STATUS_CODES,
-    extract_sourcify_record,
-    fetch_sourcify_contract,
-    find_rust_cli,
-    ingest_verified_contracts,
-    list_verified_contracts,
-    normalize_address,
-)
+from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
     Fingerprints,
     catalog_fingerprints,
@@ -35,6 +27,8 @@ from .split import (
     mark_split,
 )
 
+EXPORT_URL = "s3://sourcify-production-parquet-export/v2"
+DEFAULT_RANGES = 12
 DEFAULT_QUOTAS: dict[str, int] = {
     "solidity 0.4": 35,
     "solidity 0.5": 25,
@@ -44,36 +38,129 @@ DEFAULT_QUOTAS: dict[str, int] = {
     "solidity 0.8 via-ir": 35,
     "vyper 0.2": 12,
     "vyper 0.3": 20,
-    "vyper 0.4": 8,
+    "vyper 0.4": 12,
 }
-_LIST_LIMIT = 200
-_INGEST_BATCH = 25
-_PROGRESS_PAGES = 10
-_SOURCIFY_WORKERS = 3
-_SOURCIFY_INTERVAL_SECONDS = 0.25
-_SOURCIFY_ATTEMPTS = 6
-_SOURCIFY_COOLDOWN_SECONDS = 5.0
-_SOLC_VERSION_KEY = b"\x64solc\x43"
-_BZZR0_KEY = b"\x65bzzr0\x58\x20"
-_SOLC_PREAMBLES = (bytes.fromhex("6080604052"), bytes.fromhex("6060604052"))
 
 
-def possible_strata(code: bytes, strata: set[str]) -> set[str]:
-    """Narrow the strata a runtime could belong to, from compiler-written metadata only.
+@dataclass(frozen=True)
+class Candidate:
+    compilation_id: str
+    address: str
+    block_number: int | None
+    exact_match: bool
+    compiler: str
+    version: str
+    via_ir: bool
+    # Where the export stores the compilation, so its ABI can be read without a table scan.
+    created_at: str
+    file: str
 
-    This only avoids fetching contracts whose stratum is already full. It must never guess from
-    dispatcher shape, which would bias the sample towards bytecode the engine already handles.
-    """
-    marker = code.rfind(_SOLC_VERSION_KEY)
-    version = code[marker + len(_SOLC_VERSION_KEY) :][:3] if marker >= 0 else b""
-    if len(version) == 3:
-        group = f"solidity {version[0]}.{version[1]}"
-        return {s for s in strata if s == group or s.startswith(f"{group} ")}
-    if _BZZR0_KEY in code:
-        return {s for s in strata if s in ("solidity 0.4", "solidity 0.5")}
-    if code.startswith(_SOLC_PREAMBLES):
-        return {s for s in strata if s.startswith("solidity")}
-    return set(strata)
+    @property
+    def stratum(self) -> str:
+        return compiler_stratum(self.version, self.compiler, self.via_ir)
+
+
+@dataclass(frozen=True)
+class Details:
+    name: str
+    abi: list[dict[str, Any]]
+    settings: dict[str, Any]
+
+
+class ContractSource(Protocol):
+    def candidates(self, rng: random.Random) -> list[Candidate]: ...
+
+    def details(self, candidates: list[Candidate]) -> dict[str, Details]: ...
+
+
+class SourcifyExport:
+    """Reads the Parquet export in place with DuckDB (an optional dependency)."""
+
+    def __init__(self, url: str = EXPORT_URL, ranges: int = DEFAULT_RANGES) -> None:
+        try:
+            import duckdb
+        except ImportError as exc:
+            raise RuntimeError(
+                "sampling needs DuckDB: run `uv run --with duckdb evm-atlas-py sample-catalog ...`"
+            ) from exc
+        self.url = url.rstrip("/")
+        self.ranges = ranges
+        self._db = duckdb.connect()
+        self._db.execute("SET enable_progress_bar = false")
+        if self.url.startswith("s3://"):
+            self._db.execute("INSTALL httpfs; LOAD httpfs")
+            self._db.execute(
+                "CREATE SECRET sourcify (TYPE s3, PROVIDER config, KEY_ID '', SECRET '', "
+                "ENDPOINT 'storage.googleapis.com', URL_STYLE 'path')"
+            )
+
+    def _files(self, table: str) -> dict[str, str]:
+        """Map each row range of a table, such as `0_1000000`, to its file."""
+        found = self._db.execute(
+            "SELECT file FROM glob(?)", [f"{self.url}/{table}/*.parquet"]
+        ).fetchall()
+        return {
+            f.rsplit("/", 1)[1].removeprefix(f"{table}_").removesuffix(".parquet"): f
+            for (f,) in found
+        }
+
+    def candidates(self, rng: random.Random) -> list[Candidate]:
+        """Return mainnet runtime matches from randomly chosen row ranges, one per compilation.
+
+        Deployments and verifications are written together, so equal row ranges of the two
+        tables cover the same contracts; the few that straddle a boundary are dropped.
+        """
+        verified, deployed = self._files("verified_contracts"), self._files("contract_deployments")
+        shared = sorted(verified.keys() & deployed.keys())
+        chosen = rng.sample(shared, min(self.ranges, len(shared)))
+        rows = self._db.execute(
+            """
+            WITH mainnet AS (
+                SELECT v.compilation_id AS id, arg_min(d, d.address) AS d,
+                       arg_min(coalesce(v.runtime_metadata_match, false), d.address) AS exact
+                FROM read_parquet($verified) v
+                JOIN read_parquet($deployed) d ON d.id = v.deployment_id
+                WHERE d.chain_id = 1 AND v.runtime_match
+                GROUP BY 1
+            )
+            SELECT c.id, lower(hex(m.d.address)), m.d.block_number, m.exact, c.compiler, c.version,
+                   coalesce(c.compiler_settings->>'$.viaIR' = 'true', false),
+                   c.created_at::VARCHAR, c.filename
+            FROM read_parquet($compiled, filename = true) c JOIN mainnet m ON m.id = c.id
+            ORDER BY c.id
+            """,
+            {
+                "verified": [verified[r] for r in chosen],
+                "deployed": [deployed[r] for r in chosen],
+                "compiled": sorted(self._files("compiled_contracts").values()),
+            },
+        ).fetchall()
+        return [Candidate(row[0], f"0x{row[1]}", *row[2:]) for row in rows]
+
+    def details(self, candidates: list[Candidate]) -> dict[str, Details]:
+        """Read names, ABIs, and compiler settings; unusable rows are omitted."""
+        if not candidates:
+            return {}
+        # The timestamps let DuckDB skip row groups: the artifacts column is ~40 GB overall.
+        rows = self._db.execute(
+            """
+            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings
+            FROM read_parquet($files)
+            WHERE created_at IN (SELECT unnest($created)::TIMESTAMP_NS) AND id IN (SELECT unnest($ids))
+            """,
+            {
+                "files": sorted({c.file for c in candidates}),
+                "created": [c.created_at for c in candidates],
+                "ids": [c.compilation_id for c in candidates],
+            },
+        ).fetchall()
+        result: dict[str, Details] = {}
+        for compilation_id, name, abi_json, settings_json in rows:
+            abi, settings = json.loads(abi_json or "null"), json.loads(settings_json or "null")
+            if isinstance(name, str) and isinstance(abi, list):
+                settings = settings if isinstance(settings, dict) else {}
+                result[compilation_id] = Details(name, abi, settings)
+        return result
 
 
 def stratum_counts(db_path: Path) -> Counter[str]:
@@ -92,15 +179,6 @@ def stratum_counts(db_path: Path) -> Counter[str]:
     return Counter(compiler_stratum(*row) for row in rows)
 
 
-def _deployment_block(data: Mapping[str, Any]) -> int | None:
-    deployment = data.get("deployment")
-    raw = deployment.get("blockNumber") if isinstance(deployment, dict) else None
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return None
-
-
 def sample_catalog(
     db_path: Path,
     split: str,
@@ -108,20 +186,17 @@ def sample_catalog(
     exclude_dbs: list[Path],
     golden_dir: Path,
     *,
+    source: ContractSource,
     rpc: ArchiveRpcClient,
-    http: httpx.Client,
     seed: int | None = None,
-    max_pages: int = 500,
-    per_page: int = 60,
-    chain_id: int = 1,
-    sleep_fn: Callable[[float], None] = time.sleep,
     progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
-    """Fill per-stratum quotas from uniformly random Sourcify cursors.
+    """Fill per-stratum quotas with randomly ordered candidates from `source`.
 
     Contracts sharing a codehash, opcode skeleton, or name+ABI with the excluded catalogs, the
-    golden corpus, or anything already sampled are rejected. The returned stats contain counts
-    only. `seed` is for tests: publishing the seed of a holdout would publish the holdout.
+    golden corpus, or anything already sampled are rejected. Progress and the returned stats
+    contain counts only. `seed` is for tests: publishing the seed of a holdout would publish
+    the holdout.
     """
     cli_bin = find_rust_cli()
     seen = golden_fingerprints(golden_dir)
@@ -133,129 +208,81 @@ def sample_catalog(
     counts = stratum_counts(db_path)
     stats: Counter[str] = Counter(without_skeleton=seen.without_skeleton)
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
-    newest = list_verified_contracts(http, chain_id, limit=1, sort="desc", sleep_fn=sleep_fn)
-    if not newest:
-        raise RuntimeError("Sourcify returned no verified contracts")
-    max_match_id = int(newest[0]["matchId"])
+    queues: dict[str, list[Candidate]] = {stratum: [] for stratum in quotas}
+    for candidate in source.candidates(rng):
+        if candidate.stratum in queues:
+            queues[candidate.stratum].append(candidate)
+    for queue in queues.values():
+        rng.shuffle(queue)
+    progress(f"pool: { {stratum: len(queue) for stratum, queue in queues.items()} }")
 
-    rows: list[dict[str, Any]] = []
-    ground_truth: dict[str, dict[str, Any]] = {}
+    while True:
+        missing = {s: quota - counts[s] for s, quota in quotas.items() if counts[s] < quota}
+        batch: list[Candidate] = []
+        for stratum, wanted in missing.items():
+            # Take spares, since many candidates turn out to be clones.
+            batch += queues[stratum][: 2 * wanted]
+            del queues[stratum][: 2 * wanted]
+        if not batch:
+            break
+        progress(f"still needed: {missing}")
+        stats["candidates"] += len(batch)
 
-    def flush() -> None:
+        codes = fetch_codes(rpc, [c.address for c in batch])
+        fresh: list[Candidate] = []
+        batch_seen = Fingerprints()
+        for candidate in batch:
+            code = codes[candidate.address]
+            if not code:
+                stats["no_code"] += 1
+            elif seen.has_codehash(code) or batch_seen.has_codehash(code):
+                stats["duplicate_codehash"] += 1
+            elif seen.has_code(code) or batch_seen.has_code(code):
+                stats["duplicate_skeleton"] += 1
+            else:
+                batch_seen.add(code)
+                fresh.append(candidate)
+
+        details = source.details(fresh)
+        rows: list[dict[str, Any]] = []
+        ground_truth: dict[str, dict[str, Any]] = {}
+        for candidate in fresh:
+            info = details.get(candidate.compilation_id)
+            if info is None:
+                stats["no_ground_truth"] += 1
+                continue
+            if counts[candidate.stratum] >= quotas[candidate.stratum]:
+                stats["spare"] += 1
+                continue
+            if interface_fingerprint(info.name, info.abi) in seen.interfaces:
+                stats["duplicate_interface"] += 1
+                continue
+            code = codes[candidate.address]
+            rows.append(
+                {
+                    "address": candidate.address,
+                    "bytecode": "0x" + code.hex(),
+                    "block_number": candidate.block_number,
+                }
+            )
+            ground_truth[candidate.address] = {
+                "source_provider": "sourcify_export",
+                "contract_name": info.name,
+                "compiler": candidate.compiler,
+                "compiler_version": candidate.version,
+                "abi_json": json.dumps(info.abi),
+                "sources_json": json.dumps({"files": {}, "compilerSettings": info.settings}),
+                "match_type": "exact_match" if candidate.exact_match else "match",
+            }
+            seen.add(code, info.name, info.abi)
+            counts[candidate.stratum] += 1
         if rows:
             ingest_verified_contracts(rows, ground_truth, db_path, cli_bin)
             stats["ingested"] += len(rows)
-            rows.clear()
-            ground_truth.clear()
 
-    def open_strata() -> set[str]:
-        return {stratum for stratum, quota in quotas.items() if counts[stratum] < quota}
-
-    def consider(address: str, code: bytes, data: dict[str, Any] | None) -> None:
-        _, truth = extract_sourcify_record(data) if data else (None, None)
-        if data is None or truth is None:
-            stats["no_ground_truth"] += 1
-            return
-        if seen.has_code(code):  # an earlier contract on this page was a clone
-            stats["duplicate_code"] += 1
-            return
-        settings = (data.get("compilation") or {}).get("compilerSettings") or {}
-        stratum = compiler_stratum(
-            truth["compiler_version"], truth["compiler"], settings.get("viaIR")
-        )
-        if stratum not in open_strata():
-            stats["stratum_full"] += 1
-            return
-        interface = interface_fingerprint(truth["contract_name"], data["abi"])
-        if interface in seen.interfaces:
-            stats["duplicate_interface"] += 1
-            return
-        rows.append(
-            {
-                "address": address,
-                "bytecode": "0x" + code.hex(),
-                "block_number": _deployment_block(data),
-            }
-        )
-        if split == "holdout":
-            # Scoring needs only the ABI and compiler settings.
-            truth["sources_json"] = json.dumps({"files": {}, "compilerSettings": settings})
-        ground_truth[address] = truth
-        seen.add(code, truth["contract_name"], data["abi"])
-        counts[stratum] += 1
-
-    sourcify_turn = threading.Lock()
-
-    def ask_sourcify(request: Callable[[], Any]) -> Any:
-        """Run one paced request; None once it keeps failing.
-
-        A rate limit holds the shared turn while cooling down. Threads backing off on their
-        own would keep each other limited.
-        """
-        for attempt in range(_SOURCIFY_ATTEMPTS):
-            with sourcify_turn:
-                sleep_fn(_SOURCIFY_INTERVAL_SECONDS)
-            try:
-                return request()
-            except httpx.HTTPError as exc:
-                if (
-                    isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code not in RETRYABLE_STATUS_CODES
-                ):
-                    return None
-                stats["sourcify_retries"] += 1
-                with sourcify_turn:
-                    sleep_fn(_SOURCIFY_COOLDOWN_SECONDS * (attempt + 1))
-        return None
-
-    def list_page() -> list[dict[str, Any]] | None:
-        cursor = rng.randrange(max_match_id)
-        return ask_sourcify(
-            lambda: list_verified_contracts(
-                http, chain_id, after_match_id=cursor, limit=_LIST_LIMIT, max_retries=0
-            )
-        )
-
-    def fetch(address: str) -> dict[str, Any] | None:
-        return ask_sourcify(lambda: fetch_sourcify_contract(address, http, chain_id, max_retries=0))
-
-    try:
-        with ThreadPoolExecutor(1) as lister, ThreadPoolExecutor(_SOURCIFY_WORKERS) as fetchers:
-            next_page = lister.submit(list_page)
-            while open_strata() and stats["pages"] < max_pages:
-                if stats["pages"] % _PROGRESS_PAGES == 0:
-                    missing = {s: quotas[s] - counts[s] for s in sorted(open_strata())}
-                    progress(f"{dict(sorted(stats.items()))} still needed: {missing}")
-                stats["pages"] += 1
-                page = next_page.result()
-                next_page = lister.submit(list_page)
-                if page is None:
-                    stats["pages_failed"] += 1
-                    continue
-                # Neighbouring match ids are often one deployer's batch: take a few from each page.
-                listed = sorted({a for r in page if (a := normalize_address(r.get("address")))})
-                addresses = rng.sample(listed, min(per_page, len(listed)))
-                candidates: list[tuple[str, bytes]] = []
-                for address, code in fetch_codes(rpc, addresses, sleep_fn).items():
-                    stats["candidates"] += 1
-                    if not code:
-                        stats["no_code"] += 1
-                    elif seen.has_code(code):
-                        stats["duplicate_code"] += 1
-                    elif not possible_strata(code, open_strata()):
-                        stats["stratum_full"] += 1
-                    else:
-                        candidates.append((address, code))
-                payloads = fetchers.map(fetch, [address for address, _ in candidates])
-                for (address, code), data in zip(candidates, payloads, strict=True):
-                    consider(address, code, data)
-                if len(rows) >= _INGEST_BATCH:
-                    flush()
-    finally:
-        flush()  # keep accepted contracts if a later page fails; rerunning resumes
     return {
         "split": split,
-        "complete": not open_strata(),
+        "complete": all(counts[stratum] >= quota for stratum, quota in quotas.items()),
         "strata": {stratum: counts[stratum] for stratum in sorted(counts)},
         "stats": dict(sorted(stats.items())),
     }

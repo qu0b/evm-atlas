@@ -31,15 +31,19 @@ control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
 ## Building a catalog
 
 ```bash
-uv run evm-atlas-py sample-catalog --split holdout --db "$HOLDOUT" --exclude-db "$DEV"
-uv run evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOUT"
+uv run --with duckdb evm-atlas-py sample-catalog --split holdout --db "$HOLDOUT" --exclude-db "$DEV"
+uv run --with duckdb evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOUT"
 uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
 ```
 
-Contracts come from uniformly random Sourcify match-id cursors, at most 60 per page of 200, until each
-stratum's quota is full. Rerunning resumes. Raising a `--quota` adds fresh contracts, which is how
-the holdout is rotated. Totals therefore weight strata by quota, not by mainnet frequency; compare
-strata, or the same catalog across engine versions.
+Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
+read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
+API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
+
+Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
+order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
+contracts, which is how the holdout is rotated. Totals therefore weight strata by quota, not by
+mainnet frequency; compare strata, or the same catalog across engine versions.
 
 Distinct codehashes do not make two sets independent, because clones differ only in immutables or
 metadata. A candidate is rejected if it matches the other split, the golden corpus, or an already

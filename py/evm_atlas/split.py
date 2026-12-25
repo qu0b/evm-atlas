@@ -171,6 +171,9 @@ class Fingerprints:
         if interface is not None:
             self.interfaces.add(interface)
 
+    def has_codehash(self, code: bytes) -> bool:
+        return _keccak_hex(code) in self.codehashes
+
     def has_code(self, code: bytes) -> bool:
         return _keccak_hex(code) in self.codehashes or opcode_skeleton(code) in self.skeletons
 

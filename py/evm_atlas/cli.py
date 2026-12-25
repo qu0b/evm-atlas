@@ -12,13 +12,17 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from .compile_rate import measure_compile_rate
 from .eval_loop import evaluate_fresh, evaluate_store
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .rpc import ArchiveRpcClient
-from .sampling import DEFAULT_QUOTAS, check_split, sample_catalog
+from .sampling import (
+    DEFAULT_QUOTAS,
+    DEFAULT_RANGES,
+    SourcifyExport,
+    check_split,
+    sample_catalog,
+)
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
 
@@ -100,7 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="STRATUM=COUNT",
         help="Total contracts wanted per stratum, e.g. 'solidity 0.8 via-ir=35' (repeatable)",
     )
-    p_sample.add_argument("--max-pages", type=int, default=500)
+    p_sample.add_argument(
+        "--ranges",
+        type=int,
+        default=DEFAULT_RANGES,
+        help="Random 1M-row ranges of the Sourcify export to draw from",
+    )
     p_sample.add_argument("--rpc", default=None)
 
     p_check = sub.add_parser(
@@ -332,19 +341,15 @@ def _run(argv: Sequence[str] | None) -> int:
         return 0
 
     if args.cmd == "sample-catalog":
-        with (
-            ArchiveRpcClient(url=args.rpc) as rpc,
-            httpx.Client(timeout=30.0, follow_redirects=True) as http,
-        ):
+        with ArchiveRpcClient(url=args.rpc) as rpc:
             result = sample_catalog(
                 args.db,
                 args.split,
                 dict(args.quota) if args.quota else DEFAULT_QUOTAS,
                 args.exclude_db,
                 args.golden,
+                source=SourcifyExport(ranges=args.ranges),
                 rpc=rpc,
-                http=http,
-                max_pages=args.max_pages,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(result, indent=2))

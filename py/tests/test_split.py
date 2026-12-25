@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import subprocess
 import sys
@@ -304,24 +305,8 @@ def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
 # --- sampler ----------------------------------------------------------------
 
 
-def test_possible_strata_uses_only_compiler_metadata():
-    strata = set(sampling.DEFAULT_QUOTAS)
-    code = bytes.fromhex("6080604052")
-    assert sampling.possible_strata(code + solc_metadata(8, 20), strata) == {
-        "solidity 0.8",
-        "solidity 0.8 via-ir",
-    }
-    assert sampling.possible_strata(code + solc_metadata(6, 12), strata) == {"solidity 0.6"}
-    bzzr = code + b"\xa1\x65bzzr0\x58\x20" + bytes(32) + b"\x00\x29"
-    assert sampling.possible_strata(bzzr, strata) == {"solidity 0.4", "solidity 0.5"}
-    assert sampling.possible_strata(code, strata) == {s for s in strata if "solidity" in s}
-    # Unknown code, including a truncated version marker, must stay eligible for every stratum.
-    assert sampling.possible_strata(b"\x5f\x35", strata) == strata
-    assert sampling.possible_strata(b"\x5f\x64solc\x43\x00", strata) == strata
-
-
 class FakeChain:
-    """Sourcify listing/contract endpoints and an archive RPC over the same fake contracts."""
+    """An archive RPC and a Sourcify export over the same fake contracts."""
 
     def __init__(self, contracts: dict[str, dict]) -> None:
         self.contracts = contracts
@@ -342,29 +327,21 @@ class FakeChain:
 
         return ArchiveRpcClient(url="http://rpc.invalid", transport=httpx.MockTransport(handler))
 
-    def http(self) -> httpx.Client:
-        def handler(request: httpx.Request) -> httpx.Response:
-            if "/contracts/" in request.url.path:
-                rows = [{"address": a, "matchId": "100"} for a in self.contracts]
-                return httpx.Response(200, json={"results": rows})
-            contract = self.contracts[request.url.path.rsplit("/", 1)[1]]
-            compilation = {
-                "name": contract["name"],
-                "compiler": "solc",
-                "compilerVersion": contract["version"],
-                "compilerSettings": {"viaIR": contract.get("via_ir", False)},
-            }
-            return httpx.Response(
-                200,
-                json={
-                    "abi": contract["abi"],
-                    "compilation": compilation,
-                    "sources": {"A.sol": {"content": "secret source"}},
-                    "deployment": {"blockNumber": "123"},
-                },
+    def candidates(self, rng) -> list[sampling.Candidate]:
+        return [
+            sampling.Candidate(
+                a, a, 123, True, "solc", c["version"], c.get("via_ir", False), "2026-01-01", "f"
             )
+            for a, c in self.contracts.items()
+        ]
 
-        return httpx.Client(transport=httpx.MockTransport(handler))
+    def details(self, candidates) -> dict[str, sampling.Details]:
+        chosen = {c.compilation_id: self.contracts[c.compilation_id] for c in candidates}
+        return {
+            a: sampling.Details(c["name"], c["abi"], {"viaIR": c.get("via_ir", False)})
+            for a, c in chosen.items()
+            if c["abi"] is not None
+        }
 
 
 INGEST_STUB = """
@@ -403,22 +380,17 @@ def sample(
     progress=lambda _: None,
 ) -> dict:
     return sampling.sample_catalog(
-        db,
-        split,
-        quotas,
-        exclude,
-        GOLDEN,
-        rpc=chain.rpc(),
-        http=chain.http(),
-        seed=1,
-        max_pages=2,
-        sleep_fn=lambda _: None,
-        progress=progress,
+        db, split, quotas, exclude, GOLDEN, source=chain, rpc=chain.rpc(), seed=1, progress=progress
     )
 
 
-def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
+@pytest.fixture
+def ingest_engine(tmp_path, monkeypatch):
     monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+
+def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
     dev, holdout = tmp_path / "dev.db", tmp_path / "holdout.db"
     known = contract("6001600201", name="Known")
     sample(dev, FakeChain({"0x" + "01" * 20: known}), [], {"solidity 0.8": 1}, split="dev")
@@ -432,6 +404,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
             "0x" + "05" * 20: contract("600160020404", name="FreshIr", via_ir=True),
             "0x" + "06" * 20: contract("600160020505", "0.6.12", name="Unwanted"),
             "0x" + "07" * 20: {"code": "0x", "version": "0.8.20", "name": "Gone", "abi": []},
+            "0x" + "08" * 20: contract("600160020606", name="NoAbi") | {"abi": None},
         }
     )
     chain.rate_limited = 2
@@ -441,6 +414,16 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
 
     assert result["strata"] == {"solidity 0.8": 1, "solidity 0.8 via-ir": 1}
     assert result["complete"] is False
+    assert result["stats"] == {
+        "candidates": 7,
+        "duplicate_codehash": 1,
+        "duplicate_interface": 1,
+        "duplicate_skeleton": 1,
+        "ingested": 2,
+        "no_code": 1,
+        "no_ground_truth": 1,
+        "without_skeleton": 0,
+    }
     published = json.dumps(result) + "".join(lines)
     assert lines and "0x" not in published and "Fresh" not in published
     conn = sqlite3.connect(holdout)
@@ -449,7 +432,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
     assert is_blind(conn)
     conn.close()
     assert names == {"Fresh", "FreshIr"}
-    assert "secret source" not in sources
+    assert '"files": {}' in sources
 
     check = sampling.check_split(holdout, [dev], GOLDEN, chain.rpc())
     assert check["disjoint"] is True and check["without_skeleton"] == 0
@@ -457,45 +440,82 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
     assert sampling.check_split(dev, [dev], GOLDEN, None)["disjoint"] is False
 
 
-def test_sampler_keeps_accepted_contracts_when_interrupted(tmp_path, monkeypatch):
-    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
+def test_sampler_stops_at_quota_and_resumes(tmp_path, ingest_engine):
     db = tmp_path / "dev.db"
-    chain = FakeChain({"0x" + "04" * 20: contract("600160020303", name="Fresh")})
-    real_fetch, calls = sampling.fetch_codes, []
-
-    def fail_on_second_page(*args):
-        calls.append(1)
-        if len(calls) > 1:
-            raise RpcError("eth_getCode", "gone")
-        return real_fetch(*args)
-
-    monkeypatch.setattr(sampling, "fetch_codes", fail_on_second_page)
-    with pytest.raises(RpcError):
-        sample(db, chain, [], {"solidity 0.8": 5}, split="dev")
-    assert sampling.stratum_counts(db) == {"solidity 0.8": 1}
+    opcodes = ("01", "02", "03", "04", "16", "17")
+    chain = FakeChain(
+        {
+            f"0x{n:040x}": contract(f"60016002{op}", name=f"C{n}")
+            for n, op in enumerate(opcodes, start=1)
+        }
+    )
+    assert sample(db, chain, [], {"solidity 0.8": 2}, split="dev")["strata"] == {"solidity 0.8": 2}
+    result = sample(db, chain, [], {"solidity 0.8": 5}, split="dev")
+    assert result["complete"] is True and result["strata"] == {"solidity 0.8": 5}
+    assert result["stats"]["ingested"] == 3
 
 
-@pytest.mark.parametrize(
-    ("status", "attempts"), [(429, sampling._SOURCIFY_ATTEMPTS), (503, 6), (400, 0)]
-)
-def test_sampler_skips_pages_sourcify_refuses(tmp_path, monkeypatch, status, attempts):
-    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
-    real_list = sampling.list_verified_contracts
+def test_sampler_compares_candidates_within_a_batch(tmp_path, ingest_engine):
+    chain = FakeChain(
+        {
+            "0x" + "01" * 20: contract("6001600201", name="A"),
+            "0x" + "02" * 20: contract("6003600401", name="B"),  # opcode clone of A
+            "0x" + "03" * 20: contract("6001600202", name="Same"),
+            "0x" + "04" * 20: contract("6001600203", name="Same"),  # same name and ABI
+        }
+    )
+    result = sample(tmp_path / "dev.db", chain, [], {"solidity 0.8": 4}, split="dev")
+    assert result["strata"] == {"solidity 0.8": 2}
+    assert result["stats"]["duplicate_skeleton"] == 1
+    assert result["stats"]["duplicate_interface"] == 1
 
-    def refuse_pages(http, chain_id, **kwargs):
-        if kwargs.get("sort") == "desc":
-            return real_list(http, chain_id, **kwargs)
-        request = httpx.Request("GET", "http://sourcify.invalid")
-        raise httpx.HTTPStatusError(
-            str(status), request=request, response=httpx.Response(status, request=request)
-        )
 
-    monkeypatch.setattr(sampling, "list_verified_contracts", refuse_pages)
-    result = sample(tmp_path / "dev.db", FakeChain({"0x" + "04" * 20: {}}), [], {"x": 1}, "dev")
-    assert result["complete"] is False
-    assert result["stats"]["pages_failed"] == 2
-    # Two pages plus the prefetched third.
-    assert result["stats"].get("sourcify_retries", 0) == 3 * attempts
+def test_export_queries_against_local_parquet(tmp_path):
+    """Runs with `uv run --with duckdb pytest`; DuckDB is not a locked dependency."""
+    duckdb = pytest.importorskip("duckdb")
+    db = duckdb.connect()
+
+    def write(table: str, name: str, query: str) -> None:
+        (tmp_path / table).mkdir(exist_ok=True)
+        db.execute(f"COPY ({query}) TO '{tmp_path / table / f'{table}_{name}.parquet'}'")
+
+    write(
+        "contract_deployments",
+        "0_10",
+        """SELECT * FROM (VALUES
+            ('d1', 1, from_hex('AA'), 5), ('d2', 1, from_hex('BB'), 6),
+            ('d3', 10, from_hex('CC'), 7), ('d4', 1, from_hex('DD'), NULL)
+        ) t(id, chain_id, address, block_number)""",
+    )
+    write(
+        "verified_contracts",
+        "0_10",
+        """SELECT * FROM (VALUES
+            ('d1', 'c1', true, false), ('d2', 'c1', true, true),
+            ('d3', 'c2', true, true), ('d4', 'c3', false, false)
+        ) t(deployment_id, compilation_id, runtime_match, runtime_metadata_match)""",
+    )
+    write(
+        "compiled_contracts",
+        "0_10",
+        """SELECT id, 'solc' AS compiler, '0.8.20+commit.x' AS version, name,
+                  settings AS compiler_settings, artifacts AS compilation_artifacts,
+                  TIMESTAMP_NS '2026-01-01 00:00:00.123456789' AS created_at
+           FROM (VALUES
+            ('c1', 'One', '{"viaIR": true}', '{"abi": [{"type": "fallback"}]}'),
+            ('c2', 'L2', '{}', '{"abi": []}'), ('c3', 'NoMatch', '{}', '{"abi": []}')
+        ) t(id, name, settings, artifacts)""",
+    )
+
+    export = sampling.SourcifyExport(str(tmp_path))
+    [candidate] = export.candidates(random.Random(1))
+    # One row per compilation, taken consistently from a single deployment.
+    assert (candidate.compilation_id, candidate.address) == ("c1", "0xaa")
+    assert (candidate.block_number, candidate.exact_match) == (5, False)
+    assert candidate.stratum == "solidity 0.8 via-ir"
+    details = export.details([candidate])
+    assert details == {"c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True})}
+    assert export.details([]) == {}
 
 
 def test_check_split_cli_exit_code(tmp_path, capsys):
