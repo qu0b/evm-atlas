@@ -165,6 +165,9 @@ fn log2(word: &Word) -> Option<u16> {
 struct Evidence {
     /// The code rejects a value that is not of this type.
     checked: Option<Cleanup>,
+    /// It does so by shifting the bits out that the type has, as only the decoder of Vyper does. In code
+    /// from solc, the source looks at a part of a packed word.
+    is_shift_check: bool,
     /// The code clears the bits that this type does not have.
     cleaned: Option<Cleanup>,
     /// Cleaned in different ways, or in a way that several types share.
@@ -209,6 +212,7 @@ impl Evidence {
             out.clean(cleanup);
         }
         out.checked = self.checked.or(other.checked);
+        out.is_shift_check |= self.checked.is_none() && other.is_shift_check;
         out.below = self.below.or(other.below);
         out.ambiguous |= other.ambiguous;
         out.is_member |= other.is_member;
@@ -217,6 +221,11 @@ impl Evidence {
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
         out
+    }
+
+    fn check_shift(&mut self, cleanup: Cleanup) {
+        self.is_shift_check |= self.checked.is_none();
+        self.checked.get_or_insert(cleanup);
     }
 
     fn unit(&self) -> Option<u32> {
@@ -236,7 +245,8 @@ impl Evidence {
     fn type_name(self, compiler: Compiler) -> String {
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
-        let checked = self.checked.or(below.filter(|_| compiler.compares));
+        let by_decoder = !(compiler.is_solc && self.is_shift_check);
+        let checked = (self.checked.filter(|_| by_decoder)).or(below.filter(|_| compiler.compares));
         let cleanup = match (checked, self.cleaned) {
             (Some(checked), _) if compiler.checks => Some(checked),
             // An offset to data that is never read.
@@ -606,15 +616,15 @@ impl Calldata {
             Value::High(word, bits) => {
                 let evidence = self.evidence(word);
                 if Cleanup::Uint(bits).is_type() {
-                    evidence.checked.get_or_insert(Cleanup::Uint(bits));
+                    evidence.check_shift(Cleanup::Uint(bits));
                 } else if evidence.is_inverted && Cleanup::Int(bits + 1).is_type() {
-                    evidence.checked.get_or_insert(Cleanup::Int(bits + 1));
+                    evidence.check_shift(Cleanup::Int(bits + 1));
                 }
                 Value::Unknown
             }
             Value::Low(word, bits) => {
                 let cleanup = Cleanup::Bytes(bits / 8);
-                self.evidence(word).checked.get_or_insert(cleanup);
+                self.evidence(word).check_shift(cleanup);
                 Value::Unknown
             }
             Value::Size(_) => ZERO,
@@ -716,7 +726,13 @@ impl Calldata {
                 };
                 let shifted = if op == 0x1c { b } else { a };
                 match (shifted, by) {
-                    (Value::Raw(word), Some(bits)) => return Value::High(word, bits),
+                    (Value::Raw(word), Some(bits)) => {
+                        // Every type has some of the bits that are left. All types that end within the
+                        // last byte are numbers of the full width.
+                        self.evidence(word).used |= bits < 8;
+                        self.evidence(word).ambiguous |= bits >= 8;
+                        return Value::High(word, bits);
+                    }
                     // Rounding with a division, before there was a mask for it.
                     (Value::Linear(word, 1, plus), Some(5)) if plus % 32 == 31 => {
                         self.set_unit(word, 1);
@@ -1295,7 +1311,11 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         .and_then(|m| m.compiler.as_deref());
     let is_solc = compiler.map_or(runner.sets_free_pointer, |name| name == "solc");
     // The source can check a value as well, and convert one that the decoder has checked.
-    let checked = count(|e| e.checked.is_some());
+    let checked = if is_solc {
+        count(|e| e.checked.is_some() && !e.is_shift_check)
+    } else {
+        count(|e| e.checked.is_some())
+    };
     let cleaned = count(|e| e.checked.is_none() && e.cleaned.is_some());
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);

@@ -251,6 +251,38 @@ fn a_signed_check_looks_at_negative_values_too() {
     assert_eq!(types(&high_bit_check(false)), "uint256");
 }
 
+/// `if (value >> bits != 0) revert; storage[0] = value`, from byte `start` of the program.
+fn shift_check(start: u8, bits: u8) -> Vec<u8> {
+    let mut body = first_parameter();
+    let end = start + 16 + body.len() as u8 + 10;
+    body.extend([DUP1, PUSH1, bits, SHR, ISZERO, PUSH1, end, JUMPI]);
+    body.extend([PUSH0, REVERT, JUMPDEST]);
+    body.extend(KEEP);
+    body
+}
+
+#[test]
+fn a_part_of_a_packed_word_is_not_its_type() {
+    // Vyper checks an `address` this way. solc compares it with its masked self, so there this is
+    // `require(value >> 160 == 0)` about a `uint256` or `bytes32`.
+    assert_eq!(types(&dispatch(0, &shift_check(0, 160))), "address");
+    assert_eq!(types(&solc(&shift_check(5, 160))), "uint256");
+}
+
+#[test]
+fn a_shift_shows_that_more_bits_are_used_than_a_mask_keeps() {
+    let load = first_parameter();
+    let mask = [PUSH1, 0xff, AND];
+    let cut = [&load[..], &mask, &KEEP].concat();
+    assert_eq!(types(&solc(&cut)), "uint8");
+    // `n & 0xff` and `n / 2`, as in exponentiation by squaring.
+    let halved = [&load[..], &[DUP1], &mask, &KEEP, &[PUSH1, 1, SHR], &KEEP].concat();
+    assert_eq!(types(&solc(&halved)), "uint256");
+    // The upper bits alone can be a `bytes16`, and the lowest ones a `uint8`. It is one or neither.
+    let split = [&load[..], &[DUP1], &mask, &KEEP, &[PUSH1, 0x80, SHR], &KEEP].concat();
+    assert_eq!(types(&solc(&split)), "?");
+}
+
 #[test]
 fn a_store_only_overwrites_the_bytes_that_it_covers() {
     // Vyper before 0.3.4: mstore(28, calldataload(0)), mstore(second, 1), if (mload(0) == SELECTOR) stop.
