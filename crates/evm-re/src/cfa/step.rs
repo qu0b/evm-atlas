@@ -1,13 +1,14 @@
 use super::bounds::{BlockTest, Comparison};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, Layout, OrderEvidence, ResolvedLogTopic, StorageAccess,
-    is_likely_bitmask,
+    AbsState, AbsVal, HashOrder, HashedRange, Layout, OrderEvidence, ResolvedLogTopic,
+    StorageAccess, is_likely_bitmask,
 };
+use super::hash_end::hash_ends;
 use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -26,6 +27,7 @@ pub(super) struct Program<'a> {
     insns: &'a [Instruction],
     code: OnceCell<Vec<u8>>,
     namespaces: OnceCell<BTreeSet<Word>>,
+    hash_ends: OnceCell<BTreeMap<usize, i64>>,
     /// By the index of the first instruction of a block.
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
@@ -37,6 +39,7 @@ impl<'a> Program<'a> {
             insns,
             code: OnceCell::new(),
             namespaces: OnceCell::new(),
+            hash_ends: OnceCell::new(),
             tests: RefCell::new(HashMap::new()),
             hash_order,
         }
@@ -74,6 +77,12 @@ impl<'a> Program<'a> {
         let mut base = *slot;
         base[31] = 0;
         namespaces.contains(&base)
+    }
+
+    /// Bytes from the start of the word stored last to the end of the range hashed at `pc`.
+    fn hash_end(&self, pc: usize) -> Option<i64> {
+        let ends = self.hash_ends.get_or_init(|| hash_ends(self.insns));
+        ends.get(&pc).copied()
     }
 
     /// The word a `CODECOPY` of one word loads. solc stores long constants it needs repeatedly behind
@@ -181,9 +190,18 @@ pub(super) fn step_insn(
             let off = values.get(state.pop());
             let len = values.get(state.pop());
             let is_namespaced = |slot: &Word| program.is_namespaced(slot);
-            let region = state.hash_region(off, len, program.hash_order, values, is_namespaced);
-            let region = region.map_or(AbsVal::Top, AbsVal::Region);
-            state.stack.push(values.id(region));
+            let hashed = HashedRange {
+                offset: off,
+                len,
+                behind_last_store: &|| program.hash_end(insn.pc),
+            };
+            let constant = state.hash_of_string(&hashed, values);
+            let address = constant.or_else(|| {
+                let order = program.hash_order;
+                let region = state.hash_region(&hashed, order, values, is_namespaced);
+                region.map(AbsVal::Region)
+            });
+            state.stack.push(values.id(address.unwrap_or(AbsVal::Top)));
         }
         0x54 | 0x55 => {
             let slot = values.get(state.pop());

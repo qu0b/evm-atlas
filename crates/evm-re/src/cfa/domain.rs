@@ -1,5 +1,5 @@
 use super::values::{ValueId, Values};
-use super::word::{Word, fold_binary};
+use super::word::{Word, fold_binary, keccak};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -16,6 +16,8 @@ pub(super) const MAX_MEM_RETS: usize = 4;
 /// this, and every selector may explore thousands of states on hostile bytecode.
 const MAX_CONST_MEM_ENTRIES: usize = 128;
 const MAX_CONST_MEM_OFFSET: u16 = 0x4000;
+/// Bytes of the longest string whose hash is computed.
+const MAX_CONST_STRING: u64 = 0x80;
 
 /// Abstract value tracked on the operand stack and constant-offset static memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +80,14 @@ pub(super) enum Layout {
     /// Array in place at a slot that is a hash itself, as in an ERC-7201 struct: `slot + index`. `Range`
     /// does the same for slots that a compiler numbered.
     InPlace,
+}
+
+/// The operands of a `KECCAK256`.
+pub(super) struct HashedRange<'a> {
+    pub(super) offset: AbsVal,
+    pub(super) len: AbsVal,
+    /// Bytes from the start of the word stored last to the end of the range, if known.
+    pub(super) behind_last_store: &'a dyn Fn() -> Option<i64>,
 }
 
 /// In which order a compiler hashes the slot of a mapping and the key of an element.
@@ -531,16 +541,53 @@ impl AbsState {
         self.mem_returns.replace(start, end, pc, limit);
     }
 
-    /// `KECCAK256(offset, len)` as a storage address. An inner region wins over a constant because
+    /// The hash of a constant string. Before 0.6.12, solc computes slots like `keccak256("..")`, which
+    /// proxies choose by hand, every time they are used.
+    ///
+    /// Whole words are left to `hash_region`, because they are slots and keys.
+    pub(super) fn hash_of_string(
+        &self,
+        hashed: &HashedRange<'_>,
+        values: &Values,
+    ) -> Option<AbsVal> {
+        let len = hashed.len.as_u64();
+        let len = len.filter(|len| len % 0x20 != 0 && *len <= MAX_CONST_STRING)?;
+        let word_at = |by: u64| {
+            let offset = hashed.offset.as_u64()?.checked_add(by)?;
+            self.const_mem.get(offset)
+        };
+        // At an unknown offset, a range starts with the last word if it is as long as what follows its
+        // start.
+        let last_word = || {
+            let end = self.last_store.and_then(|_| (hashed.behind_last_store)())?;
+            let is_start = len < 0x20 && end.cast_unsigned() == len;
+            self.last_store.filter(|_| is_start)
+        };
+        let mut bytes = [0; MAX_CONST_STRING as usize];
+        let mut is_deploy_const = false;
+        for (chunk, by) in bytes.chunks_mut(0x20).zip((0..len).step_by(0x20)) {
+            let value = values.get(word_at(by).or_else(last_word)?);
+            is_deploy_const |= matches!(value, AbsVal::DeployConst(_));
+            chunk.copy_from_slice(&value.as_word32()?);
+        }
+        let hash = keccak(&[bytes.get(..usize::try_from(len).ok()?)?]);
+        Some(if is_deploy_const {
+            AbsVal::DeployConst(hash)
+        } else {
+            AbsVal::Const(hash)
+        })
+    }
+
+    /// A hash as a storage address. An inner region wins over a constant because
     /// a nested access hashes the outer address where the declared slot would be.
     pub(super) fn hash_region(
         &self,
-        offset: AbsVal,
-        len: AbsVal,
+        hashed: &HashedRange<'_>,
         order: HashOrder,
         values: &Values,
         is_namespaced: impl Fn(&Word) -> bool,
     ) -> Option<Region> {
+        let HashedRange { offset, len, .. } = *hashed;
         let at = |by: u64| {
             let word = self.const_mem.get(offset.as_u64()?.checked_add(by)?)?;
             Some(values.get(word))
@@ -595,12 +642,21 @@ impl AbsState {
             // Vyper hashes a string on its own, and then the slot with that hash.
             _ if order == HashOrder::SlotFirst => None,
             // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
-            // it. A zero may also be what terminates a copied string that is hashed on its own.
-            length => nested(last_store).or_else(|| {
-                let slot = last_store.map(AbsVal::element_base).filter(is_slot);
-                root(slot, Layout::KeyThenSlot, false)
-                    .filter(|r| length.is_some() || r.root != [0; 32])
-            }),
+            // it. Solady stores the slot of a set first, and a shorter seed behind it.
+            length => {
+                let end = last_store.and_then(|_| (hashed.behind_last_store)());
+                // A slot is hashed as a whole. Constant strings are not, nor is the zero that
+                // terminates a copied string.
+                if end.is_some_and(|end| end < 0x20) {
+                    return None;
+                }
+                let may_be_zero = length.is_some() || end == Some(0x20);
+                nested(last_store).or_else(|| {
+                    let slot = last_store.map(AbsVal::element_base).filter(is_slot);
+                    root(slot, Layout::KeyThenSlot, false)
+                        .filter(|r| may_be_zero || r.root != [0; 32])
+                })
+            }
         }
     }
 

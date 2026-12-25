@@ -30,12 +30,50 @@ pub(super) struct Comparison {
 
 /// Values of one block, named by the instruction that produced them. Items that were on the stack
 /// before get the names behind those.
-struct Names {
+pub(super) struct Names {
     stack: Vec<usize>,
     next_entry: usize,
 }
 
 impl Names {
+    /// For a block of `len` instructions.
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            stack: Vec::new(),
+            next_entry: len,
+        }
+    }
+
+    /// Move the names like `insn` moves the values, and call its result `name`. Returns the names of its
+    /// first two operands, or `usize::MAX` where it has none. Copying and swapping have none.
+    pub(super) fn apply(&mut self, name: usize, insn: &Instruction) -> [usize; 2] {
+        let mut operands = [usize::MAX; 2];
+        match insn.opcode.byte {
+            op @ 0x80..=0x8f => {
+                let copy = self.at(usize::from(op - 0x80));
+                self.stack.push(copy);
+            }
+            op @ 0x90..=0x9f => {
+                let depth = usize::from(op - 0x8f);
+                self.at(depth);
+                let top = self.stack.len() - 1;
+                self.stack.swap(top, top - depth);
+            }
+            _ => {
+                for i in 0..usize::from(insn.opcode.inputs) {
+                    let operand = self.pop();
+                    if let Some(slot) = operands.get_mut(i) {
+                        *slot = operand;
+                    }
+                }
+                if insn.opcode.outputs > 0 {
+                    self.stack.push(name);
+                }
+            }
+        }
+        operands
+    }
+
     /// Name of the item at `depth`, after making sure the stack is known that deep.
     fn at(&mut self, depth: usize) -> usize {
         while self.stack.len() <= depth {
@@ -82,41 +120,14 @@ struct Compared {
 
 impl BlockTest {
     pub(super) fn new(block: &[Instruction]) -> Self {
-        let mut names = Names {
-            stack: Vec::new(),
-            next_entry: block.len(),
-        };
-        let mut operands = vec![[usize::MAX; 2]; block.len()];
-        let mut condition = usize::MAX;
+        let mut names = Names::new(block.len());
+        let mut operands = Vec::with_capacity(block.len());
         for (name, insn) in block.iter().enumerate() {
-            match insn.opcode.byte {
-                op @ 0x80..=0x8f => {
-                    let copy = names.at(usize::from(op - 0x80));
-                    names.stack.push(copy);
-                }
-                op @ 0x90..=0x9f => {
-                    let depth = usize::from(op - 0x8f);
-                    names.at(depth);
-                    let top = names.stack.len() - 1;
-                    names.stack.swap(top, top - depth);
-                }
-                JUMPI => {
-                    names.pop();
-                    condition = names.pop();
-                }
-                _ => {
-                    for i in 0..usize::from(insn.opcode.inputs) {
-                        let operand = names.pop();
-                        if let Some(slot) = operands[name].get_mut(i) {
-                            *slot = operand;
-                        }
-                    }
-                    if insn.opcode.outputs > 0 {
-                        names.stack.push(name);
-                    }
-                }
-            }
+            operands.push(names.apply(name, insn));
         }
+        let last = block.last().zip(operands.last());
+        let jump = last.filter(|(insn, _)| insn.opcode.byte == JUMPI);
+        let mut condition = jump.map_or(usize::MAX, |(_, [_, condition])| *condition);
 
         let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
         let copies = |of: usize| {

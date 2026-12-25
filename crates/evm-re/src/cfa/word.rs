@@ -1,6 +1,7 @@
 //! 256-bit constant folding with exact EVM semantics (RFC section 3.2).
 
 use std::collections::BTreeSet;
+use tiny_keccak::{Hasher, Keccak};
 
 pub(crate) type Word = [u8; 32];
 
@@ -90,6 +91,14 @@ fn shift_amount(n: Halves) -> u32 {
     if n < (0, 256) { n.1 as u32 } else { 256 }
 }
 
+pub(crate) fn keccak(parts: &[&[u8]]) -> Word {
+    let mut keccak = Keccak::v256();
+    parts.iter().for_each(|part| keccak.update(part));
+    let mut out = [0; 32];
+    keccak.finalize(&mut out);
+    out
+}
+
 /// Fold a one-operand opcode, or `None` when it is not modeled.
 pub(crate) fn fold_unary(op: u8, a: &Word) -> Option<Word> {
     let a = split(a);
@@ -138,14 +147,33 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
 /// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`,
 /// so genuine namespace bases are full 256-bit, high-entropy words whose low byte is
 /// cleared. Requiring those properties keeps ordinary 32-byte constants (padded
-/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list.
+/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list. So does leaving out
+/// short strings, which are padded with zeros: 31 bytes of a hash are not all printable.
 pub(crate) fn is_namespace(word: &Word) -> bool {
-    word[0] != 0 && word[31] == 0 && word.iter().collect::<BTreeSet<_>>().len() >= 8
+    let text_len = word.iter().take_while(|b| matches!(b, 0x20..=0x7e)).count();
+    let is_text = text_len > 0 && word[text_len..].iter().all(|&b| b == 0);
+    let bytes: BTreeSet<_> = word.iter().collect();
+    word[0] != 0 && word[31] == 0 && bytes.len() >= 8 && !is_text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_padded_string_is_no_namespace() {
+        let mut word = [0; 32];
+        word[..31].copy_from_slice(b"evm-atlas.vault.fee.collector.1");
+        assert!(!is_namespace(&word));
+        word[19..].fill(0);
+        assert!(!is_namespace(&word));
+        // One byte that is not printable, or one behind a zero, and it is no string.
+        for (at, byte) in [(7, 0x80), (7, 0), (25, 0x41)] {
+            let mut word = word;
+            word[at] = byte;
+            assert!(is_namespace(&word), "{at}");
+        }
+    }
 
     const ZERO: Word = [0; 32];
     const MAX: Word = [0xff; 32];
