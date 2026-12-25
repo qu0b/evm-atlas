@@ -162,6 +162,10 @@ def test_variable_types():
     ]
 
 
+def length(slots):
+    return 1 + sum((count - 1) * size for count, size in slots.arrays)
+
+
 def translated(locks, version=(0, 3, 10), settings=None, nested=True):
     first = 4
     slots = dict(zip((v.name for v in VARIABLES), (4, 5, 8, 9, 12, 15), strict=True))
@@ -170,7 +174,8 @@ def translated(locks, version=(0, 3, 10), settings=None, nested=True):
     printed |= {f"nonreentrant.{n}": {"slot": slot} for n, slot in enumerate(locks)}
     printed = {"storage_layout": printed, "code_layout": {}} if nested else printed
     variables = declared_variables(storage_layout(VARIABLES, printed, version, settings or {}))
-    return {(v.kind, v.slots.start, v.slots.stop) for v in variables}
+    # Without the members of array elements, each variable covers one run of slots.
+    return {(v.kind, v.slots.start, v.slots.start + length(v.slots)) for v in variables}
 
 
 def test_storage_layout():

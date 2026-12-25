@@ -10,6 +10,7 @@ from evm_atlas import cli
 from evm_atlas.eval_loop import evaluate_store
 from evm_atlas.split import mark_split
 from evm_atlas.storage_truth import (
+    Slots,
     Variable,
     declared_variables,
     score_storage,
@@ -36,6 +37,7 @@ TYPES = {
         ],
     },
     "struct[2]": {"encoding": "inplace", "numberOfBytes": "192", "base": "struct"},
+    "struct[2][2]": {"encoding": "inplace", "numberOfBytes": "384", "base": "struct[2]"},
 }
 
 
@@ -49,12 +51,12 @@ def analysis(values=(), mappings=()):
     return {"symbolic": {"storage_slots": slots}}
 
 
-def value(start, stop=None, root=None):
-    return Variable("values", range(start, stop or start + 1), start if root is None else root)
+def value(start, *arrays, root=None):
+    return Variable("values", Slots(start, arrays), start if root is None else root)
 
 
-def mapping(start, stop=None, root=None):
-    return Variable("mappings", range(start, stop or start + 1), start if root is None else root)
+def mapping(start, *arrays, root=None):
+    return Variable("mappings", Slots(start, arrays), start if root is None else root)
 
 
 @pytest.mark.parametrize(
@@ -63,11 +65,14 @@ def mapping(start, stop=None, root=None):
         ([("bool", 0), ("bool", 0)], {value(0)}),  # packed into one slot
         ([("string", 1), ("uint[]", 2)], {value(1), value(2)}),
         ([("map", 3)], {mapping(3)}),
-        ([("gap", 4)], {value(4, 54)}),
-        ([("bool[40]", 4)], {value(4, 6)}),  # packed elements
-        ([("map[3]", 5)], {mapping(5, 8)}),
+        ([("gap", 4)], {value(4, (50, 1))}),
+        ([("bool[40]", 4)], {value(4, (2, 1))}),  # packed elements
+        ([("map[3]", 5)], {mapping(5, (3, 1))}),
         ([("struct", 5)], {value(5), mapping(6, root=5), value(7, root=5)}),
-        ([("struct[2]", 5)], {value(5, 11), mapping(6, 11, 5), value(7, 11, 5)}),
+        (
+            [("struct[2]", 5)],
+            {value(5, (2, 3)), mapping(6, (2, 3), root=5), value(7, (2, 3), root=5)},
+        ),
         ([], set()),
     ],
 )
@@ -101,6 +106,23 @@ def test_array_elements_count_as_one_variable():
     score([("gap", 4)], analysis(values=[4, 53]), correct_values=2, found_values=1, gt_values=1)
     # The slot after the array is not part of it.
     score([("gap", 4)], analysis(values=[54]), pred_values=1, correct_values=0, found_values=0)
+
+
+def test_members_of_array_elements_keep_their_own_slots():
+    # Two elements of three slots each: 5 and 8, 6 and 9 (the mapping), 7 and 10.
+    arrays = [("struct[2]", 5)]
+    score(arrays, analysis([5, 10], [9]), found_values=2, found_mappings=1, correct_values=2)
+    score(arrays, analysis([8]), correct_values=1, found_values=1, gt_values=2)
+    result = score(arrays, analysis([4, 6, 9, 11], [8, 10, 12]), correct_values=0, found_mappings=0)
+    assert result["extra_values"] == ["0x4", "0x6", "0x9", "0xb"]
+    assert result["extra_mappings"] == ["0x8", "0xa", "0xc"]
+
+
+def test_nested_arrays():
+    (_, mapped, _) = sorted(
+        declared_variables(layout(("struct[2][2]", 5))) or (), key=lambda v: v.slots.start
+    )
+    assert [slot for slot in range(30) if slot in mapped.slots] == [6, 9, 12, 15]
 
 
 def test_undeclared_hashed_slots_are_not_judged():
