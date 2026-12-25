@@ -2,7 +2,7 @@
 
 - Tried: treating declared variables whose slot number occurs in the code, but which the analysis does
   not report, as the storage recall that is left to gain.
-- Scope: 302 verified contracts that no engine change had been measured on, solc and Vyper. 29 of them
+- Scope: 302 verified contracts that no engine change had been measured on, solc and Vyper. 32 of them
   had 58 such variables. Each was checked against the verified source and the bytecode.
 - Yield: 0 engine errors.
   - 32 are never used after their declaration: 15 `__gap` arrays, and leftovers of copied token
