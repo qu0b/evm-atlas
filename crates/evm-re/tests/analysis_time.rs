@@ -1,0 +1,184 @@
+//! One analysis may only take a bounded amount of time, whatever the code contains.
+//!
+//! A limit on abstract states or instructions bounds the time only if each of them costs about the same.
+//! Every program here makes one step expensive, or repeats work that a limit does not count, and fills
+//! a contract of maximum size with it. A random search does not find such programs, because nothing gets
+//! slower until most of the pieces are in place. They were found by reading loops inside loops.
+
+use evm_re::analyze_bytecode;
+use std::time::{Duration, Instant};
+
+/// Largest code of a deployed contract (EIP-170).
+const MAX_CODE_LEN: usize = 24_576;
+
+const STOP: u8 = 0x00;
+const EXP: u8 = 0x0a;
+const EQ: u8 = 0x14;
+const ISZERO: u8 = 0x15;
+const NOT: u8 = 0x19;
+const CALLDATALOAD: u8 = 0x35;
+const POP: u8 = 0x50;
+const MSTORE: u8 = 0x52;
+const JUMP: u8 = 0x56;
+const JUMPI: u8 = 0x57;
+const JUMPDEST: u8 = 0x5b;
+const PUSH0: u8 = 0x5f;
+const PUSH1: u8 = 0x60;
+const PUSH4: u8 = 0x63;
+const PUSH32: u8 = 0x7f;
+const DUP1: u8 = 0x80;
+
+/// CPU time of this thread, which other processes do not change. Elsewhere than on Linux, wall time.
+fn cpu_time(start: Instant) -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let nanos = stat.split(' ').next().and_then(|n| n.parse().ok());
+    nanos.map_or_else(|| start.elapsed(), Duration::from_nanos)
+}
+
+/// `limit` is in seconds, for a build without optimizations. Those take about ten times as long as
+/// release builds.
+fn assert_fast(name: &str, code: &[u8], limit: u64) {
+    assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
+    let start = Instant::now();
+    let before = cpu_time(start);
+    drop(analyze_bytecode(code));
+    let taken = cpu_time(start).saturating_sub(before);
+    println!("{name}, {} bytes: {taken:?}", code.len());
+    assert!(
+        taken <= Duration::from_secs(limit),
+        "{name} took {taken:?}, the limit is {limit} s"
+    );
+}
+
+fn push2(value: usize) -> [u8; 3] {
+    let [high, low] = u16::try_from(value).expect("fits PUSH2").to_be_bytes();
+    [0x61, high, low]
+}
+
+/// `piece`, as often as it fits into `len` bytes.
+fn repeat_to(len: usize, piece: &[u8]) -> Vec<u8> {
+    piece.repeat(len / piece.len())
+}
+
+/// The dispatcher of a contract with `functions` functions that all start right behind it.
+fn dispatcher(functions: u32) -> Vec<u8> {
+    const COMPARISON_LEN: usize = 11;
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, 0x1c]; // SHR
+    let body = code.len() + functions as usize * COMPARISON_LEN + 1;
+    for i in 0..functions {
+        let [a, b, c, d] = (0x1020_3040 + i * 0x0101).to_be_bytes();
+        code.extend([DUP1, PUSH4, a, b, c, d, EQ]);
+        code.extend(push2(body));
+        code.push(JUMPI);
+    }
+    code.push(STOP);
+    assert_eq!(code.len(), body);
+    code
+}
+
+/// A long block that every function runs. It leaves thousands of copies of a value on the stack, and
+/// negates it thousands of times before it branches on it. What a branch says about each of those
+/// values must not take a search through all of the stack, once per function.
+#[test]
+fn functions_that_branch_on_a_value_negated_many_times() {
+    let mut code = dispatcher(300);
+    let body = code.len();
+    let third = (MAX_CODE_LEN - body - 10) / 3;
+    code.extend([JUMPDEST, CALLDATALOAD]);
+    code.extend(vec![DUP1; third]);
+    code.extend(vec![ISZERO; 2 * third]);
+    code.extend(push2(body));
+    code.extend([JUMPI, STOP]);
+    assert_fast("negations", &code, 10);
+}
+
+/// `x ** x` on constants, in a loop that enters its blocks with one more return address on the stack
+/// on every turn. An exponent has up to 256 bits, so one instruction can take hundreds of
+/// multiplications.
+#[test]
+fn powers_with_large_exponents() {
+    // The largest word, raised to its own power again and again.
+    let powers = [&[JUMPDEST, PUSH0, NOT][..], &[DUP1, EXP].repeat(28), &[POP]].concat();
+    // On its own, and as the body of many functions.
+    for (mut code, limit) in [(Vec::new(), 5), (dispatcher(300), 25)] {
+        let body = code.len();
+        code.push(JUMPDEST);
+        code.extend(repeat_to(MAX_CODE_LEN - body - 10, &powers));
+        code.extend(push2(body));
+        code.extend([DUP1, JUMP]);
+        assert_fast("powers", &code, limit);
+    }
+}
+
+/// Behind a jump to an unknown target, every block may be entered on its own. What the whole contract
+/// has in common, such as its `JUMPDEST`s, must not be collected again for each.
+#[test]
+fn many_blocks_behind_an_unknown_jump() {
+    let unknown_jump = [PUSH0, CALLDATALOAD, JUMP];
+    let halting = repeat_to(MAX_CODE_LEN - 3, &[JUMPDEST, STOP]);
+    assert_fast("halting blocks", &[&unknown_jump[..], &halting].concat(), 2);
+
+    // The first blocks are a loop with a new context on every turn.
+    let mut code = unknown_jump.to_vec();
+    code.extend([JUMPDEST; 60]);
+    code.extend(push2(3));
+    code.extend([DUP1, JUMP]);
+    code.resize(MAX_CODE_LEN, JUMPDEST);
+    assert_fast("blocks behind a loop", &code, 3);
+}
+
+/// Several ways into one long run of blocks, each with its own `value` in 110 stack items and `words`
+/// words of memory. Every block has to look at all of them.
+fn diverging_states(
+    ways: usize,
+    words: usize,
+    value: impl Fn(u8) -> Vec<u8>,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut code = Vec::new();
+    for way in 0..ways {
+        code.extend(value(way as u8));
+        code.extend([DUP1; 110]);
+        for word in 0..words {
+            code.push(DUP1);
+            code.extend(push2(0x200 + 32 * word));
+            code.push(MSTORE);
+        }
+        // if calldata[way]: go on to the run, else: the next way
+        code.extend([PUSH1, way as u8, CALLDATALOAD]);
+        code.extend(push2(MAX_CODE_LEN / 2));
+        code.push(JUMPI);
+    }
+    assert!(code.len() <= MAX_CODE_LEN / 2, "{} bytes", code.len());
+    code.resize(MAX_CODE_LEN - data.len() - 1, JUMPDEST);
+    code.push(STOP);
+    code.extend(data);
+    code
+}
+
+/// Different numbers in every word, so the states that meet in a block agree on nothing.
+#[test]
+fn states_with_many_different_values() {
+    for ways in [4, 12] {
+        let code = diverging_states(ways, 120, |way| vec![PUSH1, way + 1], &[]);
+        assert_fast("different values", &code, 10);
+    }
+}
+
+/// Every stack item could be one of the event topics in the code, and is none.
+#[test]
+fn stacks_of_long_words_next_to_many_topics() {
+    let topics = (0..250u16).flat_map(|i| {
+        let [high, low] = i.to_be_bytes();
+        let word = [0x80, high, low, 0x37].repeat(8);
+        [vec![PUSH32], word].concat()
+    });
+    let topics: Vec<u8> = topics.collect();
+    // A return address in memory keeps the ways apart, as in Vyper.
+    let prologue = |way| {
+        let address = push2(MAX_CODE_LEN / 2 + usize::from(way));
+        [&address[..], &[PUSH0, MSTORE, PUSH0, NOT]].concat()
+    };
+    let code = diverging_states(12, 0, prologue, &topics);
+    assert_fast("long words", &code, 10);
+}
