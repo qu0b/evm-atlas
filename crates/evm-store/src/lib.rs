@@ -90,6 +90,30 @@ CREATE TABLE IF NOT EXISTS decompilations (
 );
 "#;
 
+/// An address can get other code (`CREATE2` after `SELFDESTRUCT`, EIP-7702), and dumps arrive in
+/// any order. So a row from an older block than the stored one changes nothing, as in a rollup.
+/// `source`, and with a known block the implementation, describe the stored code, not the address.
+const LINK_ADDRESS_SQL: &str = r#"
+INSERT INTO addresses (address, chain_id, codehash, block_number, source, proxy_impl_addr)
+VALUES (?1, 1, ?2, ?3, ?4, ?5)
+ON CONFLICT(address) DO UPDATE SET
+    codehash = excluded.codehash,
+    block_number = COALESCE(excluded.block_number, addresses.block_number),
+    source = CASE
+        WHEN excluded.codehash <> addresses.codehash THEN excluded.source
+        ELSE addresses.source
+    END,
+    proxy_impl_addr = CASE
+        WHEN excluded.codehash <> addresses.codehash AND excluded.block_number IS NOT NULL
+        THEN excluded.proxy_impl_addr
+        ELSE COALESCE(excluded.proxy_impl_addr, addresses.proxy_impl_addr)
+    END,
+    updated_at = datetime('now')
+WHERE excluded.block_number IS NULL
+    OR addresses.block_number IS NULL
+    OR excluded.block_number >= addresses.block_number
+"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreStats {
     pub unique_bytecodes: u64,
@@ -252,29 +276,37 @@ impl AtlasStore {
         }
 
         if let Some(addr) = address {
-            let norm = normalize_address(addr);
+            let block = block_number
+                .map(i64::try_from)
+                .transpose()
+                .with_context(|| format!("block number of {addr:?} is out of range"))?;
             tx.execute(
-                r#"
-                INSERT INTO addresses (address, chain_id, codehash, block_number, source, proxy_impl_addr)
-                VALUES (?1, 1, ?2, ?3, ?4, ?5)
-                ON CONFLICT(address) DO UPDATE SET
-                    codehash = excluded.codehash,
-                    block_number = COALESCE(excluded.block_number, addresses.block_number),
-                    proxy_impl_addr = COALESCE(excluded.proxy_impl_addr, addresses.proxy_impl_addr),
-                    updated_at = datetime('now')
-                "#,
+                LINK_ADDRESS_SQL,
                 params![
-                    norm,
+                    checked_address(addr)?,
                     analysis.codehash,
-                    block_number.map(|b| b as i64),
+                    block,
                     source,
-                    proxy_impl_addr.map(normalize_address),
+                    proxy_impl_addr.map(checked_address).transpose()?,
                 ],
             )?;
         }
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// The codehash stored for an address, and the block it was seen at.
+    pub fn code_at(&self, address: &str) -> Result<Option<(String, Option<u64>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT codehash, block_number FROM addresses WHERE address = ?1",
+                [normalize_address(address)],
+                |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+            .map(|(codehash, block)| (codehash, block.and_then(|b| u64::try_from(b).ok()))))
     }
 
     pub fn get_by_address(&self, address: &str) -> Result<Option<StoredContract>> {
@@ -399,6 +431,12 @@ impl AtlasStore {
 
 pub fn normalize_address(addr: &str) -> String {
     normalize_hex_lower(addr)
+}
+
+/// An address as segments accept it, because one invalid row would stop every later export.
+fn checked_address(addr: &str) -> Result<String> {
+    segment::parse_address(addr)?;
+    Ok(normalize_address(addr))
 }
 
 pub fn normalize_hex_lower(s: &str) -> String {

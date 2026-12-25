@@ -75,6 +75,10 @@ pub(crate) fn parse_codehash(text: &str) -> Result<Codehash> {
     parse_hex("codehash", text)
 }
 
+pub(crate) fn parse_address(text: &str) -> Result<Address> {
+    parse_hex("address", text)
+}
+
 fn parse_json<T: DeserializeOwned>(name: &str, line: &[u8]) -> Result<T> {
     serde_json::from_slice(line).with_context(|| format!("invalid {name}"))
 }
@@ -85,7 +89,7 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
             let row: IndexedContractRef = parse_json("IndexedContractRef", line)?;
             Row::Indexed {
                 chain_id: row.chain_id,
-                address: parse_hex("address", &row.address)?,
+                address: parse_address(&row.address)?,
                 codehash: parse_codehash(&row.codehash)?,
                 block_number: row.block_number,
                 source: row.bytecode_ref.source_name(),
@@ -100,7 +104,7 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
             );
             Row::Sourcify {
                 chain_id: row.chain_id,
-                address: parse_hex("address", &row.address)?,
+                address: parse_address(&row.address)?,
                 codehash: parse_codehash(&row.codehash)?,
             }
         }

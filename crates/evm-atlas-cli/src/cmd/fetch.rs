@@ -207,6 +207,15 @@ impl Fetcher<'_> {
             "rpc",
             proxy_impl.as_deref(),
         )?;
+        if let Some((kept, Some(block))) = self.store.code_at(addr)?
+            && kept != analysis.codehash
+        {
+            eprintln!(
+                "{addr}: the catalog keeps the code of block {block}, which is newer; \
+                 use --codehash {} for the code fetched now",
+                analysis.codehash
+            );
+        }
 
         if self.json {
             println!("{}", serde_json::to_string_pretty(&analysis)?);

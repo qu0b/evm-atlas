@@ -802,6 +802,37 @@ fn fetch_multiple_addresses_dedupes_and_emits_json_stream() {
 }
 
 #[test]
+fn fetch_of_an_older_block_keeps_the_newer_code_and_says_so() {
+    let contract = pad_address("01de5");
+    let dir = TempDir::new("older-block");
+    let db = dir.db();
+    let hash = |code: &str| {
+        let bytes = evm_re::decode_hex_bytecode(code).expect("decode bytecode");
+        evm_re::keccak256_hex(&bytes)
+    };
+    let (new_code, old_code) = (STANDARD_CODE, "0x600100");
+
+    // The third fetch finds the newer code again, so there is nothing to say.
+    for (code, block, note) in [
+        (new_code, "200", false),
+        (old_code, "100", true),
+        (new_code, "150", false),
+    ] {
+        let mock = MockRpc::start(MockState::new().with_code(&contract, code));
+        let output = run_fetch(mock.url(), &db, &[&contract, "--block", block]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        assert_eq!(
+            stderr(&output).contains("keeps the code of block 200"),
+            note
+        );
+        assert_eq!(stderr(&output).contains(&hash(code)), note);
+        let row = persisted_address(&db, &contract).expect("persisted address row");
+        assert_eq!(row.codehash, hash(new_code));
+        assert_eq!(row.block_number, Some(200));
+    }
+}
+
+#[test]
 fn fetch_block_argument_numeric_hex_and_tags() {
     let contract = pad_address("b10c");
     let mock = MockRpc::start(MockState::new().with_code(&contract, STANDARD_CODE));
