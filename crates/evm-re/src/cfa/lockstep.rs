@@ -2,7 +2,7 @@
 //! each value the abstract state claims to know must be the concrete one.
 
 use super::bounds::{MAX_STORED_BOUND, assume};
-use super::domain::{AbsState, AbsVal};
+use super::domain::{AbsState, AbsVal, HashOrder};
 use super::step::{Exit, Program, step_insn};
 use crate::disasm::disassemble;
 use crate::selector::analyze_dispatch_and_events;
@@ -55,7 +55,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
         .filter(|insn| insn.opcode.byte == 0x5b)
         .map(|insn| insn.pc)
         .collect();
-    let program = Program::new(&insns, &jumpdests);
+    let program = Program::new(&insns, &jumpdests, HashOrder::default());
     let mut machine = Machine::new(code, input);
     let mut state = AbsState::new();
     let mut claims = 0;

@@ -1,5 +1,7 @@
 use super::bounds::Comparison;
-use super::domain::{AbsState, AbsVal, ResolvedLogTopic, StorageAccess, is_likely_bitmask};
+use super::domain::{
+    AbsState, AbsVal, HashOrder, OrderEvidence, ResolvedLogTopic, StorageAccess, is_likely_bitmask,
+};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::OnceCell;
@@ -13,6 +15,7 @@ pub(super) struct Facts {
     pub(super) storage: BTreeSet<StorageAccess>,
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
+    pub(super) hash_order: OrderEvidence,
 }
 
 /// The parts of a contract that instructions refer to by address.
@@ -20,10 +23,15 @@ pub(super) struct Program<'a> {
     jumpdests: &'a BTreeSet<usize>,
     code: Vec<u8>,
     namespaces: OnceCell<BTreeSet<Word>>,
+    hash_order: HashOrder,
 }
 
 impl<'a> Program<'a> {
-    pub(super) fn new(insns: &[Instruction], jumpdests: &'a BTreeSet<usize>) -> Self {
+    pub(super) fn new(
+        insns: &[Instruction],
+        jumpdests: &'a BTreeSet<usize>,
+        hash_order: HashOrder,
+    ) -> Self {
         let bytes = insns.iter().flat_map(|insn| {
             let opcode = std::iter::once(insn.opcode.byte);
             opcode.chain(insn.immediate.iter().copied())
@@ -37,6 +45,7 @@ impl<'a> Program<'a> {
             jumpdests,
             code,
             namespaces: OnceCell::new(),
+            hash_order,
         }
     }
 
@@ -178,7 +187,8 @@ pub(super) fn step_insn(
         0x20 => {
             let off = state.stack.pop().unwrap_or(AbsVal::Top);
             let len = state.stack.pop().unwrap_or(AbsVal::Top);
-            let region = state.hash_region(off, len, |slot| program.is_namespaced(slot));
+            let is_namespaced = |slot: &Word| program.is_namespaced(slot);
+            let region = state.hash_region(off, len, program.hash_order, is_namespaced);
             state.stack.push(region.map_or(AbsVal::Top, AbsVal::Region));
         }
         0x54 | 0x55 => {
@@ -190,6 +200,7 @@ pub(super) fn step_insn(
             }
             if let Some(facts) = facts {
                 facts.storage.extend(StorageAccess::new(slot, b == 0x55));
+                facts.hash_order.observe(slot);
             }
         }
         0xa1..=0xa4 => {

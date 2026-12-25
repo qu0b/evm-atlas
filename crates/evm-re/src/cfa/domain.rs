@@ -54,6 +54,9 @@ pub(super) struct Region {
     /// Slot the variable is declared at.
     pub(super) root: Word,
     pub(super) layout: Layout,
+    /// Whether the slot could not have been the key instead, because the other word was unknown or
+    /// too long for a slot.
+    pub(super) shows_order: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +67,45 @@ pub(super) enum Layout {
     KeyThenSlot,
     /// Vyper mapping: `keccak256(slot . key)`.
     SlotThenKey,
+}
+
+/// In which order a compiler hashes the slot of a mapping and the key of an element.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum HashOrder {
+    /// Solidity. Also what is assumed until the contract shows otherwise.
+    #[default]
+    KeyFirst,
+    /// Vyper.
+    SlotFirst,
+}
+
+/// The orders that the storage accesses of a contract show.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OrderEvidence {
+    key_first: bool,
+    slot_first: bool,
+    /// Some access has another address, or none that is known, in the other order.
+    ambiguous: bool,
+}
+
+impl OrderEvidence {
+    /// Only addresses count, because contracts hash a constant next to an unknown word for many other
+    /// reasons, such as `keccak256(abi.encode(1, x))`.
+    pub(super) fn observe(&mut self, address: AbsVal) {
+        match address {
+            AbsVal::Region(r) if r.layout == Layout::Array => {}
+            AbsVal::Region(r) if !r.shows_order => self.ambiguous = true,
+            AbsVal::Region(r) if r.layout == Layout::KeyThenSlot => self.key_first = true,
+            AbsVal::Region(_) => self.slot_first = true,
+            _ => {}
+        }
+    }
+
+    /// Whether to analyze the contract again as `SlotFirst`. One compiler produced all of it, so
+    /// anything but unanimity leaves the default.
+    pub(super) fn is_slot_first(self) -> bool {
+        self.ambiguous && self.slot_first && !self.key_first
+    }
 }
 
 /// A persistent storage access whose declared slot is known.
@@ -125,6 +167,13 @@ impl AbsVal {
         match (self.as_word32(), other.as_word32()) {
             (Some(a), Some(b)) if a == b => return AbsVal::DeployConst(a),
             _ => {}
+        }
+        if let (AbsVal::Region(a), AbsVal::Region(b)) = (self, other)
+            && (a.root, a.layout) == (b.root, b.layout)
+        {
+            // They differ in this only.
+            let shows_order = false;
+            return AbsVal::Region(Region { shows_order, ..a });
         }
         let is_varying = |v: Self| v == AbsVal::Varying || v.as_word32().is_some();
         if is_varying(self) || is_varying(other) {
@@ -344,12 +393,16 @@ impl AbsState {
         &self,
         offset: AbsVal,
         len: AbsVal,
+        order: HashOrder,
         is_namespaced: impl Fn(&Word) -> bool,
     ) -> Option<Region> {
         let at = |by: u64| self.const_mem.get(offset.as_u64()?.checked_add(by)?);
-        let root = |word: Option<AbsVal>, layout: Layout| {
-            let root = word?.as_word32()?;
-            Some(Region { root, layout })
+        let root = |word: Option<AbsVal>, layout: Layout, shows_order: bool| {
+            Some(Region {
+                root: word?.as_word32()?,
+                layout,
+                shows_order,
+            })
         };
         let nested = |word: Option<AbsVal>| match word {
             Some(AbsVal::Region(region)) => Some(region),
@@ -357,7 +410,11 @@ impl AbsState {
         };
         let first = at(0);
         match len.as_u64() {
-            Some(0x20) => nested(first).or_else(|| root(first, Layout::Array)),
+            Some(0x20) => nested(first).or_else(|| root(first, Layout::Array, false)),
+            Some(0x40) if order == HashOrder::SlotFirst => nested(first).or_else(|| {
+                let slot = first.filter(AbsVal::is_declared_slot);
+                root(slot, Layout::SlotThenKey, true)
+            }),
             Some(0x40) => {
                 let second = at(0x20);
                 // Vyper numbers its variables, so a longer constant is a key next to a short one. In
@@ -368,18 +425,28 @@ impl AbsState {
                         && !w.is_declared_slot()
                         && !w.as_word32().is_some_and(|w| is_namespaced(&w))
                 };
+                // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
+                let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);
                 nested(second)
                     .filter(|r| r.layout != Layout::SlotThenKey)
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
-                    .or_else(|| root(second.filter(|w| !is_key(w)), Layout::KeyThenSlot))
-                    .or_else(|| root(first.filter(|_| is_short(first)), Layout::SlotThenKey))
+                    .or_else(|| {
+                        let slot = second.filter(|w| !is_key(w));
+                        root(slot, Layout::KeyThenSlot, !may_be_slot)
+                    })
+                    .or_else(|| {
+                        let slot = first.filter(|_| is_short(first));
+                        root(slot, Layout::SlotThenKey, true)
+                    })
             }
             // Several whole words are the `abi.encode` of a custom address scheme.
             Some(len) if len < 0x20 || len % 0x20 == 0 => None,
+            // Vyper hashes a string on its own, and then the slot with that hash.
+            _ if order == HashOrder::SlotFirst => None,
             // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
             // it. A zero may also be what terminates a copied string that is hashed on its own.
             length => nested(self.last_store)
-                .or_else(|| root(self.last_store, Layout::KeyThenSlot))
+                .or_else(|| root(self.last_store, Layout::KeyThenSlot, false))
                 .filter(|r| length.is_some() || r.root != [0; 32]),
         }
     }

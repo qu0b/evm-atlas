@@ -1,6 +1,7 @@
 use super::bounds::assume;
 use super::domain::{
-    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, StorageAccess, is_likely_bitmask,
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence, StorageAccess,
+    is_likely_bitmask,
 };
 use super::step::{Exit, Facts, Program, step_insn};
 use super::word::Word;
@@ -27,7 +28,7 @@ impl CfaResult {
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
-        let program = Program::new(insns, &cfg.valid_jumpdests);
+        let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
         let explored = explore_function(insns, cfg, &program, entry_pc, max_states, None);
         let mut blocks = explored.blocks;
         if !explored.waiting.is_empty() {
@@ -208,7 +209,8 @@ pub fn run_rc_cfa(
     cfg: &ControlFlowGraph,
     extra_roots: &[usize],
 ) -> CfaResult {
-    explore(insns, cfg, extra_roots).result
+    let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
+    explore(insns, cfg, &program, extra_roots).result
 }
 
 /// What is known about a contract over every path from PC 0.
@@ -221,17 +223,31 @@ pub(crate) struct ContractFacts {
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
+    let (facts, evidence) = facts_in_order(insns, cfg, HashOrder::default());
+    // Which order the contract uses is only known after all of it was explored.
+    if evidence.is_slot_first() {
+        facts_in_order(insns, cfg, HashOrder::SlotFirst).0
+    } else {
+        facts
+    }
+}
+
+fn facts_in_order(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    order: HashOrder,
+) -> (ContractFacts, OrderEvidence) {
+    let program = Program::new(insns, &cfg.valid_jumpdests, order);
     let Exploration {
         result,
         frontier,
         mut facts,
         mut explored,
         unresolved_jump,
-    } = explore(insns, cfg, &[]);
+    } = explore(insns, cfg, &program, &[]);
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
-        let program = Program::new(insns, &cfg.valid_jumpdests);
         let mut budget = MAX_STATES_TOTAL;
         for &pc in cfg.blocks.keys() {
             if !explored.contains(&pc) {
@@ -243,7 +259,7 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
             }
         }
     }
-    ContractFacts {
+    let known = ContractFacts {
         entry_constants: if result.hit_state_cap {
             EntryConstants::new()
         } else {
@@ -251,7 +267,8 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
         },
         storage: facts.storage,
         data_words: facts.data_words,
-    }
+    };
+    (known, facts.hash_order)
 }
 
 struct Exploration<'a> {
@@ -266,10 +283,10 @@ struct Exploration<'a> {
 fn explore<'a>(
     insns: &[Instruction],
     cfg: &'a ControlFlowGraph,
+    program: &Program<'_>,
     extra_roots: &[usize],
 ) -> Exploration<'a> {
     let mut result = CfaResult::default();
-    let program = Program::new(insns, &cfg.valid_jumpdests);
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
     // There are only as many contexts as literals in the code, so loops cannot add any.
     let topics = insns
@@ -320,7 +337,7 @@ fn explore<'a>(
             let mut exit = Exit::default();
 
             for insn in b_insns {
-                step_insn(&mut state, insn, &program, &mut exit, Some(&mut facts));
+                step_insn(&mut state, insn, program, &mut exit, Some(&mut facts));
             }
             unresolved_jump |= exit
                 .target

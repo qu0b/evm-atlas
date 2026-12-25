@@ -177,6 +177,16 @@ fn compiled_contracts_report_exactly_their_layout() {
                 slots.push(format!("map {} rw", behind(1)));
                 slots
             }
+            "ConstantKeyProbe" | "VyperConstantKeyProbe" => [
+                "0x0 w",
+                "map 0x2 w",
+                "map 0x3 w",
+                "map 0x4 r",
+                "map 0x5 w",
+                "map 0x6 w",
+            ]
+            .map(String::from)
+            .to_vec(),
             "NamespaceProbe" => namespaced.to_vec(),
             other => panic!("unknown contract {other}"),
         };
@@ -192,7 +202,7 @@ fn compiled_contracts_report_exactly_their_layout() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 57);
+    assert_eq!(rows, 71);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -234,6 +244,77 @@ fn a_constant_key_is_not_a_declared_slot() {
     assert_eq!(storage(&both), ["map 0x3 r"]);
     let long_key = hash_pair(&[PUSH1, 3], &key);
     assert_eq!(storage(&concat(&[&long_key, &READ])), ["map 0x3 r"]);
+}
+
+/// `hash(<first> . <second>)`, used as an address.
+fn read_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+    concat(&[&hash_pair(first, second), &[SLOAD, POP]])
+}
+
+#[test]
+fn the_other_mappings_tell_a_slot_from_a_short_constant_key() {
+    let (two, one, four) = ([PUSH1, 2], [PUSH1, 1], [PUSH1, 4]);
+    let ambiguous = read_pair(&two, &one);
+    let slot_first = read_pair(&four, &[CALLER]);
+    let key_first = read_pair(&[CALLER], &four);
+    // The order may be shown before or after the hash that needs it.
+    assert_eq!(
+        storage(&concat(&[&ambiguous, &slot_first])),
+        ["map 0x2 r", "map 0x4 r"]
+    );
+    assert_eq!(
+        storage(&concat(&[&slot_first, &ambiguous])),
+        ["map 0x2 r", "map 0x4 r"]
+    );
+    assert_eq!(
+        storage(&concat(&[&ambiguous, &key_first])),
+        ["map 0x1 r", "map 0x4 r"]
+    );
+    // A long constant is a key just like an unknown word.
+    let long = push32(keccak(&[word(9)]));
+    assert_eq!(
+        storage(&concat(&[&ambiguous, &read_pair(&four, &long)])),
+        ["map 0x2 r", "map 0x4 r"]
+    );
+    // Nothing or a contradiction shows no order, and then it is that of Solidity.
+    assert_eq!(storage(&ambiguous), ["map 0x1 r"]);
+    let both = concat(&[&ambiguous, &slot_first, &read_pair(&[CALLER], &[PUSH1, 5])]);
+    assert_eq!(storage(&both), ["map 0x1 r", "map 0x4 r", "map 0x5 r"]);
+}
+
+#[test]
+fn a_nested_mapping_with_constant_keys_shows_no_order() {
+    // Vyper's m2[7][1] and Solidity's m1[address of m7[2]]
+    let nested = read_pair(&hash_pair(&[PUSH1, 2], &[PUSH1, 7]), &[PUSH1, 1]);
+    assert_eq!(storage(&nested), ["map 0x1 r"]);
+    let slot_first = read_pair(&[PUSH1, 4], &[CALLER]);
+    let slots = storage(&concat(&[&nested, &slot_first]));
+    assert_eq!(slots, ["map 0x2 r", "map 0x4 r"]);
+}
+
+#[test]
+fn a_hash_that_is_not_an_address_shows_no_order() {
+    // `keccak256(abi.encode(4, msg.sender))` in Solidity
+    let commitment = concat(&[&hash_pair(&[PUSH1, 4], &[CALLER]), &[POP]]);
+    let ambiguous = read_pair(&[PUSH1, 2], &[PUSH1, 1]);
+    assert_eq!(storage(&concat(&[&commitment, &ambiguous])), ["map 0x1 r"]);
+    // Loading from it makes the difference.
+    let used = read_pair(&[PUSH1, 4], &[CALLER]);
+    let slots = storage(&concat(&[&used, &ambiguous]));
+    assert_eq!(slots, ["map 0x2 r", "map 0x4 r"]);
+}
+
+#[test]
+fn a_string_is_no_solidity_key_where_the_slot_comes_first() {
+    // calldatacopy(0, 0, 9); mstore(9, 7); keccak256(0, 41) is a string key for slot 7 in Solidity.
+    let string_key = concat(&[
+        &[PUSH1, 9, PUSH1, 0, PUSH1, 0, CALLDATACOPY],
+        &[PUSH1, 7, PUSH1, 9, MSTORE, PUSH1, 41, PUSH1, 0, KECCAK256],
+        &[SLOAD, POP],
+    ]);
+    assert_eq!(storage(&string_key), ["map 0x7 r"]);
+    let slot_first = read_pair(&[PUSH1, 4], &[CALLER]);
+    assert_eq!(storage(&concat(&[&string_key, &slot_first])), ["map 0x4 r"]);
 }
 
 #[test]
