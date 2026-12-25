@@ -1,12 +1,15 @@
-use super::domain::{AbsState, AbsVal, ResolvedLogTopic, is_likely_bitmask};
+use super::domain::{AbsState, AbsVal, ResolvedLogTopic, StorageAccess, is_likely_bitmask};
 use super::word::{fold_binary, fold_unary};
 use crate::disasm::Instruction;
 use std::collections::BTreeSet;
 
-pub(super) type LogSink<'a> = Option<(
-    &'a mut BTreeSet<(String, u8)>,
-    &'a mut Vec<ResolvedLogTopic>,
-)>;
+/// What a whole-contract exploration observes along the way.
+#[derive(Default)]
+pub(super) struct Facts {
+    seen_topics: BTreeSet<(String, u8)>,
+    pub(super) log_topics: Vec<ResolvedLogTopic>,
+    pub(super) storage: BTreeSet<StorageAccess>,
+}
 
 pub(super) fn step_insn(
     state: &mut AbsState,
@@ -14,7 +17,7 @@ pub(super) fn step_insn(
     valid_jumpdests: &BTreeSet<usize>,
     jump_target_val: &mut Option<AbsVal>,
     jump_cond_val: &mut Option<AbsVal>,
-    log_sink: LogSink<'_>,
+    facts: Option<&mut Facts>,
 ) {
     let b = insn.opcode.byte;
     match b {
@@ -45,10 +48,13 @@ pub(super) fn step_insn(
         }
         0x90..=0x9f => {
             let depth = (b - 0x90 + 1) as usize;
-            if state.stack.len() > depth {
-                let top = state.stack.len() - 1;
-                state.stack.swap(top, top - depth);
-            }
+            // Items below the known stack are unknown, and one of them moves to the top.
+            let missing = (depth + 1).saturating_sub(state.stack.len());
+            state
+                .stack
+                .splice(..0, std::iter::repeat_n(AbsVal::Top, missing));
+            let top = state.stack.len() - 1;
+            state.stack.swap(top, top - depth);
         }
         0x50 => {
             state.stack.pop();
@@ -75,6 +81,9 @@ pub(super) fn step_insn(
                 {
                     AbsVal::CallValueIsZero
                 }
+                // A struct member or array element stays within its variable.
+                (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
+                (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if b == 0x01 => AbsVal::Region(*r),
                 (AbsVal::Const(x), AbsVal::Const(y)) => {
                     fold_binary(b, x, y).map_or(AbsVal::Top, AbsVal::Const)
                 }
@@ -102,6 +111,23 @@ pub(super) fn step_insn(
             let word = off.as_u64().and_then(|o| state.const_mem.get(o));
             state.stack.push(word.unwrap_or(AbsVal::Top));
         }
+        0x20 => {
+            let off = state.stack.pop().unwrap_or(AbsVal::Top);
+            let len = state.stack.pop().unwrap_or(AbsVal::Top);
+            let region = state.hash_region(off, len);
+            state.stack.push(region.map_or(AbsVal::Top, AbsVal::Region));
+        }
+        0x54 | 0x55 => {
+            let slot = state.stack.pop().unwrap_or(AbsVal::Top);
+            if b == 0x54 {
+                state.stack.push(AbsVal::Top);
+            } else {
+                state.stack.pop();
+            }
+            if let Some(facts) = facts {
+                facts.storage.extend(StorageAccess::new(slot, b == 0x55));
+            }
+        }
         0xa1..=0xa4 => {
             let arity = b - 0xa0;
             let _off = state.stack.pop();
@@ -110,13 +136,13 @@ pub(super) fn step_insn(
             for _ in 1..arity {
                 state.stack.pop();
             }
-            if let Some((seen, out)) = log_sink
+            if let Some(facts) = facts
                 && let Some(w) = topic0_val.as_word32()
                 && !is_likely_bitmask(&w)
             {
                 let topic0 = format!("0x{}", hex::encode(w));
-                if seen.insert((topic0.clone(), arity)) {
-                    out.push(ResolvedLogTopic {
+                if facts.seen_topics.insert((topic0.clone(), arity)) {
+                    facts.log_topics.push(ResolvedLogTopic {
                         topic0,
                         log_arity: arity,
                         pc: insn.pc,

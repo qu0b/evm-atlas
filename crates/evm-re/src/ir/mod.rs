@@ -1,8 +1,4 @@
-//! Per-block symbolic stack & scratch-memory lifter.
-//!
-//! Recovers static storage slots, Solidity and Vyper mapping layouts, ERC-7201
-//! namespaced storage base slots, calldata argument offsets, and revert/custom-error
-//! selectors.
+//! Contract summary: storage layout, ERC-7201 namespaces, revert selectors, calldata offsets.
 
 mod errors;
 mod expr;
@@ -11,23 +7,22 @@ mod storage;
 pub use expr::SymExpr;
 pub use storage::{StorageAccessKind, StorageSlotSummary};
 
-use crate::cfa::entry_constants;
+use crate::cfa::contract_facts;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use errors::recover_revert_selectors;
 use expr::{bound_or_unknown, fold_binop};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use storage::{StorageTracker, mapping_slot_from_memory};
+use storage::summarize_storage;
 
 /// Maximum number of symbolic-offset memory slots tracked per basic block.
 const MAX_SYMBOLIC_MEM_ENTRIES: usize = 256;
 
 /// Per-block scratch memory model.
 ///
-/// Concrete offsets are keyed by `u64` so Solidity/Vyper mapping layouts can be
-/// reconstructed; symbolic offsets (e.g. free-memory-pointer `mload(0x40)` values)
-/// are matched structurally so revert payloads stored through them are still found.
+/// Concrete offsets are keyed by `u64`; symbolic offsets (e.g. free-memory-pointer `mload(0x40)`
+/// values) are matched structurally.
 pub(crate) struct ScratchMemory {
     concrete: BTreeMap<u64, SymExpr>,
     symbolic: Vec<(SymExpr, SymExpr)>,
@@ -78,10 +73,6 @@ impl ScratchMemory {
         }
         None
     }
-
-    pub(crate) fn get_concrete(&self, offset: u64) -> Option<&SymExpr> {
-        self.concrete.get(&offset)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +95,8 @@ pub struct SymbolicSummary {
     pub erc7201_slots: Vec<String>,
 }
 
-/// Run a per-block symbolic stack & scratch-memory lifter across all basic blocks
-/// to recover static storage slots, Solidity/Vyper mapping layouts, ERC-7201
-/// namespaced storage bases, calldata argument offsets, and revert error selectors.
+/// Recover storage slots, ERC-7201 namespaces, and revert selectors from whole-contract data flow,
+/// and calldata argument offsets and call counts from each basic block.
 pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> SymbolicSummary {
     let mut calldata_offsets: BTreeSet<u64> = BTreeSet::new();
     let mut external_call_count = 0usize;
@@ -114,7 +104,6 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
     let mut delegatecall_count = 0usize;
     let mut create_count = 0usize;
     let mut selfdestruct_count = 0usize;
-    let mut storage = StorageTracker::new();
 
     for blk in cfg.blocks.values() {
         let mut stack: Vec<SymExpr> = Vec::with_capacity(32);
@@ -218,7 +207,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x43 => stack.push(SymExpr::BlockNumber),
                 0x46 => stack.push(SymExpr::ChainId),
 
-                // Scratch memory (Solidity/Vyper mapping hashing and revert data)
+                // Scratch memory
                 0x52 => {
                     // MSTORE(offset, value)
                     let off = pop(&mut stack, &mut next_input);
@@ -239,30 +228,24 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                 0x20 => {
                     let off = pop(&mut stack, &mut next_input);
                     let size = pop(&mut stack, &mut next_input);
-                    if let Some(mapped) = mapping_slot_from_memory(&mem, &off, &size) {
-                        stack.push(mapped);
-                    } else {
-                        let expr = SymExpr::Keccak256 {
-                            offset: Box::new(off),
-                            size: Box::new(size),
-                        };
-                        stack.push(bound_or_unknown(expr, || {
-                            SymExpr::Unknown("KECCAK256".into())
-                        }));
-                    }
+                    let expr = SymExpr::Keccak256 {
+                        offset: Box::new(off),
+                        size: Box::new(size),
+                    };
+                    stack.push(bound_or_unknown(expr, || {
+                        SymExpr::Unknown("KECCAK256".into())
+                    }));
                 }
                 // SLOAD(slot)
                 0x54 => {
                     let slot = pop(&mut stack, &mut next_input);
-                    storage.record_read(&slot);
                     let expr = SymExpr::SLoad(Box::new(slot));
                     stack.push(bound_or_unknown(expr, || SymExpr::Unknown("SLOAD".into())));
                 }
                 // SSTORE(slot, value)
                 0x55 => {
-                    let slot = pop(&mut stack, &mut next_input);
+                    let _slot = pop(&mut stack, &mut next_input);
                     let _val = pop(&mut stack, &mut next_input);
-                    storage.record_write(&slot);
                 }
                 // TLOAD / TSTORE
                 0x5c => {
@@ -302,7 +285,8 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         }
     }
 
-    let (storage_slots, erc7201_slots) = storage.finish();
+    let facts = contract_facts(insns, cfg);
+    let (storage_slots, erc7201_slots) = summarize_storage(insns, &facts.storage);
 
     SymbolicSummary {
         storage_slots,
@@ -312,7 +296,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         delegatecall_count,
         create_count,
         selfdestruct_count,
-        revert_selectors: recover_revert_selectors(insns, cfg, &entry_constants(insns, cfg)),
+        revert_selectors: recover_revert_selectors(insns, cfg, &facts.entry_constants),
         erc7201_slots,
     }
 }

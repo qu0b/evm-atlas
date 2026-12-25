@@ -23,8 +23,50 @@ pub(super) enum AbsVal {
     CallValue,
     /// Logical negation `ISZERO(CALLVALUE)` (true iff `msg.value == 0`).
     CallValueIsZero,
+    /// Storage address derived by hashing: some slot of the variable declared at a constant slot.
+    Region(Region),
     /// Unknown / widened value.
     Top,
+}
+
+/// The variable a hashed storage address belongs to, however deeply nested the access is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Region {
+    /// Slot the variable is declared at.
+    pub(super) root: Word,
+    pub(super) layout: Layout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Layout {
+    /// Solidity dynamic array, `bytes`, or `string`: `keccak256(slot)`.
+    Array,
+    /// Solidity mapping: `keccak256(key . slot)`.
+    KeyThenSlot,
+    /// Vyper mapping: `keccak256(slot . key)`.
+    SlotThenKey,
+}
+
+/// A persistent storage access whose declared slot is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StorageAccess {
+    pub(crate) slot: Word,
+    pub(crate) is_mapping: bool,
+    pub(crate) is_write: bool,
+}
+
+impl StorageAccess {
+    pub(super) fn new(address: AbsVal, is_write: bool) -> Option<Self> {
+        let (slot, is_mapping) = match address {
+            AbsVal::Region(r) => (r.root, r.layout != Layout::Array),
+            _ => (address.as_word32()?, false),
+        };
+        Some(Self {
+            slot,
+            is_mapping,
+            is_write,
+        })
+    }
 }
 
 impl AbsVal {
@@ -187,6 +229,34 @@ impl AbsState {
         };
         self.const_mem.remove_range(start, end);
         self.mem_returns.remove_range(start, end);
+    }
+
+    /// `KECCAK256(offset, len)` as a storage address. An inner region wins over a constant because
+    /// a nested access hashes the outer address where the declared slot would be.
+    pub(super) fn hash_region(&self, offset: AbsVal, len: AbsVal) -> Option<Region> {
+        let offset = offset.as_u64()?;
+        let first = self.const_mem.get(offset);
+        let root = |word: Option<AbsVal>, layout: Layout| {
+            let root = word?.as_word32()?;
+            Some(Region { root, layout })
+        };
+        let nested = |word: Option<AbsVal>| match word {
+            Some(AbsVal::Region(region)) => Some(region),
+            _ => None,
+        };
+        match len.as_u64()? {
+            0x20 => nested(first).or_else(|| root(first, Layout::Array)),
+            0x40 => {
+                let second = self.const_mem.get(offset.checked_add(0x20)?);
+                nested(second)
+                    .filter(|r| r.layout != Layout::SlotThenKey)
+                    .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
+                    .or_else(|| root(second, Layout::KeyThenSlot))
+                    // Vyper numbers its variables, so a longer constant here is a Solidity key.
+                    .or_else(|| root(first.filter(|w| w.as_u64().is_some()), Layout::SlotThenKey))
+            }
+            _ => None,
+        }
     }
 
     /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
