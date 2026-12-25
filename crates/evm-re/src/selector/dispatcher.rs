@@ -786,11 +786,12 @@ impl Machine {
                 self.pop();
                 self.push(match call {
                     Call::Empty => Value::ZERO,
+                    Call::ZeroByte => Value::constant(Word::ONE),
                     Call::Selector(_) => Value::CallSize,
                 });
                 return;
             }
-            Some(Value::CalldataHead) if call == Call::Empty => Some(Word::ZERO),
+            Some(Value::CalldataHead) if !matches!(call, Call::Selector(_)) => Some(Word::ZERO),
             Some(Value::Selector(hash)) => eval_hash(hash, selector),
             // A nonzero value would contradict the selector.
             Some(Value::Condition(c))
@@ -1245,6 +1246,57 @@ pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph)
         })
 }
 
+/// What a contract does with calls that match none of its functions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnmatchedCalls {
+    /// Calls without data may send value, and the contract tells them from calls with one to three
+    /// bytes. A `fallback` alone does not: compilers only test whether there are four.
+    pub(crate) receive: bool,
+    /// Any other unmatched call succeeds: one with an unknown selector, one with too few bytes for a
+    /// selector, or one without data that is not for `receive`.
+    pub(crate) fallback: bool,
+    /// One of the calls for `fallback` may send value.
+    pub(crate) fallback_payable: bool,
+}
+
+/// Run a call without data, one with a single byte, and one with a selector that is not in
+/// `functions`. `None` if the budget does not cover them.
+pub(super) fn unmatched_calls(
+    code: &[u8],
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    functions: &BTreeSet<u32>,
+) -> Option<UnmatchedCalls> {
+    let walker = Walker {
+        cfg,
+        insns,
+        code,
+        queue: VecDeque::new(),
+        late: VecDeque::new(),
+        found: Dispatcher::default(),
+        candidates: BTreeSet::new(),
+    };
+    // Whatever the code compares with is somewhere in it.
+    let in_code: HashSet<&[u8]> = code.windows(4).collect();
+    let unknown = (0x9e37_79b9u32..)
+        .find(|s| !functions.contains(s) && !in_code.contains(s.to_be_bytes().as_slice()))?;
+    let mut budget = MAX_CALL_INSTRUCTIONS;
+    let mut follow = |call| walker.follow_call(call, None, &mut budget);
+    let data = follow(Call::Selector(unknown))?;
+    let empty = follow(Call::Empty)?;
+    let short = follow(Call::ZeroByte)?;
+    let is_separate = !empty.blocks.is_subset(&short.blocks);
+    // `receive` is always payable.
+    let receive = empty.accepts_value && is_separate;
+    let others = [Some(&data), Some(&short), (!receive).then_some(&empty)];
+    let any = |test: fn(&Behavior) -> bool| others.into_iter().flatten().any(test);
+    Some(UnmatchedCalls {
+        receive,
+        fallback: any(|call| call.succeeds),
+        fallback_payable: any(|call| call.accepts_value),
+    })
+}
+
 /// Evaluate the dispatcher of a runtime from PC 0.
 pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -> Dispatcher {
     let mut walker = Walker {
@@ -1266,6 +1318,8 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
     Empty,
+    /// One zero byte. It reads like empty calldata, so only `CALLDATASIZE` tells the two apart.
+    ZeroByte,
     /// At least four bytes, starting with this selector.
     Selector(u32),
 }
@@ -1274,7 +1328,7 @@ impl Call {
     /// What `msg.sig` reads as; missing calldata is zero.
     fn selector(self) -> u32 {
         match self {
-            Self::Empty => 0,
+            Self::Empty | Self::ZeroByte => 0,
             Self::Selector(selector) => selector,
         }
     }
@@ -1287,6 +1341,8 @@ struct Behavior {
     /// PCs of state changes, calls, and successful ends.
     effects: BTreeSet<usize>,
     succeeds: bool,
+    /// Some path succeeds without proving that no value was sent.
+    accepts_value: bool,
     /// Where the first path to succeed in a new way left the blocks of the unmatched call.
     entry: Option<Entry>,
 }
@@ -1311,6 +1367,7 @@ impl Behavior {
     fn succeed(&mut self, pc: usize, path: &mut CallPath, baseline: Option<&Self>) -> bool {
         self.observe(pc, path, baseline);
         self.succeeds = true;
+        self.accepts_value |= !path.machine.value_rejected;
         self.entry = path.entry.filter(|_| path.differs);
         self.entry.is_some()
     }

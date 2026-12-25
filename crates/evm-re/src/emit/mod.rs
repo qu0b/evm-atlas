@@ -27,6 +27,7 @@ mod structs;
 mod types;
 
 use crate::ContractAnalysis;
+use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
 use abicoder::AbiCoder;
 pub use returns::return_types;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +52,7 @@ pub fn emit_solidity_skeleton(
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let (returns, storage) = (BTreeMap::new(), StorageTypes::default());
-    emit(analysis, &returns, &storage, fn_names, ev_names)
+    emit(analysis, &returns, &storage, None, fn_names, ev_names)
 }
 
 /// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
@@ -64,13 +65,16 @@ pub fn emit_solidity_skeleton_with_code(
 ) -> String {
     let returns = return_types(code, analysis);
     let storage = storage_types(code, analysis);
-    emit(analysis, &returns, &storage, fn_names, ev_names)
+    let runtime = code.get(..analysis.exec_len).unwrap_or(code);
+    let unmatched = unmatched_calls(runtime, &analysis.dispatch.functions);
+    emit(analysis, &returns, &storage, unmatched, fn_names, ev_names)
 }
 
 fn emit(
     analysis: &ContractAnalysis,
     returns: &BTreeMap<String, Vec<String>>,
     storage: &StorageTypes,
+    unmatched: Option<UnmatchedCalls>,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
@@ -105,14 +109,8 @@ fn emit(
     let mut body = String::new();
     events::write_events(&mut body, &events, &mut structs);
     errors::write_errors(&mut body, &errors, &mut structs);
-    functions::write_functions(
-        &mut body,
-        analysis,
-        &functions,
-        returns,
-        coder,
-        &mut structs,
-    );
+    functions::write_functions(&mut body, &functions, returns, coder, &mut structs);
+    functions::write_fallbacks(&mut body, analysis, unmatched);
 
     let mut out = String::new();
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
