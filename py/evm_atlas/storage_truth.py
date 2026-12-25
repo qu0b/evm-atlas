@@ -24,29 +24,48 @@ FIRST_HASHED_SLOT = 1 << 64
 
 
 @dataclass(frozen=True)
+class Slots:
+    """The slots of one variable: several inside fixed-size arrays, with those of others between."""
+
+    start: int
+    # Number of elements and slots per element of each array around it, from the outside in.
+    arrays: tuple[tuple[int, int], ...] = ()
+
+    def __contains__(self, slot: int) -> bool:
+        offset = slot - self.start
+        for count, size in self.arrays:
+            if offset // size not in range(count):
+                return False
+            offset %= size
+        return offset == 0
+
+
+@dataclass(frozen=True)
 class Variable:
     kind: str
-    # Slots an access to this variable may be attributed to: several for a fixed-size array.
-    slots: range
+    # Slots an access to this variable may be attributed to.
+    slots: Slots
     # First slot of the state variable that contains it.
     root: int
 
 
 def _members(
-    types: dict[str, Any], type_id: str, slot: int, stop: int | None
-) -> Iterator[tuple[str, range]]:
-    """Yield the variables inside a type at `slot`; `stop` ends the fixed-size array around it."""
+    types: dict[str, Any], type_id: str, slot: int, arrays: tuple[tuple[int, int], ...] = ()
+) -> Iterator[tuple[str, Slots]]:
+    """Yield the variables inside a type at `slot`, which the fixed-size `arrays` repeat."""
     kind = types[type_id]
     if kind["encoding"] == "mapping":
-        yield "mappings", range(slot, stop or slot + 1)
+        yield "mappings", Slots(slot, arrays)
     elif "members" in kind:
         for member in kind["members"]:
-            yield from _members(types, member["type"], slot + int(member["slot"]), stop)
+            yield from _members(types, member["type"], slot + int(member["slot"]), arrays)
     elif kind["encoding"] == "inplace" and "base" in kind:
-        end = slot + int(kind["numberOfBytes"]) // 32
-        yield from _members(types, kind["base"], slot, stop or end)
+        # Elements smaller than a slot share it.
+        size = max(int(types[kind["base"]]["numberOfBytes"]) // 32, 1)
+        count = int(kind["numberOfBytes"]) // 32 // size
+        yield from _members(types, kind["base"], slot, (*arrays, (count, size)))
     else:
-        yield "values", range(slot, stop or slot + 1)
+        yield "values", Slots(slot, arrays)
 
 
 def declared_variables(layout: Any) -> set[Variable] | None:
@@ -58,7 +77,7 @@ def declared_variables(layout: Any) -> set[Variable] | None:
         return {
             Variable(kind, slots, int(entry["slot"]))
             for entry in layout["storage"]
-            for kind, slots in _members(layout["types"], entry["type"], int(entry["slot"]), None)
+            for kind, slots in _members(layout["types"], entry["type"], int(entry["slot"]))
         }
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
