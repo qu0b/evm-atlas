@@ -104,11 +104,13 @@ impl Word {
     /// Evaluate the binary EVM opcode `op` with `a` on top of the stack and `b` below it.
     ///
     /// Returns `None` for other opcodes, for `EXP` of a base that is not a power of two, and for
-    /// `MUL`/`DIV`/`MOD` on operands wider than 128 bits (except `DIV` by a power of two, the
-    /// pre-Constantinople spelling of `SHR`).
+    /// `MUL`/`DIV`/`MOD` on operands wider than 128 bits (except `MUL` and `DIV` by a power of two,
+    /// the pre-Constantinople spelling of `SHL` and `SHR`).
     pub(super) fn apply(op: u8, a: Self, b: Self) -> Option<Self> {
         Some(match op {
             0x01 => a.add(b),
+            0x02 if a.is_power_of_two() => b.shl(Self::new(a.trailing_zeros().into())),
+            0x02 if b.is_power_of_two() => a.shl(Self::new(b.trailing_zeros().into())),
             0x02 => Self::new(a.as_u128()?.checked_mul(b.as_u128()?)?),
             0x03 => a.add(b.not()).add(Self::ONE),
             0x04 | 0x06 if b == Self::ZERO => Self::ZERO,
@@ -175,6 +177,10 @@ mod tests {
             assert!(shifted.is_power_of_two());
             assert_eq!(op(0x1c, Word::new(n.into()), shifted), one);
             assert_eq!(op(0x04, shifted, shifted), one, "DIV by 2**{n}");
+            let wide = Word { hi: 5, lo: 9 };
+            let expected = op(0x1b, Word::new(n.into()), wide);
+            assert_eq!(op(0x02, shifted, wide), expected, "MUL by 2**{n}");
+            assert_eq!(op(0x02, wide, shifted), expected, "MUL by 2**{n}");
         }
         assert_eq!(op(0x1b, Word::new(256), one), Word::ZERO);
         assert_eq!(op(0x1c, MAX, MAX), Word::ZERO);
@@ -203,7 +209,7 @@ mod tests {
 
     #[test]
     fn unsupported_widths_are_unknown_instead_of_wrong() {
-        assert_eq!(Word::apply(0x02, MAX, Word::new(2)), None);
+        assert_eq!(Word::apply(0x02, MAX, Word::new(3)), None);
         assert_eq!(Word::apply(0x06, MAX, Word::new(3)), None);
         assert_eq!(Word::apply(0x04, MAX, Word::new(3)), None);
         assert_eq!(Word::apply(0x0a, Word::new(3), Word::ONE), None);

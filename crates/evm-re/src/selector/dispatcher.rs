@@ -10,6 +10,12 @@
 //! Evaluation forks over the possible indices, after which every offset, `CODECOPY`, and target is
 //! concrete. Each fork keeps the assumption it made, so a constant that could not have reached
 //! that table entry is rejected.
+//!
+//! Source code can test the selector too, typically `msg.sig == X` in a fallback, combined with
+//! other conditions, kept left-aligned, or after a state change. No single branch proves such a
+//! match, so the walk only collects the constants compared with the selector. Each is then decided
+//! by running the call: it is a function if the call can succeed in a way that a call with an
+//! unmatched selector cannot.
 
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
@@ -30,7 +36,8 @@ const MAX_STACK: usize = 64;
 const MAX_HASH_STEPS: usize = 8;
 /// Memory bytes tracked per path; the lowest addresses are kept.
 const MAX_MEMORY_BYTES: usize = 1_024;
-/// Longest single write tracked byte by byte. Dispatchers store words and short table records.
+/// Leading bytes of a single write that are tracked. Dispatchers store words and short table
+/// records, or copy the calldata and read the selector back.
 const MAX_TRACKED_WRITE: usize = 64;
 /// Instructions evaluated per function to decide whether it rejects a call value.
 const MAX_VALUE_CHECK_INSTRUCTIONS: usize = 2_000;
@@ -38,7 +45,19 @@ const MAX_VALUE_CHECK_INSTRUCTIONS: usize = 2_000;
 /// summarized by forgetting the state.
 const MAX_EXACT_VISITS: usize = 8;
 
+/// Instructions evaluated behind the first state change of an unmatched call. Here and in the next
+/// budget, entering a block costs extra for the state that must be compared with earlier visits.
+const MAX_LATE_INSTRUCTIONS: usize = 10_000;
+/// Instructions evaluated per contract to run calls with a fixed selector.
+const MAX_CALL_INSTRUCTIONS: usize = 50_000;
+
 const SELECTOR_SHIFT: Word = Word::new(224);
+/// `selector << 224`, the value of `msg.sig`.
+const LEFT_ALIGN: HashStep = HashStep {
+    op: 0x1b,
+    constant: SELECTOR_SHIFT,
+    constant_on_top: true,
+};
 
 /// A function found by the dispatcher walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,13 +68,18 @@ pub(super) struct Entry {
     /// `pc` came from a jump-table record. The value check then sits in the shared table code,
     /// driven by a bit of the record, so `value_rejected` is exact in both directions.
     pub(super) from_table: bool,
+    /// The selector was tested by source code or behind a state change, so `pc` may be in the
+    /// middle of a function and return to code that is not reachable from `pc` alone.
+    pub(super) in_source: bool,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Dispatcher {
     pub(super) entries: BTreeMap<[u8; 4], Entry>,
-    /// Blocks whose outgoing edge depends on the selector.
+    /// Blocks of the compiler's dispatcher whose outgoing edge depends on the selector.
     pub(super) blocks: BTreeSet<usize>,
+    /// Blocks of source code whose outgoing edge depends on the selector.
+    pub(super) source_blocks: BTreeSet<usize>,
     /// A call that matches no selector can do something other than revert.
     pub(super) accepts_unmatched_calls: bool,
 }
@@ -70,6 +94,24 @@ struct HashStep {
 
 /// A value computed from the selector and constants only. No steps means the selector itself.
 type SelectorHash = Rc<[HashStep]>;
+
+/// The four selector bytes at the top of a word.
+fn selector_mask() -> Word {
+    left_align(Word::new(u32::MAX.into()))
+}
+
+fn left_align(word: Word) -> Word {
+    Word::apply(LEFT_ALIGN.op, LEFT_ALIGN.constant, word).unwrap_or(Word::ZERO)
+}
+
+/// Whether `op` with this constant operand moves the top four bytes of a word to the bottom.
+fn is_shift_down(op: u8, constant: Word, constant_on_top: bool) -> bool {
+    match op {
+        0x1c => constant_on_top && constant == SELECTOR_SHIFT,
+        0x04 => !constant_on_top && constant == left_align(Word::ONE),
+        _ => false,
+    }
+}
 
 fn eval_hash(hash: &[HashStep], selector: u32) -> Option<Word> {
     hash.iter().try_fold(Word::new(selector.into()), |x, step| {
@@ -92,6 +134,40 @@ enum Predicate {
         from_code: bool,
     },
     ValueIsZero,
+}
+
+impl Predicate {
+    /// The only selector for which this holds, if it is a plain equality test.
+    fn selector(&self) -> Option<u32> {
+        let Self::Selector {
+            hash,
+            op: 0x14,
+            constant,
+            from_code: false,
+        } = self
+        else {
+            return None;
+        };
+        let aligned = match hash.as_ref() {
+            [] => *constant,
+            [LEFT_ALIGN] => Word::apply(0x1c, SELECTOR_SHIFT, *constant)
+                .filter(|&selector| left_align(selector) == *constant)?,
+            _ => return None,
+        };
+        aligned.as_u128().and_then(|v| u32::try_from(v).ok())
+    }
+
+    /// Whether this holds for a call with `selector`, if that decides it.
+    fn holds_for(&self, selector: u32) -> Option<bool> {
+        let Self::Selector {
+            hash, op, constant, ..
+        } = self
+        else {
+            return None;
+        };
+        let value = eval_hash(hash, selector)?;
+        Word::apply(*op, value, *constant).map(|word| word != Word::ZERO)
+    }
 }
 
 /// A stack value whose truthiness decides `predicate`, at least in one direction.
@@ -119,6 +195,8 @@ enum Value {
     CalldataHead,
     Selector(SelectorHash),
     Condition(Rc<Condition>),
+    /// The calldata size of a call with a selector: at least four.
+    CallSize,
     Unknown,
 }
 
@@ -180,6 +258,32 @@ impl Value {
     }
 }
 
+impl Value {
+    /// Whether a `JUMPI` on this value can be `taken` in `call`, and if so, whether that proves the
+    /// call value to be zero.
+    fn outcome(&self, taken: bool, call: Call) -> Option<bool> {
+        if let Some(word) = self.as_word() {
+            return (taken == (word != Word::ZERO)).then_some(false);
+        }
+        if *self == Self::CallSize {
+            return taken.then_some(false);
+        }
+        let Some(condition) = self.as_condition() else {
+            return Some(false);
+        };
+        let implied = if taken {
+            condition.if_nonzero
+        } else {
+            condition.if_zero
+        };
+        if condition.predicate == Predicate::ValueIsZero {
+            return Some(implied == Some(true));
+        }
+        let holds = condition.predicate.holds_for(call.selector());
+        (implied.is_none() || holds.is_none() || implied == holds).then_some(false)
+    }
+}
+
 /// `op(a, b)` with `a` on top of the stack.
 fn binary(op: u8, a: Value, b: Value) -> Value {
     if let (Some(x), Some(y)) = (a.as_word(), b.as_word()) {
@@ -192,6 +296,9 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         // Only one operand can be tracked; keep the one that can prove a selector match.
         let keep = if y.proves_match_if_nonzero() { y } else { x };
         return weaken(op, keep);
+    }
+    if let Some(known) = compare_call_size(op, &a, &b) {
+        return Value::constant(Word::from_bool(known));
     }
     let (constant, other, constant_on_top) = match (&a, &b) {
         (Value::Const { word, .. }, _) => (Some(*word), &b, true),
@@ -210,24 +317,45 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         }
         match other {
             Value::CalldataHead => {
-                let shifted = (op == 0x1c && constant_on_top && word == SELECTOR_SHIFT)
-                    || (op == 0x04
-                        && !constant_on_top
-                        && Word::apply(0x1b, SELECTOR_SHIFT, Word::ONE) == Some(word));
-                if shifted {
+                if is_shift_down(op, word, constant_on_top) {
                     return Value::Selector(Rc::from([]));
+                }
+                if op == 0x16 && word == selector_mask() {
+                    return Value::Selector(Rc::from([LEFT_ALIGN]));
+                }
+                // The whole word equals `selector || 0..0`: the arguments decide as well.
+                if matches!(op, 0x14 | 0x03 | 0x18)
+                    && Word::apply(0x16, word, selector_mask()) == Some(word)
+                {
+                    let equal = Some(true);
+                    return Value::Condition(Rc::new(Condition {
+                        predicate: Predicate::Selector {
+                            hash: Rc::from([LEFT_ALIGN]),
+                            op: 0x14,
+                            constant: word,
+                            from_code: a.is_from_code() || b.is_from_code(),
+                        },
+                        if_nonzero: equal.filter(|_| op == 0x14),
+                        if_zero: equal.filter(|_| op != 0x14),
+                    }));
                 }
             }
             Value::Selector(hash) => {
-                // `XOR`/`SUB` are zero exactly when both sides are equal.
+                // `XOR`/`SUB` are zero exactly when both sides are equal. solc folds the `SUB` of a
+                // constant into the `ADD` of its negation, so the selector itself is not in the code.
                 let comparison = match (op, constant_on_top) {
-                    (0x14 | 0x03 | 0x18, _) => Some(0x14),
+                    (0x14 | 0x01 | 0x03 | 0x18, _) => Some(0x14),
                     (0x10, false) | (0x11, true) => Some(0x10),
                     (0x11, false) | (0x10, true) => Some(0x11),
                     _ => None,
                 };
                 if let Some(comparison) = comparison {
-                    let equal_is_nonzero = !matches!(op, 0x03 | 0x18);
+                    let equal_is_nonzero = !matches!(op, 0x01 | 0x03 | 0x18);
+                    let word = if op == 0x01 {
+                        Word::apply(0x03, Word::ZERO, word).unwrap_or(word)
+                    } else {
+                        word
+                    };
                     return Value::Condition(Rc::new(Condition {
                         predicate: Predicate::Selector {
                             hash: hash.clone(),
@@ -239,11 +367,22 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         if_zero: Some(!equal_is_nonzero),
                     }));
                 }
-                // The selector is already 32 bits wide, so solc's cleanup mask changes nothing.
-                let low_32 = Word::new(u32::MAX.into());
-                if op == 0x16 && hash.is_empty() && Word::apply(0x16, word, low_32) == Some(low_32)
+                // Only 32 bits can be set, so the compiler's cleanup masks change nothing.
+                let occupied = match hash.as_ref() {
+                    [] => Some(Word::new(u32::MAX.into())),
+                    [LEFT_ALIGN] => Some(selector_mask()),
+                    _ => None,
+                };
+                if op == 0x16
+                    && occupied.is_some_and(|bits| Word::apply(0x16, word, bits) == Some(bits))
                 {
                     return other.clone();
+                }
+                if hash.as_ref() == [LEFT_ALIGN] && is_shift_down(op, word, constant_on_top) {
+                    return Value::Selector(Rc::from([]));
+                }
+                if hash.is_empty() && op == 0x02 && word == left_align(Word::ONE) {
+                    return Value::Selector(Rc::from([LEFT_ALIGN]));
                 }
                 if hash.len() < MAX_HASH_STEPS {
                     let step = HashStep {
@@ -263,6 +402,25 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
     }
 }
 
+/// Comparisons with a constant that any calldata of at least four bytes decides.
+fn compare_call_size(op: u8, a: &Value, b: &Value) -> Option<bool> {
+    let four = Word::new(4);
+    match (op, a, b) {
+        // size < c, c > size
+        (0x10, Value::CallSize, c) | (0x11, c, Value::CallSize) => {
+            (c.as_word()? <= four).then_some(false)
+        }
+        // size > c, c < size
+        (0x11, Value::CallSize, c) | (0x10, c, Value::CallSize) => {
+            (c.as_word()? < four).then_some(true)
+        }
+        (0x14, Value::CallSize, c) | (0x14, c, Value::CallSize) => {
+            (c.as_word()? < four).then_some(false)
+        }
+        _ => None,
+    }
+}
+
 /// `AND`/`OR` of a condition with an unrelated value keeps one direction only: a nonzero `AND`
 /// needs both operands nonzero, a zero `OR` needs both operands zero.
 fn weaken(op: u8, mut condition: Condition) -> Value {
@@ -277,6 +435,9 @@ fn weaken(op: u8, mut condition: Condition) -> Value {
 fn is_zero(value: &Value) -> Value {
     if let Some(word) = value.as_word() {
         return Value::constant(Word::from_bool(word == Word::ZERO));
+    }
+    if *value == Value::CallSize {
+        return Value::ZERO;
     }
     value.as_condition().map_or(Value::Unknown, |c| {
         Value::Condition(Rc::new(Condition {
@@ -361,11 +522,11 @@ impl Memory {
             return;
         };
         let end = start.saturating_add(len.as_usize().unwrap_or(usize::MAX));
-        if end - start > MAX_TRACKED_WRITE {
-            self.forget_from(start, end);
-            return;
+        let tracked = end.min(start.saturating_add(MAX_TRACKED_WRITE));
+        if tracked < end {
+            self.forget_from(tracked, end);
         }
-        for at in start..end {
+        for at in start..tracked {
             let byte = byte_at(at - start);
             let unwritten = self.unwritten(at);
             let bytes = Rc::make_mut(&mut self.bytes);
@@ -542,6 +703,47 @@ impl Machine {
         }
     }
 
+    /// The same path with everything it computed forgotten.
+    fn forget(&self) -> Self {
+        Self {
+            value_rejected: self.value_rejected,
+            matched: self.matched,
+            ..Self::anywhere()
+        }
+    }
+
+    /// What comparing this state costs, in instructions.
+    fn weight(&self) -> usize {
+        (self.stack.len() + self.memory.bytes.len()) / 16
+    }
+
+    /// Replace what `insn` just computed from the calldata by its value in `call`.
+    fn assume(&mut self, call: Call, insn: &Instruction) {
+        let selector = call.selector();
+        let known = match self.stack.last() {
+            Some(Value::Unknown) if insn.opcode.byte == 0x36 => {
+                self.pop();
+                self.push(match call {
+                    Call::Empty => Value::ZERO,
+                    Call::Selector(_) => Value::CallSize,
+                });
+                return;
+            }
+            Some(Value::CalldataHead) if call == Call::Empty => Some(Word::ZERO),
+            Some(Value::Selector(hash)) => eval_hash(hash, selector),
+            // A nonzero value would contradict the selector.
+            Some(Value::Condition(c))
+                if (c.predicate.holds_for(selector))
+                    .is_some_and(|holds| c.if_nonzero == Some(!holds)) =>
+            {
+                Some(Word::ZERO)
+            }
+            _ => return,
+        };
+        self.pop();
+        self.push(known.map_or(Value::Unknown, Value::constant));
+    }
+
     /// Entry `n` of the operand stack, counted from the top.
     fn peek(&self, n: usize) -> Option<&Value> {
         self.stack.iter().rev().nth(n)
@@ -581,6 +783,8 @@ struct Path {
     insn: usize,
     machine: Machine,
     facts: Facts,
+    /// The path has changed state or called out, so the compiler's dispatcher is behind it.
+    late: bool,
 }
 
 enum Step {
@@ -600,7 +804,11 @@ struct Walker<'a> {
     insns: &'a [Instruction],
     code: &'a [u8],
     queue: VecDeque<Path>,
+    /// Paths behind a state change. They wait, so they cannot use up the dispatcher's budget.
+    late: VecDeque<Path>,
     found: Dispatcher,
+    /// Constants compared with the selector, whatever the result is used for.
+    candidates: BTreeSet<u32>,
 }
 
 /// Runtime bytes behind `insns`.
@@ -745,33 +953,110 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         insns,
         code,
         queue: VecDeque::new(),
+        late: VecDeque::new(),
         found: Dispatcher::default(),
+        candidates: BTreeSet::new(),
     };
-    walker.enter(0, Machine::at_call_start(), Facts::default());
+    walker.enter(0, Machine::at_call_start(), Facts::default(), false);
     walker.run();
+    walker.decide_candidates();
     walker.found
 }
 
+/// The calldata of a call that is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Empty,
+    /// At least four bytes, starting with this selector.
+    Selector(u32),
+}
+
+impl Call {
+    /// What `msg.sig` reads as; missing calldata is zero.
+    fn selector(self) -> u32 {
+        match self {
+            Self::Empty => 0,
+            Self::Selector(selector) => selector,
+        }
+    }
+}
+
+/// What a call can do.
+#[derive(Debug, Default)]
+struct Behavior {
+    blocks: BTreeSet<usize>,
+    /// PCs of state changes, calls, and successful ends.
+    effects: BTreeSet<usize>,
+    succeeds: bool,
+    /// Where the first path to succeed in a new way left the blocks of the unmatched call.
+    entry: Option<Entry>,
+}
+
+/// One path of a call.
+struct CallPath {
+    pc: usize,
+    machine: Machine,
+    entry: Option<Entry>,
+    /// It has done something that an unmatched call never does.
+    differs: bool,
+}
+
+impl Behavior {
+    /// `path` does something observable at `pc`.
+    fn observe(&mut self, pc: usize, path: &mut CallPath, baseline: Option<&Self>) {
+        self.effects.insert(pc);
+        path.differs |= baseline.is_some_and(|b| !b.effects.contains(&pc));
+    }
+
+    /// `path` ends in success at `pc`. Returns whether that shows a function.
+    fn succeed(&mut self, pc: usize, path: &mut CallPath, baseline: Option<&Self>) -> bool {
+        self.observe(pc, path, baseline);
+        self.succeeds = true;
+        self.entry = path.entry.filter(|_| path.differs);
+        self.entry.is_some()
+    }
+}
+
 impl Walker<'_> {
-    fn enter(&mut self, pc: usize, machine: Machine, facts: Facts) {
+    fn enter(&mut self, pc: usize, machine: Machine, facts: Facts, late: bool) {
         if let Some(block) = self.cfg.blocks.get(&pc) {
-            self.queue.push_back(Path {
+            let insn = block.insn_start;
+            self.enqueue(Path {
                 block_pc: pc,
-                insn: block.insn_start,
+                insn,
                 machine,
                 facts,
+                late,
             });
+        }
+    }
+
+    fn enqueue(&mut self, path: Path) {
+        if path.late {
+            self.late.push_back(path);
+        } else {
+            self.queue.push_back(path);
         }
     }
 
     fn run(&mut self) {
         let mut visits: HashMap<(usize, Machine), u8> = HashMap::new();
+        let mut late_visits: HashMap<usize, usize> = HashMap::new();
         let mut instructions = 0usize;
+        let mut late_instructions = 0usize;
         let mut blocks = 0usize;
-        while let Some(mut path) = self.queue.pop_front() {
+        while let Some(mut path) = self.queue.pop_front().or_else(|| self.late.pop_front()) {
             let block = &self.cfg.blocks[&path.block_pc];
             if path.insn == block.insn_start {
                 blocks += 1;
+                if path.late {
+                    late_instructions += path.machine.weight();
+                    let visit = late_visits.entry(path.block_pc).or_default();
+                    *visit += 1;
+                    if *visit > MAX_EXACT_VISITS {
+                        path.machine = path.machine.forget();
+                    }
+                }
                 // Identical states only differ in their assumptions. Explore the first as is and
                 // the second without any, which covers every later one.
                 let seen = visits
@@ -787,21 +1072,172 @@ impl Walker<'_> {
             if blocks > MAX_BLOCK_VISITS {
                 return;
             }
+            let (spent, limit) = if path.late {
+                (&mut late_instructions, MAX_LATE_INSTRUCTIONS)
+            } else {
+                (&mut instructions, MAX_INSTRUCTIONS)
+            };
             let mut step = Step::Next;
             while matches!(step, Step::Next) && path.insn < block.insn_end {
-                instructions += 1;
-                if instructions > MAX_INSTRUCTIONS {
+                *spent += 1;
+                if *spent > limit {
                     return;
                 }
                 step = execute(self.code, &mut path.machine, &self.insns[path.insn]);
                 path.insn += 1;
+                if let Some(Value::Condition(condition)) = path.machine.peek(0) {
+                    self.candidates.extend(condition.predicate.selector());
+                }
             }
             if let Step::Fork(_, _, bound) = &step {
                 // Each fork is a path to store and resume, so it spends the same budget.
-                instructions = instructions.saturating_add(*bound as usize);
+                *spent = spent.saturating_add(*bound as usize);
             }
             self.follow(path, step, block.end_pc);
         }
+    }
+
+    /// Run a call with each constant that was compared with the selector but not matched by the
+    /// compiler's dispatcher, and one with a selector that is not compared with anything.
+    fn decide_candidates(&mut self) {
+        if self.cfg.blocks.is_empty() {
+            return;
+        }
+        let known = |s: &u32| self.found.entries.contains_key(&s.to_be_bytes());
+        // Any selector will do. This one keeps clear of the values code tends to single out.
+        let unmatched = (0x9e37_79b9u32..).find(|s| !known(s) && !self.candidates.contains(s));
+        let mut budget = MAX_CALL_INSTRUCTIONS;
+        let Some(unmatched) =
+            unmatched.and_then(|s| self.follow_call(Call::Selector(s), None, &mut budget))
+        else {
+            return;
+        };
+        let candidates: Vec<u32> = (self.candidates.iter().copied())
+            .filter(|s| !known(s))
+            .collect();
+        // The walk also saw what the candidates do. It never misses a success, but may invent one.
+        if self.found.accepts_unmatched_calls && !unmatched.succeeds {
+            self.found.accepts_unmatched_calls = self
+                .follow_call(Call::Empty, None, &mut budget)
+                .is_none_or(|empty| empty.succeeds);
+        }
+        for selector in candidates {
+            let call = Call::Selector(selector);
+            let Some(behavior) = self.follow_call(call, Some(&unmatched), &mut budget) else {
+                return;
+            };
+            if let Some(entry) = behavior.entry {
+                self.found.entries.insert(selector.to_be_bytes(), entry);
+            }
+        }
+    }
+
+    /// Follow `call`, taking every branch that its first four bytes do not decide both ways.
+    ///
+    /// With a `baseline`, stop at the first path that succeeds after doing something the baseline
+    /// never does. Returns `None` when the budget runs out first.
+    fn follow_call(
+        &self,
+        call: Call,
+        baseline: Option<&Behavior>,
+        budget: &mut usize,
+    ) -> Option<Behavior> {
+        let mut behavior = Behavior::default();
+        let mut paths = VecDeque::from([CallPath {
+            pc: 0,
+            machine: Machine::at_call_start(),
+            entry: None,
+            differs: false,
+        }]);
+        let mut seen = HashSet::new();
+        let mut visits: HashMap<usize, usize> = HashMap::new();
+        while let Some(mut path) = paths.pop_front() {
+            let Some(block) = self.cfg.blocks.get(&path.pc) else {
+                // Running off the end of the code is an implicit `STOP`.
+                if behavior.succeed(path.pc, &mut path, baseline) {
+                    return Some(behavior);
+                }
+                continue;
+            };
+            let visit = visits.entry(path.pc).or_default();
+            *visit += 1;
+            if *visit > MAX_EXACT_VISITS {
+                path.machine = path.machine.forget();
+            }
+            *budget = budget.checked_sub(path.machine.weight())?;
+            if !seen.insert((path.pc, path.machine.clone(), path.differs)) {
+                continue;
+            }
+            behavior.blocks.insert(path.pc);
+            if baseline.is_some_and(|b| !b.blocks.contains(&path.pc)) {
+                path.entry.get_or_insert(Entry {
+                    pc: path.pc,
+                    value_rejected: path.machine.value_rejected,
+                    from_table: false,
+                    in_source: true,
+                });
+            }
+            let mut next = vec![(block.end_pc, path.machine.value_rejected)];
+            for insn in &self.insns[block.insn_start..block.insn_end] {
+                *budget = budget.checked_sub(1)?;
+                let step = execute(self.code, &mut path.machine, insn);
+                path.machine.assume(call, insn);
+                let (target, condition) = match step {
+                    Step::Next => continue,
+                    Step::Fork(..) => {
+                        path.machine.push(Value::Unknown);
+                        continue;
+                    }
+                    Step::Abort => {
+                        next.clear();
+                        break;
+                    }
+                    Step::Accept => {
+                        if !insn.opcode.is_terminator {
+                            behavior.observe(insn.pc, &mut path, baseline);
+                            continue;
+                        }
+                        if behavior.succeed(insn.pc, &mut path, baseline) {
+                            return Some(behavior);
+                        }
+                        next.clear();
+                        break;
+                    }
+                    Step::Jump(target) => (target, Value::constant(Word::ONE)),
+                    Step::Branch(target, condition) => (target, condition),
+                };
+                let before = path.machine.value_rejected;
+                let outcome = |taken| condition.outcome(taken, call);
+                next.clear();
+                if let Some(value_is_zero) = outcome(false) {
+                    next.push((block.end_pc, before || value_is_zero));
+                }
+                if let Some(value_is_zero) = outcome(true) {
+                    match target.as_word() {
+                        Some(word) => next.extend(
+                            word.as_usize()
+                                .filter(|pc| self.cfg.valid_jumpdests.contains(pc))
+                                .map(|pc| (pc, before || value_is_zero)),
+                        ),
+                        // Real code follows, it just cannot be named. A failed test is static.
+                        None if behavior.succeed(insn.pc, &mut path, baseline) => {
+                            return Some(behavior);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            paths.extend(next.into_iter().map(|(pc, value_rejected)| CallPath {
+                pc,
+                machine: Machine {
+                    value_rejected,
+                    ..path.machine.clone()
+                },
+                entry: path.entry,
+                differs: path.differs,
+            }));
+        }
+        Some(behavior)
     }
 
     fn follow(&mut self, path: Path, step: Step, next_pc: usize) {
@@ -810,19 +1246,33 @@ impl Walker<'_> {
             insn,
             machine,
             facts,
+            late,
         } = path;
         match step {
             Step::Next if self.cfg.blocks.contains_key(&next_pc) => {
-                self.enter(next_pc, machine, facts);
+                self.enter(next_pc, machine, facts, late);
             }
             // Running off the end of the code is an implicit `STOP`.
-            Step::Next | Step::Accept => {
-                self.found.accepts_unmatched_calls |= machine.matched.is_none();
+            Step::Next => self.found.accepts_unmatched_calls |= machine.matched.is_none(),
+            Step::Accept if machine.matched.is_some() => {}
+            Step::Accept => {
+                self.found.accepts_unmatched_calls = true;
+                let ended = self.insns[insn - 1].opcode.is_terminator;
+                if !ended {
+                    self.late.push_back(Path {
+                        block_pc,
+                        insn,
+                        machine,
+                        facts,
+                        late: true,
+                    });
+                }
             }
             Step::Abort => {}
-            Step::Jump(target) => self.jump(block_pc, &target, machine, facts),
+            Step::Jump(target) => self.jump(block_pc, &target, machine, facts, late),
             Step::Branch(target, condition) => {
-                self.branch(block_pc, next_pc, target, &condition, machine, facts);
+                let from = (block_pc, next_pc);
+                self.branch(from, target, &condition, machine, facts, late);
             }
             Step::Fork(step, hash, bound) => {
                 self.found.blocks.insert(block_pc);
@@ -837,18 +1287,26 @@ impl Walker<'_> {
                         constant,
                         from_code: false,
                     };
-                    self.queue.push_back(Path {
+                    self.enqueue(Path {
                         block_pc,
                         insn,
                         machine: fork,
                         facts: facts.with(predicate, true),
+                        late,
                     });
                 }
             }
         }
     }
 
-    fn jump(&mut self, block_pc: usize, target: &Value, machine: Machine, facts: Facts) {
+    fn jump(
+        &mut self,
+        block_pc: usize,
+        target: &Value,
+        machine: Machine,
+        facts: Facts,
+        late: bool,
+    ) {
         let Value::Const { word, from_code } = target else {
             // Real code follows, it just cannot be named. A failed dispatch would be static.
             self.found.accepts_unmatched_calls |= machine.matched.is_none();
@@ -863,30 +1321,42 @@ impl Walker<'_> {
         if *from_code {
             self.found.blocks.insert(block_pc);
             if let Some(selector) = machine.matched {
-                self.record(selector, pc, machine.value_rejected, true);
+                let entry = Entry {
+                    pc,
+                    value_rejected: machine.value_rejected,
+                    from_table: true,
+                    in_source: late,
+                };
+                self.record(selector, entry);
                 return;
             }
         }
-        self.enter(pc, machine, facts);
+        self.enter(pc, machine, facts, late);
     }
 
     fn branch(
         &mut self,
-        block_pc: usize,
-        next_pc: usize,
+        (block_pc, next_pc): (usize, usize),
         target: Value,
         condition: &Value,
         machine: Machine,
         facts: Facts,
+        late: bool,
     ) {
         let constant = condition.as_word().map(|word| word != Word::ZERO);
         let condition = condition.as_condition();
+        let mut in_source = false;
         if let Some(Condition {
-            predicate: Predicate::Selector { .. },
+            predicate: Predicate::Selector { hash, .. },
             ..
-        }) = condition
+        }) = &condition
         {
-            self.found.blocks.insert(block_pc);
+            in_source |= hash.first() == Some(&LEFT_ALIGN);
+            if in_source || late {
+                self.found.source_blocks.insert(block_pc);
+            } else {
+                self.found.blocks.insert(block_pc);
+            }
         }
         for taken in [true, false] {
             if constant.is_some_and(|c| c != taken) {
@@ -911,6 +1381,15 @@ impl Walker<'_> {
                         constant,
                         from_code,
                     } => {
+                        if in_source
+                            && holds
+                            && let Some(selector) = c.predicate.selector()
+                        {
+                            // One selector gets here, and it is a candidate already. Zero is also
+                            // what a call without calldata reads; that call is followed later.
+                            self.found.accepts_unmatched_calls |= selector == 0;
+                            continue;
+                        }
                         facts = facts.with(c.predicate.clone(), holds);
                         if hash.is_empty() && *op == 0x14 && holds {
                             proven = Some((*constant, *from_code));
@@ -928,7 +1407,13 @@ impl Walker<'_> {
                     continue;
                 };
                 if machine.matched.is_none() {
-                    self.record(selector, pc, machine.value_rejected, false);
+                    let entry = Entry {
+                        pc,
+                        value_rejected: machine.value_rejected,
+                        from_table: false,
+                        in_source: late,
+                    };
+                    self.record(selector, entry);
                 }
                 if !from_code {
                     continue;
@@ -936,9 +1421,9 @@ impl Walker<'_> {
                 machine.matched = Some(selector);
             }
             if taken {
-                self.jump(block_pc, &to, machine, facts);
+                self.jump(block_pc, &to, machine, facts, late);
             } else if self.cfg.blocks.contains_key(&next_pc) {
-                self.enter(next_pc, machine, facts);
+                self.enter(next_pc, machine, facts, late);
             } else {
                 self.found.accepts_unmatched_calls |= machine.matched.is_none();
             }
@@ -953,20 +1438,15 @@ impl Walker<'_> {
         }
     }
 
-    fn record(&mut self, selector: [u8; 4], pc: usize, value_rejected: bool, from_table: bool) {
-        let found = Entry {
-            pc,
-            value_rejected,
-            from_table,
-        };
+    fn record(&mut self, selector: [u8; 4], found: Entry) {
         self.found
             .entries
             .entry(selector)
             .and_modify(|entry| {
-                if from_table && !entry.from_table {
+                if found.from_table && !entry.from_table {
                     *entry = found;
-                } else if entry.from_table == from_table {
-                    entry.value_rejected &= value_rejected;
+                } else if entry.from_table == found.from_table {
+                    entry.value_rejected &= found.value_rejected;
                 }
             })
             .or_insert(found);

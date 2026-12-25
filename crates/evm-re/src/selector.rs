@@ -122,7 +122,9 @@ pub fn analyze_dispatch_and_events(
         functions,
         events,
         has_fallback_or_receive: dispatcher.accepts_unmatched_calls,
-        dispatcher_blocks: dispatcher.blocks.into_iter().collect(),
+        dispatcher_blocks: (dispatcher.blocks.union(&dispatcher.source_blocks))
+            .copied()
+            .collect(),
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
     }
@@ -170,7 +172,10 @@ fn infer_function_mutability(
     // A library cannot declare `payable`, so solc emits no call-value check for it.
     let mutability = if !has_nonpayable_guard && !traits.library {
         Mutability::Payable
-    } else if modifies_state || stopped_early(cfg, &reachable) {
+    } else if modifies_state
+        || stopped_early(cfg, &reachable)
+        || entry.in_source && has_unresolved_dynamic_jumps
+    {
         // Unexplored code may write, so `view` would be a claim without evidence.
         Mutability::Nonpayable
     } else if reads_state || has_unresolved_dynamic_jumps {
