@@ -1,0 +1,774 @@
+//! Follows one call through the code, as long as there is only one way that it can go.
+//!
+//! The arguments of the call are unknown, but well-formed: a `uint8` is a word of which only the lowest
+//! byte is unknown. The checks that solc makes on arguments then have a known result, and so has nearly
+//! everything else in a function that only returns a variable. As soon as a jump depends on something
+//! unknown, or an instruction has an effect, the call is given up, so what is found holds for every
+//! such call in every state of the chain.
+
+use crate::disasm::Instruction;
+use crate::selector::word::Word;
+use std::collections::{BTreeSet, HashMap};
+use tiny_keccak::{Hasher, Keccak};
+
+/// Bytes of memory that a call may use.
+const MAX_MEMORY: usize = 1 << 14;
+/// Sources nested in one another that are kept apart. Deeper ones are just some word.
+const MAX_DEPTH: u8 = 8;
+const MAX_STACK: usize = 1024;
+
+/// The number of a word in [`Sources`]: equal words have equal numbers.
+type Term = u32;
+
+/// Where unknown bytes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Source {
+    /// The argument with this number, and whether it is a `bool`.
+    Argument(u32, bool),
+    /// The word of storage in this slot.
+    Load(Term),
+    /// `keccak256(first . second)`.
+    Hash(Term, Term),
+    /// `keccak256(slot)` for a slot that is not known.
+    Data(Term),
+    /// A number of words behind a hash.
+    Behind(Term, u64),
+    /// Whether a word is zero, or not zero.
+    IsZero(Term),
+    IsNotZero(Term),
+    /// What an instruction without operands gives, the same during the whole call.
+    Environment(u8),
+    /// Anything else, with a number of its own, and whether it is zero or one.
+    Other(u32, bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Byte {
+    Literal(u8),
+    /// A byte of a source, counted from the lowest one.
+    Of(u32, u8),
+}
+
+pub(super) const ZERO: Byte = Byte::Literal(0);
+
+/// Bytes of a word from the lowest to the highest.
+pub(super) type Bytes = [Byte; 32];
+
+/// Bytes of one source that are next to each other in a word that is zero otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Run {
+    /// Place in the word, place in the source, and number of bytes.
+    pub(super) at: u8,
+    pub(super) from: u8,
+    pub(super) len: u8,
+    pub(super) source: Source,
+}
+
+pub(super) fn literal(word: Word) -> Bytes {
+    let bytes = word.to_be_bytes();
+    std::array::from_fn(|i| Byte::Literal(bytes[31 - i]))
+}
+
+pub(super) fn known(bytes: &Bytes) -> Option<Word> {
+    let mut word = [0; 32];
+    for (byte, out) in bytes.iter().zip(word.iter_mut().rev()) {
+        let Byte::Literal(value) = byte else {
+            return None;
+        };
+        *out = *value;
+    }
+    Some(Word::from_be_bytes(word))
+}
+
+fn small(bytes: &Bytes) -> Option<usize> {
+    known(bytes)?.as_usize().filter(|&n| n < 1 << 31)
+}
+
+fn keccak(bytes: &[u8]) -> Word {
+    let mut hash = [0; 32];
+    let mut hasher = Keccak::v256();
+    hasher.update(bytes);
+    hasher.finalize(&mut hash);
+    Word::from_be_bytes(hash)
+}
+
+/// All words that something was done with, and all sources, so that a number can stand for each.
+#[derive(Debug, Default)]
+pub(super) struct Sources {
+    words: Vec<Bytes>,
+    terms: HashMap<Bytes, Term>,
+    list: Vec<(Source, u8)>,
+    numbers: HashMap<Source, u32>,
+    others: u32,
+}
+
+impl Sources {
+    pub(super) fn term(&mut self, bytes: &Bytes) -> Term {
+        let next = self.words.len() as Term;
+        let term = *self.terms.entry(*bytes).or_insert(next);
+        if term == next {
+            self.words.push(*bytes);
+        }
+        term
+    }
+
+    pub(super) fn bytes(&self, term: Term) -> Bytes {
+        self.words[term as usize]
+    }
+
+    /// The word that storage has in `slot`.
+    pub(super) fn load(&mut self, slot: &Bytes) -> Bytes {
+        let slot = self.term(slot);
+        self.word(Source::Load(slot), 32)
+    }
+
+    fn depth(&self, term: Term) -> u8 {
+        let depth = |byte: &Byte| match byte {
+            Byte::Literal(_) => 0,
+            Byte::Of(source, _) => self.list[*source as usize].1,
+        };
+        (self.words[term as usize].iter().map(depth).max()).unwrap_or(0)
+    }
+
+    /// The word of which the lowest `len` bytes come from `source`, and the others are zero.
+    pub(super) fn word(&mut self, source: Source, len: usize) -> Bytes {
+        let depth = match source {
+            Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
+            Source::IsZero(a) | Source::IsNotZero(a) => 1 + self.depth(a),
+            Source::Hash(a, b) => 1 + self.depth(a).max(self.depth(b)),
+            _ => 0,
+        };
+        if depth > MAX_DEPTH {
+            return self.other(len == 1);
+        }
+        let next = self.list.len() as u32;
+        let number = *self.numbers.entry(source).or_insert(next);
+        if number == next {
+            self.list.push((source, depth));
+        }
+        std::array::from_fn(|i| {
+            if i < len {
+                Byte::Of(number, i as u8)
+            } else {
+                ZERO
+            }
+        })
+    }
+
+    fn other(&mut self, is_bool: bool) -> Bytes {
+        self.others += 1;
+        self.word(
+            Source::Other(self.others, is_bool),
+            if is_bool { 1 } else { 32 },
+        )
+    }
+
+    /// The first slot that was read.
+    pub(super) fn first_load(&self) -> Option<Bytes> {
+        self.list.iter().find_map(|(source, _)| match source {
+            Source::Load(slot) => Some(self.bytes(*slot)),
+            _ => None,
+        })
+    }
+
+    /// The only source of `bytes`, if they are one piece of it and zeros.
+    pub(super) fn run(&self, bytes: &Bytes) -> Option<Run> {
+        let is_known = |byte: &Byte| matches!(byte, Byte::Literal(_));
+        let at = bytes.iter().position(|byte| !is_known(byte))?;
+        let len = bytes[at..]
+            .iter()
+            .take_while(|byte| !is_known(byte))
+            .count();
+        let Byte::Of(source, from) = bytes[at] else {
+            return None;
+        };
+        let is_piece = (bytes[at..at + len].iter().enumerate())
+            .all(|(i, byte)| *byte == Byte::Of(source, from + i as u8));
+        let mut rest = bytes[..at].iter().chain(&bytes[at + len..]);
+        (is_piece && rest.all(|byte| *byte == ZERO)).then(|| Run {
+            at: at as u8,
+            from,
+            len: len as u8,
+            source: self.list[source as usize].0,
+        })
+    }
+
+    fn is_bool(&self, bytes: &Bytes) -> bool {
+        self.largest(bytes) <= Word::ONE
+    }
+
+    /// The largest number that `bytes` can be.
+    fn largest(&self, bytes: &Bytes) -> Word {
+        let mut word = [0; 32];
+        for (byte, out) in bytes.iter().zip(word.iter_mut().rev()) {
+            *out = match byte {
+                Byte::Literal(value) => *value,
+                Byte::Of(source, 0) => match self.list[*source as usize].0 {
+                    Source::Argument(_, true)
+                    | Source::IsZero(_)
+                    | Source::IsNotZero(_)
+                    | Source::Other(_, true) => 1,
+                    _ => 0xff,
+                },
+                Byte::Of(..) => 0xff,
+            };
+        }
+        Word::from_be_bytes(word)
+    }
+
+    fn smallest(&self, bytes: &Bytes) -> Word {
+        let is_literal = |byte: Byte| matches!(byte, Byte::Literal(_));
+        known(&bytes.map(|byte| if is_literal(byte) { byte } else { ZERO })).unwrap_or(Word::ZERO)
+    }
+
+    fn is_zero(&mut self, bytes: &Bytes) -> Bytes {
+        if self.smallest(bytes) > Word::ZERO {
+            return literal(Word::ZERO);
+        }
+        if known(bytes).is_some() {
+            return literal(Word::ONE);
+        }
+        if self.is_bool(bytes)
+            && let Some(run) = self.run(bytes)
+        {
+            match run.source {
+                Source::IsZero(inner) if self.is_bool(&self.bytes(inner)) => {
+                    return self.bytes(inner);
+                }
+                Source::IsZero(inner) => return self.word(Source::IsNotZero(inner), 1),
+                Source::IsNotZero(inner) => return self.word(Source::IsZero(inner), 1),
+                _ => {}
+            }
+        }
+        let term = self.term(bytes);
+        self.word(Source::IsZero(term), 1)
+    }
+
+    pub(super) fn binary(&mut self, op: u8, a: &Bytes, b: &Bytes) -> Bytes {
+        let (x, y) = (known(a), known(b));
+        if let (Some(x), Some(y)) = (x, y)
+            && let Some(result) = Word::apply(op, x, y).or_else(|| signed(op, x, y))
+        {
+            return literal(result);
+        }
+        let by_bytes = |f: fn(Byte, Byte) -> Option<Byte>| -> Option<Bytes> {
+            let mut out = [ZERO; 32];
+            for (i, out) in out.iter_mut().enumerate() {
+                *out = f(a[i], b[i]).or_else(|| f(b[i], a[i]))?;
+            }
+            Some(out)
+        };
+        let found = match op {
+            0x01 if x == Some(Word::ZERO) => Some(*b),
+            0x01 | 0x03 if y == Some(Word::ZERO) => Some(*a),
+            0x03 if a == b => Some(literal(Word::ZERO)),
+            0x01 => (small(b).map(|by| (a, by)))
+                .or_else(|| small(a).map(|by| (b, by)))
+                .and_then(|(hash, by)| self.behind(hash, by as u64)),
+            0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
+                .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),
+            // solc halves the lowest byte of a text's slot to get its length.
+            0x04 if y == Some(Word::new(2)) => Some(self.halved(a)),
+            0x1c if x == Some(Word::ONE) => Some(self.halved(b)),
+            0x04 => (y.and_then(byte_shift)).map(|by| shifted(a, -(by as isize))),
+            0x1b | 0x1c => (small(a).filter(|bits| bits % 8 == 0)).map(|bits| {
+                let by = (bits / 8).min(32) as isize;
+                shifted(b, if op == 0x1b { by } else { -by })
+            }),
+            0x10 | 0x11 => {
+                let (a, b) = if op == 0x10 { (a, b) } else { (b, a) };
+                if self.largest(a) < self.smallest(b) {
+                    Some(literal(Word::ONE))
+                } else if self.smallest(a) >= self.largest(b) {
+                    Some(literal(Word::ZERO))
+                } else {
+                    None
+                }
+            }
+            0x14 if a == b => Some(literal(Word::ONE)),
+            0x14 if x == Some(Word::ZERO) => Some(self.is_zero(b)),
+            0x14 if y == Some(Word::ZERO) => Some(self.is_zero(a)),
+            0x14 => {
+                let differs = |(a, b): (&Byte, &Byte)| matches!((a, b), (Byte::Literal(a), Byte::Literal(b)) if a != b);
+                (a.iter().zip(b).any(differs)).then(|| literal(Word::ZERO))
+            }
+            0x16 => by_bytes(|a, b| match (a, b) {
+                (Byte::Literal(a), Byte::Literal(b)) => Some(Byte::Literal(a & b)),
+                (Byte::Literal(0), _) => Some(ZERO),
+                (Byte::Literal(0xff), b) => Some(b),
+                _ => (a == b).then_some(a),
+            }),
+            0x17 => by_bytes(|a, b| match (a, b) {
+                (Byte::Literal(a), Byte::Literal(b)) => Some(Byte::Literal(a | b)),
+                (Byte::Literal(0), b) => Some(b),
+                (Byte::Literal(0xff), _) => Some(Byte::Literal(0xff)),
+                _ => (a == b).then_some(a),
+            }),
+            0x18 => by_bytes(|a, b| match (a, b) {
+                (Byte::Literal(a), Byte::Literal(b)) => Some(Byte::Literal(a ^ b)),
+                (Byte::Literal(0), b) => Some(b),
+                _ => (a == b).then_some(ZERO),
+            }),
+            _ => None,
+        };
+        found.unwrap_or_else(|| self.other(matches!(op, 0x10..=0x14)))
+    }
+
+    /// Half of the number `bytes`. Bytes that are not known in full are just some bytes.
+    fn halved(&mut self, bytes: &Bytes) -> Bytes {
+        let other = self.other(false);
+        std::array::from_fn(
+            |i| match (bytes[i], bytes.get(i + 1).copied().unwrap_or(ZERO)) {
+                (Byte::Literal(low), Byte::Literal(high)) => Byte::Literal(low >> 1 | high << 7),
+                _ => other[i],
+            },
+        )
+    }
+
+    /// The word `by` slots behind `hash`.
+    fn behind(&mut self, hash: &Bytes, by: u64) -> Option<Bytes> {
+        let run = self.run(hash).filter(|run| run.len == 32)?;
+        match run.source {
+            Source::Hash(..) | Source::Data(_) => {
+                let start = self.term(hash);
+                Some(self.word(Source::Behind(start, by), 32))
+            }
+            Source::Behind(start, at) => {
+                let at = at.checked_add(by)?;
+                Some(self.word(Source::Behind(start, at), 32))
+            }
+            _ => None,
+        }
+    }
+
+    /// `keccak256` of the only word `slot`: where solc puts the data of what is in this slot.
+    pub(super) fn data(&mut self, slot: &Bytes) -> Bytes {
+        match known(slot) {
+            Some(slot) => literal(keccak(&slot.to_be_bytes())),
+            None => {
+                let slot = self.term(slot);
+                self.word(Source::Data(slot), 32)
+            }
+        }
+    }
+}
+
+/// `SLT` and `SGT`, which solc uses to check the length of the calldata.
+fn signed(op: u8, a: Word, b: Word) -> Option<Word> {
+    let is_negative = |word: Word| word.to_be_bytes()[0] >= 0x80;
+    let is_less = |a: Word, b: Word| match (is_negative(a), is_negative(b)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => a < b,
+    };
+    match op {
+        0x12 => Some(Word::from_bool(is_less(a, b))),
+        0x13 => Some(Word::from_bool(is_less(b, a))),
+        _ => None,
+    }
+}
+
+/// `2**(8 * n)` as `n`.
+fn byte_shift(word: Word) -> Option<usize> {
+    let bytes = word.to_be_bytes();
+    let at = bytes.iter().position(|&b| b != 0)?;
+    let is_power = bytes[at] == 1 && bytes[at + 1..].iter().all(|&b| b == 0);
+    is_power.then_some(31 - at)
+}
+
+/// `bytes` moved to the high end by a number of places.
+fn shifted(bytes: &Bytes, by: isize) -> Bytes {
+    std::array::from_fn(|i| {
+        let from = usize::try_from(i as isize - by).ok();
+        from.and_then(|from| bytes.get(from))
+            .copied()
+            .unwrap_or(ZERO)
+    })
+}
+
+/// How a call ends if there is only one way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum End {
+    /// Data from the lowest address on.
+    Return(Vec<Byte>),
+    Revert(Vec<Byte>),
+}
+
+pub(super) struct Program<'a> {
+    pub(super) code: &'a [u8],
+    pub(super) insns: &'a [Instruction],
+    pub(super) jumpdests: &'a BTreeSet<usize>,
+}
+
+pub(super) struct Call<'a> {
+    pub(super) calldata: &'a [Byte],
+    pub(super) is_payable: bool,
+    /// What is in some slots.
+    pub(super) storage: &'a [(Bytes, Bytes)],
+}
+
+impl Program<'_> {
+    /// How `call` ends, or `None` if that depends on something unknown, has an effect other than the
+    /// result, or takes more than `budget`.
+    pub(super) fn follow(
+        &self,
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+    ) -> Option<End> {
+        let mut stack: Vec<Bytes> = Vec::new();
+        let mut memory: Vec<Byte> = Vec::new();
+        let mut at = 0;
+        loop {
+            *budget = budget.checked_sub(1)?;
+            let insn = self.insns.get(at)?;
+            at += 1;
+            let op = insn.opcode;
+            if op.is_unknown() || stack.len() >= MAX_STACK {
+                return None;
+            }
+            if op.is_push() {
+                // A `PUSH` that the end of the code cuts off.
+                if insn.immediate.len() != usize::from(op.immediate_len) {
+                    return None;
+                }
+                stack.push(literal(Word::from_be_bytes(insn.imm_as_word32()?)));
+                continue;
+            }
+            if let Some(depth) = op.dup_depth() {
+                stack.push(stack[stack.len().checked_sub(depth.into())?]);
+                continue;
+            }
+            if let Some(depth) = op.swap_depth() {
+                let top = stack.len().checked_sub(1)?;
+                stack.swap(top, top.checked_sub(depth.into())?);
+                continue;
+            }
+            let mut inputs = [[ZERO; 32]; 4];
+            for input in inputs.get_mut(..op.inputs.into())? {
+                *input = stack.pop()?;
+            }
+            let [a, b, c, _] = &inputs;
+            // The start of `len` bytes of memory, which exist from now on.
+            let mut room = |from: &Bytes, len: usize| {
+                if len == 0 {
+                    return Some(0);
+                }
+                let from = small(from)?;
+                let end = from.checked_add(len).filter(|&end| end <= MAX_MEMORY)?;
+                *budget = budget.checked_sub(len / 32)?;
+                if memory.len() < end {
+                    memory.resize(end.next_multiple_of(32), ZERO);
+                }
+                Some(from)
+            };
+            let result = match op.byte {
+                0x00 => return Some(End::Return(Vec::new())),
+                0xf3 | 0xfd => {
+                    let len = small(b)?;
+                    let from = room(a, len)?;
+                    let data = memory[from..from + len].to_vec();
+                    return Some(if op.byte == 0xf3 {
+                        End::Return(data)
+                    } else {
+                        End::Revert(data)
+                    });
+                }
+                0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
+                    sources.binary(op.byte, a, b)
+                }
+                0x15 => sources.is_zero(a),
+                0x19 => match known(a).and_then(|word| Word::apply_unary(0x19, word)) {
+                    Some(word) => literal(word),
+                    None => sources.other(false),
+                },
+                0x20 => {
+                    let len = small(b)?;
+                    let from = room(a, len)?;
+                    let data = &memory[from..from + len];
+                    let word = |at: usize| -> Bytes { std::array::from_fn(|i| data[at + 31 - i]) };
+                    let literals = data.iter().map(|byte| match byte {
+                        Byte::Literal(byte) => Some(*byte),
+                        Byte::Of(..) => None,
+                    });
+                    match (literals.collect::<Option<Vec<u8>>>(), len) {
+                        (_, 32) => sources.data(&word(0)),
+                        (_, 64) => {
+                            let (key, slot) = (sources.term(&word(0)), sources.term(&word(32)));
+                            sources.word(Source::Hash(key, slot), 32)
+                        }
+                        (Some(bytes), _) => literal(keccak(&bytes)),
+                        _ => sources.other(false),
+                    }
+                }
+                0x34 if call.is_payable => sources.other(false),
+                0x34 => literal(Word::ZERO),
+                0x35 => {
+                    // Arguments that are not there read as zero, but then the call is not well-formed.
+                    let from = small(a)?;
+                    let end = from.checked_add(32)?;
+                    let is_selector = from == 0;
+                    if end > call.calldata.len() && !is_selector {
+                        return None;
+                    }
+                    let byte = |i: usize| call.calldata.get(from + 31 - i).copied();
+                    std::array::from_fn(|i| byte(i).unwrap_or(ZERO))
+                }
+                0x36 => literal(Word::new(call.calldata.len() as u128)),
+                0x37 | 0x39 | 0x5e => {
+                    let len = small(c)?;
+                    let from = small(b)?;
+                    let to = room(a, len)?;
+                    if op.byte == 0x5e {
+                        let from = room(b, len)?;
+                        memory.copy_within(from..from + len, to);
+                    } else {
+                        for i in 0..len {
+                            memory[to + i] = if op.byte == 0x37 {
+                                *call.calldata.get(from + i)?
+                            } else {
+                                Byte::Literal(self.code.get(from + i).copied().unwrap_or(0))
+                            };
+                        }
+                    }
+                    continue;
+                }
+                0x38 => literal(Word::new(self.code.len() as u128)),
+                0x3d => literal(Word::ZERO),
+                0x30 | 0x33 => sources.word(Source::Environment(op.byte), 20),
+                0x42 | 0x43 | 0x46 => sources.word(Source::Environment(op.byte), 32),
+                0x50 | 0x5b => continue,
+                0x51 => {
+                    let from = room(a, 32)?;
+                    std::array::from_fn(|i| memory[from + 31 - i])
+                }
+                0x52 => {
+                    let to = room(a, 32)?;
+                    for (i, byte) in b.iter().enumerate() {
+                        memory[to + 31 - i] = *byte;
+                    }
+                    continue;
+                }
+                0x53 => {
+                    let to = room(a, 1)?;
+                    memory[to] = b[0];
+                    continue;
+                }
+                0x54 => match call.storage.iter().find(|(slot, _)| slot == a) {
+                    Some((_, word)) => *word,
+                    None => sources.load(a),
+                },
+                0x56 | 0x57 => {
+                    let is_taken = op.byte == 0x56 || {
+                        let is_zero = sources.is_zero(b);
+                        known(&is_zero)? == Word::ZERO
+                    };
+                    if is_taken {
+                        let target = small(a).filter(|target| self.jumpdests.contains(target))?;
+                        at = (self.insns)
+                            .binary_search_by_key(&target, |insn| insn.pc)
+                            .ok()?;
+                    }
+                    continue;
+                }
+                0x58 => literal(Word::new(insn.pc as u128)),
+                // What these give is not known, but they have no effect.
+                0x08
+                | 0x09
+                | 0x31
+                | 0x32
+                | 0x3a
+                | 0x3b
+                | 0x3f..=0x41
+                | 0x44
+                | 0x45
+                | 0x47..=0x4a
+                | 0x5a
+                | 0x5c => sources.other(false),
+                _ => return None,
+            };
+            stack.push(result);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfg::ControlFlowGraph;
+    use crate::disasm::disassemble;
+
+    fn follow(body: &str, calldata: &[Byte], budget: &mut usize) -> (Option<End>, Sources) {
+        let code = hex::decode(body.replace(' ', "")).unwrap();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = Program {
+            code: &code,
+            insns: &insns,
+            jumpdests: &cfg.valid_jumpdests,
+        };
+        let call = Call {
+            calldata,
+            is_payable: false,
+            storage: &[],
+        };
+        let mut sources = Sources::default();
+        let end = program.follow(&call, &mut sources, budget);
+        (end, sources)
+    }
+
+    /// The word that `body` leaves on the stack, computed from two slots that are read first.
+    fn word(body: &str) -> Option<(Bytes, Sources)> {
+        let code = format!("6001 54 5f 54 {body} 5f 52 6020 5f f3");
+        let (end, sources) = follow(&code, &[], &mut 1000);
+        let Some(End::Return(data)) = end else {
+            return None;
+        };
+        assert_eq!(data.len(), 32);
+        Some((std::array::from_fn(|i| data[31 - i]), sources))
+    }
+
+    /// Place, place in the slot, and number of bytes of slot 0 in the word that `body` computes from it.
+    fn piece(body: &str) -> Option<(u8, u8, u8)> {
+        let (word, sources) = word(body)?;
+        let run = sources.run(&word)?;
+        let is_slot = matches!(run.source, Source::Load(slot) if sources.bytes(slot) == [ZERO; 32]);
+        is_slot.then_some((run.at, run.from, run.len))
+    }
+
+    #[test]
+    fn shifts_and_masks_by_bytes_move_them() {
+        assert_eq!(piece(""), Some((0, 0, 32)));
+        assert_eq!(piece("60ff 16"), Some((0, 0, 1)));
+        assert_eq!(piece("60a0 1c 60ff 16"), Some((0, 20, 1)));
+        assert_eq!(piece("610100 90 04 61ffff 16"), Some((0, 1, 2)));
+        assert_eq!(piece("60e0 1b"), Some((28, 0, 4)));
+        assert_eq!(piece("610100 02"), Some((1, 0, 31)));
+        assert_eq!(piece("610100 1c"), None);
+    }
+
+    /// What looks like a part of the slot, but is not.
+    #[test]
+    fn other_operations_give_other_words() {
+        for body in [
+            "607f 16",                 // some bits of a byte
+            "6001 1c",                 // half of it
+            "6003 1b",                 // eight times
+            "6001 01",                 // one more
+            "600a 90 04",              // a tenth
+            "6001 18",                 // the lowest bit flipped
+            "19",                      // all bits flipped
+            "60ff 17",                 // the lowest byte set
+            "02",                      // times another slot
+            "60ff 16 60ff 6008 1b 17", // another byte set
+            "5f 0b",                   // sign-extended
+        ] {
+            assert_eq!(piece(body), None, "{body}");
+        }
+    }
+
+    /// The lowest bit of a byte is the highest one of the byte below it.
+    #[test]
+    fn half_of_a_number_that_is_known_in_part() {
+        let low = |body: &str| known(&word(&format!("61ffff 19 16 {body} 60ff 16"))?.0);
+        assert_eq!(low("610106 17 6001 1c"), Some(Word::new(0x83)));
+        assert_eq!(low("6006 17 6002 90 04"), Some(Word::new(3)));
+        assert_eq!(low("6001 1c 6008 1c"), None);
+    }
+
+    #[test]
+    fn comparisons_are_only_decided_if_they_must_be() {
+        let known_result = |body: &str| known(&word(body)?.0);
+        // One byte is lower than 256, and not always lower than 255.
+        assert_eq!(known_result("610100 90 60ff 16 10"), Some(Word::ONE));
+        assert_eq!(known_result("60ff 90 60ff 16 10"), None);
+        assert_eq!(known_result("60ff 90 60ff 16 11"), Some(Word::ZERO));
+        assert_eq!(known_result("60fe 90 60ff 16 11"), None);
+        // Equal to itself, never to a number with another high byte, and maybe to others.
+        assert_eq!(known_result("80 14"), Some(Word::ONE));
+        assert_eq!(known_result("80 03"), Some(Word::ZERO));
+        assert_eq!(known_result("60ff 16 610100 14"), Some(Word::ZERO));
+        assert_eq!(known_result("60ff 16 6001 14"), None);
+        assert_eq!(known_result("14"), None);
+        assert_eq!(known_result("60ff 17 15"), Some(Word::ZERO));
+        assert_eq!(known_result("15"), None);
+        // -1 < 0 with a sign, and not without.
+        assert_eq!(known_result("5f 5f 19 12"), Some(Word::ONE));
+        assert_eq!(known_result("5f 5f 19 10"), Some(Word::ZERO));
+    }
+
+    #[test]
+    fn a_word_is_zero_or_not() {
+        let source = |body: &str| {
+            let (word, sources) = word(body)?;
+            sources.run(&word).map(|run| run.source)
+        };
+        assert!(matches!(source("15"), Some(Source::IsZero(_))));
+        assert!(matches!(source("15 15"), Some(Source::IsNotZero(_))));
+        assert!(matches!(source("15 15 15"), Some(Source::IsZero(_))));
+        assert!(matches!(source("15 15 15 15"), Some(Source::IsNotZero(_))));
+        assert!(matches!(source("5f 14"), Some(Source::IsZero(_))));
+    }
+
+    #[test]
+    fn a_call_ends_where_it_has_more_than_one_way_or_an_effect() {
+        let result = "602a 5f 52 6020 5f f3";
+        let ends = |start: &str| {
+            follow(&format!("{start} {result}"), &[], &mut 1000)
+                .0
+                .is_some()
+        };
+        assert!(ends(""));
+        assert!(ends("5f 54 50"));
+        assert!(ends("34 60ff 57"));
+        for start in [
+            "5f 54 6005 57 5b",        // a jump that depends on a slot
+            "5f 54 56",                // a jump to a slot
+            "6001 56",                 // a jump into a `PUSH`
+            "5f 5f 55",                // SSTORE
+            "5f 5f 5d",                // TSTORE
+            "5f 5f a0",                // LOG0
+            "5f 5f 5f 5f 5f 5f 5f f1", // CALL
+            "5f 5f 5f 5f 5f 5f fa",    // STATICCALL
+            "5f 5f 5f f0",             // CREATE
+            "5f ff",                   // SELFDESTRUCT
+            "fe",
+            "50", // nothing on the stack
+            "80",
+            "6004 35",       // an argument that the call does not have
+            "5f 54 51",      // memory at an unknown place
+            "630fffffff 51", // memory that is too far
+            "5b 5f 56",      // no end
+            "0c",            // no instruction
+        ] {
+            assert!(!ends(start), "{start}");
+        }
+        assert!(follow("61ff", &[], &mut 1000).0.is_none());
+        assert!(follow("5b", &[], &mut 1000).0.is_none());
+    }
+
+    /// Memory that a single instruction uses is paid for.
+    #[test]
+    fn long_copies_use_up_the_budget() {
+        // JUMPDEST, CODECOPY of 16 KB to 0, and back.
+        let mut budget = 20_000;
+        follow("5b 614000 5f 5f 39 5f 56", &[], &mut budget);
+        assert!(budget < 0x4000 / 32, "{budget}");
+        let mut steps = 100;
+        assert!(
+            follow("5b 614000 5f 5f 39 5f 56", &[], &mut steps)
+                .0
+                .is_none()
+        );
+        assert!(steps > 90, "{steps}");
+    }
+
+    #[test]
+    fn hashes_that_never_end_become_some_word() {
+        // The hash of slot 0 and the last hash, again and again.
+        let mut budget = 5_000;
+        let (end, sources) = follow("33 5b 5f 52 6040 5f 20 6001 56", &[], &mut budget);
+        assert!(end.is_none());
+        assert!(sources.list.iter().all(|(_, depth)| *depth <= MAX_DEPTH));
+    }
+}

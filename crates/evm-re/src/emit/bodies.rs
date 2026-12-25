@@ -1,0 +1,796 @@
+//! Bodies of functions that do nothing but return something.
+//!
+//! [`follow`](super::follow) runs a call with unknown but well-formed arguments. If there is only one
+//! way through the code, the bytes that it returns are all that the function does, and each of them is
+//! known or comes from an argument or a variable. A body is written if those bytes are exactly what
+//! Solidity returns for an expression of the declared variables, so the body does what the code does in
+//! every state of the chain. Everything else keeps an empty body.
+//!
+//! The code for a text in storage branches on its length. There the call is followed once for each of
+//! some lengths, which are chosen to cover both ways to store a text.
+
+use super::follow::{Byte, Bytes, Call, End, Program, Source, Sources, ZERO, known, literal};
+use super::storage::{Variable, place_name};
+use super::storage_types::StorageType;
+use super::types::{AbiType, TypeBase};
+use crate::ContractAnalysis;
+use crate::cfg::ControlFlowGraph;
+use crate::disasm::{Instruction, disassemble};
+use crate::selector::word::Word;
+use crate::selector::{FunctionEntry, Mutability};
+
+/// Instructions followed per contract and per call.
+const MAX_CONTRACT_WORK: usize = 400_000;
+const MAX_CALL_WORK: usize = 20_000;
+/// Texts longer than this are not repeated in the skeleton.
+const MAX_TEXT: usize = 1024;
+/// Lengths of texts to try. Up to 31 bytes are stored in the slot itself, and longer ones behind its
+/// hash. With 31 bytes, the length could not be told from the text.
+const TEXT_LENGTHS: [usize; 6] = [0, 5, 30, 32, 33, 70];
+
+/// What fits on the stack of solc's legacy code generator, whose instructions reach 16 words deep: values
+/// in one `return`, parameters of a function that returns something, and both together if the results
+/// are assigned one by one. Measured with solc 0.8.4 to 0.8.28 and mappings with up to four keys.
+const MAX_RETURNED_AT_ONCE: usize = 5;
+const MAX_PARAMETERS: usize = 10;
+const MAX_PARAMETERS_AND_RESULTS: usize = 14;
+
+/// Parameters and results of a function are called this, with their number.
+pub(super) const ARGUMENT: &str = "arg";
+pub(super) const RESULT: &str = "result";
+
+/// Writes the bodies of the functions of one contract.
+pub(super) struct Bodies<'a> {
+    code: &'a [u8],
+    insns: Vec<Instruction>,
+    cfg: ControlFlowGraph,
+    variables: &'a [Variable],
+    /// solc hashes the key of a mapping before the slot, and others may not.
+    is_solc: bool,
+    budget: usize,
+}
+
+/// A body, and whether it uses the parameters and results by name.
+pub(super) struct Body {
+    pub(super) text: String,
+    pub(super) names_arguments: bool,
+    pub(super) names_results: bool,
+}
+
+/// An expression, with its Solidity type.
+type Typed = (String, String);
+
+struct Speller<'a> {
+    variables: &'a [Variable],
+    params: &'a [AbiType],
+    is_solc: bool,
+    sources: Sources,
+    uses_state: bool,
+    uses_arguments: bool,
+}
+
+impl<'a> Bodies<'a> {
+    pub(super) fn new(
+        code: &'a [u8],
+        analysis: &ContractAnalysis,
+        variables: &'a [Variable],
+    ) -> Self {
+        let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+        Self {
+            code,
+            cfg: ControlFlowGraph::build(&insns),
+            insns,
+            variables,
+            is_solc: super::returns::is_solc(code, analysis),
+            budget: MAX_CONTRACT_WORK,
+        }
+    }
+
+    /// The body of `function`, if it is understood. `params` are its parameters if its signature is
+    /// known, and `returns` the types that it is declared to return.
+    pub(super) fn body(
+        &mut self,
+        function: &FunctionEntry,
+        params: Option<&[AbiType]>,
+        returns: &[AbiType],
+    ) -> Option<Body> {
+        let mut speller = Speller {
+            variables: self.variables,
+            params: params.unwrap_or_default(),
+            is_solc: self.is_solc,
+            sources: Sources::default(),
+            uses_state: false,
+            uses_arguments: false,
+        };
+        let calldata = speller.calldata(&function.selector)?;
+        let is_payable = function.mutability == Mutability::Payable;
+        let end = self.follow(&calldata, is_payable, &[], &mut speller.sources);
+        let is_revert = matches!(end, Some(End::Revert(_)));
+        let slots = speller.params.len() + returns.len();
+        let is_too_wide =
+            speller.params.len() > MAX_PARAMETERS || slots > MAX_PARAMETERS_AND_RESULTS;
+        if is_too_wide && !is_revert {
+            return None;
+        }
+        let mut names_results = false;
+        let text = match end {
+            Some(End::Return(data)) => match returns {
+                [] => return None,
+                [ty] if ty.canonical() == "string" => {
+                    format!("return {};", literal_text(&data)?)
+                }
+                _ => {
+                    let words = data.chunks_exact(32);
+                    if words.len() != returns.len() || !words.remainder().is_empty() {
+                        return None;
+                    }
+                    let values: Option<Vec<String>> = (words.zip(returns))
+                        .map(|(word, ty)| {
+                            let word = std::array::from_fn(|i| word[31 - i]);
+                            speller.spell(&word, elementary(ty)?)
+                        })
+                        .collect();
+                    let values = values?;
+                    names_results = values.len() > MAX_RETURNED_AT_ONCE;
+                    if names_results {
+                        let assigned = (values.iter().enumerate())
+                            .map(|(number, value)| format!("{RESULT}{number} = {value};"));
+                        assigned.collect::<Vec<_>>().join(" ")
+                    } else if values.len() > 1 {
+                        format!("return ({});", values.join(", "))
+                    } else {
+                        format!("return {};", values.join(""))
+                    }
+                }
+            },
+            // Without the signature, this may just be the check of the arguments.
+            Some(End::Revert(data)) => {
+                params?;
+                match data.as_slice() {
+                    [] => "revert();".to_string(),
+                    [selector @ .., _] if selector.len() >= 4 => {
+                        let is_error = (data[..4].iter().zip([0x08, 0xc3, 0x79, 0xa0]))
+                            .all(|(byte, expected)| *byte == Byte::Literal(expected));
+                        if !is_error {
+                            return None;
+                        }
+                        format!("revert({});", literal_text(&data[4..])?)
+                    }
+                    _ => return None,
+                }
+            }
+            None => match returns {
+                [ty] if ty.canonical() == "string" => {
+                    let text = self.text_variable(&calldata, is_payable, &mut speller)?;
+                    format!("return {text};")
+                }
+                _ => return None,
+            },
+        };
+        if speller.uses_state && function.mutability == Mutability::Pure {
+            return None;
+        }
+        Some(Body {
+            text,
+            names_arguments: speller.uses_arguments,
+            names_results,
+        })
+    }
+
+    fn follow(
+        &mut self,
+        calldata: &[Byte],
+        is_payable: bool,
+        storage: &[(Bytes, Bytes)],
+        sources: &mut Sources,
+    ) -> Option<End> {
+        let program = Program {
+            code: self.code,
+            insns: &self.insns,
+            jumpdests: &self.cfg.valid_jumpdests,
+        };
+        let call = Call {
+            calldata,
+            is_payable,
+            storage,
+        };
+        let limit = self.budget.min(MAX_CALL_WORK);
+        let mut left = limit;
+        let end = program.follow(&call, sources, &mut left);
+        self.budget -= limit - left;
+        end
+    }
+
+    /// The text in storage that the call returns, whatever its length is.
+    fn text_variable(
+        &mut self,
+        calldata: &[Byte],
+        is_payable: bool,
+        speller: &mut Speller<'_>,
+    ) -> Option<String> {
+        // The slot with the length is loaded first.
+        let slot = speller.sources.first_load()?;
+        let (path, ty) = speller.variable(&slot, 0)?;
+        if *ty != StorageType::Text {
+            return None;
+        }
+        speller.uses_state = true;
+        for len in TEXT_LENGTHS {
+            let mut content: Vec<Byte> = Vec::new();
+            let word = if len < 32 {
+                let mut word = speller.sources.load(&slot);
+                word[..32 - len].fill(ZERO);
+                content.extend(word.iter().rev().take(len));
+                word[0] = Byte::Literal(2 * len as u8);
+                word
+            } else {
+                let start = speller.sources.data(&slot);
+                for word in 0..len.div_ceil(32) {
+                    let at = literal(Word::new(word as u128));
+                    let at = speller.sources.binary(0x01, &start, &at);
+                    let word = speller.sources.load(&at);
+                    content.extend(word.iter().rev());
+                }
+                content.truncate(len);
+                literal(Word::new(2 * len as u128 + 1))
+            };
+            let storage = [(slot, word)];
+            let end = self.follow(calldata, is_payable, &storage, &mut speller.sources);
+            let Some(End::Return(data)) = end else {
+                return None;
+            };
+            let mut expected = Vec::new();
+            for word in [0x20, len] {
+                expected.extend(literal(Word::new(word as u128)).iter().rev());
+            }
+            expected.extend(content);
+            if !data.starts_with(&expected) || data.len() < 64 + len.next_multiple_of(32) {
+                return None;
+            }
+        }
+        Some(path)
+    }
+}
+
+fn elementary(ty: &AbiType) -> Option<&str> {
+    match &ty.base {
+        TypeBase::Elementary(name) if !ty.is_reference() => Some(name),
+        _ => None,
+    }
+}
+
+/// The text that `data` encodes, as a literal. Characters that need more than `\` to be written or read
+/// safely are not supported.
+fn literal_text(data: &[Byte]) -> Option<String> {
+    let word = |at: usize| -> Option<usize> {
+        let word = data.get(at..at + 32)?;
+        known(&std::array::from_fn(|i| word[31 - i]))?.as_usize()
+    };
+    if word(0)? != 0x20 {
+        return None;
+    }
+    let len = word(32)?;
+    let mut text = String::from('"');
+    for byte in data.get(64..64 + Some(len).filter(|&len| len <= MAX_TEXT)?)? {
+        match byte {
+            Byte::Literal(byte @ (b'"' | b'\\')) => {
+                text.push('\\');
+                text.push(char::from(*byte));
+            }
+            Byte::Literal(byte @ b' '..=b'~') => text.push(char::from(*byte)),
+            _ => return None,
+        }
+    }
+    text.push('"');
+    Some(text)
+}
+
+/// The number behind `prefix` in the name of a type, such as 8 in `uint8`.
+fn width(name: &str, prefix: &str) -> Option<usize> {
+    name.strip_prefix(prefix)?.parse().ok()
+}
+
+/// `word` as a literal of type `ty`, if it is a value of that type.
+fn literal_value(word: Word, ty: &str) -> Option<String> {
+    let bytes = word.to_be_bytes();
+    let is_below = |bits: usize| bytes[..32 - bits / 8].iter().all(|&byte| byte == 0);
+    if ty == "bool" {
+        return (word <= Word::ONE).then(|| (word == Word::ONE).to_string());
+    }
+    if ty == "address" {
+        return is_below(160).then(|| match word {
+            Word::ZERO => "address(0)".to_string(),
+            _ => checksummed(&bytes[12..]),
+        });
+    }
+    if let Some(bits) = width(ty, "uint") {
+        return is_below(bits).then(|| match word.as_u128() {
+            Some(number) => number.to_string(),
+            None => format!("0x{}", hex::encode(bytes)),
+        });
+    }
+    if let Some(bits) = width(ty, "int") {
+        let limit = 1u128 << (bits - 1).min(127);
+        let negative = Word::apply(0x03, Word::ZERO, word)?;
+        return match (word.as_u128(), negative.as_u128()) {
+            (Some(number), _) if number < limit => Some(number.to_string()),
+            (_, Some(number)) if number < limit => Some(format!("-{number}")),
+            _ => None,
+        };
+    }
+    // solc takes 20 bytes for an address.
+    let len = width(ty, "bytes").filter(|&len| len != 20)?;
+    let is_value = bytes[len..].iter().all(|&byte| byte == 0);
+    is_value.then(|| format!("0x{}", hex::encode(&bytes[..len])))
+}
+
+/// An address as solc wants it, with the check in the case of its letters (EIP-55).
+fn checksummed(address: &[u8]) -> String {
+    let digits = hex::encode(address);
+    let hash = crate::keccak256_hex(digits.as_bytes());
+    let mut out = String::from("0x");
+    for (digit, check) in digits.chars().zip(hash.chars().skip(2)) {
+        out.push(if check >= '8' {
+            digit.to_ascii_uppercase()
+        } else {
+            digit
+        });
+    }
+    out
+}
+
+/// `expression` of type `from` as one of type `to` with the same word.
+fn converted((expression, from): Typed, to: &str) -> Option<String> {
+    if from == to {
+        return Some(expression);
+    }
+    let (narrow, wide) = (width(&from, "uint"), width(to, "uint"));
+    if let (Some(narrow), Some(wide)) = (narrow, wide) {
+        return (narrow <= wide).then_some(expression);
+    }
+    match (from.as_str(), to) {
+        ("address", "uint160") => Some(format!("uint160({expression})")),
+        ("address", _) if wide > Some(160) => Some(format!("uint160({expression})")),
+        ("uint160", "address") => Some(format!("address({expression})")),
+        (_, "address") if narrow.is_some_and(|bits| bits < 160) => {
+            Some(format!("address(uint160({expression}))"))
+        }
+        ("bytes32" | "int256", "uint256") | ("uint256", "bytes32" | "int256") => {
+            Some(format!("{to}({expression})"))
+        }
+        _ => None,
+    }
+}
+
+impl<'a> Speller<'a> {
+    /// The calldata of a well-formed call, if all arguments are values.
+    fn calldata(&mut self, selector: &str) -> Option<Vec<Byte>> {
+        let selector = hex::decode(selector.strip_prefix("0x")?).ok()?;
+        let mut calldata: Vec<Byte> = selector.into_iter().map(Byte::Literal).collect();
+        if calldata.len() != 4 {
+            return None;
+        }
+        for (number, ty) in (0..).zip(self.params) {
+            let word = self.argument(number, elementary(ty)?)?;
+            calldata.extend(word.iter().rev());
+        }
+        Some(calldata)
+    }
+
+    fn argument(&mut self, number: u32, ty: &str) -> Option<Bytes> {
+        let source = Source::Argument(number, ty == "bool");
+        let len = match ty {
+            "bool" => 1,
+            "address" => 20,
+            // Numbers with a sign are filled with copies of it, which the bytes cannot tell.
+            "int256" => 32,
+            _ => match (width(ty, "uint"), width(ty, "bytes")) {
+                (Some(bits), _) => bits / 8,
+                (_, Some(len)) => {
+                    let mut word = self.sources.word(source, 32);
+                    word[..32 - len].fill(ZERO);
+                    return Some(word);
+                }
+                _ => return None,
+            },
+        };
+        Some(self.sources.word(source, len))
+    }
+
+    /// An expression of type `ty` that is encoded as `word`.
+    fn spell(&mut self, word: &Bytes, ty: &str) -> Option<String> {
+        match known(word) {
+            Some(word) => literal_value(word, ty),
+            None => converted(self.typed(word)?, ty),
+        }
+    }
+
+    /// An expression that is encoded as `word`, of whatever type it has.
+    fn typed(&mut self, word: &Bytes) -> Option<Typed> {
+        let run = self.sources.run(word)?;
+        match run.source {
+            Source::Argument(number, _) => {
+                let ty = elementary(self.params.get(number as usize)?)?.to_string();
+                let is_whole = self.argument(number, &ty)? == *word;
+                self.uses_arguments = true;
+                is_whole.then(|| (format!("{ARGUMENT}{number}"), ty))
+            }
+            Source::Load(slot) => {
+                let slot = self.sources.bytes(slot);
+                let (path, ty) = self.variable(&slot, run.from)?;
+                let StorageType::Value(name, size) = ty else {
+                    return None;
+                };
+                let (name, size) = (name.clone(), *size);
+                self.uses_state = true;
+                let is_left = name.starts_with("bytes") && size < 32;
+                let at = if is_left { 32 - size } else { 0 };
+                // A narrow number with a sign is not followed by zeros.
+                if run.at != at || (width(&name, "int").is_some() && size < 32) {
+                    return None;
+                }
+                if run.len == size {
+                    return Some((path, name));
+                }
+                // The lowest bytes of a larger number.
+                let is_number = width(&name, "uint").is_some() && run.len < size;
+                let narrow = format!("uint{}", 8 * u32::from(run.len));
+                is_number.then(|| (format!("{narrow}({path})"), narrow))
+            }
+            Source::IsZero(inner) => Some((self.compared(inner, true)?, "bool".to_string())),
+            Source::IsNotZero(inner) => Some((self.compared(inner, false)?, "bool".to_string())),
+            Source::Environment(op) => {
+                let (expression, ty) = match op {
+                    0x30 => ("address(this)", "address"),
+                    0x33 => ("msg.sender", "address"),
+                    0x42 => ("block.timestamp", "uint256"),
+                    0x43 => ("block.number", "uint256"),
+                    0x46 => ("block.chainid", "uint256"),
+                    _ => return None,
+                };
+                self.uses_state = true;
+                (run.at == 0 && run.from == 0 && run.len == if ty == "address" { 20 } else { 32 })
+                    .then(|| (expression.to_string(), ty.to_string()))
+            }
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) | Source::Other(..) => None,
+        }
+    }
+
+    /// Whether `word` is zero, or is not.
+    fn compared(&mut self, word: u32, is_zero: bool) -> Option<String> {
+        let word = self.sources.bytes(word);
+        let (expression, ty) = self.typed(&word)?;
+        let operator = if is_zero { "==" } else { "!=" };
+        Some(match ty.as_str() {
+            "bool" if is_zero => format!("!{expression}"),
+            "bool" => expression,
+            "address" => format!("{expression} {operator} address(0)"),
+            _ => format!("{expression} {operator} 0"),
+        })
+    }
+
+    /// The variable that starts at `byte` of `slot`.
+    fn variable(&mut self, slot: &Bytes, byte: u8) -> Option<(String, &'a StorageType)> {
+        if let Some(slot) = known(slot) {
+            let slot = u64::try_from(slot.as_u128()?).ok()?;
+            let variable = (self.variables.iter())
+                .find(|variable| variable.slot == slot && variable.byte == byte)?;
+            return Some((variable.name.clone(), &variable.ty));
+        }
+        let run = self.sources.run(slot).filter(|run| run.len == 32)?;
+        let (start, word) = match run.source {
+            Source::Behind(start, word) => (self.sources.bytes(start), word),
+            _ => (*slot, 0),
+        };
+        let Source::Hash(key, outer) = self.sources.run(&start)?.source else {
+            return None;
+        };
+        let (key, outer) = (self.sources.bytes(key), self.sources.bytes(outer));
+        if !self.is_solc {
+            return None;
+        }
+        let (path, mapping) = self.variable(&outer, 0)?;
+        let StorageType::Mapping(key_type, value) = mapping else {
+            return None;
+        };
+        let key = self.spell(&key, key_type)?;
+        let path = format!("{path}[{key}]");
+        match &**value {
+            StorageType::Struct(fields) => {
+                let field =
+                    (fields.iter()).find(|field| (field.word, field.byte) == (word, byte))?;
+                let name = place_name(&format!("word_{word:x}"), byte);
+                Some((format!("{path}.{name}"), &field.ty))
+            }
+            ty => (word == 0 && byte == 0).then_some((path, ty)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::storage_types::Field;
+    use super::*;
+    use crate::analyze_bytecode;
+
+    fn value(name: &str, size: u8) -> StorageType {
+        StorageType::Value(name.to_string(), size)
+    }
+
+    fn mapping(key: &str, to: StorageType) -> StorageType {
+        StorageType::Mapping(key.to_string(), Box::new(to))
+    }
+
+    /// One variable per slot, named after its number.
+    fn variables(types: Vec<StorageType>) -> Vec<Variable> {
+        (0..)
+            .zip(types)
+            .map(|(slot, ty)| Variable {
+                slot,
+                byte: 0,
+                name: format!("v{slot}"),
+                ty,
+            })
+            .collect()
+    }
+
+    fn types(names: &[&str]) -> Vec<AbiType> {
+        names
+            .iter()
+            .map(|name| AbiType::from_return(name))
+            .collect()
+    }
+
+    fn speller<'a>(variables: &'a [Variable], params: &'a [AbiType]) -> Speller<'a> {
+        Speller {
+            variables,
+            params,
+            is_solc: true,
+            sources: Sources::default(),
+            uses_state: false,
+            uses_arguments: false,
+        }
+    }
+
+    fn number(n: u128) -> Bytes {
+        literal(Word::new(n))
+    }
+
+    /// `len` bytes of `word` from `from`, put at `at`.
+    fn piece(word: &Bytes, from: usize, len: usize, at: usize) -> Bytes {
+        let mut out = [ZERO; 32];
+        out[at..at + len].copy_from_slice(&word[from..from + len]);
+        out
+    }
+
+    #[test]
+    fn a_word_is_only_a_variable_if_place_and_size_agree() {
+        let variables = variables(vec![
+            value("uint8", 1),
+            value("uint256", 32),
+            value("bytes4", 4),
+            value("int24", 3),
+        ]);
+        let mut speller = speller(&variables, &[]);
+        let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
+        let mut spell =
+            |slot: usize, from, len, at, ty| speller.spell(&piece(&slots[slot], from, len, at), ty);
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(spell(0, 0, 1, 0, "uint8"), some("v0"));
+        assert_eq!(spell(0, 0, 1, 0, "uint256"), some("v0"));
+        assert_eq!(spell(0, 0, 1, 1, "uint256"), None);
+        assert_eq!(spell(0, 0, 2, 0, "uint256"), None);
+        assert_eq!(spell(0, 1, 1, 0, "uint8"), None);
+        // The number is not a flag, and a flag is not a number.
+        assert_eq!(spell(0, 0, 1, 0, "bool"), None);
+        assert_eq!(spell(1, 0, 32, 0, "uint256"), some("v1"));
+        assert_eq!(spell(1, 0, 32, 0, "bytes32"), some("bytes32(v1)"));
+        assert_eq!(spell(1, 0, 32, 0, "uint8"), None);
+        assert_eq!(spell(1, 0, 32, 0, "address"), None);
+        assert_eq!(spell(1, 0, 20, 0, "address"), some("address(uint160(v1))"));
+        assert_eq!(spell(1, 0, 8, 0, "uint64"), some("uint64(v1)"));
+        assert_eq!(spell(1, 0, 8, 1, "uint256"), None);
+        // `bytes4` is at the low end in storage, and at the high end otherwise.
+        assert_eq!(spell(2, 0, 4, 28, "bytes4"), some("v2"));
+        assert_eq!(spell(2, 0, 4, 0, "bytes4"), None);
+        assert_eq!(spell(2, 0, 4, 0, "uint256"), None);
+        // Without the copies of the sign, this is another number.
+        assert_eq!(spell(3, 0, 3, 0, "int24"), None);
+        assert_eq!(spell(3, 0, 3, 0, "uint256"), None);
+    }
+
+    #[test]
+    fn an_argument_is_only_named_as_a_whole() {
+        let params = types(&["uint64", "bytes4", "bool"]);
+        let mut speller = speller(&[], &params);
+        let whole = speller.argument(0, "uint64").unwrap();
+        assert_eq!(speller.spell(&whole, "uint256").as_deref(), Some("arg0"));
+        assert_eq!(speller.spell(&piece(&whole, 0, 1, 0), "uint256"), None);
+        let bytes = speller.argument(1, "bytes4").unwrap();
+        assert_eq!(speller.spell(&bytes, "bytes4").as_deref(), Some("arg1"));
+        assert_eq!(speller.spell(&piece(&bytes, 28, 4, 0), "uint32"), None);
+        let flag = speller.argument(2, "bool").unwrap();
+        assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
+        assert_eq!(speller.spell(&flag, "uint256"), None);
+    }
+
+    #[test]
+    fn an_element_has_the_place_of_a_declared_one() {
+        let field = |word, byte, ty| Field { word, byte, ty };
+        let variables = variables(vec![
+            mapping("address", value("uint256", 32)),
+            mapping(
+                "uint256",
+                StorageType::Struct(vec![
+                    field(0, 0, value("address", 20)),
+                    field(0, 20, value("uint96", 12)),
+                    field(2, 0, mapping("bool", value("uint256", 32))),
+                ]),
+            ),
+        ]);
+        let params = types(&["address", "bool"]);
+        let mut speller = speller(&variables, &params);
+        let account = speller.argument(0, "address").unwrap();
+        let flag = speller.argument(1, "bool").unwrap();
+        let mut hash = |key: &Bytes, slot: &Bytes| {
+            let (key, slot) = (speller.sources.term(key), speller.sources.term(slot));
+            speller.sources.word(Source::Hash(key, slot), 32)
+        };
+        let balance = hash(&account, &number(0));
+        let entry = hash(&number(7), &number(1));
+        // The key is not a number, there is no variable in slot 9, and slot 0 is hashed as the key.
+        let others = [
+            hash(&account, &number(1)),
+            hash(&account, &number(9)),
+            hash(&number(0), &account),
+        ];
+        let behind = |speller: &mut Speller, start: &Bytes, by| {
+            speller.sources.binary(0x01, start, &number(by))
+        };
+        let next = behind(&mut speller, &balance, 1);
+        let member = behind(&mut speller, &entry, 2);
+        let gap = behind(&mut speller, &entry, 1);
+        let (key, slot) = (speller.sources.term(&flag), speller.sources.term(&member));
+        let nested = speller.sources.word(Source::Hash(key, slot), 32);
+
+        let mut spell = |slot: &Bytes, from, len, ty| {
+            let word = speller.sources.load(slot);
+            speller.spell(&piece(&word, from, len, 0), ty)
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(spell(&balance, 0, 32, "uint256"), some("v0[arg0]"));
+        assert_eq!(spell(&next, 0, 32, "uint256"), None);
+        assert_eq!(spell(&entry, 0, 20, "address"), some("v1[7].word_0"));
+        assert_eq!(
+            spell(&entry, 20, 12, "uint96"),
+            some("v1[7].word_0_byte_20")
+        );
+        assert_eq!(spell(&entry, 16, 4, "uint32"), None);
+        assert_eq!(spell(&gap, 0, 32, "uint256"), None);
+        assert_eq!(spell(&member, 0, 32, "uint256"), None);
+        assert_eq!(spell(&nested, 0, 32, "uint256"), some("v1[7].word_2[arg1]"));
+        for other in &others {
+            assert_eq!(spell(other, 0, 32, "uint256"), None);
+        }
+        // Another compiler may hash the slot first, and then a literal key looks like a slot.
+        speller.is_solc = false;
+        let word = speller.sources.load(&entry);
+        assert_eq!(speller.spell(&piece(&word, 0, 20, 0), "address"), None);
+    }
+
+    #[test]
+    fn literals_are_values_of_their_type() {
+        let max = Word::apply(0x03, Word::ZERO, Word::ONE).unwrap();
+        let left = |n: u128, bits| Word::apply(0x1b, Word::new(bits), Word::new(n)).unwrap();
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(literal_value(Word::new(255), "uint8"), some("255"));
+        assert_eq!(literal_value(Word::new(256), "uint8"), None);
+        assert_eq!(literal_value(Word::ONE, "bool"), some("true"));
+        assert_eq!(literal_value(Word::new(2), "bool"), None);
+        assert_eq!(literal_value(max, "int8"), some("-1"));
+        assert_eq!(literal_value(max, "uint8"), None);
+        assert_eq!(literal_value(Word::new(127), "int8"), some("127"));
+        assert_eq!(literal_value(Word::new(128), "int8"), None);
+        assert_eq!(literal_value(left(1, 255), "int256"), None);
+        assert_eq!(literal_value(Word::ZERO, "address"), some("address(0)"));
+        assert_eq!(literal_value(left(1, 160), "address"), None);
+        // An example of EIP-55.
+        let address = u128::from_str_radix("5aaeb6053f3e94c9b9a09f3366943", 16).unwrap();
+        let address = Word::apply(0x17, left(address, 44), Word::new(0x5e7ef1beaed)).unwrap();
+        let expected = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
+        assert_eq!(literal_value(address, "address"), some(expected));
+        assert_eq!(literal_value(left(0xabcd, 240), "bytes2"), some("0xabcd"));
+        assert_eq!(literal_value(left(0xabcd, 232), "bytes2"), None);
+        assert_eq!(literal_value(Word::new(0xabcd), "bytes2"), None);
+        // solc would take this for an address.
+        assert_eq!(literal_value(left(1, 96), "bytes20"), None);
+        assert_eq!(literal_value(Word::ONE, "string"), None);
+    }
+
+    /// The body of a function that runs `code`, which all calls do.
+    fn body(
+        code: &str,
+        mutability: Mutability,
+        params: Option<&[&str]>,
+        returns: &[&str],
+    ) -> Option<String> {
+        let code = hex::decode(code.replace(' ', "")).unwrap();
+        let analysis = analyze_bytecode(&code).0;
+        let function = FunctionEntry {
+            selector: "0x12345678".to_string(),
+            entry_pc: 0,
+            mutability,
+            reachable_blocks: 1,
+            has_dynamic_jumps: false,
+            has_nonpayable_guard: false,
+        };
+        let params = params.map(types);
+        let mut bodies = Bodies::new(&code, &analysis, &[]);
+        let body = bodies.body(&function, params.as_deref(), &types(returns))?;
+        Some(body.text)
+    }
+
+    #[test]
+    fn the_value_of_a_payable_call_is_not_known() {
+        let returned = "34 5f 52 6020 5f f3";
+        let body = |mutability| body(returned, mutability, Some(&[]), &["uint256"]);
+        assert_eq!(body(Mutability::View).as_deref(), Some("return 0;"));
+        assert_eq!(body(Mutability::Payable), None);
+    }
+
+    #[test]
+    fn functions_that_solc_has_no_stack_for_keep_an_empty_body() {
+        // Returns as many words as there are arguments, all of them 1.
+        let returned = |count: usize| {
+            let store: String = (0..count)
+                .map(|i| format!("6001 61{:04x} 52", 32 * i))
+                .collect();
+            format!("{store} 61{:04x} 5f f3", 32 * count)
+        };
+        let spelled = |params: usize, returns: usize| {
+            let (params, results) = (vec!["address"; params], vec!["uint256"; returns]);
+            body(
+                &returned(returns),
+                Mutability::View,
+                Some(&params),
+                &results,
+            )
+        };
+        assert_eq!(spelled(10, 1).as_deref(), Some("return 1;"));
+        assert_eq!(spelled(11, 1), None);
+        assert_eq!(spelled(1, 5).as_deref(), Some("return (1, 1, 1, 1, 1);"));
+        assert!(
+            spelled(8, 6)
+                .unwrap()
+                .starts_with("result0 = 1; result1 = 1;")
+        );
+        assert_eq!(spelled(9, 6), None);
+        // That does not matter if nothing is returned.
+        let params = vec!["address"; 14];
+        let reverted = body("5f 5f fd", Mutability::View, Some(&params), &["uint256"]);
+        assert_eq!(reverted.as_deref(), Some("revert();"));
+    }
+
+    #[test]
+    fn only_the_error_of_a_text_is_a_text() {
+        // Copies the data behind the code to memory and reverts with it.
+        let reverted = |selector: &str, len: u8, text: &str| {
+            let word = |n: u8| format!("{n:064x}");
+            let data = format!("{selector}{}{}{text:0<64}", word(0x20), word(len));
+            let code = format!("6064 600b 5f 39 6064 5f fd 00 {data}");
+            body(&code, Mutability::View, Some(&[]), &[])
+        };
+        let hello = "68656c6c6f";
+        assert_eq!(
+            reverted("08c379a0", 5, hello).as_deref(),
+            Some("revert(\"hello\");")
+        );
+        assert_eq!(reverted("08c379a1", 5, hello), None);
+        assert_eq!(reverted("08c379a0", 33, hello), None);
+        assert_eq!(reverted("08c379a0", 5, "68656c6c0a"), None);
+        assert_eq!(
+            body("60ff 5f 53 6001 5f fd", Mutability::View, Some(&[]), &[]),
+            None
+        );
+    }
+}

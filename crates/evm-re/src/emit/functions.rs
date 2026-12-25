@@ -1,4 +1,5 @@
 use super::abicoder::AbiCoder;
+use super::bodies::{ARGUMENT, Bodies, RESULT};
 use super::returns::UNKNOWN;
 use super::structs::StructRegistry;
 use super::types::AbiType;
@@ -136,6 +137,7 @@ pub(crate) fn write_functions(
     returns: &BTreeMap<String, Vec<String>>,
     coder: AbiCoder,
     structs: &mut StructRegistry,
+    mut bodies: Option<Bodies>,
 ) {
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
@@ -147,9 +149,16 @@ pub(crate) fn write_functions(
     // `bytes32`, `address` can be `uint160`, `string` can be `bytes`, and an enum is a `uint8`."
         );
     }
+    if bodies.is_some() && !rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "    // A body is only written if it does what the code does for all arguments and in every state. An
+    // empty one was not recovered."
+        );
+    }
     for row in rows {
         let func = row.func;
-        let params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
+        let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
             sig.params
                 .iter()
                 .zip(coder.data_locations(&sig.params))
@@ -158,7 +167,17 @@ pub(crate) fn write_functions(
         });
         let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
         let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
-        let (results, note) = render_returns(sig_params, returned, coder, structs);
+        let (declared, note) = declared_returns(sig_params, returned, coder);
+        let known_params = row.sig.as_ref().map(|sig| sig.params.as_slice());
+        let body = (bodies.as_mut()).and_then(|bodies| bodies.body(func, known_params, &declared));
+        let names_results = body.as_ref().is_some_and(|body| body.names_results);
+        let results = render_returns(&declared, names_results, structs);
+        if body.as_ref().is_some_and(|body| body.names_arguments) {
+            for (number, param) in params.iter_mut().enumerate() {
+                let _ = write!(param, " {ARGUMENT}{number}");
+            }
+        }
+        let text = body.map_or_else(String::new, |body| format!(" {}", body.text));
         let alts = if row.alts.is_empty() {
             String::new()
         } else {
@@ -166,7 +185,7 @@ pub(crate) fn write_functions(
         };
         let _ = writeln!(
             out,
-            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{note}{alts} */ }}",
+            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{note}{alts} */{text} }}",
             row.name,
             params.join(","),
             mutability_keyword(func.mutability),
@@ -206,28 +225,38 @@ pub(super) fn write_fallbacks(
     }
 }
 
-/// The `returns (...)` clause, or a remark for the comment if the types cannot be declared.
-fn render_returns(
+/// The types to declare as returned, or a remark for the comment if they cannot be declared.
+fn declared_returns(
     params: &[AbiType],
     returned: &[String],
     coder: AbiCoder,
-    structs: &mut StructRegistry,
-) -> (String, String) {
+) -> (Vec<AbiType>, String) {
     if returned.is_empty() {
         return Default::default();
     }
     let is_known = returned.iter().all(|name| !name.contains(UNKNOWN));
     let types = returned.iter().map(|name| AbiType::from_return(name));
     match coder.declarable_returns(params, types.collect()) {
-        Some(types) if is_known => {
-            let types: Vec<String> = (types.iter())
-                .map(|ty| {
-                    let location = if ty.is_reference() { " memory" } else { "" };
-                    structs.render(ty) + location
-                })
-                .collect();
-            (format!(" returns ({})", types.join(",")), String::new())
-        }
-        _ => (String::new(), format!(" returns={}", returned.join(","))),
+        Some(types) if is_known => (types, String::new()),
+        _ => (Vec::new(), format!(" returns={}", returned.join(","))),
     }
+}
+
+/// The `returns (...)` clause.
+fn render_returns(types: &[AbiType], are_named: bool, structs: &mut StructRegistry) -> String {
+    if types.is_empty() {
+        return String::new();
+    }
+    let types: Vec<String> = (types.iter().enumerate())
+        .map(|(number, ty)| {
+            let location = if ty.is_reference() { " memory" } else { "" };
+            let name = if are_named {
+                format!(" {RESULT}{number}")
+            } else {
+                String::new()
+            };
+            structs.render(ty) + location + &name
+        })
+        .collect();
+    format!(" returns ({})", types.join(","))
 }

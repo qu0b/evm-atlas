@@ -321,7 +321,9 @@ fn wide_results_are_declared_as_a_struct() {
         emit_solidity_skeleton_with_code(&code, &analysis, &none, &none)
     };
     let narrow = declaration(12, "5f54 15 15");
-    let list = ["bool"; 12].join(",");
+    // The body assigns this many results one by one, so they have names.
+    let list: Vec<String> = (0..12).map(|i| format!("bool result{i}")).collect();
+    let list = list.join(",");
     assert!(narrow.contains(&format!("returns ({list}) {{")), "{narrow}");
     let wide = declaration(13, "5f54 15 15");
     assert!(wide.contains("returns (Struct_0 memory) {"), "{wide}");
