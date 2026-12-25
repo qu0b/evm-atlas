@@ -10,15 +10,17 @@ import json
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from Crypto.Hash import keccak
 
 from .rpc import ArchiveRpcClient, RpcError
 
+T = TypeVar("T")
 SPLITS = ("dev", "holdout")
 MIN_BLIND_STRATUM = 5
 OTHER_STRATUM = "other"
@@ -104,7 +106,7 @@ def blind_strata(labels: Iterable[str]) -> dict[str, str]:
     return {label: OTHER_STRATUM if label in pooled else label for label in counts}
 
 
-def _keccak_hex(data: bytes) -> str:
+def keccak_hex(data: bytes) -> str:
     return "0x" + keccak.new(digest_bits=256, data=data).hexdigest()
 
 
@@ -128,20 +130,22 @@ def strip_cbor_metadata(code: bytes) -> bytes:
     return code
 
 
+def instructions(code: bytes) -> Iterator[tuple[int, bytes]]:
+    """Yield `(opcode, immediate)` in the order the EVM uses to find valid jump targets."""
+    pc = 0
+    while pc < len(code):
+        width = code[pc] - 0x5F if 0x60 <= code[pc] <= 0x7F else 0
+        yield code[pc], code[pc + 1 : pc + 1 + width]
+        pc += 1 + width
+
+
 def opcode_skeleton(code: bytes) -> str:
     """Hash the opcode sequence without PUSH immediates or metadata.
 
     Clones that differ only in immutables, linked libraries, embedded constants, or metadata
     have distinct codehashes but the same skeleton.
     """
-    body = strip_cbor_metadata(code)
-    ops = bytearray()
-    pc = 0
-    while pc < len(body):
-        op = body[pc]
-        ops.append(op)
-        pc += 1 + (op - 0x5F if 0x60 <= op <= 0x7F else 0)
-    return _keccak_hex(bytes(ops))
+    return keccak_hex(bytes(op for op, _ in instructions(strip_cbor_metadata(code))))
 
 
 def strip_trailing_zero_bits(value: int) -> int:
@@ -154,16 +158,11 @@ def push_constants(code: bytes) -> set[int]:
     solc writes a left-aligned constant either in full or as a shorter `PUSH` plus `SHL`, dropping
     zero bits as well as zero bytes. Both forms have the same value here.
     """
-    body = strip_cbor_metadata(code)
-    constants = set()
-    pc = 0
-    while pc < len(body):
-        width = body[pc] - 0x5F if 0x60 <= body[pc] <= 0x7F else 0
-        if width:
-            immediate = int.from_bytes(body[pc + 1 : pc + 1 + width], "big")
-            constants.add(strip_trailing_zero_bits(immediate))
-        pc += 1 + width
-    return constants
+    return {
+        strip_trailing_zero_bits(int.from_bytes(immediate, "big"))
+        for _, immediate in instructions(strip_cbor_metadata(code))
+        if immediate
+    }
 
 
 def interface_fingerprint(contract_name: Any, abi: Any) -> str | None:
@@ -175,7 +174,7 @@ def interface_fingerprint(contract_name: Any, abi: Any) -> str | None:
     if not isinstance(abi, list) or not abi or not isinstance(contract_name, str):
         return None
     entries = sorted(json.dumps(item, sort_keys=True) for item in abi)
-    return _keccak_hex(json.dumps([contract_name, entries]).encode())
+    return keccak_hex(json.dumps([contract_name, entries]).encode())
 
 
 @dataclass
@@ -187,17 +186,17 @@ class Fingerprints:
     without_skeleton: int = 0
 
     def add(self, code: bytes, contract_name: Any = None, abi: Any = None) -> None:
-        self.codehashes.add(_keccak_hex(code))
+        self.codehashes.add(keccak_hex(code))
         self.skeletons.add(opcode_skeleton(code))
         interface = interface_fingerprint(contract_name, abi)
         if interface is not None:
             self.interfaces.add(interface)
 
     def has_codehash(self, code: bytes) -> bool:
-        return _keccak_hex(code) in self.codehashes
+        return keccak_hex(code) in self.codehashes
 
     def has_code(self, code: bytes) -> bool:
-        return _keccak_hex(code) in self.codehashes or opcode_skeleton(code) in self.skeletons
+        return keccak_hex(code) in self.codehashes or opcode_skeleton(code) in self.skeletons
 
     def update(self, other: Fingerprints) -> None:
         self.codehashes |= other.codehashes
@@ -213,6 +212,20 @@ class Fingerprints:
         }
 
 
+def with_rate_limit_backoff(
+    request: Callable[[], T], sleep_fn: Callable[[float], None] = time.sleep
+) -> T:
+    """Run an RPC request, retrying with growing delays while the endpoint is rate limited."""
+    for attempt in range(_RPC_ATTEMPTS):
+        try:
+            return request()
+        except RpcError as exc:
+            if exc.code != _RPC_RATE_LIMITED or attempt == _RPC_ATTEMPTS - 1:
+                raise
+            sleep_fn(0.5 * 2**attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def fetch_codes(
     rpc: ArchiveRpcClient,
     addresses: list[str],
@@ -224,14 +237,7 @@ def fetch_codes(
         if start:
             sleep_fn(_RPC_CODE_BATCH / _RPC_CODES_PER_SECOND)
         chunk = addresses[start : start + _RPC_CODE_BATCH]
-        for attempt in range(_RPC_ATTEMPTS):
-            try:
-                batch = rpc.get_codes_batch(chunk)
-                break
-            except RpcError as exc:
-                if exc.code != _RPC_RATE_LIMITED or attempt == _RPC_ATTEMPTS - 1:
-                    raise
-                sleep_fn(0.5 * 2**attempt)
+        batch = with_rate_limit_backoff(partial(rpc.get_codes_batch, chunk), sleep_fn)
         codes.update({address: parse_code(raw) for address, raw in batch.items()})
     return codes
 
@@ -270,7 +276,7 @@ def catalog_fingerprints(db_path: Path, rpc: ArchiveRpcClient | None) -> Fingerp
     codes = fetch_codes(rpc, sorted(address_of.values())) if rpc is not None else {}
     for codehash in codehashes:
         code = codes.get(address_of.get(codehash, ""), b"")
-        if code and _keccak_hex(code) == codehash.lower():
+        if code and keccak_hex(code) == codehash.lower():
             prints.skeletons.add(opcode_skeleton(code))
         else:
             prints.without_skeleton += 1

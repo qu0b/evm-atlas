@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .proxy_truth import find_proxies
 from .rpc import ArchiveRpcClient
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
@@ -39,6 +40,14 @@ DEFAULT_QUOTAS: dict[str, int] = {
     "vyper 0.2": 12,
     "vyper 0.3": 20,
     "vyper 0.4": 12,
+}
+# Few verified contracts are proxies and most of those are clones, so smaller quotas are realistic.
+PROXY_QUOTAS: dict[str, int] = {
+    "solidity 0.4": 5,
+    "solidity 0.5": 5,
+    "solidity 0.6": 5,
+    "solidity 0.7": 5,
+    "solidity 0.8": 15,
 }
 
 
@@ -188,13 +197,15 @@ def sample_catalog(
     *,
     source: ContractSource,
     rpc: ArchiveRpcClient,
+    proxies_only: bool = False,
     seed: int | None = None,
     progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     """Fill per-stratum quotas with randomly ordered candidates from `source`.
 
     Contracts sharing a codehash, opcode skeleton, or name+ABI with the excluded catalogs, the
-    golden corpus, or anything already sampled are rejected. Progress and the returned stats
+    golden corpus, or anything already sampled are rejected, and so are contracts that do not
+    behave as a proxy if `proxies_only` is set. Progress and the returned stats
     contain counts only. `seed` is for tests: publishing the seed of a holdout would publish
     the holdout.
     """
@@ -220,9 +231,10 @@ def sample_catalog(
         missing = {s: quota - counts[s] for s, quota in quotas.items() if counts[s] < quota}
         batch: list[Candidate] = []
         for stratum, wanted in missing.items():
-            # Take spares, since many candidates turn out to be clones.
-            batch += queues[stratum][: 2 * wanted]
-            del queues[stratum][: 2 * wanted]
+            # Take spares: many candidates turn out to be clones, and few are proxies.
+            size = (20 if proxies_only else 2) * wanted
+            batch += queues[stratum][:size]
+            del queues[stratum][:size]
         if not batch:
             break
         progress(f"still needed: {missing}")
@@ -242,6 +254,11 @@ def sample_catalog(
             else:
                 batch_seen.add(code)
                 fresh.append(candidate)
+
+        if proxies_only:
+            proxies = find_proxies(rpc, {c.address: codes[c.address] for c in fresh})
+            stats["not_proxy"] += len(fresh) - len(proxies)
+            fresh = [c for c in fresh if c.address in proxies]
 
         details = source.details(fresh)
         rows: list[dict[str, Any]] = []

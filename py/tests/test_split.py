@@ -499,6 +499,28 @@ def test_sampler_compares_candidates_within_a_batch(tmp_path, ingest_engine):
     assert result["stats"]["duplicate_interface"] == 1
 
 
+def test_sampler_keeps_only_proxies(tmp_path, ingest_engine, monkeypatch):
+    chain = FakeChain(
+        {f"0x{n:040x}": contract(f"60{n:02x}" + "5f" * n, name=f"C{n}") for n in range(1, 5)}
+    )
+    wanted = {f"0x{n:040x}" for n in (2, 3)}
+    monkeypatch.setattr(sampling, "find_proxies", lambda _, codes: wanted & codes.keys())
+    db = tmp_path / "proxies.db"
+    result = sampling.sample_catalog(
+        db,
+        "holdout",
+        {"solidity 0.8": 9},
+        [],
+        GOLDEN,
+        source=chain,
+        rpc=chain.rpc(),
+        proxies_only=True,
+    )
+    assert result["stats"]["ingested"] == 2 and result["stats"]["not_proxy"] == 2
+    assert result["complete"] is False
+    assert {a for (a,) in sqlite3.connect(db).execute("SELECT address FROM addresses")} == wanted
+
+
 def test_export_queries_against_local_parquet(tmp_path):
     """Runs with `uv run --with duckdb pytest`; DuckDB is not a locked dependency."""
     duckdb = pytest.importorskip("duckdb")

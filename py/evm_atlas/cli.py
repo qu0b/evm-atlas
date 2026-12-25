@@ -15,10 +15,12 @@ from typing import Any
 from .compile_rate import measure_compile_rate
 from .eval_loop import evaluate_store, fresh_catalog
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
+from .proxy_truth import evaluate_proxies
 from .rpc import ArchiveRpcClient
 from .sampling import (
     DEFAULT_QUOTAS,
     DEFAULT_RANGES,
+    PROXY_QUOTAS,
     SourcifyExport,
     check_split,
     sample_catalog,
@@ -100,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Total contracts wanted per stratum, e.g. 'solidity 0.8 via-ir=35' (repeatable)",
     )
     p_sample.add_argument(
+        "--proxies",
+        action="store_true",
+        help="Keep only contracts that behave as proxies when called (see proxy-eval)",
+    )
+    p_sample.add_argument(
         "--ranges",
         type=int,
         default=DEFAULT_RANGES,
@@ -125,7 +132,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--solc", default="solc")
     p_compile.add_argument("--no-sigs", action="store_true")
 
-    for p_measure in (p_eval, p_compile):
+    p_proxy = sub.add_parser(
+        "proxy-eval", help="Score proxy detection against calls traced on an archive RPC"
+    )
+    p_proxy.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_proxy.add_argument("--rpc", default=None)
+
+    for p_measure in (p_eval, p_compile, p_proxy):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -359,11 +372,12 @@ def _dispatch(args: argparse.Namespace) -> int:
             result = sample_catalog(
                 args.db,
                 args.split,
-                dict(args.quota) if args.quota else DEFAULT_QUOTAS,
+                dict(args.quota or (PROXY_QUOTAS if args.proxies else DEFAULT_QUOTAS)),
                 args.exclude_db,
                 args.golden,
                 source=SourcifyExport(ranges=args.ranges),
                 rpc=rpc,
+                proxies_only=args.proxies,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(result, indent=2))
@@ -381,6 +395,11 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "compile-rate":
         report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)
         print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "proxy-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            print(json.dumps(evaluate_proxies(args.db, rpc), indent=2))
         return 0
 
     if args.cmd == "llm-status":

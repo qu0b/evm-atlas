@@ -147,7 +147,7 @@ def _merge_confusion(target: dict[str, dict[str, int]], source: dict[str, dict[s
             dest[predicted] = dest.get(predicted, 0) + count
 
 
-def _prf(tp: int, pred: int, gt: int) -> dict[str, float]:
+def precision_recall_f1(tp: int, pred: int, gt: int) -> dict[str, float]:
     # Treat undefined precision/recall (zero denominator) as 0.0 so empty and
     # one-sided reports are consistent, finite, and have f1 == 0.0.
     p = tp / pred if pred else 0.0
@@ -229,7 +229,7 @@ def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int 
     return len(present | found)
 
 
-def _decompress(blob: bytes | None) -> bytes | None:
+def decompress_code(blob: bytes | None) -> bytes | None:
     return None if blob is None else zstandard.ZstdDecompressor().decompressobj().decompress(blob)
 
 
@@ -397,7 +397,7 @@ def _summarize(bucket: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for kind in _COUNTERS:
         tp, pred, gt = (counts[f"{count}_{kind}"] for count in ("tp", "pred", "gt"))
-        summary[kind] = {"tp": tp, "pred": pred, "gt": gt, **_prf(tp, pred, gt)}
+        summary[kind] = {"tp": tp, "pred": pred, "gt": gt, **precision_recall_f1(tp, pred, gt)}
         # A partial ceiling would be misleading, so report it only if every contract had code.
         if counts["contracts"] and counts[f"with_code_{kind}"] == counts["contracts"]:
             attainable = counts[f"attainable_{kind}"]
@@ -497,7 +497,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             codehash=codehash,
             contract_name=contract_name,
             compiler_version=compiler_version,
-            code=_decompress(row["bytecode_zstd"]),
+            code=decompress_code(row["bytecode_zstd"]),
         )
         results.append(result)
 

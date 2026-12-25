@@ -16,6 +16,7 @@ Run from `py/`:
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28
+uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 ```
 
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
@@ -31,9 +32,14 @@ uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
   always an error from solc 0.5 on.
+- `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
+  delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
+  that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
+  proxies whose current implementation can be found from the analysis: embedded in the code, in a
+  slot to probe, or behind a beacon in such a slot.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
-On a holdout both commands omit per-contract output and pool strata smaller than five contracts,
+On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
 and `llm-lift` / `llm-diagnose` refuse to run. This prevents accidental leaks. It is not access
 control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
 
@@ -48,6 +54,10 @@ uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 o
 Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
 API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
+
+Unique proxies are rare among random contracts, so measure them on their own catalogs, built with
+`sample-catalog --proxies`. Those contain no other contracts: take precision from the general
+catalogs and recall from these. Pass every catalog of the other split to `--exclude-db`.
 
 Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
 order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
