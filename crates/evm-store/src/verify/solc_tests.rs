@@ -126,14 +126,16 @@ fn every_byte_the_compiler_fixes_must_match() {
     for fixture in fixtures() {
         let compiled = compiled(&fixture, "Vault");
         let (target, _) = deploy(&compiled);
-        let exec_len = evm_re::metadata::parse_metadata(&target).unwrap().offset;
+        let digest = digest_at_end(&compiled).unwrap();
+        assert!(digest.start > parse_metadata(&target).unwrap().offset);
         let open = |i: usize| {
-            compiled
-                .open_ranges
-                .iter()
-                .any(|r| (r.offset..r.offset + r.len).contains(&i))
+            digest.contains(&i)
+                || compiled
+                    .open_ranges
+                    .iter()
+                    .any(|r| (r.offset..r.offset + r.len).contains(&i))
         };
-        for i in (0..exec_len).filter(|i| !open(*i)) {
+        for i in (0..target.len()).filter(|i| !open(*i)) {
             let mut other = target.clone();
             other[i] ^= 1;
             let tier = verify_recompiled(&other, &compiled).tier;
@@ -186,7 +188,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
             assert!(report.reason.contains("embedded metadata digest bytes"));
 
             // Only the digest is free, not the rest of the child or of its metadata.
-            let child = &evm_re::metadata::find_all_metadata(&target)[0];
+            let child = &find_all_metadata(&target)[0];
             let digest = &compiled.embedded_digests[0];
             for i in [
                 child.offset - 1,
@@ -267,82 +269,82 @@ fn metadata(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
-fn only_metadata_that_solc_writes_may_differ_at_the_end() {
+fn a_digest_has_the_form_that_solc_writes() {
     let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0xfe];
-    let offset = |tail: &[u8]| metadata_offset(&[&code[..], tail].concat());
-
-    let ipfs = [&[0x58, 0x22, 0x12, 0x20][..], &[0x5b; 32]].concat();
-    let swarm = [&[0x58, 0x20][..], &[0x5b; 32]].concat();
+    let range = |entries: &[(&str, &[u8])]| {
+        let code = [&code[..], &metadata(entries)].concat();
+        digest_range(&code, &parse_metadata(&code).unwrap()).map(|range| code[range].to_vec())
+    };
+    let hash: Vec<u8> = (0x40..0x60).collect();
+    let ipfs = [&[0x58, 0x22, 0x12, 0x20][..], &hash].concat();
+    let swarm = [&[0x58, 0x20][..], &hash].concat();
     let release = [0x43, 0, 8, 28];
-    let text = |text: &str| [&[0x78, text.len() as u8][..], text.as_bytes()].concat();
-    let nightly = text("0.8.29-nightly.2025.1.15+commit.a62a9307");
     let yes = [0xf5];
     for entries in [
         &[("ipfs", &ipfs[..]), ("solc", &release)][..],
         &[("bzzr1", &swarm), ("solc", &release)],
-        &[("ipfs", &ipfs), ("experimental", &yes), ("solc", &nightly)],
+        &[("ipfs", &ipfs), ("experimental", &yes), ("solc", &release)],
         &[("bzzr0", &swarm)],
-        &[("bzzr0", &swarm), ("experimental", &yes)],
-        &[("solc", &release)],
     ] {
-        let tail = metadata(entries);
-        assert_eq!(offset(&tail), Some(code.len()), "{entries:?}");
-        for cut in 1..tail.len() {
-            assert_eq!(offset(&tail[..cut]), None);
-        }
+        assert_eq!(range(entries), Some(hash.clone()), "{entries:?}");
     }
 
-    let hidden = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
-    let not_sha256 = [&[0x58, 0x22, 0x5b, 0x5b][..], &[0x5b; 32]].concat();
-    let numbers = [&[0x98, 0x20][..], &[0x18, 0x5b].repeat(32)].concat();
-    let four = [0x84, 0, 8, 28, 1];
-    let long = text(&format!("0.8.29-{}", "x".repeat(200)));
-    let control = text("0.8.29-nightly.[[[[[[[[[[[[[[[");
+    let long = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
+    let not_sha256 = [&[0x58, 0x22, 0x5b, 0x5b][..], &hash].concat();
     for entries in [
-        &[("ipfs", &hidden[..]), ("solc", &release)][..],
+        &[("solc", &release[..])][..],
+        &[("ipfs", &long), ("solc", &release)],
+        &[("bzzr1", &long), ("solc", &release)],
         &[("ipfs", &swarm), ("solc", &release)],
         &[("ipfs", &not_sha256), ("solc", &release)],
         &[("bzzr1", &ipfs), ("solc", &release)],
         &[("bzzr1", &swarm), ("ipfs", &ipfs), ("solc", &release)],
-        &[("ipfs", &ipfs), ("ipfs", &ipfs)],
-        &[("solc", &release), ("solc", &release)],
-        &[("ipfs", &ipfs), ("more", &hidden), ("solc", &release)],
-        &[("solc", &hidden)],
-        &[("solc", &numbers)],
-        &[("solc", &four)],
-        &[("solc", &long)],
-        &[("solc", &control)],
-        &[("solc", &yes)],
-        &[("vyper", &release)],
-        &[("solang", &release)],
     ] {
-        assert_eq!(offset(&metadata(entries)), None, "{entries:?}");
+        assert_eq!(range(entries), None, "{entries:?}");
     }
-    // Vyper puts immutables behind its metadata. The parser counts them as part of it.
-    let mut tail = metadata(&[("vyper", &[0x83, 0, 4, 0])]);
-    tail.extend_from_slice(&[0x5b; 2000]);
-    assert!(evm_re::metadata::parse_metadata(&[&code[..], &tail].concat()).is_some());
-    assert_eq!(offset(&tail), None);
 }
 
 #[test]
-fn code_in_place_of_metadata_is_no_match() {
-    let hidden = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
+fn at_the_end_only_the_digest_is_free() {
+    let text = |text: &str| [&[0x78, text.len() as u8][..], text.as_bytes()].concat();
     let ipfs = [&[0x58, 0x22, 0x12, 0x20][..], &[0x11; 32]].concat();
+    let swarm = [&[0x58, 0x20][..], &[0x11; 32]].concat();
+    let hidden = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
+    let hidden_version = text(&format!("0.8.28-{}", "x".repeat(93)));
+    let nightly = text("0.8.28-nightly.2024.10.9+commit.00000000");
     let mut behind_vyper = metadata(&[("vyper", &[0x83, 0, 4, 0])]);
     behind_vyper.extend_from_slice(&[0x5b; 2000]);
+    let tails = [
+        Vec::new(),
+        behind_vyper,
+        metadata(&[("ipfs", &hidden)]),
+        metadata(&[("solc", &hidden)]),
+        metadata(&[("ipfs", &ipfs), ("solc", &hidden_version)]),
+        metadata(&[("ipfs", &ipfs), ("solc", &nightly)]),
+        metadata(&[("ipfs", &ipfs), ("solc", &[0x43, 0x5b, 0x5b, 0x5b])]),
+        metadata(&[
+            ("ipfs", &ipfs),
+            ("more", &hidden),
+            ("solc", &[0x43, 0, 8, 28]),
+        ]),
+        metadata(&[("bzzr1", &swarm), ("solc", &[0x43, 0, 8, 28])]),
+    ];
     for fixture in fixtures() {
         let compiled = compiled(&fixture, "Child");
-        let end = metadata_offset(&compiled.runtime).unwrap();
-        let tier = |tail: &[u8]| {
-            let target = [&compiled.runtime[..end], tail].concat();
-            verify_recompiled(&target, &compiled).tier
+        let report = |target: &[u8]| {
+            let report = verify_recompiled(target, &compiled);
+            (report.tier, report.reason)
         };
-        let release = [0x43, 0, 8, 1];
-        let other = metadata(&[("ipfs", &ipfs), ("solc", &release)]);
-        assert_eq!(tier(&other), Some(VerificationTier::BytecodeExecMatch));
-        for tail in [&metadata(&[("ipfs", &hidden)]), &behind_vyper] {
-            assert_eq!(tier(tail), Some(VerificationTier::CandidateCompiled));
+        let digest = digest_at_end(&compiled).unwrap();
+        let (tier, reason) = report(&invert(&compiled.runtime, &[digest]));
+        assert_eq!(tier, Some(VerificationTier::BytecodeExecMatch));
+        assert!(reason.contains("except for the source digest"), "{reason}");
+
+        let end = parse_metadata(&compiled.runtime).unwrap().offset;
+        for tail in &tails {
+            let (tier, reason) = report(&[&compiled.runtime[..end], tail].concat());
+            assert_eq!(tier, Some(VerificationTier::CandidateCompiled), "{tail:x?}");
+            assert!(reason.contains("exact compiler version"), "{reason}");
         }
     }
 }
@@ -363,7 +365,7 @@ fn without_metadata_the_whole_code_must_match() {
 
         // Without metadata, what looks like it is the end of the contract's data.
         let mut target = compiled.runtime.clone();
-        let end = metadata_offset(&target).unwrap();
+        let end = parse_metadata(&target).unwrap().offset;
         target[end + 20] ^= 1;
         let report = verify_recompiled(&target, &compiled);
         let is_match = report.tier == Some(VerificationTier::BytecodeExecMatch);

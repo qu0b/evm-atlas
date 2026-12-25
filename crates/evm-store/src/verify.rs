@@ -4,8 +4,9 @@
 //! - [`VerificationTier::BytecodeExact`] (`T0`): bit-for-bit `keccak256` match including metadata.
 //! - [`VerificationTier::BytecodeExecMatch`] (`T1`): bit-for-bit executable bytecode match after
 //!   stripping trailing Solidity/Vyper CBOR auxdata and masking bounded immutable/library ranges.
-//!   The digests of the source stay free. Inline assembly could read them or jump into them, so
-//!   only T0 says something about these 32 bytes.
+//!   After a recompilation the auxdata is not stripped: only the digests of the source are free.
+//!   Inline assembly could read them or jump into them, so only T0 says something about these 32
+//!   bytes.
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
 //!   recovered `evm-re` ABI selectors/proxy structure.
@@ -293,15 +294,6 @@ fn executable_slice(bytecode: &[u8]) -> &[u8] {
     }
 }
 
-/// The part of the code that has to match: all of it, or what precedes the digest of the source.
-fn comparable_slice<'a>(bytecode: &'a [u8], recompiled: Option<&CompiledRuntime>) -> &'a [u8] {
-    match recompiled {
-        None => executable_slice(bytecode),
-        Some(compiled) if compiled.without_digest => bytecode,
-        Some(_) => &bytecode[..solc::metadata_offset(bytecode).unwrap_or(bytecode.len())],
-    }
-}
-
 fn prf(tp: usize, pred: usize, gt: usize) -> (f64, f64, f64) {
     if pred == 0 && gt == 0 {
         return (1.0, 1.0, 1.0);
@@ -374,10 +366,7 @@ pub fn verify_compiled_bytecode(
 
 /// Verify bytecode that was just recompiled from source against `target_runtime`.
 pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> VerificationReport {
-    let mask = compiler_mask(
-        &compiled.open_ranges,
-        comparable_slice(&compiled.runtime, Some(compiled)).len(),
-    );
+    let mask = compiler_mask(&compiled.open_ranges, compiled.runtime.len());
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
 }
 
@@ -394,9 +383,14 @@ fn compare_runtime(
     mask: Result<Vec<bool>>,
     recompiled: Option<&CompiledRuntime>,
 ) -> VerificationReport {
-    let target_exec = comparable_slice(target_runtime, recompiled);
-    let compiled_exec = comparable_slice(compiled_runtime, recompiled);
-    let has_digest = !recompiled.is_some_and(|c| c.without_digest);
+    let target_exec = executable_slice(target_runtime);
+    let compiled_exec = executable_slice(compiled_runtime);
+    // What has to match. Code that was just recompiled has no byte at its end that is free, except
+    // the digest of the source: solc writes the rest of the metadata from the version and settings.
+    let (target_part, compiled_part) = match recompiled {
+        Some(_) => (target_runtime, compiled_runtime),
+        None => (target_exec, compiled_exec),
+    };
     let rejected = VerificationReport {
         accepted: false,
         tier: None,
@@ -445,15 +439,20 @@ fn compare_runtime(
         }
     };
     let masked_bytes = mask.iter().filter(|&&b| b).count();
+    let digest_at_end = recompiled.and_then(solc::digest_at_end);
+    if let Some(digest) = digest_at_end.clone() {
+        mask[digest].fill(true);
+    }
+    let free_bytes = mask.iter().filter(|&&b| b).count();
 
     // Tier 1: Executable bytecode match after CBOR stripping and bounded immutable masks.
     let mismatch = |mask: &[bool]| {
         let differs =
-            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_exec[i] != compiled_exec[i];
-        let common = target_exec.len().min(compiled_exec.len());
+            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_part[i] != compiled_part[i];
+        let common = target_part.len().min(compiled_part.len());
         (0..common)
             .find(|&i| differs(i))
-            .or((target_exec.len() != compiled_exec.len()).then_some(common))
+            .or((target_part.len() != compiled_part.len()).then_some(common))
     };
     let mut first_mismatch = mismatch(&mask);
     let mut digest_bytes = 0;
@@ -465,19 +464,27 @@ fn compare_runtime(
                 *slot = true;
             }
         }
-        digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
+        digest_bytes = mask.iter().filter(|&&b| b).count() - free_bytes;
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if first_mismatch.is_none() && !target_exec.is_empty() {
+    if recompiled.is_some_and(|c| !c.without_digest)
+        && first_mismatch.is_some_and(|at| at >= compiled_exec.len())
+    {
+        conflict = "; the code matches up to its metadata, which depends on the exact compiler \
+                    version and settings"
+            .to_string();
+    }
+    if first_mismatch.is_none() && !target_part.is_empty() {
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
-        match read_open_values(target_exec, ranges) {
+        match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = if has_digest {
-                    "executable bytecode match after CBOR metadata strip".to_string()
-                } else {
-                    "bytecode match".to_string()
-                };
+                let mut reason = match (recompiled, digest_at_end) {
+                    (None, _) => "executable bytecode match after CBOR metadata strip",
+                    (_, Some(_)) => "bytecode match except for the source digest in the metadata",
+                    (_, None) => "bytecode match",
+                }
+                .to_string();
                 if masked_bytes > 0 {
                     reason += &format!(", {masked_bytes} masked immutable bytes");
                 }

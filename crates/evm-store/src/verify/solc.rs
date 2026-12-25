@@ -10,9 +10,8 @@ use super::compiler::{
 };
 use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
-use evm_re::metadata::ContractMetadata;
+use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
@@ -159,75 +158,40 @@ fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result
 const DIGEST_LEN: usize = 32;
 const IPFS_PREFIX: &str = "0x1220";
 
-/// Longest version of a prerelease in the metadata. They have about 45 characters.
-const MAX_VERSION_LEN: usize = 100;
-
-/// Whether solc writes metadata like this. The parser takes any map with a known key, in which
-/// a kilobyte of code could hide.
-fn is_solc_metadata(metadata: &ContractMetadata) -> bool {
-    let mut digests = 0;
-    let mut others = BTreeSet::new();
-    metadata.keys.iter().all(|key| match key.as_str() {
-        "ipfs" | "bzzr0" | "bzzr1" => {
-            digests += 1;
-            let (hex, prefix) = match key.as_str() {
-                "ipfs" => (&metadata.ipfs_hex, IPFS_PREFIX),
-                _ => (&metadata.swarm_hex, "0x"),
-            };
-            digests == 1
-                && hex
-                    .as_deref()
-                    .and_then(|hex| hex.strip_prefix(prefix))
-                    .is_some_and(|hash| hash.len() == 2 * DIGEST_LEN)
-        }
-        "solc" => {
-            let version = metadata.compiler_version.as_deref().unwrap_or_default();
-            others.insert(key) && is_solc_version(version)
-        }
-        "experimental" => others.insert(key),
-        _ => false,
-    })
+/// Where the digest of the source is in the `metadata` of `code`, if it has one of the size that
+/// solc writes. The parser takes any size, up to a kilobyte.
+fn digest_range(code: &[u8], metadata: &ContractMetadata) -> Option<Range<usize>> {
+    let hex = match (&metadata.ipfs_hex, &metadata.swarm_hex) {
+        (Some(ipfs), None) => ipfs.strip_prefix(IPFS_PREFIX)?,
+        (None, Some(swarm)) => swarm.strip_prefix("0x")?,
+        _ => return None,
+    };
+    let digest = hex::decode(hex).ok().filter(|d| d.len() == DIGEST_LEN)?;
+    let start = code[metadata.offset..]
+        .windows(DIGEST_LEN)
+        .position(|bytes| bytes == digest)?;
+    Some(metadata.offset + start..metadata.offset + start + DIGEST_LEN)
 }
 
-/// `X.Y.Z`, or the text that prereleases write. The parser gives other bytes as `0x...`, and also
-/// reads longer lists of numbers.
-fn is_solc_version(version: &str) -> bool {
-    let is_release = version.split('.').count() == 3
-        && version.split('.').all(|part| part.parse::<u8>().is_ok());
-    let is_prerelease = version.contains('-')
-        && version.len() <= MAX_VERSION_LEN
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b));
-    is_release || is_prerelease
-}
-
-/// Where the metadata starts that solc put at the end of the code.
-pub(super) fn metadata_offset(code: &[u8]) -> Option<usize> {
-    evm_re::metadata::parse_metadata(code)
-        .filter(is_solc_metadata)
-        .map(|metadata| metadata.offset)
+/// The digest of the source that solc put at the end of `compiled`.
+pub(super) fn digest_at_end(compiled: &CompiledRuntime) -> Option<Range<usize>> {
+    if compiled.without_digest {
+        return None;
+    }
+    digest_range(&compiled.runtime, &parse_metadata(&compiled.runtime)?)
 }
 
 /// Everything in the code, except at its end, that looks like a digest. A constant can look the
 /// same, see [`with_digests`].
 fn digest_candidates(compiled: &CompiledRuntime) -> Vec<Range<usize>> {
-    let code = &compiled.runtime;
-    let end = metadata_offset(code).unwrap_or(code.len());
     if compiled.without_digest {
         return Vec::new();
     }
-    evm_re::metadata::find_all_metadata(&code[..end])
-        .into_iter()
-        .filter(is_solc_metadata)
-        .filter_map(|metadata| {
-            let hex = metadata.ipfs_hex.or(metadata.swarm_hex)?;
-            let digest = hex::decode(&hex[hex.len() - 2 * DIGEST_LEN..]).ok()?;
-            let start = code[metadata.offset..]
-                .windows(DIGEST_LEN)
-                .position(|bytes| bytes == digest)?;
-            Some(metadata.offset + start..metadata.offset + start + DIGEST_LEN)
-        })
+    let code = &compiled.runtime;
+    let end = parse_metadata(code).map_or(code.len(), |metadata| metadata.offset);
+    find_all_metadata(&code[..end])
+        .iter()
+        .filter_map(|metadata| digest_range(code, metadata))
         .collect()
 }
 
