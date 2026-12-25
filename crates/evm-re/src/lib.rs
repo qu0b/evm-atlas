@@ -12,6 +12,7 @@ use cfg::{BasicBlock, ControlFlowGraph};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
+use opcode::decode_opcode;
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
@@ -73,14 +74,25 @@ pub fn split_executable(raw_bytecode: &[u8]) -> (&[u8], Option<ContractMetadata>
 /// Whether execution from PC 0 can get to a byte at or behind `end`: by running on, by a static jump,
 /// or, if a jump on the way has a computed target, at a `JUMPDEST` that the code mentions.
 fn runs_past(bytecode: &[u8], end: usize) -> bool {
-    let insns = disassemble(bytecode);
-    let behind = insns.partition_point(|insn| insn.pc < end);
-    let runs_on = (insns[..behind].last())
-        .is_none_or(|last| !last.opcode.is_terminator || last.opcode.is_unknown());
-    if !runs_on && insns[behind..].iter().all(|i| i.opcode.byte != 0x5b) {
-        return false;
+    // Straight-line execution starts at PC 0 or at a `JUMPDEST`. For most contracts, this scan shows that
+    // none of it gets past `end`.
+    let (mut pc, mut runs) = (0, true);
+    loop {
+        let Some(&byte) = bytecode.get(pc) else {
+            return false;
+        };
+        let op = decode_opcode(byte);
+        let next = pc + 1 + usize::from(op.immediate_len);
+        runs |= byte == 0x5b;
+        if runs && next > end {
+            break;
+        }
+        // A `JUMPI` (0x57) runs on, and a later fork may define an undefined opcode.
+        runs &= !op.is_terminator || op.is_unknown() || byte == 0x57;
+        pc = next;
     }
 
+    let insns = disassemble(bytecode);
     let cfg = ControlFlowGraph::build(&insns);
     let gets_there = |found: &[bool]| {
         let mut blocks = cfg.blocks.values();

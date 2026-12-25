@@ -91,11 +91,16 @@ fn metadata_that_a_jump_leads_to_is_code() {
 
 #[test]
 fn metadata_that_the_code_runs_into_is_code() {
-    let tail = tail_that_runs_on(&hidden_code(), "solc");
+    // No `JUMPDEST` in the tail, so nothing but running on leads there.
+    let payload: Vec<u8> = (hidden_code().iter())
+        .map(|&byte| if byte == 0x5b { 0x5f } else { byte })
+        .collect();
+    let tail = tail_that_runs_on(&payload, "solc");
     for (what, code) in [
         ("four items for the LOG2", &[0x5f, 0x5f, 0x5f, 0x5f][..]),
         ("operand that ends in the tail", &[0x6f]),
         ("branch not taken", &[0x34, 0x60, 0x00, 0x57]),
+        ("opcode that a later fork may define", &[0x0c]),
         ("nothing in front", &[]),
     ] {
         assert_is_code(&[code, &tail].concat(), what);
