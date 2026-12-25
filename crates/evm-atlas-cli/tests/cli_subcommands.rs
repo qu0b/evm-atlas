@@ -740,3 +740,27 @@ fn reading_commands_do_not_create_a_database() {
         assert_eq!(files, ["bundle.json"], "{command:?}");
     }
 }
+
+/// `stats` and `query-selector` create a missing database, but must not add tables to another one.
+#[test]
+fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
+    let dir = TempDir::new("not-a-catalog");
+    let notes = dir.path().join("notes.txt");
+    let text = "not a database, ".repeat(100);
+    std::fs::write(&notes, &text).unwrap();
+    std::fs::write(dir.path().join("empty.db"), "").unwrap();
+    for command in [
+        vec!["stats"],
+        vec!["query-selector", "0xa9059cbb"],
+        vec!["progress", "show"],
+        vec!["emit", "--codehash", "0x00"],
+    ] {
+        for db in ["notes.txt", "empty.db"] {
+            let args = [command.as_slice(), &["--db", db]].concat();
+            let err = assert_failure(&run_in(dir.path(), &args, None), &args.join(" "));
+            assert!(err.contains("as an evm-atlas database"), "{err}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), text);
+    assert_eq!(std::fs::read(dir.path().join("empty.db")).unwrap(), b"");
+}

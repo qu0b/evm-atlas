@@ -1,5 +1,6 @@
 pub mod dataset;
 pub mod progress;
+mod read_only;
 mod segment;
 mod sha256;
 pub mod sigs;
@@ -125,13 +126,6 @@ impl AtlasStore {
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize evm-atlas schema")?;
         Ok(Self { conn })
-    }
-
-    /// Like [`AtlasStore::open`], but fail if there is no such file. For commands that need stored
-    /// contracts: after a typing error, an empty database would look like a result.
-    pub fn open_existing(path: &Path) -> Result<Self> {
-        anyhow::ensure!(path.is_file(), "no database at {}", path.display());
-        Self::open(path)
     }
 
     pub fn open_in_memory() -> Result<Self> {

@@ -13,7 +13,7 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let store = AtlasStore::open(&args.db)?;
+    let store = AtlasStore::open_existing_or_empty(&args.db)?;
     let st = store.stats()?;
     let output = if args.summary {
         format!(
