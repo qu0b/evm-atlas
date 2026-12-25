@@ -1,8 +1,8 @@
 use crate::cfa::{CfaResult, run_rc_cfa};
-use crate::cfg::{ControlFlowGraph, EdgeKind};
+use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 
 mod dispatcher;
 mod word;
@@ -64,7 +64,8 @@ pub fn analyze_dispatch_and_events(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> DispatchAnalysis {
-    let dispatcher = dispatcher::walk(insns, cfg);
+    let code = dispatcher::assemble(insns);
+    let dispatcher = dispatcher::walk(&code, insns, cfg);
 
     // Run Stage 3A RC-CFA to resolve dynamic jumps, global/dominating CALLVALUE guards,
     // and cross-block LOG1..LOG4 topic0 values!
@@ -72,11 +73,15 @@ pub fn analyze_dispatch_and_events(
     let cfa = run_rc_cfa(insns, cfg, &entry_pcs);
 
     // Build FunctionEntry list with RC-CFA-backed mutability inference.
-    let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
+    let traits = Traits {
+        code: &code,
+        vyper: compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks),
+        library: dispatcher::is_solidity_library(insns, cfg),
+    };
     let mut functions = Vec::with_capacity(dispatcher.entries.len());
     for (sel, entry) in dispatcher.entries {
         let (mutability, has_nonpayable_guard, reachable_blocks, has_dynamic_jumps) =
-            infer_function_mutability(insns, cfg, &cfa, entry, vyper);
+            infer_function_mutability(insns, cfg, &cfa, entry, &traits);
         functions.push(FunctionEntry {
             selector: format!("0x{}", hex::encode(sel)),
             entry_pc: entry.pc,
@@ -115,25 +120,30 @@ pub fn analyze_dispatch_and_events(
     }
 }
 
+/// Properties of the whole runtime that function mutability depends on.
+struct Traits<'a> {
+    code: &'a [u8],
+    vyper: bool,
+    library: bool,
+}
+
 /// Infer mutability for a function entrypoint using the call-value check seen while dispatching
-/// (decisive for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, bounded prologue
-/// guard scanning (handling Vyper `@nonreentrant` decorators), and resolved-CFG reachability
-/// across dynamic return `JUMP`s.
+/// (decisive for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, evaluation of the
+/// function with a nonzero call value, and resolved-CFG reachability across dynamic return `JUMP`s.
 fn infer_function_mutability(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     cfa: &CfaResult,
     entry: Entry,
-    vyper: bool,
+    traits: &Traits,
 ) -> (Mutability, bool, usize, bool) {
     let entry_pc = entry.pc;
     let has_nonpayable_guard = entry.value_rejected
         || !entry.from_table
             && (cfa.callvalue_guarded_blocks.contains(&entry_pc)
-                || detect_nonpayable_guard(insns, cfg, entry_pc));
+                || dispatcher::rejects_value(traits.code, insns, cfg, entry_pc));
     let (reachable, has_unresolved_dynamic_jumps) =
         CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 2_048);
-    let code_len = insns.last().map_or(0, |i| i.pc + 1 + i.immediate.len());
     let mut modifies_state = false;
     let mut reads_state = false;
 
@@ -142,18 +152,13 @@ fn infer_function_mutability(
             continue;
         };
         let block = &insns[blk.insn_start..blk.insn_end];
-        for insn in block {
-            if insn.opcode.is_state_modifying {
-                modifies_state = true;
-            }
-            if insn.opcode.is_state_reading {
-                reads_state = true;
-            }
-        }
-        reads_state |= reads_immutable(block, code_len, vyper);
+        let (writes, reads) = dispatcher::state_access(block);
+        modifies_state |= writes;
+        reads_state |= reads || reads_immutable(block, traits.code.len(), traits.vyper);
     }
 
-    let mutability = if !has_nonpayable_guard {
+    // A library cannot declare `payable`, so solc emits no call-value check for it.
+    let mutability = if !has_nonpayable_guard && !traits.library {
         Mutability::Payable
     } else if modifies_state {
         Mutability::Nonpayable
@@ -209,83 +214,6 @@ fn compares_selectors_like_vyper(
                 .any(|i| i.opcode.byte == 0x18)
         })
     })
-}
-
-/// Check whether the function prologue (up to 4 non-reverting hops from `entry_pc`, handling
-/// trampolines and Vyper `@nonreentrant` pre-checks) enforces a `CALLVALUE` revert guard.
-fn detect_nonpayable_guard(insns: &[Instruction], cfg: &ControlFlowGraph, entry_pc: usize) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(entry_pc);
-    queue.push_back((entry_pc, 0usize));
-
-    while let Some((pc, depth)) = queue.pop_front() {
-        let Some(blk) = cfg.blocks.get(&pc) else {
-            continue;
-        };
-        if block_has_callvalue_guard(insns, cfg, blk) {
-            return true;
-        }
-        if depth >= 4 {
-            continue;
-        }
-        // Only follow straight-line/guard-pass edges (not into state writes or revert sinks).
-        let writes_state = insns[blk.insn_start..blk.insn_end]
-            .iter()
-            .any(|i| matches!(i.opcode.byte, 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xff));
-        if writes_state {
-            continue;
-        }
-        for edge in &blk.edges {
-            if let Some(next_blk) = cfg.blocks.get(&edge.target_pc)
-                && !next_blk.ends_with_revert
-                && visited.insert(edge.target_pc)
-            {
-                queue.push_back((edge.target_pc, depth + 1));
-            }
-        }
-    }
-    false
-}
-
-fn block_has_callvalue_guard(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    blk: &crate::cfg::BasicBlock,
-) -> bool {
-    let slice = &insns[blk.insn_start..blk.insn_end];
-    dispatcher::branches_on_call_value(slice)
-        && (jumps_to_invalid_destination(slice, cfg)
-            || blk
-                .edges
-                .iter()
-                .any(|e| always_aborts(insns, cfg, e.target_pc)))
-}
-
-/// Check if the block at `pc` reverts (directly or via 1-hop jump).
-fn always_aborts(insns: &[Instruction], cfg: &ControlFlowGraph, pc: usize) -> bool {
-    let reverts = |pc: usize| cfg.blocks.get(&pc).is_some_and(|b| b.ends_with_revert);
-    let Some(blk) = cfg.blocks.get(&pc) else {
-        return false;
-    };
-    let slice = &insns[blk.insn_start..blk.insn_end];
-    reverts(pc)
-        || matches!(blk.edges.as_slice(), [e] if e.kind == EdgeKind::Jump && reverts(e.target_pc))
-        || slice.last().is_some_and(|i| i.opcode.byte == 0x56)
-            && jumps_to_invalid_destination(slice, cfg)
-}
-
-/// solc before 0.4.10 compiled `throw` to a jump to a constant that is not a `JUMPDEST`.
-fn jumps_to_invalid_destination(block: &[Instruction], cfg: &ControlFlowGraph) -> bool {
-    let [.., push, jump] = block else {
-        return false;
-    };
-    matches!(jump.opcode.byte, 0x56 | 0x57)
-        && push.opcode.is_push()
-        && push
-            .imm_as_u64()
-            .and_then(|pc| usize::try_from(pc).ok())
-            .is_none_or(|pc| !cfg.valid_jumpdests.contains(&pc))
 }
 
 /// Extract static 32-byte event topic0 constants feeding `LOG1`..`LOG4`.

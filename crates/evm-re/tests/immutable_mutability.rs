@@ -218,14 +218,8 @@ fn solidity_immutables_are_view() {
 #[test]
 fn vyper_immutables_are_view() {
     for (compiler, runtime) in VYPER {
-        // Vyper 0.3 copies the string by calling the identity precompile, and any `STATICCALL`
-        // counts as a read.
-        let text = if compiler.starts_with("vyper 0.3") {
-            View
-        } else {
-            Pure
-        };
-        let expected = [(IMM, View), (INC, Pure), (TEXT, text)];
+        // Vyper 0.3 copies the string by calling the identity precompile, which reads no state.
+        let expected = [(IMM, View), (INC, Pure), (TEXT, Pure)];
         let expected = expected.map(|(s, m)| (s.to_string(), m)).into();
         let found = mutabilities(&deployed_vyper(runtime));
         assert_eq!(found, expected, "{compiler}");

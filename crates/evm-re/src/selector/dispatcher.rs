@@ -14,7 +14,7 @@
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// Total instructions evaluated and table indices enumerated per contract. A dispatcher costs
@@ -28,8 +28,15 @@ const MAX_FANOUT: u128 = 1_024;
 const MAX_STACK: usize = 64;
 /// Operations tracked on top of the raw selector (Vyper's densest hash uses three).
 const MAX_HASH_STEPS: usize = 8;
-/// Bytes of scratch memory modeled; everything above reads as unknown.
-const MEMORY_WINDOW: usize = 64;
+/// Memory bytes tracked per path; the lowest addresses are kept.
+const MAX_MEMORY_BYTES: usize = 1_024;
+/// Longest single write tracked byte by byte. Dispatchers store words and short table records.
+const MAX_TRACKED_WRITE: usize = 64;
+/// Instructions evaluated per function to decide whether it rejects a call value.
+const MAX_VALUE_CHECK_INSTRUCTIONS: usize = 2_000;
+/// Visits of one block with exact state, enough to return from shared helpers, before a loop is
+/// summarized by forgetting the state.
+const MAX_EXACT_VISITS: usize = 8;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 
@@ -298,34 +305,91 @@ const ZERO_BYTE: Byte = Byte::Const {
     from_code: false,
 };
 
-/// Copy-on-write scratch memory, so forking a path is cheap.
+/// Copy-on-write memory, so forking a path is cheap.
+///
+/// It is sparse because solc's via-IR pipeline moves variables that do not fit the stack, the
+/// dispatcher's included, to fixed addresses above `0x80`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Memory(Rc<Vec<Byte>>);
+struct Memory {
+    /// Bytes that differ from what an unwritten address reads as.
+    bytes: Rc<BTreeMap<usize, Byte>>,
+    /// Unwritten addresses read as zero below this and as unknown from here on.
+    unknown_from: usize,
+}
 
 impl Memory {
     fn new() -> Self {
-        Self(Rc::new(vec![ZERO_BYTE; MEMORY_WINDOW]))
+        Self {
+            bytes: Rc::default(),
+            unknown_from: usize::MAX,
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            bytes: Rc::default(),
+            unknown_from: 0,
+        }
     }
 
     fn clobber(&mut self) {
-        self.0 = Rc::new(vec![Byte::Unknown; MEMORY_WINDOW]);
+        *self = Self::unknown();
+    }
+
+    fn unwritten(&self, at: usize) -> Byte {
+        if at < self.unknown_from {
+            ZERO_BYTE
+        } else {
+            Byte::Unknown
+        }
+    }
+
+    fn byte(&self, at: usize) -> Byte {
+        self.bytes
+            .get(&at)
+            .cloned()
+            .unwrap_or_else(|| self.unwritten(at))
     }
 
     /// Write `len` bytes at `offset`; an unknown destination or length may touch anything.
     fn write(&mut self, offset: &Value, len: &Value, byte_at: impl Fn(usize) -> Byte) {
-        let (Some(offset), Some(len)) = (offset.as_word(), len.as_usize()) else {
+        let (Some(offset), Some(len)) = (offset.as_word(), len.as_word()) else {
             return self.clobber();
         };
-        let Some(offset) = offset.as_usize().filter(|&o| o < MEMORY_WINDOW) else {
+        let Some(start) = offset.as_usize().filter(|_| len != Word::ZERO) else {
+            // Nothing is written, or the address is too high to pay for.
             return;
         };
-        let end = offset.saturating_add(len).min(MEMORY_WINDOW);
-        for (i, slot) in Rc::make_mut(&mut self.0)[offset..end]
-            .iter_mut()
-            .enumerate()
-        {
-            *slot = byte_at(i);
+        let end = start.saturating_add(len.as_usize().unwrap_or(usize::MAX));
+        if end - start > MAX_TRACKED_WRITE {
+            self.forget_from(start, end);
+            return;
         }
+        for at in start..end {
+            let byte = byte_at(at - start);
+            let unwritten = self.unwritten(at);
+            let bytes = Rc::make_mut(&mut self.bytes);
+            // Store differences only, so equal memories compare equal.
+            if byte == unwritten {
+                bytes.remove(&at);
+            } else {
+                bytes.insert(at, byte);
+            }
+        }
+        if self.bytes.len() > MAX_MEMORY_BYTES
+            && let Some((&at, _)) = self.bytes.iter().nth(MAX_MEMORY_BYTES)
+        {
+            self.forget_from(at, usize::MAX);
+        }
+    }
+
+    /// Make every byte in `start..end` unknown, and unwritten bytes above `start` with them.
+    fn forget_from(&mut self, start: usize, end: usize) {
+        self.unknown_from = self.unknown_from.min(start);
+        let limit = self.unknown_from;
+        Rc::make_mut(&mut self.bytes).retain(|at, byte| {
+            !(start..end).contains(at) && (*at < limit || *byte != Byte::Unknown)
+        });
     }
 
     fn store_word(&mut self, offset: &Value, value: &Value) {
@@ -345,16 +409,17 @@ impl Memory {
     }
 
     fn load_word(&self, offset: &Value) -> Value {
-        let Some(bytes) = offset
+        let Some(range) = offset
             .as_usize()
-            .and_then(|start| self.0.get(start..start.checked_add(32)?))
+            .and_then(|start| Some(start..start.checked_add(32)?))
         else {
             return Value::Unknown;
         };
+        let bytes: Vec<Byte> = range.map(|at| self.byte(at)).collect();
         let mut word = [0u8; 32];
         let mut any_from_code = false;
         let mut constant_len = 0;
-        for (slot, byte) in word.iter_mut().zip(bytes) {
+        for (slot, byte) in word.iter_mut().zip(&bytes) {
             let Byte::Const { byte, from_code } = byte else {
                 break;
             };
@@ -459,6 +524,29 @@ struct Machine {
 }
 
 impl Machine {
+    /// Before the first instruction of a call.
+    fn at_call_start() -> Self {
+        Self {
+            stack: Vec::new(),
+            memory: Memory::new(),
+            value_rejected: false,
+            matched: None,
+        }
+    }
+
+    /// Somewhere inside a call: nothing is known, though unread stack entries may exist.
+    fn anywhere() -> Self {
+        Self {
+            memory: Memory::unknown(),
+            ..Self::at_call_start()
+        }
+    }
+
+    /// Entry `n` of the operand stack, counted from the top.
+    fn peek(&self, n: usize) -> Option<&Value> {
+        self.stack.iter().rev().nth(n)
+    }
+
     fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or(Value::Unknown)
     }
@@ -510,43 +598,148 @@ enum Step {
 struct Walker<'a> {
     cfg: &'a ControlFlowGraph,
     insns: &'a [Instruction],
-    code: Vec<u8>,
+    code: &'a [u8],
     queue: VecDeque<Path>,
     found: Dispatcher,
 }
 
-/// Whether the `JUMPI` ending `block` tests the call value itself, as opposed to some result the
-/// call value merely contributed to (an overflow check on `x + msg.value`, a minimum price).
-pub(super) fn branches_on_call_value(block: &[Instruction]) -> bool {
-    let mut machine = Machine {
-        stack: Vec::new(),
-        memory: Memory::new(),
-        value_rejected: false,
-        matched: None,
-    };
-    machine.memory.clobber();
-    for insn in block {
-        match execute(&[], &mut machine, insn) {
-            // Vyper takes its `@nonreentrant` lock before checking the call value.
-            Step::Next | Step::Accept => {}
-            Step::Branch(_, condition) => {
-                return condition
-                    .as_condition()
-                    .is_some_and(|c| c.predicate == Predicate::ValueIsZero);
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Evaluate the dispatcher of a runtime from PC 0.
-pub(super) fn walk(insns: &[Instruction], cfg: &ControlFlowGraph) -> Dispatcher {
+/// Runtime bytes behind `insns`.
+pub(super) fn assemble(insns: &[Instruction]) -> Vec<u8> {
     let mut code = Vec::new();
     for insn in insns {
         code.push(insn.opcode.byte);
         code.extend_from_slice(&insn.immediate);
     }
+    code
+}
+
+/// Whether the function at `entry_pc` fails whenever `msg.value != 0`.
+///
+/// Every branch on the call value is taken the way a nonzero value takes it, all others both ways.
+/// If no path can then succeed, the value was rejected, wherever the check sits. A function that
+/// fails without looking at the value does not count, and neither does one that cannot be followed.
+pub(super) fn rejects_value(
+    code: &[u8],
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry_pc: usize,
+) -> bool {
+    let mut paths = vec![(entry_pc, Machine::anywhere())];
+    let mut seen = HashSet::new();
+    let mut visits: HashMap<usize, usize> = HashMap::new();
+    let mut budget = MAX_VALUE_CHECK_INSTRUCTIONS;
+    let mut value_decided = false;
+    while let Some((pc, mut machine)) = paths.pop() {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            return false; // Running off the end of the code is an implicit `STOP`.
+        };
+        let visit = visits.entry(pc).or_default();
+        *visit += 1;
+        if *visit > MAX_EXACT_VISITS {
+            machine = Machine::anywhere();
+        }
+        if !seen.insert((pc, machine.clone())) {
+            continue;
+        }
+        let mut next = vec![block.end_pc];
+        for insn in &insns[block.insn_start..block.insn_end] {
+            let Some(left) = budget.checked_sub(1) else {
+                return false;
+            };
+            budget = left;
+            let (target, condition) = match execute(code, &mut machine, insn) {
+                Step::Next => continue,
+                Step::Accept if insn.opcode.is_terminator => return false,
+                // Vyper takes its `@nonreentrant` lock before checking the call value.
+                Step::Accept => continue,
+                Step::Fork(..) => {
+                    machine.push(Value::Unknown);
+                    continue;
+                }
+                Step::Abort => {
+                    next.clear();
+                    break;
+                }
+                Step::Jump(target) => (target, Value::constant(Word::ONE)),
+                Step::Branch(target, condition) => (target, condition),
+            };
+            let decided = condition.as_word().map(|word| word != Word::ZERO);
+            let on_value = condition
+                .as_condition()
+                .filter(|c| c.predicate == Predicate::ValueIsZero);
+            let possible = |taken: bool| {
+                let value_is_zero = on_value
+                    .as_ref()
+                    .and_then(|c| if taken { c.if_nonzero } else { c.if_zero });
+                decided.is_none_or(|d| d == taken) && value_is_zero != Some(true)
+            };
+            value_decided |= on_value.is_some() && !(possible(true) && possible(false));
+            if !possible(false) {
+                next.clear();
+            }
+            if possible(true) {
+                match target.as_word() {
+                    // solc before 0.4.10 compiles `throw` to a jump to an invalid destination.
+                    Some(word) => next.extend(
+                        word.as_usize()
+                            .filter(|pc| cfg.valid_jumpdests.contains(pc)),
+                    ),
+                    None => return false,
+                }
+            }
+        }
+        paths.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+    }
+    value_decided
+}
+
+/// Whether `block` writes, and whether it reads, chain state.
+///
+/// Calls to the precompiles behind `ecrecover`, `sha256`, `ripemd160`, and the memory copies of old
+/// compilers do neither, and both languages allow them in `pure` functions.
+pub(super) fn state_access(block: &[Instruction]) -> (bool, bool) {
+    let mut machine = Machine::anywhere();
+    let (mut writes, mut reads) = (false, false);
+    for (i, insn) in block.iter().enumerate() {
+        let word = |n| machine.peek(n).and_then(Value::as_word);
+        let calls_builtin = matches!(insn.opcode.byte, 0xf1 | 0xfa)
+            && word(1).is_some_and(|to| to != Word::ZERO && to <= Word::new(4))
+            && (insn.opcode.byte == 0xfa || word(2) == Some(Word::ZERO));
+        // `GAS` right before a call is its gas argument, so the call decides.
+        let is_gas_argument = insn.opcode.byte == 0x5a
+            && block
+                .get(i + 1)
+                .is_some_and(|next| matches!(next.opcode.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa));
+        let stateless = calls_builtin || is_gas_argument;
+        writes |= insn.opcode.is_state_modifying && !stateless;
+        reads |= insn.opcode.is_state_reading && !stateless;
+        if matches!(execute(&[], &mut machine, insn), Step::Fork(..)) {
+            machine.push(Value::Unknown);
+        }
+    }
+    (writes, reads)
+}
+
+/// Whether the runtime is a solc library: before dispatching, it compares `ADDRESS` with its own
+/// address, which deployment patched into the code, to tell delegated calls from direct ones.
+pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+    let Some(entry) = cfg.blocks.get(&0) else {
+        return false;
+    };
+    let is_address = |i: &Instruction| i.opcode.byte == 0x30;
+    let is_patched = |i: &Instruction| matches!(i.opcode.byte, 0x73 | 0x7f);
+    insns[entry.insn_start..entry.insn_end]
+        .windows(3)
+        .any(|w| match w {
+            [a, b, eq] if eq.opcode.byte == 0x14 => {
+                is_address(a) && is_patched(b) || is_patched(a) && is_address(b)
+            }
+            _ => false,
+        })
+}
+
+/// Evaluate the dispatcher of a runtime from PC 0.
+pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -> Dispatcher {
     let mut walker = Walker {
         cfg,
         insns,
@@ -554,13 +747,7 @@ pub(super) fn walk(insns: &[Instruction], cfg: &ControlFlowGraph) -> Dispatcher 
         queue: VecDeque::new(),
         found: Dispatcher::default(),
     };
-    let start = Machine {
-        stack: Vec::new(),
-        memory: Memory::new(),
-        value_rejected: false,
-        matched: None,
-    };
-    walker.enter(0, start, Facts::default());
+    walker.enter(0, Machine::at_call_start(), Facts::default());
     walker.run();
     walker.found
 }
@@ -606,7 +793,7 @@ impl Walker<'_> {
                 if instructions > MAX_INSTRUCTIONS {
                     return;
                 }
-                step = execute(&self.code, &mut path.machine, &self.insns[path.insn]);
+                step = execute(self.code, &mut path.machine, &self.insns[path.insn]);
                 path.insn += 1;
             }
             if let Step::Fork(_, _, bound) = &step {
