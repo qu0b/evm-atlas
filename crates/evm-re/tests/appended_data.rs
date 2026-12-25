@@ -438,6 +438,45 @@ fn runnable_blocks_are_a_closed_part_of_the_cfg() {
     }
 }
 
+/// Code behind a table or a constant is code, also if no `PUSH` holds its address. That address may come
+/// from the table or be the result of a calculation.
+#[test]
+fn code_behind_data_of_a_stated_length_is_kept() {
+    // 0x00: CODECOPY(0, 0x20, 0x20) and a jump to 0x40. 0x20: the data. 0x40: SSTORE(0, 1).
+    let contract = |jump: &str| {
+        let mut code = hex::decode(format!("602060205f39{jump}")).unwrap();
+        code.resize(0x20, 0xfe);
+        code.extend([0x00; 0x1f]);
+        code.push(0x40);
+        code.extend([0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00]);
+        code
+    };
+    let writes = |code: &[u8]| {
+        let (analysis, _, _) = analyze_bytecode(code);
+        !analysis.symbolic.storage_slots.is_empty()
+    };
+    for jump in [
+        "5f5156",                     // MLOAD(0)
+        "603f60010156",               // 0x3f + 1
+        "603f600118600118600101565f", // through XOR
+        "60086102000456",             // 0x200 / 8
+        "6020805f3501565f",           // 0x20 + an argument
+    ] {
+        assert!(writes(&contract(jump)), "{jump}");
+        // A number that is the distance to the end of the code (0x46 - 0x20) states no other length.
+        assert!(writes(&contract(&format!("602650{jump}"))), "{jump}");
+    }
+    // Without a computed jump, nothing gets there.
+    assert!(!writes(&contract("00")));
+    // The write is part of the data.
+    let longer = |jump: &str| {
+        let mut code = contract(jump);
+        code[1] = 0x26;
+        code
+    };
+    assert!(!writes(&longer("5f3556")));
+}
+
 /// Every block is entered once, however many blocks mention it.
 #[test]
 fn hostile_code_of_maximum_size_is_fast() {

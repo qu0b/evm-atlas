@@ -17,7 +17,7 @@ use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tiny_keccak::{Hasher, Keccak};
 
 /// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
@@ -175,8 +175,9 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   `JUMPDEST` and some running jump has a computed target.
 /// - An undefined opcode does not hide what follows it, because a later fork may define it.
 /// - A computed jump does not land in data. Data begins at an address where nothing can run, although
-///   code before it mentions that address, and may copy from there. It ends at the next block that the
-///   code gets to or mentions.
+///   code before it mentions that address, and may copy from there. It ends where the code says: the
+///   address of the code behind it may be computed. If the code states no length, it ends at the next
+///   block that the code gets to or mentions.
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     // One flag per PC.
     let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
@@ -226,11 +227,11 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
     // where the code states both the start and the length of the data does not count.
     let mut mentioned = mentioned_outside(&none);
     let mut starts = data_starts(&mentioned);
-    let stated = stated_ranges(insns, cfg, &mentioned, &starts);
+    let mut stated = stated_ranges(insns, cfg, &mentioned, &starts);
     if !stated.is_empty() {
         let mut data = none;
         let mut done = 0;
-        for (start, end) in stated {
+        for &(start, end) in &stated {
             let end = end.min(data.len());
             if done < end {
                 data[start.max(done)..end].fill(true);
@@ -239,14 +240,32 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         }
         mentioned = mentioned_outside(&data);
         starts = data_starts(&mentioned);
+        stated = stated_ranges(insns, cfg, &mentioned, &starts);
     }
 
     let mut entries = vec![0];
     if cfg.dynamic_jump_blocks.iter().any(|&pc| mentioned[pc]) {
-        let mut in_data = false;
+        let ends: BTreeMap<usize, usize> = stated.into_iter().collect(); // The largest of each start.
+        let sources = sources_within_blocks(insns, cfg, &mentioned);
+        let mut sources = sources.into_iter().peekable();
+        let mut data = usize::MAX..0;
         for &pc in cfg.blocks.keys() {
-            in_data = !mentioned[pc] && (in_data || starts.contains(&pc));
-            if jumpdests[pc] && !in_data {
+            if mentioned[pc] {
+                data = usize::MAX..pc;
+            } else if starts.contains(&pc) {
+                let start = if pc < data.end { data.start } else { pc };
+                let end = ends.get(&pc).copied().unwrap_or(usize::MAX);
+                data = start.min(pc)..end.max(data.end);
+            }
+            // More data can follow directly.
+            while data.end < usize::MAX
+                && let Some((start, end)) = sources.next_if(|&(start, _)| start <= data.end)
+            {
+                if data.start <= start && (end.is_some() || start == data.end) {
+                    data.end = data.end.max(end.unwrap_or(usize::MAX));
+                }
+            }
+            if jumpdests[pc] && pc >= data.end {
                 entries.push(pc);
             }
         }
@@ -439,7 +458,8 @@ fn trace_operands(
 /// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as
 /// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
 /// from one of the `starts` to where other data starts or to the end of the code. If several numbers fit a
-/// start, the largest covers the others.
+/// start, the largest covers the others. A number can fit by chance, so none is searched for a start of
+/// which a copy states the length.
 fn stated_ranges(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -482,12 +502,46 @@ fn stated_ranges(
         }
     }
     let ends: Vec<usize> = ends.into_iter().collect();
-    for &start in starts {
+    let copied: BTreeSet<usize> = ranges.iter().map(|&(start, _)| start).collect();
+    for &start in starts.difference(&copied) {
         let later = &ends[ends.partition_point(|&end| end <= start)..];
         let end = later.iter().rfind(|&&end| is_stated[end - start]);
         ranges.extend(end.map(|&end| (start, end)));
     }
     ranges
+}
+
+/// Where the `mentioned` blocks may copy from without a block starting there, with the end of the data if
+/// a copy states its length. The data in front of it was read as a `PUSH` that reaches into it.
+fn sources_within_blocks(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    mentioned: &[bool],
+) -> BTreeMap<usize, Option<usize>> {
+    let mut sources = BTreeMap::new();
+    for block in cfg.blocks.values().filter(|b| mentioned[b.start_pc]) {
+        let first = block.start_pc;
+        let block = block_insns(insns, block);
+        let mut found = mentioned_addresses(block, Instruction::imm_as_u64)
+            .filter(|(_, pc)| (first..mentioned.len()).contains(pc) && !cfg.blocks.contains_key(pc))
+            .peekable();
+        if found.peek().is_none() {
+            continue;
+        }
+        let uses = data_uses(block);
+        for (_, pc) in found.filter(|&(at, _)| uses[at] != DataUse::None) {
+            sources.entry(pc).or_insert(None);
+        }
+        let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
+        for [length, start, _] in code_copies(block) {
+            if let (Some(length), Some(start)) = (value(length), value(start))
+                && let Some(end) = sources.get_mut(&start)
+            {
+                *end = (*end).max(Some(start.saturating_add(length)));
+            }
+        }
+    }
+    sources
 }
 
 /// The low 32 bits of a constant. Function pointers of solc have a second address above them.
