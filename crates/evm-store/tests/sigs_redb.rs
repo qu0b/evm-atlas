@@ -1,8 +1,11 @@
-use evm_store::sigs::{SigLookup, builtin_event_sig, builtin_function_sig, write_signatures};
+use evm_store::sigs::{
+    SigLookup, SigsError, builtin_event_sig, builtin_function_sig, write_signatures,
+};
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const FN_TABLE: TableDefinition<&str, &str> = TableDefinition::new("fn_sigs_v1");
 const EV_TABLE: TableDefinition<&str, &str> = TableDefinition::new("ev_sigs_v1");
@@ -798,4 +801,238 @@ fn concurrent_read_only_opens_are_supported() {
     let third = SigLookup::open_optional(Some(&path));
     assert!(third.is_available());
     assert_eq!(third.counts(), (1, 1));
+}
+
+/// One signature per selector, enough of them for several B-tree levels and leaf pages.
+fn write_many(path: &Path, count: u32) -> Vec<String> {
+    let entries: Vec<(String, String)> = (0..count)
+        .map(|i| (format!("{i:08x}"), format!("generated{i}(uint256,address)")))
+        .collect();
+    let values: Vec<[&str; 1]> = entries.iter().map(|(_, sig)| [sig.as_str()]).collect();
+    let rows: Vec<(&str, &[&str])> = entries
+        .iter()
+        .zip(&values)
+        .map(|((key, _), value)| (key.as_str(), value.as_slice()))
+        .collect();
+    write_signatures(path, &rows, &[]).unwrap();
+    entries.into_iter().map(|(key, _)| key).collect()
+}
+
+/// A file lock belongs to the open file, not to the process, so a second handle in this process is
+/// locked out exactly like another process would be.
+#[test]
+fn readers_share_the_file_and_exclude_writers() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    write_signatures(&path, &[("0x11111111", &["alpha()"])], &[]).unwrap();
+
+    let first = SigLookup::open_with_wait(&path, Duration::ZERO).unwrap();
+    let second = SigLookup::open_with_wait(&path, Duration::ZERO).unwrap();
+    assert_eq!(first.counts(), (1, 0));
+    assert_eq!(second.counts(), (1, 0));
+
+    assert!(write_signatures(&path, &[("0x22222222", &["beta()"])], &[]).is_err());
+    drop(first);
+    assert!(write_signatures(&path, &[("0x22222222", &["beta()"])], &[]).is_err());
+    drop(second);
+    let counts = write_signatures(&path, &[("0x22222222", &["beta()"])], &[]).unwrap();
+    assert_eq!(counts, (2, 0));
+}
+
+#[test]
+fn a_writer_is_waited_for_and_then_reported() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    write_signatures(&path, &[("0x11111111", &["alpha()"])], &[]).unwrap();
+
+    let writer = Database::open(&path).unwrap();
+    let wait = Duration::from_millis(60);
+    match SigLookup::open_with_wait(&path, wait) {
+        Err(err @ SigsError::Locked { .. }) => {
+            assert!(err.to_string().contains("locked by a writer"), "{err}");
+            assert!(err.to_string().contains("sigs.redb"), "{err}");
+        }
+        Err(err) => panic!("expected a lock error, got: {err}"),
+        Ok(_) => panic!("opened a database that is being written"),
+    }
+
+    let (waiting, started) = std::sync::mpsc::channel();
+    let reader_path = path.clone();
+    let reader = std::thread::spawn(move || {
+        waiting.send(()).unwrap();
+        SigLookup::open_with_wait(&reader_path, Duration::from_secs(60)).map(|sigs| sigs.counts())
+    });
+    started.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(writer);
+    assert_eq!(reader.join().unwrap().unwrap(), (1, 0));
+}
+
+#[test]
+fn reading_never_modifies_the_file() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let keys = write_many(&path, 5_000);
+    let before = std::fs::read(&path).unwrap();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // Also covers a database the user may not write to.
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions).unwrap();
+
+    let sigs = SigLookup::open(&path).unwrap();
+    assert_eq!(sigs.try_lookup_functions(&keys).unwrap().len(), keys.len());
+    drop(sigs);
+
+    assert!(std::fs::read(&path).unwrap() == before, "file changed");
+    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(after, modified);
+}
+
+/// A copy taken while a writer has the file open is what a crash leaves behind: `redb` has to repair
+/// it on open, which must work without writing to the file.
+#[test]
+fn an_uncleanly_closed_database_is_readable() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let crashed = dir.path().join("crashed.redb");
+    let keys = write_many(&path, 5_000);
+    let writer = Database::open(&path).unwrap();
+    std::fs::copy(&path, &crashed).unwrap();
+    drop(writer);
+    let before = std::fs::read(&crashed).unwrap();
+    assert!(
+        std::fs::read(&path).unwrap() != before,
+        "the copy must differ from a cleanly closed database"
+    );
+
+    for _ in 0..2 {
+        let sigs = SigLookup::open(&crashed).unwrap();
+        assert_eq!(sigs.try_lookup_functions(&keys).unwrap().len(), keys.len());
+        drop(sigs);
+        assert!(std::fs::read(&crashed).unwrap() == before, "file changed");
+    }
+}
+
+#[test]
+fn unusable_files_are_errors_and_never_panic() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let keys = write_many(&path, 5_000);
+    let valid = std::fs::read(&path).unwrap();
+
+    let broken = dir.path().join("broken.redb");
+    let reason = |content: &[u8]| {
+        std::fs::write(&broken, content).unwrap();
+        match SigLookup::open(&broken) {
+            Err(err @ SigsError::Unreadable { .. }) => err.to_string(),
+            Err(err) => panic!("unexpected error kind: {err}"),
+            Ok(_) => panic!("opened an unusable file of {} bytes", content.len()),
+        }
+    };
+    assert!(reason(&[]).contains("file is empty"));
+    reason(b"redb");
+    reason(&[b'x'; 4096]);
+    for len in [9, 64, 320, 4096, valid.len() / 2] {
+        reason(&valid[..len]);
+    }
+
+    let missing = SigLookup::open(&dir.path().join("missing.redb"));
+    assert!(matches!(missing, Err(SigsError::Unreadable { .. })));
+    match SigLookup::open(dir.path()) {
+        Err(err) => assert!(err.to_string().contains("not a regular file"), "{err}"),
+        Ok(_) => panic!("opened a directory"),
+    }
+
+    // `redb` does not verify checksums on read, so a damaged page can go unnoticed. It must not
+    // panic, whether the damage shows on open or during the lookup. A leaf page holds more than 32
+    // entries, so every 32nd key still visits all of them.
+    let sample: Vec<String> = keys.iter().step_by(32).cloned().collect();
+    for start in (0..valid.len()).step_by(valid.len() / 24) {
+        let mut damaged = valid.clone();
+        let end = (start + 8192).min(damaged.len());
+        damaged[start..end].fill(0xff);
+        std::fs::write(&broken, &damaged).unwrap();
+        if let Ok(sigs) = SigLookup::open(&broken) {
+            let _ = sigs.try_lookup_functions(&sample);
+        }
+    }
+}
+
+#[test]
+fn events_are_found_among_function_signatures_only_by_full_hash() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let paid = "Paid(address,uint256)";
+    let named = "Named(bytes32)";
+    let (paid_topic, named_topic) = (topic_for(paid), topic_for(named));
+    write_signatures(
+        &path,
+        &[
+            // The first candidate shares only the 4-byte key and must not be used.
+            (&selector_for(paid), &["collision(uint256)", paid]),
+            (&selector_for(named), &[named]),
+            ("0xaaaaaaaa", &["unrelated()"]),
+        ],
+        &[(&named_topic, &[named])],
+    )
+    .unwrap();
+
+    let sigs = SigLookup::open(&path).unwrap();
+    // Same first 4 bytes as a stored signature, but another event.
+    let same_prefix = format!("{}{}", &paid_topic[..10], "00".repeat(28));
+    let colliding_only = format!("0xaaaaaaaa{}", "11".repeat(28));
+    let upper = format!("0X{}", paid_topic[2..].to_ascii_uppercase());
+    let topics = [
+        paid_topic.clone(),
+        named_topic.clone(),
+        same_prefix,
+        colliding_only,
+        upper,
+        paid_topic[2..].to_string(),
+        paid_topic[..10].to_string(),
+    ];
+    let found = sigs.try_lookup_events(&topics).unwrap();
+    assert_eq!(found.get(&paid_topic), Some(&vec_of(&[paid])));
+    assert_eq!(found.get(&paid_topic[2..]), Some(&vec_of(&[paid])));
+    // Present in both tables, reported once.
+    assert_eq!(found.get(&named_topic), Some(&vec_of(&[named])));
+    assert_eq!(found.len(), 3, "{found:?}");
+
+    // Functions keep every candidate: 4 bytes are all there is to compare.
+    let functions = sigs.try_lookup_functions(&[selector_for(paid)]).unwrap();
+    assert_eq!(
+        functions.get(&selector_for(paid)),
+        Some(&vec_of(&["collision(uint256)", paid]))
+    );
+}
+
+#[test]
+fn databases_with_missing_tables_are_not_an_error() {
+    let dir = TempDir::new();
+    let path = dir.path().join("functions-only.redb");
+    let event = "Paid(address,uint256)";
+    {
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(FN_TABLE).unwrap();
+            table.insert(&selector_for(event)[2..], event).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let sigs = SigLookup::open(&path).unwrap();
+    assert_eq!(sigs.counts(), (1, 0));
+    let topic = topic_for(event);
+    let found = sigs
+        .try_lookup_events(std::slice::from_ref(&topic))
+        .unwrap();
+    assert_eq!(found.get(&topic), Some(&vec_of(&[event])));
+
+    let empty = dir.path().join("no-tables.redb");
+    drop(Database::create(&empty).unwrap());
+    let sigs = SigLookup::open(&empty).unwrap();
+    assert_eq!(sigs.counts(), (0, 0));
+    assert!(sigs.try_lookup_events(&[topic]).unwrap().is_empty());
 }
