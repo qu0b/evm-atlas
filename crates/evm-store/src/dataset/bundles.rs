@@ -165,21 +165,12 @@ impl Worker<'_> {
         if state.failed.is_some() || state.taken == self.files.len() {
             return None;
         }
-        if state.last_save.elapsed() >= self.save_interval {
-            match save_records(&mut state.records, self.submissions_dir) {
-                Ok(segments) => state.outcome.segments += segments,
-                Err(err) => {
-                    state.failed = Some(err);
-                    return None;
-                }
-            }
-            state.last_save = Instant::now();
-        }
         state.taken += 1;
         Some(state.taken - 1)
     }
 
-    /// Add the result of a file, and those that waited for it.
+    /// Add the result of a file, and those that waited for it. Save them if it is time: not when a
+    /// file is taken, because the last ones may all be taken long before they are done.
     fn count(&self, index: usize, checked: Checked) {
         let state = &mut *self.state();
         state.waiting.insert(index, checked);
@@ -216,6 +207,16 @@ impl Worker<'_> {
             }
             state.outcome.accepted += 1;
             state.records.push(record);
+        }
+        if state.last_save.elapsed() >= self.save_interval {
+            match save_records(&mut state.records, self.submissions_dir) {
+                Ok(segments) => state.outcome.segments += segments,
+                Err(err) => {
+                    state.failed = Some(err);
+                    return;
+                }
+            }
+            state.last_save = Instant::now();
         }
     }
 

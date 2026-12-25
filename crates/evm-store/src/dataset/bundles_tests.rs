@@ -182,24 +182,72 @@ fn a_copy_of_a_proven_bundle_is_not_compiled() {
     assert_eq!(fs::read_to_string(log).unwrap(), "compiled\n");
 }
 
-/// The thread that fails is not the only one that has to stop.
-#[test]
-fn no_thread_takes_a_bundle_after_a_failure() {
-    let files = ["1.json", "2.json"].map(PathBuf::from);
-    let worker = Worker {
-        files: &files,
+fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path) -> Worker<'a> {
+    Worker {
+        files,
         store: None,
-        compilers: &Compilers::default(),
-        submissions_dir: Path::new("unused"),
-        save_interval: Duration::MAX,
+        compilers,
+        submissions_dir: segments,
+        save_interval: Duration::ZERO,
         state: Mutex::new(State::new(Promoted {
             tiers: BTreeMap::new(),
             proven_artifacts: BTreeSet::new(),
         })),
-    };
+    }
+}
+
+/// The thread that fails is not the only one that has to stop.
+#[test]
+fn no_thread_takes_a_bundle_after_a_failure() {
+    let files = ["1.json", "2.json"].map(PathBuf::from);
+    let compilers = Compilers::default();
+    let worker = worker(&files, &compilers, Path::new("unused"));
     assert_eq!(worker.take(), Some(0));
     worker.state().failed = Some(anyhow::anyhow!("disk full"));
     assert_eq!(worker.take(), None);
+}
+
+/// With as many jobs as bundles, all of them are taken before the first one is done.
+#[test]
+fn a_result_is_saved_while_the_last_bundles_compile() {
+    let setup = Setup::new("last", &[]);
+    let segments = setup.segments("out");
+    fs::create_dir_all(&segments).unwrap();
+    let files = ["1.json", "2.json"].map(PathBuf::from);
+    let compilers = Compilers::default();
+    let worker = worker(&files, &compilers, &segments);
+    assert_eq!((worker.take(), worker.take()), (Some(0), Some(1)));
+
+    let checked = |value: u8| {
+        let codehash = keccak256_hex(&dispatcher(value));
+        Checked {
+            artifact_sha256: Some(sha256_hex(&[value])),
+            codehash: Some(codehash.clone()),
+            record: Ok(VerifiedSubmissionRecord {
+                codehash,
+                tier: VerificationTier::BytecodeExact,
+                submitter: "tester".to_string(),
+                license: "MIT".to_string(),
+                compiler: None,
+                compiler_version: None,
+                pass_name: None,
+                model: None,
+                selector_f1: None,
+                artifact_sha256: Some(sha256_hex(&[value])),
+            }),
+        }
+    };
+    let saved = || {
+        collect_segment_files(std::slice::from_ref(&segments))
+            .unwrap()
+            .len()
+    };
+    // A result that waits for an earlier file is not final, so there is nothing to save.
+    worker.count(1, checked(1));
+    assert_eq!(saved(), 0);
+    worker.count(0, checked(0));
+    assert_eq!(saved(), 1);
+    assert!(worker.state().records.is_empty());
 }
 
 #[test]
