@@ -155,19 +155,22 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
 pub(crate) fn read_segment(
     path: &Path,
     kind: SegmentKind,
-    visit: impl FnMut(Row),
+    mut visit: impl FnMut(Row),
 ) -> Result<SegmentManifestEntry> {
     let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    read_open_segment(file, is_compressed(path), path, kind, visit)
+    read_open_segment(file, is_compressed(path), path, kind, |row| {
+        visit(row);
+        Ok(())
+    })
 }
 
-/// `shown` is the name for messages and the manifest entry.
+/// `shown` is the name for messages and the manifest entry. An error of `visit` refuses the segment.
 fn read_open_segment(
     file: File,
     compressed: bool,
     shown: &Path,
     kind: SegmentKind,
-    mut visit: impl FnMut(Row),
+    mut visit: impl FnMut(Row) -> Result<()>,
 ) -> Result<SegmentManifestEntry> {
     let mut content = BufReader::with_capacity(
         1 << 16,
@@ -230,7 +233,7 @@ fn read_open_segment(
             max_block = Some(max_block.map_or(b, |m| m.max(b)));
         }
         row_count += 1;
-        visit(row);
+        visit(row).with_context(|| format!("refused row at {}", at()))?;
     }
 
     let uncompressed_bytes = hash.len();
@@ -319,17 +322,19 @@ pub(crate) fn write_segment<T: Serialize>(
     } else {
         write_rows(&mut file, rows)?;
     }
-    finish_segment(temp, compressed, path, kind, by_hash.then_some(path))
+    let by_hash_in = by_hash.then_some(path);
+    finish_segment(temp, compressed, path, kind, by_hash_in, |_| Ok(()))
 }
 
 /// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
-/// every check. The copy is what is checked, so replacing the staged file meanwhile has no effect.
+/// every check, `confirm` included. The copy is what is checked, so replacing the staged file meanwhile has no effect.
 ///
 /// The inner error is the fault of the segment, the outer one is not.
 pub(crate) fn promote_segment(
     staged: &Path,
     kind: SegmentKind,
     dest_dir: &Path,
+    confirm: impl FnMut(Row) -> Result<()>,
 ) -> Result<Result<SegmentManifestEntry>> {
     let mut source = match open_staged(staged) {
         Ok(file) => file,
@@ -342,7 +347,8 @@ pub(crate) fn promote_segment(
         zstd::stream::copy_encode(&mut source, &mut file, 3).map(|()| 0)
     }
     .with_context(|| format!("failed to copy {}", staged.display()))?;
-    Ok(finish_segment(temp, true, staged, kind, Some(dest_dir)))
+    let dest_dir = Some(dest_dir);
+    Ok(finish_segment(temp, true, staged, kind, dest_dir, confirm))
 }
 
 fn finish_segment(
@@ -351,8 +357,9 @@ fn finish_segment(
     shown: &Path,
     kind: SegmentKind,
     by_hash_in: Option<&Path>,
+    visit: impl FnMut(Row) -> Result<()>,
 ) -> Result<SegmentManifestEntry> {
-    let mut entry = read_open_segment(File::open(&temp.0)?, compressed, shown, kind, |_| {})?;
+    let mut entry = read_open_segment(File::open(&temp.0)?, compressed, shown, kind, visit)?;
     if let Some(dir) = by_hash_in {
         let path = dir.join(format!("{}.ndjson.zst", entry.sha256));
         entry.path = path.to_string_lossy().into_owned();

@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod bundles;
+mod confirm;
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -60,6 +61,9 @@ pub struct PromoteOptions {
     pub compilers: Compilers,
     /// How many bundles to compile at once.
     pub jobs: NonZeroUsize,
+    /// Reject staged `indexed/` and `sourcify-refs/` segments with a row that `db_path` does not
+    /// confirm. Without this, only their form is checked, and what they say is believed.
+    pub confirm_refs: bool,
     pub chain_id: u64,
 }
 
@@ -233,6 +237,7 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 
 /// Run the full deterministic promoter pipeline:
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
+///    Their form is checked, and with `confirm_refs` also whether `--db` agrees with every row.
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
@@ -257,6 +262,11 @@ fn promote_staging_saving_every(
         .as_deref()
         .map(AtlasStore::open_existing)
         .transpose()?;
+    let catalog = match &store {
+        _ if !opts.confirm_refs => None,
+        None => bail!("references can only be confirmed with a database (--db)"),
+        store => store.as_ref(),
+    };
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -285,7 +295,9 @@ fn promote_staging_saving_every(
                     "submission records cannot be staged; stage the SubmissionBundle under bundles/"
                 ))
             } else {
-                promote_segment(&file, kind, dest_dir)?
+                promote_segment(&file, kind, dest_dir, |row| {
+                    catalog.map_or(Ok(()), |catalog| catalog.confirm(&row))
+                })?
             };
             match promoted {
                 Ok(_) => segments_promoted += 1,
@@ -559,6 +571,7 @@ mod tests {
                 vyper: None,
             },
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
             chain_id: 1,
         })
         .unwrap();
@@ -607,6 +620,7 @@ mod tests {
                 db_path: None,
                 compilers: Compilers { solc, vyper },
                 jobs: NonZeroUsize::MIN,
+                confirm_refs: false,
                 chain_id: 1,
             })
             .unwrap_err();
@@ -707,6 +721,7 @@ mod tests {
             db_path: Some(db_path),
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
             chain_id: 1,
         })
         .unwrap();
@@ -795,6 +810,7 @@ mod tests {
                 vyper: None,
             },
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
             chain_id: 1,
         })
         .unwrap();
@@ -889,6 +905,7 @@ mod tests {
                     vyper: None,
                 },
                 jobs: NonZeroUsize::MIN,
+                confirm_refs: false,
                 chain_id: 1,
             };
             promote_staging_saving_every(&opts, save_interval).unwrap()
@@ -974,6 +991,7 @@ mod tests {
                             db_path: None,
                             compilers: Compilers::default(),
                             jobs: NonZeroUsize::MIN,
+                            confirm_refs: false,
                             chain_id: 1,
                         })
                         .unwrap();
@@ -1020,6 +1038,7 @@ mod tests {
             db_path: None,
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
             chain_id: 1,
         })
         .unwrap();
@@ -1078,6 +1097,7 @@ mod tests {
             db_path: Some(db_path),
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
             chain_id: 1,
         })
         .unwrap();

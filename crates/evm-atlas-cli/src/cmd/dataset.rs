@@ -110,6 +110,11 @@ pub struct PromoteArgs {
     /// although most need far less. The result does not depend on this number.
     #[arg(long, default_value = "1")]
     pub jobs: NonZeroUsize,
+    /// Reject staged indexed and sourcify-refs segments that contain a row which --db does not
+    /// confirm: other code, a later block, or no Sourcify match. Without this, any contributor can
+    /// state that a contract is verified. Segments that are already promoted are not checked again.
+    #[arg(long, requires = "db", default_value_t = false)]
+    pub confirm_refs: bool,
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -189,6 +194,7 @@ pub fn run(args: Args) -> Result<()> {
                     vyper: a.vyper,
                 },
                 jobs: a.jobs,
+                confirm_refs: a.confirm_refs,
                 chain_id: a.chain_id,
             })?;
             let out = if a.json {

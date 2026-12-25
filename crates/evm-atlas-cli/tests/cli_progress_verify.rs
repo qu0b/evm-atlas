@@ -757,3 +757,54 @@ fn staged_links_and_pipes_do_not_stop_a_promotion() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn promote_confirms_references_only_with_a_database() {
+    let root = temp_dir("confirm_refs");
+    let db = root.join("atlas.db");
+    let code = [0x60, 0x01, 0x00];
+    AtlasStore::open(&db)
+        .unwrap()
+        .upsert_bytecode(&code, Some(&"11".repeat(20)), Some(7), "rpc", None)
+        .unwrap();
+    // Well-formed, but this contract is not verified.
+    let claim = serde_json::json!({
+        "address": "11".repeat(20), "codehash": keccak256_hex(&code), "match_type": "exact_match",
+    });
+    fs::create_dir_all(root.join("staging/sourcify-refs")).unwrap();
+    fs::write(
+        root.join("staging/sourcify-refs/claim.ndjson"),
+        claim.to_string(),
+    )
+    .unwrap();
+    let promote = |out: &str, more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--json", "--staging"])
+            .arg(root.join("staging"))
+            .arg("--segments")
+            .arg(root.join(out).join("segments"))
+            .arg("--index")
+            .arg(root.join(out).join("index"))
+            .args(more)
+            .output()
+            .unwrap()
+    };
+    let without_db = promote("a", &["--confirm-refs"]);
+    assert!(!without_db.status.success());
+    assert!(String::from_utf8_lossy(&without_db.stderr).contains("--db"));
+    assert!(!root.join("a").exists());
+
+    let db = db.to_str().unwrap();
+    for (out, flags, covered) in [
+        ("b", &["--db", db][..], 1),
+        ("c", &["--db", db, "--confirm-refs"][..], 0),
+    ] {
+        let run = promote(out, flags);
+        assert!(run.status.success());
+        let summary: PromotionSummary = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(summary.segments_promoted, covered);
+        assert_eq!(summary.segments_rejected, 1 - covered);
+        assert_eq!(summary.progress.totals.covered_unique_codehashes, covered);
+    }
+    let _ = fs::remove_dir_all(&root);
+}

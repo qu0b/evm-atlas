@@ -167,7 +167,7 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
         let before = dest.names();
 
         let verified = read_segment(&path, kind, |_| {});
-        let promoted = promote_segment(&path, kind, &dest.0).unwrap();
+        let promoted = promote_segment(&path, kind, &dest.0, |_| Ok(())).unwrap();
         let mut inputs = [vec![], vec![], vec![]];
         inputs[kind as usize] = vec![path];
         let rolled_up = rollup_segments(&inputs[0], &inputs[1], &inputs[2], 1);
@@ -272,7 +272,7 @@ fn promotion_repairs_a_segment_that_an_earlier_run_left_incomplete() {
     let name = format!("{}.ndjson.zst", sha256_hex(&packed));
     dest.file(&name, &packed[..packed.len() / 2]);
 
-    promote_segment(&staged, SegmentKind::Indexed, &dest.0)
+    promote_segment(&staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!(dest.names(), std::slice::from_ref(&name));
@@ -280,7 +280,7 @@ fn promotion_repairs_a_segment_that_an_earlier_run_left_incomplete() {
 
     // The same rows without compression.
     let plain = staging.file("a.ndjson", &ndjson(30));
-    let entry = promote_segment(&plain, SegmentKind::Indexed, &dest.0)
+    let entry = promote_segment(&plain, SegmentKind::Indexed, &dest.0, |_| Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!(verify(Path::new(&entry.path)).unwrap(), entry);

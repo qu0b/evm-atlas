@@ -67,6 +67,7 @@ impl Setup {
                 vyper: None,
             },
             jobs: NonZeroUsize::new(jobs).unwrap(),
+            confirm_refs: false,
             chain_id: 1,
         };
         promote_staging_saving_every(&opts, save_interval)
