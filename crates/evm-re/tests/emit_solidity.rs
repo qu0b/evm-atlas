@@ -171,7 +171,7 @@ fn output_is_deterministic_and_sorted_regardless_of_input_order() {
     let p_flat_1 = out.find("uint256 internal slot_1;").unwrap();
     let p_flat_2 = out.find("uint256 internal slot_2;").unwrap();
     let p_map_2 = out
-        .find("mapping(uint256 => uint256) internal mapping_slot_2;")
+        .find("// mapping_slot_2: same slot as the variable above (slot=0x2 access=read+write)")
         .unwrap();
     let p_flat_10 = out.find("uint256 internal slot_10;").unwrap();
     assert!(p_flat_1 < p_flat_2 && p_flat_2 < p_map_2 && p_map_2 < p_flat_10);
@@ -179,10 +179,10 @@ fn output_is_deterministic_and_sorted_regardless_of_input_order() {
     // Events sorted by resolved name, unresolved fallback by topic0.
     let p_unknown_event = out.find("// event UnknownEvent_01234567").unwrap();
     let p_approval = out
-        .find("event Approval(address,address,uint256);")
+        .find("event Approval(address indexed,address indexed,uint256);")
         .unwrap();
     let p_transfer = out
-        .find("event Transfer(address,address,uint256);")
+        .find("event Transfer(address indexed,address indexed,uint256);")
         .unwrap();
     assert!(p_unknown_event < p_approval && p_approval < p_transfer);
 
@@ -300,7 +300,7 @@ fn events_render_resolved_and_unresolved_declarations() {
 
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
     assert!(out.contains(&format!(
-        "event Transfer(address,address,uint256); // topic0={resolved_topic} log_arity=3"
+        "event Transfer(address indexed,address indexed,uint256); // topic0={resolved_topic} log_arity=3"
     )));
     assert!(out.contains(&format!(
         "// event UnknownEvent_01234567 (LOG2, topic0={unresolved_topic})"
@@ -474,10 +474,10 @@ fn malicious_signatures_are_rejected_or_normalized_never_injected() {
     assert!(out.contains("function unresolved_bbbbbbbb() external {"));
     assert!(out.contains("function unresolved_cccccccc() external pure {"));
     assert!(out.contains(
-        "event Transfer(address,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
+        "event Transfer(address indexed,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
     ));
     assert!(out.contains(
-        "event SafeEvent(bytes,Struct_0[]); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
+        "event SafeEvent(bytes indexed,Struct_0[] indexed); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
     ));
     assert!(out.contains("// event UnknownEvent_bbbbbbbb (LOG1,"));
 
@@ -590,12 +590,13 @@ fn signatures_normalize_data_locations_tuple_types_and_whitespace() {
         "function withRefs(string calldata,bytes calldata,uint256[] calldata,Struct_0[] calldata,Struct_1 calldata,bytes32,address) external view {"
     ));
     assert!(out.contains("function transferFrom(address,uint256) external {"));
-    assert!(out.contains("event TransferWithRefs(address,string,bytes,Struct_0[],uint256[2]);"));
+    assert!(out.contains(
+        "event TransferWithRefs(address indexed,string indexed,bytes,Struct_0[],uint256[2]);"
+    ));
     // Solidity has no inline tuple types; tuples are declared as structs with the same encoding.
     assert!(out.contains("struct Struct_0 { address field0; uint256 field1; }"));
     assert!(out.contains("struct Struct_1 { address field0; bytes field1; }"));
-    assert!(out.contains("event Deposit(string,uint256[]);"));
-    assert!(!out.contains("indexed"));
+    assert!(out.contains("event Deposit(string indexed,uint256[]);"));
     assert!(!out.contains("memory"));
     assert!(!out.contains("storage"));
 }
@@ -643,15 +644,15 @@ fn duplicate_identifiers_and_overloads_are_disambiguated() {
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
 
     assert!(out.contains("uint256 internal slot_ab; // slot=0xAB access=read"));
-    assert!(out.contains("uint256 internal slot_ab_2; // slot=0xab access=read"));
+    assert!(out.contains("// slot_ab: same slot as the variable above (slot=0xab access=read)"));
     assert!(
         out.contains(
             "mapping(uint256 => uint256) internal mapping_slot_2; // slot=0x2 access=read"
         )
     );
-    assert!(out.contains(
-        "mapping(uint256 => uint256) internal mapping_slot_2_2; // slot=0x2 access=write"
-    ));
+    assert!(
+        out.contains("// mapping_slot_2: same slot as the variable above (slot=0x2 access=write)")
+    );
 
     assert_eq!(out.matches("function foo() external view {").count(), 1);
     assert!(out.contains("function unresolved_bbbbbbbb() external view {"));

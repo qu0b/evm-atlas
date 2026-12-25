@@ -39,12 +39,17 @@ impl Skeleton {
         self
     }
 
-    fn event(mut self, sig: &str) -> Self {
+    fn event(self, sig: &str) -> Self {
+        self.log(1, sig)
+    }
+
+    /// An event logged with `log_arity` topics.
+    fn log(mut self, log_arity: u8, sig: &str) -> Self {
         let id = self.analysis.dispatch.events.len();
         let topic0 = format!("0x{:064x}", 0xbb00 + id);
         self.analysis.dispatch.events.push(EventTopic {
             topic0: topic0.clone(),
-            log_arity: 1,
+            log_arity,
             pc: id,
         });
         self.ev_names.insert(topic0, vec![sig.to_string()]);
@@ -61,13 +66,21 @@ impl Skeleton {
         self
     }
 
-    fn slot(mut self, slot: &str) -> Self {
+    fn slot(self, slot: &str) -> Self {
+        self.storage(slot, false)
+    }
+
+    fn mapping(self, slot: &str) -> Self {
+        self.storage(slot, true)
+    }
+
+    fn storage(mut self, slot: &str, is_mapping: bool) -> Self {
         self.analysis
             .symbolic
             .storage_slots
             .push(StorageSlotSummary {
                 slot: slot.to_string(),
-                is_mapping: false,
+                is_mapping,
                 access: StorageAccessKind::Read,
             });
         self
@@ -355,4 +368,196 @@ fn hostile_type_nesting_is_bounded() {
         assert_has(&out, "function unresolved_aaaaaa00() external {");
         assert_lacks(&out, "struct ");
     }
+}
+
+/// Slot solc assigns to each emitted state variable: consecutive from 0, arrays take their length,
+/// constants take none.
+fn solc_layout(out: &str) -> BTreeMap<String, u128> {
+    let mut next = 0u128;
+    let mut layout = BTreeMap::new();
+    for line in out.lines().map(str::trim) {
+        let decl = line.split(';').next().unwrap();
+        let name = decl.rsplit(' ').next().unwrap().to_string();
+        let size = if let Some(array) = decl.strip_prefix("uint256[") {
+            array.split(']').next().unwrap().parse().unwrap()
+        } else if decl.starts_with("uint256 internal")
+            || decl.starts_with("mapping(uint256 => uint256) internal")
+        {
+            1
+        } else {
+            continue;
+        };
+        assert!(layout.insert(name, next).is_none(), "duplicate in:\n{out}");
+        next += size;
+    }
+    layout
+}
+
+#[test]
+fn variables_are_laid_out_at_their_recovered_slots() {
+    let out = Skeleton::new()
+        .slot("0xffffffffffffffff")
+        .mapping("0x33")
+        .slot("0x0000000000000000000000000000000000000000000000000000000000000005")
+        .slot("0x6")
+        .slot("0x34")
+        .slot("0xA0")
+        .emit();
+    let layout = solc_layout(&out);
+    for (suffix, slot) in [
+        ("0000000000000005", 5),
+        ("slot_6", 6),
+        ("mapping_slot_33", 0x33),
+        ("slot_34", 0x34),
+        ("slot_a0", 0xa0),
+        ("slot_ffffffffffffffff", u128::from(u64::MAX)),
+    ] {
+        let found = layout.iter().find(|(name, _)| name.ends_with(suffix));
+        assert_eq!(found.map(|(_, at)| *at), Some(slot), "{suffix} in:\n{out}");
+    }
+    assert_has(
+        &out,
+        "uint256[5] private __gap_0; // slots 0x0 to 0x4 not recovered",
+    );
+    // Adjacent slots need no gap: 0 to 5, 6 to 0x33, 0x34 to 0xa0, and 0xa0 to the last one.
+    assert_eq!(out.matches(" private __gap_").count(), 4);
+}
+
+#[test]
+fn contiguous_slots_from_zero_have_no_gaps() {
+    let out = Skeleton::new()
+        .slot("0x0")
+        .mapping("0x1")
+        .slot("0x2")
+        .emit();
+    assert_lacks(&out, "__gap_");
+    assert_eq!(solc_layout(&out).len(), 3);
+}
+
+#[test]
+fn hashed_slots_are_constants_and_do_not_shift_the_layout() {
+    let hashed = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+    let out = Skeleton::new()
+        .slot("0x1")
+        .slot(&format!("0x{hashed}"))
+        .mapping("0x10000000000000000")
+        .emit();
+    assert_has(
+        &out,
+        &format!(
+            "bytes32 internal constant slot_{hashed} = 0x{hashed}; // hashed slot access=read"
+        ),
+    );
+    // solc only converts a literal to bytes32 when it has all 64 digits.
+    assert_has(
+        &out,
+        "bytes32 internal constant mapping_slot_10000000000000000 = \
+         0x0000000000000000000000000000000000000000000000010000000000000000; // hashed mapping slot",
+    );
+    assert_eq!(solc_layout(&out).get("slot_1"), Some(&1));
+    assert_eq!(solc_layout(&out).len(), 2);
+}
+
+#[test]
+fn one_slot_gets_one_variable() {
+    let out = Skeleton::new()
+        .mapping("0x0")
+        .slot("0x0")
+        .slot("0x00")
+        .slot("0x1")
+        .emit();
+    let layout = solc_layout(&out);
+    assert_eq!(layout.get("slot_0"), Some(&0));
+    assert_eq!(layout.get("slot_1"), Some(&1));
+    assert_eq!(layout.len(), 2);
+    assert_eq!(out.matches("same slot as the variable above").count(), 2);
+}
+
+#[test]
+fn malformed_slots_are_comments() {
+    let too_long = format!("0x1{}", "0".repeat(64));
+    let mut skeleton = Skeleton::new().slot("0x1");
+    let malformed = [
+        "",
+        "0x",
+        "1",
+        "0xzz",
+        "mapping(slot=0x2)",
+        "0x+1",
+        &too_long,
+    ];
+    for slot in malformed {
+        skeleton = skeleton.slot(slot);
+    }
+    let out = skeleton.emit();
+    assert_eq!(
+        out.matches(": not a slot number (slot=").count(),
+        malformed.len()
+    );
+    assert_eq!(solc_layout(&out).get("slot_1"), Some(&1));
+    assert_lacks(&out, "constant");
+}
+
+#[test]
+fn gap_names_avoid_recovered_identifiers() {
+    let out = Skeleton::new().function("__gap_0()").slot("0x1").emit();
+    assert_has(&out, "uint256[1] private __gap_0_2;");
+    assert_eq!(solc_layout(&out).get("slot_1"), Some(&1));
+}
+
+#[test]
+fn events_have_one_indexed_parameter_per_extra_topic() {
+    let assumed = " (indexed positions assumed)";
+    for (arity, decl, is_assumed) in [
+        // LOG0 cannot carry topic0; treat it like LOG1 instead of underflowing.
+        (0, "event E(address,uint256[],bool);", false),
+        (1, "event E(address,uint256[],bool);", false),
+        (2, "event E(address indexed,uint256[],bool);", true),
+        (3, "event E(address indexed,uint256[] indexed,bool);", true),
+        (
+            4,
+            "event E(address indexed,uint256[] indexed,bool indexed);",
+            false,
+        ),
+    ] {
+        let out = Skeleton::new()
+            .log(arity, "E(address,uint256[],bool)")
+            .emit();
+        assert_has(&out, decl);
+        assert_eq!(out.contains(assumed), is_assumed, "LOG{arity} in:\n{out}");
+    }
+}
+
+#[test]
+fn indexed_annotations_are_used_only_when_they_fit_the_log() {
+    let annotated = "event E(uint256 amount, address indexed who)";
+    let fits = Skeleton::new().log(2, annotated).emit();
+    assert_has(&fits, "event E(uint256,address indexed);");
+    assert_lacks(&fits, "assumed");
+
+    let contradicted = Skeleton::new().log(1, annotated).emit();
+    assert_has(&contradicted, "event E(uint256,address);");
+    let contradicted = Skeleton::new().log(3, annotated).emit();
+    assert_has(&contradicted, "event E(uint256 indexed,address indexed);");
+}
+
+#[test]
+fn events_that_cannot_have_that_many_topics_are_not_declared() {
+    for (arity, sig) in [
+        (2, "E()"),
+        (4, "E(address,address)"),
+        // solc allows at most three indexed parameters.
+        (5, "E(bool,bool,bool,bool)"),
+        (255, "E(bool,bool,bool,bool)"),
+    ] {
+        let out = Skeleton::new().log(arity, sig).emit();
+        assert_lacks(&out, "    event ");
+        assert_has(&out, &format!("// event {sig} cannot have {arity} topics"));
+    }
+    // A later candidate that fits is preferred over an earlier one that does not.
+    let mut skeleton = Skeleton::new().log(2, "E()");
+    for sigs in skeleton.ev_names.values_mut() {
+        sigs.push("F(address)".to_string());
+    }
+    assert_has(&skeleton.emit(), "event F(address indexed);");
 }

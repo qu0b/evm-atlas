@@ -23,10 +23,44 @@ fn topic_fragment(topic0: &str) -> String {
 }
 
 pub(crate) enum EventDecl {
-    Declared(ParsedSig),
+    /// A resolved event and which of its parameters are declared `indexed`.
+    Declared(ParsedSig, IndexedParams),
     /// A resolved event whose declaration would clash with an earlier one.
     Clash(ParsedSig),
+    /// A resolved event that cannot produce a LOG with this many topics.
+    ArityMismatch(ParsedSig),
     Unresolved,
+}
+
+/// Most `indexed` parameters solc allows in one event.
+const MAX_INDEXED: usize = 3;
+
+pub(crate) struct IndexedParams {
+    flags: Vec<bool>,
+    /// The LOG fixes how many parameters are indexed. This is set when it does not fix which ones.
+    assumed: bool,
+}
+
+impl IndexedParams {
+    /// A LOG carries topic0 plus one topic per indexed parameter. `None` if `sig` cannot match.
+    fn infer(sig: &ParsedSig, log_arity: u8) -> Option<Self> {
+        let count = usize::from(log_arity).saturating_sub(1);
+        let total = sig.params.len();
+        if count > total.min(MAX_INDEXED) {
+            return None;
+        }
+        if sig.indexed.iter().filter(|&&flag| flag).count() == count {
+            return Some(Self {
+                flags: sig.indexed.clone(),
+                assumed: false,
+            });
+        }
+        // By convention the indexed parameters come first.
+        Some(Self {
+            flags: (0..total).map(|idx| idx < count).collect(),
+            assumed: count < total,
+        })
+    }
 }
 
 /// Pick a declaration for each recovered topic0. Names in `taken` (functions and the contract)
@@ -74,15 +108,23 @@ pub(crate) fn plan<'a>(
     let planned = rows
         .into_iter()
         .map(|(ev, candidates)| {
-            let chosen = candidates
+            let mut fitting = candidates
                 .iter()
-                .find(|sig| !emitted.contains(&sig.canonical) && !taken.contains(&sig.name));
-            let decl = if let Some(sig) = chosen {
+                .filter_map(|sig| Some((sig, IndexedParams::infer(sig, ev.log_arity)?)))
+                .peekable();
+            let any_fits = fitting.peek().is_some();
+            let chosen = fitting
+                .find(|(sig, _)| !emitted.contains(&sig.canonical) && !taken.contains(&sig.name));
+            let decl = if let Some((sig, indexed)) = chosen {
                 emitted.insert(sig.canonical.clone());
                 event_names.insert(sig.name.clone());
-                EventDecl::Declared(sig.clone())
+                EventDecl::Declared(sig.clone(), indexed)
             } else if let Some(sig) = candidates.into_iter().next() {
-                EventDecl::Clash(sig)
+                if any_fits {
+                    EventDecl::Clash(sig)
+                } else {
+                    EventDecl::ArityMismatch(sig)
+                }
             } else {
                 EventDecl::Unresolved
             };
@@ -105,16 +147,35 @@ pub(crate) fn write_events(
     for (ev, decl) in rows {
         let safe_topic = sanitize_line_comment(&ev.topic0);
         let _ = match decl {
-            EventDecl::Declared(sig) => writeln!(
-                out,
-                "    event {}({}); // topic0={safe_topic} log_arity={}",
-                sig.name,
-                structs.render_list(&sig.params),
-                ev.log_arity
-            ),
+            EventDecl::Declared(sig, indexed) => {
+                let params: Vec<String> = sig
+                    .params
+                    .iter()
+                    .zip(&indexed.flags)
+                    .map(|(ty, &flag)| structs.render(ty) + if flag { " indexed" } else { "" })
+                    .collect();
+                let note = if indexed.assumed {
+                    " (indexed positions assumed)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "    event {}({}); // topic0={safe_topic} log_arity={}{note}",
+                    sig.name,
+                    params.join(","),
+                    ev.log_arity
+                )
+            }
             EventDecl::Clash(sig) => writeln!(
                 out,
                 "    // duplicate event declaration {} (topic0={safe_topic} log_arity={})",
+                sanitize_line_comment(&sig.canonical),
+                ev.log_arity
+            ),
+            EventDecl::ArityMismatch(sig) => writeln!(
+                out,
+                "    // event {} cannot have {} topics (topic0={safe_topic})",
                 sanitize_line_comment(&sig.canonical),
                 ev.log_arity
             ),

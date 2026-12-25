@@ -2,7 +2,7 @@
 //!
 //! The public entrypoint [`emit_solidity_skeleton`] is split across focused submodules:
 //! - [`header`]: SPDX + NatSpec metadata/proxy header and contract name
-//! - [`storage`]: flat and mapping storage slot declarations
+//! - [`storage`]: storage declarations laid out at the recovered slots
 //! - [`structs`]: structs synthesized for ABI tuples
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
@@ -60,7 +60,7 @@ pub fn emit_solidity_skeleton(
     let other_params: Vec<&[AbiType]> = events
         .iter()
         .filter_map(|(_, decl)| match decl {
-            events::EventDecl::Declared(sig) => Some(sig),
+            events::EventDecl::Declared(sig, _) => Some(sig),
             _ => None,
         })
         .chain(error_sigs.clone())
@@ -169,7 +169,7 @@ pub(crate) fn parse_signature(raw: &str, kind: SigKind) -> Option<ParsedSig> {
         return None;
     }
     parser.expect_char('(')?;
-    let params = parser.parse_params(kind)?;
+    let (params, indexed) = parser.parse_params(kind)?;
     parser.expect_char(')')?;
     parser.skip_ws();
     if parser.pos != parser.chars.len() || !params.iter().all(AbiType::fits_solc_size_limit) {
@@ -179,6 +179,7 @@ pub(crate) fn parse_signature(raw: &str, kind: SigKind) -> Option<ParsedSig> {
         canonical: format!("{name}({})", canonical_list(&params)),
         name,
         params,
+        indexed,
     })
 }
 
@@ -215,6 +216,8 @@ impl SigKind {
 pub(crate) struct ParsedSig {
     pub(crate) name: String,
     pub(crate) params: Vec<AbiType>,
+    /// Which parameters the source text marked `indexed` (events only).
+    pub(crate) indexed: Vec<bool>,
     /// Canonical ABI signature (`name(type,type)`, no data locations).
     pub(crate) canonical: String,
 }
@@ -294,15 +297,18 @@ impl Parser {
         }
     }
 
-    fn parse_params(&mut self, kind: SigKind) -> Option<Vec<AbiType>> {
+    /// Parameter types, and for each whether it was marked `indexed`.
+    fn parse_params(&mut self, kind: SigKind) -> Option<(Vec<AbiType>, Vec<bool>)> {
         let mut params = Vec::new();
+        let mut indexed = Vec::new();
         self.skip_ws();
         if self.peek() == Some(')') {
-            return Some(params);
+            return Some((params, indexed));
         }
         loop {
             self.skip_ws();
             let ty = self.parse_type()?;
+            let mut is_indexed = false;
 
             // Strip accepted data-location/indexed annotations and an optional parameter name.
             while let Some((tok, end)) = self.peek_ident() {
@@ -311,6 +317,7 @@ impl Parser {
                         self.pos = end;
                     }
                     "indexed" if kind == SigKind::Event => {
+                        is_indexed = true;
                         self.pos = end;
                     }
                     _ if !is_reserved_keyword(&tok) => {
@@ -322,6 +329,7 @@ impl Parser {
             }
 
             params.push(ty);
+            indexed.push(is_indexed);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {
@@ -331,7 +339,7 @@ impl Parser {
                         return None;
                     }
                 }
-                Some(')') => return Some(params),
+                Some(')') => return Some((params, indexed)),
                 _ => return None,
             }
         }
