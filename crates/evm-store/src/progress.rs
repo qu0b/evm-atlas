@@ -1391,11 +1391,15 @@ mod tests {
         let mut rollup = Rollup::<Address>::new();
         let mut best = HashMap::new();
         for _ in 0..20_000 {
+            let n = random(ADDRESSES);
             let mut address = [0; 20];
-            address[12..].copy_from_slice(&random(ADDRESSES).to_be_bytes());
+            address[12..].copy_from_slice(&n.to_be_bytes());
             let codehash = [random(40) as u8; 32];
-            let indexed = random(4) > 0;
-            let block = (indexed && random(4) > 0).then(|| blocks[random(8) as usize]);
+            // Some addresses only have references, some never a block, and some only block 0.
+            let indexed = n % 4 > 0 && random(4) > 0;
+            let choices = [0, 0, 1, 8][(n % 4) as usize];
+            let block =
+                (indexed && choices > 0 && random(4) > 0).then(|| blocks[random(choices) as usize]);
             let (evidence, source) = if indexed {
                 (Evidence::indexed(block), sources[random(4) as usize])
             } else {

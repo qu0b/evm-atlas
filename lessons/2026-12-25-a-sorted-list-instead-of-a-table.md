@@ -11,7 +11,7 @@
   time did not change measurably, because reading and checking the rows takes most of it.
 - Retry of: no
 - Killed by: -
-- Worth retrying: no. If 70 million addresses still need too much, the next largest parts are the
-  set of indexed blocks and the table of codehashes.
+- Worth retrying: no. If 70 million addresses still need too much, look at the set of indexed
+  blocks and the table of codehashes next (their share was not measured).
 - Evidence: `crates/evm-store/src/progress.rs` (`Rollup::compact`) and its tests
   `dropping_superseded_rows_early_changes_nothing`, `a_sighting_has_40_bytes`

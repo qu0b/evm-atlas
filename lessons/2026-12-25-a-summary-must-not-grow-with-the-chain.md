@@ -6,5 +6,5 @@
 - Retry of: no
 - Killed by: -
 - Worth retrying: no. Before adding a list to the report, ask how long it is for the whole chain. If it has to be cut, state what is missing (`omitted_gaps`, `omitted_gap_blocks`), because a range that silently spans gaps claims blocks that nobody indexed.
-- Not solved: the rollup takes 1.5 GB for 8.75M addresses, so about 12 GB for 70M (extrapolated, not run), and about 5 microseconds per row. Three quarters of that time is reading and checking rows, which could run in parallel per segment.
+- Not solved: about 5 microseconds of CPU per row. Three quarters of that is reading and checking rows, which could run in parallel per segment. The memory, 1.5 GB for 8.75M addresses at the time, is now 0.44 GB, see `2026-12-25-a-sorted-list-instead-of-a-table.md`.
 - Evidence: branch `work/store-cli-segment-streaming`; tests `block_coverage_*` in `progress.rs` and `progress_show_reads_a_report_from_a_url_but_not_an_endless_one`.
