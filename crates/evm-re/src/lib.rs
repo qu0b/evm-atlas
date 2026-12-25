@@ -8,13 +8,15 @@ pub mod opcode;
 pub mod proxy;
 pub mod selector;
 
-use cfg::ControlFlowGraph;
+use cfg::{BasicBlock, ControlFlowGraph};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use tiny_keccak::{Hasher, Keccak};
 
 /// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
@@ -61,11 +63,15 @@ pub fn analyze_bytecode(
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
     let code = runnable_code(&insns);
-    let entry_cfg = (code.len() < insns.len()).then(|| ControlFlowGraph::build(code));
-    let code_cfg = entry_cfg.as_ref().unwrap_or(&cfg);
-    let proxy = detect_proxy(raw_bytecode, code);
-    let dispatch = analyze_dispatch_and_events(code, code_cfg);
-    let symbolic = analyze_symbolic(code, code_cfg);
+    let runnable = if code.len() < insns.len() {
+        ControlFlowGraph::build(code)
+    } else {
+        runnable_cfg(&insns, &cfg)
+    };
+    let proxy = detect_proxy(raw_bytecode, &running_insns(code, &runnable));
+    // These two may read the data that the code loads, so they get all instructions.
+    let dispatch = analyze_dispatch_and_events(code, &runnable);
+    let symbolic = analyze_symbolic(code, &runnable);
 
     let analysis = ContractAnalysis {
         codehash,
@@ -94,4 +100,248 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
         [first, ..] if first.opcode.is_halting() => &insns[..1],
         _ => insns,
     }
+}
+
+/// The blocks of `cfg` that a call to the contract can run. The findings of a report come from these.
+///
+/// Compilers append data to the code: creation code of contracts to deploy, long strings, tables. Read
+/// as opcodes, it holds blocks like any other code.
+///
+/// - A block runs if it is at PC 0, if a running block continues or jumps there, or if it is a
+///   `JUMPDEST` and some running jump has a computed target.
+/// - An undefined opcode does not hide what follows it, because a later fork may define it.
+/// - A computed jump does not land in data. Data begins at an address where nothing can run, although
+///   code before it mentions that address. It ends at the next block that the code gets to or mentions.
+pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
+    // One flag per PC.
+    let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
+    let mut jumpdests = none.clone();
+    for &pc in &cfg.valid_jumpdests {
+        jumpdests[pc] = true;
+    }
+
+    // Blocks that something leads to.
+    let mut entered = jumpdests.clone();
+    let blocks = cfg.blocks.values();
+    for pc in blocks.flat_map(|b| successors(insns, b)).chain([0]) {
+        if let Some(entered) = entered.get_mut(pc) {
+            *entered = true;
+        }
+    }
+    // Data starts where nothing can run. Creation code that is taken for running code here has addresses
+    // relative to its own start. They would point into the code before it, so those do not count.
+    let is_gap = |pc: usize| entered.get(pc) == Some(&false) && cfg.blocks.contains_key(&pc);
+    let data_starts = |mentioned: &[bool]| -> BTreeSet<usize> {
+        (cfg.blocks.values())
+            .filter(|block| mentioned[block.start_pc])
+            .flat_map(|block| {
+                mentioned_addresses(block_insns(insns, block), Instruction::imm_as_u64)
+                    .filter(|&(_, pc)| pc > block.start_pc && is_gap(pc))
+            })
+            .map(|(_, pc)| pc)
+            .collect()
+    };
+    let mentioned_outside = |data: &[bool]| {
+        follow(insns, cfg, vec![0], |block, work| {
+            let block = block_insns(insns, block);
+            let used: BTreeSet<usize> =
+                code_copies(block).into_iter().flatten().flatten().collect();
+            work.extend(
+                mentioned_addresses(block, low_address)
+                    .filter(|(at, pc)| jumpdests.get(*pc) == Some(&true) && !used.contains(at))
+                    .filter(|(_, pc)| !data[*pc])
+                    .map(|(_, pc)| pc),
+            );
+        })
+    };
+
+    // Any number can equal the address of a `JUMPDEST` in data by chance, so a number that names one
+    // where the code states both the start and the length of the data does not count.
+    let mut mentioned = mentioned_outside(&none);
+    let mut starts = data_starts(&mentioned);
+    let stated = stated_ranges(insns, cfg, &mentioned, &starts);
+    if !stated.is_empty() {
+        let mut data = none;
+        let mut done = 0;
+        for (start, end) in stated {
+            let end = end.min(data.len());
+            if done < end {
+                data[start.max(done)..end].fill(true);
+                done = end;
+            }
+        }
+        mentioned = mentioned_outside(&data);
+        starts = data_starts(&mentioned);
+    }
+
+    let mut entries = vec![0];
+    if cfg.dynamic_jump_blocks.iter().any(|&pc| mentioned[pc]) {
+        let mut in_data = false;
+        for &pc in cfg.blocks.keys() {
+            in_data = !mentioned[pc] && (in_data || starts.contains(&pc));
+            if jumpdests[pc] && !in_data {
+                entries.push(pc);
+            }
+        }
+    }
+    let runs = follow(insns, cfg, entries, |_, _| {});
+    ControlFlowGraph {
+        blocks: (cfg.blocks.iter())
+            .filter(|(pc, _)| runs[**pc])
+            .map(|(pc, block)| (*pc, block.clone()))
+            .collect(),
+        valid_jumpdests: (cfg.valid_jumpdests.iter().copied())
+            .filter(|&pc| runs[pc])
+            .collect(),
+        dynamic_jump_blocks: (cfg.dynamic_jump_blocks.iter().copied())
+            .filter(|&pc| runs[pc])
+            .collect(),
+    }
+}
+
+/// Flags the blocks on static paths from `entries`, and from those that `more` adds for each of them.
+fn follow(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entries: Vec<usize>,
+    more: impl Fn(&BasicBlock, &mut Vec<usize>),
+) -> Vec<bool> {
+    let mut found = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
+    let mut work = entries;
+    while let Some(pc) = work.pop() {
+        if found.get(pc) == Some(&false)
+            && let Some(block) = cfg.blocks.get(&pc)
+        {
+            found[pc] = true;
+            work.extend(successors(insns, block));
+            more(block, &mut work);
+        }
+    }
+    found
+}
+
+fn successors<'a>(
+    insns: &[Instruction],
+    block: &'a BasicBlock,
+) -> impl Iterator<Item = usize> + 'a {
+    let undefined = (block_insns(insns, block).last()).is_some_and(|i| i.opcode.is_unknown());
+    let next = undefined.then_some(block.end_pc);
+    (block.edges.iter().map(|edge| edge.target_pc)).chain(next)
+}
+
+/// Constants in `block` read as addresses, with the position of their `PUSH`. Vyper before 0.3 writes
+/// them as `PUSH n; PC; ADD`.
+fn mentioned_addresses(
+    block: &[Instruction],
+    read: impl Fn(&Instruction) -> Option<u64>,
+) -> impl Iterator<Item = (usize, usize)> {
+    (block.iter().enumerate()).filter_map(move |(at, insn)| {
+        let address = usize::try_from(read(insn)?).ok()?;
+        match block.get(at + 1..at + 3) {
+            Some([pc, add]) if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
+                Some((at, address.checked_add(pc.pc)?))
+            }
+            _ => Some((at, address)),
+        }
+    })
+}
+
+/// For each `CODECOPY` in `block`, the positions of the constants that it takes as length, offset, and
+/// destination.
+fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
+    let mut copies = Vec::new();
+    if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
+        return copies;
+    }
+    // For each stack item, the position of the `PUSH` that it comes from.
+    let mut stack: Vec<Option<usize>> = Vec::new();
+    for (at, insn) in block.iter().enumerate() {
+        let op = insn.opcode;
+        let inputs = usize::from(op.inputs);
+        if stack.len() < inputs {
+            stack.splice(0..0, vec![None; inputs - stack.len()]);
+        }
+        let first = stack.len() - inputs;
+        if op.is_push() {
+            stack.push(Some(at));
+        } else if op.is_dup() {
+            stack.push(stack[first]);
+        } else if op.is_swap() {
+            let top = stack.len() - 1;
+            stack.swap(first, top);
+        } else {
+            if op.byte == 0x39 {
+                copies.push([stack[first], stack[first + 1], stack[first + 2]]);
+            }
+            stack.truncate(first);
+            stack.resize(first + usize::from(op.outputs), None);
+        }
+    }
+    copies
+}
+
+/// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as
+/// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
+/// from one of the `starts` to a later one or to the end of the code.
+fn stated_ranges(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    mentioned: &[bool],
+    starts: &BTreeSet<usize>,
+) -> BTreeSet<(usize, usize)> {
+    let Some(last) = insns.last() else {
+        return BTreeSet::new();
+    };
+    // The operand of a truncated last `PUSH` is longer than the code.
+    let code_ends = last.pc + 1..=last.pc + last.byte_len();
+    let mut ranges = BTreeSet::new();
+    let mut is_stated = vec![false; code_ends.end() + 1];
+    for block in cfg.blocks.values().filter(|b| mentioned[b.start_pc]) {
+        let block = block_insns(insns, block);
+        let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
+        for number in (0..block.len()).filter_map(|at| value(Some(at))) {
+            if let Some(stated) = is_stated.get_mut(number) {
+                *stated = true;
+            }
+        }
+        for [length, start, _] in code_copies(block) {
+            if let (Some(length), Some(start)) = (value(length), value(start))
+                && starts.contains(&start)
+            {
+                ranges.insert((start, start.saturating_add(length)));
+            }
+        }
+    }
+    let starts: Vec<usize> = starts.iter().copied().collect();
+    for (at, &start) in starts.iter().enumerate() {
+        let ends = starts[at + 1..].iter().copied().chain(code_ends.clone());
+        ranges.extend(
+            ends.filter(|end| is_stated[end - start])
+                .map(|end| (start, end)),
+        );
+    }
+    ranges
+}
+
+/// The low 32 bits of a constant. Function pointers of solc have a second address above them.
+fn low_address(insn: &Instruction) -> Option<u64> {
+    let word = insn.imm_as_word32()?;
+    word.last_chunk().map(|low| u32::from_be_bytes(*low).into())
+}
+
+/// The instructions of the blocks in `cfg`. Data mostly lies behind them, and then nothing is copied.
+fn running_insns<'a>(insns: &'a [Instruction], cfg: &ControlFlowGraph) -> Cow<'a, [Instruction]> {
+    let blocks = || cfg.blocks.values();
+    let end = blocks().next_back().map_or(0, |last| last.insn_end);
+    if blocks().map(|b| b.insn_end - b.insn_start).sum::<usize>() == end {
+        return Cow::Borrowed(&insns[..end]);
+    }
+    let copies = blocks()
+        .flat_map(|block| block_insns(insns, block))
+        .cloned();
+    Cow::Owned(copies.collect())
+}
+
+fn block_insns<'a>(insns: &'a [Instruction], block: &BasicBlock) -> &'a [Instruction] {
+    &insns[block.insn_start..block.insn_end]
 }

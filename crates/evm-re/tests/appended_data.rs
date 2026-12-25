@@ -1,0 +1,250 @@
+//! Data that compilers append to the code: creation code of contracts to deploy, strings, tables. It
+//! must not show up in the findings, and code that is hard to get to must not be taken for it.
+
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::disassemble;
+use evm_re::ir::{SymbolicSummary, analyze_symbolic};
+use evm_re::proxy::ProxyKind;
+use evm_re::{analyze_bytecode, runnable_cfg};
+use std::time::{Duration, Instant};
+
+const MATRIX: &str = include_str!("fixtures/appended_data/matrix.txt");
+
+/// `(compiler and mode, runtime)` of every build of a contract in the fixtures.
+fn builds(contract: &str) -> Vec<(String, Vec<u8>)> {
+    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    let builds: Vec<_> = rows
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .filter(|row| row[0] == contract)
+        .map(|row| (row[1..3].join(" "), hex::decode(row[3]).unwrap()))
+        .collect();
+    assert!(builds.len() >= 4);
+    builds
+}
+
+/// Calls, static calls, delegate calls, creations, and selfdestructs.
+fn operations(s: &SymbolicSummary) -> [usize; 5] {
+    [
+        s.external_call_count,
+        s.staticcall_count,
+        s.delegatecall_count,
+        s.create_count,
+        s.selfdestruct_count,
+    ]
+}
+
+/// `Factory` deploys `Child`, which has a mapping, an error, a delegate call, and a selfdestruct.
+/// The static call is in a function that only a pointer in storage leads to.
+#[test]
+fn a_deployed_contract_is_not_reported_for_its_factory() {
+    for (build, code) in builds("Factory") {
+        let (analysis, insns, cfg) = analyze_bytecode(&code);
+        let everything = analyze_symbolic(&insns, &cfg);
+        assert!(everything.delegatecall_count > 0 && everything.selfdestruct_count > 0);
+
+        let found = &analysis.symbolic;
+        assert_eq!(operations(found), [0, 1, 0, 1, 0], "{build}");
+        // The factory has one variable. Whether the engine finds it is not the point here.
+        for slot in &found.storage_slots {
+            assert_eq!(
+                (slot.slot.as_str(), slot.is_mapping),
+                ("0x0", false),
+                "{build}"
+            );
+        }
+        assert_eq!(analysis.proxy.kind, ProxyKind::None, "{build}");
+        assert!(!analysis.proxy.has_delegatecall, "{build}");
+        assert_eq!(analysis.block_count, cfg.blocks.len(), "{build}");
+    }
+}
+
+/// Only a jump table, which is data, holds the addresses of these functions.
+#[test]
+fn functions_behind_a_jump_table_are_kept() {
+    for (build, code) in builds("Tables") {
+        let found = analyze_bytecode(&code).0.symbolic;
+        assert_eq!(operations(&found), [1, 0, 1, 1, 1], "{build}");
+    }
+}
+
+/// `head`, one instruction that halts or jumps, and `PUSH1 0; JUMPDEST; CALLER; SELFDESTRUCT`.
+/// Returns whether the selfdestruct is reported.
+fn tail_is_reported(head: &[u8], end: &[u8]) -> bool {
+    let code = [head, end, &[0x60, 0x00, 0x5b, 0x33, 0xff]].concat();
+    analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+}
+
+const COMPUTED_JUMP: [u8; 3] = [0x5f, 0x35, 0x56];
+
+#[test]
+fn a_computed_jump_does_not_land_in_mentioned_data() {
+    // PUSH1 6; POP. The tail starts at 6, and its JUMPDEST is at 8.
+    assert!(!tail_is_reported(&[0x60, 6, 0x50], &COMPUTED_JUMP));
+    // Not mentioned, or a number that is no address of an instruction, or of one that can run.
+    assert!(tail_is_reported(&[0x60, 0, 0x50], &COMPUTED_JUMP));
+    assert!(tail_is_reported(&[0x60, 7, 0x50], &COMPUTED_JUMP));
+    assert!(tail_is_reported(&[0x60, 3, 0x50], &COMPUTED_JUMP));
+}
+
+/// If the code mentions a `JUMPDEST`, it may jump there, whatever else it says about the bytes before.
+#[test]
+fn a_mentioned_jumpdest_is_kept() {
+    // PUSH1 data; POP; PUSH1 JUMPDEST; POP
+    assert!(tail_is_reported(
+        &[0x60, 9, 0x50, 0x60, 11, 0x50],
+        &COMPUTED_JUMP
+    ));
+    // The same with a function pointer of solc, whose upper half is for creation code.
+    let mut pointer = vec![0x60, 16, 0x50, 0x67, 0, 0, 0, 1, 0, 0, 0, 18, 0x50];
+    assert!(tail_is_reported(&pointer, &COMPUTED_JUMP));
+    pointer[11] = 17;
+    assert!(!tail_is_reported(&pointer, &COMPUTED_JUMP));
+    // PUSH1 data; POP; PUSH1 n; PC; ADD; POP, with the JUMPDEST at n + 5.
+    let relative = |n| [0x60, 11, 0x50, 0x60, n, 0x58, 0x01, 0x50];
+    assert!(tail_is_reported(&relative(8), &COMPUTED_JUMP));
+    assert!(!tail_is_reported(&relative(7), &COMPUTED_JUMP));
+}
+
+/// The length of a `CODECOPY` is not an address, even if it equals that of a `JUMPDEST` in the data.
+#[test]
+fn an_operand_of_codecopy_is_no_jump_target() {
+    // PUSH1 data; POP; PUSH1 length; DUP1; CALLDATASIZE; PUSH0; CODECOPY; POP
+    let mut copy = vec![0x60, 13, 0x50, 0x60, 15, 0x80, 0x36, 0x5f, 0x39, 0x50];
+    assert!(!tail_is_reported(&copy, &COMPUTED_JUMP));
+    // The same number again, not for the copy.
+    copy.extend([0x60, 18, 0x50]);
+    (copy[1], copy[4]) = (16, 18);
+    assert!(tail_is_reported(&copy, &COMPUTED_JUMP));
+}
+
+/// If the code copies the data, a number that it stores is no address in it.
+#[test]
+fn a_number_is_no_jump_target_in_data_that_is_copied() {
+    // PUSH1 JUMPDEST; PUSH0; SSTORE; PUSH1 length; PUSH1 data; PUSH0; CODECOPY
+    let copy = |length, data| [0x60, 15, 0x5f, 0x55, 0x60, length, 0x60, data, 0x5f, 0x39];
+    assert!(!tail_is_reported(&copy(5, 13), &COMPUTED_JUMP));
+    // The part that is copied ends before the JUMPDEST, or starts where code can run.
+    assert!(tail_is_reported(&copy(2, 13), &COMPUTED_JUMP));
+    assert!(tail_is_reported(&copy(5, 15), &COMPUTED_JUMP));
+    assert!(tail_is_reported(&copy(20, 0), &COMPUTED_JUMP));
+}
+
+/// The IR code generator of solc often states offset and length in other blocks than the `CODECOPY`.
+#[test]
+fn a_length_that_fits_the_data_is_no_jump_target() {
+    // PUSH1 data; POP; PUSH1 length; POP. Behind the tail, data goes on up to `length`.
+    let code = |data, length, more: usize| {
+        let head = [0x60, data, 0x50, 0x60, length, 0x50, 0x5f, 0x35, 0x56];
+        let tail = [0x60, 0x00, 0x5b, 0x33, 0xff];
+        [&head[..], &tail, &vec![0x00; more]].concat()
+    };
+    let reported = |code: &[u8]| analyze_bytecode(code).0.symbolic.selfdestruct_count == 1;
+    // The JUMPDEST is at 11, and so many bytes follow the start of the data at 9.
+    assert!(!reported(&code(9, 11, 6)));
+    assert!(reported(&code(9, 11, 7)));
+    assert!(reported(&code(8, 11, 6)));
+    // How much of a truncated last PUSH2 is there cannot be told: one byte here, but maybe none or two.
+    let truncated = |more| [code(9, 11, more), vec![0x61, 0x00]].concat();
+    assert!(!reported(&truncated(4)));
+    assert!(reported(&truncated(6)));
+}
+
+/// Data can hold code with addresses of its own. They say nothing about the code before the data.
+#[test]
+fn addresses_in_data_do_not_hide_the_code_before_it() {
+    let code = [
+        &[0x60, 16, 0x5f, 0x55, 0x5f, 0x35, 0x56][..], // sstore(0, 16), a computed jump
+        &[0x60, 0x00, 0x5b, 0x33, 0xff], // 7: a gap, 9: a selfdestruct nobody mentions
+        &[0x60, 0x00, 0x00, 0x00],       // 12
+        &[0x5b, 0x60, 7, 0x00],          // 16: mentions the gap
+    ]
+    .concat();
+    assert_eq!(analyze_bytecode(&code).0.symbolic.selfdestruct_count, 1);
+}
+
+#[test]
+fn without_a_computed_jump_only_static_paths_run() {
+    assert!(!tail_is_reported(&[0x34, 0x50], &[0x00]));
+    // JUMP and JUMPI to the JUMPDEST.
+    assert!(tail_is_reported(&[0x60, 5], &[0x56]));
+    assert!(tail_is_reported(&[0x34, 0x60, 6], &[0x57]));
+    // An undefined opcode may get a meaning, so it does not hide what follows.
+    assert!(tail_is_reported(&[0x34, 0x50], &[0x0c]));
+}
+
+/// Deterministic pseudo-random bytes, with enough jumps and small constants to form paths.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize
+    };
+    const COMMON: [u8; 9] = [0x5b, 0x56, 0x57, 0x60, 0x61, 0x00, 0x58, 0x01, 0x35];
+    (0..len)
+        .map(|_| match next() % 3 {
+            0 => next() as u8,
+            1 => (next() % len.max(1)) as u8,
+            _ => COMMON[next() % COMMON.len()],
+        })
+        .collect()
+}
+
+/// For any bytes, the result is a part of the CFG that holds PC 0 and every static successor.
+#[test]
+fn runnable_blocks_are_a_closed_part_of_the_cfg() {
+    let factory = builds("Factory").swap_remove(0).1;
+    let truncated = (0..factory.len()).step_by(7).map(|n| factory[..n].to_vec());
+    let random = (0..600).map(|seed| noise(seed, seed as usize % 200));
+    for code in truncated.chain(random) {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let runnable = runnable_cfg(&insns, &cfg);
+        assert_eq!(runnable.blocks.contains_key(&0), !code.is_empty());
+        for (pc, block) in &runnable.blocks {
+            assert_eq!(cfg.blocks.get(pc), Some(block));
+            for edge in &block.edges {
+                assert!(runnable.blocks.contains_key(&edge.target_pc), "{code:02x?}");
+            }
+        }
+        for pc in &cfg.valid_jumpdests {
+            let runs = runnable.blocks.contains_key(pc);
+            assert_eq!(runnable.valid_jumpdests.contains(pc), runs);
+        }
+        for pc in &cfg.dynamic_jump_blocks {
+            let runs = runnable.blocks.contains_key(pc);
+            assert_eq!(runnable.dynamic_jump_blocks.contains(pc), runs);
+        }
+    }
+}
+
+/// Every block is entered once, however many blocks mention it.
+#[test]
+fn hostile_code_of_maximum_size_is_fast() {
+    // JUMPDEST; PUSH2 x; PUSH2 y; JUMPI, with x and y all over the code.
+    let mentions = |i: usize| {
+        let [a, b] = ((i * 7919 % 3072 * 8) as u16).to_be_bytes();
+        [0x5b, 0x61, a, b, 0x61, b, a, 0x57]
+    };
+    let shapes = [
+        vec![0x5b; 24_576],
+        (0..3072).flat_map(mentions).collect(),
+        // JUMPDEST; PUSH2 x; PUSH2 y; STOP and a gap: many places where data could start.
+        (0..3072)
+            .flat_map(|i| {
+                let mut m = mentions(i);
+                m[7] = 0x00;
+                m
+            })
+            .collect(),
+        noise(1, 24_576),
+    ];
+    for code in shapes {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let start = Instant::now();
+        runnable_cfg(&insns, &cfg);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+}

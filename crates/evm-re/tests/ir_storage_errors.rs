@@ -5,7 +5,7 @@ use evm_re::disasm::disassemble;
 use evm_re::ir::{
     StorageAccessKind, StorageSlotSummary, SymExpr, SymbolicSummary, analyze_symbolic,
 };
-use evm_re::{analyze_bytecode, runnable_code};
+use evm_re::{analyze_bytecode, runnable_cfg, runnable_code};
 use std::time::{Duration, Instant};
 
 fn analyze(code: &[u8]) -> SymbolicSummary {
@@ -343,8 +343,9 @@ fn truncated_and_malformed_bytecode_never_panics() {
         let mut sym = None;
         for len in 0..=code.len() {
             let (analysis, insns, _) = analyze_bytecode(&code[..len]);
-            let runnable = runnable_code(&insns);
-            let direct = analyze_symbolic(runnable, &ControlFlowGraph::build(runnable));
+            let code = runnable_code(&insns);
+            let cfg = runnable_cfg(code, &ControlFlowGraph::build(code));
+            let direct = analyze_symbolic(code, &cfg);
             assert_eq!(analysis.symbolic, direct);
             sym = Some(direct);
         }

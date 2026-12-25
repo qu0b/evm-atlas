@@ -1,0 +1,22 @@
+# 2026-12-25: the bytes behind the code are not code
+
+- Tried: giving all passes a CFG of the blocks that can run, instead of teaching each pass to skip data
+  (re-core stream, no issue).
+- Scope: 607 dev, 721 blind holdout, 210 generated contracts with ground truth; 4,868 contracts with
+  traced jumps; 1,217 random deployments.
+- Yield: about half of the contracts reported to create or selfdestruct did neither. Now nearly all
+  such reports are right, and none of the 673,292 traced jump sources and targets is hidden.
+- Dropped on the way:
+  - Believing addresses in creation code. They are relative to its own start. Applied to the contract
+    around it, they hide real code, so data must lie behind the code that mentions it.
+  - Taking every constant for a possible jump target. The length of a deployed contract often equals
+    the address of a `JUMPDEST` in it, and then all of it was kept. Numbers do not count where the code
+    states start and length of the data.
+  - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
+    compiled factories and the tests of the open pull requests showed them at once.
+- Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
+  all jumps in the 210 bytes that can run are static, and none leads there.
+- Retry of: 2026-12-25-scored-sets-miss-data-contracts.md
+- Killed by: -
+- Worth retrying: no
+- Evidence: `work/re-core-runnable-blocks`, `crates/evm-re/tests/appended_data.rs`
