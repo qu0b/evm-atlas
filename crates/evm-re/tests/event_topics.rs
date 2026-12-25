@@ -184,7 +184,7 @@ fn addresses_inside_the_creation_code_do_not_move_the_start_of_the_data() {
 }
 
 /// Hand-written code can have gaps where nothing runs. An amount that equals the address of one does
-/// not end the code: the only way to read data from the code is to copy it.
+/// not end the code: the only way to read data from the code is to copy it, and at least one byte of it.
 #[test]
 fn a_number_that_names_a_gap_does_not_end_the_code() {
     for amount in [
@@ -192,6 +192,8 @@ fn a_number_that_names_a_gap_does_not_end_the_code() {
         "@gap 5f 52",
         "@gap 5f 5f 39",
         "@gap 5f 5f 39 @gap 50",
+        "5f @gap 5f 39",
+        "5f 5f35 5f 39 @gap 50",
     ] {
         let code = asm(&format!(
             "5f35 @set 57 {amount} 5f 54 56 set: @hook 5f 55 00 gap= 5f 50 00 hook: {} 00",
