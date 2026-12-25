@@ -1,0 +1,252 @@
+//! CLI NDJSON contract v1: the only machine-readable interface between `evm-atlas` and clients
+//! such as `py/evm_atlas/engine.py`.
+//!
+//! A machine-mode command writes UTF-8 NDJSON to stdout: one [`Record`] per line, tagged by
+//! `"type"`, starting with a [`Header`] and ending with a [`Summary`]. A stream without a trailing
+//! summary is truncated, whatever the exit code. Human-readable logs go to stderr.
+//!
+//! Compatibility: adding optional fields, record types, or error codes keeps `CONTRACT_VERSION`;
+//! clients must ignore what they do not know. Removing or changing the meaning of a field bumps it.
+//! `schemas/cli-v1.schema.json` is generated from these types (`evm-atlas schema --write schemas`).
+//!
+//! This file depends only on external crates so integration tests can include it by path.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Write};
+
+/// Contract name carried by every header and version record.
+pub const CONTRACT: &str = "evm-atlas.cli";
+/// Wire contract version implemented by this module.
+pub const CONTRACT_VERSION: u32 = 1;
+/// File name of the generated JSON Schema inside the schema directory.
+pub const SCHEMA_FILE: &str = "cli-v1.schema.json";
+
+/// One NDJSON line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Record {
+    Header(Header),
+    Version(Version),
+    Contract(Box<Contract>),
+    Error(Error),
+    Summary(Summary),
+}
+
+/// First record of every stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Header {
+    /// Always [`CONTRACT`].
+    pub contract: String,
+    /// Always [`CONTRACT_VERSION`] for this module.
+    pub contract_version: u32,
+    /// Subcommand that produced the stream, such as `analyze`.
+    pub command: String,
+    /// `evm-atlas` crate version.
+    pub engine_version: String,
+}
+
+/// Answer to `version --format ndjson`, used by clients as a handshake.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Version {
+    pub contract: String,
+    pub contract_version: u32,
+    pub engine_version: String,
+}
+
+/// Analysis result for one input bytecode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Contract {
+    /// 0-based position of the input item.
+    pub index: u64,
+    /// `0x` + lowercase keccak256 of the raw runtime bytecode.
+    pub codehash: String,
+    pub raw_len: u64,
+    /// Length without the trailing compiler metadata.
+    pub exec_len: u64,
+    pub instruction_count: u64,
+    pub block_count: u64,
+    pub functions: Vec<Function>,
+    pub events: Vec<Event>,
+    pub has_fallback_or_receive: bool,
+    pub proxy: Proxy,
+    /// Compiler metadata found in the bytecode tail, if any.
+    pub metadata: Option<Metadata>,
+    /// Solidity-like skeleton (`--include skeleton`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton: Option<String>,
+    /// One disassembled instruction per entry (`--include disasm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disasm: Option<Vec<String>>,
+    /// Full `evm-re` `ContractAnalysis` JSON, versioned by `evm-re` (`--include analysis`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<serde_json::Value>,
+}
+
+/// A recovered external function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Function {
+    /// `0x` + 8 lowercase hex chars.
+    pub selector: String,
+    pub mutability: Mutability,
+    /// Byte offset of the function's entry block.
+    pub entry_pc: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Mutability {
+    Pure,
+    View,
+    Nonpayable,
+    Payable,
+}
+
+/// A statically known event emitted by a `LOG1`..`LOG4` instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Event {
+    /// `0x` + 64 lowercase hex chars.
+    pub topic0: String,
+    /// Number of topics of the LOG opcode (1..4).
+    pub log_arity: u8,
+    pub pc: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Proxy {
+    /// Proxy classification in snake_case, such as `none` or `eip1167_minimal_proxy`.
+    pub kind: String,
+    /// Implementation address embedded in the bytecode, if any.
+    pub static_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Metadata {
+    pub compiler: Option<String>,
+    pub compiler_version: Option<String>,
+}
+
+/// An item error (`index` set) or a fatal error for the whole run (`index` null).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Error {
+    pub index: Option<u64>,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// Input is not valid hex bytecode.
+    InvalidHex,
+    /// Reading an input failed.
+    Io,
+    /// Invalid command-line arguments.
+    Usage,
+    /// The client asked for a contract version this engine does not speak.
+    UnsupportedContractVersion,
+    /// Analysis failed unexpectedly.
+    Internal,
+}
+
+/// Last record of every complete stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Summary {
+    /// Items processed: `ok + errors`.
+    pub items: u64,
+    pub ok: u64,
+    pub errors: u64,
+    /// The process exit code.
+    pub exit_code: u8,
+}
+
+/// Fixed process exit codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitCode {
+    Ok = 0,
+    Fatal = 1,
+    Usage = 2,
+    ItemErrors = 3,
+    Refused = 4,
+}
+
+/// The JSON Schema of [`Record`], pretty-printed with a trailing newline.
+pub fn schema_json() -> String {
+    let schema = schemars::schema_for!(Record);
+    let mut text = serde_json::to_string_pretty(&schema).expect("a JSON Schema always serializes");
+    text.push('\n');
+    text
+}
+
+/// Writes one framed NDJSON stream: header on start, records, and a summary on finish.
+pub struct Stream<W: Write> {
+    out: W,
+    ok: u64,
+    errors: u64,
+    fatal: Option<ExitCode>,
+}
+
+impl<W: Write> Stream<W> {
+    pub fn start(out: W, command: &str) -> io::Result<Self> {
+        let mut stream = Self {
+            out,
+            ok: 0,
+            errors: 0,
+            fatal: None,
+        };
+        stream.write(&Record::Header(Header {
+            contract: CONTRACT.into(),
+            contract_version: CONTRACT_VERSION,
+            command: command.into(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+        }))?;
+        Ok(stream)
+    }
+
+    /// Writes a record, counting contracts as ok items and indexed errors as failed items.
+    pub fn emit(&mut self, record: Record) -> io::Result<()> {
+        match &record {
+            Record::Contract(_) => self.ok += 1,
+            Record::Error(Error { index: Some(_), .. }) => self.errors += 1,
+            _ => {}
+        }
+        self.write(&record)
+    }
+
+    /// Writes a run-level error and makes `finish` return `code`.
+    pub fn fail(
+        &mut self,
+        code: ExitCode,
+        error_code: ErrorCode,
+        message: String,
+    ) -> io::Result<()> {
+        self.fatal = Some(code);
+        self.write(&Record::Error(Error {
+            index: None,
+            code: error_code,
+            message,
+        }))
+    }
+
+    /// Writes the summary and returns the exit code it reports.
+    pub fn finish(mut self) -> io::Result<ExitCode> {
+        let exit = match self.fatal {
+            Some(code) => code,
+            None if self.errors > 0 => ExitCode::ItemErrors,
+            None => ExitCode::Ok,
+        };
+        self.write(&Record::Summary(Summary {
+            items: self.ok + self.errors,
+            ok: self.ok,
+            errors: self.errors,
+            exit_code: exit as u8,
+        }))?;
+        self.out.flush()?;
+        Ok(exit)
+    }
+
+    fn write(&mut self, record: &Record) -> io::Result<()> {
+        serde_json::to_writer(&mut self.out, record)?;
+        self.out.write_all(b"\n")
+    }
+}
