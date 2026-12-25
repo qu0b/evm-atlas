@@ -40,7 +40,7 @@ fn labels(code: &[u8]) -> BTreeMap<String, String> {
 #[test]
 fn compiled_functions_get_the_mutability_they_are_declared_with() {
     let rows = rows();
-    assert_eq!(rows.len(), 16);
+    assert_eq!(rows.len(), 20);
     for (label, declared, runtime) in rows {
         assert_eq!(labels(&runtime), declared, "{label}");
     }
@@ -226,6 +226,37 @@ fn a_write_behind_any_number_of_call_stacks_is_never_reported_as_view() {
         let load = format!("@back @h0 56 back: 5f 54 50 00 {helpers}");
         assert_eq!(label(&load), View, "{depth}");
     }
+}
+
+/// Pushes a number that is also the address of a write, and drops it. Only following every path shows
+/// that nothing jumps there.
+const LOOKALIKE: &str = "@writer 36 50 50";
+const WRITER: &str = "writer: 6001 5f 55 00";
+
+#[test]
+fn a_number_is_no_jump_target_in_functions_with_many_call_stacks() {
+    for depth in 0..=11 {
+        let helpers = nested(depth, "");
+        let body = format!("{LOOKALIKE} @back @h0 56 back: 00 {helpers} {WRITER}");
+        assert_eq!(label(&body), Pure, "depth {depth}");
+        // The same number, and something does jump there.
+        let body = format!("{LOOKALIKE} @back @h0 56 back: @writer 56 {helpers} {WRITER}");
+        assert_eq!(label(&body), Nonpayable, "depth {depth}");
+    }
+}
+
+/// Functions that need too much work come first, and still leave enough for the others.
+#[test]
+fn functions_that_need_too_much_work_do_not_starve_the_others() {
+    let mut bodies = vec!["34 @fail 57 @done @h0 56".to_string(); 60];
+    bodies.push(format!("34 @fail 57 {LOOKALIKE} 00"));
+    let shared = format!("done: 00 {} {WRITER}", nested(24, ""));
+    let labels = labels(&dispatch_to(&bodies, &shared));
+    assert_eq!(labels.len(), bodies.len());
+    assert_eq!(
+        labels.values().next_back().map(String::as_str),
+        Some("pure")
+    );
 }
 
 #[test]

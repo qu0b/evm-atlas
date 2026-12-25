@@ -30,10 +30,6 @@ use std::rc::Rc;
 const MAX_INSTRUCTIONS: usize = 50_000;
 /// Total basic-block visits per contract.
 const MAX_BLOCK_VISITS: usize = 4_096;
-/// Memory bytes of different states that the walk keeps to recognize a state it has seen. Past this,
-/// it goes on without remembering more, so a large contract loses time and not functions. Of 3,572
-/// deployed and generated contracts, none needs more than 368,000, and 99% need less than 2,300.
-const MAX_REMEMBERED_BYTES: usize = 1 << 19;
 /// Largest selector-derived table index that is enumerated.
 const MAX_FANOUT: u128 = 1_024;
 /// Operand stack entries kept per path; deeper entries read as unknown.
@@ -61,12 +57,15 @@ const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
-/// Instructions evaluated per function to follow all of its paths.
-const MAX_BODY_INSTRUCTIONS: usize = 20_000;
+/// Work to follow all paths of a function: instructions evaluated, and the size of the state for each
+/// block entered. Every function is tried with the first limit before any is tried again with the next,
+/// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
+/// 1.4% need more than the first limit, and seven more than the last.
+pub(super) const BODY_WORK_LIMITS: [usize; 3] = [20_000, 100_000, 400_000];
 /// Limits on the same two walks for all functions of a contract together. Entering a block costs extra
-/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 and 981,000.
+/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 for value checks.
 const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
-const MAX_CONTRACT_BODY_WORK: usize = 2_000_000;
+const MAX_CONTRACT_BODY_WORK: usize = 4_000_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -1084,8 +1083,15 @@ pub(super) struct Body {
 /// A block, and the return addresses on the stack when it is entered: `(depth, address)`.
 type CallSite = (usize, Vec<(usize, usize)>);
 
-/// Follow every path through the function at `entry_pc`. `None` if a jump target is not known, or if
-/// there are too many states, so a result leaves nothing out.
+/// Why some paths of a function were not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unfollowed {
+    UnknownJump,
+    OutOfWork,
+}
+
+/// Follow every path through the function at `entry_pc`, with at most `max_work`. A result leaves
+/// nothing out.
 ///
 /// Immutables count as unknown, so that branches which this deployment never takes are included.
 /// States that will return to the same places are merged, and an entry on which they differ becomes
@@ -1094,20 +1100,27 @@ pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pc: usize,
+    max_work: usize,
     limits: &mut Limits,
-) -> Option<Body> {
+) -> Result<Body, Unfollowed> {
+    // Every constant on the stack is looked up at every block.
+    let mut is_jumpdest = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
+    for pc in &cfg.valid_jumpdests {
+        is_jumpdest[*pc] = true;
+    }
+    let is_jumpdest = |pc: usize| is_jumpdest.get(pc) == Some(&true);
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
     let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
     let mut work = vec![(entry_pc, Machine::anywhere())];
-    let mut budget = MAX_BODY_INSTRUCTIONS;
+    let mut budget = max_work;
     while let Some((pc, mut machine)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
         };
         let addresses = (machine.stack.iter().rev().enumerate())
             .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
-            .filter(|(_, address)| cfg.valid_jumpdests.contains(address))
+            .filter(|(_, address)| is_jumpdest(*address))
             .collect();
         match states.entry((pc, addresses)) {
             hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
@@ -1122,8 +1135,8 @@ pub(super) fn follow_all_paths(
         body.blocks.insert(pc);
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
-        budget = budget.checked_sub(cost)?;
-        spend(&mut limits.bodies, cost)?;
+        spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
+        spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
         let mut next = vec![block.end_pc];
         for insn in insns {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
@@ -1150,14 +1163,17 @@ pub(super) fn follow_all_paths(
             }
             if taken != Some(false) {
                 // A known target that is no `JUMPDEST` halts.
-                let target = target.as_word()?.as_usize();
-                next.extend(target.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+                let target = target.as_word().ok_or(Unfollowed::UnknownJump)?;
+                next.extend(target.as_usize().filter(|pc| is_jumpdest(*pc)));
             }
         }
-        work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+        if let Some(last) = next.pop() {
+            work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+            work.push((last, machine));
+        }
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));
-    Some(body)
+    Ok(body)
 }
 
 /// Keep what both stacks hold, counted from the top.
@@ -1301,34 +1317,20 @@ impl Behavior {
 }
 
 /// How often each block was entered in each state.
+///
+/// Only a hash of each state is kept, since a state can hold a kilobyte of memory and a walk can
+/// enter thousands. If two of them ever had the same hash, one path would not be followed.
 #[derive(Default)]
-struct Visits {
-    seen: HashMap<(usize, Machine), u8>,
-    /// The memories in `seen`, which states share until one of them writes. They stay allocated as
-    /// long as `seen` holds them, so an address names one memory.
-    memories: HashSet<*const Contents>,
-    remembered_bytes: usize,
-}
+struct Visits(HashMap<u64, u8>);
 
 impl Visits {
-    /// Count this visit and return the number so far. A state that is not remembered is always new.
+    /// Count this visit and return the number so far.
     fn count(&mut self, pc: usize, machine: &Machine) -> u8 {
-        let key = (pc, machine.clone());
-        if let Some(seen) = self.seen.get_mut(&key) {
-            *seen = seen.saturating_add(1);
-            return *seen;
-        }
-        let memory = Rc::as_ptr(&machine.memory.contents);
-        if !self.memories.contains(&memory) {
-            let bytes = machine.memory.contents.bytes.len();
-            if self.remembered_bytes + bytes > MAX_REMEMBERED_BYTES {
-                return 1;
-            }
-            self.remembered_bytes += bytes;
-            self.memories.insert(memory);
-        }
-        self.seen.insert(key, 1);
-        1
+        let mut hasher = DefaultHasher::new();
+        (pc, machine).hash(&mut hasher);
+        let seen = self.0.entry(hasher.finish()).or_default();
+        *seen = seen.saturating_add(1);
+        *seen
     }
 }
 
@@ -1906,31 +1908,15 @@ mod tests {
     }
 
     #[test]
-    fn states_share_the_memory_they_did_not_change() {
+    fn a_visit_is_known_by_its_block_and_state() {
         let mut visits = Visits::default();
-        let machine = state(256, 1);
-        for pc in 0..100 {
-            assert_eq!(visits.count(pc, &machine), 1);
-            assert_eq!(visits.count(pc, &machine.clone()), 2);
+        for pc in 0..2 {
+            for byte in 1..3 {
+                assert_eq!(visits.count(pc, &state(256, byte)), 1);
+                assert_eq!(visits.count(pc, &state(256, byte)), 2);
+            }
+            assert_eq!(visits.count(pc, &state(128, 1)), 1);
+            assert_eq!(visits.count(pc, &Machine::at_call_start()), 1);
         }
-        assert_eq!(visits.remembered_bytes, 256);
-        assert_eq!(visits.count(0, &state(256, 2)), 1);
-        assert_eq!(visits.remembered_bytes, 512);
-    }
-
-    #[test]
-    fn remembered_memory_is_bounded() {
-        let mut visits = Visits::default();
-        let room = MAX_REMEMBERED_BYTES / MAX_MEMORY_BYTES;
-        for pc in 0..room + 10 {
-            assert_eq!(visits.count(pc, &state(MAX_MEMORY_BYTES, 1)), 1);
-        }
-        assert_eq!(visits.remembered_bytes, MAX_REMEMBERED_BYTES);
-        assert_eq!(visits.seen.len(), room);
-        // Known states are still recognized, and so are states that need no more memory.
-        assert_eq!(visits.count(0, &state(MAX_MEMORY_BYTES, 1)), 2);
-        let empty = Machine::at_call_start();
-        assert_eq!(visits.count(0, &empty), 1);
-        assert_eq!(visits.count(0, &empty), 2);
     }
 }
