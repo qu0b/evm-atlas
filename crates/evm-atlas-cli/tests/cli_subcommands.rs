@@ -48,6 +48,8 @@ fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(bin());
     cmd.args(args)
         .current_dir(cwd)
+        // The names in a developer's own signature database must not change the output.
+        .env_remove("EVM_ATLAS_SIGS_DB")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(if stdin_data.is_some() {
