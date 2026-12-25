@@ -20,7 +20,7 @@ from .split import instructions, strip_cbor_metadata
 KINDS = ("mappings", "values")
 # Undeclared slots from here on are taken for hashes such as EIP-1967 or ERC-7201 slots. Layouts omit
 # those, so they are neither right nor wrong. Declared slots can be this large too, after an array.
-_FIRST_HASHED_SLOT = 1 << 64
+FIRST_HASHED_SLOT = 1 << 64
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ def declared_variables(layout: Any) -> set[Variable] | None:
         return None
 
 
-def _recovered(analysis: Any) -> dict[str, set[int]]:
+def recovered_slots(analysis: Any) -> dict[str, set[int]]:
     found: dict[str, set[int]] = {kind: set() for kind in KINDS}
     symbolic = analysis.get("symbolic") if isinstance(analysis, dict) else None
     entries = symbolic.get("storage_slots") if isinstance(symbolic, dict) else None
@@ -94,7 +94,7 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
     variables = declared_variables(layout)
     if not variables:
         return None
-    recovered = _recovered(analysis)
+    recovered = recovered_slots(analysis)
     literals = {0} | {  # zero has many encodings, such as PUSH0 and RETURNDATASIZE
         int.from_bytes(immediate, "big")
         for _, immediate in instructions(strip_cbor_metadata(code or b""))
@@ -105,7 +105,7 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         slots = recovered[kind]
         declared = [v for v in variables if v.kind == kind]
         unmatched = {slot for slot in slots if not any(slot in v.slots for v in declared)}
-        extra = {slot for slot in unmatched if slot < _FIRST_HASHED_SLOT}
+        extra = {slot for slot in unmatched if slot < FIRST_HASHED_SLOT}
         missed = [v for v in declared if not any(slot in v.slots for slot in slots)]
         unused = [v for v in missed if not _occurs(v, literals)]
         counts[f"correct_{kind}"] = len(slots) - len(unmatched)

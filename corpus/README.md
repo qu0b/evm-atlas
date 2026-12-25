@@ -15,7 +15,7 @@ Run from `py/`:
 
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
-uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28
+uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 ```
 
@@ -42,6 +42,19 @@ uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceC
   that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
   proxies whose current implementation can be found from the analysis: embedded in the code, in a
   slot to probe, or behind a beacon in such a slot.
+- `compile-rate` also scores what the compiled skeletons declare, because a skeleton without a single
+  name, parameter, or return type compiles too:
+  - `interface` compares solc's ABI of the skeleton with the verified ABI by full signature. An
+    `unresolved_<selector>()` declaration is a wrong signature. `wrong_name` counts names that share
+    the right selector but are not the declared function. Skeletons that do not compile declare nothing.
+  - `returns` covers every function, `unnamed_parameters` only those without a name. A signature
+    database cannot supply either, so these two measure type recovery from bytecode. Two empty type
+    lists are not counted as a match.
+  - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
+    database that contains the evaluated contracts' own verified signatures makes these scores
+    circular. Always state which database was used.
+  - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
+    recovered slots must hold a variable. Anything below 100% is an emitter error.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,

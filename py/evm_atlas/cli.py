@@ -127,7 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_compile = sub.add_parser(
-        "compile-rate", help="Measure how often emitted Solidity compiles with solc"
+        "compile-rate",
+        help="Measure how often emitted Solidity compiles, and score the ABI it declares",
     )
     p_compile.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_compile.add_argument("--solc", default="solc")

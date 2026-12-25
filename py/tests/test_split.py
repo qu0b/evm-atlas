@@ -290,7 +290,9 @@ errors = [{"severity": "warning", "type": "Warning", "errorCode": "1", "message"
 if source.startswith("bad"):
     errors.append({"severity": "error", "type": "ParserError", "errorCode": "%s",
                    "message": "secretFn"})
-print(json.dumps({"errors": errors}))
+abi = [{"type": "function", "name": "secretFn1", "inputs": [], "stateMutability": "view"}]
+contracts = {"emitted.sol": {"C": {"abi": abi, "storageLayout": {"storage": [], "types": None}}}}
+print(json.dumps({"errors": errors, "contracts": contracts}))
 """
 FAKE_EMIT = """
 import sys
@@ -317,6 +319,11 @@ def test_compile_rate_dev_and_blind(tmp_path):
         f"0x{2:064x}": "ParserError 3546",
         f"0x{3:064x}": "EmitFailed",
     }
+    # The fake solc reports `secretFn1` for the four that compile; only contract 1 has it. The two
+    # failures declare nothing but still count as truth.
+    functions = report["interface"]["functions"]
+    assert (functions["tp"], functions["pred"], functions["gt"]) == (1, 4, 6)
+    assert report["by_stratum"]["solidity 0.8"]["interface"]["functions"] == functions
 
     blind = compile_rate.measure_compile_rate(holdout, engine, solc)
     assert blind["blind"] is True and blind["rate"] == 0.6667
@@ -329,6 +336,12 @@ def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
     add_contract(tmp_path / "dev.db", 2)
     with pytest.raises(ValueError, match="pragma"):
         compile_rate.measure_compile_rate(tmp_path / "dev.db", engine, solc)
+
+
+def test_compile_skeleton_rejects_output_without_exactly_one_contract(tmp_path):
+    solc = write_exe(tmp_path / "solc", "import json; print(json.dumps({'contracts': {}}))")
+    with pytest.raises(ValueError, match="one contract"):
+        compile_rate.compile_skeleton(str(solc), "")
 
 
 # --- sampler ----------------------------------------------------------------
