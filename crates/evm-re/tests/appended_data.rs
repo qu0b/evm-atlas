@@ -151,6 +151,19 @@ fn a_length_that_fits_the_data_is_no_jump_target() {
     assert!(reported(&truncated(6)));
 }
 
+/// Two numbers fit the start of the data: the distance to the second gap, and that to the end.
+#[test]
+fn the_largest_length_that_fits_the_data_counts() {
+    let code = |more: usize| {
+        let mentions = [15, 18, 3, 20].map(|n| [0x60, n, 0x50]).concat();
+        let data = [0x60, 0x00, 0x00, 0x60, 0x00, 0x5b, 0x33, 0xff]; // 15, 18; the JUMPDEST is at 20
+        [&mentions[..], &COMPUTED_JUMP, &data, &vec![0x00; more]].concat()
+    };
+    let reported = |code: &[u8]| analyze_bytecode(code).0.symbolic.selfdestruct_count == 1;
+    assert!(!reported(&code(12)));
+    assert!(reported(&code(14)));
+}
+
 /// Data can hold code with addresses of its own. They say nothing about the code before the data.
 #[test]
 fn addresses_in_data_do_not_hide_the_code_before_it() {
@@ -271,8 +284,16 @@ fn hostile_code_of_maximum_size_is_fast() {
                 m
             })
             .collect(),
+        // PUSH2 of the last 3510 addresses and of 3510 lengths, then STOPs: each pair of addresses is a
+        // possible start and end of data.
+        (24_576 - 3510..24_576)
+            .chain(0..3510)
+            .flat_map(|n: u16| [0x61, n.to_be_bytes()[0], n.to_be_bytes()[1]])
+            .chain([0x00; 3516])
+            .collect(),
         noise(1, 24_576),
     ];
+    assert!(shapes.iter().all(|code| code.len() == 24_576));
     for code in shapes {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);

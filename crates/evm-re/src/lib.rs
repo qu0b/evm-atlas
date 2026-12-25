@@ -85,7 +85,7 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
         let next = pc + 1 + usize::from(op.immediate_len);
         runs |= byte == 0x5b;
         if runs && next > end {
-            break;
+            break; // Something might, so follow the paths from PC 0.
         }
         // A `JUMPI` (0x57) runs on, and a later fork may define an undefined opcode.
         runs &= !op.is_terminator || op.is_unknown() || byte == 0x57;
@@ -345,7 +345,8 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
 
 /// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as
 /// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
-/// from one of the `starts` to a later one or to the end of the code.
+/// from one of the `starts` to a later one or to the end of the code. If several numbers fit a start, the
+/// largest covers the others.
 fn stated_ranges(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -377,9 +378,9 @@ fn stated_ranges(
     }
     let starts: Vec<usize> = starts.iter().copied().collect();
     for (at, &start) in starts.iter().enumerate() {
-        let ends = starts[at + 1..].iter().copied().chain(code_ends.clone());
+        let mut ends = starts[at + 1..].iter().copied().chain(code_ends.clone());
         ranges.extend(
-            ends.filter(|end| is_stated[end - start])
+            ends.rfind(|end| is_stated[end - start])
                 .map(|end| (start, end)),
         );
     }
