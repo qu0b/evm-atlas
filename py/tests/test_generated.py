@@ -13,6 +13,7 @@ import pytest
 from evm_atlas import cli, generated
 from evm_atlas.code_truth import own_code
 from evm_atlas.generated import Compiler, load_compiler, random_settings
+from evm_atlas.split import keccak_hex
 
 VERSIONS = [
     (0, 4, 22),
@@ -27,7 +28,11 @@ VERSIONS = [
 
 
 def source(seed, version=(0, 8, 28)):
-    return generated._Generator(random.Random(seed), version).source()
+    return generator(seed, version).source()
+
+
+def generator(seed, version=(0, 8, 28)):
+    return generated._Generator(random.Random(seed), version)
 
 
 def body_of(text):
@@ -42,15 +47,81 @@ def names(text, pattern):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_every_declared_item_is_used(version):
     for seed in range(30):
-        text = body_of(source(seed, version))
+        contract = generator(seed, version)
+        text = body_of(contract.source())
         for variable, visibility in [
             (name, visibility) for visibility, name in names(text, r" (public|internal) (var\d+);$")
         ]:
             assert visibility == "public" or len(re.findall(rf"\b{variable}\b", text)) > 1
-        for event in names(text, r"^event (\w+)"):
-            assert f"emit {event}(" in text
-        for error in names(text, r"^error (\w+)"):
-            assert f"revert {error}(" in text
+        assert names(text, r"^event (\w+)") == [event.name for event in contract.events]
+        for event in contract.events:
+            assert f"emit {event.name}(" in text or f", {event.hash}" in text
+        assert names(text, r"^error (\w+)") == [error.name for error in contract.errors]
+        for error in contract.errors:
+            assert (
+                f"revert {error.name}(" in text
+                or f"mstore(0x00, {error.hash[:10]}" in text
+                or (f"mstore(add(pointer, 0x00), {error.hash[:10]}" in text)
+            )
+
+
+def by_hand(version=(0, 8, 28)):
+    """A contract whose next statements are all inline assembly."""
+    contract = generator(0, version)
+    contract.uses_assembly = True
+    contract.picks_assembly = lambda variable=None: True
+    return contract
+
+
+def test_hand_written_errors_revert_with_the_abi_encoding():
+    signature = generated._Signature("Failed", ["uint256", "address"])
+    assert signature.hash[:10] == "0x" + keccak_hex(b"Failed(uint256,address)")[2:10]
+    seen = set()
+    for attempt in range(20):
+        contract = by_hand()
+        contract.rng = random.Random(attempt)
+        code = contract.raise_error(signature)
+        memory, pointer = bytearray(256), 0x80
+        words = {"word0": b"\x11" * 32, "word1": b"\x22" * 32}
+        for base, offset, value in re.findall(
+            r"mstore\((?:(add)\(pointer, )?(0x\w+)\)?, (\w+)\)", code
+        ):
+            data = words.get(value) or int(value, 16).to_bytes(32, "big")
+            place = int(offset, 16) + (pointer if base else 0)
+            memory[place : place + 32] = data
+        base, start, size = re.search(
+            r"revert\((?:(add)\(pointer, )?(0x\w+)\)?, (\w+)\)", code
+        ).groups()
+        place = int(start, 16) + (pointer if base else 0)
+        expected = bytes.fromhex(signature.hash[2:10]) + words["word0"] + words["word1"]
+        assert memory[place : place + int(size, 16)] == expected
+        seen.add((bool(base), start))
+    assert seen == {(False, "0x1c"), (False, "0x00"), (True, "0x00")}
+
+
+def test_hand_written_logs_have_the_topics_of_the_event():
+    event = generated._Signature("Moved", ["address", "uint256", "bool"], frozenset({0, 2}))
+    code = by_hand().log(event)
+    assert re.search(rf"log3\(.*0x20, {event.hash}, word0, word2\)", code)
+    assert re.search(r"mstore\(.*0x00\)?, word1\)", code)
+
+
+def test_strings_and_packed_members_are_left_to_solidity():
+    contract = generator(0)
+    contract.uses_assembly = True
+    text = generated._Signature("Said", ["string"])
+    variable = generated._Variable
+    for seed in range(20):
+        contract.rng = random.Random(seed)
+        assert contract.log(text).startswith("emit ")
+        assert contract.raise_error(text).startswith("revert ")
+        for unsupported in (
+            variable("a", ("string",), "", "uint256"),
+            variable("a", (), "[]", "uint256"),
+            variable("a", (), "", "Record"),
+            variable("a", (), "", "uint8", "namespace0"),
+        ):
+            assert not contract.picks_assembly(unsupported)
 
 
 def test_source_depends_only_on_seed_and_version():
@@ -69,6 +140,8 @@ def test_only_uses_what_the_version_supports(version):
     drawn = [random_settings(random.Random(seed), version) for seed in range(200)]
     assert any("viaIR" in s for s in drawn) == (version >= (0, 8, 13))
     assert ("s.slot := slot" in text) == (version >= (0, 7, 0))
+    assert ("sstore(" in text) == (version >= (0, 7, 0))
+    assert ('("memory-safe")' in text) == (version >= (0, 8, 13))
     assert (" layout at " in text) == (version >= (0, 8, 29))
     forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
     assert forks == {f for f, first in generated._EVM_VERSIONS.items() if version >= first}
@@ -106,6 +179,9 @@ def test_draws_every_construct():
         *(r"^receive\(\)", r"^fallback\(\) external \{", r"^fallback\(\) external payable \{"),
         *(r"keccak256\(\"generated\.namespace", r"_SLOT = 0x", r"namespace\d\(\)\.var"),
         *("sha256", "ripemd160", r"\bdelete var", "Record storage", " locked "),
+        *(r"revert\(0x1c, ", r"revert\(add\(pointer", r" log[1-4]\(0x00", r" log[1-4]\(add\("),
+        *(r"load_var\d+\(", r"sstore\(var\d+\.slot, ", r"sstore\(keccak256\(0x00, 0x40\)"),
+        *(r"call\(gas\(\)", r"mstore\(0x20, keccak256\(0x00, 0x40\)\)", r"place\.slot"),
     ):
         assert re.search(construct, text, re.M), construct
 

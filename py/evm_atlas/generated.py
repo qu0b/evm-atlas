@@ -7,6 +7,8 @@ variable, event, and error is used, and no function could declare a stricter mut
 confirms. `generated_vyper` has the Vyper programs, this module the Solidity ones and the catalog.
 For Solidity the layout also covers structs that assembly places (ERC-7201 and diamond storage),
 and says which variables some function writes.
+Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
+are built in scratch memory, and calls leave their selector there.
 That only holds while every statement can be reached and has an effect, because the optimizer deletes
 the others and the ground truth still lists what they use. Keep this in mind when adding statements.
 """
@@ -177,6 +179,11 @@ def erc7201_slot(namespace: str) -> int:
 class _Signature:
     name: str
     types: list[str]
+    indexed: frozenset[int] = frozenset()  # parameters of an event that are topics
+
+    @property
+    def hash(self) -> str:
+        return keccak_hex(f"{self.name}({','.join(self.types)})".encode())
 
 
 class _Generator:
@@ -214,6 +221,9 @@ class _Generator:
         self.constructor = [rng.choice((*_VALUE_TYPES, "string")) for _ in range(rng.randint(0, 3))]
         size = 1 if depth else 3
         self.locals = (0, 0, 1, 2) if depth else (0, 0, 1, 2, 8)
+        # `x.slot` needs solc 0.7.
+        self.uses_assembly = version >= (0, 7, 0) and rng.random() < 0.4
+        self.loaders: dict[str, str] = {}
         self.lock_type = rng.choice(("uint256", "uint256 transient" if transient else "bool"))
         self.uses_lock = False
         self.scope: list[tuple[str, str]] = []
@@ -234,7 +244,9 @@ class _Generator:
             self.layout_base = rng.choice(bases)
         # Variables that some function writes.
         self.written: set[str] = set()
-        self.events = [self._signature(f"Event{n}") for n in range(rng.randint(1, size + 2))]
+        self.events = [
+            self._signature(f"Event{n}", topics=3) for n in range(rng.randint(1, size + 2))
+        ]
         has_errors = version >= (0, 8, 4)
         self.errors = [
             self._signature(f"Error{n}") for n in range(rng.randint(1, size + 2) * has_errors)
@@ -264,9 +276,11 @@ class _Generator:
         value = rng.choice((*_VALUE_TYPES, "string", "Record", _SET, _LEDGER))
         return _Variable(name, keys, array, value, accessor)
 
-    def _signature(self, name: str) -> _Signature:
+    def _signature(self, name: str, topics: int = 0) -> _Signature:
         types = [self.rng.choice((*_VALUE_TYPES, "string")) for _ in range(self.rng.randint(0, 4))]
-        return _Signature(f"{name}_{self.rng.getrandbits(32):x}", types)
+        candidates = self.rng.sample(range(len(types)), min(len(types), topics))
+        indexed = frozenset(n for n in candidates if self.rng.random() < 0.5)
+        return _Signature(f"{name}_{self.rng.getrandbits(32):x}", types, indexed)
 
     # Expressions
 
@@ -313,6 +327,8 @@ class _Generator:
         return text
 
     def read(self, variable: _Variable, wanted: str) -> str:
+        if self.picks_assembly(variable):
+            return self.convert(self.load(variable), "uint256", wanted)
         text, kind = self.place(variable), variable.value
         if kind == "Record":
             text, kind = f"({text}.count ^ uint256(uint160({text}.owner)))", "uint256"
@@ -387,17 +403,143 @@ class _Generator:
             return f"{free} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
         return f"{free} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
 
+    # Inline assembly
+
+    def picks_assembly(self, variable: _Variable | None = None) -> bool:
+        """Decide whether to write the next access by hand, if that is possible for `variable`."""
+        if not self.uses_assembly or self.rng.random() < 0.4:
+            return False
+        return variable is None or not (
+            variable.array
+            or variable.value not in _VALUE_TYPES
+            or "string" in variable.keys
+            # Assembly cannot name a member of a struct in storage, only a mapping by reference.
+            or (variable.accessor and not variable.keys)
+        )
+
+    def assembly(self, words: list[str], code: str) -> str:
+        """Run `code` with the Solidity expressions `words` in `word0`, `word1`, and so on."""
+        lines = [f"uint256 word{n} = {word};" for n, word in enumerate(words)]
+        is_annotated = self.version >= (0, 8, 13) and self.rng.random() < 0.7
+        dialect = '("memory-safe") ' if is_annotated else ""
+        return f"{{ {' '.join(lines)} assembly {dialect}{{ {code} }} }}"
+
+    def words(self, signature: _Signature) -> list[str]:
+        return [self.convert(self.expression(t, 1), t, "uint256") for t in signature.types]
+
+    def hash_keys(self, variable: _Variable) -> tuple[str, str]:
+        """Return code that hashes `word0` and so on into a slot, and an expression for the slot."""
+        if not variable.keys:
+            return "", f"{variable.name}.slot"
+        place = "place" if variable.accessor else variable.name
+        lines = ["mstore(0x00, word0)", f"mstore(0x20, {place}.slot)"]
+        self.rng.shuffle(lines)
+        code = " ".join(lines)
+        for n in range(1, len(variable.keys)):
+            code += f" mstore(0x20, keccak256(0x00, 0x40)) mstore(0x00, word{n})"
+        return code, "keccak256(0x00, 0x40)"
+
+    def reference(self, variable: _Variable) -> str:
+        """Declare the pointer that `hash_keys` needs for a mapping outside the ordinary layout."""
+        if not variable.accessor:
+            return ""
+        kind = variable.declaration("storage").removesuffix(f"{variable.name};")
+        return f"{kind}place = {variable.path};"
+
+    def load(self, variable: _Variable) -> str:
+        """Call a function that reads the whole slot of a random element."""
+        if variable.name not in self.loaders:
+            code, slot = self.hash_keys(variable)
+            names = [f"word{n}" for n in range(len(variable.keys))]
+            parameters = ", ".join(f"uint256 {name}" for name in names)
+            self.loaders[variable.name] = (
+                f"function load_{variable.name}({parameters}) internal view returns (uint256 r) "
+                f"{{ {self.reference(variable)} assembly {{ {code} r := sload({slot}) }} }}"
+            )
+        keys = [self.convert(self.unknown(key), key, "uint256") for key in variable.keys]
+        return f"load_{variable.name}({', '.join(keys)})"
+
+    def store(self, variable: _Variable) -> str:
+        keys = [self.convert(self.unknown(key), key, "uint256") for key in variable.keys]
+        code, slot = self.hash_keys(variable)
+        value = f"word{len(keys)}"
+        if self.rng.random() < 0.5:
+            code += f" let slot := {slot} sstore(slot, add(sload(slot), {value}))"
+        else:
+            code += f" sstore({slot}, {value})"
+        statement = self.assembly([*keys, self.expression("uint256", 1)], code)
+        return f"{{ {self.reference(variable)} {statement} }}"
+
+    def raise_by_hand(self, error: _Signature) -> str:
+        """Revert with an error that starts in the middle of a word, at its start, or on the heap."""
+        selector, size = error.hash[:10], f"{4 + 32 * len(error.types):#04x}"
+        form = self.rng.choice(("low", "low", "high", "heap"))
+        start = {"low": 0x1C, "high": 0, "heap": 0}[form]
+        base = "add(pointer, {})" if form == "heap" else "{}"
+        code = [f"mstore({base.format('0x00')}, {selector}{'' if form == 'low' else '0' * 56})"]
+        code += [
+            f"mstore({base.format(f'{start + 4 + 32 * n:#04x}')}, word{n})"
+            for n in range(len(error.types))
+        ]
+        if form == "low":  # no write overlaps another one
+            self.rng.shuffle(code)
+        if form == "heap":
+            code.insert(0, "let pointer := mload(0x40)")
+        return self.assembly(
+            self.words(error), f"{' '.join(code)} revert({base.format(f'{start:#04x}')}, {size})"
+        )
+
+    def log_by_hand(self, event: _Signature) -> str:
+        data = [n for n in range(len(event.types)) if n not in event.indexed]
+        topics = [event.hash, *(f"word{n}" for n in sorted(event.indexed))]
+        # Two words fit in scratch memory.
+        fits = len(data) <= 2 and self.rng.random() < 0.7
+        base = "{}" if fits else "add(pointer, {})"
+        code = [] if fits else ["let pointer := mload(0x40)"]
+        code += [f"mstore({base.format(f'{32 * n:#04x}')}, word{w})" for n, w in enumerate(data)]
+        arguments = ", ".join([base.format("0x00"), f"{32 * len(data):#04x}", *topics])
+        return self.assembly(self.words(event), f"{' '.join(code)} log{len(topics)}({arguments})")
+
+    def call_by_hand(self) -> str:
+        """Call with a selector in scratch memory, and pass on what the other contract reverts with.
+
+        The selector is still there at the `revert`, and is not an error of this contract.
+        """
+        selector = f"{self.rng.getrandbits(31) | 1 << 24:#010x}"
+        returned = "returndatacopy(0x00, 0x00, returndatasize()) revert(0x00, returndatasize())"
+        failed = self.rng.choice((returned, returned, "revert(0x00, 0x00)"))
+        return self.assembly(
+            [
+                self.convert(self.unknown("address"), "address", "uint256"),
+                self.expression("uint256", 1),
+            ],
+            f"mstore(0x00, {selector}) mstore(0x20, word1) "
+            f"if iszero(call(gas(), word0, 0, 0x1c, 0x24, 0x00, 0x20)) {{ {failed} }}",
+        )
+
     # Statements
+
+    def raise_error(self, error: _Signature) -> str:
+        if "string" not in error.types and self.picks_assembly():
+            return self.raise_by_hand(error)
+        return f"revert {self.call(error)};"
+
+    def log(self, event: _Signature) -> str:
+        if "string" not in event.types and self.picks_assembly():
+            return self.log_by_hand(event)
+        return f"emit {self.call(event)};"
 
     def call(self, signature: _Signature) -> str:
         return f"{signature.name}({', '.join(self.expression(t, 1) for t in signature.types)})"
 
     def check(self) -> str:
         if self.errors and self.rng.random() < 0.6:
-            return f"if ({self.condition()}) revert {self.call(self.rng.choice(self.errors))};"
+            return f"if ({self.condition()}) {self.raise_error(self.rng.choice(self.errors))}"
         return f"require({self.condition()}, {self.literal('string')});"
 
     def write(self, variable: _Variable) -> str:
+        if self.picks_assembly(variable):
+            return self.store(variable)
         kind, roll = variable.value, self.rng.random()
         if kind == _SET:
             method = self.rng.choice(("add", "remove"))
@@ -428,6 +570,8 @@ class _Generator:
         """Call another contract, which also puts a selector in memory without reverting."""
         if self.children and self.rng.random() < 0.3:
             return self.deploy(self.rng.choice(self.children))
+        if self.picks_assembly():
+            return self.call_by_hand()
         target = self.unknown("address")  # as a constant it could be a precompile, which is `pure`
         return f"ICallee({target}).notify{self.rng.randrange(2)}({self.expression('uint256', 1)});"
 
@@ -622,12 +766,12 @@ class _Generator:
                 self.function("view", lambda v=variable: self.read(v, "uint256"), "return")
         for event in self.events:
             declarations.append(f"event {event.name}({self._event_parameters(event)});")
-            self.function("write", lambda e=event: f"emit {self.call(e)};")
+            self.function("write", lambda e=event: self.log(e))
         for error in self.errors:
             declarations.append(f"error {error.name}({', '.join(error.types)});")
             self.function(
                 "view",
-                lambda e=error: f"if ({self.environment('bool')}) revert {self.call(e)};",
+                lambda e=error: f"if ({self.environment('bool')}) {self.raise_error(e)}",
             )
         for child in self.children:
             self.function("write", lambda c=child: self.deploy(c))
@@ -656,14 +800,15 @@ class _Generator:
                 f"contract {self.name} {layout}{{",
                 *declarations,
                 *self.functions,
+                *self.loaders.values(),
                 "}",
             ]
         )
 
     def _event_parameters(self, event: _Signature) -> str:
-        indexed = set(self.rng.sample(range(len(event.types)), min(len(event.types), 3)))
-        indexed = {n for n in indexed if self.rng.random() < 0.5}
-        return ", ".join(kind + " indexed" * (n in indexed) for n, kind in enumerate(event.types))
+        return ", ".join(
+            kind + " indexed" * (n in event.indexed) for n, kind in enumerate(event.types)
+        )
 
 
 @dataclass(frozen=True)
