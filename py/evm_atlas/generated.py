@@ -5,6 +5,8 @@ Generated ones cover the settings evenly, never run out, and carry no license. G
 the compiler's own ABI and storage layout. It is tighter than for real contracts: every declared
 variable, event, and error is used, and no function could declare a stricter mutability, which solc
 confirms. `generated_vyper` has the Vyper programs, this module the Solidity ones and the catalog.
+For Solidity the layout also covers structs that assembly places (ERC-7201 and diamond storage),
+and says which variables some function writes.
 That only holds while every statement can be reached and has an effect, because the optimizer deletes
 the others and the ground truth still lists what they use. Keep this in mind when adding statements.
 """
@@ -33,6 +35,8 @@ _SOLC_TIMEOUT_SECONDS = 60
 _MAX_CODE_SIZE = 24_576
 _LOOSE_MUTABILITY = "can be restricted to"
 _SOURCE, _CONTRACT = "generated.sol", "Generated"
+# Declares the namespaced structs as plain variables, so that solc prints their layout.
+_PROBE = "NamespaceLayout"
 # Forks that changed code generation, with the first solc that can target them.
 _EVM_VERSIONS: dict[str, Version] = {
     "byzantium": (0, 4, 22),
@@ -122,12 +126,50 @@ class _Variable:
     keys: tuple[str, ...]  # of nested mappings, from the outside in
     array: str  # "", "[]", or "[n]"
     value: str
+    accessor: str = ""  # of the namespaced struct that contains it
+
+    @property
+    def path(self) -> str:
+        return f"{self.accessor}().{self.name}" if self.accessor else self.name
 
     def declaration(self, visibility: str) -> str:
         text = self.value + self.array
         for key in reversed(self.keys):
             text = f"mapping({key} => {text})"
-        return f"{text} {visibility} {self.name};"
+        return " ".join(part for part in (text, visibility, self.name) if part) + ";"
+
+
+@dataclass(frozen=True)
+class _Namespace:
+    """A struct at a hashed slot, as upgradeable contracts and diamonds use it."""
+
+    name: str
+    text: str  # what the slot is the hash of
+    is_erc7201: bool
+    variables: list[_Variable]
+
+    @property
+    def slot(self) -> int:
+        return erc7201_slot(self.text) if self.is_erc7201 else _keccak_int(self.text.encode())
+
+    def declaration(self) -> str:
+        members = " ".join(variable.declaration("") for variable in self.variables)
+        slot = f"{self.slot:#066x}" if self.is_erc7201 else f'keccak256("{self.text}")'
+        return (
+            f"struct {self.name} {{ {members} }}\n"
+            f"bytes32 private constant {self.name}_SLOT = {slot};\n"
+            f"function {self.variables[0].accessor}() private pure returns ({self.name} storage s) "
+            f"{{ bytes32 slot = {self.name}_SLOT; assembly {{ s.slot := slot }} }}"
+        )
+
+
+def _keccak_int(data: bytes) -> int:
+    return int(keccak_hex(data), 16)
+
+
+def erc7201_slot(namespace: str) -> int:
+    """`keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~0xff`, as the ERC defines it."""
+    return _keccak_int((_keccak_int(namespace.encode()) - 1).to_bytes(32, "big")) & ~0xFF
 
 
 @dataclass(frozen=True)
@@ -179,6 +221,18 @@ class _Generator:
         self.level = "write"
         self.functions: list[str] = []
         self.variables = [self._variable(f"var{n}") for n in range(rng.randint(size, 4 * size))]
+        self.namespaces = [
+            self._namespace(n)
+            for n in range(rng.choice((0, 0, 1, 2)) if version >= (0, 7, 0) else 0)
+        ]
+        # Where the layout of ordinary variables starts, if not at slot 0.
+        self.layout_base: int | None = None
+        self.layout_namespace = f"generated.layout.{rng.getrandbits(32):x}"
+        if version >= (0, 8, 29) and rng.random() < 0.2:
+            bases = (rng.getrandbits(12), rng.getrandbits(200), erc7201_slot(self.layout_namespace))
+            self.layout_base = rng.choice(bases)
+        # Variables that some function writes.
+        self.written: set[str] = set()
         self.events = [self._signature(f"Event{n}") for n in range(rng.randint(1, size + 2))]
         has_errors = version >= (0, 8, 4)
         self.errors = [
@@ -192,12 +246,22 @@ class _Generator:
         self.constants = [("bytes32", f"CONSTANT{n}") for n in range(rng.randint(0, 2))]
         self.plain = [v for v in self.variables if not v.keys and not v.array]
 
-    def _variable(self, name: str) -> _Variable:
+    def _namespace(self, number: int) -> _Namespace:
+        first = len(self.variables)
+        accessor = f"namespace{number}"
+        self.variables += [
+            self._variable(f"var{first + n}", accessor) for n in range(self.rng.randint(1, 4))
+        ]
+        text = f"generated.{accessor}.{self.rng.getrandbits(32):x}"
+        is_erc7201 = self.rng.random() < 0.6
+        return _Namespace(f"Namespace{number}", text, is_erc7201, self.variables[first:])
+
+    def _variable(self, name: str, accessor: str = "") -> _Variable:
         rng = self.rng
         keys = tuple(rng.choice(_KEY_TYPES) for _ in range(rng.choice((0, 0, 0, 1, 1, 2))))
         array = rng.choice(("", "", "", "", "[]", f"[{rng.randint(2, 5)}]"))
         value = rng.choice((*_VALUE_TYPES, "string", "Record", _SET, _LEDGER))
-        return _Variable(name, keys, array, value)
+        return _Variable(name, keys, array, value, accessor)
 
     def _signature(self, name: str) -> _Signature:
         types = [self.rng.choice((*_VALUE_TYPES, "string")) for _ in range(self.rng.randint(0, 4))]
@@ -238,7 +302,7 @@ class _Generator:
 
     def place(self, variable: _Variable, *, whole_array: bool = False) -> str:
         """Name one random element of `variable`, or one whole array."""
-        text = variable.name
+        text = variable.path
         for key in variable.keys:
             text += f"[{self.unknown(key)}]"
         if variable.array and not whole_array:
@@ -474,9 +538,43 @@ class _Generator:
                 "function peek() external view returns (uint256);",
                 "}",
                 _LIBRARIES,
+                *self._probe(),
                 self.contract(),
             ]
         )
+
+    def _probe(self) -> list[str]:
+        names = [namespace.name for namespace in self.namespaces]
+        members = " ".join(f"{self.name}.{name} internal {name.lower()};" for name in names)
+        return [f"contract {_PROBE} {{ {members} }}"] if names else []
+
+    def storage_truth(self, layout: Any, probe: Any) -> Any:
+        """Combine solc's layouts of this contract and of the probe, which has the namespaces.
+
+        `exact` says that the contract uses no other slot.
+        """
+        if not isinstance(layout, dict):
+            return layout
+        entries = list(layout["storage"])
+        types = dict(layout["types"] or {})
+        if self.namespaces:
+            types |= probe["types"]
+        for namespace, struct in zip(
+            self.namespaces, (probe or {}).get("storage", ()), strict=True
+        ):
+            entries += [
+                {**member, "slot": str(namespace.slot + int(member["slot"]))}
+                for member in types[struct["type"]]["members"]
+            ]
+        erc7201 = [n.slot for n in self.namespaces if n.is_erc7201]
+        if entries and self.layout_base == erc7201_slot(self.layout_namespace):
+            erc7201.append(self.layout_base)
+        return {
+            "storage": [{**entry, "written": entry["label"] in self.written} for entry in entries],
+            "types": types,
+            "namespaces": [hex(slot) for slot in erc7201],
+            "exact": True,
+        }
 
     def creation(self) -> str:
         """Return a constructor that logs. Its events belong to this contract, not to its deployer."""
@@ -508,11 +606,15 @@ class _Generator:
         """Return this contract, after the ones it deploys."""
         rng = self.rng
         declarations = [_RECORD, f"using Sets for {_SET}; using Ledgers for {_LEDGER};"]
+        declarations += [namespace.declaration() for namespace in self.namespaces]
         for variable in self.variables:
             # Arrays and mappings inside a struct are left out of its getter, so these have none.
             public = rng.random() < 0.3 and variable.value not in (_SET, _LEDGER)
-            declarations.append(variable.declaration("public" if public else "internal"))
+            public = public and not variable.accessor
+            if not variable.accessor:
+                declarations.append(variable.declaration("public" if public else "internal"))
             if rng.random() < 0.7:
+                self.written.add(variable.name)
                 level = "payable" if rng.random() < 0.2 else "write"
                 self.function(level, lambda v=variable: self.write(v))
             elif not public:
@@ -537,6 +639,7 @@ class _Generator:
         for kind, name in self.immutables:
             declarations.append(f"{kind} immutable {name} = {self.literal(kind)};")
         if self.uses_lock:
+            self.written.add("lock")
             free, taken = ("false", "true") if self.lock_type == "bool" else ("0", "1")
             declarations.append(f"{self.lock_type} internal lock;")
             declarations.append(
@@ -545,10 +648,11 @@ class _Generator:
             )
         declarations += [self.creation(), *self.fallbacks()]
         rng.shuffle(self.functions)
+        layout = "" if self.layout_base is None else f"layout at {self.layout_base:#x} "
         return "\n".join(
             [
                 *(child.contract() for child in self.children),
-                f"contract {self.name} {{",
+                f"contract {self.name} {layout}{{",
                 *declarations,
                 *self.functions,
                 "}",
@@ -591,14 +695,18 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
     # Without an EVM version, solc targets the newest fork it knows.
     can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
     create2 = compiler.version >= (0, 6, 2) and settings.get("evmVersion") != "byzantium"
-    source = _Generator(rng, compiler.version, transient=can_tstore, create2=create2).source()
+    generator = _Generator(rng, compiler.version, transient=can_tstore, create2=create2)
+    source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]
     if compiler.version >= (0, 5, 13):
         outputs.append("storageLayout")
     request = {
         "language": "Solidity",
         "sources": {_SOURCE: {"content": source}},
-        "settings": {**settings, "outputSelection": {_SOURCE: {_CONTRACT: outputs}}},
+        "settings": {
+            **settings,
+            "outputSelection": {_SOURCE: {_CONTRACT: outputs, _PROBE: ["storageLayout"]}},
+        },
     }
     try:
         result = subprocess.run(
@@ -618,6 +726,7 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         if problem["severity"] == "error" or _LOOSE_MUTABILITY in message:
             return message.splitlines()[0]
     contract = output["contracts"][_SOURCE][_CONTRACT]
+    probe = output["contracts"][_SOURCE].get(_PROBE, {})
     code = _deploy(contract)
     if len(code) > _MAX_CODE_SIZE:
         return "larger than EIP-170 allows"
@@ -627,7 +736,7 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         source,
         code,
         contract["abi"],
-        contract.get("storageLayout"),
+        generator.storage_truth(contract.get("storageLayout"), probe.get("storageLayout")),
     )
 
 

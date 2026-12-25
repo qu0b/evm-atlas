@@ -10,7 +10,7 @@ what was declared. Tracing a block needs no ABI and yields facts about all code 
 - a call that stored, logged, created, self-destructed, or moved value: that function is not `view`;
 - a call that accessed storage: that function is not `pure`;
 - a storage access whose slot is a constant of the code, or a hash derived from one: that variable
-  exists, and it is a mapping or not (`slot_trace`);
+  exists, and it is a mapping or not (`slot_trace`). If it was stored to, it is not read-only;
 - a CALL that succeeded with value: that function is payable. A DELEGATECALL only inherits its
   caller's value, which the functions of a library accept although they cannot be payable;
 - calldata passed on by DELEGATECALL although its selector is not in the code: this is a proxy.
@@ -66,6 +66,7 @@ _CALLED_AS = {
     "readers": "called_pure",
     "paid": "called_not_payable",
 }
+_CONTRADICTED = {**_CALLED_AS, "stored": "called_read_only"}
 
 
 @dataclass
@@ -81,6 +82,9 @@ class Activity:
     # Slots of variables, as hex numbers.
     mappings: set[str] = field(default_factory=set)
     values: set[str] = field(default_factory=set)
+    # Those of them that were stored to. Catalogs traced before this was recorded have none.
+    stored_mappings: set[str] = field(default_factory=set)
+    stored_values: set[str] = field(default_factory=set)
     # Selectors of calls whose calldata was delegated onward unchanged.
     forwarded: set[str] = field(default_factory=set)
     # Accepted calldata that is too short to name a function, usually empty.
@@ -89,6 +93,14 @@ class Activity:
     def update(self, other: Activity) -> None:
         for name, values in vars(self).items():
             values.update(getattr(other, name))
+
+    def fold_slots(self, code: bytes) -> None:
+        """Attribute slots that the compiler hashed to the variables of `code` they belong to."""
+        for prefix in ("", "stored_"):
+            names = {kind: prefix + kind for kind in STORAGE_KINDS}
+            used = {kind: {int(s, 16) for s in getattr(self, name)} for kind, name in names.items()}
+            for kind, slots in fold_precomputed(used, code).items():
+                setattr(self, names[kind], set(map(hex, slots)))
 
     def __bool__(self) -> bool:
         return any(vars(self).values())
@@ -150,6 +162,8 @@ def observe_transaction(
         if slots and code:
             for kind, used in used_variables(slots, code, data).items():
                 getattr(activity, kind).update(map(hex, used))
+            for kind, used in used_variables({**slots, "read": []}, code, data).items():
+                getattr(activity, f"stored_{kind}").update(map(hex, used))
         if "error" in frame:
             own = not any(call.get("output") == output for call in calls)
             is_error = len(output) >= 10 and (len(output) - 10) % 64 == 0
@@ -257,9 +271,7 @@ def sample_active(
             stats["duplicate"] += 1
         else:
             prints.add(code)
-            used = {kind: {int(s, 16) for s in getattr(activity, kind)} for kind in STORAGE_KINDS}
-            for kind, slots in fold_precomputed(used, code).items():
-                setattr(activity, kind, set(map(hex, slots)))
+            activity.fold_slots(code)
             rows.append({"address": address, "bytecode": "0x" + code.hex(), "block_number": block})
             activities.append((keccak_hex(code), activity.to_json()))
     if rows:
@@ -336,6 +348,9 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
     found |= {
         kind: {hex(slot) for slot in slots} for kind, slots in recovered_slots(analysis).items()
     }
+    written = recovered_slots(analysis, written=True)
+    stored = {kind: getattr(activity, f"stored_{kind}") & found[kind] for kind in STORAGE_KINDS}
+    read_only = {kind: stored[kind] - {hex(slot) for slot in written[kind]} for kind in stored}
     called = {name: getattr(activity, name) & set(mutability) for name in _CALLED_AS}
     contradicted = {
         "writers": {s for s in called["writers"] if mutability[s] in ("view", "pure")},
@@ -352,6 +367,8 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
         counts[f"{kind}_found"] = len(attainable[kind] & found[kind])
     for name, wrong in contradicted.items():
         counts[name], counts[f"{name}_wrong"] = len(called[name]), len(wrong)
+    counts["stored"] = sum(map(len, stored.values()))
+    counts["stored_wrong"] = sum(map(len, read_only.values()))
     counts["proxies"], counts["proxies_found"] = int(forwards), int(forwards and proxy)
     unmatched = activity.short | {
         s
@@ -363,6 +380,7 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
     counts["fallbacks_found"] = int(bool(unmatched) and accepts)
     missed = {kind: sorted(attainable[kind] - found[kind]) for kind in _KINDS}
     missed |= {f"{name}_wrong": sorted(wrong) for name, wrong in contradicted.items()}
+    missed |= {f"stored_{kind}_wrong": sorted(wrong) for kind, wrong in read_only.items()}
     if forwards and not proxy:
         missed["proxy"] = sorted(activity.forwarded)
     if not accepts:
@@ -384,7 +402,7 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
             "observed": counts[f"{kind}_observed"],
             "attainable_recall": _ratio(found, attainable),
         }
-    for name, key in _CALLED_AS.items():
+    for name, key in _CONTRADICTED.items():
         wrong, total = counts[f"{name}_wrong"], counts[name]
         summary[name] = {key: wrong, "total": total, "accuracy": _ratio(total - wrong, total)}
     for name in ("proxies", "fallbacks"):

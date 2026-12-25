@@ -109,6 +109,56 @@ def test_undeclared_hashed_slots_are_not_judged():
     score([("uint", 0)], found, pred_values=1, correct_values=1, unlisted=1)
 
 
+def test_exact_layouts_judge_every_slot():
+    known = {**layout(("uint", 0)), "exact": True}
+    result = score_storage(known, analysis(values=[0, 1 << 200], mappings=[1 << 200]), b"")
+    assert result is not None
+    assert result["extra_values"] == result["extra_mappings"] == [hex(1 << 200)]
+    assert result["counts"]["unlisted"] == 0
+
+
+def accesses(*entries):
+    slots = [{"slot": hex(s), "is_mapping": m, "access": a} for s, m, a in entries]
+    return {"symbolic": {"storage_slots": slots}}
+
+
+def test_writes_are_compared_per_slot():
+    known = layout(("bool", 0), ("bool", 0), ("map", 1), ("uint", 2), ("gap", 3), ("uint", 60))
+    for entry, written in zip(
+        known["storage"], (False, True, False, True, True, True), strict=True
+    ):
+        entry["written"] = written
+    found = accesses(
+        (0, False, "write"),  # one of two packed variables is written
+        (1, True, "read_write"),
+        (2, False, "read"),
+        (7, False, "read"),  # an element of the array
+        (1, False, "write"),  # of the wrong kind, so already an error
+    )
+    result = score_storage(known, found, b"")
+    assert result is not None
+    assert (result["missed_writes"], result["extra_writes"]) == (["0x2", "0x7"], ["0x1"])
+    summary = summarize_storage(Counter(result["counts"]))
+    assert summary["writes"] == {"checked": 4, "missed": 2, "extra": 1}
+
+
+def test_real_layouts_do_not_judge_writes_or_namespaces():
+    result = score_storage(layout(("uint", 0)), accesses((0, False, "write")), b"")
+    assert result is not None
+    assert not {"writes", "namespaces"} & summarize_storage(Counter(result["counts"])).keys()
+
+
+def test_namespaces():
+    known = {**layout(("uint", 0x1100)), "namespaces": ["0x1100", "0x2200"]}
+    found = {"symbolic": {"erc7201_slots": ["0x1100", "0x3300", "0x4400"]}}
+    result = score_storage(known, found, b"")
+    assert result is not None
+    assert result["missed_namespaces"] == ["0x2200"]
+    assert result["extra_namespaces"] == ["0x3300", "0x4400"]
+    scores = summarize_storage(Counter(result["counts"]))["namespaces"]
+    assert (scores["precision"], scores["recall"]) == (0.3333, 0.5)
+
+
 def test_declared_slots_beyond_a_huge_array_are_judged():
     found = analysis(values=[10**29 + 1])
     score(
@@ -145,6 +195,14 @@ def test_attainable_struct_members():
     score([("struct", 5)], {}, "6007", attainable_mappings=0, attainable_values=1)
     # An offset alone is just a small number.
     score([("struct", 5)], {}, "60016002", attainable_mappings=0, attainable_values=0)
+
+
+def test_attainable_slots_in_a_data_section():
+    base = 0x98959BB54005B8795FAB611E1E3A03488F96E0B56D178A89B4F1FD37D7502900
+    data = f"600100fe{base:064x}"
+    score([("uint", base)], {}, data, attainable_values=1)
+    assert len(score([("struct", base)], {}, data)["missed_mappings"]) == 1  # base + 1
+    score([("uint", base + 1)], {}, data, attainable_values=0)
 
 
 def test_attainable_never_falls_below_what_was_found():

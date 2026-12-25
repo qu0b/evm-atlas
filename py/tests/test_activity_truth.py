@@ -133,6 +133,16 @@ def test_variables_belong_to_the_code_that_accessed_them():
     assert unknown.values == set() and unknown.readers == {SEL}
 
 
+def test_stored_variables_are_recorded_apart():
+    codes = {A: bytes.fromhex("60056007")}
+    seen = observe_transaction(frame(slots=slots(read=["5", "7"], written=["7"])), codes)[A]
+    assert (seen.values, seen.stored_values, seen.stored_mappings) == (
+        {"0x5", "0x7"},
+        {"0x7"},
+        set(),
+    )
+
+
 def test_only_a_call_with_value_proves_payable():
     assert observe_transaction(frame(value=1))[A].paid == {SEL}
     # Library functions accept inherited value although they cannot be declared payable.
@@ -216,6 +226,28 @@ def test_a_slot_of_the_wrong_kind_is_missed():
     score = score_activity(activity, {"symbolic": {"storage_slots": recovered}}, CODE)
     assert score["errors"] == {"values": ["0x5"]}
     assert (score["counts"]["values_found"], score["counts"]["values_attainable"]) == (1, 2)
+
+
+def test_a_variable_seen_stored_to_is_not_read_only():
+    entries = [(5, False, "read"), (6, False, "read_write"), (5, True, "write")]
+    recovered = [{"slot": hex(s), "is_mapping": m, "access": a} for s, m, a in entries]
+    activity = Activity(
+        values={"0x5", "0x6", "0x7"},
+        mappings={"0x5"},
+        stored_values={"0x5", "0x6", "0x7"},
+        stored_mappings={"0x5"},
+    )
+    score = score_activity(activity, {"symbolic": {"storage_slots": recovered}}, CODE)
+    # 0x7 is missed altogether, which `values` already counts.
+    assert score["errors"] == {"values": ["0x7"], "stored_values_wrong": ["0x5"]}
+    assert (score["counts"]["stored"], score["counts"]["stored_wrong"]) == (3, 1)
+
+
+def test_activity_recorded_before_stores_is_still_readable():
+    old = {
+        k: v for k, v in json.loads(Activity(values={"0x5"}).to_json()).items() if "stored" not in k
+    }
+    assert Activity.from_json(json.dumps(old)) == Activity(values={"0x5"})
 
 
 def test_missed_functions_and_events():
@@ -378,7 +410,7 @@ def test_splits_partition_the_active_code(world):
     [raw] = sqlite3.connect(dev).execute("SELECT activity_json FROM observed_activity LIMIT 1")
     activity = Activity.from_json(raw[0])
     assert len(activity.selectors) == 3 and activity.writers == activity.selectors
-    assert activity.values == {SEL}
+    assert activity.values == activity.stored_values == {SEL}
     assert sample(node, dev, "dev")["stats"]["ingested"] == 0
 
 

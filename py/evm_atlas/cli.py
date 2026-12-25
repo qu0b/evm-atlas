@@ -273,8 +273,10 @@ def format_eval_summary(report: dict[str, Any]) -> str:
     )
     if "storage" in report:
         lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
-        for kind in KINDS:
-            k = report["storage"][kind]
+        for kind in (*KINDS, "namespaces"):
+            k = report["storage"].get(kind)
+            if k is None:  # only layouts of generated contracts list namespaces
+                continue
             ceiling = (
                 f"  attainable R={k['attainable_recall']:.4f} of {k['attainable']}"
                 if "attainable" in k
@@ -283,6 +285,10 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             lines.append(
                 f"    {kind:<8}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
                 f"(correct={k['correct']}/{k['pred']} found={k['found']}/{k['gt']}){ceiling}"
+            )
+        if w := report["storage"].get("writes"):
+            lines.append(
+                f"    writes  : {w['missed']} missed and {w['extra']} extra of {w['checked']}"
             )
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")

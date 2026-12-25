@@ -44,6 +44,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
   as wrong although it can be real. Check it in the bytecode before calling it an engine error.
+- Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
+  add two scores: `namespaces` for `erc7201_slots`, and `writes` for the `access` of each recovered
+  variable. A variable reported as read-only although some function writes it is a missed write.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
   that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
@@ -77,6 +80,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
+  - `stored`: recovered variables that were stored to, but whose `access` is `read`. Zero in catalogs that
+    were sampled before stores were recorded.
   - `fallbacks`: contracts that accepted a call without a selector, or with one that is not in their code,
     although the analysis says that they accept no such call.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
@@ -160,6 +165,9 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 - The Solidity programs also cover what makes control flow and storage hard to follow: recursion, calls
   through function pointers, `try`/`catch`, loops with `break` and `continue`, reentrancy locks in
   persistent and transient storage, and libraries that receive storage by reference.
+- Their storage also lies in structs at ERC-7201 and `keccak256("...")` slots, and behind `layout at` from
+  solc 0.8.29 on. solc prints no layout for such structs, so a second contract in the same source declares
+  them as ordinary variables, and their slots are moved to the base.
 - About half of the Solidity contracts deploy others, with or without `CREATE2`, and thus contain their
   creation code. These are generated the same way and can deploy further ones. Nothing in that code
   belongs to the deploying contract, so every event, error, or slot reported from it lowers precision.

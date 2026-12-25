@@ -6,13 +6,23 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from evm_atlas import cli, generated
 from evm_atlas.generated import Compiler, load_compiler, random_settings
 
-VERSIONS = [(0, 4, 22), (0, 5, 0), (0, 6, 0), (0, 7, 0), (0, 8, 0), (0, 8, 13), (0, 8, 28)]
+VERSIONS = [
+    (0, 4, 22),
+    (0, 5, 0),
+    (0, 6, 0),
+    (0, 7, 0),
+    (0, 8, 0),
+    (0, 8, 13),
+    (0, 8, 28),
+    (0, 8, 29),
+]
 
 
 def source(seed, version=(0, 8, 28)):
@@ -21,7 +31,7 @@ def source(seed, version=(0, 8, 28)):
 
 def body_of(text):
     """The part that describes `Generated` itself, without the contracts it deploys."""
-    return text[text.index("contract Generated {") :]
+    return text[re.search(r"^contract Generated (layout at \w+ )?\{", text, re.M).start() :]
 
 
 def names(text, pattern):
@@ -57,6 +67,8 @@ def test_only_uses_what_the_version_supports(version):
     assert ("\nfunction() external" in text) == (version < (0, 6, 0))
     drawn = [random_settings(random.Random(seed), version) for seed in range(200)]
     assert any("viaIR" in s for s in drawn) == (version >= (0, 8, 13))
+    assert ("s.slot := slot" in text) == (version >= (0, 7, 0))
+    assert (" layout at " in text) == (version >= (0, 8, 29))
     forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
     assert forks == {f for f, first in generated._EVM_VERSIONS.items() if version >= first}
 
@@ -91,6 +103,7 @@ def test_draws_every_construct():
         *(r"\btarget\(", r" catch \{", r"while \(", r"&& \(", r"\.length; i\+\+"),
         *(r"\.add\(", r"\.remove\(", r"\.rank\(", r"\.move\(", r"\.balances\["),
         *(r"^receive\(\)", r"^fallback\(\) external \{", r"^fallback\(\) external payable \{"),
+        *(r"keccak256\(\"generated\.namespace", r"_SLOT = 0x", r"namespace\d\(\)\.var"),
         *("sha256", "ripemd160", r"\bdelete var", "Record storage", " locked "),
     ):
         assert re.search(construct, text, re.M), construct
@@ -113,6 +126,40 @@ def test_deploys_each_child_with_the_arguments_of_its_constructor():
                 assert re.search(rf"new {child.name}(\{{salt: .*\}})?\(", body)
                 pending.append((child, depth + 1))
     assert depths == {0, 1, 2}
+
+
+def test_erc7201_slot():
+    # The constant in OpenZeppelin's ERC20Upgradeable.
+    slot = 0x52C63247E1F47DB19D5CE0460030C497F067CA4CEBF71BA98EEADABE20BACE00
+    assert generated.erc7201_slot("openzeppelin.storage.ERC20") == slot
+
+
+def test_storage_truth_places_the_namespaced_structs():
+    generators = (_parsed(seed) for seed in range(200))
+    generator = next(g for g in generators if [n.is_erc7201 for n in g.namespaces] == [True, False])
+    first, second = generator.namespaces
+    types = {
+        "s1": {"members": [{"label": first.variables[0].name, "slot": "2", "type": "uint"}]},
+        "s2": {"members": [{"label": second.variables[0].name, "slot": "0", "type": "uint"}]},
+    }
+    probe = {"storage": [{"type": "s1"}, {"type": "s2"}], "types": types}
+    generator.written = {"var0", first.variables[0].name}
+    plain = {"storage": [{"label": "var0", "slot": "0", "type": "uint"}], "types": {"uint": {}}}
+    truth = generator.storage_truth(plain, probe)
+    assert [(int(e["slot"]), e["written"]) for e in truth["storage"]] == [
+        (0, True),
+        (first.slot + 2, True),
+        (second.slot, False),
+    ]
+    assert truth["namespaces"] == [hex(first.slot)] and first.slot & 0xFF == 0
+    assert truth["types"].keys() == {"uint", "s1", "s2"}
+    assert generator.storage_truth(None, None) is None  # before solc 0.5.13
+
+
+def _parsed(seed):
+    generator = generated._Generator(random.Random(seed), (0, 8, 28))
+    generator.source()
+    return generator
 
 
 def test_constructors_read_no_immutables():
@@ -138,7 +185,9 @@ def test_calls_never_target_a_constant():
     """A constant can be the address of a precompile, and calling one changes no state."""
     calls = [t for seed in range(60) for t in re.findall(r"ICallee\((.*?)\)\.", source(seed))]
     assert calls
-    assert all(re.search(r"argument|msg|block|var\d|IMMUTABLE", target) for target in calls)
+    assert all(
+        re.search(r"argument|msg|block|var\d|namespace\d|IMMUTABLE", target) for target in calls
+    )
 
 
 def test_deploy_fills_in_immutables():
@@ -256,12 +305,20 @@ def _installed_solc():
 @pytest.mark.skipif(_installed_solc() is None, reason="needs solc")
 def test_ground_truth_from_a_real_compiler():
     compiler = _installed_solc()
-    outcomes = [generated.generate_contract(compiler, random.Random(seed)) for seed in range(6)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        draws = [
+            pool.submit(generated.generate_contract, compiler, random.Random(n)) for n in range(6)
+        ]
+        outcomes = [draw.result() for draw in draws]
     contracts = [o for o in outcomes if isinstance(o, generated.Generated)]
     rejected = {o for o in outcomes if isinstance(o, str)}
     assert rejected <= {"stack too deep", "larger than EIP-170 allows"}
     assert contracts
     for contract in contracts:
         assert contract.code
+        layout = contract.storage_layout
+        for slot in layout["namespaces"]:
+            base = int(slot, 16)
+            assert any(0 <= int(entry["slot"]) - base < 64 for entry in layout["storage"])
         functions = [item for item in contract.abi if item["type"] == "function"]
         assert len({f["name"] for f in functions}) == len(functions) > 0

@@ -5,7 +5,9 @@ recovered slot belong to a variable of the same kind (precision), and was each v
 (recall)? Mappings and all other variables ("values") are scored separately, because a mapping's
 slot is never read directly and a value's slot is never hashed with a key.
 
-A layout does not list slots that inline assembly picks, so an undeclared slot can be real.
+A layout does not list slots that inline assembly picks, so an undeclared slot can be real. The
+layouts of generated contracts do. They say so (`exact`), list the ERC-7201 namespaces, and tell for
+each variable whether some function writes it.
 """
 
 from __future__ import annotations
@@ -18,8 +20,9 @@ from typing import Any
 from .split import instructions, strip_cbor_metadata
 
 KINDS = ("mappings", "values")
-# Undeclared slots from here on are taken for hashes such as EIP-1967 or ERC-7201 slots. Layouts omit
-# those, so they are neither right nor wrong. Declared slots can be this large too, after an array.
+# Undeclared slots from here on are taken for hashes such as EIP-1967 or ERC-7201 slots. Unless a
+# layout is exact it omits those, so they are neither right nor wrong. Declared slots can be this
+# large too, after an array.
 FIRST_HASHED_SLOT = 1 << 64
 
 
@@ -64,21 +67,67 @@ def declared_variables(layout: Any) -> set[Variable] | None:
         return None
 
 
-def recovered_slots(analysis: Any) -> dict[str, set[int]]:
-    found: dict[str, set[int]] = {kind: set() for kind in KINDS}
+def _symbolic(analysis: Any, name: str) -> list[Any]:
     symbolic = analysis.get("symbolic") if isinstance(analysis, dict) else None
-    entries = symbolic.get("storage_slots") if isinstance(symbolic, dict) else None
-    for entry in entries if isinstance(entries, list) else []:
+    entries = symbolic.get(name) if isinstance(symbolic, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
+def recovered_slots(analysis: Any, *, written: bool = False) -> dict[str, set[int]]:
+    """Slots per kind; with `written` only those that the analysis reports as written."""
+    found: dict[str, set[int]] = {kind: set() for kind in KINDS}
+    for entry in _symbolic(analysis, "storage_slots"):
         try:
-            found["mappings" if entry["is_mapping"] else "values"].add(int(entry["slot"], 16))
+            if not written or entry["access"] in ("write", "read_write"):
+                found["mappings" if entry["is_mapping"] else "values"].add(int(entry["slot"], 16))
         except (KeyError, TypeError, ValueError):
             continue
     return found
 
 
-def _occurs(variable: Variable, literals: set[int]) -> bool:
-    slot = variable.slots.start
-    return slot in literals or {variable.root, slot - variable.root} <= literals
+def _hex(slots: set[int]) -> list[str]:
+    return [hex(slot) for slot in sorted(slots)]
+
+
+def _score_writes(layout: Any, analysis: Any, counts: Counter[str]) -> dict[str, list[str]]:
+    """Compare which of the recovered variables are written, if the layout tells."""
+    writable: dict[str, dict[range, bool]] = {kind: {} for kind in KINDS}
+    for entry in layout["storage"]:
+        if "written" in entry:
+            for kind, slots in _members(layout["types"], entry["type"], int(entry["slot"]), None):
+                # Variables packed into one slot are written together.
+                writable[kind][slots] = entry["written"] or writable[kind].get(slots, False)
+    missed, extra = set(), set()
+    reported = recovered_slots(analysis, written=True)
+    for kind, slots in recovered_slots(analysis).items():
+        for slot in slots:
+            truth = [written for places, written in writable[kind].items() if slot in places]
+            counts["access_checked"] += bool(truth)
+            if truth and any(truth) != (slot in reported[kind]):
+                (missed if any(truth) else extra).add(slot)
+    counts["missed_writes"], counts["extra_writes"] = len(missed), len(extra)
+    return {"missed_writes": _hex(missed), "extra_writes": _hex(extra)}
+
+
+def _score_namespaces(layout: Any, analysis: Any, counts: Counter[str]) -> dict[str, list[str]]:
+    if "namespaces" not in layout:
+        return {}
+    declared = {int(slot, 16) for slot in layout["namespaces"]}
+    found = {int(slot, 16) for slot in _symbolic(analysis, "erc7201_slots")}
+    counts["with_namespaces"] = 1
+    counts["gt_namespaces"], counts["pred_namespaces"] = len(declared), len(found)
+    counts["found_namespaces"] = counts["correct_namespaces"] = len(declared & found)
+    return {
+        "extra_namespaces": _hex(found - declared),
+        "missed_namespaces": _hex(declared - found),
+    }
+
+
+def _occurs(variable: Variable, literals: set[int], code: bytes) -> bool:
+    slot, root = variable.slots.start, variable.root
+    # solc moves long constants that it needs repeatedly to a data section.
+    long = {s for s in (slot, root) if s >= FIRST_HASHED_SLOT and s.to_bytes(32, "big") in code}
+    return slot in literals | long or {root, slot - root} <= literals | long
 
 
 def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, Any] | None:
@@ -105,9 +154,9 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         slots = recovered[kind]
         declared = [v for v in variables if v.kind == kind]
         unmatched = {slot for slot in slots if not any(slot in v.slots for v in declared)}
-        extra = {slot for slot in unmatched if slot < FIRST_HASHED_SLOT}
+        extra = {s for s in unmatched if s < FIRST_HASHED_SLOT or layout.get("exact")}
         missed = [v for v in declared if not any(slot in v.slots for slot in slots)]
-        unused = [v for v in missed if not _occurs(v, literals)]
+        unused = [v for v in missed if not _occurs(v, literals, code or b"")]
         counts[f"correct_{kind}"] = len(slots) - len(unmatched)
         counts[f"pred_{kind}"] = len(slots) - len(unmatched) + len(extra)
         counts[f"gt_{kind}"] = len(declared)
@@ -120,6 +169,8 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
             for v in sorted(missed, key=lambda v: v.slots.start)
             if v not in unused
         ]
+    errors |= _score_writes(layout, analysis, counts)
+    errors |= _score_namespaces(layout, analysis, counts)
     return {"counts": dict(counts), **errors}
 
 
@@ -134,7 +185,13 @@ def summarize_storage(counts: Counter[str]) -> dict[str, Any]:
     """
     contracts = counts["contracts"]
     summary: dict[str, Any] = {"contracts": contracts, "unlisted_slots": counts["unlisted"]}
-    for kind in KINDS:
+    if counts["access_checked"]:
+        summary["writes"] = {
+            "checked": counts["access_checked"],
+            "missed": counts["missed_writes"],
+            "extra": counts["extra_writes"],
+        }
+    for kind in (*KINDS, "namespaces") if counts["with_namespaces"] else KINDS:
         pred, correct, gt, found, attainable = (
             counts[f"{name}_{kind}"] for name in ("pred", "correct", "gt", "found", "attainable")
         )
@@ -148,7 +205,7 @@ def summarize_storage(counts: Counter[str]) -> dict[str, Any]:
             "recall": round(recall, 4),
             "f1": round(_ratio(2 * precision * recall, precision + recall), 4),
         }
-        if counts["with_code"] == contracts:
+        if kind in KINDS and counts["with_code"] == contracts:
             summary[kind]["attainable"] = attainable
             summary[kind]["attainable_recall"] = round(_ratio(found, attainable), 4)
     return summary
