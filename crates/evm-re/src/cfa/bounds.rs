@@ -270,10 +270,11 @@ pub(super) fn assume(
     // a loop over slots, such as solc's helper that clears a range of them, and then a number about which
     // nothing is known is no index that starts at zero. But a loop goes on behind its end, and only an
     // index that is out of bounds makes the call fail.
-    let is_shared_constant =
-        written_by.is_none() && compared.operands[greater].as_word32().is_some();
-    let is_length = matches!(written_by, Some(SLOAD | PUSH0..=PUSH32));
-    if !is_length && !(is_shared_constant && is_required()) {
+    let is_length = match written_by {
+        Some(op) => matches!(op, SLOAD | PUSH0..=PUSH32),
+        None => compared.operands[greater].as_word32().is_some() && is_required(),
+    };
+    if !is_length {
         return;
     }
     let Some(high) = limit.checked_sub(u128::from(holds)) else {
