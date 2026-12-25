@@ -35,7 +35,7 @@ impl Drop for TempDir {
 fn token_bytecode() -> String {
     let topic = evm_re::keccak256_hex(TRANSFER.as_bytes());
     format!(
-        "0x36600410602257{load}8063{selector}14601957{revert}5b{body}5b7f{topic}5f5fa100",
+        "0x60043610602257{load}8063{selector}14601957{revert}5b{body}5b7f{topic}5f5fa100",
         load = "5f3560e01c",
         selector = "18160ddd",
         revert = "5f5ffd",

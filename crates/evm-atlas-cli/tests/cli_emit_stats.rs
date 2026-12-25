@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Minimal dispatcher exposing `0x18160ddd` (`totalSupply()`). Calls with less than 4 bytes of
 /// calldata reach a `LOG1` whose topic0 is `Transfer(address,address,uint256)`.
 const SAMPLE_BYTECODE_HEX: &str = concat!(
-    "0x36600410602a575f3560e01c806318160ddd146019576026565b34156022575f5ffd",
+    "0x60043610602a575f3560e01c806318160ddd146019576026565b34156022575f5ffd",
     "5b5f54005b5f5ffd5b7fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523",
     "b3ef5f5fa100"
 );
