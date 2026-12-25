@@ -1,10 +1,11 @@
-//! Follows one call through the code, as long as there is only one way that it can go.
+//! Follows one call through the code, on each way that it can go.
 //!
 //! The arguments of the call are unknown, but well-formed: a `uint8` is a word of which only the lowest
 //! byte is unknown. The checks that solc makes on arguments then have a known result, and so has nearly
-//! everything else in a function that only returns a variable. As soon as a jump depends on something
-//! unknown, or an instruction has an effect, the call is given up, so what is found holds for every
-//! such call in every state of the chain.
+//! everything else in a function that only returns a variable. A jump that depends on something unknown
+//! splits the call in two, and both parts go on with what the jump says about it. As soon as an
+//! instruction has an effect, the call is given up, so what is found holds for every such call in every
+//! state of the chain.
 
 use crate::disasm::Instruction;
 use crate::selector::word::Word;
@@ -16,6 +17,8 @@ const MAX_MEMORY: usize = 1 << 14;
 /// Sources nested in one another that are kept apart. Deeper ones are just some word.
 const MAX_DEPTH: u8 = 8;
 const MAX_STACK: usize = 1024;
+/// Jumps of one call that may depend on something unknown.
+pub(super) const MAX_FORKS: usize = 16;
 
 /// The number of a word in [`Sources`]: equal words have equal numbers.
 type Term = u32;
@@ -36,6 +39,8 @@ pub(super) enum Source {
     /// Whether a word is zero, or not zero.
     IsZero(Term),
     IsNotZero(Term),
+    /// Whether two words are in this relation: `LT`, `SLT`, or `EQ`.
+    Compared(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
     /// Anything else, with a number of its own, and whether it is zero or one.
@@ -135,7 +140,7 @@ impl Sources {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
             Source::IsZero(a) | Source::IsNotZero(a) => 1 + self.depth(a),
-            Source::Hash(a, b) => 1 + self.depth(a).max(self.depth(b)),
+            Source::Hash(a, b) | Source::Compared(_, a, b) => 1 + self.depth(a).max(self.depth(b)),
             _ => 0,
         };
         if depth > MAX_DEPTH {
@@ -212,6 +217,7 @@ impl Sources {
                     Source::Argument(_, true)
                     | Source::IsZero(_)
                     | Source::IsNotZero(_)
+                    | Source::Compared(..)
                     | Source::Other(_, true) => 1,
                     _ => 0xff,
                 },
@@ -247,6 +253,42 @@ impl Sources {
         }
         let term = self.term(bytes);
         self.word(Source::IsZero(term), 1)
+    }
+
+    /// The question that the answer `flag`, zero or one, belongs to, and which answer to it `flag == 1`
+    /// is. All ways to ask the same give the same question, which is a word itself.
+    fn question(&mut self, flag: &Bytes) -> Option<(Bytes, bool)> {
+        let (mut flag, mut answer) = (*flag, true);
+        loop {
+            let run = self.run(&flag).filter(|_| self.is_bool(&flag))?;
+            let inner = match run.source {
+                Source::IsZero(inner) if self.is_bool(&self.bytes(inner)) => self.bytes(inner),
+                Source::IsNotZero(inner) => self.word(Source::IsZero(inner), 1),
+                _ => return Some((flag, answer)),
+            };
+            (flag, answer) = (inner, !answer);
+        }
+    }
+
+    /// Whether `a` and `b` are in the relation `op`, if that is not known.
+    fn compared(&mut self, op: u8, a: &Bytes, b: &Bytes) -> Bytes {
+        let (op, a, b) = match op {
+            0x11 | 0x13 => (op - 1, b, a),
+            _ => (op, a, b),
+        };
+        let (x, y) = (known(a), known(b));
+        if op == 0x10 && x == Some(Word::ZERO) {
+            let is_zero = self.is_zero(b);
+            return self.is_zero(&is_zero);
+        }
+        if op == 0x10 && y == Some(Word::ONE) {
+            return self.is_zero(a);
+        }
+        let (mut a, mut b) = (self.term(a), self.term(b));
+        if op == 0x14 && a > b {
+            (a, b) = (b, a);
+        }
+        self.word(Source::Compared(op, a, b), 1)
     }
 
     pub(super) fn binary(&mut self, op: u8, a: &Bytes, b: &Bytes) -> Bytes {
@@ -316,7 +358,10 @@ impl Sources {
             }),
             _ => None,
         };
-        found.unwrap_or_else(|| self.other(matches!(op, 0x10..=0x14)))
+        match op {
+            0x10..=0x14 => found.unwrap_or_else(|| self.compared(op, a, b)),
+            _ => found.unwrap_or_else(|| self.other(false)),
+        }
     }
 
     /// Half of the number `bytes`. Bytes that are not known in full are just some bytes.
@@ -391,12 +436,47 @@ fn shifted(bytes: &Bytes, by: isize) -> Bytes {
     })
 }
 
-/// How a call ends if there is only one way.
+/// How a call ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum End {
     /// Data from the lowest address on.
     Return(Vec<Byte>),
     Revert(Vec<Byte>),
+    /// The end if a word that is zero or one is one, and the end if it is zero.
+    Either(Bytes, Box<[End; 2]>),
+}
+
+/// What a call has done so far.
+#[derive(Debug, Clone, Default)]
+struct Path {
+    /// The next instruction.
+    at: usize,
+    stack: Vec<Bytes>,
+    memory: Vec<Byte>,
+    /// Questions that a jump depended on, and the answers that lead here.
+    answers: Vec<(Bytes, bool)>,
+}
+
+impl Path {
+    /// This path if the answer to `question` is `answer`, which everything computed from it now shows.
+    fn assume(mut self, question: Bytes, answer: bool, sources: &mut Sources) -> Self {
+        let mut seen = HashMap::new();
+        for byte in self.stack.iter_mut().flatten().chain(&mut self.memory) {
+            let Byte::Of(source, 0) = *byte else {
+                continue;
+            };
+            let answered = *seen.entry(source).or_insert_with(|| {
+                let word = sources.word(sources.list[source as usize].0, 1);
+                let (asked, expected) = sources.question(&word)?;
+                (asked == question).then_some(expected == answer)
+            });
+            if let Some(is_one) = answered {
+                *byte = Byte::Literal(u8::from(is_one));
+            }
+        }
+        self.answers.push((question, answer));
+        self
+    }
 }
 
 pub(super) struct Program<'a> {
@@ -413,21 +493,33 @@ pub(super) struct Call<'a> {
 }
 
 impl Program<'_> {
-    /// How `call` ends, or `None` if that depends on something unknown, has an effect other than the
-    /// result, or takes more than `budget`.
+    /// How `call` ends, or `None` if it has an effect other than the result, jumps to an unknown place,
+    /// takes more than `budget`, or has more than `forks` jumps that depend on something unknown.
     pub(super) fn follow(
         &self,
         call: &Call<'_>,
         sources: &mut Sources,
         budget: &mut usize,
+        mut forks: usize,
     ) -> Option<End> {
-        let mut stack: Vec<Bytes> = Vec::new();
-        let mut memory: Vec<Byte> = Vec::new();
-        let mut at = 0;
+        self.go_on(Path::default(), call, sources, budget, &mut forks)
+    }
+
+    fn go_on(
+        &self,
+        mut path: Path,
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<End> {
         loop {
+            let Path {
+                at, stack, memory, ..
+            } = &mut path;
             *budget = budget.checked_sub(1)?;
-            let insn = self.insns.get(at)?;
-            at += 1;
+            let insn = self.insns.get(*at)?;
+            *at += 1;
             let op = insn.opcode;
             if op.is_unknown() || stack.len() >= MAX_STACK {
                 return None;
@@ -564,17 +656,44 @@ impl Program<'_> {
                     None => sources.load(a),
                 },
                 0x56 | 0x57 => {
-                    let is_taken = op.byte == 0x56 || {
-                        let is_zero = sources.is_zero(b);
-                        known(&is_zero)? == Word::ZERO
+                    let is_zero = match op.byte {
+                        0x56 => literal(Word::ZERO),
+                        _ => sources.is_zero(b),
                     };
-                    if is_taken {
+                    let target = || {
                         let target = small(a).filter(|target| self.jumpdests.contains(target))?;
-                        at = (self.insns)
+                        (self.insns)
                             .binary_search_by_key(&target, |insn| insn.pc)
-                            .ok()?;
+                            .ok()
+                    };
+                    if let Some(is_zero) = known(&is_zero) {
+                        if is_zero == Word::ZERO {
+                            *at = target()?;
+                        }
+                        continue;
                     }
-                    continue;
+                    let (question, to_go_on) = sources.question(&is_zero)?;
+                    let asked = path.answers.iter().find(|(asked, _)| *asked == question);
+                    if let Some((_, answer)) = asked {
+                        if *answer != to_go_on {
+                            path.at = target()?;
+                        }
+                        continue;
+                    }
+                    *forks = forks.checked_sub(1)?;
+                    *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
+                    let mut jumped = path.clone();
+                    jumped.at = target()?;
+                    let (yes, no) = if to_go_on {
+                        (path, jumped)
+                    } else {
+                        (jumped, path)
+                    };
+                    let yes = yes.assume(question, true, sources);
+                    let yes = self.go_on(yes, call, sources, budget, forks)?;
+                    let no = no.assume(question, false, sources);
+                    let no = self.go_on(no, call, sources, budget, forks)?;
+                    return Some(End::Either(question, Box::new([yes, no])));
                 }
                 0x58 => literal(Word::new(insn.pc as u128)),
                 // What these give is not known, but they have no effect.
@@ -618,7 +737,7 @@ mod tests {
             storage: &[],
         };
         let mut sources = Sources::default();
-        let end = program.follow(&call, &mut sources, budget);
+        let end = program.follow(&call, &mut sources, budget, 0);
         (end, sources)
     }
 
