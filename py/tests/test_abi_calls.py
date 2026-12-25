@@ -308,8 +308,8 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
 
 def test_few_contracts_are_spread_over_all_compilers():
     strata = {f"{at:02}": "common" for at in range(8)} | {"08": "rare", "09": "rare"}
-    assert behavior_truth._choose(strata, 4) == ["00", "08", "01", "09"]
-    assert sorted(behavior_truth._choose(strata, 99)) == sorted(strata)
+    assert behavior_truth.choose_evenly(strata, 4) == ["00", "08", "01", "09"]
+    assert sorted(behavior_truth.choose_evenly(strata, 99)) == sorted(strata)
 
 
 def test_a_node_that_replays_nothing_is_an_error(tmp_path, monkeypatch):

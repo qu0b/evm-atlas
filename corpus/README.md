@@ -23,6 +23,7 @@ uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, an
 uv run evm-atlas-py call-eval --fresh --no-sigs --db "$ACTIVE"  # needs trace-calls run once
 uv run evm-atlas-py behavior-eval --fresh --db "$ACTIVE"    # needs debug_traceCall with stateOverrides
 uv run evm-atlas-py behavior-eval --fresh --db "$CATALOG"   # the same with calls made from the ABI
+uv run evm-atlas-py dispatch-eval --fresh --db "$CATALOG"   # the same node; also for "$ACTIVE"
 uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
@@ -174,6 +175,20 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - These calls are made by a small contract in the place of the caller, one after the other. So `msg.sender`
     is not `tx.origin`, and a call sees what the ones before it changed. A caller that is itself a contract
     in the original state does not answer if it is called back.
+- `dispatch-eval` calls the functions that the ABI does not list, and the ABI's functions that were missed, on
+  the state of one recent block. ABIs omit functions: those of a library that change state or take storage
+  pointers, and those that a proxy compares with by hand. So `eval` counts them as wrong although they exist.
+  The code itself decides: it knows a selector if the call takes a jump that no call with an unknown one takes.
+  - `confirmed`: not in the ABI, but the code knows it. `not_in_code`: in the ABI, but the code does not tell it
+    from unknown ones, for example because it does the same as the fallback and solc dropped the comparison.
+  - `unconfirmed` functions lower `precision`, which is a lower bound. Look at each one on dev: some code only
+    compares a selector in the middle of its own transaction, or for certain arguments. Calls are made by a
+    stranger, by each address that the code or its storage names, in transactions that those started, and
+    with the empty slots filled.
+  - A contract without an ABI has all its functions called, up to `--contracts` of them, spread over compilers.
+    Nobody knows which functions those have, so `recall` says nothing there.
+  - Vyper chooses a list by the remainder of the selector. With more than 22 lists, a false function can seem
+    to exist.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at

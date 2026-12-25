@@ -18,6 +18,7 @@ from .call_truth import evaluate_calls, trace_calls
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
 from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
+from .dispatch_truth import evaluate_dispatch
 from .eval_loop import evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
@@ -217,6 +218,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_behavior.add_argument("--no-sigs", action="store_true")
     p_behavior.add_argument("--jobs", type=int, default=4)
     p_behavior.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
+
+    p_dispatch = sub.add_parser(
+        "dispatch-eval",
+        help="Call the functions that an ABI does not list, or that were missed, to see if they exist",
+    )
+    p_dispatch.add_argument("--db", type=Path, required=True)
+    p_dispatch.add_argument(
+        "--contracts",
+        type=int,
+        default=240,
+        help="How many of those without an ABI, spread over compilers; others are all judged",
+    )
+    p_dispatch.add_argument("--block", type=int, default=None)
+    p_dispatch.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
+    p_dispatch.add_argument(
         "--fresh",
         action="store_true",
         help="Re-analyze a private copy with this checkout's evm-atlas binary first",
@@ -629,6 +649,18 @@ def _dispatch(args: argparse.Namespace) -> int:
                 args.solc,
                 no_sigs=args.no_sigs,
                 jobs=args.jobs,
+                contracts=args.contracts,
+                block=args.block,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "dispatch-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            report = evaluate_dispatch(
+                args.db,
+                rpc,
                 contracts=args.contracts,
                 block=args.block,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),

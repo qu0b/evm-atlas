@@ -360,7 +360,7 @@ def calls_from_abi(
         return dict(zip(contracts, pool.map(make, contracts.items()), strict=True))
 
 
-def _choose(strata: dict[str, str], count: int) -> list[str]:
+def choose_evenly(strata: dict[str, str], count: int) -> list[str]:
     """Choose contracts, as many of each compiler as possible. The order is that of the hashes."""
     ranked: Counter[str] = Counter()
     order = []
@@ -432,7 +432,7 @@ def evaluate_behavior(
         conn.close()
 
     if made_up:
-        chosen = _choose({codehash: row[2] for codehash, row in verified.items()}, contracts)
+        chosen = choose_evenly({codehash: row[2] for codehash, row in verified.items()}, contracts)
         codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
         strata = {codehash: verified[codehash][2] for codehash in chosen}
         block = block or rpc.block_number() - _DEPTH
