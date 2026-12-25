@@ -23,7 +23,9 @@ counterexamples = [
   "Unreached code before that address can be live: `note` below runs only through a function pointer in storage.",
   "Both contracts can declare the same error or use the same slot. Then it does belong to the deployer.",
   "Constants and metadata hashes are data as well, and their bytes can decode to a SELFDESTRUCT or a CREATE.",
-  "Constants of the deployer can equal the address of a JUMPDEST in the creation code by chance.",
+  "Constants of the deployer can equal the address of a JUMPDEST in the creation code by chance, among them the size of a second contract.",
+  "The second of two contracts need not start at an instruction: read as code, the end of the first one can be a PUSH that reaches across.",
+  "Data can begin with 0x5b, by chance or because solc was told to keep unused JUMPDESTs. If a CODECOPY takes the address and nothing else uses it, it is no jump target.",
 ]
 
 # `0xa72660fd` is FactoryFailed(uint256). ChildFailed(uint256), 0xc28a8b1c, and the mapping at slot 3 and
