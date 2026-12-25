@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .compile_rate import measure_compile_rate
 from .eval_loop import evaluate_store, fresh_catalog
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
@@ -121,10 +122,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--db", type=Path, required=True)
     p_check.add_argument("--against", type=Path, nargs="+", required=True)
     p_check.add_argument("--golden", type=Path, default=GOLDEN_DIR)
-    p_check.add_argument("--rpc", default=None)
-    p_check.add_argument(
-        "--no-rpc", action="store_true", help="Skip opcode skeletons, which need bytecode"
-    )
 
     p_compile = sub.add_parser(
         "compile-rate",
@@ -140,7 +137,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_proxy.add_argument("--rpc", default=None)
 
-    for p_measure in (p_eval, p_compile, p_proxy):
+    p_active = sub.add_parser(
+        "sample-active",
+        help="Add all code that ran in random blocks, and what it was seen doing, to a catalog",
+    )
+    p_active.add_argument("--db", type=Path, required=True)
+    p_active.add_argument("--split", choices=SPLITS, required=True)
+    p_active.add_argument("--exclude-db", type=Path, nargs="+", required=True)
+    p_active.add_argument("--golden", type=Path, default=GOLDEN_DIR)
+    p_active.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
+    p_active.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_activity = sub.add_parser(
+        "activity-eval", help="Score analyses against activity stored by sample-active"
+    )
+    p_activity.add_argument("--db", type=Path, required=True)
+
+    for p_measure in (p_eval, p_compile, p_proxy, p_activity):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -398,12 +411,26 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
         return 0 if result["complete"] else 1
 
+    if args.cmd == "sample-active":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            result = sample_active(
+                args.db,
+                args.split,
+                args.exclude_db,
+                args.golden,
+                rpc=rpc,
+                blocks=args.blocks,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if args.cmd == "activity-eval":
+        print(json.dumps(evaluate_activity(args.db), indent=2))
+        return 0
+
     if args.cmd == "check-split":
-        if args.no_rpc:
-            result = check_split(args.db, args.against, args.golden, None)
-        else:
-            with ArchiveRpcClient(url=args.rpc) as rpc:
-                result = check_split(args.db, args.against, args.golden, rpc)
+        result = check_split(args.db, args.against, args.golden)
         print(json.dumps(result, indent=2))
         return 0 if result["disjoint"] else 1
 

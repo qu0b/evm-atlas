@@ -17,6 +17,7 @@ Run from `py/`:
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
+uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
 ```
 
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
@@ -55,6 +56,17 @@ uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceC
     circular. Always state which database was used.
   - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
     recovered slots must hold a variable. Anything below 100% is an emitter error.
+- `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it
+  also covers unverified contracts and cannot be wrong about what a declaration implies. Every entry
+  in `failures` is something that happened on chain and that the analysis misses or rules out:
+  - `selectors`, `events`, `errors`: called, logged, or raised, and not found. Again compare
+    `attainable_recall` with 1.0. `observed` also counts calls to contracts that do not dispatch on a
+    selector, whose first four bytes mean something else.
+  - `writers`: functions that logged, created, or sent value, but are labelled `view` or `pure`. A
+    function that only stores is not recognized as a writer, because call traces do not show SSTORE.
+  - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
+  - There is no precision, because functions nobody called are unknown. A selector that the code uses
+    for an outgoing call or an expected callback can be counted as missed by mistake.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
@@ -77,11 +89,21 @@ Unique proxies are rare among random contracts, so measure them on their own cat
 `sample-catalog --proxies`. Those contain no other contracts: take precision from the general
 catalogs and recall from these. Pass every catalog of the other split to `--exclude-db`.
 
-Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
-order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
-contracts, which is how the holdout is rotated. Before adding a new draw to the holdout, sample it
-into its own catalog and score it once: a gap between the two draws shows what the old one no longer
-measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and diagnose on dev.
+```bash
+uv run evm-atlas-py sample-active --split dev --db "$ACTIVE_DEV" --exclude-db "$HOLDOUT"
+uv run evm-atlas-py sample-active --split holdout --db "$ACTIVE_HOLDOUT" --exclude-db "$DEV"
+```
+
+`sample-active` instead takes all code that ran in random blocks (`--blocks`) and records what it
+did. It needs `debug_traceBlockByNumber` and no other source. The hash of its opcode skeleton assigns
+each code to one split, so the splits are equally distributed and new draws never overlap.
+
+Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
+candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`
+adds fresh contracts, which is how the holdout is rotated. Before adding a new draw to the holdout,
+sample it into its own catalog and score it once: a gap between the two draws shows what the old one
+no longer measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and
+diagnose on dev.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.
@@ -94,5 +116,8 @@ sampled contract on any of:
 2. opcode skeleton (opcodes without PUSH immediates or the metadata trailer);
 3. contract name plus ABI, which catches the same source rebuilt with other compiler settings.
 
-Known limits: the population is Sourcify-verified contracts, not all deployments; a fork that
+The third test needs an ABI, so `sample-active` applies only the first two.
+
+Known limits: the population of `sample-catalog` is Sourcify-verified contracts, and that of
+`sample-active` is code in use, neither of which is all deployments; a fork that
 renames the contract and changes its opcodes is not recognized as a clone.

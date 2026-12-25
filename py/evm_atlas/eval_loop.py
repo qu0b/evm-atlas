@@ -24,12 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import zstandard
 from Crypto.Hash import keccak
 
 from .split import (
     MIN_BLIND_STRATUM,
     blind_strata,
+    decompress_code,
     is_blind,
     push_constants,
     strip_trailing_zero_bits,
@@ -227,24 +227,22 @@ def _load_json(raw: Any, default: Any) -> Any:
         return default
 
 
-def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int | None:
-    """Count declared hashes that analysis could recover: already found, or a constant in `code`.
+def attainable_hashes(declared: set[str], code: bytes) -> set[str]:
+    """Those of `declared` that occur as a constant in `code`.
 
     The raw search finds constants that solc moves to a data section and loads with CODECOPY.
     """
-    if code is None:
-        return None
     constants = push_constants(code)
-    present = {
+    return {
         h
         for h in declared
         if strip_trailing_zero_bits(int(h, 16)) in constants or bytes.fromhex(h[2:]) in code
     }
-    return len(present | found)
 
 
-def decompress_code(blob: bytes | None) -> bytes | None:
-    return None if blob is None else zstandard.ZstdDecompressor().decompressobj().decompress(blob)
+def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int | None:
+    """Count declared hashes that analysis could recover: already found, or a constant in `code`."""
+    return None if code is None else len(attainable_hashes(declared, code) | found)
 
 
 def evaluate_contract(
@@ -529,7 +527,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             codehash=codehash,
             contract_name=contract_name,
             compiler_version=compiler_version,
-            code=decompress_code(row["bytecode_zstd"]),
+            code=decompress_code(row["bytecode_zstd"]) if row["bytecode_zstd"] else None,
             storage_layout=_load_json(row["storage_layout"], None),
         )
         results.append(result)

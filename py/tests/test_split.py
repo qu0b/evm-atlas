@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import zstandard
 
 from evm_atlas import cli, compile_rate, sampling
 from evm_atlas.eval_loop import evaluate_store, fresh_catalog, keccak256_hex
@@ -33,7 +34,9 @@ from evm_atlas.split import (
 
 GOLDEN = Path(__file__).resolve().parents[2] / "corpus" / "golden"
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS bytecodes (codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bytecodes (
+    codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL, bytecode_zstd BLOB
+);
 CREATE TABLE IF NOT EXISTS addresses (
     address TEXT PRIMARY KEY, codehash TEXT NOT NULL, block_number INTEGER
 );
@@ -63,7 +66,8 @@ def add_contract(db: Path, n: int, version: str = "0.8.20", settings: dict | Non
     analysis = {"dispatch": {"functions": [{"selector": selector, "mutability": "view"}]}}
     conn = sqlite3.connect(db)
     conn.executescript(SCHEMA)
-    conn.execute("INSERT INTO bytecodes VALUES (?, ?)", (codehash, json.dumps(analysis)))
+    blob = zstandard.ZstdCompressor().compress(bytes([0x60, n]) + b"\x01" * n)
+    conn.execute("INSERT INTO bytecodes VALUES (?, ?, ?)", (codehash, json.dumps(analysis), blob))
     conn.execute("INSERT INTO addresses VALUES (?, ?, 1)", (f"0x{n:040x}", codehash))
     conn.execute(
         "INSERT INTO verified_ground_truth (codehash, contract_name, compiler, compiler_version,"
@@ -389,7 +393,7 @@ class FakeChain:
 
 
 INGEST_STUB = """
-import json, sqlite3, sys
+import json, sqlite3, sys, zstandard
 from Crypto.Hash import keccak
 conn = sqlite3.connect(sys.argv[sys.argv.index("--db") + 1])
 conn.executescript('''@SCHEMA@''')
@@ -397,7 +401,8 @@ for line in open(sys.argv[2], encoding="utf-8"):
     row = json.loads(line)
     code = bytes.fromhex(row["bytecode"][2:])
     codehash = "0x" + keccak.new(digest_bits=256, data=code).hexdigest()
-    conn.execute("INSERT OR REPLACE INTO bytecodes VALUES (?, '{}')", (codehash,))
+    conn.execute("INSERT OR REPLACE INTO bytecodes VALUES (?, '{}', ?)",
+                 (codehash, zstandard.ZstdCompressor().compress(code)))
     conn.execute("INSERT OR REPLACE INTO addresses VALUES (?, ?, ?)",
                  (row["address"], codehash, row["block_number"]))
 conn.commit()
@@ -466,7 +471,6 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
         "ingested": 2,
         "no_code": 1,
         "no_ground_truth": 1,
-        "without_skeleton": 0,
     }
     published = json.dumps(result) + "".join(lines)
     assert lines and "0x" not in published and "Fresh" not in published
@@ -484,10 +488,10 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
         True: None,
     }
 
-    check = sampling.check_split(holdout, [dev], GOLDEN, chain.rpc())
-    assert check["disjoint"] is True and check["without_skeleton"] == 0
+    check = sampling.check_split(holdout, [dev], GOLDEN)
+    assert check["disjoint"] is True
     # Negative: a catalog is never disjoint from itself.
-    assert sampling.check_split(dev, [dev], GOLDEN, None)["disjoint"] is False
+    assert sampling.check_split(dev, [dev], GOLDEN)["disjoint"] is False
 
 
 def test_sampler_stops_at_quota_and_resumes(tmp_path, ingest_engine):
@@ -601,17 +605,16 @@ def test_export_queries_against_local_parquet(tmp_path):
 def test_check_split_cli_exit_code(tmp_path, capsys):
     db = tmp_path / "dev.db"
     add_contract(db, 1)
-    argv = ["check-split", "--no-rpc", "--db", str(db), "--against", str(db)]
+    argv = ["check-split", "--db", str(db), "--against", str(db)]
     assert cli.main(argv) == 1
     assert json.loads(capsys.readouterr().out)["overlaps"]["catalog 1"]["codehash"] == 1
 
 
-def test_changed_code_is_reported_as_unchecked(tmp_path):
+def test_catalog_fingerprints_use_stored_bytecode(tmp_path):
+    """Contracts that self-destructed since they were sampled still count."""
     db = tmp_path / "dev.db"
-    add_contract(db, 1)  # its fake codehash can never match real code
-    chain = FakeChain({f"0x{1:040x}": contract("600101")})
-    prints = catalog_fingerprints(db, chain.rpc())
-    assert (len(prints.codehashes), prints.skeletons, prints.without_skeleton) == (1, set(), 1)
+    add_contract(db, 1)
+    assert catalog_fingerprints(db).skeletons == {opcode_skeleton(bytes.fromhex("600101"))}
 
 
 def test_fetch_codes_gives_up_after_persistent_rate_limit():

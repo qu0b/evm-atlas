@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
+import zstandard
 from Crypto.Hash import keccak
 
 from .rpc import ArchiveRpcClient, RpcError
@@ -120,6 +121,10 @@ def parse_code(raw: Any) -> bytes:
         return b""
 
 
+def decompress_code(blob: bytes) -> bytes:
+    return zstandard.ZstdDecompressor().decompressobj().decompress(blob)
+
+
 def strip_cbor_metadata(code: bytes) -> bytes:
     """Drop a trailing compiler CBOR map (`<map> <be16 length>`) when one is present."""
     if len(code) < 2:
@@ -182,8 +187,6 @@ class Fingerprints:
     codehashes: set[str] = field(default_factory=set)
     skeletons: set[str] = field(default_factory=set)
     interfaces: set[str] = field(default_factory=set)
-    # Contracts whose bytecode could not be re-read, so only codehash/interface are covered.
-    without_skeleton: int = 0
 
     def add(self, code: bytes, contract_name: Any = None, abi: Any = None) -> None:
         self.codehashes.add(keccak_hex(code))
@@ -202,7 +205,6 @@ class Fingerprints:
         self.codehashes |= other.codehashes
         self.skeletons |= other.skeletons
         self.interfaces |= other.interfaces
-        self.without_skeleton += other.without_skeleton
 
     def overlap(self, other: Fingerprints) -> dict[str, int]:
         return {
@@ -242,17 +244,14 @@ def fetch_codes(
     return codes
 
 
-def catalog_fingerprints(db_path: Path, rpc: ArchiveRpcClient | None) -> Fingerprints:
-    """Fingerprint every contract in a catalog; skeletons need `rpc` to re-read bytecode."""
+def catalog_fingerprints(db_path: Path) -> Fingerprints:
+    """Fingerprint every contract in a catalog from its stored bytecode."""
     prints = Fingerprints()
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"catalog not found: {db_path}")
     conn = sqlite3.connect(db_path)
     try:
-        codehashes = [row[0] for row in conn.execute("SELECT codehash FROM bytecodes")]
-        address_of = dict(
-            conn.execute("SELECT codehash, MIN(address) FROM addresses GROUP BY codehash")
-        )
+        stored = conn.execute("SELECT codehash, bytecode_zstd FROM bytecodes").fetchall()
         ground_truth = conn.execute(
             "SELECT contract_name, abi_json FROM verified_ground_truth"
         ).fetchall()
@@ -272,14 +271,9 @@ def catalog_fingerprints(db_path: Path, rpc: ArchiveRpcClient | None) -> Fingerp
         if interface is not None:
             prints.interfaces.add(interface)
 
-    prints.codehashes.update(codehash.lower() for codehash in codehashes)
-    codes = fetch_codes(rpc, sorted(address_of.values())) if rpc is not None else {}
-    for codehash in codehashes:
-        code = codes.get(address_of.get(codehash, ""), b"")
-        if code and keccak_hex(code) == codehash.lower():
-            prints.skeletons.add(opcode_skeleton(code))
-        else:
-            prints.without_skeleton += 1
+    for codehash, blob in stored:
+        prints.codehashes.add(codehash.lower())
+        prints.skeletons.add(opcode_skeleton(decompress_code(blob)))
     return prints
 
 

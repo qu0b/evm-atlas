@@ -22,9 +22,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .eval_loop import decompress_code, precision_recall_f1
+from .eval_loop import precision_recall_f1
 from .rpc import ArchiveRpcClient, RpcError
-from .split import instructions, is_blind, keccak_hex, parse_code, with_rate_limit_backoff
+from .split import (
+    decompress_code,
+    instructions,
+    is_blind,
+    keccak_hex,
+    parse_code,
+    with_rate_limit_backoff,
+)
 
 _UNKNOWN_CALL = "0xdeadbeef" + "11" * 32
 _FACETS_CALL = "0x7a0ed627"
@@ -145,7 +152,7 @@ def evaluate_proxies(db_path: Path, rpc: ArchiveRpcClient) -> dict[str, Any]:
         address = address.lower()
         proxy = json.loads(analysis_json).get("proxy") or {}
         behavior, target, resolved = "none", None, None
-        if can_delegate(decompress_code(blob) or b""):
+        if can_delegate(decompress_code(blob)):
             if keccak_hex(chain.code(address)) != codehash.lower():
                 return None  # self-destructed or redeployed since it was sampled
             behavior, target = observe(chain, address)

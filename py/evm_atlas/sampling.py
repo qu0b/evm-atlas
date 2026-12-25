@@ -214,12 +214,12 @@ def sample_catalog(
     cli_bin = find_rust_cli()
     seen = golden_fingerprints(golden_dir)
     for path in exclude_dbs:
-        seen.update(catalog_fingerprints(path, rpc))
+        seen.update(catalog_fingerprints(path))
     mark_split(db_path, split)
-    seen.update(catalog_fingerprints(db_path, rpc))
+    seen.update(catalog_fingerprints(db_path))
 
     counts = stratum_counts(db_path)
-    stats: Counter[str] = Counter(without_skeleton=seen.without_skeleton)
+    stats: Counter[str] = Counter()
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
     queues: dict[str, list[Candidate]] = {stratum: [] for stratum in quotas}
     for candidate in source.candidates(rng):
@@ -313,18 +313,14 @@ def sample_catalog(
     }
 
 
-def check_split(
-    db_path: Path, against: list[Path], golden_dir: Path, rpc: ArchiveRpcClient | None
-) -> dict[str, Any]:
+def check_split(db_path: Path, against: list[Path], golden_dir: Path) -> dict[str, Any]:
     """Count contracts shared between `db_path` and each other catalog and the golden corpus."""
-    prints = catalog_fingerprints(db_path, rpc)
+    prints = catalog_fingerprints(db_path)
     others: list[tuple[str, Fingerprints]] = [("golden", golden_fingerprints(golden_dir))]
-    others += [(f"catalog {n}", catalog_fingerprints(p, rpc)) for n, p in enumerate(against, 1)]
+    others += [(f"catalog {n}", catalog_fingerprints(p)) for n, p in enumerate(against, 1)]
     overlaps = {label: prints.overlap(other) for label, other in others}
-    unchecked = prints.without_skeleton + sum(other.without_skeleton for _, other in others)
     return {
         "contracts": len(prints.codehashes),
         "disjoint": not any(any(overlap.values()) for overlap in overlaps.values()),
         "overlaps": overlaps,
-        "without_skeleton": unchecked,
     }
