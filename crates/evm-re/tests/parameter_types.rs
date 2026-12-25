@@ -1,0 +1,356 @@
+//! Parameter types: what a decoder shows must be reported, and what it does not show must not be guessed.
+//!
+//! The compiled programs cover both ABI coders of solc and the three ways in which Vyper has checked its
+//! parameters. Hand-assembled programs isolate one rule each, next to a similar program where it does not
+//! apply.
+
+use evm_re::ir::parameter_types;
+use evm_re::selector::{FunctionEntry, Mutability};
+use evm_re::{ContractAnalysis, analyze_bytecode, keccak256_hex};
+use std::time::{Duration, Instant};
+
+const MATRIX: &str = include_str!("fixtures/parameters/matrix.txt");
+
+const STOP: u8 = 0x00;
+const EXP: u8 = 0x0a;
+const LT: u8 = 0x10;
+const SLT: u8 = 0x12;
+const EQ: u8 = 0x14;
+const ISZERO: u8 = 0x15;
+const AND: u8 = 0x16;
+const NOT: u8 = 0x19;
+const SHR: u8 = 0x1c;
+const CALLDATALOAD: u8 = 0x35;
+const CALLDATASIZE: u8 = 0x36;
+const CALLDATACOPY: u8 = 0x37;
+const POP: u8 = 0x50;
+const MLOAD: u8 = 0x51;
+const MSTORE: u8 = 0x52;
+const SSTORE: u8 = 0x55;
+const JUMP: u8 = 0x56;
+const JUMPI: u8 = 0x57;
+const JUMPDEST: u8 = 0x5b;
+const PUSH0: u8 = 0x5f;
+const PUSH1: u8 = 0x60;
+const PUSH2: u8 = 0x61;
+const PUSH4: u8 = 0x63;
+const PUSH20: u8 = 0x73;
+const DUP1: u8 = 0x80;
+const REVERT: u8 = 0xfd;
+
+/// The functions of the probes and what is known about them. `bytes32` cannot be told from `uint256`,
+/// nor `string` from `bytes`, and a struct without offsets is a list of words.
+const SOLC_VALUES: &[(&str, &str)] = &[
+    ("nothing()", ""),
+    ("numbers(uint8,uint64,uint256)", "uint8 uint64 uint256"),
+    ("signed(int8,int24,int128)", "int8 int24 int128"),
+    ("words(bytes4,bytes32)", "bytes4 uint256"),
+    ("flags(address,bool)", "address bool"),
+    ("texts(string,uint256,bytes)", "bytes uint256 bytes"),
+    ("numberList(uint256[],address)", "uint256[] address"),
+    ("index(uint256)", "uint256"),
+];
+const SOLC_STRUCTS: &[(&str, &str)] = &[
+    ("inPlace((uint128,address),bool)", "uint128 address bool"),
+    (
+        "order((address,uint64,bytes),int24)",
+        "(address,uint64,bytes) int24",
+    ),
+    ("pairs((uint128,address)[])", "(uint128,address)[]"),
+    ("accounts(address[],bytes[])", "address[] bytes[]"),
+    ("converted(uint256,uint256)", "uint256 uint256"),
+    ("unread(uint256,address)", "uint256 address"),
+];
+const VYPER_VALUES: &[(&str, &str)] = &[
+    ("nothing()", ""),
+    ("numbers(uint256,int128)", "uint256 int128"),
+    ("flags(address,bool,bytes32)", "address bool uint256"),
+    ("texts(string,bytes,uint256)", "bytes bytes uint256"),
+    ("index(uint256)", "uint256"),
+    ("converted(uint256)", "uint256"),
+    ("unread(uint256,address)", "uint256 address"),
+];
+
+/// The types of one function each. The selectors are given, because not every dispatcher is recognized.
+fn types_of(code: &[u8], selectors: &[String]) -> Vec<String> {
+    types_with(analyze_bytecode(code).0, code, selectors)
+}
+
+fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String]) -> Vec<String> {
+    analysis.dispatch.functions = (selectors.iter())
+        .map(|selector| FunctionEntry {
+            selector: selector.clone(),
+            entry_pc: 0,
+            mutability: Mutability::Nonpayable,
+            has_nonpayable_guard: false,
+            reachable_blocks: 1,
+            has_dynamic_jumps: false,
+        })
+        .collect();
+    let types = parameter_types(code, &analysis);
+    selectors.iter().map(|s| types[s].join(" ")).collect()
+}
+
+/// What the code does not show in some builds, where the test expects `?` and not another type.
+fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Option<&'static str> {
+    let minor: u32 = compiler.split('.').nth(1)?.parse().ok()?;
+    match (signature, contract) {
+        // ABI coder v1 copies the elements to memory without a look at them.
+        ("numberList(uint256[],address)", _) if minor < 8 => Some("?[] address"),
+        // An index into two elements, checked like an enum with two members.
+        ("index(uint256)", "ValueProbe") if mode == "via-ir-optimized" => Some("?"),
+        ("index(uint256)", "VyperProbe") if minor >= 3 && compiler != "0.3.1" => Some("?"),
+        _ => None,
+    }
+}
+
+#[test]
+fn compiled_functions_have_the_types_of_their_source() {
+    let mut wrong = Vec::new();
+    let mut rows = 0;
+    for row in MATRIX.lines().filter(|line| !line.starts_with('#')) {
+        let [contract, compiler, mode, runtime] = row.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("four columns");
+        };
+        rows += 1;
+        let functions = match contract {
+            "ValueProbe" => SOLC_VALUES,
+            "StructProbe" => SOLC_STRUCTS,
+            _ => VYPER_VALUES,
+        };
+        let selectors: Vec<_> = (functions.iter())
+            .map(|(signature, _)| keccak256_hex(signature.as_bytes())[..10].to_string())
+            .collect();
+        let found = types_of(&hex::decode(runtime).expect("hex"), &selectors);
+        for ((signature, expected), found) in functions.iter().zip(found) {
+            let expected = known_gap(signature, contract, compiler, mode).unwrap_or(expected);
+            if found != expected {
+                wrong.push(format!(
+                    "{contract} {compiler} {mode} {signature}: {found}, not {expected}"
+                ));
+            }
+        }
+    }
+    assert_eq!(rows, 41);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const SELECTOR: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
+
+/// A contract with one function. As solc does, it stores the free memory pointer first.
+fn solc(body: &[u8]) -> Vec<u8> {
+    [&[PUSH1, 0x80, PUSH1, 0x40, MSTORE][..], &dispatch(5, body)].concat()
+}
+
+/// `if (calldata[0] >> 224 == SELECTOR) body`, at `start`.
+fn dispatch(start: u8, body: &[u8]) -> Vec<u8> {
+    let [a, b, c, d] = SELECTOR;
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d, EQ];
+    code.extend([PUSH1, start + 15, JUMPI, STOP, JUMPDEST]);
+    code.extend(body);
+    code.push(STOP);
+    code
+}
+
+fn types(code: &[u8]) -> String {
+    types_of(code, &["0xaabbccdd".to_string()]).remove(0)
+}
+
+fn first_parameter() -> Vec<u8> {
+    vec![PUSH1, 4, CALLDATALOAD]
+}
+
+/// `storage[0] = top of the stack`
+const KEEP: [u8; 2] = [PUSH0, SSTORE];
+
+fn address_mask() -> Vec<u8> {
+    [vec![PUSH20], vec![0xff; 20]].concat()
+}
+
+#[test]
+fn a_value_that_is_cleaned_has_the_type_of_the_mask() {
+    let cleaned = [&first_parameter()[..], &address_mask(), &[AND], &KEEP].concat();
+    assert_eq!(types(&solc(&cleaned)), "address");
+    // No compiler cleans a value with a mask that has a gap.
+    let mut mask = address_mask();
+    mask[10] = 0;
+    let masked = [&first_parameter()[..], &mask, &[AND], &KEEP].concat();
+    assert_eq!(types(&solc(&masked)), "uint256");
+}
+
+#[test]
+fn dropping_a_value_does_not_use_it() {
+    let load = first_parameter();
+    let mask = address_mask();
+    // The first versions of ABI coder v2 clean a copy, and drop the original.
+    let dropped = [&load[..], &[DUP1], &mask, &[AND], &KEEP, &[POP]].concat();
+    assert_eq!(types(&solc(&dropped)), "address");
+    let kept = [&load[..], &[DUP1], &mask, &[AND], &KEEP, &KEEP].concat();
+    assert_eq!(types(&solc(&kept)), "uint256");
+    // ABI coder v1 without the cleanup, which the optimizer removes if nothing needs the value.
+    assert_eq!(types(&solc(&[&load[..], &[POP]].concat())), "?");
+}
+
+#[test]
+fn the_size_of_the_calldata_counts_parameters_that_are_not_read() {
+    // if (calldatasize < 0x44) revert
+    let check = |start: u8, size: u8| {
+        let end = start + 9;
+        vec![
+            PUSH1,
+            size,
+            CALLDATASIZE,
+            LT,
+            ISZERO,
+            PUSH1,
+            end,
+            JUMPI,
+            STOP,
+            JUMPDEST,
+        ]
+    };
+    let read = [&first_parameter()[..], &KEEP].concat();
+    let start = 21;
+    assert_eq!(
+        types(&solc(&[check(start, 0x44), read.clone()].concat())),
+        "uint256 ?"
+    );
+    assert_eq!(
+        types(&solc(&[check(start, 0x24), read.clone()].concat())),
+        "uint256"
+    );
+    // This size leaves half a word.
+    assert_eq!(
+        types(&solc(&[check(start, 0x34), read].concat())),
+        "uint256"
+    );
+}
+
+/// `if (value >> 127 != 0) revert`, with or without `if (value < 0) value = ~value` in front.
+fn high_bit_check(inverts: bool) -> Vec<u8> {
+    let mut body = first_parameter();
+    body.push(DUP1);
+    let at = |body: &[u8]| 16 + body.len() as u8;
+    if inverts {
+        // The jump lands behind the `NOT`.
+        let end = at(&body) + 8;
+        body.extend([PUSH0, 0x81, SLT, ISZERO, PUSH1, end, JUMPI, NOT, JUMPDEST]);
+    }
+    let end = at(&body) + 9;
+    body.extend([
+        PUSH1, 0x7f, SHR, ISZERO, PUSH1, end, JUMPI, PUSH0, REVERT, JUMPDEST,
+    ]);
+    body.extend(KEEP);
+    dispatch(0, &body)
+}
+
+#[test]
+fn a_signed_check_looks_at_negative_values_too() {
+    assert_eq!(types(&high_bit_check(true)), "int128");
+    // From a conversion of a `uint256` to an `int128`, or from `require(value < 2**127)`.
+    assert_eq!(types(&high_bit_check(false)), "uint256");
+}
+
+#[test]
+fn a_store_only_overwrites_the_bytes_that_it_covers() {
+    // Vyper before 0.3.4: mstore(28, calldataload(0)), mstore(second, 1), if (mload(0) == SELECTOR) stop.
+    // The code behind it reads a parameter, and belongs to other functions.
+    let program = |second: u8| {
+        let [a, b, c, d] = SELECTOR;
+        let mut code = vec![
+            PUSH0,
+            CALLDATALOAD,
+            PUSH1,
+            28,
+            MSTORE,
+            PUSH1,
+            1,
+            PUSH1,
+            second,
+            MSTORE,
+        ];
+        code.extend([PUSH4, a, b, c, d, PUSH0, MLOAD, EQ, PUSH1, 27, JUMPI]);
+        code.extend([&first_parameter()[..], &KEEP, &[STOP]].concat());
+        assert_eq!(code.len(), 27);
+        code.extend([JUMPDEST, STOP]);
+        code
+    };
+    assert_eq!(types(&program(32)), "");
+    // One byte of the selector is gone, so the comparison can go either way.
+    assert_eq!(types(&program(31)), "uint256");
+}
+
+#[test]
+fn functions_that_were_not_run_have_unknown_parameters() {
+    // Each function uses up its share, so nothing is left for the last ones.
+    let code = [PUSH0, POP].repeat(12_000);
+    let selectors: Vec<_> = (0..200).map(|i| format!("0x{i:08x}")).collect();
+    let found = types_of(&code, &selectors);
+    assert_eq!((&found[0][..], &found[199][..]), ("", "?"));
+}
+
+#[test]
+fn truncated_programs_do_not_panic() {
+    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    for row in rows.step_by(8) {
+        let code = hex::decode(row.rsplit(' ').next().expect("columns")).expect("hex");
+        for len in (0..code.len()).step_by(197) {
+            types_of(
+                &code[..len],
+                &["0xaabbccdd".to_string(), "0x".to_string()][..1],
+            );
+        }
+    }
+}
+
+/// CPU time of this thread, which other processes do not change. Elsewhere than on Linux, wall time.
+fn cpu_time(start: Instant) -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let nanos = stat.split(' ').next().and_then(|n| n.parse().ok());
+    nanos.map_or_else(|| start.elapsed(), Duration::from_nanos)
+}
+
+/// Every program makes single steps expensive, in a loop, for as many functions as fit.
+#[test]
+fn expensive_steps_are_bounded() {
+    let fill = |head: &[u8], piece: &[u8]| {
+        let mut code = [head, &piece.repeat((24_000 - head.len()) / piece.len())].concat();
+        code.extend([PUSH1, 0, JUMP]);
+        code
+    };
+    let wide = [&[JUMPDEST, PUSH0][..], &[DUP1; 1000]].concat();
+    let programs = [
+        // States with a full stack that split at every branch.
+        (
+            "branches",
+            fill(&wide, &[PUSH0, CALLDATALOAD, PUSH1, 0, JUMPI]),
+        ),
+        ("jump targets", fill(&wide, &[JUMPDEST])),
+        ("powers", fill(&[JUMPDEST], &[PUSH0, NOT, DUP1, EXP, POP])),
+        (
+            "copies",
+            fill(
+                &[JUMPDEST],
+                &[PUSH2, 0xff, 0xff, PUSH1, 4, PUSH0, CALLDATACOPY],
+            ),
+        ),
+        // New words of the calldata, each compared with all known ones.
+        (
+            "words",
+            fill(
+                &[JUMPDEST, PUSH1, 4],
+                &[PUSH1, 32, 0x01, DUP1, CALLDATALOAD, POP],
+            ),
+        ),
+    ];
+    let selectors: Vec<_> = (0..400).map(|i| format!("0x{i:08x}")).collect();
+    for (name, code) in programs {
+        let analysis = analyze_bytecode(&[STOP]).0;
+        let start = Instant::now();
+        let before = cpu_time(start);
+        types_with(analysis, &code, &selectors);
+        let taken = cpu_time(start).saturating_sub(before);
+        println!("{name}: {taken:?}");
+        assert!(taken < Duration::from_secs(10), "{name} took {taken:?}");
+    }
+}
