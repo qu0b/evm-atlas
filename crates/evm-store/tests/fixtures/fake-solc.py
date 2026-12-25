@@ -4,6 +4,8 @@
 With the content "hang in child:<file>" it behaves like the official Vyper binaries: a child process
 does the work, and only gets the signals that this one can pass on. Its ID is written to the file.
 Some other contents make it use too much of something, see below.
+
+With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
 """
 
 import json
@@ -13,10 +15,13 @@ import subprocess
 import sys
 import time
 
-if sys.argv[1:] != ["--standard-json"]:
+if sys.argv[1:] != ["--standard-json"] and sys.argv[1] != "--combined-json":
     sys.exit("unrecognised option")
 if os.listdir("."):
     sys.exit("working directory is not empty")
+if sys.argv[1] == "--combined-json":
+    print(sys.stdin.read())
+    sys.exit()
 content = next(iter(json.load(sys.stdin)["sources"].values()))["content"]
 if content == "hang":
     time.sleep(60)

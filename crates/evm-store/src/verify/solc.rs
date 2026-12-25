@@ -8,7 +8,7 @@ use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
     validate_source_path,
 };
-use super::{ImmutableRange, SubmissionBundle};
+use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -25,7 +25,7 @@ const ALLOWED_SETTINGS: &[&str] = &[
     "viaIR",
 ];
 
-fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
+pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     let Some(given) = &submission.compiler_settings else {
         let mut settings = Map::new();
         settings.insert(
@@ -106,13 +106,19 @@ pub fn compile_submission_with_solc(
 ) -> Result<CompiledRuntime> {
     let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
     let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
+    if solc_before_json::lacks_standard_json(&submission.compiler_version) {
+        return solc_before_json::compile(submission, &solc);
+    }
     let output = run_standard_json("solc", &solc, input, COMPILER_LIMITS, |_| {})?;
     let output: Value =
         serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
     read_solc_output(submission, &output)
 }
 
-fn read_solc_output(submission: &SubmissionBundle, output: &Value) -> Result<CompiledRuntime> {
+pub(super) fn read_solc_output(
+    submission: &SubmissionBundle,
+    output: &Value,
+) -> Result<CompiledRuntime> {
     check_errors(
         "solc",
         output["errors"].as_array().map_or(&[], Vec::as_slice),

@@ -383,6 +383,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 mod with_fake_compiler {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn with_vyper() -> Compilers {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-vyper.py");
@@ -503,6 +504,44 @@ mod with_fake_compiler {
         let new = fixtures().nth(3).unwrap();
         let orders = vec![reordered(&new["output"]), new["output"].clone()];
         assert!(!is_bytecode_match(&verify(&new, orders)));
+    }
+
+    #[test]
+    fn all_attempts_share_the_time_of_one_submission() {
+        let old = fixtures().nth(2).unwrap();
+        let orders = json!([old["output"], "hang"]);
+        let (b, _) = printing(&old, &orders);
+        let limits = Limits {
+            time: Duration::from_secs(4),
+            ..COMPILER_LIMITS
+        };
+        let vyper = with_vyper().vyper.unwrap();
+        let first = read(&b, &old["output"]).unwrap();
+        std::thread::scope(|scope| {
+            // The first attempt uses up most of the time, or all of it.
+            for used in [3, 4].map(Duration::from_secs) {
+                let (b, vyper, first) = (&b, &vyper, &first);
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = compile_within(limits, b, vyper, |_| {
+                        std::thread::sleep(used);
+                        false
+                    });
+                    assert_eq!(&result.unwrap(), first);
+                    // An attempt with a limit of its own would end here at the earliest.
+                    assert!(started.elapsed() < used + limits.time);
+                });
+            }
+        });
+
+        // Without any result there is nothing to fall back to.
+        let (b, _) = printing(&old, &json!("hang"));
+        let limits = Limits {
+            time: Duration::from_secs(1),
+            ..limits
+        };
+        let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
     }
 
     #[test]

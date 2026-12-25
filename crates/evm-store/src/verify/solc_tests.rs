@@ -276,6 +276,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "0.8.2/solc-0.8.2",
         "solc-0.8.3",
         "solc-..",
+        "solc-0.5.3-nightly.2018.12.20",
+        "v0.4.1b4/vyper",
     ] {
         fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
         fs::write(root.join(file), "").unwrap();
@@ -284,17 +286,43 @@ fn a_directory_provides_the_compiler_for_each_version() {
         ("v0.8.1+commit.df193b15", "solc-0.8.1/solc-0.8.1"),
         ("0.8.2", "0.8.2/solc-0.8.2"),
         ("0.8.3", "solc-0.8.3"),
+        (
+            "0.5.3-nightly.2018.12.20+commit.245ec29c",
+            "solc-0.5.3-nightly.2018.12.20",
+        ),
     ] {
         assert_eq!(
             resolve_compiler(&root, "solc", version).unwrap(),
             root.join(file)
         );
     }
-    for version in ["0.8.4", "..", "", "0.8", "0.8.3/../../x", "0.8.x"] {
-        assert!(
-            resolve_compiler(&root, "solc", version).is_err(),
-            "{version:?}"
-        );
+    assert_eq!(
+        resolve_compiler(&root, "vyper", "0.4.1b4+commit.4507d2a6").unwrap(),
+        root.join("v0.4.1b4/vyper")
+    );
+    let error = |version| {
+        resolve_compiler(&root, "solc", version)
+            .unwrap_err()
+            .to_string()
+    };
+    // Another build of a release is not a substitute for it.
+    for version in ["0.8.4", "0.5.3", "0.8.3-nightly.2021.3.1", "0.8.3-.."] {
+        assert!(error(version).contains("no solc"), "{version:?}");
+    }
+    for version in [
+        "..",
+        "",
+        "0.8",
+        "0.8.",
+        "0..3",
+        "0.8.3/../../x",
+        "0.8.3-a/../x",
+        "0.8.3\\x",
+        "0.8.3\0",
+        "0.8.x",
+        "nightly",
+    ] {
+        assert!(error(version).contains("invalid"), "{version:?}");
     }
     assert_eq!(
         resolve_compiler(Path::new("solc"), "solc", "").unwrap(),

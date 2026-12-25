@@ -22,6 +22,7 @@ use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
 mod solc;
+mod solc_before_json;
 mod vyper;
 
 pub use compiler::CompiledRuntime;
