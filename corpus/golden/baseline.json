@@ -1,22 +1,28 @@
 {
   "schema_version": 1,
-  "contracts": 24,
+  "contracts": 28,
   "baseline": {
     "selector_precision": 1.0,
     "selector_recall": 1.0,
     "selector_f1": 1.0,
     "event_precision": 1.0,
-    "event_recall": 0.9333,
-    "event_f1": 0.9655,
-    "mutability_accuracy": 0.9855
+    "event_recall": 0.9412,
+    "event_f1": 0.9697,
+    "error_precision": 1.0,
+    "error_recall": 0.0714,
+    "error_f1": 0.1333,
+    "mutability_accuracy": 0.9915
   },
   "thresholds": {
     "selector_precision": 1.0,
     "selector_recall": 1.0,
     "selector_f1": 1.0,
     "event_precision": 1.0,
-    "event_recall": 0.9333,
-    "event_f1": 0.9655,
-    "mutability_accuracy": 0.9855
+    "event_recall": 0.9412,
+    "event_f1": 0.9697,
+    "error_precision": 1.0,
+    "error_recall": 0.0714,
+    "error_f1": 0.1333,
+    "mutability_accuracy": 0.9915
   }
 }

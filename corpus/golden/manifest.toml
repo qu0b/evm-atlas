@@ -1,5 +1,5 @@
 schema_version = 1
-description = "Offline license-clean golden ABI corpus for evm-eval (synthetic runtime bytecode; no verified source text)"
+description = "Offline license-clean golden ABI corpus for evm-eval (synthetic or compiled from sources/; no verified source text)"
 
 [[contract]]
 id = "sol04-erc20"
@@ -320,3 +320,55 @@ provenance = "synthetic"
 codehash = "0xd3b23aa7f7c379c76b094bc9a7a67dc7257216968e9d68a4e10f9b5e173d2cb8"
 description = "Synthetic Solidity 0.8 registry with legacy linear dispatcher"
 via_ir = false
+
+[[contract]]
+id = "sol08-custom-errors-0813-optimized"
+name = "CustomErrors"
+path = "contracts/sol08-custom-errors-0813-optimized.json"
+compiler_family = "solidity"
+compiler_version = "0.8.13"
+category = "custom-errors"
+license = "MIT"
+provenance = "compiled"
+codehash = "0x22c2d47408e521b7d7b7c9d35de782e3ec377df1cd44c5757d79dad911d24e23"
+description = "sources/CustomErrors.sol, legacy optimized: common encodings of a custom error"
+via_ir = false
+
+[[contract]]
+id = "sol08-custom-errors-0828-unoptimized"
+name = "CustomErrors"
+path = "contracts/sol08-custom-errors-0828-unoptimized.json"
+compiler_family = "solidity"
+compiler_version = "0.8.28"
+category = "custom-errors"
+license = "MIT"
+provenance = "compiled"
+codehash = "0x78a9c7f1218c4fb9b963efb7fafabc84cf93f4d60e3de380a86a566ba7ae906b"
+description = "sources/CustomErrors.sol, legacy unoptimized: common encodings of a custom error"
+via_ir = false
+
+[[contract]]
+id = "sol08-custom-errors-0828-optimized"
+name = "CustomErrors"
+path = "contracts/sol08-custom-errors-0828-optimized.json"
+compiler_family = "solidity"
+compiler_version = "0.8.28"
+category = "custom-errors"
+license = "MIT"
+provenance = "compiled"
+codehash = "0x562a514c7d7ccca1bc2667ca718aa4089c81a4bd07e4c4a7324f0392867c5150"
+description = "sources/CustomErrors.sol, legacy optimized: common encodings of a custom error"
+via_ir = false
+
+[[contract]]
+id = "sol08-custom-errors-0828-via-ir"
+name = "CustomErrors"
+path = "contracts/sol08-custom-errors-0828-via-ir.json"
+compiler_family = "solidity"
+compiler_version = "0.8.28"
+category = "custom-errors"
+license = "MIT"
+provenance = "compiled"
+codehash = "0x7adcd83b693de422ba341c0dfbe9f82b3227969565ce35d8dfe633d2e7ea2d07"
+description = "sources/CustomErrors.sol, via-ir optimized: common encodings of a custom error"
+via_ir = true

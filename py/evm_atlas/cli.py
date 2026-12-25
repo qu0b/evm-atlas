@@ -179,27 +179,31 @@ def build_parser() -> argparse.ArgumentParser:
 def format_eval_summary(report: dict[str, Any]) -> str:
     """Render a human-readable eval summary from an `evaluate_store` report."""
     lines = [f"Evaluated {report['contracts_evaluated']} verified unique bytecodes:"]
-    s = report["selectors"]
-    e = report["events"]
+    for label, kind in (("Selectors", "selectors"), ("Events", "events"), ("Errors", "errors")):
+        k = report[kind]
+        ceiling = (
+            f"  attainable R={k['attainable_recall']:.4f} of {k['attainable']}"
+            if "attainable" in k
+            else ""
+        )
+        lines.append(
+            f"  {label:<10}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
+            f"(tp={k['tp']} pred={k['pred']} gt={k['gt']}){ceiling}"
+        )
     m = report["mutability"]
-    lines.append(
-        f"  Selectors : P={s['precision']:.4f}  R={s['recall']:.4f}  F1={s['f1']:.4f} "
-        f"(tp={s['tp']} pred={s['pred']} gt={s['gt']})"
-    )
-    lines.append(
-        f"  Events    : P={e['precision']:.4f}  R={e['recall']:.4f}  F1={e['f1']:.4f} "
-        f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
-    )
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")
     for stratum, b in report.get("by_stratum", {}).items():
-        s, e, m = b["selectors"], b["events"], b["mutability"]
+        s, e, r, m = b["selectors"], b["events"], b["errors"], b["mutability"]
+        errors = ""  # most compilers have none, and a row of zeros would read as a failure
+        if r["gt"] or r["pred"]:
+            errors = f" errors P={r['precision']:.4f} R={r['recall']:.4f} F1={r['f1']:.4f} |"
         lines.append(
             f"  {stratum:<20} n={b['contracts']:<4}"
             f" selectors P={s['precision']:.4f} R={s['recall']:.4f} F1={s['f1']:.4f} |"
             f" events P={e['precision']:.4f} R={e['recall']:.4f} F1={e['f1']:.4f} |"
-            f" mutability={m['accuracy']:.4f}"
+            f"{errors} mutability={m['accuracy']:.4f}"
         )
     for c in report.get("per_contract", []):
         if c["missed_selectors"] or c["extra_selectors"]:

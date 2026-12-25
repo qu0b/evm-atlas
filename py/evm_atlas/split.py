@@ -144,6 +144,28 @@ def opcode_skeleton(code: bytes) -> str:
     return _keccak_hex(bytes(ops))
 
 
+def strip_trailing_zero_bits(value: int) -> int:
+    return value // (value & -value) if value else 0
+
+
+def push_constants(code: bytes) -> set[int]:
+    """PUSH immediates without trailing zero bits.
+
+    solc writes a left-aligned constant either in full or as a shorter `PUSH` plus `SHL`, dropping
+    zero bits as well as zero bytes. Both forms have the same value here.
+    """
+    body = strip_cbor_metadata(code)
+    constants = set()
+    pc = 0
+    while pc < len(body):
+        width = body[pc] - 0x5F if 0x60 <= body[pc] <= 0x7F else 0
+        if width:
+            immediate = int.from_bytes(body[pc + 1 : pc + 1 + width], "big")
+            constants.add(strip_trailing_zero_bits(immediate))
+        pc += 1 + width
+    return constants
+
+
 def interface_fingerprint(contract_name: Any, abi: Any) -> str | None:
     """Hash the contract name plus its ABI entries; None when there is nothing to compare.
 

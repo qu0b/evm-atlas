@@ -5,11 +5,14 @@ This directory holds the deterministic, network-free golden ABI corpus scored by
 
 ## Provenance and licensing
 
-- Every contract is **synthetic**: runtime bytecode is hand-assembled to exercise compiler-family
+- `provenance = "synthetic"`: runtime bytecode is hand-assembled to exercise compiler-family
   dispatcher and proxy idioms, and its expected ABI is authored alongside it as ground truth.
+- `provenance = "compiled"`: bytecode and ABI are solc output for a repo-owned MIT source in
+  `sources/`. Prefer this for new entries. Settings: standard JSON, `optimizer.runs` 200,
+  `metadata.bytecodeHash` `none`; the entry's description names the mode.
 - No verified contract source text, verified source file, or mainnet address is included.
-- Each manifest entry records a permissive SPDX license (`MIT`) and `provenance = "synthetic"`
-  under the in-git bytecode policy in `ARCHITECTURE.md`.
+- Each manifest entry records a permissive SPDX license (`MIT`) and its provenance under the
+  in-git bytecode policy in `ARCHITECTURE.md`.
 - `evm-eval` rejects any manifest entry with a non-permissive license, a path escaping this
   directory, or a bytecode `codehash` that does not match the manifest.
 
@@ -18,15 +21,18 @@ This directory holds the deterministic, network-free golden ABI corpus scored by
 - `manifest.toml`: schema version, per-contract compiler family/version, `via_ir`, category,
   proxy kind, license/provenance, optional `codehash`, and relative contract file path.
 - `contracts/<id>.json`: `{ "name", "bytecode", "abi" }`, where `abi` is the expected Solidity
-  ABI JSON array (functions and events, including legacy `constant`/`payable` mutability fields
+  ABI JSON array (functions, events, and errors, including legacy `constant`/`payable` mutability fields
   and nested tuple components).
 - `baseline.json`: recorded current metric scores and enforced minimum thresholds. The gate exits
   non-zero if any current score falls below its threshold; raising a threshold above the current
   score therefore fails the gate by design.
+  A test also fails if a score is better than the recorded one. Then run
+  `cargo run --release -p evm-eval -- --record` and commit the file. It raises every number to the
+  current score, and refuses to if any score is below its threshold.
 
 ## Coverage
 
-The 24 entries span:
+The 28 entries span:
 
 - Solidity 0.4–0.8 legacy dispatchers (linear `EQ` and `LT`/`GT` binary-search pivot forms),
   including legacy ABI `constant`/`payable` mutability fields and minimal-width selector pushes.
@@ -37,7 +43,9 @@ The 24 entries span:
 - Proxy runtimes: EIP-1167 minimal clone, EIP-1967 transparent/UUPS-style, EIP-1967 beacon,
   EIP-1822 UUPS, EIP-2535 diamond loupe, and custom `DELEGATECALL` forwarding.
 - EIP-7702 delegation designators (`0xef0100 || address`).
+- `sources/CustomErrors.sol` in four compiler modes: the common ways solc encodes a custom error, next
+  to an external call that stores a selector the same way and must not be reported.
 
 The baseline intentionally records current engine behavior, including a `view`-declared getter
 whose optimized body reads no state (recovered as `pure`) and two events declared in the ABI but
-never emitted in runtime bytecode.
+never emitted in runtime bytecode. It also records that only 2 of the 28 custom errors are recovered.
