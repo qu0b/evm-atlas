@@ -274,7 +274,10 @@ fn literal_text(data: &[Byte]) -> Option<String> {
     let mut text = String::from('"');
     let (content, padding) = data.get(64..)?.split_at_checked(len)?;
     // Assembly can leave the zeros out that solc fills the last word with.
-    if data.len() % 32 != 0 || padding.len() >= 32 || padding.iter().any(|byte| *byte != ZERO) {
+    if !data.len().is_multiple_of(32)
+        || padding.len() >= 32
+        || padding.iter().any(|byte| *byte != ZERO)
+    {
         return None;
     }
     for byte in content {
@@ -417,7 +420,8 @@ impl<'a> Speller<'a> {
                 }
             })),
             End::Revert(_) => None,
-            End::Either(question, ends) => {
+            End::Either(either) => {
+                let (question, ends) = &**either;
                 let yes = self.ending(&ends[0], has_signature, returns)?;
                 let no = self.ending(&ends[1], has_signature, returns)?;
                 if yes == no {
@@ -852,7 +856,7 @@ mod tests {
         let [p, q] = [2, 3].map(|number| speller.argument(number, "bool").unwrap());
         let equal = speller.sources.binary(0x14, &n, &m);
         let data = |word: &Bytes| End::Return(word.iter().rev().copied().collect());
-        let either = |flag: &Bytes, yes: End, no: End| End::Either(*flag, Box::new([yes, no]));
+        let either = |flag: &Bytes, yes: End, no: End| End::Either(Box::new((*flag, [yes, no])));
         let (yes, no) = (data(&number(1)), data(&number(0)));
         let p_or_q = either(&p, yes.clone(), data(&q));
         let p_and_q = either(&p, data(&q), no.clone());

@@ -442,8 +442,8 @@ pub(super) enum End {
     /// Data from the lowest address on.
     Return(Vec<Byte>),
     Revert(Vec<Byte>),
-    /// The end if a word that is zero or one is one, and the end if it is zero.
-    Either(Bytes, Box<[End; 2]>),
+    /// A word that is zero or one, the end if it is one, and the end if it is zero.
+    Either(Box<(Bytes, [End; 2])>),
 }
 
 /// What a call has done so far.
@@ -693,7 +693,7 @@ impl Program<'_> {
                     let yes = self.go_on(yes, call, sources, budget, forks)?;
                     let no = no.assume(question, false, sources);
                     let no = self.go_on(no, call, sources, budget, forks)?;
-                    return Some(End::Either(question, Box::new([yes, no])));
+                    return Some(End::Either(Box::new((question, [yes, no]))));
                 }
                 0x58 => literal(Word::new(insn.pc as u128)),
                 // What these give is not known, but they have no effect.
@@ -938,7 +938,7 @@ mod tests {
 
     fn count(end: &End) -> usize {
         match end {
-            End::Either(_, ends) => count(&ends[0]) + count(&ends[1]),
+            End::Either(either) => either.1.iter().map(count).sum(),
             _ => 1,
         }
     }
@@ -973,10 +973,10 @@ mod tests {
                 1,
                 &mut 1000,
             );
-            let Some(End::Either(_, ends)) = end else {
+            let Some(End::Either(either)) = end else {
                 panic!("{end:?}");
             };
-            ends.map(|end| match end {
+            either.1.map(|end| match end {
                 End::Return(data) => data[31],
                 _ => panic!("{end:?}"),
             })
