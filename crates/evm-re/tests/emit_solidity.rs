@@ -45,6 +45,8 @@ fn base_analysis() -> ContractAnalysis {
             revert_selectors: Vec::new(),
             erc7201_slots: Vec::new(),
         },
+        // The version and the engine stamp.
+        ..evm_re::analyze_bytecode(&[]).0
     }
 }
 
