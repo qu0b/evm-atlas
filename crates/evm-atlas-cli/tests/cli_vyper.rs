@@ -132,7 +132,7 @@ fn promote_recompiles_vyper() {
         serde_json::from_slice::<PromotionSummary>(&out.stdout).unwrap()
     };
 
-    let summary = promote("--solc", Path::new("solc"));
+    let summary = promote("--solc", &fake_vyper().with_file_name("fake-solc.py"));
     assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (0, 1));
     assert!(summary.rejected_details[0].reason.contains("no --vyper"));
 
