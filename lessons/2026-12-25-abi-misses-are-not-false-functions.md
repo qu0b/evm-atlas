@@ -5,7 +5,9 @@
   them as an error of the engine.
 - Scope: engine `main` with the open engine pull requests. All functions outside the ABI of 3,845 verified contracts
   (1,903 of the dev split, 1,942 blind), and all functions of 4,740 active contracts without an ABI.
-- Yield: PLACEHOLDER
+- Yield: no false function in the verified contracts. All 110 outside the ABI on dev and all 67 on the blind split exist, and
+  the 3 declared ones that were missed (1 and 2) are not in the code. Without an ABI, 17 of 25,119 blind functions stay
+  unconfirmed, and 20 of about 91,000 on dev, in 3 contracts. `main` has unconfirmed ones on verified contracts, mostly `0x00000000`.
 - Causes on dev: solc's ABI of a library omits functions that change state or take storage pointers, and proxies compare
   `upgradeToAndCall` or `masterCopy` by hand. One declared function cannot be found by anybody: `claim()` did the same as the
   fallback, so solc dropped the comparison, and the selector is not in the code.

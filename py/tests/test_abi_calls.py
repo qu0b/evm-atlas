@@ -306,6 +306,25 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     assert senders <= {_STRANGER, OWNER} and _STRANGER in senders
 
 
+def test_a_library_is_not_sent_ether():
+    class Silent:
+        def call_batch(self, requests):
+            raise RpcError("debug_traceCall", "no")
+
+    abi = [
+        {"type": "function", "name": "f", "inputs": [], "outputs": [], "stateMutability": "view"}
+    ]
+    library = b"\x73" + bytes(20) + b"\x30\x14\x00"
+    values = []
+    for code in (library, b"\x60\x80" + library):
+        ((calls,),) = [
+            made.values()
+            for made in behavior_truth.calls_from_abi(Silent(), {"0x1": (A, abi, code)}, 9).values()
+        ]
+        values.append([call.value for call in calls])
+    assert values[1] == [*values[0], 1] and set(values[0]) == {0}
+
+
 def test_few_contracts_are_spread_over_all_compilers():
     strata = {f"{at:02}": "common" for at in range(8)} | {"08": "rare", "09": "rare"}
     assert behavior_truth.choose_evenly(strata, 4) == ["00", "08", "01", "09"]

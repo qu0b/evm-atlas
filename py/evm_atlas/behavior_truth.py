@@ -30,6 +30,7 @@ from .compile_rate import Compiled, compile_skeleton, emit
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
+from .slot_trace import is_library
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
 
 _WORKERS = 12
@@ -353,7 +354,12 @@ def calls_from_abi(
                 calls = make_calls(selector, inputs, words, codehash)
             except ValueError:  # ABIs of libraries have types like `Set.Data storage`
                 continue
-            made[selector] = [Execution(block, address, sender, *call) for call in calls]
+            # Functions of a library accept ether, but none can be declared `payable`.
+            made[selector] = [
+                Execution(block, address, sender, value, data)
+                for value, data in calls
+                if not (value and is_library(code))
+            ]
         return made
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
