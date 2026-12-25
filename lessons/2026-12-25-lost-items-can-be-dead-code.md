@@ -2,13 +2,15 @@
 
 - Tried: auditing engine changes by the declared items that a change loses on the dev catalog, and
   reporting each one as a regression.
-- Scope: the 16 items that two engine changes lost on 607 verified contracts and whose code was read.
-- Yield: 0 regressions. All 16 are declared, but the deployed code cannot use them:
+- Scope: the 27 items that three engine changes lost on 607 verified contracts.
+- Yield: 0 regressions. All 27 are declared, but the deployed code cannot use them:
   - 10 errors of a diamond proxy. Only its constructor uses the library that declares them, yet solc
     0.8.17 also puts that library into the runtime code, where nothing jumps to it.
-  - 2 string slots of OpenZeppelin's EIP-712 base. They are read only if an immutable holds a
+  - 12 string slots of OpenZeppelin's EIP-712 base, in 6 contracts. They are read only if an immutable holds a
     sentinel, and in this deployment it holds the short name itself.
   - 4 `view` functions of a Vyper contract that has no instruction reading any state.
+  - 1 counter of ERC721A. solc left the test `type(uint256).max != type(uint256).max` in front of the
+    only instruction that reads it.
 - Retry of: no
 - Killed by: ABIs, layouts, and mutability describe the source. A more precise engine loses recall on
   them. `attainable` does not show it, because the constants do occur in the code.
