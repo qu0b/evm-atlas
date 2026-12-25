@@ -157,33 +157,44 @@ fn infer_function_mutability(
         || !entry.from_table
             && (cfa.callvalue_guarded_blocks.contains(&entry_pc)
                 || dispatcher::rejects_value(traits.code, insns, cfg, entry_pc));
-    let (reachable, has_unresolved_dynamic_jumps) =
-        CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, traits.max_states);
-    let mut modifies_state = false;
-    let mut reads_state = false;
+    let access = |blocks: &BTreeSet<usize>, builtin_calls: &BTreeSet<usize>| {
+        let (mut writes, mut reads) = (false, false);
+        for blk in blocks.iter().filter_map(|pc| cfg.blocks.get(pc)) {
+            let block = &insns[blk.insn_start..blk.insn_end];
+            let (block_writes, block_reads) = dispatcher::state_access(block, builtin_calls);
+            writes |= block_writes;
+            reads |= block_reads || reads_immutable(block, traits.code.len(), traits.vyper);
+        }
+        (writes, reads)
+    };
 
-    let unentered = unentered_blocks(insns, cfg, &reachable, has_unresolved_dynamic_jumps);
-    for pc in reachable.iter().chain(&unentered) {
-        let Some(blk) = cfg.blocks.get(pc) else {
-            continue;
-        };
-        let block = &insns[blk.insn_start..blk.insn_end];
-        let (writes, reads) = dispatcher::state_access(block);
-        modifies_state |= writes;
-        reads_state |= reads || reads_immutable(block, traits.code.len(), traits.vyper);
+    let (writes, reads, reachable_blocks, has_unresolved_jumps);
+    if let Some(body) = dispatcher::follow_all_paths(insns, cfg, entry_pc) {
+        (writes, reads) = access(&body.blocks, &body.builtin_calls);
+        reachable_blocks = body.blocks.len();
+        has_unresolved_jumps = false;
+    } else {
+        let (reachable, unresolved) =
+            CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, traits.max_states);
+        let mut blocks = unentered_blocks(insns, cfg, &reachable);
+        blocks.extend(&reachable);
+        let accesses = access(&blocks, &BTreeSet::new());
+        // Unexplored code may write, so `view` would be a claim without evidence.
+        let gave_up = reachable.len() >= traits.max_states
+            || stopped_early(cfg, &reachable)
+            || entry.in_source && unresolved;
+        writes = accesses.0 || gave_up;
+        reads = accesses.1 || unresolved;
+        reachable_blocks = reachable.len();
+        has_unresolved_jumps = unresolved;
     }
 
     // A library cannot declare `payable`, so solc emits no call-value check for it.
     let mutability = if !has_nonpayable_guard && !traits.library {
         Mutability::Payable
-    } else if modifies_state
-        || reachable.len() >= traits.max_states
-        || stopped_early(cfg, &reachable)
-        || entry.in_source && has_unresolved_dynamic_jumps
-    {
-        // Unexplored code may write, so `view` would be a claim without evidence.
+    } else if writes {
         Mutability::Nonpayable
-    } else if reads_state || has_unresolved_dynamic_jumps {
+    } else if reads {
         Mutability::View
     } else {
         Mutability::Pure
@@ -192,22 +203,22 @@ fn infer_function_mutability(
     (
         mutability,
         has_nonpayable_guard,
-        reachable.len(),
-        has_unresolved_dynamic_jumps,
+        reachable_blocks,
+        has_unresolved_jumps,
     )
 }
 
-/// Blocks that exploration did not enter although the function may run them: the side of a branch
-/// that was dropped when the states ran out, and everything behind a jump with an unknown target.
+/// Blocks that exploration did not enter although the function may run them: the side of a branch or
+/// the target of a jump that was dropped when the states ran out, and everything behind a jump with
+/// an unknown target.
 ///
-/// Such a jump can only land where some code pointed it. Compilers write a return address in the
+/// A computed jump can only land where some code pointed it. Compilers write a return address in the
 /// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
 /// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
 fn unentered_blocks(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     reachable: &BTreeSet<usize>,
-    has_unresolved_jump: bool,
 ) -> BTreeSet<usize> {
     let address_width = if insns.last().is_some_and(|i| i.pc > 0xff) {
         2
@@ -218,11 +229,8 @@ fn unentered_blocks(
     let mut work: Vec<usize> = reachable.iter().copied().collect();
     while let Some(blk) = work.pop().and_then(|pc| cfg.blocks.get(&pc)) {
         let mut next: Vec<usize> = blk.edges.iter().map(|e| e.target_pc).collect();
-        if has_unresolved_jump {
-            let block = &insns[blk.insn_start..blk.insn_end];
-            let written = written_addresses(block, address_width);
-            next.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
-        }
+        let written = written_addresses(&insns[blk.insn_start..blk.insn_end], address_width);
+        next.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
         next.retain(|pc| !reachable.contains(pc) && unentered.insert(*pc));
         work.extend(next);
     }
@@ -276,13 +284,11 @@ fn stopped_early(cfg: &ControlFlowGraph, reachable: &BTreeSet<usize>) -> bool {
 /// - Vyper appends immutables to the runtime, behind any metadata, and reads them with `CODECOPY`.
 ///   Its function bodies copy nothing else from code, while solc also keeps long constants there.
 fn reads_immutable(block: &[Instruction], code_len: usize, vyper: bool) -> bool {
-    let patched =
-        |i: &Instruction| i.opcode.byte == 0x7f && i.immediate.len() == 32 && i.immediate[0] == 0;
     let past_the_code = |src: &Instruction| {
         let offset = src.imm_as_u64().and_then(|n| usize::try_from(n).ok());
         src.opcode.is_push() && offset.is_some_and(|n| n >= code_len)
     };
-    block.iter().any(patched)
+    block.iter().any(dispatcher::is_patched_immutable)
         || vyper && block.iter().any(|i| i.opcode.byte == 0x39)
         || block.windows(3).any(|w| {
             // PUSH source; PUSH or DUP destination; CODECOPY

@@ -20,7 +20,7 @@
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -56,6 +56,8 @@ const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
+/// Instructions evaluated per function to follow all of its paths.
+const MAX_BODY_INSTRUCTIONS: usize = 20_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -971,28 +973,160 @@ pub(super) fn rejects_value(
 /// Whether `block` writes, and whether it reads, chain state.
 ///
 /// Calls to the precompiles behind `ecrecover`, `sha256`, `ripemd160`, and the memory copies of old
-/// compilers do neither, and both languages allow them in `pure` functions.
-pub(super) fn state_access(block: &[Instruction]) -> (bool, bool) {
+/// compilers do neither, and both languages allow them in `pure` functions. `builtin_calls` holds
+/// those that the block alone does not show to be one.
+pub(super) fn state_access(block: &[Instruction], builtin_calls: &BTreeSet<usize>) -> (bool, bool) {
     let mut machine = Machine::anywhere();
     let (mut writes, mut reads) = (false, false);
     for (i, insn) in block.iter().enumerate() {
-        let word = |n| machine.peek(n).and_then(Value::as_word);
-        let calls_builtin = matches!(insn.opcode.byte, 0xf1 | 0xfa)
-            && word(1).is_some_and(|to| to != Word::ZERO && to <= Word::new(4))
-            && (insn.opcode.byte == 0xfa || word(2) == Some(Word::ZERO));
         // `GAS` right before a call is its gas argument, so the call decides.
         let is_gas_argument = insn.opcode.byte == 0x5a
             && block
                 .get(i + 1)
                 .is_some_and(|next| matches!(next.opcode.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa));
-        let stateless = calls_builtin || is_gas_argument;
+        let stateless =
+            is_gas_argument || builtin_calls.contains(&insn.pc) || calls_builtin(&machine, insn);
         writes |= insn.opcode.is_state_modifying && !stateless;
         reads |= insn.opcode.is_state_reading && !stateless;
-        if matches!(execute(&[], &mut machine, insn), Step::Fork(..)) {
-            machine.push(Value::Unknown);
-        }
+        execute_in_body(&mut machine, insn);
     }
     (writes, reads)
+}
+
+/// Whether `insn`, about to run on `machine`, calls a builtin precompile without sending value.
+fn calls_builtin(machine: &Machine, insn: &Instruction) -> bool {
+    let word = |n| machine.peek(n).and_then(Value::as_word);
+    matches!(insn.opcode.byte, 0xf1 | 0xfa)
+        && word(1).is_some_and(|to| to != Word::ZERO && to <= Word::new(4))
+        && (insn.opcode.byte == 0xfa || word(2) == Some(Word::ZERO))
+}
+
+/// Whether solc left room here for an immutable, which deployment fills in. Literals are pushed at
+/// their minimal width, so a `PUSH32` with a leading zero byte is one.
+pub(super) fn is_patched_immutable(insn: &Instruction) -> bool {
+    insn.opcode.byte == 0x7f && insn.immediate.len() == 32 && insn.immediate[0] == 0
+}
+
+/// Execute one instruction of a function. Only the operand stack is followed: whatever is read from
+/// memory is unknown. So is what deployment fills in, because results must not depend on the
+/// constructor arguments of this copy.
+fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
+    let uses_memory = matches!(
+        insn.opcode.byte,
+        0x37 | 0x39 | 0x3c | 0x3e | 0x51..=0x53 | 0x5e
+    );
+    if uses_memory || is_patched_immutable(insn) {
+        for _ in 0..insn.opcode.inputs {
+            machine.pop();
+        }
+        for _ in 0..insn.opcode.outputs {
+            machine.push(Value::Unknown);
+        }
+        return Step::Next;
+    }
+    let step = execute(&[], machine, insn);
+    if matches!(step, Step::Fork(..)) {
+        machine.push(Value::Unknown);
+    }
+    step
+}
+
+/// Everything a function can run.
+#[derive(Debug, Default)]
+pub(super) struct Body {
+    pub blocks: BTreeSet<usize>,
+    /// Calls that go to a builtin precompile on every path.
+    ///
+    /// Legacy solc pushes the address of `sha256` first and copies the arguments afterwards, in a
+    /// loop or a helper function, so the block of the call does not contain it.
+    pub builtin_calls: BTreeSet<usize>,
+}
+
+/// A block, and the return addresses on the stack when it is entered: `(depth, address)`.
+type CallSite = (usize, Vec<(usize, usize)>);
+
+/// Follow every path through the function at `entry_pc`. `None` if a jump target is not known, or if
+/// there are too many states, so a result leaves nothing out.
+///
+/// Immutables count as unknown, so that branches which this deployment never takes are included.
+/// States that will return to the same places are merged, and an entry on which they differ becomes
+/// unknown, so a loop ends after a few rounds.
+pub(super) fn follow_all_paths(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry_pc: usize,
+) -> Option<Body> {
+    let mut body = Body::default();
+    let mut other_calls = BTreeSet::new();
+    let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
+    let mut work = vec![(entry_pc, Machine::anywhere())];
+    let mut budget = MAX_BODY_INSTRUCTIONS;
+    while let Some((pc, mut machine)) = work.pop() {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            continue; // Running off the end of the code is an implicit `STOP`.
+        };
+        let addresses = (machine.stack.iter().rev().enumerate())
+            .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
+            .filter(|(_, address)| cfg.valid_jumpdests.contains(address))
+            .collect();
+        match states.entry((pc, addresses)) {
+            hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
+            hash_map::Entry::Occupied(mut entry) => {
+                merge_stacks(&mut machine.stack, entry.get());
+                if *entry.get() == machine.stack {
+                    continue;
+                }
+                entry.insert(machine.stack.clone());
+            }
+        }
+        body.blocks.insert(pc);
+        let insns = &insns[block.insn_start..block.insn_end];
+        budget = budget.checked_sub(insns.len() + machine.stack.len())?;
+        let mut next = vec![block.end_pc];
+        for insn in insns {
+            if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
+                // A later round knows no more than this one, so one that cannot tell is enough.
+                if calls_builtin(&machine, insn) {
+                    body.builtin_calls.insert(insn.pc);
+                } else {
+                    other_calls.insert(insn.pc);
+                }
+            }
+            let (target, condition) = match execute_in_body(&mut machine, insn) {
+                Step::Accept if !insn.opcode.is_terminator => continue,
+                Step::Next | Step::Fork(..) => continue,
+                Step::Accept | Step::Abort => {
+                    next.clear();
+                    break;
+                }
+                Step::Jump(target) => (target, Value::constant(Word::ONE)),
+                Step::Branch(target, condition) => (target, condition),
+            };
+            let taken = condition.as_word().map(|word| word != Word::ZERO);
+            if taken == Some(true) {
+                next.clear();
+            }
+            if taken != Some(false) {
+                // A known target that is no `JUMPDEST` halts.
+                let target = target.as_word()?.as_usize();
+                next.extend(target.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+            }
+        }
+        work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+    }
+    body.builtin_calls.retain(|pc| !other_calls.contains(pc));
+    Some(body)
+}
+
+/// Keep what both stacks hold, counted from the top.
+fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
+    let len = stack.len().min(other.len());
+    stack.drain(..stack.len() - len);
+    for (value, other) in stack.iter_mut().zip(&other[other.len() - len..]) {
+        if value != other {
+            *value = Value::Unknown;
+        }
+    }
 }
 
 /// The `LOG1`..`LOG4` instructions of a block whose topic0 is the same for every entry state.
@@ -1005,9 +1139,7 @@ pub(super) fn logged_topics(block: &[Instruction]) -> Vec<(&Instruction, [u8; 32
             let topic = machine.peek(2).and_then(Value::as_word);
             found.extend(topic.map(|word| (insn, word.to_be_bytes())));
         }
-        if matches!(execute(&[], &mut machine, insn), Step::Fork(..)) {
-            machine.push(Value::Unknown);
-        }
+        execute_in_body(&mut machine, insn);
     }
     found
 }
