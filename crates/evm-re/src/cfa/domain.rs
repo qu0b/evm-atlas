@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 pub(super) const MAX_CALL_STRING: usize = 8;
+const MAX_KEY_LITERALS: usize = 2;
 pub(super) const MAX_MEM_RETS: usize = 4;
 /// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
 /// this, and every selector may explore thousands of states on hostile bytecode.
@@ -128,6 +129,8 @@ pub(super) struct CfaContextKey {
     pub(super) call_string: Vec<usize>,
     /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
     pub(super) mem_rets: Vec<(u64, usize)>,
+    /// Distinguished literals on the operand stack (top-most first).
+    literals: Vec<Word>,
 }
 
 /// Memory offsets in ascending order, copy-on-write so cloning a state on a CFG edge is O(1).
@@ -143,6 +146,10 @@ impl<T: Copy> SlotMap<T> {
     pub(super) fn get(&self, slot: u64) -> Option<T> {
         let idx = self.0.binary_search_by_key(&slot, |e| e.0).ok()?;
         Some(self.0[idx].1)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, T)> {
+        self.0.iter().copied()
     }
 
     fn insert(&mut self, slot: u64, value: T) {
@@ -306,13 +313,24 @@ fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal]) -> bool {
 pub(super) struct Frontier<'a> {
     precise_visits: usize,
     valid_jumpdests: &'a BTreeSet<usize>,
+    /// States that hold different ones of these words are never joined.
+    literals: BTreeSet<Word>,
     precise: VecDeque<(usize, AbsState)>,
     widened: BTreeSet<CfaContextKey>,
     seen: HashMap<CfaContextKey, Seen>,
 }
 
-/// Per block PC, the constant stack words at entry, bottom to top (`None` is not a constant).
-pub(crate) type EntryConstants = BTreeMap<usize, Vec<Option<Word>>>;
+/// What holds whenever a block is entered.
+#[derive(Debug, Default)]
+pub(crate) struct EntryState {
+    /// Constant stack words, bottom to top (`None` is not a constant).
+    pub(crate) stack: Vec<Option<Word>>,
+    /// Constant 32-byte memory words by offset.
+    pub(crate) memory: BTreeMap<u64, Word>,
+}
+
+/// `EntryState` by block PC.
+pub(crate) type EntryConstants = BTreeMap<usize, EntryState>;
 
 struct Seen {
     visits: usize,
@@ -323,10 +341,15 @@ struct Seen {
 }
 
 impl<'a> Frontier<'a> {
-    pub(super) fn new(precise_visits: usize, valid_jumpdests: &'a BTreeSet<usize>) -> Self {
+    pub(super) fn new(
+        precise_visits: usize,
+        valid_jumpdests: &'a BTreeSet<usize>,
+        literals: BTreeSet<Word>,
+    ) -> Self {
         Self {
             precise_visits,
             valid_jumpdests,
+            literals,
             precise: VecDeque::new(),
             widened: BTreeSet::new(),
             seen: HashMap::new(),
@@ -334,7 +357,7 @@ impl<'a> Frontier<'a> {
     }
 
     pub(super) fn push(&mut self, block_pc: usize, state: AbsState) {
-        let key = build_context_key(block_pc, &state, self.valid_jumpdests);
+        let key = build_context_key(block_pc, &state, self.valid_jumpdests, &self.literals);
         if let Some(seen) = self.seen.get_mut(&key) {
             seen.explored &= !seen.joined.join_from(&state);
             if seen.explored {
@@ -368,20 +391,28 @@ impl<'a> Frontier<'a> {
 
     /// Constants every state that reached a block agrees on, over all of its contexts.
     pub(super) fn entry_constants(self) -> EntryConstants {
-        let mut stacks: BTreeMap<usize, Vec<AbsVal>> = BTreeMap::new();
+        let mut states: BTreeMap<usize, AbsState> = BTreeMap::new();
         for (key, seen) in self.seen {
-            match stacks.entry(key.block_pc) {
+            match states.entry(key.block_pc) {
                 Entry::Vacant(slot) => {
-                    slot.insert(seen.joined.stack);
+                    slot.insert(seen.joined);
                 }
                 Entry::Occupied(mut slot) => {
-                    join_stack(slot.get_mut(), &seen.joined.stack);
+                    slot.get_mut().join_from(&seen.joined);
                 }
             }
         }
-        let constants = |stack: Vec<AbsVal>| stack.iter().map(AbsVal::as_word32).collect();
-        let blocks = stacks.into_iter();
-        blocks.map(|(pc, stack)| (pc, constants(stack))).collect()
+        let constants = |state: AbsState| EntryState {
+            stack: state.stack.iter().map(AbsVal::as_word32).collect(),
+            memory: {
+                let words = state.const_mem.iter();
+                words
+                    .filter_map(|(at, v)| Some((at, v.as_word32()?)))
+                    .collect()
+            },
+        };
+        let blocks = states.into_iter();
+        blocks.map(|(pc, state)| (pc, constants(state))).collect()
     }
 }
 
@@ -420,18 +451,18 @@ fn build_context_key(
     block_pc: usize,
     state: &AbsState,
     valid_jumpdests: &BTreeSet<usize>,
+    literals: &BTreeSet<Word>,
 ) -> CfaContextKey {
     let mut call_string = Vec::with_capacity(MAX_CALL_STRING);
     // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
     // constants that are overwhelmingly memory offsets rather than return continuations).
     for val in state.stack.iter().rev() {
         if let Some(pc) = mem_return_pc(val, valid_jumpdests) {
-            // Collapse recursive cycles cleanly
-            if !call_string.contains(&pc) {
-                call_string.push(pc);
-                if call_string.len() >= MAX_CALL_STRING {
-                    break;
-                }
+            // Repeats count: nested calls of one helper must not share a context. The length limit
+            // bounds recursion.
+            call_string.push(pc);
+            if call_string.len() >= MAX_CALL_STRING {
+                break;
             }
         }
     }
@@ -439,11 +470,15 @@ fn build_context_key(
     let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);
     mem_rets.extend(state.mem_returns.0.iter().take(MAX_MEM_RETS));
 
+    let words = state.stack.iter().rev().filter_map(AbsVal::as_word32);
+    let literals = words.filter(|w| w[0] != 0 && literals.contains(w));
+
     CfaContextKey {
         block_pc,
         callvalue_guarded: state.callvalue_guarded,
         call_string,
         mem_rets,
+        literals: literals.take(MAX_KEY_LITERALS).collect(),
     }
 }
 

@@ -11,10 +11,40 @@ pub(super) struct Facts {
     pub(super) storage: BTreeSet<StorageAccess>,
 }
 
+/// The parts of a contract that instructions refer to by address.
+pub(super) struct Program<'a> {
+    jumpdests: &'a BTreeSet<usize>,
+    code: Vec<u8>,
+}
+
+impl<'a> Program<'a> {
+    pub(super) fn new(insns: &[Instruction], jumpdests: &'a BTreeSet<usize>) -> Self {
+        let bytes = insns.iter().flat_map(|insn| {
+            let opcode = std::iter::once(insn.opcode.byte);
+            opcode.chain(insn.immediate.iter().copied())
+        });
+        let mut code: Vec<u8> = bytes.collect();
+        // The disassembler pads a truncated last `PUSH` with zeros that are not in the code.
+        let last_operand = insns.last().map_or(&[][..], |insn| &insn.immediate);
+        let padding = last_operand.iter().rev().take_while(|&&b| b == 0).count();
+        code.truncate(code.len() - padding);
+        Self { jumpdests, code }
+    }
+
+    /// The word a `CODECOPY` of one word loads. solc stores long constants it needs repeatedly behind
+    /// the code, and Vyper its immutables, so the value may be specific to this deployment. Bytes past
+    /// the analyzed code are unknown, because metadata was cut off there.
+    fn data_word(&self, at: AbsVal, len: AbsVal) -> Option<AbsVal> {
+        let at = at.as_usize().filter(|_| len.as_u64() == Some(32))?;
+        let word = self.code.get(at..at.checked_add(32)?)?;
+        word.try_into().ok().map(AbsVal::DeployConst)
+    }
+}
+
 pub(super) fn step_insn(
     state: &mut AbsState,
     insn: &Instruction,
-    valid_jumpdests: &BTreeSet<usize>,
+    program: &Program<'_>,
     jump_target_val: &mut Option<AbsVal>,
     jump_cond_val: &mut Option<AbsVal>,
     facts: Option<&mut Facts>,
@@ -72,7 +102,7 @@ pub(super) fn step_insn(
                 _ => AbsVal::Top,
             });
         }
-        0x01..=0x04 | 0x06 | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
+        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
             let a = state.stack.pop().unwrap_or(AbsVal::Top);
             let c = state.stack.pop().unwrap_or(AbsVal::Top);
             state.stack.push(match (&a, &c) {
@@ -99,7 +129,7 @@ pub(super) fn step_insn(
         0x52 => {
             let off = state.stack.pop().unwrap_or(AbsVal::Top);
             let val = state.stack.pop().unwrap_or(AbsVal::Top);
-            state.store_word(off, val, valid_jumpdests);
+            state.store_word(off, val, program.jumpdests);
         }
         0x53 => {
             let off = state.stack.pop().unwrap_or(AbsVal::Top);
@@ -169,7 +199,11 @@ pub(super) fn step_insn(
                     let idx = state.stack.len().checked_sub(i + 1);
                     idx.map_or(AbsVal::Top, |idx| state.stack[idx])
                 };
-                state.clobber_memory(arg(offset), arg(len));
+                let (offset, len) = (arg(offset), arg(len));
+                match program.data_word(arg(1), len).filter(|_| b == 0x39) {
+                    Some(word) => state.store_word(offset, word, program.jumpdests),
+                    None => state.clobber_memory(offset, len),
+                }
             }
             for _ in 0..insn.opcode.inputs {
                 state.stack.pop();

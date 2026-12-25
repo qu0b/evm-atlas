@@ -44,6 +44,18 @@ fn mul(a: Halves, b: Halves) -> Halves {
     (hi, a.1.wrapping_mul(b.1))
 }
 
+fn pow(mut base: Halves, mut exponent: Halves) -> Halves {
+    let mut out = (0, 1);
+    while exponent != (0, 0) {
+        if exponent.1 & 1 == 1 {
+            out = mul(out, base);
+        }
+        base = mul(base, base);
+        exponent = shr(1, exponent);
+    }
+    out
+}
+
 fn shl(n: u32, v: Halves) -> Halves {
     match n {
         0 => v,
@@ -102,6 +114,7 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
         // Wider division never feeds control flow in compiler output; leave it unmodeled.
         0x04 if a.0 == 0 && b.0 == 0 => (0, a.1 / b.1),
         0x06 if a.0 == 0 && b.0 == 0 => (0, a.1 % b.1),
+        0x0a => pow(a, b),
         0x10 => flag(a < b),
         0x11 => flag(a > b),
         0x12 => flag(signed(a) < signed(b)),
@@ -246,8 +259,27 @@ mod tests {
     }
 
     #[test]
+    fn exponentiation_matches_repeated_multiplication() {
+        for base in samples() {
+            let mut expected = w(1);
+            for n in 0..40 {
+                assert_eq!(bin(0x0a, base, w(n)), expected);
+                expected = reference_mul(&expected, &base);
+            }
+        }
+        // `2 ** n` is how solc before 0.5 writes masks and selectors.
+        for n in 0..256 {
+            assert_eq!(bin(0x0a, w(2), w(n as u128)), bit(n));
+        }
+        assert_eq!(bin(0x0a, w(2), w(256)), ZERO);
+        // (-1) ** n, with exponents that need all 256 bits.
+        assert_eq!(bin(0x0a, MAX, MAX), MAX);
+        assert_eq!(bin(0x0a, MAX, bit(255)), w(1));
+    }
+
+    #[test]
     fn unmodeled_opcodes_do_not_fold() {
-        for op in [0x05, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x1a, 0x20, 0x54] {
+        for op in [0x05, 0x07, 0x08, 0x09, 0x0b, 0x1a, 0x20, 0x54] {
             assert_eq!(fold_binary(op, &w(3), &w(2)), None, "{op:#x}");
         }
         assert_eq!(fold_unary(0x35, &w(3)), None);

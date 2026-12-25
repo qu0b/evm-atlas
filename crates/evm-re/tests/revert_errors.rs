@@ -194,6 +194,71 @@ fn selector_may_be_right_aligned_or_shifted_by_any_amount() {
     assert_eq!(errors(&code), ["0x08c379a0"]);
 }
 
+#[test]
+fn a_word_may_hold_the_selectors_of_a_call_and_of_an_error() {
+    // if (!calldatasize()) mstore(8, 0x11223344aabbccdd); revert(at, 4)
+    let program = |at: u8| {
+        let packed = [0x67, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+        let store = concat(&[&packed, &[0x60, 8, MSTORE]]);
+        let tail = 4 + store.len() as u8;
+        let start = [CALLDATASIZE, 0x60, tail, JUMPI];
+        concat(&[&start, &store, &[JUMPDEST, 0x60, 4, 0x60, at, REVERT]])
+    };
+    assert_eq!(errors(&program(0x24)), [SEL]);
+    // The call's selector, and ranges that hold neither of the two.
+    for at in [0x1c, 0x20, 0x22, 0x23, 0x25, 0x28, 0x48] {
+        assert!(errors(&program(at)).is_empty(), "offset {at:#x}");
+    }
+}
+
+#[test]
+fn a_pointer_that_was_moved_to_memory_is_known_in_later_blocks() {
+    // mstore(0x140, 0); then, in another block, build the error at mload(0x140), store an argument
+    // at 4, and revert(0, 0x24). `between` runs in the first block.
+    let program = |between: &[u8]| {
+        let mut code = concat(&[&[0x5f, 0x61, 1, 0x40, MSTORE], between]);
+        let next = code.len() + 5;
+        code.extend([CALLDATASIZE, 0x60, next as u8, JUMPI, 0, JUMPDEST]);
+        code.extend(left_aligned());
+        code.extend([0x61, 1, 0x40, MLOAD, MSTORE]);
+        code.extend([CALLDATASIZE, 0x60, 4, MSTORE, 0x60, 0x24, 0x5f, REVERT]);
+        code
+    };
+    assert_eq!(errors(&program(&[])), [SEL]);
+    let store = |value: u8, at: &[u8]| concat(&[&[0x60, value], at, &[MSTORE]]);
+    // An adjacent write keeps the pointer.
+    assert_eq!(errors(&program(&store(4, &[0x61, 1, 0x60]))), [SEL]);
+    // Another value, an overlapping write, and one to an unknown address do not.
+    let unknown = [0x5f, CALLDATALOAD];
+    for at in [&[0x61, 1, 0x40][..], &[0x61, 1, 0x21], &unknown] {
+        assert!(errors(&program(&store(4, at))).is_empty(), "{at:x?}");
+    }
+}
+
+#[test]
+fn forgetting_old_writes_also_forgets_the_memory_before_them() {
+    // The first block stores the selector. The second one clears it, or not, and then writes
+    // elsewhere until the oldest accesses are forgotten.
+    let program = |writes: u8, clear: bool| {
+        let mut code = left_aligned();
+        code.extend([0x5f, MSTORE, CALLDATASIZE, 0x60, 0, JUMPI, 0]);
+        code[37] = code.len() as u8;
+        code.push(JUMPDEST);
+        if clear {
+            code.extend([0x5f, 0x5f, MSTORE]);
+        }
+        for _ in 0..writes {
+            code.extend([0x5f, 0x61, 1, 0x40, MSTORE]);
+        }
+        code.extend([0x60, 4, 0x5f, REVERT]);
+        code
+    };
+    for writes in [0, 40, 60] {
+        assert!(errors(&program(writes, true)).is_empty(), "{writes}");
+    }
+    assert_eq!(errors(&program(0, false)), [SEL]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Memory that no longer holds the selector
 // ---------------------------------------------------------------------------------------------

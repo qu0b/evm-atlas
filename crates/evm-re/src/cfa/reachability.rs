@@ -1,5 +1,7 @@
-use super::domain::{AbsState, AbsVal, CfaResult, EntryConstants, Frontier, StorageAccess};
-use super::step::{Facts, step_insn};
+use super::domain::{
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, StorageAccess, is_likely_bitmask,
+};
+use super::step::{Facts, Program, step_insn};
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -13,45 +15,68 @@ impl CfaResult {
     /// Because return-PC continuations are tracked strictly along `entry_pc`'s own stack and
     /// static memory frame, shared ABI/math helpers return ONLY to `entry_pc`'s caller sites
     /// (zero cross-function bleeding into other selectors' `SSTORE` bodies!).
+    ///
+    /// The flag tells that an explored jump has an unknown target. When `max_states` cuts the
+    /// exploration short, the remaining blocks are added without regard to contexts, but never more
+    /// than `max_states` blocks in total.
     pub fn reachable_from_context_sensitive(
         insns: &[Instruction],
         cfg: &ControlFlowGraph,
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
-        let (blocks, unresolved, _) = explore_function(insns, cfg, entry_pc, max_states, None);
-        (blocks, unresolved)
+        let program = Program::new(insns, &cfg.valid_jumpdests);
+        let explored = explore_function(insns, cfg, &program, entry_pc, max_states, None);
+        let mut blocks = explored.blocks;
+        if !explored.waiting.is_empty() {
+            close_over_written_targets(insns, cfg, &mut blocks, explored.waiting, max_states);
+        }
+        (blocks, explored.unresolved_jump)
     }
 }
 
-/// Returns the blocks reached from `entry_pc`, whether a jump stayed unresolved, and the number of
-/// states explored.
+#[derive(Default)]
+struct FunctionExploration {
+    /// Blocks that were stepped through.
+    blocks: BTreeSet<usize>,
+    /// Blocks that were still to be explored when the budget ended.
+    waiting: Vec<usize>,
+    /// Some path ended at a jump whose target is unknown.
+    unresolved_jump: bool,
+    states: usize,
+}
+
 fn explore_function(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
+    program: &Program<'_>,
     entry_pc: usize,
     max_states: usize,
     mut facts: Option<&mut Facts>,
-) -> (BTreeSet<usize>, bool, usize) {
-    let mut blocks = BTreeSet::new();
-    let mut has_unresolved_dyn = false;
+) -> FunctionExploration {
+    let mut out = FunctionExploration::default();
     if !cfg.blocks.contains_key(&entry_pc) {
-        return (blocks, false, 0);
+        return out;
     }
 
-    let mut frontier = Frontier::new(PRECISE_VISITS_PER_FUNCTION_KEY, &cfg.valid_jumpdests);
+    let mut frontier = Frontier::new(
+        PRECISE_VISITS_PER_FUNCTION_KEY,
+        &cfg.valid_jumpdests,
+        BTreeSet::new(),
+    );
     frontier.push(entry_pc, AbsState::new());
-    let mut steps = 0usize;
 
     while let Some((block_pc, mut state)) = frontier.pop() {
-        if steps >= max_states {
+        if out.states >= max_states {
+            let waiting = std::iter::from_fn(|| frontier.pop()).map(|(pc, _)| pc);
+            out.waiting = std::iter::once(block_pc).chain(waiting).collect();
             break;
         }
         let Some(blk) = cfg.blocks.get(&block_pc) else {
             continue;
         };
-        steps += 1;
-        blocks.insert(block_pc);
+        out.states += 1;
+        out.blocks.insert(block_pc);
 
         let b_insns = &insns[blk.insn_start..blk.insn_end];
         let mut jump_target_val: Option<AbsVal> = None;
@@ -61,7 +86,7 @@ fn explore_function(
             step_insn(
                 &mut state,
                 insn,
-                &cfg.valid_jumpdests,
+                program,
                 &mut jump_target_val,
                 &mut jump_cond_val,
                 facts.as_deref_mut(),
@@ -80,7 +105,7 @@ fn explore_function(
                 {
                     frontier.push(target_pc, state);
                 } else if blk.has_dynamic_jump {
-                    has_unresolved_dyn = true;
+                    out.unresolved_jump = true;
                 } else {
                     for e in &blk.edges {
                         frontier.push(e.target_pc, state.clone());
@@ -105,7 +130,7 @@ fn explore_function(
                     .map(|e| e.target_pc);
                 let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
                 if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false) {
-                    has_unresolved_dyn = true;
+                    out.unresolved_jump = true;
                 }
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
@@ -126,7 +151,52 @@ fn explore_function(
             }
         }
     }
-    (blocks, has_unresolved_dyn, steps)
+    out
+}
+
+/// Add the `waiting` blocks and every block that they or the `reached` ones can lead to, until there
+/// are `max_blocks`. Takes time linear in the code size.
+///
+/// A return address is written by the caller, so a helper can only come back to an address that
+/// occurs in reached code. Compilers write them in three ways: as a literal, which has the width that
+/// the largest code address needs (narrower ones are data); in the low 32 bits of a solc function
+/// pointer, next to the one for creation code; and as `n + PC` in Vyper before 0.3.
+fn close_over_written_targets(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reached: &mut BTreeSet<usize>,
+    waiting: Vec<usize>,
+    max_blocks: usize,
+) {
+    let code_len = insns.last().map_or(0, |insn| insn.pc);
+    let address_width = if code_len > 0xff { 2 } else { 1 };
+    let low_bits = |insn: &Instruction| {
+        let low = *insn.imm_as_word32()?.last_chunk()?;
+        usize::try_from(u32::from_be_bytes(low)).ok()
+    };
+    let mut work: Vec<usize> = reached.iter().copied().collect();
+    let mut found = waiting;
+    loop {
+        for pc in found.drain(..) {
+            if reached.len() < max_blocks && reached.insert(pc) {
+                work.push(pc);
+            }
+        }
+        let Some(blk) = work.pop().and_then(|pc| cfg.blocks.get(&pc)) else {
+            return;
+        };
+        let body = &insns[blk.insn_start..blk.insn_end];
+        let literals = body.iter().filter(|i| i.immediate.len() >= address_width);
+        let relative = body.windows(3).filter_map(|w| match w {
+            [n, pc, add] if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
+                low_bits(n)?.checked_add(pc.pc)
+            }
+            _ => None,
+        });
+        let written = literals.filter_map(low_bits).chain(relative);
+        found.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+        found.extend(blk.edges.iter().map(|e| e.target_pc));
+    }
 }
 
 /// Run bounded Return-Continuation CFA (`RC-CFA`) over the bytecode CFG.
@@ -156,14 +226,15 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
+        let program = Program::new(insns, &cfg.valid_jumpdests);
         let mut budget = MAX_STATES_TOTAL;
         for &pc in cfg.blocks.keys() {
             if !explored.contains(&pc) {
                 // Without budget left, every block is still read on its own.
                 let states = budget.max(1);
-                let (blocks, _, steps) = explore_function(insns, cfg, pc, states, Some(&mut facts));
-                explored.extend(blocks);
-                budget = budget.saturating_sub(steps);
+                let found = explore_function(insns, cfg, &program, pc, states, Some(&mut facts));
+                explored.extend(found.blocks);
+                budget = budget.saturating_sub(found.states);
             }
         }
     }
@@ -192,7 +263,16 @@ fn explore<'a>(
     extra_roots: &[usize],
 ) -> Exploration<'a> {
     let mut result = CfaResult::default();
-    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests);
+    let program = Program::new(insns, &cfg.valid_jumpdests);
+    // solc merges the `LOG` of several events into one block, which they enter with different topics.
+    // There are only as many contexts as literals in the code, so loops cannot add any.
+    let topics = insns
+        .iter()
+        .filter(|insn| insn.opcode.byte == 0x7f)
+        .filter_map(Instruction::imm_as_word32)
+        .filter(|word| !is_likely_bitmask(word))
+        .collect();
+    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests, topics);
     let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
     let mut unresolved_jump = false;
@@ -238,7 +318,7 @@ fn explore<'a>(
                 step_insn(
                     &mut state,
                     insn,
-                    &cfg.valid_jumpdests,
+                    &program,
                     &mut jump_target_val,
                     &mut jump_cond_val,
                     Some(&mut facts),
