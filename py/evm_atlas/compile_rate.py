@@ -21,6 +21,8 @@ from .skeleton_abi import (
 from .split import blind_strata, is_blind
 
 _SOLC_TIMEOUT_SECONDS = 180
+# The emitter says so in the header of a skeleton that the legacy code generator cannot compile.
+_NEEDS_VIA_IR = "// Compile with `solc --via-ir`"
 _PRAGMA_MISMATCH = "ParserError 5333"
 
 
@@ -32,13 +34,25 @@ class Compiled:
     storage_layout: Any = None
 
 
+def needs_via_ir(source: str) -> bool:
+    """Whether the header, which ends at the contract, asks for the via-IR pipeline."""
+    header = source.partition("\ncontract ")[0]
+    return any(line.startswith(_NEEDS_VIA_IR) for line in header.splitlines())
+
+
 def compile_skeleton(solc: str, source: str) -> Compiled:
-    """Compile through code generation, which "stack too deep" errors need to show up."""
+    """Compile through code generation, which "stack too deep" errors need to show up.
+
+    A skeleton gets no other setting than the one it asks for.
+    """
     outputs = ["abi", "storageLayout", "evm.bytecode.object"]
+    settings: dict[str, Any] = {"outputSelection": {"*": {"*": outputs}}}
+    if needs_via_ir(source):
+        settings["viaIR"] = True
     request = {
         "language": "Solidity",
         "sources": {"emitted.sol": {"content": source}},
-        "settings": {"outputSelection": {"*": {"*": outputs}}},
+        "settings": settings,
     }
     try:
         result = subprocess.run(
@@ -101,8 +115,10 @@ def measure_compile_rate(
     # `sigs.redb` is exclusively locked and contention silently loses names, so emit serially.
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         pending = []
+        via_ir = 0
         for row in rows:
             source = _emit(cli_bin, db_path, row[0], no_sigs)
+            via_ir += source is not None and needs_via_ir(source)
             pending.append(None if source is None else pool.submit(compile_skeleton, solc, source))
         skeletons = [Compiled("EmitFailed") if job is None else job.result() for job in pending]
     outcomes = [skeleton.error for skeleton in skeletons]
@@ -136,6 +152,7 @@ def measure_compile_rate(
         "contracts": len(rows),
         "compiled": compiled,
         "rate": round(compiled / len(rows), 4) if rows else 0.0,
+        "need_via_ir": via_ir,
         "errors": dict(errors.most_common()),
         "interface": summarize_interface(sum(interfaces.values(), Counter())),
         "consistency": summarize_consistency(consistency),

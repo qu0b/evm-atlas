@@ -26,6 +26,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
   both commands use whatever analyses are stored, which in a shared catalog may come from another
   build.
+- `compile-rate` compiles with default settings, except that a skeleton whose header asks for `--via-ir`
+  gets it. `need_via_ir` counts these.
 - Pass `compile-rate` an explicit solc. A `solc-select` shim can resolve to another version inside
   a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
 - Custom errors are scored like events. Errors the ABI does not list are not always wrong: they can

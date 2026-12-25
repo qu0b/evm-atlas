@@ -334,6 +334,26 @@ def test_compile_rate_dev_and_blind(tmp_path):
     assert "failures" not in blind and "secretFn" not in json.dumps(blind)
 
 
+def test_only_a_skeleton_that_asks_for_via_ir_gets_it(tmp_path):
+    solc = write_exe(
+        tmp_path / "solc",
+        """import json, sys
+via_ir = json.load(sys.stdin)["settings"].get("viaIR", False)
+errors = [] if via_ir else [{"severity": "error", "message": "Stack too deep."}]
+contracts = {"emitted.sol": {"C": {"abi": []}}} if via_ir else {}
+print(json.dumps({"errors": errors, "contracts": contracts}))""",
+    )
+    asks = "// Compile with `solc --via-ir`: a signature is too wide.\n"
+    contract = "\ncontract C {{ {} }}\n"
+    for source, error in (
+        (asks + contract.format(""), None),
+        (contract.format(""), "StackTooDeep"),
+        # Only the header counts, not what the contract contains.
+        (contract.format("\n" + asks), "StackTooDeep"),
+    ):
+        assert compile_rate.compile_skeleton(str(solc), source).error == error
+
+
 def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
     solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "5333"))
     engine = write_exe(tmp_path / "engine", FAKE_EMIT)
