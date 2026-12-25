@@ -7,8 +7,8 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
-    validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
+    run_standard_json, validate_source_path,
 };
 use super::{ImmutableRange, SubmissionBundle};
 use anyhow::{Context, Result, bail};
@@ -171,37 +171,52 @@ pub fn compile_submission_with_vyper(
     vyper: &Path,
     is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
+    compile_within(COMPILER_LIMITS, submission, vyper, is_target)
+}
+
+/// `limits.time` is for the submission, not for each of the attempts.
+fn compile_within(
+    limits: Limits,
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    is_target: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
+    let started = Instant::now();
     let input = ascii_json(&build_vyper_standard_json(submission)?);
     let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
     let compile = |attempt: usize| {
-        let output =
-            run_standard_json("vyper", &vyper, input.clone(), COMPILER_LIMITS, |command| {
-                // The caller's environment would move the compiler's objects in memory, so it is
-                // not passed on. Each name added here puts one more small object before them. A
-                // name of more than 15 bytes is stored elsewhere and has no effect.
-                command.env_clear();
-                for key in ["PATH", "TMPDIR"] {
-                    if let Some(value) = std::env::var_os(key) {
-                        command.env(key, value);
-                    }
+        let limits = Limits {
+            time: limits.time.saturating_sub(started.elapsed()),
+            ..limits
+        };
+        let output = run_standard_json("vyper", &vyper, input.clone(), limits, |command| {
+            // The caller's environment would move the compiler's objects in memory, so it is
+            // not passed on. Each name added here puts one more small object before them. A
+            // name of more than 15 bytes is stored elsewhere and has no effect.
+            command.env_clear();
+            for key in ["PATH", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
                 }
-                command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
-            })?;
+            }
+            command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
+        })?;
         read_vyper_output(submission, &output)
     };
-    let started = Instant::now();
     let first = compile(0)?;
     if !UNORDERED_RELEASES.contains(&release(&first.compiler_version)) || is_target(&first) {
         return Ok(first);
     }
     for attempt in 1..ORDER_ATTEMPTS {
-        // The limit is for the submission, not for each of the attempts.
-        if started.elapsed() > COMPILER_LIMITS.time {
+        if started.elapsed() >= limits.time {
             break;
         }
-        let other = compile(attempt)?;
-        if is_target(&other) {
-            return Ok(other);
+        match compile(attempt) {
+            Ok(other) if is_target(&other) => return Ok(other),
+            Ok(_) => {}
+            // Stopped because the time is used up. The first result still counts.
+            Err(_) if started.elapsed() >= limits.time => break,
+            Err(err) => return Err(err),
         }
     }
     Ok(first)
