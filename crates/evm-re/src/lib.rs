@@ -185,8 +185,8 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         jumpdests[pc] = true;
     }
 
-    // Blocks that something leads to.
-    let mut entered = jumpdests.clone();
+    // Blocks that something other than a computed jump leads to.
+    let mut entered = none.clone();
     let blocks = cfg.blocks.values();
     for pc in blocks.flat_map(|b| successors(insns, b)).chain([0]) {
         if let Some(entered) = entered.get_mut(pc) {
@@ -195,6 +195,10 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
     }
     // Data starts where nothing can run. Creation code that is taken for running code here has addresses
     // relative to its own start. They would point into the code before it, so those do not count.
+    //
+    // The first byte of the data can be that of a `JUMPDEST`: by chance, or because solc did not remove an
+    // unused one from a contract to deploy. A computed jump could land there, so the address must have no
+    // other use than as the source of a copy.
     let is_gap = |pc: usize| entered.get(pc) == Some(&false) && cfg.blocks.contains_key(&pc);
     let data_starts = |mentioned: &[bool]| -> BTreeSet<usize> {
         (cfg.blocks.values())
@@ -205,8 +209,13 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
                 let mut gaps = mentioned_addresses(block, Instruction::imm_as_u64)
                     .filter(move |&(_, pc)| pc > start && is_gap(pc))
                     .peekable();
-                let may_name_data = gaps.peek().map(|_| may_name_data(block));
-                gaps.filter(move |&(at, _)| may_name_data.as_ref().is_some_and(|may| may[at]))
+                let uses = gaps.peek().map(|_| data_uses(block));
+                let jumpdests = &jumpdests;
+                gaps.filter(move |&(at, pc)| match uses.as_ref().map(|uses| uses[at]) {
+                    Some(DataUse::OnlyCopied) => !jumpdests[pc] || !mentioned[pc],
+                    Some(DataUse::Possible) => !jumpdests[pc],
+                    Some(DataUse::None) | None => false,
+                })
             })
             .map(|(_, pc)| pc)
             .collect()
@@ -340,30 +349,62 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
     copies
 }
 
-/// For each instruction of `block`, whether its result may be the address of data: a `CODECOPY` reads
-/// from there or from a sum with it, or it is still on the stack at the end, so that a later block can.
-/// If execution halts at the end, there is no later block.
+/// Whether a value can be the address of data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DataUse {
+    None,
+    /// A `CODECOPY` reads from there or from a sum with it, or it is still on the stack at the end of the
+    /// block, so that a later one can. If execution halts at the end, there is no later block.
+    Possible,
+    /// A `CODECOPY` in the block reads from there, and nothing else uses the value.
+    OnlyCopied,
+}
+
+/// For each instruction of `block`, whether its result can be the address of data.
 ///
 /// Dead code can lie anywhere, also at an address that equals a distance to shift by or a length.
-fn may_name_data(block: &[Instruction]) -> Vec<bool> {
-    let mut may = vec![false; block.len()];
+fn data_uses(block: &[Instruction]) -> Vec<DataUse> {
+    let mut copied = vec![false; block.len()];
+    let mut used_otherwise = copied.clone();
     let mut sums = Vec::new();
     let left = trace_operands(block, |at, operands| {
+        let mut others = operands;
         match (block[at].opcode.byte, operands) {
-            (0x39, &[_, Some(offset), _]) => may[offset] = true,
+            (0x39, &[length, offset, to]) => {
+                offset.into_iter().for_each(|at| copied[at] = true);
+                [length, to]
+                    .into_iter()
+                    .flatten()
+                    .for_each(|at| used_otherwise[at] = true);
+                others = &[];
+            }
             (0x01 | 0x03, &[a, b]) => sums.push((at, [a, b])),
+            (0x50, _) => others = &[], // `POP`
             _ => {}
         }
+        others
+            .iter()
+            .flatten()
+            .for_each(|&at| used_otherwise[at] = true);
     });
+    let mut may = copied;
     if !block.last().is_some_and(|last| last.opcode.is_halting()) {
-        left.into_iter().flatten().for_each(|at| may[at] = true);
+        for at in left.into_iter().flatten() {
+            (may[at], used_otherwise[at]) = (true, true);
+        }
     }
     for (sum, terms) in sums.into_iter().rev() {
         if may[sum] {
             terms.into_iter().flatten().for_each(|at| may[at] = true);
         }
     }
-    may
+    (may.into_iter().zip(used_otherwise))
+        .map(|uses| match uses {
+            (false, _) => DataUse::None,
+            (true, true) => DataUse::Possible,
+            (true, false) => DataUse::OnlyCopied,
+        })
+        .collect()
 }
 
 /// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
@@ -397,8 +438,8 @@ fn trace_operands(
 
 /// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as
 /// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
-/// from one of the `starts` to a later one or to the end of the code. If several numbers fit a start, the
-/// largest covers the others.
+/// from one of the `starts` to where other data starts or to the end of the code. If several numbers fit a
+/// start, the largest covers the others.
 fn stated_ranges(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -412,6 +453,9 @@ fn stated_ranges(
     let code_ends = last.pc + 1..=last.pc + last.byte_len();
     let mut ranges = BTreeSet::new();
     let mut is_stated = vec![false; code_ends.end() + 1];
+    // Read as code, data can end in a `PUSH` that reaches into the data behind it. Then no block starts
+    // there. This also tells such an address from that of a `JUMPDEST` to return to.
+    let mut ends: BTreeSet<usize> = starts.iter().copied().chain(code_ends.clone()).collect();
     for block in cfg.blocks.values().filter(|b| mentioned[b.start_pc]) {
         let block = block_insns(insns, block);
         let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
@@ -419,6 +463,15 @@ fn stated_ranges(
             if let Some(stated) = is_stated.get_mut(number) {
                 *stated = true;
             }
+        }
+        if (block.last().zip(starts.first())).is_some_and(|(last, &start)| last.pc < start) {
+            let uses = data_uses(block);
+            ends.extend(
+                mentioned_addresses(block, Instruction::imm_as_u64)
+                    .filter(|&(at, pc)| uses[at] != DataUse::None && pc <= *code_ends.end())
+                    .filter(|(_, pc)| !cfg.blocks.contains_key(pc))
+                    .map(|(_, pc)| pc),
+            );
         }
         for [length, start, _] in code_copies(block) {
             if let (Some(length), Some(start)) = (value(length), value(start))
@@ -428,13 +481,11 @@ fn stated_ranges(
             }
         }
     }
-    let starts: Vec<usize> = starts.iter().copied().collect();
-    for (at, &start) in starts.iter().enumerate() {
-        let mut ends = starts[at + 1..].iter().copied().chain(code_ends.clone());
-        ranges.extend(
-            ends.rfind(|end| is_stated[end - start])
-                .map(|end| (start, end)),
-        );
+    let ends: Vec<usize> = ends.into_iter().collect();
+    for &start in starts {
+        let later = &ends[ends.partition_point(|&end| end <= start)..];
+        let end = later.iter().rfind(|&&end| is_stated[end - start]);
+        ranges.extend(end.map(|&end| (start, end)));
     }
     ranges
 }

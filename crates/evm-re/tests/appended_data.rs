@@ -187,6 +187,54 @@ fn a_number_is_no_jump_target_in_data_that_is_copied() {
     assert!(tail_is_reported(&copy(20, 0), &COMPUTED_JUMP));
 }
 
+/// A constant can begin with the byte 0x5b, and so does a contract if solc keeps an unused `JUMPDEST`.
+#[test]
+fn data_may_begin_with_a_jumpdest() {
+    // PUSH1 data; `uses`; a jump to an address from the calldata; JUMPDEST; CALLER; SELFDESTRUCT
+    let reported = |offset: usize, uses: &[u8]| {
+        let data = 2 + uses.len() + COMPUTED_JUMP.len();
+        let head = [&[0x60, (data + offset) as u8], uses].concat();
+        let code = [&head[..], &COMPUTED_JUMP, &[0x5b, 0x33, 0xff]].concat();
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+    };
+    // CALLDATASIZE; SWAP1; PUSH0; CODECOPY, also with a copy of the address that POP drops.
+    const COPY: [u8; 4] = [0x36, 0x90, 0x5f, 0x39];
+    let and = |before: &[u8], after: &[u8]| [before, &COPY, after].concat();
+    assert!(!reported(0, &COPY));
+    assert!(!reported(0, &and(&[0x80], &[0x50])));
+    // Something else is copied.
+    assert!(reported(1, &COPY));
+    // The address has another use: it stays on the stack, is stored, or is a term of a sum.
+    assert!(reported(0, &[]));
+    assert!(reported(0, &and(&[0x80], &[])));
+    assert!(reported(0, &and(&[0x80], &[0x5f, 0x55])));
+    assert!(reported(0, &and(&[0x80], &[0x36, 0x01, 0x50])));
+    // It is the length or the destination of the same copy: DUP1; PUSH0; CODECOPY, and DUP1; CALLDATASIZE;
+    // SWAP2; CODECOPY
+    assert!(reported(0, &[0x80, 0x5f, 0x39]));
+    assert!(reported(0, &[0x80, 0x36, 0x91, 0x39]));
+    // The code states it a second time.
+    let mut twice = and(&[], &[0x60, 0, 0x50]);
+    twice[5] = (2 + twice.len() + COMPUTED_JUMP.len()) as u8;
+    assert!(reported(0, &twice));
+    // Also if the copy states its length, 3: a jump may go to where the copied bytes start.
+    let mut sized = vec![0x60, 3, 0x90, 0x5f, 0x39, 0x60, 0, 0x50];
+    assert!(!reported(0, &sized));
+    sized[6] = (2 + sized.len() + COMPUTED_JUMP.len()) as u8;
+    assert!(reported(0, &sized));
+}
+
+/// One constant can be the source of a copy and the target of a jump.
+#[test]
+fn a_jumpdest_that_is_copied_and_jumped_to_is_kept() {
+    // PUSH1 8; PUSH1 3; DUP2; PUSH0; CODECOPY; JUMP
+    let code = [0x60, 8, 0x60, 3, 0x81, 0x5f, 0x39, 0x56, 0x5b, 0x33, 0xff];
+    assert_eq!(analyze_bytecode(&code).0.symbolic.selfdestruct_count, 1);
+    // The code before it runs on into it.
+    let code = [0x60, 3, 0x60, 8, 0x5f, 0x39, 0x5f, 0x50, 0x5b, 0x33, 0xff];
+    assert_eq!(analyze_bytecode(&code).0.symbolic.selfdestruct_count, 1);
+}
+
 /// The IR code generator of solc often states offset and length in other blocks than the `CODECOPY`.
 #[test]
 fn a_length_that_fits_the_data_is_no_jump_target() {
@@ -218,6 +266,46 @@ fn the_largest_length_that_fits_the_data_counts() {
     let reported = |code: &[u8]| analyze_bytecode(code).0.symbolic.selfdestruct_count == 1;
     assert!(!reported(&code(12)));
     assert!(reported(&code(14)));
+}
+
+/// Two contracts to deploy lie behind each other. The first one ends inside a `PUSH` if its bytes are
+/// read as code, so no block starts where the second one does.
+#[test]
+fn a_length_that_fits_data_up_to_the_middle_of_a_push_is_no_jump_target() {
+    // PUSH1 first; DUP1; PUSH1 length; POP; PUSH1 second; `uses`; PUSH1 18; POP. The JUMPDEST is at 18.
+    let reported = |length, second, uses: [u8; 2]| {
+        let head = [0x60, 16, 0x80, 0x60, length, 0x50, 0x60, second];
+        let rest = [uses[0], uses[1], 0x60, 18, 0x50, 0x5f, 0x35, 0x56];
+        let data = [0x60, 0x00, 0x5b, 0x33, 0xff, 0x61]; // The PUSH2 takes two bytes of the next data.
+        let code = [&head[..], &rest, &data, &[0x00; 20]].concat();
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+    };
+    const DUP_POP: [u8; 2] = [0x80, 0x50];
+    assert!(!reported(6, 22, DUP_POP));
+    // The length does not lead to where the second one starts.
+    assert!(reported(5, 22, DUP_POP));
+    assert!(reported(7, 22, DUP_POP));
+    assert!(reported(6, 23, DUP_POP));
+    // Nothing can copy from 22: ISZERO and POP use it up.
+    assert!(reported(6, 22, [0x15, 0x50]));
+}
+
+/// Return addresses stay on the stack like the addresses of data. A program has so many of them that some
+/// number is almost always the distance to one, so they do not end data.
+#[test]
+fn a_return_address_does_not_end_data() {
+    // PUSH1 12; PUSH1 return; PUSH1 distance; POP; PUSH1 13; a computed jump; 12: STOP;
+    // 13: JUMPDEST; CALLER; SELFDESTRUCT; then the code to return to
+    let reported = |back: u8, distance: u8, behind: &[u8]| {
+        let head = [0x60, 12, 0x60, back, 0x60, distance, 0x50, 0x60, 13];
+        let tail = [0x00, 0x5b, 0x33, 0xff];
+        let code = [&head[..], &COMPUTED_JUMP, &tail, behind].concat();
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+    };
+    assert!(reported(16, 4, &[0x5b, 0x00, 0x00, 0x00]));
+    assert!(reported(17, 5, &[0x00, 0x5b, 0x00, 0x00]));
+    // No block starts at 17, so it can only be an address of data.
+    assert!(!reported(17, 5, &[0x60, 0x5b, 0x00, 0x00]));
 }
 
 /// Data can hold code with addresses of its own. They say nothing about the code before the data.

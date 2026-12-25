@@ -16,6 +16,10 @@
     distance to shift by, and then the live code behind it was hidden: 8 of 10 functions of one Vyper
     contract. It showed only when new contracts were drawn. Now only a number that may get to the source
     of a `CODECOPY` counts.
+  - Taking every number that may name data for a possible end of data. Return addresses stay on the stack
+    too, and with hundreds of them some number always fits as a length, so live code was hidden. An end
+    is now an address where no block starts. Catalogs did not show this either: both rules gave the same
+    10,491 mainnet reports. Two programs of 11 and 18 bytes did, written after reading the rule.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
   - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about
