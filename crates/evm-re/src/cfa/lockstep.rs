@@ -79,7 +79,8 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
                 // Functions are also analyzed on their own, where nothing is known about the caller.
                 0 => state = AbsState::new(),
                 1 | 2 if !earlier.is_empty() => {
-                    state.join_from(&earlier[rng.below(earlier.len())]);
+                    let earlier = &earlier[rng.below(earlier.len())];
+                    state.join_from(earlier, rng.below(2) == 0);
                 }
                 _ => earlier.push(state.clone()),
             }

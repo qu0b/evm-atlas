@@ -63,11 +63,12 @@ fn explore_function(
     }
 
     let mut frontier = Frontier::new(
+        max_states,
         PRECISE_VISITS_PER_FUNCTION_KEY,
         &cfg.valid_jumpdests,
         BTreeSet::new(),
     );
-    frontier.push(entry_pc, AbsState::new());
+    frontier.push(entry_pc, entry_pc, AbsState::new());
 
     while let Some((block_pc, mut state)) = frontier.pop() {
         if out.states >= max_states {
@@ -99,12 +100,12 @@ fn explore_function(
                     .and_then(AbsVal::as_usize)
                     .filter(|pc| cfg.valid_jumpdests.contains(pc))
                 {
-                    frontier.push(target_pc, state);
+                    frontier.push(block_pc, target_pc, state);
                 } else if blk.has_dynamic_jump {
                     out.unresolved_jump = true;
                 } else {
                     for e in &blk.edges {
-                        frontier.push(e.target_pc, state.clone());
+                        frontier.push(block_pc, e.target_pc, state.clone());
                     }
                 }
             }
@@ -133,24 +134,24 @@ fn explore_function(
                     && let Some(tpc) = true_pc
                 {
                     let mut state = state.clone();
-                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                    if let Some(compared) = &exit.compared {
                         assume(&mut state, b_insns, compared, true);
                     }
-                    frontier.push(tpc, state);
+                    frontier.push(block_pc, tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
-                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                    if let Some(compared) = &exit.compared {
                         assume(&mut state, b_insns, compared, false);
                     }
-                    frontier.push(fpc, state);
+                    frontier.push(block_pc, fpc, state);
                 }
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
             _ => {
                 for e in &blk.edges {
-                    frontier.push(e.target_pc, state.clone());
+                    frontier.push(block_pc, e.target_pc, state.clone());
                 }
             }
         }
@@ -294,7 +295,12 @@ fn explore<'a>(
         .filter_map(Instruction::imm_as_word32)
         .filter(|word| !is_likely_bitmask(word))
         .collect();
-    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests, topics);
+    let mut frontier = Frontier::new(
+        MAX_STATES_TOTAL,
+        PRECISE_VISITS_PER_KEY,
+        &cfg.valid_jumpdests,
+        topics,
+    );
     let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
     let mut unresolved_jump = false;
@@ -304,7 +310,7 @@ fn explore<'a>(
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0, AbsState::new());
+    frontier.push(0, 0, AbsState::new());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -362,10 +368,10 @@ fn explore<'a>(
                                 .or_default()
                                 .insert(target_pc);
                         }
-                        frontier.push(target_pc, state);
+                        frontier.push(block_pc, target_pc, state);
                     } else {
                         for e in &blk.edges {
-                            frontier.push(e.target_pc, state.clone());
+                            frontier.push(block_pc, e.target_pc, state.clone());
                         }
                     }
                 }
@@ -423,16 +429,16 @@ fn explore<'a>(
                     }
 
                     if take_true && let Some(tpc) = true_pc {
-                        frontier.push(tpc, true_state);
+                        frontier.push(block_pc, tpc, true_state);
                     }
                     if take_false && let Some(fpc) = false_pc {
-                        frontier.push(fpc, false_state);
+                        frontier.push(block_pc, fpc, false_state);
                     }
                 }
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
                     for e in &blk.edges {
-                        frontier.push(e.target_pc, state.clone());
+                        frontier.push(block_pc, e.target_pc, state.clone());
                     }
                 }
             }
@@ -445,7 +451,7 @@ fn explore<'a>(
         let mut pushed_any = false;
         while let Some(root) = pending_extra.pop_front() {
             if !block_guard_status.contains_key(&root) && cfg.blocks.contains_key(&root) {
-                frontier.push(root, AbsState::new());
+                frontier.push(root, root, AbsState::new());
                 pushed_any = true;
                 break;
             }

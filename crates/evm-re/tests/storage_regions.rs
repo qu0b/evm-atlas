@@ -538,6 +538,25 @@ fn a_loop_variable_is_not_an_index() {
 }
 
 #[test]
+fn a_loop_variable_that_becomes_small_is_not_an_index() {
+    // for (p = <start>; ; p++) if (p < 27) { sstore(<address of p>, 0); stop(); }
+    let program = |start: &[u8], address: &[u8]| {
+        let head = start.len() as u8;
+        let mut code = concat(&[start, &[JUMPDEST, PUSH1, 27, DUP2, LT]]);
+        let body = code.len() as u8 + 9;
+        code.extend([PUSH1, body, JUMPI, PUSH1, 1, ADD, PUSH1, head, JUMP]);
+        code.extend([JUMPDEST, PUSH1, 0, DUP2]);
+        storage(&concat(&[&code, address, &[SSTORE, STOP]]))
+    };
+    assert_eq!(program(&[PUSH1, 26], &[]), ["0x1a w"]);
+    assert_eq!(program(&[PUSH1, 26], &BEHIND_7), ["0x21 w"]);
+    // The turns that are followed one by one do not pass the check. Later ones might, but where they
+    // started was not at slot 0.
+    assert!(program(&[PUSH1, 30], &[]).is_empty());
+    assert!(program(&[PUSH1, 30], &BEHIND_7).is_empty());
+}
+
+#[test]
 fn a_check_on_the_other_branch_proves_nothing() {
     // if (x < 5) stop(); sload(7 + x)
     let mut code = concat(&[&ARGUMENT, &BELOW_5]);
