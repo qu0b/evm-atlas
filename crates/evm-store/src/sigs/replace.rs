@@ -49,7 +49,7 @@ pub(super) fn replace<T>(
 
     let copy = Copy(sibling(&target, ".import.redb"));
     // Held until the end: a process that writes to the file directly must not lose its changes.
-    let _original = copy_database(path, &target, &copy.0, lock_wait)?;
+    let mut original = copy_database(path, &target, &copy.0, lock_wait)?;
     let result = guarded(path, || {
         let mut db = Database::builder()
             .create_with_file_format_v3(true)
@@ -65,8 +65,13 @@ pub(super) fn replace<T>(
         .write(true)
         .open(&copy.0)
         .and_then(|file| file.sync_all())
-        .and_then(|()| std::fs::rename(&copy.0, &target))
+        .with_context(|| format!("failed to write {}", copy.0.display()))?;
+    if original.is_none() {
+        original = Some(claim(path, &target)?);
+    }
+    std::fs::rename(&copy.0, &target)
         .with_context(|| format!("failed to replace signature db {}", path.display()))?;
+    drop(original);
     Ok(result)
 }
 
@@ -104,6 +109,32 @@ fn copy_database(
     std::fs::copy(target, copy)
         .with_context(|| format!("failed to copy {} to {}", path.display(), copy.display()))?;
     Ok(Some(original))
+}
+
+/// Create `target` as an empty file with a shared lock. There was nothing to lock when the import
+/// began, so this fails if another process has created a database there since.
+fn claim(path: &Path, target: &Path) -> Result<File> {
+    let taken = || {
+        format!(
+            "signature db {} was created by another process during the import; run it again",
+            path.display()
+        )
+    };
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .with_context(|| match target.symlink_metadata() {
+            Ok(_) => taken(),
+            Err(_) => format!("failed to create signature db {}", path.display()),
+        })?;
+    // Others can open the file before it is locked here, and even have written to it already.
+    read_only::wait_for_lock(path, Duration::ZERO, || file.try_lock_shared())
+        .with_context(taken)?;
+    if file.metadata()?.len() > 0 {
+        bail!(taken());
+    }
+    Ok(file)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -273,6 +304,51 @@ mod tests {
         })
         .unwrap();
         assert_eq!(name_in(&path), "b()");
+    }
+
+    #[test]
+    fn a_database_that_another_process_creates_meanwhile_is_kept() {
+        let dir = Dir::new();
+        let direct = |path: &Path| write_signatures(path, &[(KEY, &["direct()"])], &[]).unwrap();
+        for still_open in [false, true] {
+            let path = dir.0.join(format!("{still_open}.redb"));
+            let mut writer = None;
+            let result = replace(&path, Duration::ZERO, |db| {
+                direct(&path);
+                writer = still_open.then(|| Database::open(&path).unwrap());
+                insert(db, "imported()")
+            });
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("created by another process"), "{err}");
+            drop(writer);
+            assert_eq!(name_in(&path), "direct()");
+            // The next attempt starts from that database.
+            replace(&path, Duration::ZERO, |db| {
+                assert!(db.begin_read()?.open_table(super::super::FN_TABLE).is_ok());
+                insert(db, "imported()")
+            })
+            .unwrap();
+            assert_eq!(name_in(&path), "imported()");
+        }
+    }
+
+    /// What an import leaves behind if it is killed between claiming the path and renaming.
+    #[test]
+    fn an_empty_file_is_filled() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        File::create(&path).unwrap();
+        replace(&path, Duration::ZERO, |db| insert(db, "new()")).unwrap();
+        assert_eq!(name_in(&path), "new()");
+    }
+
+    #[test]
+    fn a_failed_change_does_not_create_a_database() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        let result: Result<()> = replace(&path, Duration::ZERO, |_| bail!("stopped"));
+        assert!(result.is_err());
+        assert_eq!(dir.files(), ["sigs.redb.import.lock"]);
     }
 
     #[cfg(unix)]

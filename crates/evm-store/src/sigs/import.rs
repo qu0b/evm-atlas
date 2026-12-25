@@ -46,7 +46,8 @@ pub struct ImportReport {
 ///
 /// The input is read completely before the database is opened. Processes that read the database are
 /// not disturbed: the import changes a copy, which then takes the place of the file. If another
-/// process is writing, this waits for it, up to `lock_wait` for each kind of writer.
+/// process is writing, this waits for it, up to `lock_wait` for each kind of writer. If another
+/// process creates the database during the import, this fails and leaves that database alone.
 pub fn import_signatures(
     path: &Path,
     input: impl BufRead,
