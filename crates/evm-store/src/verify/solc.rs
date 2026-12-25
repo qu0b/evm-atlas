@@ -12,6 +12,7 @@ use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
@@ -67,7 +68,28 @@ pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String,
     {
         bail!("compiler_settings key {key:?} is not supported (allowed: {ALLOWED_SETTINGS:?})");
     }
+    if let Some(Value::Object(libraries)) = settings.get_mut("libraries") {
+        nest_libraries(libraries);
+    }
     Ok(settings)
+}
+
+/// Turn `{"File.sol:Name": address}`, the form in metadata files, into `{"File.sol": {"Name":
+/// address}}`, which is the only one that solc reads. Early versions write the name alone. They also
+/// ignore the file that a library is given for, so it can be empty.
+fn nest_libraries(libraries: &mut Map<String, Value>) {
+    if !libraries.values().all(Value::is_string) {
+        return;
+    }
+    let mut files: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for (library, address) in std::mem::take(libraries) {
+        let (file, name) = library.rsplit_once(':').unwrap_or(("", &library));
+        files
+            .entry(file.to_string())
+            .or_default()
+            .insert(name.to_string(), address);
+    }
+    libraries.extend(files.into_iter().map(|(file, names)| (file, names.into())));
 }
 
 /// Build a deterministic Solidity Standard JSON Input payload for `solc --standard-json`.
@@ -247,20 +269,26 @@ pub(super) fn read_solc_output(
         .context("solc output missing `contracts` object")?;
     let candidates: Vec<(String, &Value, &str)> = contracts
         .iter()
-        .filter(|(file, _)| want_file.is_none_or(|want| want == *file))
         .flat_map(|(file, by_name)| {
             by_name
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(move |(name, artifact)| (file, name, artifact))
+                .map(move |(name, artifact)| (format!("{file}:{name}"), artifact))
         })
-        .filter(|(_, name, _)| want_name.is_none_or(|want| want == *name))
-        .filter_map(|(file, name, artifact)| {
+        .filter(|(contract, _)| {
+            // Early versions split this at the first colon, also if it belongs to the file:
+            // `https` and `//example.org/File.sol:Name`. A name has none.
+            contract.rsplit_once(':').is_some_and(|(file, name)| {
+                want_file.is_none_or(|want| want == file)
+                    && want_name.is_none_or(|want| want == name)
+            })
+        })
+        .filter_map(|(contract, artifact)| {
             let object = artifact["evm"]["deployedBytecode"]["object"]
                 .as_str()?
                 .trim();
-            (!object.is_empty()).then(|| (format!("{file}:{name}"), artifact, object))
+            (!object.is_empty()).then_some((contract, artifact, object))
         })
         .collect();
     let (artifact, object) = match candidates.as_slice() {

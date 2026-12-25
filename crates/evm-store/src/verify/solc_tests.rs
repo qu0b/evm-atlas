@@ -445,6 +445,34 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
 }
 
 #[test]
+fn libraries_can_have_the_form_of_a_metadata_file() {
+    let fixture = fixtures().last().unwrap();
+    let libraries = |given: Value| {
+        let mut b = bundle(&fixture, "Vault");
+        b.compiler_settings = json!({ "libraries": given }).as_object().cloned();
+        build_solc_standard_json(&b).unwrap()["settings"]["libraries"].clone()
+    };
+    // As 0.8.28 and 0.4.26 write them. A URL as the file name has colons of its own.
+    assert_eq!(
+        libraries(json!({"a.sol:L": "0x01", "a.sol:M": "0x02", "https://b.c/d.sol:L": "0x03"})),
+        json!({"a.sol": {"L": "0x01", "M": "0x02"}, "https://b.c/d.sol": {"L": "0x03"}})
+    );
+    assert_eq!(libraries(json!({"L": "0x01"})), json!({"": {"L": "0x01"}}));
+    // Anything else is for solc to judge.
+    for unchanged in [
+        json!({}),
+        json!({"a.sol": {"L": "0x01"}}),
+        json!({"a.sol": {"L": "0x01"}, "a.sol:M": "0x02"}),
+        json!({"a.sol:L": 1}),
+        json!(["a.sol:L"]),
+        json!("a.sol:L"),
+        json!(null),
+    ] {
+        assert_eq!(libraries(unchanged.clone()), unchanged);
+    }
+}
+
+#[test]
 fn source_paths_stay_in_the_bundle() {
     let fixture = fixtures().last().unwrap();
     let with = |path: &str| {
@@ -508,6 +536,34 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn a_contract_is_found_in_a_file_with_a_colon_in_its_name() {
+    let fixture = fixtures().last().unwrap();
+    let file = "https://example.org/Vault.sol";
+    let read = |outer: &str, prefix: &str, contract: &str| {
+        let mut submission = bundle(&fixture, contract);
+        let (_, source) = submission.sources.pop_first().unwrap();
+        submission.sources.insert(file.into(), source);
+        let by_name = fixture["output"]["contracts"]["src/Vault.sol"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, artifact)| (format!("{prefix}{name}"), artifact.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        read_solc_output(&submission, &json!({ "contracts": { outer: by_name } }))
+    };
+    let expected = compiled(&fixture, "Vault").runtime;
+    // As solc 0.4.23 and later write it, and as 0.4.18 does.
+    for (outer, prefix) in [(file, ""), ("https", "//example.org/Vault.sol:")] {
+        for contract in ["Vault", "https://example.org/Vault.sol:Vault"] {
+            assert_eq!(read(outer, prefix, contract).unwrap().runtime, expected);
+        }
+        for contract in ["Other", "https:Vault", "//example.org/Vault.sol:Vault"] {
+            assert!(read(outer, prefix, contract).is_err(), "{contract}");
+        }
+    }
 }
 
 #[test]
