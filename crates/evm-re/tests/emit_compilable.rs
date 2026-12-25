@@ -184,8 +184,14 @@ fn functions_win_name_clashes_and_overloads_survive() {
     assert_has(&out, "event Log(address);");
     // Errors may not, and lose to functions and events.
     assert_has(&out, "    error Fallback2(); // selector=0xcccccc00");
-    assert_has(&out, "// error UnknownError_cccccc01 (selector=0xcccccc01)");
-    assert_has(&out, "// error UnknownError_cccccc02 (selector=0xcccccc02)");
+    assert_has(
+        &out,
+        "// error Log() clashes with another name (selector=0xcccccc01)",
+    );
+    assert_has(
+        &out,
+        "// error Fallback2(uint256) clashes with another name (selector=0xcccccc02)",
+    );
 }
 
 #[test]
@@ -217,6 +223,68 @@ fn custom_errors_are_declared_and_raise_the_pragma() {
     assert_has(&out, "// built-in error Error(string)");
     assert_has(&out, "// built-in error Panic(uint256)");
     assert_eq!(out.matches("\n    error ").count(), 1);
+}
+
+/// solc allows one error per name, so the next one cannot be declared, but its signature is known.
+#[test]
+fn errors_that_lose_a_name_clash_keep_their_signature() {
+    let out = Skeleton::new()
+        .function("Paused()")
+        .event("Failed(uint256)")
+        .error("0xcccccc00", &["Denied(address)"])
+        .error("0xcccccc01", &["Denied(address,(uint256,bytes)[])"])
+        .error("0xcccccc02", &["Paused()"])
+        .error("0xcccccc03", &["Failed()"])
+        // Another candidate for the same selector is still preferred over a comment.
+        .error("0xcccccc04", &["Denied()", "Other()"])
+        .emit();
+    assert_has(&out, "\n    error Denied(address); // selector=0xcccccc00");
+    assert_has(&out, "\n    error Other(); // selector=0xcccccc04");
+    for comment in [
+        "// error Denied(address,(uint256,bytes)[]) clashes with another name (selector=0xcccccc01)",
+        "// error Paused() clashes with another name (selector=0xcccccc02)",
+        "// error Failed() clashes with another name (selector=0xcccccc03)",
+    ] {
+        assert_has(&out, &format!("\n    {comment}\n"));
+    }
+    assert_lacks(&out, "UnknownError_");
+    // Comments need no struct.
+    assert_lacks(&out, "struct ");
+}
+
+/// solc: "The selector 0xffffffff is reserved. Please rename the error to avoid the collision."
+#[test]
+fn errors_with_a_reserved_selector_are_not_declared() {
+    let (zero, ones) = ("buyAndFree22457070633(uint256)", "LOCK8605463013()");
+    let out = Skeleton::new()
+        .error("0x00000000", &[zero])
+        .error("0xffffffff", &[ones])
+        .emit();
+    assert_has(
+        &out,
+        &format!("// error {zero} has a reserved selector (selector=0x00000000)"),
+    );
+    assert_has(
+        &out,
+        &format!("// error {ones} has a reserved selector (selector=0xffffffff)"),
+    );
+    assert_lacks(&out, "\n    error ");
+    assert_has(&out, "pragma solidity ^0.8.0;");
+
+    // An undeclared error does not reserve its name, and neighbouring selectors are ordinary.
+    let out = Skeleton::new()
+        .error("0x00000000", &[zero])
+        .error("0x00000001", &["buyAndFree22457070633()"])
+        .error("0xfffffffe", &["Last()"])
+        .emit();
+    assert_has(&out, "\n    error buyAndFree22457070633();");
+    assert_has(&out, "\n    error Last();");
+
+    // Functions may have these selectors.
+    let mut skeleton = Skeleton::new().function(ones);
+    skeleton.analysis.dispatch.functions[0].selector = "0xffffffff".to_string();
+    skeleton.fn_names = BTreeMap::from([("0xffffffff".to_string(), vec![ones.to_string()])]);
+    assert_has(&skeleton.emit(), "function LOCK8605463013() external {");
 }
 
 #[test]

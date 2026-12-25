@@ -56,7 +56,7 @@ pub fn emit_solidity_skeleton(
         .filter_map(|f| f.sig.as_ref())
         .map(|sig| sig.params.as_slice())
         .collect();
-    let error_sigs = errors.iter().filter_map(|(_, sig)| sig.as_ref());
+    let error_sigs = errors.iter().filter_map(|(_, decl)| decl.declared());
     let other_params: Vec<&[AbiType]> = events
         .iter()
         .filter_map(|(_, decl)| match decl {

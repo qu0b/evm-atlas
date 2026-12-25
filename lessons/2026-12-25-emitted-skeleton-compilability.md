@@ -18,6 +18,13 @@
     assumed; that matches about 97.6% of verified events.
   - State variables were declared back to back, so every gap, hashed slot, or duplicate moved the
     ones after it. About a fifth of them ended up at the wrong slot.
+- Second follow-up: a public signature database is a better test set for an emitter than contracts.
+  Emitting all 916,713 known function signatures as functions, events, and errors takes a few minutes
+  to compile. It found a solc rule that no contract, unit test, or fuzzing run had hit: an `error`
+  cannot have the selector `0x00000000` or `0xffffffff`. It also showed that errors which lose a name
+  clash were printed without their known signature.
+  - Not done: `function` as a parameter type (14 signatures). solc accepts `function() external`, but
+    it takes two stack slots, which the decoding plan does not model.
 - Retry of: no
 - Killed by: -
 - Worth retrying: no
