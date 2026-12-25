@@ -15,11 +15,12 @@ Run from `py/`:
 
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
-uv run evm-atlas-py compile-rate --db "$CATALOG" --solc /path/to/solc-0.8.28
+uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28
 ```
 
-- `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it, `eval`
-  scores whatever analyses are stored, which in a shared catalog may come from another build.
+- `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
+  both commands use whatever analyses are stored, which in a shared catalog may come from another
+  build.
 - Pass `compile-rate` an explicit solc. A `solc-select` shim can resolve to another version inside
   a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
 - Custom errors are scored like events. Errors the ABI does not list are not always wrong: they can

@@ -17,6 +17,8 @@ import sqlite3
 import subprocess
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -418,11 +420,12 @@ def _summarize_groups(totals: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
     }
 
 
-def evaluate_fresh(db_path: Path, cli_bin: Path) -> dict[str, Any]:
-    """Score `db_path` as analyzed by `cli_bin`, without modifying the catalog.
+@contextmanager
+def fresh_catalog(db_path: Path, cli_bin: Path) -> Iterator[Path]:
+    """Yield a private copy of `db_path` re-analyzed by `cli_bin`; the catalog is not modified.
 
-    Stored analyses belong to whichever engine build ran last, so scoring a catalog shared by
-    several checkouts otherwise reports some other build. This re-analyzes a private copy.
+    Stored analyses belong to whichever engine build ran last, so measuring a catalog shared by
+    several checkouts otherwise reports some other build.
     """
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"catalog not found: {db_path}")
@@ -439,7 +442,7 @@ def evaluate_fresh(db_path: Path, cli_bin: Path) -> dict[str, Any]:
             check=True,
             stdout=subprocess.DEVNULL,
         )
-        return evaluate_store(copy)
+        yield copy
 
 
 def evaluate_store(db_path: Path) -> dict[str, Any]:
