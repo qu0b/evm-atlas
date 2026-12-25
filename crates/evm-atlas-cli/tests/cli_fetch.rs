@@ -1054,12 +1054,12 @@ fn fetch_finds_the_implementation_when_storage_or_beacon_give_none() {
     let beacon = pad_address("7acec");
     let implementation = pad_address("7aced");
     let state = |slot: &str| {
-        MockState::new()
-            .with_code(&proxy, &slot_bytecode(slot))
-            .with_traced_calls(
-                &proxy,
-                &[traced("DELEGATECALL", &proxy, &implementation, "DATA")],
-            )
+        // Reads the slot and forwards every call to the address in it.
+        let code = format!("0x365f5f375f5f365f7f{}545af43d5f5f3e3d5ff3", &slot[2..]);
+        MockState::new().with_code(&proxy, &code).with_traced_calls(
+            &proxy,
+            &[traced("DELEGATECALL", &proxy, &implementation, "DATA")],
+        )
     };
     let mock = MockRpc::start(
         state(EIP1967_IMPL_SLOT).with_method_error("eth_getStorageAt", "storage unavailable"),
