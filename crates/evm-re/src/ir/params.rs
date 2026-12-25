@@ -1194,7 +1194,7 @@ impl<'a> Runner<'a> {
                 if let Some(pc) = branch
                     && pending.len() < MAX_PENDING
                 {
-                    let size = machine.stack.len() + machine.memory.len();
+                    let size = machine.stack.len() + machine.memory.len() + machine.copied.len();
                     steps = steps.saturating_sub(size / ITEMS_PER_STEP);
                     let mut other = machine.clone();
                     other.pc = pc;

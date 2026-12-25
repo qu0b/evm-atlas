@@ -525,6 +525,8 @@ fn expensive_steps_are_bounded() {
         code
     };
     let wide = [&[JUMPDEST, PUSH0][..], &[DUP1; 1000]].concat();
+    let free_pointer = [PUSH1, 0x80, PUSH1, 0x40, MSTORE];
+    let elements = [&free_pointer[..], &[JUMPDEST], &copy_list(), &[PUSH1, LIST]].concat();
     let programs = [
         // States with a full stack that split at every branch.
         (
@@ -547,6 +549,11 @@ fn expensive_steps_are_bounded() {
                 &[JUMPDEST, PUSH1, 4],
                 &[PUSH1, 32, 0x01, DUP1, CALLDATALOAD, POP],
             ),
+        ),
+        // The same for elements in memory, whose stores are compared with each other too.
+        (
+            "elements",
+            fill(&elements, &[PUSH1, 32, ADD, DUP1, MLOAD, PUSH0, MSTORE]),
         ),
     ];
     let selectors: Vec<_> = (0..400).map(|i| format!("0x{i:08x}")).collect();
