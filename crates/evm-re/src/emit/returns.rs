@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Instructions evaluated per function and per contract. Entering a block costs extra for its state.
-/// None of 1,518 deployed and generated contracts needs more than 670,000 in total.
+/// None of 1,693 deployed and generated contracts needs more than 670,000 in total.
 const MAX_FUNCTION_WORK: usize = 40_000;
 const MAX_CONTRACT_WORK: usize = 1_200_000;
 /// Visits of one block with exact state before its states are merged, so that short loops over a
