@@ -1,0 +1,363 @@
+//! Recompiles a [`SubmissionBundle`] with `vyper --standard-json`.
+//!
+//! The rules are those of the solc runner. Vyper differs in three ways:
+//! - Immutables are not in the code. The constructor appends them to it, so the deployed contract
+//!   is longer than the compiled one, by a length that only the compiler can tell.
+//! - The code contains no digest of the source, so all of it has to match.
+//! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
+
+use super::compiler::{
+    COMPILER_TIMEOUT, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
+    validate_source_path,
+};
+use super::{ImmutableRange, SubmissionBundle};
+use anyhow::{Context, Result, bail};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+/// Standard JSON settings a bundle may set.
+const ALLOWED_SETTINGS: &[&str] = &[
+    "bytecodeMetadata",
+    "debug",
+    "enable_decimals",
+    "evmVersion",
+    "experimentalCodegen",
+    "optimize",
+    "search_paths",
+    "venomExperimental",
+];
+
+/// Versions that emit internal functions in the order of a Python set of objects, which depends on
+/// where the objects are in memory. 0.3.8 made the order fixed.
+const UNORDERED_RELEASES: &[&str] = &["0.3.4", "0.3.5", "0.3.6", "0.3.7"];
+
+/// How often to compile with an unordered release before giving up on finding the target's order.
+/// Each try moves the objects by one place, and the order of a small set repeats after 8.
+const ORDER_ATTEMPTS: usize = 16;
+
+/// Largest section of immutables to allocate. Deployed code is far smaller.
+const MAX_IMMUTABLES_LEN: u64 = 1 << 20;
+
+fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
+    if submission.optimizer_runs.is_some() || submission.via_ir {
+        bail!("optimizer_runs and via_ir do not apply to Vyper; use compiler_settings");
+    }
+    let Some(given) = &submission.compiler_settings else {
+        let mut settings = Map::new();
+        if let Some(evm_version) = &submission.evm_version {
+            settings.insert("evmVersion".into(), json!(evm_version));
+        }
+        return Ok(settings);
+    };
+    if submission.evm_version.is_some() {
+        bail!("compiler_settings replaces evm_version; set one or the other");
+    }
+    let mut settings = given.clone();
+    // Present in settings copied from a compiler input, without effect on code. Vyper has no
+    // libraries to link.
+    for key in ["outputSelection", "compilationTarget", "libraries"] {
+        settings.remove(key);
+    }
+    if let Some(key) = settings
+        .keys()
+        .find(|k| !ALLOWED_SETTINGS.contains(&k.as_str()))
+    {
+        bail!("compiler_settings key {key:?} is not supported (allowed: {ALLOWED_SETTINGS:?})");
+    }
+    Ok(settings)
+}
+
+/// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
+fn target_file(submission: &SubmissionBundle) -> Result<&str> {
+    let (want_file, want_name) = match submission.contract_name.as_deref() {
+        Some(name) => match name.rsplit_once(':') {
+            Some((file, name)) => (Some(file), Some(name)),
+            None => (None, Some(name)),
+        },
+        None => (None, None),
+    };
+    let files: Vec<&str> = submission
+        .sources
+        .keys()
+        .map(String::as_str)
+        .filter(|file| want_file.is_none_or(|want| want == *file))
+        .filter(|file| {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            name.strip_suffix(".vy")
+                .is_some_and(|name| want_name.is_none_or(|want| want == name))
+        })
+        .collect();
+    match files.as_slice() {
+        [file] => Ok(file),
+        [] => bail!(
+            "no .vy source for contract_name={:?} in submission bundle",
+            submission.contract_name
+        ),
+        many => bail!(
+            "several .vy sources ({}); specify `contract_name` in submission bundle",
+            many.join(", ")
+        ),
+    }
+}
+
+/// Build a deterministic Standard JSON Input payload for `vyper --standard-json`.
+pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value> {
+    let target = target_file(submission)?;
+    let mut sources = Map::new();
+    let mut interfaces = Map::new();
+    // Before 0.4 there are no modules: another file can only be an interface, and listing it as a
+    // source would compile it as a contract.
+    let mut version = release(&submission.compiler_version).split('.');
+    let has_modules = !matches!(
+        (version.next(), version.next()),
+        (Some("0"), Some("1" | "2" | "3"))
+    );
+    for (file, content) in &submission.sources {
+        validate_source_path(file)?;
+        let content = json!({ "content": content });
+        if has_modules || file == target {
+            sources.insert(file.clone(), content);
+        } else {
+            interfaces.insert(file.clone(), content);
+        }
+    }
+    let mut settings = vyper_settings(submission)?;
+    settings.insert(
+        "outputSelection".into(),
+        json!({ target: ["evm.deployedBytecode.object", "ir"] }),
+    );
+    let mut input = json!({
+        "language": "Vyper",
+        "sources": sources,
+        "settings": settings,
+    });
+    if !interfaces.is_empty() {
+        input["interfaces"] = interfaces.into();
+    }
+    Ok(input)
+}
+
+/// JSON without characters outside ASCII. Vyper decodes its input as the locale says, which need not
+/// be UTF-8.
+fn ascii_json(value: &Value) -> Vec<u8> {
+    let mut json = String::new();
+    for c in value.to_string().chars() {
+        if c.is_ascii() {
+            json.push(c);
+        } else {
+            // Only strings contain such characters.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                json.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    json.into_bytes()
+}
+
+/// Compile the submission with `vyper`, a compiler or a directory of compilers by version.
+///
+/// Where the compiler itself is not deterministic, compile until `is_target` accepts the result.
+/// Every result is what the compiler makes of these sources, so trying again cannot prove
+/// anything that is false. If none is accepted, return the first one.
+pub fn compile_submission_with_vyper(
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    is_target: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
+    let input = ascii_json(&build_vyper_standard_json(submission)?);
+    let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
+    let compile = |attempt: usize| {
+        let output = run_standard_json(
+            "vyper",
+            &vyper,
+            input.clone(),
+            COMPILER_TIMEOUT,
+            |command| {
+                // The caller's environment would move the compiler's objects in memory, so it is
+                // not passed on. Each name added here puts one more small object before them. A
+                // name of more than 15 bytes is stored elsewhere and has no effect.
+                command.env_clear();
+                for key in ["PATH", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
+                }
+                command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
+            },
+        )?;
+        read_vyper_output(submission, &output)
+    };
+    let first = compile(0)?;
+    if !UNORDERED_RELEASES.contains(&release(&first.compiler_version)) || is_target(&first) {
+        return Ok(first);
+    }
+    for attempt in 1..ORDER_ATTEMPTS {
+        let other = compile(attempt)?;
+        if is_target(&other) {
+            return Ok(other);
+        }
+    }
+    Ok(first)
+}
+
+#[derive(serde::Deserialize)]
+struct Output {
+    #[serde(default)]
+    compiler: String,
+    #[serde(default)]
+    errors: Vec<Value>,
+    #[serde(default)]
+    contracts: BTreeMap<String, BTreeMap<String, Artifact>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Artifact {
+    evm: Value,
+    #[serde(default)]
+    ir: IrNode<true>,
+}
+
+/// The parts of Vyper's IR that tell the size of the section of immutables: the last operand of
+/// the `deploy` node, which is the root or a statement of the root's `seq`.
+///
+/// Everything else is skipped without recursion. IR can be nested deeper than what `serde_json`
+/// accepts for a [`Value`].
+#[derive(Default)]
+struct IrNode<const ROOT: bool> {
+    number: Option<u64>,
+    immutables_len: Option<u64>,
+}
+
+impl<'de, const ROOT: bool> Deserialize<'de> for IrNode<ROOT> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(IrVisitor::<ROOT>)
+    }
+}
+
+struct IrVisitor<const ROOT: bool>;
+
+impl<'de, const ROOT: bool> Visitor<'de> for IrVisitor<ROOT> {
+    type Value = IrNode<ROOT>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a Vyper IR node")
+    }
+
+    fn visit_u64<E>(self, number: u64) -> Result<Self::Value, E> {
+        Ok(IrNode {
+            number: Some(number),
+            immutables_len: None,
+        })
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(IrNode::default())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(IrNode::default())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(IrNode::default())
+    }
+
+    /// An instruction without operands. Up to 0.3.1 also the whole IR, as text.
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(IrNode::default())
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(IrNode::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(IrNode::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut node = IrNode::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "deploy" => {
+                    let operands: Vec<IrNode<false>> = map.next_value()?;
+                    node.immutables_len = operands.last().and_then(|last| last.number);
+                }
+                "seq" if ROOT => {
+                    let statements: Vec<IrNode<false>> = map.next_value()?;
+                    node.immutables_len = statements.iter().find_map(|s| s.immutables_len);
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(node)
+    }
+}
+
+fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledRuntime> {
+    let output: Output =
+        serde_json::from_slice(output).context("failed to parse vyper standard-json stdout")?;
+    check_errors("vyper", &output.errors)?;
+    let compiler_version = output
+        .compiler
+        .strip_prefix("vyper-")
+        .context("vyper output has no compiler version")?;
+    if release(&submission.compiler_version) != release(compiler_version) {
+        bail!(
+            "submission compiler_version {:?} does not match vyper {compiler_version}",
+            submission.compiler_version
+        );
+    }
+
+    let mut contracts = output
+        .contracts
+        .iter()
+        .flat_map(|(file, by_name)| by_name.values().map(move |artifact| (file, artifact)));
+    let (Some((file, artifact)), None) = (contracts.next(), contracts.next()) else {
+        bail!("vyper output does not have exactly one contract");
+    };
+    if file != target_file(submission)? {
+        bail!("vyper compiled {file:?}, which is not the submitted contract");
+    }
+    let object = artifact.evm["deployedBytecode"]["object"]
+        .as_str()
+        .context("vyper output has no deployedBytecode.object")?;
+    let mut runtime = super::decode_hex_bytecode(object)
+        .context("failed to decode vyper deployedBytecode.object")?;
+    if runtime.is_empty() {
+        bail!("vyper produced an empty deployedBytecode.object");
+    }
+
+    // Version 0.3.1 has immutables, but does not tell their size. Then the target is longer than the
+    // result, which is no match.
+    let immutables_len = artifact.ir.immutables_len.unwrap_or(0);
+    if immutables_len > MAX_IMMUTABLES_LEN {
+        bail!("vyper reports {immutables_len} bytes of immutables");
+    }
+    let code_len = runtime.len();
+    runtime.resize(code_len + immutables_len as usize, 0);
+    let open_ranges = (code_len..runtime.len())
+        .step_by(32)
+        .map(|offset| ImmutableRange {
+            offset,
+            len: (runtime.len() - offset).min(32),
+            label: Some(format!("immutable_{}", offset - code_len)),
+        })
+        .collect();
+    Ok(CompiledRuntime {
+        runtime,
+        open_ranges,
+        compiler_version: compiler_version.to_string(),
+        without_digest: true,
+    })
+}
+
+#[cfg(test)]
+#[path = "vyper_tests.rs"]
+mod tests;

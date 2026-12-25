@@ -16,12 +16,41 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tiny_keccak::{Hasher, Keccak};
 
+mod compiler;
 mod solc;
+mod vyper;
 
-pub use solc::{CompiledRuntime, build_solc_standard_json, compile_submission_with_solc};
+pub use compiler::CompiledRuntime;
+pub use solc::{build_solc_standard_json, compile_submission_with_solc};
+pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
+
+/// The compilers that rebuild submissions. Each is a binary, or a directory with one per version.
+#[derive(Debug, Clone, Default)]
+pub struct Compilers {
+    pub solc: Option<PathBuf>,
+    pub vyper: Option<PathBuf>,
+}
+
+impl Compilers {
+    /// The compiler for the language of `submission`, or the option that would provide it.
+    pub fn select(
+        &self,
+        submission: &SubmissionBundle,
+    ) -> std::result::Result<&Path, &'static str> {
+        if is_vyper(submission) {
+            self.vyper.as_deref().ok_or("--vyper")
+        } else {
+            self.solc.as_deref().ok_or("--solc")
+        }
+    }
+}
+
+fn is_vyper(submission: &SubmissionBundle) -> bool {
+    submission.language.eq_ignore_ascii_case("vyper")
+}
 
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
 pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
@@ -112,14 +141,14 @@ pub struct SubmissionBundle {
     /// Optional target contract when `sources` declares several: `Name` or `path/File.sol:Name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_name: Option<String>,
-    /// Complete solc Standard JSON `settings`, for what the fields above cannot express
-    /// (remappings, libraries, optimizer details, metadata options). Replaces `evm_version`,
+    /// Complete Standard JSON `settings` for solc or Vyper, for what the fields above cannot express
+    /// (remappings, libraries, optimizer details, search paths). Replaces `evm_version`,
     /// `optimizer_runs` and `via_ir`, which must then be left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler_settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub immutable_ranges: Vec<ImmutableRange>,
-    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with `--solc`).
+    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with a compiler).
     #[serde(default)]
     pub compiled_runtime_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +363,14 @@ fn executable_slice(bytecode: &[u8]) -> &[u8] {
     }
 }
 
+/// The part of the code that has to match: all of it, or what precedes the digest of the source.
+fn comparable_slice<'a>(bytecode: &'a [u8], recompiled: Option<&CompiledRuntime>) -> &'a [u8] {
+    match recompiled {
+        Some(compiled) if compiled.without_digest => bytecode,
+        _ => executable_slice(bytecode),
+    }
+}
+
 fn prf(tp: usize, pred: usize, gt: usize) -> (f64, f64, f64) {
     if pred == 0 && gt == 0 {
         return (1.0, 1.0, 1.0);
@@ -448,9 +485,17 @@ pub fn verify_compiled_bytecode(
 pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> VerificationReport {
     let mask = compiler_mask(
         &compiled.open_ranges,
-        executable_slice(&compiled.runtime).len(),
+        comparable_slice(&compiled.runtime, Some(compiled)).len(),
     );
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    target_runtime.len() == compiled.runtime.len()
+        && verify_recompiled(target_runtime, compiled)
+            .tier
+            .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
 }
 
 fn compare_runtime(
@@ -459,8 +504,9 @@ fn compare_runtime(
     mask: Result<Vec<bool>>,
     recompiled: Option<&CompiledRuntime>,
 ) -> VerificationReport {
-    let target_exec = executable_slice(target_runtime);
-    let compiled_exec = executable_slice(compiled_runtime);
+    let target_exec = comparable_slice(target_runtime, recompiled);
+    let compiled_exec = comparable_slice(compiled_runtime, recompiled);
+    let has_digest = !recompiled.is_some_and(|c| c.without_digest);
     let rejected = VerificationReport {
         accepted: false,
         tier: None,
@@ -521,7 +567,7 @@ fn compare_runtime(
     };
     let mut first_mismatch = mismatch(&mask);
     let mut digest_bytes = 0;
-    if first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
+    if has_digest && first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
         mask_embedded_digests(target_exec, compiled_exec, &mut mask);
         digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
         first_mismatch = mismatch(&mask);
@@ -531,7 +577,11 @@ fn compare_runtime(
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
         match read_open_values(target_exec, ranges) {
             Ok(immutable_values) => {
-                let mut reason = "executable bytecode match after CBOR metadata strip".to_string();
+                let mut reason = if has_digest {
+                    "executable bytecode match after CBOR metadata strip".to_string()
+                } else {
+                    "bytecode match".to_string()
+                };
                 if masked_bytes > 0 {
                     reason += &format!(", {masked_bytes} masked immutable bytes");
                 }
@@ -646,18 +696,31 @@ pub fn verify_submission_bundle(
     ))
 }
 
-/// Validate a [`SubmissionBundle`] and verify it either by recompiling its sources (when `solc` is
-/// a compiler, or a directory of compilers by version) or via its embedded `compiled_runtime_hex`.
+/// Validate a [`SubmissionBundle`] and verify it by recompiling its sources, or, if no compiler is
+/// given at all, via its embedded `compiled_runtime_hex`.
 pub fn verify_submission_with_compiler(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
-    solc: Option<&Path>,
+    compilers: &Compilers,
 ) -> Result<VerificationReport> {
-    let Some(solc) = solc else {
+    if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
-    };
+    }
     validate_envelope(submission, target_runtime)?;
-    let compiled = compile_submission_with_solc(submission, solc)?;
+    let compiler = match compilers.select(submission) {
+        Ok(compiler) => compiler,
+        Err(option) => bail!(
+            "submission language {:?} needs {option} to recompile the sources",
+            submission.language
+        ),
+    };
+    let compiled = if is_vyper(submission) {
+        compile_submission_with_vyper(submission, compiler, |compiled| {
+            matches_bytecode(target_runtime, compiled)
+        })?
+    } else {
+        compile_submission_with_solc(submission, compiler)?
+    };
 
     // The compiler knows where its immutables are. Declared ranges are only documentation, and
     // must not claim freedom for bytes that the source fixes.

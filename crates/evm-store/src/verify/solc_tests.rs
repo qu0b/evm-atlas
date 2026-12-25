@@ -3,9 +3,11 @@
 
 use super::*;
 use crate::verify::{
-    VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
+    Compilers, VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
 };
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
@@ -283,13 +285,19 @@ fn a_directory_provides_the_compiler_for_each_version() {
         ("0.8.2", "0.8.2/solc-0.8.2"),
         ("0.8.3", "solc-0.8.3"),
     ] {
-        assert_eq!(resolve_solc(&root, version).unwrap(), root.join(file));
+        assert_eq!(
+            resolve_compiler(&root, "solc", version).unwrap(),
+            root.join(file)
+        );
     }
     for version in ["0.8.4", "..", "", "0.8", "0.8.3/../../x", "0.8.x"] {
-        assert!(resolve_solc(&root, version).is_err(), "{version:?}");
+        assert!(
+            resolve_compiler(&root, "solc", version).is_err(),
+            "{version:?}"
+        );
     }
     assert_eq!(
-        resolve_solc(Path::new("solc"), "").unwrap(),
+        resolve_compiler(Path::new("solc"), "solc", "").unwrap(),
         Path::new("solc")
     );
     let _ = fs::remove_dir_all(&root);
@@ -298,9 +306,17 @@ fn a_directory_provides_the_compiler_for_each_version() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use std::time::Duration;
 
     fn fake_solc() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")
+    }
+
+    fn with_solc() -> Compilers {
+        Compilers {
+            solc: Some(fake_solc()),
+            vyper: None,
+        }
     }
 
     #[test]
@@ -309,14 +325,30 @@ mod with_fake_compiler {
             serde_json::to_vec(&json!({"sources": {"a": {"content": content}}})).unwrap()
         };
         let long = "x".repeat(1 << 20);
-        let output = run_solc(&fake_solc(), input(&long), SOLC_TIMEOUT).unwrap();
+        let output =
+            run_standard_json("solc", &fake_solc(), input(&long), COMPILER_TIMEOUT, |_| {})
+                .unwrap();
         assert_eq!(output.len(), long.len() + 1);
 
-        let err = run_solc(&fake_solc(), input("hang"), Duration::from_secs(1)).unwrap_err();
+        let err = run_standard_json(
+            "solc",
+            &fake_solc(),
+            input("hang"),
+            Duration::from_secs(1),
+            |_| {},
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("did not finish"), "{err}");
 
         // A compiler that stops without reading its input: the message is its own.
-        let err = run_solc(Path::new("false"), input(&long), SOLC_TIMEOUT).unwrap_err();
+        let err = run_standard_json(
+            "solc",
+            Path::new("false"),
+            input(&long),
+            COMPILER_TIMEOUT,
+            |_| {},
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("solc exited with"), "{err}");
     }
 
@@ -332,7 +364,7 @@ mod with_fake_compiler {
         b.compiled_runtime_hex = hex::encode(&target);
 
         b.immutable_ranges = vec![compiled.open_ranges[0].clone()];
-        let report = verify_submission_with_compiler(&b, &target, Some(&fake_solc())).unwrap();
+        let report = verify_submission_with_compiler(&b, &target, &with_solc()).unwrap();
         assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
         for (offset, len) in [
@@ -345,7 +377,7 @@ mod with_fake_compiler {
                 len,
                 label: None,
             }];
-            let err = verify_submission_with_compiler(&b, &target, Some(&fake_solc())).unwrap_err();
+            let err = verify_submission_with_compiler(&b, &target, &with_solc()).unwrap_err();
             assert!(err.to_string().contains("not an immutable"), "{err}");
         }
     }
