@@ -87,6 +87,8 @@ pub(super) struct Entry {
     /// The selector was tested by source code or behind a state change, so `pc` may be in the
     /// middle of a function and return to code that is not reachable from `pc` alone.
     pub(super) in_source: bool,
+    /// A call of the function can change state on its way to `pc`.
+    pub(super) written_before: bool,
 }
 
 #[derive(Debug, Default)]
@@ -743,6 +745,8 @@ struct Machine {
     value_rejected: bool,
     /// Selector already proven on this path, while its table record is still being read.
     matched: Option<[u8; 4]>,
+    /// The path has changed state.
+    has_written: bool,
 }
 
 impl Machine {
@@ -753,6 +757,7 @@ impl Machine {
             memory: Memory::new(),
             value_rejected: false,
             matched: None,
+            has_written: false,
         }
     }
 
@@ -769,8 +774,14 @@ impl Machine {
         Self {
             value_rejected: self.value_rejected,
             matched: self.matched,
+            has_written: self.has_written,
             ..Self::anywhere()
         }
+    }
+
+    /// Note whether `insn`, which is about to run, changes state.
+    fn note_write(&mut self, insn: &Instruction) {
+        self.has_written |= insn.opcode.is_state_modifying && !calls_builtin(self, insn);
     }
 
     /// What comparing this state costs, in instructions.
@@ -1395,7 +1406,9 @@ impl Walker<'_> {
                 if *spent > limit {
                     return;
                 }
-                step = execute(self.code, &mut path.machine, &self.insns[path.insn]);
+                let insn = &self.insns[path.insn];
+                path.machine.note_write(insn);
+                step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
                     self.candidates.extend(condition.predicate.selector());
@@ -1487,11 +1500,13 @@ impl Walker<'_> {
                     value_rejected: path.machine.value_rejected,
                     from_table: false,
                     in_source: true,
+                    written_before: path.machine.has_written,
                 });
             }
             let mut next = vec![(block.end_pc, path.machine.value_rejected)];
             for insn in &self.insns[block.insn_start..block.insn_end] {
                 *budget = budget.checked_sub(1)?;
+                path.machine.note_write(insn);
                 let step = execute(self.code, &mut path.machine, insn);
                 path.machine.assume(call, insn);
                 let (target, condition) = match step {
@@ -1637,6 +1652,7 @@ impl Walker<'_> {
                     value_rejected: machine.value_rejected,
                     from_table: true,
                     in_source: history.late,
+                    written_before: machine.has_written,
                 };
                 self.record(selector, entry);
                 return;
@@ -1728,6 +1744,7 @@ impl Walker<'_> {
                         value_rejected: machine.value_rejected,
                         from_table: false,
                         in_source: history.late,
+                        written_before: machine.has_written,
                     };
                     self.record(selector, entry);
                 }
@@ -1759,11 +1776,13 @@ impl Walker<'_> {
             .entries
             .entry(selector)
             .and_modify(|entry| {
+                let written_before = entry.written_before || found.written_before;
                 if found.from_table && !entry.from_table {
                     *entry = found;
                 } else if entry.from_table == found.from_table {
                     entry.value_rejected &= found.value_rejected;
                 }
+                entry.written_before = written_before;
             })
             .or_insert(found);
     }

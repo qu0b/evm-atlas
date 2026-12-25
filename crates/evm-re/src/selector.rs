@@ -185,7 +185,7 @@ fn describe_functions(
             // A library cannot declare `payable`, so solc emits no call-value check for it.
             let mutability = if !has_nonpayable_guard && !library {
                 Mutability::Payable
-            } else if body.effects.writes {
+            } else if body.effects.writes || entry.written_before {
                 Mutability::Nonpayable
             } else if body.effects.reads {
                 Mutability::View
