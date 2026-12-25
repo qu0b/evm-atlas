@@ -1,23 +1,29 @@
-//! One analysis may only take a bounded amount of time, whatever the code contains.
+//! One analysis, and the skeleton made from it, may only take a bounded amount of time, whatever the code contains.
 //!
 //! A limit on abstract states or instructions bounds the time only if each of them costs about the same.
 //! Every program here makes one step expensive, or repeats work that a limit does not count, and fills
 //! a contract of maximum size with it. A random search does not find such programs, because nothing gets
 //! slower until most of the pieces are in place. They were found by reading loops inside loops.
 
-use evm_re::analyze_bytecode;
-use std::time::{Duration, Instant};
+mod hostile;
 
-/// Largest code of a deployed contract (EIP-170).
-const MAX_CODE_LEN: usize = 24_576;
+use evm_re::analyze_bytecode;
+use evm_re::emit::emit_solidity_skeleton;
+use hostile::{MAX_CODE_LEN, push2, shifting_stacks};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 const STOP: u8 = 0x00;
 const EXP: u8 = 0x0a;
+const LT: u8 = 0x10;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
+const AND: u8 = 0x16;
 const NOT: u8 = 0x19;
+const CALLVALUE: u8 = 0x34;
 const CALLDATALOAD: u8 = 0x35;
 const POP: u8 = 0x50;
+const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
@@ -41,7 +47,9 @@ fn assert_fast(name: &str, code: &[u8], limit: u64) {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
     let start = Instant::now();
     let before = cpu_time(start);
-    drop(analyze_bytecode(code));
+    let names = BTreeMap::new();
+    let analysis = analyze_bytecode(code).0;
+    drop(emit_solidity_skeleton(&analysis, &names, &names));
     let taken = cpu_time(start).saturating_sub(before);
     println!("{name}, {} bytes: {taken:?}", code.len());
     assert!(
@@ -50,20 +58,17 @@ fn assert_fast(name: &str, code: &[u8], limit: u64) {
     );
 }
 
-fn push2(value: usize) -> [u8; 3] {
-    let [high, low] = u16::try_from(value).expect("fits PUSH2").to_be_bytes();
-    [0x61, high, low]
-}
-
 /// `piece`, as often as it fits into `len` bytes.
 fn repeat_to(len: usize, piece: &[u8]) -> Vec<u8> {
     piece.repeat(len / piece.len())
 }
 
-/// The dispatcher of a contract with `functions` functions that all start right behind it.
+/// The dispatcher of a contract with `functions` functions that all start right behind it. It begins as
+/// solc begins, with the free memory pointer, because some passes only look at such contracts.
 fn dispatcher(functions: u32) -> Vec<u8> {
     const COMPARISON_LEN: usize = 11;
-    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, 0x1c]; // SHR
+    let mut code = vec![PUSH1, 0x80, PUSH1, 0x40, MSTORE];
+    code.extend([PUSH0, CALLDATALOAD, PUSH1, 0xe0, 0x1c]); // SHR
     let body = code.len() + functions as usize * COMPARISON_LEN + 1;
     for i in 0..functions {
         let [a, b, c, d] = (0x1020_3040 + i * 0x0101).to_be_bytes();
@@ -181,4 +186,36 @@ fn stacks_of_long_words_next_to_many_topics() {
     };
     let code = diverging_states(12, 0, prologue, &topics);
     assert_fast("long words", &code, 10);
+}
+
+/// Cheap instructions, each of which a pass may answer with a walk through the whole stack: other copies
+/// of a value that is compared or cleaned change with it, and so do addresses once memory is allocated.
+///
+/// Execution halts with more than 1024 words on the stack, so a deeper one shows whether a pass knows that.
+#[test]
+fn instructions_that_look_at_a_deep_stack() {
+    let looks: [&[u8]; 3] = [
+        &[PUSH1, 1, DUP1 + 1, LT, POP],
+        &[PUSH1, 0x40, MLOAD, POP],
+        &[PUSH0, CALLDATALOAD, DUP1, PUSH1, 0xff, AND, EQ, POP],
+    ];
+    for look in looks {
+        for depth in [1_000, 8_000] {
+            let mut code = dispatcher(60);
+            code.extend([JUMPDEST, CALLVALUE]);
+            code.extend(vec![DUP1; depth]);
+            let start = push2(code.len());
+            code.push(JUMPDEST);
+            code.extend(repeat_to(MAX_CODE_LEN - code.len() - 4, look));
+            code.extend(start);
+            code.push(JUMP);
+            assert_fast("deep stack", &code, 10);
+        }
+    }
+}
+
+/// Every turn of a loop makes new sets of addresses, one per word of a deep stack.
+#[test]
+fn stacks_that_shift_by_one_address_per_turn() {
+    assert_fast("shifting stacks", &shifting_stacks(), 10);
 }

@@ -1,12 +1,15 @@
-//! One analysis may only hold a bounded amount of memory, whatever the code contains, because a batch
+//! One analysis, and the skeleton made from it, may only hold a bounded amount of memory, whatever the code contains, because a batch
 //! runs one per core. The limit counts requested bytes, so it holds on a busy machine and in any build.
 
+mod hostile;
+
 use evm_re::analyze_bytecode;
+use evm_re::emit::emit_solidity_skeleton;
+use hostile::{MAX_CODE_LEN, push2, shifting_stacks};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
-/// Largest code of a deployed contract (EIP-170).
-const MAX_CODE_LEN: usize = 24_576;
 const MAX_PEAK_BYTES: usize = 256 << 20;
 
 struct TrackingAllocator;
@@ -63,7 +66,11 @@ fn peak_bytes<T>(run: impl FnOnce() -> T) -> usize {
 
 fn assert_bounded(code: &[u8]) {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
-    let peak = peak_bytes(|| analyze_bytecode(code));
+    let peak = peak_bytes(|| {
+        let names = BTreeMap::new();
+        let analysis = analyze_bytecode(code).0;
+        emit_solidity_skeleton(&analysis, &names, &names)
+    });
     println!("{} bytes of code: {} KiB", code.len(), peak >> 10);
     assert!(peak <= MAX_PEAK_BYTES, "held {} MiB", peak >> 20);
 }
@@ -79,11 +86,6 @@ fn fill(prefix: &[u8], snippet: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
         code.extend(next);
     }
     code
-}
-
-fn push2(value: usize) -> [u8; 3] {
-    let [high, low] = u16::try_from(value).expect("fits PUSH2").to_be_bytes();
-    [0x61, high, low]
 }
 
 /// A different memory word for every `i` below 512, all of them below `0x4000`.
@@ -158,4 +160,10 @@ fn helpers_with_many_callers() {
         code.push(0x56); // JUMP to the return address
     }
     assert_bounded(&code);
+}
+
+/// Every turn of a loop makes new sets of addresses, one per word of a deep stack.
+#[test]
+fn stacks_that_shift_by_one_address_per_turn() {
+    assert_bounded(&shifting_stacks());
 }
