@@ -187,12 +187,11 @@ pub(super) fn write_fallbacks(
     if !analysis.dispatch.has_fallback_or_receive {
         return;
     }
-    let calls =
-        (unmatched.filter(|calls| calls.receive || calls.fallback)).unwrap_or(UnmatchedCalls {
-            receive: false,
-            fallback: true,
-            fallback_payable: true,
-        });
+    let calls = unmatched.unwrap_or(UnmatchedCalls {
+        receive: false,
+        fallback: true,
+        fallback_payable: true,
+    });
     if calls.receive {
         let _ = writeln!(out, "    receive() external payable {{ /* detected */ }}");
     }
@@ -229,5 +228,26 @@ fn render_returns(
             (format!(" returns ({})", types.join(",")), String::new())
         }
         _ => (String::new(), format!(" returns={}", returned.join(","))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_payable_fallback_is_only_assumed_if_the_calls_could_not_be_followed() {
+        // CALLDATASIZE, PUSH1 5, JUMPI, STOP, JUMPDEST, STOP
+        let mut analysis = crate::analyze_bytecode(&[0x36, 0x60, 0x05, 0x57, 0x00, 0x5b, 0x00]).0;
+        let mut declared = |unmatched, flag| {
+            analysis.dispatch.has_fallback_or_receive = flag;
+            let mut out = String::new();
+            write_fallbacks(&mut out, &analysis, unmatched);
+            out
+        };
+        let refused = UnmatchedCalls::default();
+        assert_eq!(declared(Some(refused), true), "");
+        assert!(declared(None, true).contains("fallback() external payable"));
+        assert_eq!(declared(None, false), "");
     }
 }
