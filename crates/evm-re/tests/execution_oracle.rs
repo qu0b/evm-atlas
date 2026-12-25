@@ -13,6 +13,7 @@ use evm_re::disasm::Instruction;
 use evm_re::ir::{StorageAccessKind, StorageSlotSummary};
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{analyze_bytecode, keccak256_hex};
+use oracle::constants::Constants;
 use oracle::generate::{Rng, interesting_words, program};
 use oracle::{Halt, Input, Machine, U256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,15 +96,24 @@ struct Run {
     path: Vec<(usize, u8)>,
     /// `topic0` by the PC of the `LOG`.
     logs: Vec<(usize, U256)>,
-    /// `(pc, slot, is_write)` of every access to persistent storage.
-    storage: Vec<(usize, U256, bool)>,
+    /// Every access to persistent storage.
+    storage: Vec<Access>,
     /// Input of every hash.
     preimages: BTreeMap<U256, Vec<u8>>,
     halt: Halt,
 }
 
+struct Access {
+    pc: usize,
+    address: U256,
+    /// The address without the terms that depend on the input, such as an index.
+    constant_part: U256,
+    is_write: bool,
+}
+
 fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
     let mut machine = Machine::new(code, input);
+    let mut constants = Constants::default();
     let mut run = Run {
         path: Vec::new(),
         logs: Vec::new(),
@@ -120,9 +130,14 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
             run.logs.push((machine.pc, topic));
         }
         if let (0x54 | 0x55, Some(slot)) = (op, machine.peek(0)) {
-            run.storage.push((machine.pc, slot, op == 0x55));
+            run.storage.push(Access {
+                pc: machine.pc,
+                address: slot,
+                constant_part: constants.peek(0).unwrap_or_default(),
+                is_write: op == 0x55,
+            });
         }
-        if let Some(halt) = machine.step() {
+        if let Some(halt) = constants.step(&mut machine) {
             run.halt = halt;
             break;
         }
@@ -234,33 +249,6 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
         }
     }
 
-    for &(pc, address, is_write) in &run.storage {
-        let listed = |(slot, is_mapping): &(U256, bool)| {
-            let name = slot.as_usize().map(|slot| format!("{slot:#x}"));
-            let undone = if is_write {
-                StorageAccessKind::Read
-            } else {
-                StorageAccessKind::Write
-            };
-            // Only a declared slot is small; what solc hashed in advance has no preimage here.
-            name.is_none_or(|name| {
-                let mut slots = claims.storage.iter();
-                slots.any(|s| s.slot == name && s.is_mapping == *is_mapping && s.access != undone)
-            })
-        };
-        let candidates = variables(address, &run.preimages);
-        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
-        let given = |(slot, _): &(U256, bool)| {
-            let word = slot.to_be();
-            input.calldata.windows(32).any(|w| w == word)
-        };
-        let checkable = !candidates.is_empty() && !candidates.iter().any(given);
-        if checkable && !candidates.iter().any(listed) {
-            let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
-            out.push(format!("storage: {slots:x?} at {pc:#x}"));
-        }
-    }
-
     if let Halt::Revert(data) = &run.halt
         && let Some(selector) = data.first_chunk::<4>().filter(|s| **s != [0; 4])
     {
@@ -275,6 +263,83 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
     out
 }
 
+/// Storage accesses that are not listed: the slot that should be, or an element of an array that
+/// should have its first slot listed, and a description.
+fn unlisted_storage(claims: &Claims, input: &Input, run: &Run) -> Vec<(U256, String)> {
+    let mut out = Vec::new();
+    for access in &run.storage {
+        let undone = if access.is_write {
+            StorageAccessKind::Read
+        } else {
+            StorageAccessKind::Write
+        };
+        let listed = |(slot, is_mapping): &(U256, bool)| {
+            let name = slot.as_usize().map(|slot| format!("{slot:#x}"));
+            // Only a declared slot is small; what solc hashed in advance has no preimage here.
+            name.is_none_or(|name| {
+                let mut slots = claims.storage.iter();
+                slots.any(|s| s.slot == name && s.is_mapping == *is_mapping && s.access != undone)
+            })
+        };
+        let mut candidates = variables(access.address, &run.preimages);
+        if candidates == [(access.address, false)] && access.address < U256::from(1).shl(128) {
+            // An array in place is declared where its first element is.
+            candidates = vec![(access.constant_part, false)];
+        }
+        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
+        let given = |(slot, _): &(U256, bool)| {
+            let word = slot.to_be();
+            input.calldata.windows(32).any(|w| w == word)
+        };
+        let is_given = given(&(access.address, false)) || candidates.iter().any(given);
+        let checkable = !candidates.is_empty() && !is_given;
+        if checkable && !candidates.iter().any(listed) {
+            let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
+            let description = format!("storage: {slots:x?} at {:#x}", access.pc);
+            out.push((candidates[0].0, description));
+        }
+    }
+    out
+}
+
+/// First and last slots of arrays, as executions show them.
+#[derive(Default)]
+struct Arrays {
+    /// A small index led from one to the other. Anything further apart may be unrelated.
+    indexed: BTreeMap<U256, U256>,
+    /// One instruction went from one to the other in small steps.
+    looped: BTreeSet<(U256, U256)>,
+}
+
+impl Arrays {
+    fn observe(&mut self, run: &Run) {
+        let mut loops: BTreeMap<usize, (U256, U256)> = BTreeMap::new();
+        for access in &run.storage {
+            let (first, last) = (access.constant_part, access.address);
+            if first < last && last.sub(first) < U256::from(1024) {
+                let known = self.indexed.entry(first).or_insert(last);
+                *known = last.max(*known);
+            }
+            let (first, last) = loops.entry(access.pc).or_insert((last, last));
+            if access.address.sub(*last) > U256::from(32) {
+                *first = access.address;
+            }
+            *last = access.address;
+        }
+        self.looped.extend(loops.into_values());
+    }
+
+    /// Whether `slot` is an element of an array that starts at one of the `listed` slots. With an
+    /// index, no other listed slot may be in between.
+    fn contain(&self, slot: U256, listed: &BTreeSet<U256>) -> bool {
+        let before = listed.range(..slot).next_back();
+        let reached = before.and_then(|first| self.indexed.get(first));
+        let mut loops = self.looped.iter();
+        reached.is_some_and(|last| slot <= *last)
+            || loops.any(|(first, last)| listed.contains(first) && *first < slot && slot <= *last)
+    }
+}
+
 /// Distinct violations over `runs` executions, and the share of reachable blocks that were executed.
 fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
     let claims = Claims::new(code);
@@ -284,6 +349,8 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
     // Inputs that reached new code, to be varied further.
     let mut useful: Vec<Input> = Vec::new();
     let mut found = BTreeSet::new();
+    let mut unlisted: BTreeSet<(U256, String)> = BTreeSet::new();
+    let mut arrays = Arrays::default();
     for n in 0..runs {
         let mut input = Input::random(&mut rng, &selectors, &pool);
         if n % 2 == 1 && !useful.is_empty() {
@@ -292,6 +359,8 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
         }
         let run = execute(code, &input, CONTRACT_STEPS);
         found.extend(violations(&claims, &input, &run));
+        unlisted.extend(unlisted_storage(&claims, &input, &run));
+        arrays.observe(&run);
         let before = covered.len();
         let reached = run.path.iter().map(|(pc, _)| pc);
         covered.extend(reached.filter(|pc| claims.from_start.0.contains(pc)));
@@ -299,6 +368,12 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
             useful.push(input);
         }
     }
+    let slots = claims.storage.iter().filter(|s| !s.is_mapping);
+    let slots = slots.filter_map(|s| usize::from_str_radix(&s.slot[2..], 16).ok());
+    let listed: BTreeSet<U256> = slots.map(|slot| U256::from(slot as u64)).collect();
+    let unlisted = unlisted.into_iter();
+    let unlisted = unlisted.filter(|(slot, _)| !arrays.contain(*slot, &listed));
+    found.extend(unlisted.map(|(_, description)| description));
     let coverage = covered.len() as f64 / claims.from_start.0.len().max(1) as f64;
     (found, coverage)
 }
@@ -322,34 +397,49 @@ fn parse<'a>(rows: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<u8>)> {
     rows.map(row).collect()
 }
 
+/// `work` for every item, on all cores. The results are in no particular order.
+fn in_parallel<'a, T: Sync, R: Send>(items: &'a [T], work: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let work = &work;
+    std::thread::scope(|scope| {
+        let spawn = |t| {
+            let mine = items.iter().skip(t).step_by(threads);
+            scope.spawn(move || mine.map(work).collect::<Vec<_>>())
+        };
+        let workers: Vec<_> = (0..threads).map(spawn).collect();
+        let joined = workers.into_iter().map(|w| w.join().expect("worker"));
+        joined.flatten().collect()
+    })
+}
+
 #[test]
 fn compiled_contracts_do_what_the_analysis_says() {
-    for (label, code) in compiled() {
-        let (found, coverage) = check(&code, 4000);
+    in_parallel(&compiled(), |(label, code)| {
+        let (found, coverage) = check(code, 4000);
         assert!(found.is_empty(), "{label}: {found:?}");
         assert!(coverage > 0.6, "{label}: only {coverage:.2} executed");
-    }
+    });
 }
 
 #[test]
 fn generated_programs_stay_within_the_reachable_set() {
     let pool = interesting_words();
-    let (mut complete, mut jumps) = (0, 0);
-    for seed in 0..3_000 {
+    let seeds: Vec<u64> = (0..3_000).collect();
+    let checked = in_parallel(&seeds, |&seed| {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let claims = Claims::new(&code);
         if claims.from_start.1 || claims.cfa.hit_state_cap {
-            continue;
+            return None;
         }
-        complete += 1;
+        let mut jumps = 0;
         for _ in 0..8 {
             let input = Input::random(&mut rng, &[], &pool);
             let run = execute(&code, &input, GENERATED_STEPS);
             jumps += run.path.iter().filter(|(_, op)| *op == 0x56).count();
             let found = violations(&claims, &input, &run);
-            // Topics and slots of generated programs may depend on the input.
-            let computed = |v: &&String| v.starts_with("event") || v.starts_with("storage");
+            // Topics of generated programs may depend on the input.
+            let computed = |v: &&String| v.starts_with("event");
             let found: Vec<_> = found.iter().filter(|v| !computed(v)).collect();
             assert!(
                 found.is_empty(),
@@ -357,7 +447,10 @@ fn generated_programs_stay_within_the_reachable_set() {
                 hex::encode(&code)
             );
         }
-    }
+        Some(jumps)
+    });
+    let complete = checked.iter().flatten().count();
+    let jumps: usize = checked.iter().flatten().sum();
     assert!(complete > 800 && jumps > 8_000, "{complete}, {jumps}");
 }
 
@@ -368,7 +461,10 @@ fn false_claims_are_detected() {
         let (selectors, pool) = (claims.selectors(), claims.pool());
         let found = (0..300).flat_map(|_| {
             let input = Input::random(&mut rng, &selectors, &pool);
-            violations(claims, &input, &execute(code, &input, CONTRACT_STEPS))
+            let run = execute(code, &input, CONTRACT_STEPS);
+            let storage = unlisted_storage(claims, &input, &run);
+            let storage = storage.into_iter().map(|(_, description)| description);
+            violations(claims, &input, &run).into_iter().chain(storage)
         });
         let kind = |v: String| v.split([':', ' ']).next().map(String::from);
         found.filter_map(kind).collect()
@@ -466,18 +562,7 @@ fn corpus() {
     let contracts = parse(text.lines());
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut coverage = 0.0;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let chunks = (0..threads).map(|t| {
-            let mine = contracts.iter().skip(t).step_by(threads);
-            scope.spawn(move || mine.map(|c| (&c.0, check(&c.1, 1_000))).collect::<Vec<_>>())
-        });
-        let handles: Vec<_> = chunks.collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("worker"))
-            .collect()
-    });
+    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 1_000)));
     for (label, (found, covered)) in &results {
         coverage += covered;
         let kind = |v: &String| v.split([':', ' ']).next().unwrap_or_default().to_string();

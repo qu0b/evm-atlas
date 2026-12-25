@@ -6,6 +6,7 @@
 //! `Input::pool`, so any choice is a state some deployment could be in. Gas is not modeled; a step
 //! limit and a memory limit end runaway programs instead.
 
+pub mod constants;
 pub mod generate;
 mod u256;
 

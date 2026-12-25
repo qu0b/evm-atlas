@@ -26,8 +26,26 @@ pub(super) enum AbsVal {
     CallValueIsZero,
     /// Storage address derived by hashing: some slot of the variable declared at a constant slot.
     Region(Region),
+    /// Number between two bounds, both inclusive.
+    ///
+    /// Below 2^128, so it is an index or an amount and not a storage address that was hashed.
+    Range(Range),
+    /// Unknown like `Top`, but one of the values was a constant, or it was computed from such a value.
+    /// The variable of a loop over slots looks like this, and it is not an index that starts at zero.
+    Varying,
     /// Unknown / widened value.
     Top,
+}
+
+/// Unaligned, so that `AbsVal` is no larger than a word and its tag: states hold hundreds of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(Rust, packed)]
+pub(super) struct Number(u128);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Range {
+    low: Number,
+    high: Number,
 }
 
 /// The variable a hashed storage address belongs to, however deeply nested the access is.
@@ -60,6 +78,8 @@ impl StorageAccess {
     pub(super) fn new(address: AbsVal, is_write: bool) -> Option<Self> {
         let (slot, is_mapping) = match address {
             AbsVal::Region(r) => (r.root, r.layout != Layout::Array),
+            // An element of an array in place, which starts at the lowest possible address.
+            AbsVal::Range(r) => (word_from(r.low.0), false),
             _ => (address.as_word32()?, false),
         };
         Some(Self {
@@ -68,6 +88,12 @@ impl StorageAccess {
             is_write,
         })
     }
+}
+
+fn word_from(v: u128) -> Word {
+    let mut word = [0; 32];
+    word[16..].copy_from_slice(&v.to_be_bytes());
+    word
 }
 
 impl AbsVal {
@@ -97,9 +123,74 @@ impl AbsVal {
             return self;
         }
         match (self.as_word32(), other.as_word32()) {
-            (Some(a), Some(b)) if a == b => AbsVal::DeployConst(a),
-            _ => AbsVal::Top,
+            (Some(a), Some(b)) if a == b => return AbsVal::DeployConst(a),
+            _ => {}
         }
+        let is_varying = |v: Self| v == AbsVal::Varying || v.as_word32().is_some();
+        if is_varying(self) || is_varying(other) {
+            AbsVal::Varying
+        } else {
+            AbsVal::Top
+        }
+    }
+
+    pub(super) fn is_unknown(&self) -> bool {
+        matches!(self, AbsVal::Top | AbsVal::Varying)
+    }
+
+    /// The bounds of a number below 2^128.
+    pub(super) fn range(&self) -> Option<(u128, u128)> {
+        match self {
+            AbsVal::Range(r) => Some((r.low.0, r.high.0)),
+            _ => {
+                let word = self.as_word32()?;
+                let v = u128::from_be_bytes(*word.last_chunk()?);
+                (word == word_from(v)).then_some((v, v))
+            }
+        }
+    }
+
+    /// Whether this is a constant that a compiler may have numbered a variable with. A variable behind
+    /// a huge array, as in Vyper's gauges, does not fit into 64 bits.
+    fn is_declared_slot(&self) -> bool {
+        self.as_word32().is_some() && self.range().is_some()
+    }
+
+    fn between(low: u128, high: u128) -> Self {
+        let (low, high) = (Number(low), Number(high));
+        AbsVal::Range(Range { low, high })
+    }
+
+    /// The same number when it is known not to exceed `limit`.
+    pub(super) fn at_most(self, limit: u128) -> Self {
+        let (low, high) = match self {
+            AbsVal::Top => (0, limit),
+            AbsVal::Range(r) => (r.low.0, limit.min(r.high.0)),
+            _ => return self,
+        };
+        if low <= high {
+            AbsVal::between(low, high)
+        } else {
+            // This branch is never taken.
+            self
+        }
+    }
+
+    /// Arithmetic on numbers of which at least one is only known to be in a range. `a` is the top of
+    /// the stack. Every operation here is monotonic, so the bounds of the operands give the result's.
+    pub(super) fn fold_range(op: u8, a: Self, b: Self) -> Option<Self> {
+        let (a, b) = (a.range()?, b.range()?);
+        let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
+        let (low, high) = match op {
+            0x01 => (a.0.checked_add(b.0)?, a.1.checked_add(b.1)?),
+            0x02 => (a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?),
+            0x1b => (b.0.checked_mul(power(a.0)?)?, b.1.checked_mul(power(a.1)?)?),
+            // A larger divisor or shift distance gives a smaller result.
+            0x04 => (a.0.checked_div(b.1)?, a.1.checked_div(b.0)?),
+            0x1c => (b.0 / power(a.1)?, b.1 / power(a.0)?),
+            _ => return None,
+        };
+        Some(AbsVal::between(low, high))
     }
 
     /// Truth value of a `JUMPI` condition when it holds for every deployment of this source.
@@ -196,7 +287,7 @@ impl AbsState {
     }
 
     /// Widen `self` to cover `other` as well; returns whether anything was lost.
-    fn join_from(&mut self, other: &Self) -> bool {
+    pub(super) fn join_from(&mut self, other: &Self) -> bool {
         let mut changed = join_stack(&mut self.stack, &other.stack);
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
@@ -209,7 +300,7 @@ impl AbsState {
         let mut joined_word = |slot: u64, mine: AbsVal| {
             while theirs.next_if(|e| e.0 < slot).is_some() {}
             let word = theirs.next_if(|e| e.0 == slot)?.1.join(mine);
-            (word != AbsVal::Top).then_some((slot, word))
+            (!word.is_unknown()).then_some((slot, word))
         };
         let joined: Vec<_> = self
             .const_mem
@@ -271,10 +362,10 @@ impl AbsState {
                 let second = at(0x20);
                 // Vyper numbers its variables, so a longer constant is a key next to a short one. In
                 // Solidity it may be a slot, but then its namespace is in the code.
-                let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.as_u64().is_some());
+                let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.is_declared_slot());
                 let is_key = |w: &AbsVal| {
                     is_short(first)
-                        && w.as_u64().is_none()
+                        && !w.is_declared_slot()
                         && !w.as_word32().is_some_and(|w| is_namespaced(&w))
                 };
                 nested(second)
@@ -303,12 +394,12 @@ impl AbsState {
         self.clobber_memory(offset, AbsVal::from_u64(32));
         self.last_store = match value {
             AbsVal::Region(_) => Some(value),
-            _ => value.as_u64().map(|_| value),
+            _ => value.is_declared_slot().then_some(value),
         };
         let Some(slot) = offset.as_u64().filter(|&o| o <= MAX_CONST_MEM_OFFSET) else {
             return;
         };
-        if value == AbsVal::Top || self.const_mem.0.len() >= MAX_CONST_MEM_ENTRIES {
+        if value.is_unknown() || self.const_mem.0.len() >= MAX_CONST_MEM_ENTRIES {
             return;
         }
         if let Some(pc) = mem_return_pc(&value, valid_jumpdests) {
@@ -326,7 +417,7 @@ fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal]) -> bool {
     let mut changed = extra > 0;
     for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
         let joined = mine.join(*theirs);
-        changed |= joined != *mine;
+        changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
     }
     changed

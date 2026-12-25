@@ -1,3 +1,4 @@
+use super::bounds::Comparison;
 use super::domain::{AbsState, AbsVal, ResolvedLogTopic, StorageAccess, is_likely_bitmask};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
@@ -59,12 +60,20 @@ impl<'a> Program<'a> {
     }
 }
 
+/// What a block computed to leave it.
+#[derive(Default)]
+pub(super) struct Exit {
+    pub(super) target: Option<AbsVal>,
+    pub(super) condition: Option<AbsVal>,
+    /// The last `LT` or `GT`.
+    pub(super) compared: Option<Comparison>,
+}
+
 pub(super) fn step_insn(
     state: &mut AbsState,
     insn: &Instruction,
     program: &Program<'_>,
-    jump_target_val: &mut Option<AbsVal>,
-    jump_cond_val: &mut Option<AbsVal>,
+    exit: &mut Exit,
     facts: Option<&mut Facts>,
 ) {
     let b = insn.opcode.byte;
@@ -123,6 +132,12 @@ pub(super) fn step_insn(
         0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
             let a = state.stack.pop().unwrap_or(AbsVal::Top);
             let c = state.stack.pop().unwrap_or(AbsVal::Top);
+            if matches!(b, 0x10 | 0x11) {
+                exit.compared = Some(Comparison {
+                    pc: insn.pc,
+                    operands: [a, c],
+                });
+            }
             state.stack.push(match (&a, &c) {
                 (AbsVal::CallValue, AbsVal::Const(w)) | (AbsVal::Const(w), AbsVal::CallValue)
                     if b == 0x14 && w.iter().all(|&x| x == 0) =>
@@ -139,7 +154,8 @@ pub(super) fn step_insn(
                     (Some(x), Some(y)) => {
                         fold_binary(b, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst)
                     }
-                    _ => AbsVal::Top,
+                    _ if [a, c].contains(&AbsVal::Varying) => AbsVal::Varying,
+                    _ => AbsVal::fold_range(b, a, c).unwrap_or(AbsVal::Top),
                 },
             });
         }
@@ -198,10 +214,10 @@ pub(super) fn step_insn(
                 }
             }
         }
-        0x56 => *jump_target_val = Some(state.stack.pop().unwrap_or(AbsVal::Top)),
+        0x56 => exit.target = Some(state.stack.pop().unwrap_or(AbsVal::Top)),
         0x57 => {
-            *jump_target_val = Some(state.stack.pop().unwrap_or(AbsVal::Top));
-            *jump_cond_val = Some(state.stack.pop().unwrap_or(AbsVal::Top));
+            exit.target = Some(state.stack.pop().unwrap_or(AbsVal::Top));
+            exit.condition = Some(state.stack.pop().unwrap_or(AbsVal::Top));
         }
         _ => {
             // Operand positions (from the top) of the written memory range `(offset, length)`.

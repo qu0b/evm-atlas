@@ -25,6 +25,14 @@ const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
+const LT: u8 = 0x10;
+const GT: u8 = 0x11;
+const ISZERO: u8 = 0x15;
+const DIV: u8 = 0x04;
+const SHR: u8 = 0x1c;
+const SHL: u8 = 0x1b;
+const DUP1: u8 = 0x80;
+const DUP2: u8 = 0x81;
 const JUMPDEST: u8 = 0x5b;
 const PUSH1: u8 = 0x60;
 const SWAP1: u8 = 0x90;
@@ -140,6 +148,35 @@ fn compiled_contracts_report_exactly_their_layout() {
             "VyperRoleProbe" => ["0x0 w", "map 0x1 rw", "map 0x2 r"]
                 .map(String::from)
                 .to_vec(),
+            // Besides the first slot of every array: the elements that the first iterations of `sum`
+            // read (0x1, 0x2), and the second member of a point (0x7).
+            "ArrayProbe" => [
+                "0x0 rw",
+                "0x1 r",
+                "0x2 r",
+                "0x5 w",
+                "0x6 rw",
+                "0x7 rw",
+                "0xc rw",
+                "0xe r",
+                "0x10 r",
+                "map 0x16 r",
+                "0x17 w",
+                "0x3ff r",
+            ]
+            .map(String::from)
+            .to_vec(),
+            "VyperArrayProbe" => {
+                // Two variables behind an array of 10^29 items at slot 30.
+                let behind = |n: u128| format!("0x{:064x}", 10u128.pow(29) + 30 + n);
+                let small = [
+                    "0x0 w", "0x1 rw", "0x6 r", "0x7 r", "0x11 r", "0x13 r", "0x1e w",
+                ];
+                let mut slots = small.map(String::from).to_vec();
+                slots.push(format!("{} w", behind(0)));
+                slots.push(format!("map {} rw", behind(1)));
+                slots
+            }
             "NamespaceProbe" => namespaced.to_vec(),
             other => panic!("unknown contract {other}"),
         };
@@ -155,7 +192,7 @@ fn compiled_contracts_report_exactly_their_layout() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 40);
+    assert_eq!(rows, 57);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -317,6 +354,174 @@ fn paths_that_store_different_slots_last_do_not_agree() {
     assert_eq!(storage(&program(7, 7)), ["map 0x7 r"]);
     // Both paths are explored on their own first, so both slots are found and nothing else.
     assert_eq!(storage(&program(7, 8)), ["map 0x7 r", "map 0x8 r"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arrays in place
+// ---------------------------------------------------------------------------------------------
+
+const ARGUMENT: [u8; 3] = [PUSH1, 4, CALLDATALOAD];
+
+/// `x = <number>; if (<compare>) goto ok; stop(); ok: sload(<address>)`, where `compare` leaves a
+/// condition on top of `x` and `address` starts with `x`.
+fn checked(number: &[u8], compare: &[u8], address: &[u8]) -> Vec<u8> {
+    let mut code = concat(&[number, compare]);
+    let ok = code.len() as u8 + 4;
+    code.extend([PUSH1, ok, JUMPI, STOP, JUMPDEST]);
+    concat(&[&code, address, &READ])
+}
+
+/// `x < 5`, with the operands in the order that compilers use.
+const BELOW_5: [u8; 4] = [PUSH1, 5, DUP2, LT];
+/// `<address> = 7 + x`.
+const BEHIND_7: [u8; 3] = [PUSH1, 7, ADD];
+
+#[test]
+fn an_index_that_was_checked_leads_to_the_start_of_the_array() {
+    let program = |compare: &[u8]| storage(&checked(&ARGUMENT, compare, &BEHIND_7));
+    for accepted in [
+        &BELOW_5[..],
+        &[DUP1, PUSH1, 5, GT],                           // 5 > x
+        &[PUSH1, 4, DUP2, GT, ISZERO],                   // !(x > 4)
+        &[DUP1, PUSH1, 4, LT, ISZERO],                   // !(4 < x)
+        &[PUSH1, 5, DUP2, LT, ISZERO, ISZERO],           // negated twice
+        &[PUSH1, 9, SLOAD, DUP2, LT],                    // x < length of a Vyper array
+        &[PUSH1, 1, PUSH1, 5, DUP1 + 2, LT, SWAP1, POP], // with another item in between
+    ] {
+        let slots = program(accepted);
+        assert!(
+            slots.contains(&"0x7 r".to_string()),
+            "{accepted:x?}: {slots:?}"
+        );
+    }
+    for rejected in [
+        &[PUSH1, 1][..],                            // no check
+        &[PUSH1, 5, DUP2, GT],                      // x > 5
+        &[PUSH1, 5, DUP2, LT, ISZERO],              // x >= 5
+        &[DUP1, PUSH1, 5, LT],                      // 5 < x
+        &[PUSH1, 5, DUP2, 0x14],                    // x == 5 is no bound
+        &[PUSH1, 5, CALLDATASIZE, LT],              // another number
+        &[CALLDATASIZE, DUP2, LT],                  // an unknown bound
+        &[PUSH1, 0, DUP2, LT],                      // never true
+        &[&BELOW_5[..], &[POP, PUSH1, 1]].concat(), // the result does not decide
+    ] {
+        assert!(program(rejected).is_empty(), "{rejected:x?}");
+    }
+    // A hash may be below a bound of more than 128 bits, so that one does not rule out a pointer.
+    let below = |bound: &[u8]| {
+        let push = [PUSH1 + bound.len() as u8 - 1];
+        program(&concat(&[&push, bound, &[DUP2, LT]]))
+    };
+    assert_eq!(below(&[0x7f; 16]), ["0x7 r"]);
+    assert!(below(&[0x7f; 17]).is_empty());
+}
+
+#[test]
+fn a_bound_from_elsewhere_is_not_the_length_of_an_array() {
+    // `if (x < end) sload(7 + x)`, where `end` was pushed by the block before.
+    let program = |number: &[u8]| {
+        let mut code = concat(&[&[PUSH1, 9], number]);
+        let check = code.len() as u8 + 3;
+        code.extend([PUSH1, check, JUMP, JUMPDEST, DUP2, DUP2, LT]);
+        let ok = code.len() as u8 + 4;
+        code.extend([PUSH1, ok, JUMPI, STOP, JUMPDEST]);
+        storage(&concat(&[&code, &BEHIND_7, &READ]))
+    };
+    // This may be a pointer to one of the slots before `end`, and 7 the offset of a member.
+    assert!(program(&ARGUMENT).is_empty());
+    assert_eq!(program(&[PUSH1, 1]), ["0x8 r"]);
+}
+
+#[test]
+fn a_loop_variable_is_not_an_index() {
+    // p = <start>; do sstore(p, 0), p++ while (p < 27); where the end is written at the check
+    let program = |start: &[u8]| {
+        let mut code = concat(&[
+            start,
+            &[JUMPDEST, PUSH1, 27, DUP2, LT, ISZERO, PUSH1, 0, JUMPI],
+        ]);
+        let exit = code.len() - 2;
+        code.extend([PUSH1, 0, DUP2, SSTORE, PUSH1, 1, ADD]);
+        code.extend([PUSH1, start.len() as u8, JUMP]);
+        code[exit] = code.len() as u8;
+        code.extend([JUMPDEST, STOP]);
+        storage(&code)
+    };
+    assert_eq!(program(&[PUSH1, 7]), ["0x7 w", "0x8 w", "0x9 w"]);
+    // A slot that the caller chooses is one of an array at 0, as far as the code tells.
+    assert_eq!(program(&ARGUMENT), ["0x0 w"]);
+}
+
+#[test]
+fn a_check_on_the_other_branch_proves_nothing() {
+    // if (x < 5) stop(); sload(7 + x)
+    let mut code = concat(&[&ARGUMENT, &BELOW_5]);
+    let stop = code.len() as u8 + 3 + BEHIND_7.len() as u8 + READ.len() as u8;
+    code.extend([PUSH1, stop, JUMPI]);
+    code.extend(concat(&[&BEHIND_7, &READ, &[JUMPDEST, STOP]]));
+    assert!(storage(&code).is_empty());
+    // With the check negated, the same access is the element of an array.
+    code.insert(ARGUMENT.len() + BELOW_5.len(), ISZERO);
+    code[ARGUMENT.len() + BELOW_5.len() + 2] += 1;
+    assert_eq!(storage(&code), ["0x7 r"]);
+}
+
+#[test]
+fn only_arithmetic_that_keeps_the_bounds_leads_to_an_array() {
+    let program = |address: &[u8]| storage(&checked(&ARGUMENT, &BELOW_5, address));
+    // Structs of two slots, and their second member.
+    assert_eq!(program(&[PUSH1, 2, MUL, PUSH1, 7, ADD]), ["0x7 r"]);
+    assert_eq!(
+        program(&[PUSH1, 1, SHL, PUSH1, 7, ADD, PUSH1, 1, ADD]),
+        ["0x8 r"]
+    );
+    // Packed elements.
+    assert_eq!(program(&[PUSH1, 5, SHR, PUSH1, 7, ADD]), ["0x7 r"]);
+    let divided = [PUSH1, 0x20, SWAP1, DIV, PUSH1, 7, ADD];
+    assert_eq!(program(&divided), ["0x7 r"]);
+    // An array at slot 0, and the sum of two indices.
+    assert_eq!(program(&[]), ["0x0 r"]);
+    assert_eq!(program(&[DUP1, ADD, PUSH1, 7, ADD]), ["0x7 r"]);
+
+    let negative = concat(&[&push32([0xff; 32]), &[ADD, PUSH1, 7, ADD]]);
+    let not = [0x19, PUSH1, 7, ADD];
+    let scaled_by_unknown = [CALLDATASIZE, MUL, PUSH1, 7, ADD];
+    let divided_by_zero = [PUSH1, 0, SWAP1, DIV, PUSH1, 7, ADD];
+    let shifted_out = [PUSH1, 0xff, SHL, PUSH1, 7, ADD];
+    let overflow = concat(&[&[PUSH1, 1, PUSH1, 0x7f, SHL, MUL], &BEHIND_7]);
+    for lost in [
+        &negative[..],
+        &not,
+        &scaled_by_unknown,
+        &divided_by_zero,
+        &shifted_out,
+        &overflow,
+    ] {
+        assert!(program(lost).is_empty(), "{lost:x?}");
+    }
+}
+
+#[test]
+fn a_loop_over_slots_does_not_start_at_zero() {
+    // for (p = <start>; p < <end>; p += 2) sstore(p + 1, 0), as solc clears an array of structs
+    let program = |start: &[u8], end: &[u8]| {
+        let start = concat(&[end, start]);
+        let mut code = concat(&[
+            &start,
+            &[JUMPDEST, DUP2, DUP2, LT, ISZERO, PUSH1, 0, JUMPI],
+            &[PUSH1, 0, DUP2, PUSH1, 1, ADD, SSTORE, PUSH1, 2, ADD],
+            &[PUSH1, start.len() as u8, JUMP],
+        ]);
+        code[start.len() + 6] = code.len() as u8;
+        code.extend([JUMPDEST, STOP]);
+        storage(&code)
+    };
+    // The first iterations are followed one by one, and the rest is known to come after them.
+    let first = ["0x8 w", "0xa w", "0xc w"];
+    assert_eq!(sorted(program(&[PUSH1, 7], &[PUSH1, 27])), first);
+    assert_eq!(program(&[PUSH1, 7], &[CALLDATASIZE]), first);
+    // Without a known start, the slot of the member would only be its offset.
+    assert!(program(&ARGUMENT, &[PUSH1, 27]).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

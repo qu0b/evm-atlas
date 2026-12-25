@@ -1,7 +1,8 @@
+use super::bounds::assume;
 use super::domain::{
     AbsState, AbsVal, CfaResult, EntryConstants, Frontier, StorageAccess, is_likely_bitmask,
 };
-use super::step::{Facts, Program, step_insn};
+use super::step::{Exit, Facts, Program, step_insn};
 use super::word::Word;
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
@@ -80,18 +81,10 @@ fn explore_function(
         out.blocks.insert(block_pc);
 
         let b_insns = &insns[blk.insn_start..blk.insn_end];
-        let mut jump_target_val: Option<AbsVal> = None;
-        let mut jump_cond_val: Option<AbsVal> = None;
+        let mut exit = Exit::default();
 
         for insn in b_insns {
-            step_insn(
-                &mut state,
-                insn,
-                program,
-                &mut jump_target_val,
-                &mut jump_cond_val,
-                facts.as_deref_mut(),
-            );
+            step_insn(&mut state, insn, program, &mut exit, facts.as_deref_mut());
         }
 
         let Some(last_insn) = b_insns.last() else {
@@ -99,7 +92,8 @@ fn explore_function(
         };
         match last_insn.opcode.byte {
             0x56 => {
-                if let Some(target_pc) = jump_target_val
+                if let Some(target_pc) = exit
+                    .target
                     .as_ref()
                     .and_then(AbsVal::as_usize)
                     .filter(|pc| cfg.valid_jumpdests.contains(pc))
@@ -114,7 +108,8 @@ fn explore_function(
                 }
             }
             0x57 => {
-                let resolved_true = jump_target_val
+                let resolved_true = exit
+                    .target
                     .as_ref()
                     .and_then(AbsVal::as_usize)
                     .filter(|pc| cfg.valid_jumpdests.contains(pc));
@@ -129,18 +124,25 @@ fn explore_function(
                     .iter()
                     .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
                     .map(|e| e.target_pc);
-                let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
+                let const_cond = exit.condition.as_ref().and_then(AbsVal::as_branch_cond);
                 if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false) {
                     out.unresolved_jump = true;
                 }
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
                 {
-                    frontier.push(tpc, state.clone());
+                    let mut state = state.clone();
+                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                        assume(&mut state, b_insns, compared, true);
+                    }
+                    frontier.push(tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
+                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                        assume(&mut state, b_insns, compared, false);
+                    }
                     frontier.push(fpc, state);
                 }
             }
@@ -286,7 +288,7 @@ fn explore<'a>(
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0usize, AbsState::new());
+    frontier.push(0, AbsState::new());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -315,20 +317,14 @@ fn explore<'a>(
             }
 
             let b_insns = &insns[blk.insn_start..blk.insn_end];
-            let mut jump_target_val: Option<AbsVal> = None;
-            let mut jump_cond_val: Option<AbsVal> = None;
+            let mut exit = Exit::default();
 
             for insn in b_insns {
-                step_insn(
-                    &mut state,
-                    insn,
-                    &program,
-                    &mut jump_target_val,
-                    &mut jump_cond_val,
-                    Some(&mut facts),
-                );
+                step_insn(&mut state, insn, &program, &mut exit, Some(&mut facts));
             }
-            unresolved_jump |= jump_target_val.is_some_and(|target| target.as_word32().is_none());
+            unresolved_jump |= exit
+                .target
+                .is_some_and(|target| target.as_word32().is_none());
 
             // Enqueue successor states
             let Some(last_insn) = b_insns.last() else {
@@ -337,7 +333,8 @@ fn explore<'a>(
             match last_insn.opcode.byte {
                 0x56 => {
                     // JUMP
-                    if let Some(target_pc) = jump_target_val
+                    if let Some(target_pc) = exit
+                        .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
                         .filter(|pc| cfg.valid_jumpdests.contains(pc))
@@ -358,7 +355,8 @@ fn explore<'a>(
                 }
                 0x57 => {
                     // JUMPI: propagate CALLVALUE == 0 guard onto the non-reverting branch!
-                    let true_pc = jump_target_val
+                    let true_pc = exit
+                        .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
                         .filter(|pc| cfg.valid_jumpdests.contains(pc))
@@ -385,14 +383,18 @@ fn explore<'a>(
                     }
 
                     // Constant-fold condition if known!
-                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
+                    let const_cond = exit.condition.as_ref().and_then(AbsVal::as_branch_cond);
                     let take_true = const_cond != Some(false);
                     let take_false = const_cond != Some(true);
 
                     let mut true_state = state.clone();
                     let mut false_state = state;
 
-                    match jump_cond_val {
+                    if let Some(compared) = &exit.compared {
+                        assume(&mut true_state, b_insns, compared, true);
+                        assume(&mut false_state, b_insns, compared, false);
+                    }
+                    match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
                             true_state.callvalue_guarded = true;

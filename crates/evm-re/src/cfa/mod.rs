@@ -5,6 +5,7 @@
 //! for exact `LOG1..LOG4` `topic0` extraction, and identifies global/dominating
 //! `CALLVALUE == 0` revert guards.
 
+mod bounds;
 mod domain;
 #[cfg(test)]
 mod lockstep;
