@@ -10,8 +10,35 @@ use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_STATES_TOTAL: usize = 24_000;
+/// Storage accesses and custom errors come from one exploration per contract, so it may be longer.
+const MAX_STATES_FOR_FACTS: usize = 4 * MAX_STATES_TOTAL;
+/// Blocks of compiled contracts have about ten instructions. Hostile ones have thousands, so a limit on
+/// states alone would allow seconds.
+const MAX_STEPS_PER_STATE: usize = 64;
 const PRECISE_VISITS_PER_KEY: usize = 3;
 const PRECISE_VISITS_PER_FUNCTION_KEY: usize = 2;
+/// For a function that has a jump with an unknown target otherwise. Not for facts: a loop over the slots of
+/// an array would be followed for as many turns, and each of its elements would look like a variable.
+const PRECISE_VISITS_ON_RETRY: usize = 8;
+
+/// How much of its limit on states an exploration has used.
+#[derive(Debug, Clone, Copy, Default)]
+struct Effort {
+    states: usize,
+    steps: usize,
+}
+
+impl Effort {
+    fn add_block(&mut self, instructions: usize) {
+        self.states += 1;
+        self.steps += instructions;
+    }
+
+    /// In states. One with more instructions than allowed counts as several.
+    fn total(self) -> usize {
+        self.states.max(self.steps / MAX_STEPS_PER_STATE)
+    }
+}
 
 impl CfaResult {
     /// Context-sensitive reachability starting from a single function `entry_pc`.
@@ -28,8 +55,18 @@ impl CfaResult {
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
-        let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
-        let explored = explore_function(insns, cfg, &program, entry_pc, max_states, None);
+        let program = Program::new(insns, HashOrder::default());
+        let explore = |max_states, visits| {
+            explore_function(insns, cfg, &program, entry_pc, max_states, visits, None)
+        };
+        let mut explored = explore(max_states, PRECISE_VISITS_PER_FUNCTION_KEY);
+        if explored.unresolved_jump {
+            let left = max_states.saturating_sub(explored.effort.total());
+            let retried = explore(left, PRECISE_VISITS_ON_RETRY);
+            if !retried.unresolved_jump && retried.waiting.is_empty() {
+                explored = retried;
+            }
+        }
         let mut blocks = explored.blocks;
         if !explored.waiting.is_empty() {
             close_over_written_targets(insns, cfg, &mut blocks, explored.waiting, max_states);
@@ -46,7 +83,7 @@ struct FunctionExploration {
     waiting: Vec<usize>,
     /// Some path ended at a jump whose target is unknown.
     unresolved_jump: bool,
-    states: usize,
+    effort: Effort,
 }
 
 fn explore_function(
@@ -55,6 +92,7 @@ fn explore_function(
     program: &Program<'_>,
     entry_pc: usize,
     max_states: usize,
+    precise_visits: usize,
     mut facts: Option<&mut Facts>,
 ) -> FunctionExploration {
     let mut out = FunctionExploration::default();
@@ -64,14 +102,14 @@ fn explore_function(
 
     let mut frontier = Frontier::new(
         max_states,
-        PRECISE_VISITS_PER_FUNCTION_KEY,
+        precise_visits,
         &cfg.valid_jumpdests,
         BTreeSet::new(),
     );
     frontier.push(entry_pc, entry_pc, AbsState::new());
 
     while let Some((block_pc, mut state)) = frontier.pop() {
-        if out.states >= max_states {
+        if out.effort.total() >= max_states {
             let waiting = std::iter::from_fn(|| frontier.pop()).map(|(pc, _)| pc);
             out.waiting = std::iter::once(block_pc).chain(waiting).collect();
             break;
@@ -79,14 +117,15 @@ fn explore_function(
         let Some(blk) = cfg.blocks.get(&block_pc) else {
             continue;
         };
-        out.states += 1;
+        let b_insns = &insns[blk.insn_start..blk.insn_end];
+        out.effort.add_block(b_insns.len());
         out.blocks.insert(block_pc);
 
-        let b_insns = &insns[blk.insn_start..blk.insn_end];
         let mut exit = Exit::default();
 
         for insn in b_insns {
-            step_insn(&mut state, insn, program, &mut exit, facts.as_deref_mut());
+            let (values, facts) = (&mut frontier.values, facts.as_deref_mut());
+            step_insn(&mut state, insn, program, values, &mut exit, facts);
         }
 
         let Some(last_insn) = b_insns.last() else {
@@ -130,17 +169,19 @@ fn explore_function(
                 if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false) {
                     out.unresolved_jump = true;
                 }
+                let test = program.block_test(blk.insn_start, blk.insn_end);
+                let compared = exit.compared.as_ref();
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
                 {
                     let mut state = state.clone();
-                    assume(&mut state, b_insns, exit.compared.as_ref(), true);
+                    assume(&mut state, &test, compared, true, &mut frontier.values);
                     frontier.push(block_pc, tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
-                    assume(&mut state, b_insns, exit.compared.as_ref(), false);
+                    assume(&mut state, &test, compared, false, &mut frontier.values);
                     frontier.push(block_pc, fpc, state);
                 }
             }
@@ -206,8 +247,8 @@ pub fn run_rc_cfa(
     cfg: &ControlFlowGraph,
     extra_roots: &[usize],
 ) -> CfaResult {
-    let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
-    explore(insns, cfg, &program, extra_roots).result
+    let program = Program::new(insns, HashOrder::default());
+    explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL).result
 }
 
 /// What is known about a contract over every path from PC 0.
@@ -233,14 +274,21 @@ fn facts_in_order(
     cfg: &ControlFlowGraph,
     order: HashOrder,
 ) -> (ContractFacts, OrderEvidence) {
-    let program = Program::new(insns, &cfg.valid_jumpdests, order);
+    let program = Program::new(insns, order);
     let Exploration {
         result,
         frontier,
         mut facts,
         mut explored,
         unresolved_jump,
-    } = explore(insns, cfg, &program, &[]);
+    } = explore(insns, cfg, &program, &[], MAX_STATES_FOR_FACTS);
+    // Before the states below, so that only one set of them is in memory.
+    let entry_constants = if result.hit_state_cap {
+        drop(frontier);
+        EntryConstants::new()
+    } else {
+        frontier.entry_constants()
+    };
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
@@ -249,39 +297,38 @@ fn facts_in_order(
             if !explored.contains(&pc) {
                 // Without budget left, every block is still read on its own.
                 let states = budget.max(1);
-                let found = explore_function(insns, cfg, &program, pc, states, Some(&mut facts));
+                let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
+                let facts = Some(&mut facts);
+                let found = explore_function(insns, cfg, &program, pc, states, visits, facts);
                 explored.extend(found.blocks);
-                budget = budget.saturating_sub(found.states);
+                budget = budget.saturating_sub(found.effort.total());
             }
         }
     }
     let known = ContractFacts {
-        entry_constants: if result.hit_state_cap {
-            EntryConstants::new()
-        } else {
-            frontier.entry_constants()
-        },
+        entry_constants,
         storage: facts.storage,
         data_words: facts.data_words,
     };
     (known, facts.hash_order)
 }
 
-struct Exploration<'a> {
+struct Exploration {
     result: CfaResult,
-    frontier: Frontier<'a>,
+    frontier: Frontier,
     facts: Facts,
     explored: BTreeSet<usize>,
     /// Some path ended at a jump whose target is unknown.
     unresolved_jump: bool,
 }
 
-fn explore<'a>(
+fn explore(
     insns: &[Instruction],
-    cfg: &'a ControlFlowGraph,
+    cfg: &ControlFlowGraph,
     program: &Program<'_>,
     extra_roots: &[usize],
-) -> Exploration<'a> {
+    max_states: usize,
+) -> Exploration {
     let mut result = CfaResult::default();
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
     // There are only as many contexts as literals in the code, so loops cannot add any.
@@ -292,11 +339,12 @@ fn explore<'a>(
         .filter(|word| !is_likely_bitmask(word))
         .collect();
     let mut frontier = Frontier::new(
-        MAX_STATES_TOTAL,
+        max_states,
         PRECISE_VISITS_PER_KEY,
         &cfg.valid_jumpdests,
         topics,
     );
+    let mut effort = Effort::default();
     let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
     let mut unresolved_jump = false;
@@ -316,7 +364,7 @@ fn explore<'a>(
 
     loop {
         while let Some((block_pc, mut state)) = frontier.pop() {
-            if result.states_explored >= MAX_STATES_TOTAL {
+            if effort.total() >= max_states {
                 result.hit_state_cap = true;
                 break;
             }
@@ -324,7 +372,8 @@ fn explore<'a>(
                 continue;
             };
 
-            result.states_explored += 1;
+            let b_insns = &insns[blk.insn_start..blk.insn_end];
+            effort.add_block(b_insns.len());
             explored.insert(block_pc);
 
             if seeded_from_zero {
@@ -334,11 +383,11 @@ fn explore<'a>(
                     .or_insert(state.callvalue_guarded);
             }
 
-            let b_insns = &insns[blk.insn_start..blk.insn_end];
             let mut exit = Exit::default();
 
             for insn in b_insns {
-                step_insn(&mut state, insn, program, &mut exit, Some(&mut facts));
+                let (values, facts) = (&mut frontier.values, Some(&mut facts));
+                step_insn(&mut state, insn, program, values, &mut exit, facts);
             }
             unresolved_jump |= exit
                 .target
@@ -408,8 +457,10 @@ fn explore<'a>(
                     let mut true_state = state.clone();
                     let mut false_state = state;
 
-                    assume(&mut true_state, b_insns, exit.compared.as_ref(), true);
-                    assume(&mut false_state, b_insns, exit.compared.as_ref(), false);
+                    let test = program.block_test(blk.insn_start, blk.insn_end);
+                    let (compared, values) = (exit.compared.as_ref(), &mut frontier.values);
+                    assume(&mut true_state, &test, compared, true, values);
+                    assume(&mut false_state, &test, compared, false, values);
                     match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
@@ -461,6 +512,7 @@ fn explore<'a>(
         }
     }
 
+    result.states_explored = effort.states;
     result.resolved_log_topics = std::mem::take(&mut facts.log_topics);
     Exploration {
         result,

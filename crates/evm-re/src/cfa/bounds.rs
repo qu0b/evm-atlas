@@ -5,6 +5,7 @@
 //! Legacy solc also tests the result of a `try` twice, with the copies one `DUP1` apart.
 
 use super::domain::{AbsState, AbsVal};
+use super::values::Values;
 use crate::disasm::Instruction;
 
 const LT: u8 = 0x10;
@@ -51,77 +52,146 @@ impl Names {
     }
 }
 
-/// Narrow every copy of a value that `block`, which ends with a `JUMPI`, tested against zero or found to
-/// be below a bound. `state` is the one after the jump, which was `taken` or not, and `compared` the last
-/// comparison.
-pub(super) fn assume(
-    state: &mut AbsState,
-    block: &[Instruction],
-    compared: Option<&Comparison>,
-    taken: bool,
-) {
-    let mut names = Names {
-        stack: Vec::new(),
-        next_entry: block.len(),
-    };
-    let mut operands = vec![[usize::MAX; 2]; block.len()];
-    let mut condition = usize::MAX;
-    for (name, insn) in block.iter().enumerate() {
-        match insn.opcode.byte {
-            op @ 0x80..=0x8f => {
-                let copy = names.at(usize::from(op - 0x80));
-                names.stack.push(copy);
-            }
-            op @ 0x90..=0x9f => {
-                let depth = usize::from(op - 0x8f);
-                names.at(depth);
-                let top = names.stack.len() - 1;
-                names.stack.swap(top, top - depth);
-            }
-            JUMPI => {
-                names.pop();
-                condition = names.pop();
-            }
-            _ => {
-                for i in 0..usize::from(insn.opcode.inputs) {
-                    let operand = names.pop();
-                    if let Some(slot) = operands[name].get_mut(i) {
-                        *slot = operand;
+/// What the `JUMPI` at the end of a block tests, and where on the stack behind it copies are left. It only
+/// depends on the instructions, so all states share it.
+#[derive(Debug, Default)]
+pub(super) struct BlockTest {
+    /// The condition, then the operand of the `ISZERO` that computed it, and so on.
+    conditions: Vec<Condition>,
+    /// The innermost condition, if it is an `LT` or `GT`.
+    comparison: Option<Compared>,
+}
+
+#[derive(Debug)]
+struct Condition {
+    /// Depths of its copies.
+    copies: Vec<usize>,
+    /// Whether it is 1 if it is not zero.
+    is_flag: bool,
+}
+
+#[derive(Debug)]
+struct Compared {
+    pc: usize,
+    op: u8,
+    /// By operand, top of the stack first.
+    copies: [Vec<usize>; 2],
+    /// Opcodes that computed the operands, if they did not come from another block.
+    written_by: [Option<u8>; 2],
+}
+
+impl BlockTest {
+    pub(super) fn new(block: &[Instruction]) -> Self {
+        let mut names = Names {
+            stack: Vec::new(),
+            next_entry: block.len(),
+        };
+        let mut operands = vec![[usize::MAX; 2]; block.len()];
+        let mut condition = usize::MAX;
+        for (name, insn) in block.iter().enumerate() {
+            match insn.opcode.byte {
+                op @ 0x80..=0x8f => {
+                    let copy = names.at(usize::from(op - 0x80));
+                    names.stack.push(copy);
+                }
+                op @ 0x90..=0x9f => {
+                    let depth = usize::from(op - 0x8f);
+                    names.at(depth);
+                    let top = names.stack.len() - 1;
+                    names.stack.swap(top, top - depth);
+                }
+                JUMPI => {
+                    names.pop();
+                    condition = names.pop();
+                }
+                _ => {
+                    for i in 0..usize::from(insn.opcode.inputs) {
+                        let operand = names.pop();
+                        if let Some(slot) = operands[name].get_mut(i) {
+                            *slot = operand;
+                        }
+                    }
+                    if insn.opcode.outputs > 0 {
+                        names.stack.push(name);
                     }
                 }
-                if insn.opcode.outputs > 0 {
-                    names.stack.push(name);
-                }
             }
         }
-    }
 
-    let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
-    let mut holds = taken;
-    loop {
-        // What is not zero is only known if it is a flag.
-        let is_flag = matches!(opcode(condition), Some(LT..=EQ | ISZERO));
-        if !holds || is_flag {
-            let copies = names.stack.iter().rev().zip(state.stack.iter_mut().rev());
-            for (_, value) in copies.filter(|(name, v)| **name == condition && v.is_unknown()) {
-                *value = AbsVal::from_u64(u64::from(holds));
+        let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
+        let copies = |of: usize| {
+            let stack = names.stack.iter().rev().enumerate();
+            let copies = stack.filter(|(_, name)| **name == of);
+            copies.map(|(depth, _)| depth).collect::<Vec<_>>()
+        };
+        let mut test = Self::default();
+        loop {
+            test.conditions.push(Condition {
+                copies: copies(condition),
+                is_flag: matches!(opcode(condition), Some(LT..=EQ | ISZERO)),
+            });
+            if opcode(condition) != Some(ISZERO) {
+                break;
             }
+            condition = operands[condition][0];
         }
-        if opcode(condition) != Some(ISZERO) {
-            break;
+        if let Some(op @ (LT | GT)) = opcode(condition) {
+            test.comparison = Some(Compared {
+                pc: block[condition].pc,
+                op,
+                copies: operands[condition].map(copies),
+                written_by: operands[condition].map(opcode),
+            });
         }
-        condition = operands[condition][0];
-        holds = !holds;
+        test
     }
-    let (Some(op @ (LT | GT)), Some(compared)) = (opcode(condition), compared) else {
+}
+
+/// Narrow every copy of a value that a block tested against zero or found to be below a bound. `state` is
+/// the one after the jump, which was `taken` or not, and `compared` the last comparison.
+pub(super) fn assume(
+    state: &mut AbsState,
+    test: &BlockTest,
+    compared: Option<&Comparison>,
+    taken: bool,
+    values: &mut Values,
+) {
+    let height = state.stack.len();
+    let mut narrow = |copies: &[usize], narrowed: &dyn Fn(AbsVal) -> AbsVal| {
+        for at in copies
+            .iter()
+            .filter_map(|depth| height.checked_sub(depth + 1))
+        {
+            let value = narrowed(values.get(state.stack[at]));
+            state.stack[at] = values.id(value);
+        }
+    };
+    let mut holds = taken;
+    for (i, condition) in test.conditions.iter().enumerate() {
+        if i > 0 {
+            holds = !holds;
+        }
+        // What is not zero is only known if it is a flag.
+        if !holds || condition.is_flag {
+            let known = AbsVal::from_u64(u64::from(holds));
+            narrow(&condition.copies, &|v| {
+                if v.is_unknown() { known } else { v }
+            });
+        }
+    }
+    let (Some(test), Some(compared)) = (&test.comparison, compared) else {
         return;
     };
-    if block[condition].pc != compared.pc {
+    if test.pc != compared.pc {
         return;
     }
     // `a < b` holds, or its negation `b <= a`; the same with `a` and `b` swapped for `GT`.
-    let (lesser, greater) = if (op == LT) == holds { (0, 1) } else { (1, 0) };
-    let written_by = opcode(operands[condition][greater]);
+    let (lesser, greater) = if (test.op == LT) == holds {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let written_by = test.written_by[greater];
     let limit = match compared.operands[greater].range() {
         Some((_, high)) => high,
         None if written_by == Some(SLOAD) => MAX_STORED_BOUND,
@@ -136,9 +206,5 @@ pub(super) fn assume(
     let Some(high) = limit.checked_sub(u128::from(holds)) else {
         return;
     };
-    let number = operands[condition][lesser];
-    let copies = names.stack.iter().rev().zip(state.stack.iter_mut().rev());
-    for (_, value) in copies.filter(|(name, _)| **name == number) {
-        *value = value.at_most(high);
-    }
+    narrow(&test.copies[lesser], &|v| v.at_most(high));
 }

@@ -1,0 +1,225 @@
+//! What RC-CFA spends its budget on: more states for facts, more visits for unresolved jumps, and an end
+//! to code whose states are expensive.
+
+use evm_re::analyze_bytecode;
+use evm_re::cfa::{CfaResult, run_rc_cfa};
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::disassemble;
+use std::collections::BTreeMap;
+
+const ADD: u8 = 0x01;
+const EQ: u8 = 0x14;
+const ISZERO: u8 = 0x15;
+const SHL: u8 = 0x1b;
+const CALLER: u8 = 0x33;
+const TIMESTAMP: u8 = 0x42;
+const POP: u8 = 0x50;
+const MLOAD: u8 = 0x51;
+const MSTORE: u8 = 0x52;
+const SLOAD: u8 = 0x54;
+const JUMP: u8 = 0x56;
+const JUMPI: u8 = 0x57;
+const JUMPDEST: u8 = 0x5b;
+const DUP1: u8 = 0x80;
+const DUP2: u8 = 0x81;
+const LOG1: u8 = 0xa1;
+const STOP: u8 = 0x00;
+
+/// Bytecode with jump targets by name.
+#[derive(Default)]
+struct Code {
+    bytes: Vec<u8>,
+    labels: BTreeMap<String, usize>,
+    uses: Vec<(usize, String)>,
+}
+
+impl Code {
+    fn ops(&mut self, ops: &[u8]) -> &mut Self {
+        self.bytes.extend(ops);
+        self
+    }
+
+    fn push(&mut self, value: u8) -> &mut Self {
+        self.ops(&[0x60, value])
+    }
+
+    fn push_label(&mut self, name: &str) -> &mut Self {
+        self.uses.push((self.bytes.len() + 1, name.to_string()));
+        self.ops(&[0x61, 0, 0])
+    }
+
+    fn label(&mut self, name: &str) -> &mut Self {
+        let known = self.labels.insert(name.to_string(), self.bytes.len());
+        assert!(known.is_none(), "test bug: {name} is defined twice");
+        self.ops(&[JUMPDEST])
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, name) in &self.uses {
+            let pc = u16::try_from(self.labels[name]).expect("fits PUSH2");
+            self.bytes[*at..at + 2].copy_from_slice(&pc.to_be_bytes());
+        }
+        assert!(self.bytes.len() <= 24_576);
+        self.bytes
+    }
+}
+
+fn whole_contract(code: &[u8]) -> CfaResult {
+    let insns = disassemble(code);
+    run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[])
+}
+
+/// Whether a jump of the function at PC 0 stays unresolved within `max_states`.
+fn is_unresolved(code: &[u8], max_states: usize) -> bool {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, max_states).1
+}
+
+fn value_slots(code: &[u8]) -> Vec<String> {
+    let slots = analyze_bytecode(code).0.symbolic.storage_slots;
+    slots.into_iter().map(|s| s.slot).collect()
+}
+
+/// A function that runs `body` and then may call itself from many places, so that it has more contexts
+/// than any budget allows.
+fn recursion_behind(body: &[u8]) -> Vec<u8> {
+    let mut code = Code::default();
+    code.push_label("end").push_label("f").ops(&[JUMP]);
+    code.label("f").ops(body);
+    for site in 0..12 {
+        let (back, skip) = (format!("back{site}"), format!("skip{site}"));
+        code.ops(&[TIMESTAMP]).push_label(&skip).ops(&[JUMPI]);
+        code.push_label(&back).push_label("f").ops(&[JUMP]);
+        code.label(&back).label(&skip);
+    }
+    code.ops(&[JUMP]).label("end").ops(&[STOP]);
+    code.finish()
+}
+
+#[test]
+fn long_blocks_use_up_the_budget_sooner() {
+    let short = whole_contract(&recursion_behind(&[TIMESTAMP, POP]));
+    assert!(short.hit_state_cap);
+    assert_eq!(short.states_explored, 24_000);
+
+    let pairs = 11_000;
+    let body = [&[TIMESTAMP][..], &[DUP1, ADD].repeat(pairs), &[POP]].concat();
+    let long = whole_contract(&recursion_behind(&body));
+    assert!(long.hit_state_cap);
+    // Every fourth state at most is one of the long block, and it takes 22,000 instructions.
+    assert!(long.states_explored > 70, "{}", long.states_explored);
+    assert!(long.states_explored < 2_400, "{}", long.states_explored);
+}
+
+#[test]
+fn one_long_block_is_no_reason_to_stop() {
+    let mut code = Code::default();
+    code.ops(&[TIMESTAMP]).ops(&[DUP1, ADD].repeat(11_000));
+    code.push_label("log").ops(&[JUMP]);
+    code.label("log").ops(&[0x7f]).ops(&[0x77; 32]);
+    code.push(0).push(0).ops(&[LOG1, STOP]);
+    let cfa = whole_contract(&code.finish());
+    assert!(!cfa.hit_state_cap);
+    assert_eq!(cfa.resolved_log_topics.len(), 1);
+}
+
+/// A slot below everything that `levels` three-way branches push. Each arm pushes its own address, so
+/// contexts multiply, and the slot is only read behind all of them.
+fn slot_behind_branches(levels: usize) -> Vec<u8> {
+    let mut code = Code::default();
+    code.push(0x2a);
+    for level in 0..levels {
+        let next = format!("join{level}");
+        let arms = ["a", "b", "c"].map(|arm| format!("{arm}{level}"));
+        for arm in &arms[..2] {
+            code.ops(&[TIMESTAMP]).push_label(arm).ops(&[JUMPI]);
+        }
+        code.push_label(&arms[2]).ops(&[JUMP]);
+        for arm in &arms {
+            code.label(arm).push_label(arm);
+            code.push_label(&next).ops(&[JUMP]);
+        }
+        code.label(&next);
+    }
+    code.ops(&vec![POP; levels]).ops(&[SLOAD, POP, STOP]);
+    code.finish()
+}
+
+#[test]
+fn facts_are_found_behind_more_states_than_the_dispatcher_run_has() {
+    let code = slot_behind_branches(12);
+    let cfa = whole_contract(&code);
+    assert!(cfa.hit_state_cap, "{} states", cfa.states_explored);
+    assert_eq!(value_slots(&code), ["0x2a"]);
+}
+
+#[test]
+fn facts_have_a_budget_too() {
+    // The code behind the branches is still read, but on its own, where the slot is unknown.
+    assert_eq!(value_slots(&slot_behind_branches(14)), [""; 0]);
+}
+
+/// Keeps its return address in memory, stores `turns` unknown words behind it, and returns. The loop ends
+/// when the index equals `turns`, which bounds nothing.
+fn return_behind_loop(turns: u8) -> Vec<u8> {
+    let mut code = Code::default();
+    code.push_label("back").push(0x20).ops(&[MSTORE]).push(0);
+    code.label("loop").ops(&[CALLER, DUP2]).push(5).ops(&[SHL]);
+    code.push(0x80).ops(&[ADD, MSTORE]).push(1).ops(&[ADD]);
+    code.ops(&[DUP1]).push(turns).ops(&[EQ, ISZERO]);
+    code.push_label("loop").ops(&[JUMPI, POP]);
+    code.push(0x20).ops(&[MLOAD, JUMP]);
+    code.label("back").ops(&[STOP]);
+    code.finish()
+}
+
+#[test]
+fn an_unresolved_jump_gets_more_visits() {
+    for turns in 1..=6 {
+        assert!(!is_unresolved(&return_behind_loop(turns), 2_048), "{turns}");
+    }
+}
+
+#[test]
+fn more_visits_do_not_help_against_long_loops_or_without_budget() {
+    // Any word may be overwritten once the index is unknown, so the jump must stay unresolved.
+    for turns in [40, 200] {
+        assert!(is_unresolved(&return_behind_loop(turns), 2_048), "{turns}");
+    }
+    // An exploration that was cut off proves nothing about the jumps it did not reach.
+    assert!(is_unresolved(&return_behind_loop(6), 8));
+}
+
+#[test]
+fn elements_of_an_array_are_not_variables() {
+    // A loop over slots 0x10 to 0x14, in code that only an unknown jump leads to.
+    let mut code = Code::default();
+    code.ops(&[CALLER, JUMP]);
+    code.label("sum").push(0x10);
+    code.label("loop")
+        .ops(&[DUP1, SLOAD, POP])
+        .push(1)
+        .ops(&[ADD]);
+    code.ops(&[DUP1]).push(0x15).ops(&[EQ, ISZERO]);
+    code.push_label("loop").ops(&[JUMPI, STOP]);
+    let slots = value_slots(&code.finish());
+    assert!(slots.contains(&"0x10".to_string()), "{slots:?}");
+    assert!(!slots.contains(&"0x13".to_string()), "{slots:?}");
+    assert!(!slots.contains(&"0x14".to_string()), "{slots:?}");
+}
+
+#[test]
+fn truncated_programs_never_panic() {
+    // The recursion uses up its budget at most lengths, so only some are tried.
+    let programs = [
+        (recursion_behind(&[TIMESTAMP, POP]), 23),
+        (slot_behind_branches(2), 1),
+        (return_behind_loop(6), 1),
+    ];
+    for (code, step) in programs {
+        for len in (0..code.len()).step_by(step) {
+            analyze_bytecode(&code[..len]);
+        }
+    }
+}

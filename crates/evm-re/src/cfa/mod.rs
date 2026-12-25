@@ -11,6 +11,7 @@ mod domain;
 mod lockstep;
 mod reachability;
 mod step;
+mod values;
 mod word;
 
 pub use domain::{CfaResult, ResolvedLogTopic};

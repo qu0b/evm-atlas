@@ -1,3 +1,4 @@
+use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
@@ -14,7 +15,7 @@ pub(super) const MAX_MEM_RETS: usize = 4;
 /// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
 /// this, and every selector may explore thousands of states on hostile bytecode.
 const MAX_CONST_MEM_ENTRIES: usize = 128;
-const MAX_CONST_MEM_OFFSET: u64 = 0x4000;
+const MAX_CONST_MEM_OFFSET: u16 = 0x4000;
 
 /// Abstract value tracked on the operand stack and constant-offset static memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,7 +42,7 @@ pub(super) enum AbsVal {
     Top,
 }
 
-/// Unaligned, so that `AbsVal` is no larger than a word and its tag: states hold hundreds of them.
+/// Unaligned, so that `AbsVal` is hardly larger than a word and its tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(Rust, packed)]
 pub(super) struct Number(u128);
@@ -184,7 +185,7 @@ impl AbsVal {
     }
 
     /// The most precise value covering both operands, among numbers only if they may form a `range`.
-    fn join(self, other: Self, range: bool) -> Self {
+    pub(super) fn join(self, other: Self, range: bool) -> Self {
         if self == other {
             return self;
         }
@@ -346,74 +347,81 @@ enum Precision {
     Coarse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct CfaContextKey {
-    pub(super) block_pc: usize,
-    /// Whether every path represented by this state already enforced `CALLVALUE == 0`.
-    /// Kept in the key so guarded and unguarded paths to the same block are never merged
-    /// (which would otherwise let a guarded path mask an unguarded one and misclassify a block).
-    pub(super) callvalue_guarded: bool,
-    /// Active return-PC `JUMPDEST` constants currently on the operand stack `(depth, target_pc)`
-    /// (top-most first), and then the depth of the stack with target 0. The depth is in the upper half
-    /// of each number, because these keys are hashed for every state, and all ones if it is `Coarse`.
-    ///
-    /// Joined stacks are aligned at the top, so what is below is lost unless it is equally deep in
-    /// both. Vyper 0.2 saves the variables of a caller, one of which is its return PC, in a loop that
-    /// pushes one word per turn.
-    pub(super) call_string: Vec<u64>,
-    /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
-    pub(super) mem_rets: Vec<(u64, usize)>,
-    /// Distinguished literals on the operand stack (top-most first).
-    literals: Vec<Word>,
+/// What tells the contexts of a block apart, as one list of numbers because every state looks up its
+/// own: the block, and then three lists that end with 0 each or, for the last one, with the key.
+///
+/// 1. The block PC, and whether every path here already enforced `CALLVALUE == 0`. Guarded and
+///    unguarded paths are never merged, which would let a guarded path mask an unguarded one.
+/// 2. Return addresses on the operand stack, from the top, and then the depth of the stack with
+///    address 0. The depth of each is in the upper half, or all ones if the context is `Coarse`.
+///
+///    Joined stacks are aligned at the top, so what is below is lost unless it is equally deep in both.
+///    Vyper 0.2 saves the variables of a caller, one of which is its return PC, in a loop that pushes
+///    one word per turn.
+/// 3. Return addresses in Vyper's static memory, with their offset in the upper half.
+/// 4. Distinguished literals on the operand stack, from the top.
+type ContextKey = [u64];
+
+fn key_block(key: &ContextKey) -> usize {
+    key.first().map_or(0, |&n| (n >> 1) as usize)
 }
 
-/// Memory offsets in ascending order, copy-on-write so cloning a state on a CFG edge is O(1).
-/// A flat vector keeps the unavoidable copies and joins of hostile, diverging maps a linear scan.
+/// Memory offsets in ascending order. States share it until they write, so cloning one on a CFG edge
+/// is O(1). A flat list keeps the unavoidable copies and joins of hostile, diverging maps a linear scan.
 #[derive(Debug, Clone)]
-pub(super) struct SlotMap<T>(Rc<Vec<(u64, T)>>);
+pub(super) struct SlotMap<T>(Rc<[(u16, T)]>);
 
-impl<T: Copy> SlotMap<T> {
+impl<T: Copy + PartialEq> SlotMap<T> {
     fn new() -> Self {
-        Self(Rc::new(Vec::new()))
+        Self(Rc::new([]))
     }
 
     pub(super) fn get(&self, slot: u64) -> Option<T> {
-        let idx = self.0.binary_search_by_key(&slot, |e| e.0).ok()?;
-        Some(self.0[idx].1)
+        let found = self.0.binary_search_by_key(&slot, |e| u64::from(e.0));
+        Some(self.0[found.ok()?].1)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, T)> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u16, T)> {
         self.0.iter().copied()
     }
 
-    fn insert(&mut self, slot: u64, value: T) {
-        let entries = Rc::make_mut(&mut self.0);
-        match entries.binary_search_by_key(&slot, |e| e.0) {
-            Ok(idx) => entries[idx].1 = value,
-            Err(idx) => entries.insert(idx, (slot, value)),
+    /// Removes the entries at `start..end`, and adds `entry`, which lies there, unless there would be
+    /// more than `limit`.
+    fn replace(&mut self, start: u64, end: u64, entry: Option<(u16, T)>, limit: usize) {
+        let from = self.0.partition_point(|e| u64::from(e.0) < start);
+        let to = self.0.partition_point(|e| u64::from(e.0) < end);
+        let entry = entry.filter(|_| self.0.len() - (to - from) < limit);
+        match (&self.0[from..to], entry) {
+            ([], None) => return,
+            // Most stores change a word that is known already.
+            ([old], Some(new)) if old.0 == new.0 => {
+                if old.1 == new.1 {
+                    return;
+                }
+                if let Some(entries) = Rc::get_mut(&mut self.0) {
+                    entries[from] = new;
+                    return;
+                }
+            }
+            _ => {}
         }
-    }
-
-    fn remove_range(&mut self, start: u64, end: u64) {
-        let from = self.0.partition_point(|e| e.0 < start);
-        let to = self.0.partition_point(|e| e.0 < end);
-        if from < to {
-            Rc::make_mut(&mut self.0).drain(from..to);
-        }
+        let (before, after) = (&self.0[..from], &self.0[to..]);
+        let entries = before.iter().chain(entry.as_ref()).chain(after);
+        self.0 = entries.copied().collect();
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct AbsState {
-    pub(super) stack: Vec<AbsVal>,
+    pub(super) stack: Vec<ValueId>,
     /// Known 32-byte memory words by offset; an absent offset is unknown (`Top` is never stored).
-    pub(super) const_mem: SlotMap<AbsVal>,
+    pub(super) const_mem: SlotMap<ValueId>,
     /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on every
     /// write so context-key construction never has to rescan all `const_mem` entries.
-    mem_returns: SlotMap<usize>,
+    mem_returns: SlotMap<u32>,
     /// The word stored last, if it is a constant or a storage address, and nothing else was written to
     /// memory since.
-    last_store: Option<AbsVal>,
+    last_store: Option<ValueId>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
 }
@@ -429,42 +437,76 @@ impl AbsState {
         }
     }
 
+    /// Removes the top of the stack. What is below the known stack is unknown.
+    pub(super) fn pop(&mut self) -> ValueId {
+        self.stack.pop().unwrap_or(ValueId::TOP)
+    }
+
     /// Widen `self` to cover `other` as well; returns whether anything was lost. Different numbers
     /// become a range, or unknown without `ranges`.
-    pub(super) fn join_from(&mut self, other: &Self, ranges: bool) -> bool {
-        let mut changed = join_stack(&mut self.stack, &other.stack, ranges);
+    pub(super) fn join_from(&mut self, other: &Self, ranges: bool, values: &mut Values) -> bool {
+        let mut changed = join_stack(&mut self.stack, &other.stack, ranges, values);
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
             changed = true;
         }
-        if Rc::ptr_eq(&self.const_mem.0, &other.const_mem.0) {
+        if self.const_mem.0 == other.const_mem.0 {
             return changed;
         }
         let mut theirs = other.const_mem.0.iter().peekable();
-        let mut joined_word = |slot: u64, mine: AbsVal| {
+        let mut joined_word = |slot: u16, mine: ValueId| {
             while theirs.next_if(|e| e.0 < slot).is_some() {}
-            let word = theirs.next_if(|e| e.0 == slot)?.1.join(mine, ranges);
+            let word = values.join(theirs.next_if(|e| e.0 == slot)?.1, mine, ranges);
             (!word.is_unknown()).then_some((slot, word))
         };
-        let joined: Vec<_> = self
-            .const_mem
-            .0
-            .iter()
-            .filter_map(|&(slot, mine)| joined_word(slot, mine))
+        let words = self.const_mem.iter();
+        let joined: Vec<_> = words
+            .filter_map(|(slot, mine)| joined_word(slot, mine))
             .collect();
-        if joined != *self.const_mem.0 {
-            self.const_mem = SlotMap(Rc::new(joined));
-            let returns = self.mem_returns.0.iter().copied();
-            let kept = returns.filter(|e| self.const_mem.get(e.0).is_some());
-            self.mem_returns = SlotMap(Rc::new(kept.collect()));
+        if *joined != *self.const_mem.0 {
+            self.const_mem = SlotMap(joined.into());
+            let returns = self.mem_returns.iter();
+            let kept = returns.filter(|e| self.const_mem.get(u64::from(e.0)).is_some());
+            self.mem_returns = SlotMap(kept.collect());
             changed = true;
         }
         changed
     }
 
+    /// Forget what is not the same constant in `other`.
+    fn keep_common_words(&mut self, other: &Self, values: &Values) {
+        let is_common = |a: ValueId, b: ValueId| {
+            let word = values.word(a);
+            word.is_some() && (a == b || word == values.word(b))
+        };
+        let extra = self.stack.len().saturating_sub(other.stack.len());
+        self.stack.drain(..extra);
+        for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
+            if !is_common(*mine, *theirs) {
+                *mine = ValueId::TOP;
+            }
+        }
+        if !Rc::ptr_eq(&self.const_mem.0, &other.const_mem.0) {
+            let theirs = |slot: u16| other.const_mem.get(u64::from(slot));
+            let words = self.const_mem.iter();
+            let kept = words.filter(|&(slot, v)| theirs(slot).is_some_and(|w| is_common(v, w)));
+            self.const_mem = SlotMap(kept.collect());
+        }
+    }
+
     /// Forget every tracked word overlapping `[offset, offset + len)`. An unknown length reaches
     /// to the end of memory; an unknown offset may alias anything.
     pub(super) fn clobber_memory(&mut self, offset: AbsVal, len: AbsVal) {
+        self.overwrite(offset, len, None);
+    }
+
+    /// The same, and then track `word` with its offset and, if it can be one, its return address.
+    fn overwrite(
+        &mut self,
+        offset: AbsVal,
+        len: AbsVal,
+        word: Option<(u16, ValueId, Option<u32>)>,
+    ) {
         if len.as_u64() == Some(0) {
             return;
         }
@@ -480,8 +522,13 @@ impl AbsState {
             None if offset.as_word32().is_some() => return,
             None => (0, u64::MAX),
         };
-        self.const_mem.remove_range(start, end);
-        self.mem_returns.remove_range(start, end);
+        let limit = MAX_CONST_MEM_ENTRIES;
+        let value = word.map(|(slot, value, _)| (slot, value));
+        self.const_mem.replace(start, end, value, limit);
+        // A word that did not fit is not tracked as a return address either.
+        let tracked = word.filter(|w| self.const_mem.get(u64::from(w.0)).is_some());
+        let pc = tracked.and_then(|(slot, _, pc)| Some((slot, pc?)));
+        self.mem_returns.replace(start, end, pc, limit);
     }
 
     /// `KECCAK256(offset, len)` as a storage address. An inner region wins over a constant because
@@ -491,9 +538,14 @@ impl AbsState {
         offset: AbsVal,
         len: AbsVal,
         order: HashOrder,
+        values: &Values,
         is_namespaced: impl Fn(&Word) -> bool,
     ) -> Option<Region> {
-        let at = |by: u64| self.const_mem.get(offset.as_u64()?.checked_add(by)?);
+        let at = |by: u64| {
+            let word = self.const_mem.get(offset.as_u64()?.checked_add(by)?)?;
+            Some(values.get(word))
+        };
+        let last_store = self.last_store.map(|word| values.get(word));
         let root = |word: Option<AbsVal>, layout: Layout, shows_order: bool| {
             Some(Region {
                 root: word?.as_word32()?,
@@ -544,8 +596,8 @@ impl AbsState {
             _ if order == HashOrder::SlotFirst => None,
             // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
             // it. A zero may also be what terminates a copied string that is hashed on its own.
-            length => nested(self.last_store).or_else(|| {
-                let slot = self.last_store.map(AbsVal::element_base).filter(is_slot);
+            length => nested(last_store).or_else(|| {
+                let slot = last_store.map(AbsVal::element_base).filter(is_slot);
                 root(slot, Layout::KeyThenSlot, false)
                     .filter(|r| length.is_some() || r.root != [0; 32])
             }),
@@ -553,36 +605,30 @@ impl AbsState {
     }
 
     /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
-    pub(super) fn store_word(
-        &mut self,
-        offset: AbsVal,
-        value: AbsVal,
-        valid_jumpdests: &BTreeSet<usize>,
-    ) {
-        self.clobber_memory(offset, AbsVal::from_u64(32));
-        let is_address = matches!(value, AbsVal::Region(_));
-        self.last_store = (is_address || value.as_word32().is_some()).then_some(value);
-        let Some(slot) = offset.as_u64().filter(|&o| o <= MAX_CONST_MEM_OFFSET) else {
-            return;
-        };
-        if value.is_unknown() || self.const_mem.0.len() >= MAX_CONST_MEM_ENTRIES {
-            return;
-        }
-        if let Some(pc) = mem_return_pc(&value, valid_jumpdests) {
-            self.mem_returns.insert(slot, pc);
-        }
-        self.const_mem.insert(slot, value);
+    pub(super) fn store_word(&mut self, offset: AbsVal, value: ValueId, values: &Values) {
+        let slot = offset.as_u64().and_then(|o| u16::try_from(o).ok());
+        let slot = slot.filter(|&o| o <= MAX_CONST_MEM_OFFSET && !value.is_unknown());
+        let word = slot.map(|slot| (slot, value, values.return_pc(value)));
+        self.overwrite(offset, AbsVal::from_u64(32), word);
+        let stored = values.get(value);
+        let is_address = matches!(stored, AbsVal::Region(_));
+        self.last_store = (is_address || stored.as_word32().is_some()).then_some(value);
     }
 }
 
 /// Widen `stack` to cover `other` as well; returns whether anything was lost. Stacks align at the
 /// top, and a dropped bottom item reads back as `Top` through stack underflow.
-fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal], ranges: bool) -> bool {
+fn join_stack(
+    stack: &mut Vec<ValueId>,
+    other: &[ValueId],
+    ranges: bool,
+    values: &mut Values,
+) -> bool {
     let extra = stack.len().saturating_sub(other.len());
     stack.drain(..extra);
     let mut changed = extra > 0;
     for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
-        let joined = mine.join(*theirs, ranges);
+        let joined = values.join(*mine, *theirs, ranges);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
     }
@@ -598,14 +644,16 @@ fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal], ranges: bool) -> bool {
 ///
 /// Joins wait until no precise state is left and then run in PC order, so arrivals from every
 /// predecessor coalesce instead of each one cascading through the rest of the program.
-pub(super) struct Frontier<'a> {
+pub(super) struct Frontier {
+    pub(super) values: Values,
     precise_visits: usize,
-    valid_jumpdests: &'a BTreeSet<usize>,
     /// States that hold different ones of these words are never joined.
     literals: BTreeSet<Word>,
     precise: VecDeque<(usize, AbsState)>,
-    widened: BTreeSet<CfaContextKey>,
-    seen: HashMap<CfaContextKey, Seen>,
+    widened: BTreeSet<Box<ContextKey>>,
+    seen: HashMap<Box<ContextKey>, Seen>,
+    /// Reused for the key of each state, because most contexts exist already.
+    key: Vec<u64>,
     /// States that may still be explored before new contexts become `Coarse`.
     fine_budget: usize,
     /// Number of `Fine` contexts by block PC.
@@ -632,71 +680,115 @@ struct Seen {
     explored: bool,
 }
 
-impl<'a> Frontier<'a> {
+impl Frontier {
     /// For an exploration of up to `max_states`. Fine contexts get a third of them, so that a contract
     /// that has many still gets most of its code explored.
     pub(super) fn new(
         max_states: usize,
         precise_visits: usize,
-        valid_jumpdests: &'a BTreeSet<usize>,
+        jumpdests: &BTreeSet<usize>,
         literals: BTreeSet<Word>,
     ) -> Self {
         Self {
+            values: Values::new(jumpdests),
             precise_visits,
-            valid_jumpdests,
             literals,
             precise: VecDeque::new(),
             widened: BTreeSet::new(),
             seen: HashMap::new(),
+            key: Vec::new(),
             fine_budget: max_states / 3,
             fine_contexts: HashMap::new(),
         }
     }
 
-    /// The context of `state`. Fine ones that exist keep their states, so every state is covered by the
-    /// join of its own context.
-    fn context(&self, block_pc: usize, state: &AbsState) -> (CfaContextKey, Precision) {
-        let (jumpdests, literals) = (self.valid_jumpdests, &self.literals);
-        let key = |precision| {
-            let key = build_context_key(block_pc, state, jumpdests, literals, precision);
-            (key, precision)
-        };
-        let fine = key(Precision::Fine);
+    /// Write the key of the context of `state` to `self.key`. Returns its precision if it is new.
+    ///
+    /// Fine contexts that exist keep their states, so every state is covered by the join of its own.
+    fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Option<Precision> {
+        self.write_key(block_pc, state, Precision::Fine);
+        if self.seen.contains_key(self.key.as_slice()) {
+            return None;
+        }
         let count = self.fine_contexts.get(&block_pc);
-        let is_open =
-            self.fine_budget > 0 && count.is_none_or(|&n| n < MAX_FINE_CONTEXTS_PER_BLOCK);
-        if is_open || self.seen.contains_key(&fine.0) {
-            fine
-        } else {
-            key(Precision::Coarse)
+        if self.fine_budget > 0 && count.is_none_or(|&n| n < MAX_FINE_CONTEXTS_PER_BLOCK) {
+            return Some(Precision::Fine);
+        }
+        self.write_key(block_pc, state, Precision::Coarse);
+        let is_new = !self.seen.contains_key(self.key.as_slice());
+        is_new.then_some(Precision::Coarse)
+    }
+
+    fn write_key(&mut self, block_pc: usize, state: &AbsState, precision: Precision) {
+        let (key, values) = (&mut self.key, &self.values);
+        key.clear();
+        key.push((block_pc as u64) << 1 | u64::from(state.callvalue_guarded));
+
+        // One more than the parts say, so that no entry is the 0 that ends a list.
+        let entry = |upper: u64, pc: u32| ((upper << 32) | u64::from(pc)) + 1;
+        let (limit, is_fine) = match precision {
+            Precision::Fine => (MAX_CALL_STRING, true),
+            Precision::Coarse => (MAX_COARSE_CALL_STRING, false),
+        };
+        // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion.
+        let stack = state.stack.iter().rev().enumerate();
+        let returns = stack.filter_map(|(depth, &v)| {
+            let depth = if is_fine {
+                depth as u64
+            } else {
+                u64::from(u32::MAX)
+            };
+            Some(entry(depth, values.return_pc(v)?))
+        });
+        key.extend(returns.take(limit));
+        if is_fine && key.len() <= limit {
+            key.push(entry(state.stack.len() as u64, 0));
+        }
+        key.push(0);
+
+        let mem_returns = state.mem_returns.iter().take(MAX_MEM_RETS);
+        key.extend(mem_returns.map(|(slot, pc)| entry(u64::from(slot), pc)));
+        key.push(0);
+
+        if self.literals.is_empty() {
+            return;
+        }
+        let words = state
+            .stack
+            .iter()
+            .rev()
+            .filter_map(|&v| values.long_word(v));
+        let literals = words.filter(|w| self.literals.contains(w));
+        for word in literals.take(MAX_KEY_LITERALS) {
+            let (parts, _) = word.as_chunks::<8>();
+            key.extend(parts.iter().map(|part| u64::from_be_bytes(*part)));
         }
     }
 
     /// Enter `block_pc` from the block at `from`.
     pub(super) fn push(&mut self, from: usize, block_pc: usize, state: AbsState) {
-        let (key, precision) = self.context(block_pc, &state);
-        if let Some(seen) = self.seen.get_mut(&key) {
-            // A loop could extend a range on every turn. Each one has a jump that does not go forward,
-            // so it is enough to give up there.
-            let ranges = block_pc > from || seen.visits < self.precise_visits;
-            seen.explored &= !seen.joined.join_from(&state, ranges);
-            if seen.explored {
-                return;
-            }
-            seen.visits += 1;
-            if seen.visits > self.precise_visits {
-                self.widened.insert(key);
-                return;
-            }
-        } else {
+        if let Some(precision) = self.find_context(block_pc, &state) {
             let first = Seen {
                 visits: 1,
                 joined: state.clone(),
                 explored: true,
             };
-            self.seen.insert(key, first);
+            self.seen.insert(self.key.as_slice().into(), first);
             if precision == Precision::Fine {
                 *self.fine_contexts.entry(block_pc).or_default() += 1;
+            }
+        } else if let Some(seen) = self.seen.get_mut(self.key.as_slice()) {
+            // A loop could extend a range on every turn. Each one has a jump that does not go forward,
+            // so it is enough to give up there.
+            let ranges = block_pc > from || seen.visits < self.precise_visits;
+            seen.explored &= !seen.joined.join_from(&state, ranges, &mut self.values);
+            if seen.explored {
+                return;
+            }
+            seen.visits += 1;
+            if seen.visits > self.precise_visits {
+                self.widened.insert(self.key.as_slice().into());
+                return;
             }
         }
         self.precise.push_back((block_pc, state));
@@ -710,43 +802,34 @@ impl<'a> Frontier<'a> {
         let key = self.widened.pop_first()?;
         let seen = self.seen.get_mut(&key)?;
         seen.explored = true;
-        Some((key.block_pc, seen.joined.clone()))
+        Some((key_block(&key), seen.joined.clone()))
     }
 
     /// Constants every state that reached a block agrees on, over all of its contexts.
     pub(super) fn entry_constants(self) -> EntryConstants {
         let mut states: BTreeMap<usize, AbsState> = BTreeMap::new();
+        let values = self.values;
         for (key, seen) in self.seen {
-            match states.entry(key.block_pc) {
+            match states.entry(key_block(&key)) {
                 Entry::Vacant(slot) => {
                     slot.insert(seen.joined);
                 }
                 Entry::Occupied(mut slot) => {
-                    slot.get_mut().join_from(&seen.joined, false);
+                    slot.get_mut().keep_common_words(&seen.joined, &values)
                 }
             }
         }
         let constants = |state: AbsState| EntryState {
-            stack: state.stack.iter().map(AbsVal::as_word32).collect(),
+            stack: state.stack.iter().map(|&v| values.word(v)).collect(),
             memory: {
                 let words = state.const_mem.iter();
                 words
-                    .filter_map(|(at, v)| Some((at, v.as_word32()?)))
+                    .filter_map(|(at, v)| Some((u64::from(at), values.word(v)?)))
                     .collect()
             },
         };
         let blocks = states.into_iter();
         blocks.map(|(pc, state)| (pc, constants(state))).collect()
-    }
-}
-
-/// Returns `Some(pc)` when `val` is a `JUMPDEST` constant that can act as a return PC.
-fn mem_return_pc(val: &AbsVal, valid_jumpdests: &BTreeSet<usize>) -> Option<usize> {
-    let pc = val.as_usize()?;
-    if pc > 0x04 && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80) && valid_jumpdests.contains(&pc) {
-        Some(pc)
-    } else {
-        None
     }
 }
 
@@ -771,53 +854,51 @@ pub struct CfaResult {
     pub hit_state_cap: bool,
 }
 
-fn build_context_key(
-    block_pc: usize,
-    state: &AbsState,
-    valid_jumpdests: &BTreeSet<usize>,
-    literals: &BTreeSet<Word>,
-    precision: Precision,
-) -> CfaContextKey {
-    let limit = match precision {
-        Precision::Fine => MAX_CALL_STRING,
-        Precision::Coarse => MAX_COARSE_CALL_STRING,
-    };
-    let entry = |depth: usize, pc: usize| {
-        let depth = match precision {
-            Precision::Fine => depth as u64,
-            Precision::Coarse => u64::from(u32::MAX),
-        };
-        (depth << 32) | pc as u64
-    };
-    // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
-    // constants that are overwhelmingly memory offsets rather than return continuations). Repeats
-    // count: nested calls of one helper must not share a context. The limit bounds recursion.
-    let values = state.stack.iter().rev().enumerate();
-    let returns =
-        values.filter_map(|(depth, v)| Some(entry(depth, mem_return_pc(v, valid_jumpdests)?)));
-    let mut call_string = Vec::with_capacity(limit);
-    call_string.extend(returns.take(limit));
-    if precision == Precision::Fine && call_string.len() < limit {
-        call_string.push(entry(state.stack.len(), 0));
-    }
-
-    let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);
-    mem_rets.extend(state.mem_returns.0.iter().take(MAX_MEM_RETS));
-
-    let words = state.stack.iter().rev().filter_map(AbsVal::as_word32);
-    let literals = words.filter(|w| w[0] != 0 && literals.contains(w));
-
-    CfaContextKey {
-        block_pc,
-        callvalue_guarded: state.callvalue_guarded,
-        call_string,
-        mem_rets,
-        literals: literals.take(MAX_KEY_LITERALS).collect(),
-    }
-}
-
 pub(super) fn is_likely_bitmask(bytes: &[u8; 32]) -> bool {
     let zeros = bytes.iter().filter(|&&b| b == 0x00).count();
     let ffs = bytes.iter().filter(|&&b| b == 0xff).count();
     zeros + ffs >= 28
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(map: &SlotMap<u32>) -> Vec<(u16, u32)> {
+        map.iter().collect()
+    }
+
+    #[test]
+    fn a_write_replaces_what_it_overlaps_and_leaves_copies_alone() {
+        let mut map = SlotMap::new();
+        for slot in [0x40, 0, 0x20] {
+            map.replace(slot, slot + 32, Some((slot as u16, 1)), 4);
+        }
+        assert_eq!(entries(&map), [(0, 1), (0x20, 1), (0x40, 1)]);
+        let copy = map.clone();
+        // Over the same word, while the list is shared and while it is not.
+        map.replace(0x20, 0x40, Some((0x20, 2)), 4);
+        map.replace(0x20, 0x40, Some((0x20, 3)), 4);
+        assert_eq!(entries(&map), [(0, 1), (0x20, 3), (0x40, 1)]);
+        // Over parts of two words.
+        map.replace(0x10, 0x30, Some((0x2f, 4)), 4);
+        assert_eq!(entries(&map), [(0, 1), (0x2f, 4), (0x40, 1)]);
+        map.replace(0, 0x41, None, 4);
+        assert_eq!(entries(&map), []);
+        assert_eq!(entries(&copy), [(0, 1), (0x20, 1), (0x40, 1)]);
+    }
+
+    #[test]
+    fn a_full_map_changes_words_but_adds_none() {
+        let mut map = SlotMap::new();
+        for slot in [0, 0x20, 0x40] {
+            map.replace(slot, slot + 32, Some((slot as u16, 1)), 2);
+        }
+        assert_eq!(entries(&map), [(0, 1), (0x20, 1)]);
+        map.replace(0x20, 0x40, Some((0x20, 2)), 2);
+        assert_eq!(entries(&map), [(0, 1), (0x20, 2)]);
+        // The overlapped word goes even if its successor does not fit.
+        map.replace(0x20, 0x40, Some((0x21, 3)), 1);
+        assert_eq!(entries(&map), [(0, 1)]);
+    }
 }
