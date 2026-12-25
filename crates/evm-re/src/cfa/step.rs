@@ -318,6 +318,11 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         (AbsVal::Const(x), AbsVal::Const(y)) => {
             fold_words(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
         }
+        _ if op == 0x16
+            && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
+        {
+            number
+        }
         _ => match (a.as_word32(), c.as_word32()) {
             (Some(x), Some(y)) => fold_words(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
             _ => AbsVal::fold_range(op, a, c).unwrap_or(if a.is_varying() || c.is_varying() {

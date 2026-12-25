@@ -34,6 +34,10 @@ const ISZERO: u8 = 0x15;
 const DIV: u8 = 0x04;
 const SHR: u8 = 0x1c;
 const SHL: u8 = 0x1b;
+const AND: u8 = 0x16;
+const OR: u8 = 0x17;
+const NOT: u8 = 0x19;
+const PUSH2: u8 = 0x61;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
 const JUMPDEST: u8 = 0x5b;
@@ -197,6 +201,10 @@ fn compiled_contracts_report_exactly_their_layout() {
             ]
             .map(String::from)
             .to_vec(),
+            // The items and the mapping of a set in the first element, then the same with the elements hashed.
+            "NarrowIndexProbe" => ["0x2 rw", "map 0x3 rw"].map(String::from).to_vec(),
+            "NarrowLongIndexProbe" => vec!["0x1 rw".to_string()],
+            "ShrinkingProbe" => vec!["0x0 rw".to_string()],
             "NamespaceProbe" => namespaced.to_vec(),
             other => panic!("unknown contract {other}"),
         };
@@ -212,7 +220,7 @@ fn compiled_contracts_report_exactly_their_layout() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 83);
+    assert_eq!(rows, 110);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -690,6 +698,56 @@ fn a_shared_constant_is_the_length_of_an_array_if_the_call_fails_behind_it() {
     // An end that is not known proves nothing, and a number that is known is no index.
     assert!(program(&[CALLDATASIZE], &ARGUMENT, &FAIL).is_empty());
     assert_eq!(program(&NINE, &[PUSH1, 1], &FAIL), ["0x8 r"]);
+}
+
+#[test]
+fn a_narrow_number_added_to_a_slot_is_an_index() {
+    const MASK: [u8; 3] = [PUSH1, 0xff, AND];
+    let program = |parts: &[&[u8]]| storage(&concat(&[&ARGUMENT, &concat(parts), &READ]));
+    // solc checks one copy of a narrow index, and computes the address from another one.
+    assert_eq!(program(&[&MASK, &BEHIND_7]), ["0x7 r"]);
+    assert_eq!(program(&[&[PUSH1, 0xff, SWAP1, AND], &BEHIND_7]), ["0x7 r"]);
+    let pairs = [PUSH1, 1, SHL, PUSH2, 0x01, 0xfe, AND];
+    assert_eq!(program(&[&pairs, &BEHIND_7]), ["0x7 r"]);
+    // The narrower of two masks and the check afterwards count.
+    assert_eq!(program(&[&MASK, &[PUSH1, 7, AND], &BEHIND_7]), ["0x7 r"]);
+    assert_eq!(
+        storage(&checked(&concat(&[&ARGUMENT, &MASK]), &BELOW_5, &[])),
+        ["0x0 r"]
+    );
+    // Behind a slot that is a hash.
+    let base = keccak(&[word(9)]);
+    let known = [PUSH1, 9, SLOAD, POP];
+    let code = concat(&[&known, &ARGUMENT, &MASK, &push32(base), &[ADD], &READ]);
+    assert_eq!(storage(&code), ["0x9 r"]);
+
+    let wide = |bytes: u8| concat(&[&[PUSH1 + bytes - 1], &vec![0xff; bytes.into()], &[AND]]);
+    assert_eq!(program(&[&wide(15), &BEHIND_7]), ["0x7 r"]);
+    for rejected in [
+        // The number alone may be any slot, or a key.
+        &[&MASK[..]][..],
+        // The sum may have more than 128 bits, as a hash has.
+        &[&wide(16), &BEHIND_7],
+        // An address, and a pointer of which the lower bits are cleared.
+        &[&wide(20), &BEHIND_7],
+        &[&[PUSH1, 0x1f, NOT, AND], &BEHIND_7],
+        // A mask that is not known, and a bit that is set instead.
+        &[&[CALLDATASIZE, AND], &BEHIND_7],
+        &[&[PUSH1, 0xff, OR], &BEHIND_7],
+    ] {
+        let slots = program(rejected);
+        assert!(slots.is_empty(), "{rejected:x?}: {slots:?}");
+    }
+}
+
+#[test]
+fn a_masked_loop_variable_is_not_an_index() {
+    // for (p = 30; ; p++) sload(7 + (p & 0xff))
+    let mut code = vec![PUSH1, 30, JUMPDEST, DUP1, PUSH1, 0xff, AND];
+    code.extend(concat(&[&BEHIND_7, &[SLOAD, POP]]));
+    code.extend([PUSH1, 1, ADD, PUSH1, 2, JUMP]);
+    // The first turns are followed one by one. The rest did not start at slot 7.
+    assert_eq!(sorted(storage(&code)), ["0x25 r", "0x26 r", "0x27 r"]);
 }
 
 #[test]
