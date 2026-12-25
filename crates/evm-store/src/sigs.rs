@@ -419,6 +419,27 @@ fn validate_entries(
     Ok(())
 }
 
+/// Remove every signature whose text does not hash to its key and return them with that key.
+///
+/// [`import_signatures`] never stores one, but [`SigLookup`] returns what the file says, and other
+/// tools can have written that: by mistake, or to give a function a harmless name. Texts with
+/// parameter names, spaces, or aliases such as `uint` hash to something else and are removed too.
+pub fn remove_false_names(names: &mut SigMap) -> Vec<(String, String)> {
+    let mut removed = Vec::new();
+    names.retain(|key, sigs| {
+        let norm = normalize_key(key);
+        for sig in std::mem::take(sigs) {
+            if normalize_key(&evm_re::keccak256_hex(sig.as_bytes())).starts_with(&norm) {
+                sigs.push(sig);
+            } else {
+                removed.push((key.clone(), sig));
+            }
+        }
+        !sigs.is_empty()
+    });
+    removed
+}
+
 /// Every spelling of a key that databases use, the normalized one first.
 fn table_key_candidates(norm: &str) -> Vec<String> {
     let upper = norm.to_ascii_uppercase();

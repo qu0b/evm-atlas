@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton};
 use evm_store::{
     AtlasStore,
-    sigs::{SigLookup, SigMap, SigsError},
+    sigs::{SigLookup, SigMap, SigsError, remove_false_names},
 };
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,7 @@ pub fn run(args: Args) -> Result<()> {
 ///
 /// An unusable database only costs the names, so it is a warning. A locked one is an error: the
 /// same command would name everything a moment later, and its output must not depend on timing.
+/// Names that do not hash to their selector or topic are left out, with a warning.
 fn resolve_names(analysis: &ContractAnalysis, sigs_db: &Path) -> Result<(SigMap, SigMap)> {
     let (selectors, topics) = signature_keys(analysis);
     let names = SigLookup::open(sigs_db).and_then(|sigs| {
@@ -72,7 +73,21 @@ fn resolve_names(analysis: &ContractAnalysis, sigs_db: &Path) -> Result<(SigMap,
         ))
     });
     match names {
-        Ok(names) => Ok(names),
+        Ok((mut functions, mut events)) => {
+            let mut removed = remove_false_names(&mut functions);
+            removed.extend(remove_false_names(&mut events));
+            if let Some((key, text)) = removed.first() {
+                // The text can be of any length and contain control characters.
+                let start: String = text.chars().take(80).collect();
+                eprintln!(
+                    "warning: ignored {} names in signature db {} that do not hash to their key, \
+                     for example {start:?} for {key}",
+                    removed.len(),
+                    sigs_db.display()
+                );
+            }
+            Ok((functions, events))
+        }
         Err(err @ SigsError::Locked { .. }) => Err(err.into()),
         Err(err) => {
             eprintln!("warning: {err}; emitting without signature names");

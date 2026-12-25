@@ -1,6 +1,6 @@
 use evm_store::sigs::{
-    ImportReport, Placement, SigLookup, SigsError, builtin_event_sig, builtin_function_sig,
-    import_signatures, write_signatures,
+    ImportReport, Placement, SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
+    import_signatures, remove_false_names, write_signatures,
 };
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 use std::collections::HashSet;
@@ -1159,4 +1159,68 @@ fn import_into_a_file_that_is_not_a_database_leaves_it_alone() {
     );
     assert!(result.is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+}
+
+#[test]
+fn only_texts_that_hash_to_their_key_are_kept() {
+    let transfer = "transfer(address,uint256)";
+    let paid = "Paid(address,uint256)";
+    let selector = selector_for(transfer);
+    let topic = topic_for(paid);
+    // Shares the first 4 bytes with the topic, but not the rest.
+    let other_topic = format!("{}{}", &topic[..10], "00".repeat(28));
+    let unprefixed = topic_for("name()")[2..10].to_string();
+    let upper = format!("0X{}", selector[2..].to_ascii_uppercase());
+    // Everything after the first one would be declared as `transfer(address,uint256)` or as
+    // another function if it was taken for a signature.
+    let texts = [
+        transfer,
+        "claimReward()",
+        "transfer(address, uint256)",
+        "transfer(address to,uint256 amount)",
+        "transfer(address,uint)",
+        " transfer(address,uint256)",
+        "function transfer(address,uint256)",
+        "",
+    ];
+    let mut names: SigMap = [
+        (selector.clone(), vec_of(&texts)),
+        (upper.clone(), vec_of(&[transfer])),
+        (unprefixed.clone(), vec_of(&["symbol()", "name()"])),
+        (topic.clone(), vec_of(&[paid])),
+        (other_topic.clone(), vec_of(&[paid])),
+    ]
+    .into();
+
+    let removed = remove_false_names(&mut names);
+
+    let kept: SigMap = [
+        (selector.clone(), vec_of(&[transfer])),
+        (upper, vec_of(&[transfer])),
+        (unprefixed.clone(), vec_of(&["name()"])),
+        (topic, vec_of(&[paid])),
+    ]
+    .into();
+    assert_eq!(names, kept);
+    let mut expected: Vec<_> = texts[1..]
+        .iter()
+        .map(|text| (selector.clone(), text.to_string()))
+        .collect();
+    expected.push((unprefixed, "symbol()".to_string()));
+    expected.push((other_topic, paid.to_string()));
+    expected.sort();
+    let mut sorted = removed;
+    sorted.sort();
+    assert_eq!(sorted, expected);
+    assert!(remove_false_names(&mut names).is_empty());
+}
+
+/// Two texts with the same selector are both true: 4 bytes cannot tell them apart.
+#[test]
+fn colliding_names_are_both_kept_in_order() {
+    let texts = vec_of(&["collate_propagate_storage(bytes16)", "burn(uint256)"]);
+    let mut names: SigMap = [("0x42966c68".to_string(), texts)].into();
+    let before = names.clone();
+    assert!(remove_false_names(&mut names).is_empty());
+    assert_eq!(names, before);
 }

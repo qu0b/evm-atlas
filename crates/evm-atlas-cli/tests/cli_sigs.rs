@@ -247,3 +247,48 @@ fn importing_nothing_is_an_error() {
         assert!(!path.exists(), "{input:?}");
     }
 }
+
+/// Other tools write databases too. A name that belongs to another selector must not be printed,
+/// even if it is the first candidate, and the reader must learn that something was left out.
+#[test]
+fn emit_leaves_out_names_that_do_not_hash_to_their_key() {
+    let dir = TempDir::new("false-names");
+    let path = dir.0.join("sigs.redb");
+    let topic = evm_re::keccak256_hex(TRANSFER.as_bytes());
+    let bytecode = token_bytecode();
+    let emit = |functions: &[&str], events: &[&str]| {
+        let _ = std::fs::remove_file(&path);
+        write_signatures(&path, &[("0x18160ddd", functions)], &[(&topic, events)])
+            .expect("write signature db");
+        let output = spawn_emit(&bytecode, &path)
+            .wait_with_output()
+            .expect("wait for evm-atlas");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+        assert!(output.status.success(), "{stderr}");
+        (String::from_utf8(output.stdout).expect("UTF-8"), stderr)
+    };
+
+    let (stdout, stderr) = emit(
+        &["claimReward()", "totalSupply( )", "totalSupply()"],
+        &["Harmless(uint256)", TRANSFER],
+    );
+    assert!(stdout.contains("function totalSupply() "), "{stdout}");
+    assert!(stdout.contains("event Transfer(address"), "{stdout}");
+    assert!(!stdout.contains("claimReward"), "{stdout}");
+    assert!(!stdout.contains("Harmless"), "{stdout}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("ignored 3 names"), "{stderr}");
+    assert!(
+        stderr.contains("\"claimReward()\" for 0x18160ddd"),
+        "{stderr}"
+    );
+
+    // Without a true name, the selector stays unresolved. The warning is printed to a terminal.
+    let hostile = format!("\u{1b}[2Jx{}", "y".repeat(5_000));
+    let (stdout, stderr) = emit(&[&hostile], &["Harmless(uint256)"]);
+    assert!(stdout.contains("unresolved_"), "{stdout}");
+    assert!(stdout.contains("UnknownEvent_"), "{stdout}");
+    assert!(stderr.contains("ignored 2 names"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(stderr.len() < 1_000, "{} bytes", stderr.len());
+}
