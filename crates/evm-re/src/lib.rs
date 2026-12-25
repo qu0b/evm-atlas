@@ -56,13 +56,43 @@ pub fn decode_hex_bytecode(input: &str) -> Result<Vec<u8>, hex::FromHexError> {
 
 /// Split runtime bytecode into the bytes that the EVM can execute and the compiler metadata.
 ///
-/// An EIP-7702 delegation designator (`0xef0100 || address`) has neither: a call to the account runs
-/// the code at `address`, so the address bytes are data and must not be read as opcodes or CBOR.
+/// - An EIP-7702 delegation designator (`0xef0100 || address`) has neither: a call to the account runs
+///   the code at `address`, so the address bytes are data and must not be read as opcodes or CBOR.
+/// - Metadata that a call can run is code. Its digest can hold any bytes, so the form of the metadata
+///   says nothing about that, and a contract could hide code from the report there.
 pub fn split_executable(raw_bytecode: &[u8]) -> (&[u8], Option<ContractMetadata>) {
     match raw_bytecode {
         [0xef, 0x01, 0x00, address @ ..] if address.len() == 20 => (&[], None),
-        _ => strip_metadata(raw_bytecode),
+        _ => match strip_metadata(raw_bytecode) {
+            (code, Some(_)) if runs_past(raw_bytecode, code.len()) => (raw_bytecode, None),
+            split => split,
+        },
     }
+}
+
+/// Whether execution from PC 0 can get to a byte at or behind `end`: by running on, by a static jump,
+/// or, if a jump on the way has a computed target, at a `JUMPDEST` that the code mentions.
+fn runs_past(bytecode: &[u8], end: usize) -> bool {
+    let insns = disassemble(bytecode);
+    let behind = insns.partition_point(|insn| insn.pc < end);
+    let runs_on = (insns[..behind].last())
+        .is_none_or(|last| !last.opcode.is_terminator || last.opcode.is_unknown());
+    if !runs_on && insns[behind..].iter().all(|i| i.opcode.byte != 0x5b) {
+        return false;
+    }
+
+    let cfg = ControlFlowGraph::build(&insns);
+    let gets_there = |found: &[bool]| {
+        let mut blocks = cfg.blocks.values();
+        blocks.any(|block| block.end_pc > end && found[block.start_pc])
+    };
+    let on_static_paths = follow(&insns, &cfg, vec![0], |_, _| {});
+    gets_there(&on_static_paths)
+        || (cfg.dynamic_jump_blocks.iter()).any(|&pc| on_static_paths[pc])
+            && gets_there(&follow_mentions(&insns, &cfg, |block, at, _| {
+                // `MLOAD` to `SSTORE` use up a constant as an address in memory or storage.
+                (block.get(at + 1)).is_none_or(|i| !(0x51..=0x55).contains(&i.opcode.byte))
+            }))
 }
 
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
@@ -154,19 +184,7 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
             .map(|(_, pc)| pc)
             .collect()
     };
-    let mentioned_outside = |data: &[bool]| {
-        follow(insns, cfg, vec![0], |block, work| {
-            let block = block_insns(insns, block);
-            let used: BTreeSet<usize> =
-                code_copies(block).into_iter().flatten().flatten().collect();
-            work.extend(
-                mentioned_addresses(block, low_address)
-                    .filter(|(at, pc)| jumpdests.get(*pc) == Some(&true) && !used.contains(at))
-                    .filter(|(_, pc)| !data[*pc])
-                    .map(|(_, pc)| pc),
-            );
-        })
-    };
+    let mentioned_outside = |data: &[bool]| follow_mentions(insns, cfg, |_, _, pc| !data[pc]);
 
     // Any number can equal the address of a `JUMPDEST` in data by chance, so a number that names one
     // where the code states both the start and the length of the data does not count.
@@ -231,6 +249,26 @@ fn follow(
         }
     }
     found
+}
+
+/// Flags the blocks on paths from PC 0, if a `JUMPDEST` that a block mentions comes after that block.
+/// The operands of a `CODECOPY` are no mentions. `counts` gets the block, the position of the constant
+/// in it, and the address.
+fn follow_mentions(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    counts: impl Fn(&[Instruction], usize, usize) -> bool,
+) -> Vec<bool> {
+    follow(insns, cfg, vec![0], |block, work| {
+        let block = block_insns(insns, block);
+        let used: BTreeSet<usize> = code_copies(block).into_iter().flatten().flatten().collect();
+        work.extend(
+            mentioned_addresses(block, low_address)
+                .filter(|(at, pc)| cfg.valid_jumpdests.contains(pc) && !used.contains(at))
+                .filter(|&(at, pc)| counts(block, at, pc))
+                .map(|(_, pc)| pc),
+        );
+    })
 }
 
 fn successors<'a>(
