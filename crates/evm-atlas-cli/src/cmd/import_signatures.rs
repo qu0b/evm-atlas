@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use evm_store::sigs::{DEFAULT_LOCK_WAIT, Placement, import_signatures};
+use evm_store::sigs::{IMPORT_LOCK_WAIT, Placement, import_signatures};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         Placement::AfterExisting
     };
-    let report = import_signatures(&args.sigs_db, input, placement, DEFAULT_LOCK_WAIT)?;
+    let report = import_signatures(&args.sigs_db, input, placement, IMPORT_LOCK_WAIT)?;
     if report.rejected > 0 {
         eprintln!(
             "warning: skipped {} lines that are not canonical signatures, such as {:?}",

@@ -6,4 +6,6 @@
 - Retry of: no
 - Killed by: `redb::ReadOnlyDatabase` is not an option. It does not exist in 2.x, and 3.x rejects v2 files with `UpgradeRequired`, so existing databases would need a migration. Copying the file per process works but costs its full size (135 MB) each time.
 - Worth retrying: yes, once `redb` 3.x and format v3 are adopted for other reasons; `sigs/read_only.rs` can then be deleted. What works in 2.x: a `StorageBackend` that takes `File::try_lock_shared` and keeps every write in memory. `redb` writes even when it only reads (header flag on open, allocator state on close, repair after a crash), so a backend that rejects writes cannot open a database. Both sides lock the whole file, so readers and `redb` writers still exclude each other.
-- Evidence: branch `work/store-cli-shared-signature-db`; tests in `crates/evm-store/tests/sigs_redb.rs` and `crates/evm-atlas-cli/tests/cli_sigs.rs`.
+- Before the `redb` dependency is raised: 5.0.1 refuses v2 files ("Manual upgrade required") and cannot upgrade them, so that takes `redb` 2.6. `evm-atlas import-signatures` writes v3. `redb` 5 opens such a file after one repair (0.4 s for 4.5M selectors), but not with `ReadOnlyDatabase` before that repair.
+- `redb` doubles a file that is full. Three imports of 1.2M signatures gave 1078 MB with 354 MB in use; compacting the copy after each import gives 542 MB.
+- Evidence: branches `work/store-cli-shared-signature-db` and `work/store-cli-signature-import`; tests in `crates/evm-store/tests/sigs_redb.rs` and `crates/evm-atlas-cli/tests/cli_sigs.rs`.

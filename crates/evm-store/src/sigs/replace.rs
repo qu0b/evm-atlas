@@ -17,8 +17,11 @@ use std::time::Duration;
 ///
 /// Waits up to `lock_wait` for another call that changes the same database, and as long again for a
 /// process that writes to the file directly. Two files appear next to the database: the copy
-/// (`*.import.redb`), which is reused if a killed import left it behind, and an empty lock file
-/// (`*.import.lock`), which stays, because removing it would let two imports hold "the" lock.
+/// (`*.import.redb`), which is deleted first if a killed import left it behind, and an empty lock
+/// file (`*.import.lock`), which stays, because removing it would let two imports hold "the" lock.
+///
+/// The result has `redb`'s file format 3 even if the old file had format 2, the default of
+/// `redb` 2.x. That version reads both, but later ones cannot open or upgrade format 2.
 pub(super) fn replace<T>(
     path: &Path,
     lock_wait: Duration,
@@ -48,9 +51,15 @@ pub(super) fn replace<T>(
     // Held until the end: a process that writes to the file directly must not lose its changes.
     let _original = copy_database(path, &target, &copy.0, lock_wait)?;
     let result = guarded(path, || {
-        let db = Database::create(&copy.0)
+        let mut db = Database::builder()
+            .create_with_file_format_v3(true)
+            .create(&copy.0)
             .with_context(|| format!("failed to open {}", copy.0.display()))?;
-        edit(&db)
+        db.upgrade().context("failed to upgrade the file format")?;
+        let result = edit(&db)?;
+        // `redb` doubles the file when it is full, so repeated imports would leave it mostly empty.
+        db.compact().context("failed to compact the copy")?;
+        Ok(result)
     })?;
     OpenOptions::new()
         .write(true)
@@ -214,6 +223,25 @@ mod tests {
             replace(&path, Duration::ZERO, |db| insert(db, name)).unwrap();
             assert_eq!(name_in(&path), name);
             assert_eq!(SigLookup::open(&path).unwrap().counts(), (1, 0));
+        }
+    }
+
+    #[test]
+    fn the_result_can_be_opened_by_later_versions_of_redb() {
+        let dir = Dir::new();
+        let (new, old) = (dir.0.join("new.redb"), dir.0.join("old.redb"));
+        write_signatures(&old, &[("22222222", &["kept()"])], &[]).unwrap();
+        let had_old_format = |path: &Path| {
+            let probe = dir.0.join("probe.redb");
+            std::fs::copy(path, &probe).unwrap();
+            Database::open(&probe).unwrap().upgrade().unwrap()
+        };
+        assert!(had_old_format(&old));
+        for (path, entries) in [(&new, 1), (&old, 2)] {
+            replace(path, Duration::ZERO, |db| insert(db, "added()")).unwrap();
+            assert_eq!(name_in(path), "added()");
+            assert_eq!(SigLookup::open(path).unwrap().counts(), (entries, 0));
+            assert!(!had_old_format(path));
         }
     }
 

@@ -2,7 +2,7 @@
 
 use evm_store::sigs::{SigLookup, write_signatures};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +145,7 @@ fn emit_fails_if_the_database_stays_locked() {
     assert!(stderr.contains("locked by a writer"), "{stderr}");
 }
 
-fn run_import(args: &[&str], sigs_db: &Path, stdin: &str) -> Output {
+fn spawn_import(args: &[&str], sigs_db: &Path, stdin: &str) -> Child {
     let mut child = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
         .arg("import-signatures")
         .args(args)
@@ -157,8 +157,37 @@ fn run_import(args: &[&str], sigs_db: &Path, stdin: &str) -> Output {
         .expect("spawn evm-atlas");
     let mut pipe = child.stdin.take().expect("piped stdin");
     pipe.write_all(stdin.as_bytes()).expect("write stdin");
-    drop(pipe);
-    child.wait_with_output().expect("wait for evm-atlas")
+    child
+}
+
+fn run_import(args: &[&str], sigs_db: &Path, stdin: &str) -> Output {
+    spawn_import(args, sigs_db, stdin)
+        .wait_with_output()
+        .expect("wait for evm-atlas")
+}
+
+/// Another import can take a minute, so waiting for it must not look like a hang.
+#[test]
+fn import_says_that_it_waits_for_another_one() {
+    let dir = TempDir::new("import-wait");
+    let path = dir.0.join("sigs.redb");
+    let other = File::create(dir.0.join("sigs.redb.import.lock")).expect("create the lock file");
+    other.lock().expect("take the lock of another import");
+
+    let mut child = spawn_import(&["-"], &path, "totalSupply()");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut text = String::new();
+    stderr.read_line(&mut text).expect("read stderr");
+    assert!(text.starts_with("waiting for another process"), "{text}");
+    assert!(!path.exists(), "imported in spite of the lock");
+
+    other.unlock().expect("release the lock");
+    stderr.read_to_string(&mut text).expect("read stderr");
+    let output = child.wait_with_output().expect("wait for evm-atlas");
+    assert!(output.status.success(), "{text}");
+    assert_eq!(text.lines().count(), 1, "said once: {text}");
+    let sigs = SigLookup::open(&path).expect("open signature db");
+    assert_eq!(sigs.counts(), (1, 0));
 }
 
 #[test]

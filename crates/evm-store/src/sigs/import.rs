@@ -13,6 +13,9 @@ use std::path::Path;
 use std::time::Duration;
 use tiny_keccak::{Hasher, Keccak};
 
+/// A good `lock_wait` for [`import_signatures`]. Importing a public collection takes up to a minute,
+/// so an import that finds others at work has to wait much longer than a reader.
+pub const IMPORT_LOCK_WAIT: Duration = Duration::from_secs(600);
 /// Longest signature that is imported. The skeleton emitter ignores longer ones.
 pub const MAX_SIGNATURE_LEN: usize = 8192;
 /// Deepest tuple nesting that is imported, the same limit as in the skeleton emitter.

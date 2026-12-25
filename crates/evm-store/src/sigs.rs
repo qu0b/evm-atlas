@@ -12,7 +12,9 @@ mod import;
 mod read_only;
 mod replace;
 
-pub use import::{ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature};
+pub use import::{
+    IMPORT_LOCK_WAIT, ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature,
+};
 
 type SigTable = TableDefinition<'static, &'static str, &'static str>;
 
