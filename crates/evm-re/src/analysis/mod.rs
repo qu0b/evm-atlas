@@ -53,7 +53,8 @@ fn legacy_version() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStamp {
     pub crate_version: String,
-    /// 16 lowercase hex chars over the analysis version and every pass id and version.
+    /// 16 lowercase hex chars over the analysis version, the source of the engine, and every pass id
+    /// and version.
     pub fingerprint: String,
 }
 
@@ -78,6 +79,8 @@ pub struct Diagnostic {
 pub enum DiagnosticKind {
     /// The pass returned an error; its changes were rolled back.
     Error,
+    /// The pass stopped at one of its limits. Its output is kept, but may lack something.
+    ExplorationCap,
     /// The pass panicked; its changes were rolled back.
     Panic,
     /// The pass did not run because a pass it requires failed or was skipped.

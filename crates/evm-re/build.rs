@@ -3,6 +3,8 @@
 //! Every directory under `src/` named `idioms` or `passes` is discovered automatically:
 //! each member (`<name>.rs` or `<name>/mod.rs`) must define `pub(crate) const ENTRY: super::Entry`.
 //! Generates `$OUT_DIR/registry__<path>.rs` exporting `mod` items, `NAMES`, and `all()` sorted by name.
+//!
+//! Also sets `EVM_RE_SOURCE_DIGEST`, which the engine fingerprint contains.
 
 use std::env;
 use std::fmt::Write as _;
@@ -15,6 +17,9 @@ fn main() {
     let src = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo")).join("src");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     println!("cargo:rerun-if-changed=src");
+
+    let digest = source_digest(&src);
+    println!("cargo:rustc-env=EVM_RE_SOURCE_DIGEST={digest:016x}");
 
     let mut dirs = Vec::new();
     find_registry_dirs(&src, &mut dirs);
@@ -57,6 +62,42 @@ fn main() {
             fs::write(&target, code).expect("write generated registry");
         }
     }
+}
+
+/// FNV-1a over the path and content of every `.rs` file below `src`. It does not depend on where the
+/// checkout is, on the order in which the file system lists files, or on the line endings.
+fn source_digest(src: &Path) -> u64 {
+    let mut files = Vec::new();
+    let mut dirs = vec![src.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("read src directory") {
+            let path = entry.expect("read src entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path.strip_prefix(src).expect("file under src");
+                files.push((name.to_string_lossy().replace('\\', "/"), path));
+            }
+        }
+    }
+    files.sort();
+
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for (name, path) in files {
+        let mut text = fs::read(&path).expect("read source file");
+        text.retain(|&byte| byte != b'\r');
+        // Lengths keep a move of bytes from one file to the next from going unnoticed.
+        let lengths = [name.len() as u64, text.len() as u64].map(u64::to_le_bytes);
+        for &byte in lengths
+            .as_flattened()
+            .iter()
+            .chain(name.as_bytes())
+            .chain(&text)
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 fn find_registry_dirs(dir: &Path, acc: &mut Vec<PathBuf>) {

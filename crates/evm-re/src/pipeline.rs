@@ -104,8 +104,16 @@ impl Pipeline {
     }
 
     /// Identifies this engine build and pass set.
+    ///
+    /// The source of the crate is part of it. Most changes to a report come from code that several
+    /// passes share, where nobody thinks of raising the version of a pass. A stored report with an
+    /// unchanged fingerprint is therefore up to date; one with another fingerprint may still be.
     pub fn stamp(&self) -> EngineStamp {
-        let mut desc = format!("analysis={ANALYSIS_VERSION}");
+        self.stamp_for(env!("EVM_RE_SOURCE_DIGEST"))
+    }
+
+    fn stamp_for(&self, source: &str) -> EngineStamp {
+        let mut desc = format!("analysis={ANALYSIS_VERSION};source={source}");
         let mut versions: Vec<_> = self.passes.iter().map(|p| (p.id(), p.version())).collect();
         versions.sort();
         for (id, version) in versions {
@@ -335,5 +343,16 @@ mod tests {
         passes.push(&Fails);
         let extended = Pipeline::new(passes).unwrap().stamp();
         assert_ne!(extended.fingerprint, standard.fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_tracks_the_source_of_the_engine() {
+        let digest = env!("EVM_RE_SOURCE_DIGEST");
+        assert!(digest.len() == 16 && u64::from_str_radix(digest, 16).is_ok());
+
+        let pipeline = Pipeline::standard();
+        assert_eq!(pipeline.stamp(), pipeline.stamp_for(digest));
+        let other = pipeline.stamp_for("0123456789abcdef");
+        assert_ne!(pipeline.stamp().fingerprint, other.fingerprint);
     }
 }
