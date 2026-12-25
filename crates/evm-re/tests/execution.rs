@@ -1,0 +1,493 @@
+//! Findings leave out code that cannot run. Whatever does run must therefore be in the blocks that they
+//! come from. Here contracts are run, instead of asking the engine what they do.
+
+#[path = "common/evm.rs"]
+mod evm;
+
+use evm::{Call, Rng, Word, compute, run};
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::{Instruction, disassemble};
+use evm_re::{analyze_bytecode, keccak256_hex, runnable_cfg, runnable_code};
+use std::collections::BTreeSet;
+
+const MATRIX: &str = include_str!("fixtures/appended_data/matrix.txt");
+const FACTORY: [&str; 3] = ["ask()", "make()", "text()"];
+const TABLES: [&str; 6] = [
+    "a(uint256)",
+    "b()",
+    "c()",
+    "d(address)",
+    "e(address)",
+    "f()",
+];
+const MAX_STEPS: usize = 5_000;
+
+struct Build {
+    name: String,
+    selectors: Vec<Vec<u8>>,
+    code: Vec<u8>,
+}
+
+/// Compiled contracts with creation code, strings, and jump tables behind their code.
+fn builds() -> Vec<Build> {
+    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    rows.map(|line| {
+        let (name, code) = line.rsplit_once(' ').unwrap();
+        let signatures: &[&str] = if name.starts_with("Factory") {
+            &FACTORY
+        } else {
+            &TABLES
+        };
+        let selector = |signature: &&str| keccak256_hex(signature.as_bytes())[2..10].to_owned();
+        let selectors = signatures.iter().map(selector);
+        Build {
+            name: name.to_owned(),
+            selectors: selectors.map(|hex| hex::decode(hex).unwrap()).collect(),
+            code: hex::decode(code).unwrap(),
+        }
+    })
+    .collect()
+}
+
+/// The addresses of all instructions that `runs` calls of `code` get to. Most of them call a function of
+/// `build`. Arguments and storage are often constants of the code, so comparisons with them hold too.
+///
+/// Of the addresses that a jump can go to, storage only holds `pointers`. Any other one would be a guess,
+/// and no compiler stores the address of a `JUMPDEST` in a string.
+fn execute(
+    build: &Build,
+    code: &[u8],
+    pointers: &[usize],
+    runs: usize,
+    rng: &mut Rng,
+) -> BTreeSet<usize> {
+    let insns = disassemble(code);
+    let caller = Word::from_bytes(&[0xca; 20]);
+    let targets: BTreeSet<Word> = (insns.iter())
+        .filter(|insn| insn.opcode.byte == 0x5b)
+        .map(|insn| Word::from(insn.pc as u64))
+        .collect();
+    let mut common = [0, 0, 1, 1, 2, 32, 64, 1 << 40].map(Word::from).to_vec();
+    common.extend([caller, caller, Word::MAX]);
+    let mut constants: Vec<Word> = (insns.iter())
+        .filter(|insn| insn.opcode.is_push())
+        .map(|insn| Word::from_bytes(&insn.immediate))
+        .collect();
+    for values in [&mut common, &mut constants] {
+        values.retain(|value| !targets.contains(value));
+    }
+    common.extend(pointers.iter().map(|&pc| Word::from(pc as u64)));
+
+    let mut ran = BTreeSet::new();
+    for _ in 0..runs {
+        let mut pool = common.clone();
+        if !constants.is_empty() {
+            pool.extend((0..4).map(|_| constants[rng.below(constants.len())]));
+        }
+        let mut input = match rng.below(4) {
+            0 => (0..rng.below(8)).map(|_| rng.next() as u8).collect(),
+            _ => build.selectors[rng.below(build.selectors.len())].clone(),
+        };
+        for _ in 0..rng.below(8) {
+            input.extend(rng.pick(&pool).bytes());
+        }
+        let call = Call {
+            code,
+            input: &input,
+            value: rng.pick(&[0, 0, 0, 5]).into(),
+            caller,
+            pool: &pool,
+        };
+        ran.extend(run(&call, rng, MAX_STEPS));
+    }
+    ran
+}
+
+/// Runs `code` and checks that findings may come from all instructions that ran, which it returns.
+fn run_and_check(
+    build: &Build,
+    code: &[u8],
+    pointers: &[usize],
+    runs: usize,
+    rng: &mut Rng,
+) -> BTreeSet<usize> {
+    let (analysis, insns, cfg) = analyze_bytecode(code);
+    let runnable = match runnable_code(&insns) {
+        some if some.len() < insns.len() => ControlFlowGraph::build(some),
+        all => runnable_cfg(all, &cfg),
+    };
+    let mut ran = execute(build, code, pointers, runs, rng);
+    // Metadata is no part of the CFG, and changed code can run into it.
+    ran.retain(|pc| *pc < analysis.exec_len);
+    for &pc in &ran {
+        let is_kept = runnable.block_containing_pc(pc).is_some();
+        assert!(
+            is_kept,
+            "{}: {pc} runs in {}",
+            build.name,
+            hex::encode(code)
+        );
+    }
+    ran
+}
+
+/// Expected values are from Python integers.
+#[test]
+fn the_interpreter_computes_like_the_evm() {
+    let word = |hex: &str| Word::from_bytes(&hex::decode(format!("{hex:0>64}")).unwrap());
+    for (opcode, a, b, expected) in [
+        (
+            0x01,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffa",
+        ),
+        (
+            0x02,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "5e99062df3a7217237578c56f1c455d015a6dd2f29701f87da8e3f6b28fde20e",
+        ),
+        (
+            0x03,
+            "3116243bfd1d338d0038ec42650644",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "6a46d6165657f021584a40aa14a9e5bdecdb2bab0aa81e8f548e85a0579c647",
+        ),
+        (
+            0x04,
+            "453ea1da78633074b7970386fee29476",
+            "18cb4a0d7d6225675",
+            "2caf424b6851277c",
+        ),
+        (
+            0x06,
+            "453ea1da78633074b7970386fee29476",
+            "18cb4a0d7d6225675",
+            "abfb0718280fe0ca",
+        ),
+        (0x04, "453ea1da78633074b7970386fee29476", "0", "0"),
+        (0x06, "453ea1da78633074b7970386fee29476", "0", "0"),
+        (
+            0x0b,
+            "1",
+            "18000",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8000",
+        ),
+        (0x0b, "2", "7fffff", "7fffff"),
+        (
+            0x0b,
+            "1f",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+        ),
+        (
+            0x0b,
+            "0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd",
+        ),
+        (
+            0x10,
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "1",
+        ),
+        (
+            0x11,
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+        ),
+        (
+            0x12,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "1",
+        ),
+        (
+            0x13,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "0",
+        ),
+        (
+            0x12,
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "1",
+        ),
+        (
+            0x13,
+            "1",
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb",
+            "1",
+        ),
+        (
+            0x14,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "1",
+        ),
+        (
+            0x16,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "380b820c920000a9e8285295021460240100022900421b4894b21090202b34a4",
+        ),
+        (
+            0x17,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "fd5fdebedefedffdeafb5bff5ffffba5bb6bf37d9bd6ffdb97b7f8ffbcef3fff",
+        ),
+        (
+            0x18,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "c5545cb24cfedf5402d3096a5deb9b81ba6bf1549b94e4930305e86f9cc40b5b",
+        ),
+        (
+            0x19,
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+            "6a46d6165657f021584a40aa14a9e5bde9c9c9674ad64b56848af6dc314c002",
+        ),
+        (
+            0x1a,
+            "0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f9",
+        ),
+        (
+            0x1a,
+            "1f",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fd",
+        ),
+        (
+            0x1a,
+            "20",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+        ),
+        (
+            0x1b,
+            "0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+        ),
+        (
+            0x1c,
+            "0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+        ),
+        (
+            0x1d,
+            "0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+        ),
+        (
+            0x1b,
+            "1",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f2b7253d353501fbd4f6b7eabd6ac34842c6c6d316a536952f6ea12479d67ffa",
+        ),
+        (
+            0x1c,
+            "1",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "7cadc94f4d4d407ef53dadfaaf5ab0d210b1b1b4c5a94da54bdba8491e759ffe",
+        ),
+        (
+            0x1d,
+            "1",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fcadc94f4d4d407ef53dadfaaf5ab0d210b1b1b4c5a94da54bdba8491e759ffe",
+        ),
+        (
+            0x1b,
+            "40",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "ea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd0000000000000000",
+        ),
+        (
+            0x1c,
+            "40",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a",
+        ),
+        (
+            0x1d,
+            "40",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fffffffffffffffff95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a",
+        ),
+        (
+            0x1b,
+            "43",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "53dadfaaf5ab0d210b1b1b4c5a94da54bdba8491e759ffe80000000000000000",
+        ),
+        (
+            0x1c,
+            "43",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "1f2b7253d353501fbd4f6b7eabd6ac34842c6c6d316a5369",
+        ),
+        (
+            0x1d,
+            "43",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "ffffffffffffffffff2b7253d353501fbd4f6b7eabd6ac34842c6c6d316a5369",
+        ),
+        (
+            0x1b,
+            "e0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "3ceb3ffd00000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            0x1c,
+            "e0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "f95b929e",
+        ),
+        (
+            0x1d,
+            "e0",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffff95b929e",
+        ),
+        (
+            0x1b,
+            "ff",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "8000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        (
+            0x1c,
+            "ff",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "1",
+        ),
+        (
+            0x1d,
+            "ff",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ),
+        (
+            0x1b,
+            "100",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+        ),
+        (
+            0x1c,
+            "100",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+        ),
+        (
+            0x1d,
+            "100",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ),
+        (
+            0x1d,
+            "4d",
+            "3c0fce2cd6645fa9e8a8529f035efa259b08923d10c67fd994b2b8fda02f34a6",
+            "1e07e7166b322fd4f454294f81af7d12cd84491e88633",
+        ),
+        (
+            0x1c,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "0",
+        ),
+        (
+            0x1d,
+            "100000000000000000000000000000000000000000000000000",
+            "f95b929e9a9a80fdea7b5bf55eb561a4216363698b529b4a97b750923ceb3ffd",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ),
+    ] {
+        let result = compute(opcode, &[word(a), word(b)]);
+        assert_eq!(result, Some(word(expected)), "{opcode:#x} {a} {b}");
+    }
+}
+
+#[test]
+fn compiled_code_that_runs_is_not_hidden() {
+    let mut rng = Rng::new(1);
+    for build in builds() {
+        // The constructor of `Factory` stores where the function with the only STATICCALL starts. This is
+        // one of the last places before the call that a jump can go to.
+        let insns = disassemble(&build.code);
+        let call = insns.iter().position(|insn| insn.opcode.byte == 0xfa);
+        let before = insns[..call.unwrap_or(0)].iter().rev();
+        let places = before.filter(|insn| insn.opcode.byte == 0x5b);
+        let pointers: Vec<_> = places.map(|insn| insn.pc).take(3).collect();
+
+        let ran = run_and_check(&build, &build.code, &pointers, 1_500, &mut rng);
+        // CREATE and that function, or the functions that a jump table leads to.
+        let expected: &[u8] = match call {
+            Some(_) => &[0xf0, 0xfa],
+            None => &[0xf0, 0xf1, 0xf4, 0xff],
+        };
+        for opcode in expected {
+            let did_run = ran.iter().any(|&pc| build.code[pc] == *opcode);
+            assert!(did_run, "{}: {opcode:#x} did not run", build.name);
+        }
+    }
+}
+
+/// `code` with a few random changes to where it goes: a comparison becomes another one, or a jump leads
+/// to another one of `targets`.
+///
+/// All blocks stay where they are. The engine relies on compilers leaving no dead bytes between them,
+/// and on return addresses that never point into the data behind the code.
+fn redirect(code: &[u8], targets: &[usize], rng: &mut Rng) -> Vec<u8> {
+    let mut code = code.to_vec();
+    let insns = disassemble(&code);
+    let is_jump = |insn: &Instruction| matches!(insn.opcode.byte, 0x56 | 0x57);
+    let jumps: Vec<usize> = (insns.windows(2))
+        .filter(|pair| pair[0].opcode.byte == 0x61 && is_jump(&pair[1]))
+        .map(|pair| pair[0].pc)
+        .collect();
+    // LT, GT, SLT, SGT, EQ
+    let comparisons: Vec<usize> = (insns.iter())
+        .filter(|insn| (0x10..=0x14).contains(&insn.opcode.byte))
+        .map(|insn| insn.pc)
+        .collect();
+    for _ in 0..=rng.below(6) {
+        if rng.below(2) == 0 {
+            code[rng.pick(&comparisons)] = 0x10 + rng.below(5) as u8;
+        } else {
+            let at = rng.pick(&jumps) + 1;
+            let target = rng.pick(targets) as u16;
+            code[at..at + 2].copy_from_slice(&target.to_be_bytes());
+        }
+    }
+    code
+}
+
+#[test]
+fn redirected_code_that_runs_is_not_hidden() {
+    let mut rng = Rng::new(2);
+    for build in builds() {
+        let ran = run_and_check(&build, &build.code, &[], 200, &mut rng);
+        let targets: Vec<_> = ran
+            .into_iter()
+            .filter(|&pc| build.code[pc] == 0x5b)
+            .collect();
+        for _ in 0..60 {
+            let code = redirect(&build.code, &targets, &mut rng);
+            run_and_check(&build, &code, &[], 20, &mut rng);
+        }
+    }
+}
