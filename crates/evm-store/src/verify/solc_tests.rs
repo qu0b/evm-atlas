@@ -350,6 +350,33 @@ fn at_the_end_only_the_digest_is_free() {
 }
 
 #[test]
+fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
+    let digest = [&[0x58, 0x22, 0x12, 0x20][..], &[0x11; 32]].concat();
+    let text = |text: &str| [&[0x78, text.len() as u8][..], text.as_bytes()].concat();
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.8.28");
+    let compiled = compiled(&fixture.unwrap(), "Child");
+    let end = parse_metadata(&compiled.runtime).unwrap().offset;
+    for (version, named) in [
+        (vec![0x43, 0, 8, 30], Some("(the target names solc 0.8.30)")),
+        // The same version with other settings, and text that is not a version number.
+        (vec![0x43, 0, 8, 28], None),
+        (text("0.8.30-\u{1b}[31m a terminal obeys this"), None),
+        (text("0.8.30000000000000000000000000"), None),
+    ] {
+        let tail = metadata(&[("bzzr1", &digest), ("solc", &version)]);
+        let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &compiled);
+        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+        assert_eq!(
+            report
+                .reason
+                .split_once("settings ")
+                .map(|(_, named)| named),
+            named
+        );
+    }
+}
+
+#[test]
 fn without_metadata_the_whole_code_must_match() {
     let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
     let mut b = bundle(&fixture, "Vault");

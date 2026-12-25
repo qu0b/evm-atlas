@@ -225,6 +225,50 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
 }
 
 #[test]
+fn json_interfaces_have_the_form_that_the_version_reads() {
+    let abi = json!([{"type": "function", "name": "f", "inputs": [], "outputs": []}]);
+    let input = |version: &str, file: &str, content: &str| {
+        let mut b = bundle(&fixtures().last().unwrap());
+        b.compiler_version = version.into();
+        b.sources = BTreeMap::from([(FILE.into(), String::new()), (file.into(), content.into())]);
+        build_vyper_standard_json(&b)
+    };
+    let file = "interfaces/Token.json";
+    // The ABI alone, or a build artifact with more in it.
+    for content in [&abi, &json!({"contractName": "Token", "abi": abi})] {
+        let content = content.to_string();
+        for version in ["0.2.4", "v0.3.10+commit.91361694"] {
+            let input = input(version, file, &content).unwrap();
+            assert_eq!(input["interfaces"], json!({ file: { "abi": abi } }));
+            assert!(input["sources"].get(file).is_none());
+        }
+        let input = input("0.4.3", file, &content).unwrap();
+        assert_eq!(input["sources"][file], json!({ "content": content }));
+        assert!(input.get("interfaces").is_none());
+    }
+    // A Vyper file is still passed on as it is.
+    let vyper = input("0.3.10", "interfaces/Token.vy", "x").unwrap();
+    assert_eq!(
+        vyper["interfaces"],
+        json!({ "interfaces/Token.vy": { "content": "x" } })
+    );
+    let nested = "[".repeat(100_000);
+    for content in [
+        "",
+        "{",
+        "{}",
+        "null",
+        "7",
+        "\"abi\"",
+        "{\"abi\": {}}",
+        &nested,
+    ] {
+        let err = input("0.3.10", file, content).unwrap_err();
+        assert!(err.to_string().contains("Token.json"), "{err}");
+    }
+}
+
+#[test]
 fn the_compiler_input_is_ascii_json() {
     let value = json!({"é": "# © Curve \u{1f680} \\ \" \n"});
     let json = ascii_json(&value);

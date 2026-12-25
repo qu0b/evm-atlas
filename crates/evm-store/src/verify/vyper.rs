@@ -107,6 +107,21 @@ fn target_file(submission: &SubmissionBundle) -> Result<&str> {
     }
 }
 
+/// The ABI in a JSON file: the file itself, or the `abi` of a build artifact.
+///
+/// Since 0.4 Vyper reads such files like any other. Before, it wants the ABI and not the file.
+fn read_abi(file: &str, content: &str) -> Result<Value> {
+    let mut json: Value = serde_json::from_str(content)
+        .with_context(|| format!("interface {file:?} is not valid JSON"))?;
+    if let Some(abi) = json.get_mut("abi") {
+        json = abi.take();
+    }
+    if !json.is_array() {
+        bail!("interface {file:?} has no ABI");
+    }
+    Ok(json)
+}
+
 /// Build a deterministic Standard JSON Input payload for `vyper --standard-json`.
 pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value> {
     let target = target_file(submission)?;
@@ -121,11 +136,12 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     );
     for (file, content) in &submission.sources {
         validate_source_path(file)?;
-        let content = json!({ "content": content });
         if has_modules || file == target {
-            sources.insert(file.clone(), content);
+            sources.insert(file.clone(), json!({ "content": content }));
+        } else if file.ends_with(".json") {
+            interfaces.insert(file.clone(), json!({ "abi": read_abi(file, content)? }));
         } else {
-            interfaces.insert(file.clone(), content);
+            interfaces.insert(file.clone(), json!({ "content": content }));
         }
     }
     let mut settings = vyper_settings(submission)?;

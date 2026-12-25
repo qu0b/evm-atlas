@@ -377,6 +377,16 @@ fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
         .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
 }
 
+/// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything
+/// can be in a target, so only a plain version number is repeated.
+fn other_compiler(target_runtime: &[u8], compiled: &CompiledRuntime) -> Option<String> {
+    let metadata = evm_re::metadata::parse_metadata(target_runtime)?;
+    let (name, version) = (metadata.compiler?, metadata.compiler_version?);
+    let is_plain = version.len() <= 11 && version.bytes().all(|b| b == b'.' || b.is_ascii_digit());
+    (is_plain && version != compiler::release(&compiled.compiler_version))
+        .then(|| format!("{name} {version}"))
+}
+
 fn compare_runtime(
     target_runtime: &[u8],
     compiled_runtime: &[u8],
@@ -468,12 +478,15 @@ fn compare_runtime(
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if recompiled.is_some_and(|c| !c.without_digest)
+    if let Some(compiled) = recompiled.filter(|c| !c.without_digest)
         && first_mismatch.is_some_and(|at| at >= compiled_exec.len())
     {
         conflict = "; the code matches up to its metadata, which depends on the exact compiler \
                     version and settings"
             .to_string();
+        if let Some(named) = other_compiler(target_runtime, compiled) {
+            conflict += &format!(" (the target names {named})");
+        }
     }
     if first_mismatch.is_none() && !target_part.is_empty() {
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
