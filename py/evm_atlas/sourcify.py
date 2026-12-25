@@ -287,6 +287,18 @@ def bootstrap_from_sourcify(
     if not rows_to_ingest:
         return stats
 
+    ingest_verified_contracts(rows_to_ingest, ground_truth_by_addr, db_path, cli_bin)
+    stats["ingested"] = len(rows_to_ingest)
+    return stats
+
+
+def ingest_verified_contracts(
+    rows_to_ingest: list[dict[str, Any]],
+    ground_truth_by_addr: dict[str, dict[str, Any]],
+    db_path: Path,
+    cli_bin: Path,
+) -> None:
+    """Analyze and store bytecode rows, then link their verified ground truth by codehash."""
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -307,7 +319,6 @@ def bootstrap_from_sourcify(
             ],
             check=True,
         )
-        stats["ingested"] = len(rows_to_ingest)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -352,5 +363,3 @@ def bootstrap_from_sourcify(
         conn.commit()
     finally:
         conn.close()
-
-    return stats

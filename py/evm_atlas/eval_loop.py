@@ -12,11 +12,17 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from Crypto.Hash import keccak
+
+from .split import blind_strata, is_blind
 
 _ABI_TYPE_RE = re.compile(r"^(?P<base>[A-Za-z0-9_]+)(?P<suffix>(?:\[\d*\])*)$")
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -173,6 +179,19 @@ def _compiler_group(compiler_version: Any, compiler: Any = None) -> str:
     return family
 
 
+def compiler_stratum(compiler_version: Any, compiler: Any = None, via_ir: Any = False) -> str:
+    """Compiler group refined by codegen pipeline, which changes idioms more than versions do."""
+    group = _compiler_group(compiler_version, compiler)
+    return f"{group} via-ir" if via_ir and group.startswith("solidity") else group
+
+
+# `sources_json` is absent from minimal catalogs and may be malformed.
+VIA_IR_SQL = (
+    "CASE WHEN json_valid(gt.sources_json) "
+    "THEN json_extract(gt.sources_json, '$.compilerSettings.viaIR') END"
+)
+
+
 def _load_json(raw: Any, default: Any) -> Any:
     try:
         return json.loads(raw)
@@ -287,18 +306,113 @@ def evaluate_contract(
     return result, mut_confusion
 
 
+def _add_to_group(
+    totals: dict[str, dict[str, Any]],
+    group: str,
+    result: ContractEvalResult,
+    confusion: dict[str, dict[str, int]],
+) -> None:
+    bucket = totals.setdefault(
+        group,
+        {
+            "contracts": 0,
+            "tp_s": 0,
+            "pred_s": 0,
+            "gt_s": 0,
+            "tp_e": 0,
+            "pred_e": 0,
+            "gt_e": 0,
+            "mut_checked": 0,
+            "mut_exact": 0,
+            "confusion": {},
+        },
+    )
+    bucket["contracts"] += 1
+    bucket["tp_s"] += result.tp_selectors
+    bucket["pred_s"] += result.pred_selectors
+    bucket["gt_s"] += result.gt_selectors
+    bucket["tp_e"] += result.tp_events
+    bucket["pred_e"] += result.pred_events
+    bucket["gt_e"] += result.gt_events
+    bucket["mut_checked"] += result.mut_checked
+    bucket["mut_exact"] += result.mut_exact
+    _merge_confusion(bucket["confusion"], confusion)
+
+
+def _summarize_groups(totals: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    summary: dict[str, dict[str, Any]] = {}
+    for group in sorted(totals):
+        bucket = totals[group]
+        checked = bucket["mut_checked"]
+        exact = bucket["mut_exact"]
+        summary[group] = {
+            "contracts": bucket["contracts"],
+            "selectors": {
+                "tp": bucket["tp_s"],
+                "pred": bucket["pred_s"],
+                "gt": bucket["gt_s"],
+                **_prf(bucket["tp_s"], bucket["pred_s"], bucket["gt_s"]),
+            },
+            "events": {
+                "tp": bucket["tp_e"],
+                "pred": bucket["pred_e"],
+                "gt": bucket["gt_e"],
+                **_prf(bucket["tp_e"], bucket["pred_e"], bucket["gt_e"]),
+            },
+            "mutability": {
+                "exact": exact,
+                "checked": checked,
+                "accuracy": round(exact / checked, 4) if checked else 0.0,
+            },
+            "mutability_confusion": _sorted_confusion(bucket["confusion"]),
+        }
+    return summary
+
+
+@contextmanager
+def fresh_catalog(db_path: Path, cli_bin: Path) -> Iterator[Path]:
+    """Yield a private copy of `db_path` re-analyzed by `cli_bin`; the catalog is not modified.
+
+    Stored analyses belong to whichever engine build ran last, so measuring a catalog shared by
+    several checkouts otherwise reports some other build.
+    """
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(f"catalog not found: {db_path}")
+    with tempfile.TemporaryDirectory(prefix="evm-atlas-eval-") as tmp:
+        copy = Path(tmp) / "catalog.db"
+        src, dst = sqlite3.connect(db_path), sqlite3.connect(copy)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        subprocess.run(
+            [str(cli_bin), "reanalyze", "--db", str(copy)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        yield copy
+
+
 def evaluate_store(db_path: Path) -> dict[str, Any]:
+    """Score stored analyses against verified ABIs.
+
+    A blind holdout catalog yields aggregates only: no `per_contract` or `by_compiler`, and
+    strata too small to stay anonymous are pooled.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
+        blind = is_blind(conn)
         gt_columns = {
             str(row["name"]).lower()
             for row in conn.execute("PRAGMA table_info(verified_ground_truth)")
         }
         compiler_expr = "gt.compiler" if "compiler" in gt_columns else "NULL AS compiler"
+        via_ir_expr = VIA_IR_SQL if "sources_json" in gt_columns else "NULL"
         rows = conn.execute(
             f"""
-            SELECT gt.codehash, gt.contract_name, {compiler_expr},
+            SELECT gt.codehash, gt.contract_name, {compiler_expr}, {via_ir_expr} AS via_ir,
                    gt.compiler_version, gt.abi_json, b.analysis_json
             FROM verified_ground_truth gt
             JOIN bytecodes b ON b.codehash = gt.codehash
@@ -314,8 +428,11 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
     tot_mut_checked = tot_mut_exact = 0
     mutability_confusion: dict[str, dict[str, int]] = {}
     compiler_totals: dict[str, dict[str, Any]] = {}
+    stratum_totals: dict[str, dict[str, Any]] = {}
+    strata = [compiler_stratum(r["compiler_version"], r["compiler"], r["via_ir"]) for r in rows]
+    published = blind_strata(strata) if blind else {stratum: stratum for stratum in strata}
 
-    for row in rows:
+    for row, stratum in zip(rows, strata, strict=True):
         abi = _load_json(row["abi_json"], [])
         analysis = _load_json(row["analysis_json"], {})
 
@@ -342,61 +459,15 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         tot_mut_exact += result.mut_exact
         _merge_confusion(mutability_confusion, contract_confusion)
 
-        group = _compiler_group(compiler_version, compiler)
-        bucket = compiler_totals.setdefault(
-            group,
-            {
-                "contracts": 0,
-                "tp_s": 0,
-                "pred_s": 0,
-                "gt_s": 0,
-                "tp_e": 0,
-                "pred_e": 0,
-                "gt_e": 0,
-                "mut_checked": 0,
-                "mut_exact": 0,
-                "confusion": {},
-            },
+        _add_to_group(
+            compiler_totals,
+            _compiler_group(compiler_version, compiler),
+            result,
+            contract_confusion,
         )
-        bucket["contracts"] += 1
-        bucket["tp_s"] += result.tp_selectors
-        bucket["pred_s"] += result.pred_selectors
-        bucket["gt_s"] += result.gt_selectors
-        bucket["tp_e"] += result.tp_events
-        bucket["pred_e"] += result.pred_events
-        bucket["gt_e"] += result.gt_events
-        bucket["mut_checked"] += result.mut_checked
-        bucket["mut_exact"] += result.mut_exact
-        _merge_confusion(bucket["confusion"], contract_confusion)
+        _add_to_group(stratum_totals, published[stratum], result, contract_confusion)
 
-    by_compiler: dict[str, dict[str, Any]] = {}
-    for group in sorted(compiler_totals):
-        bucket = compiler_totals[group]
-        checked = bucket["mut_checked"]
-        exact = bucket["mut_exact"]
-        by_compiler[group] = {
-            "contracts": bucket["contracts"],
-            "selectors": {
-                "tp": bucket["tp_s"],
-                "pred": bucket["pred_s"],
-                "gt": bucket["gt_s"],
-                **_prf(bucket["tp_s"], bucket["pred_s"], bucket["gt_s"]),
-            },
-            "events": {
-                "tp": bucket["tp_e"],
-                "pred": bucket["pred_e"],
-                "gt": bucket["gt_e"],
-                **_prf(bucket["tp_e"], bucket["pred_e"], bucket["gt_e"]),
-            },
-            "mutability": {
-                "exact": exact,
-                "checked": checked,
-                "accuracy": round(exact / checked, 4) if checked else 0.0,
-            },
-            "mutability_confusion": _sorted_confusion(bucket["confusion"]),
-        }
-
-    return {
+    report: dict[str, Any] = {
         "contracts_evaluated": len(results),
         "selectors": {
             "tp": tot_tp_s,
@@ -416,6 +487,11 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             "accuracy": round(tot_mut_exact / tot_mut_checked, 4) if tot_mut_checked else 0.0,
         },
         "mutability_confusion": _sorted_confusion(mutability_confusion),
-        "by_compiler": by_compiler,
-        "per_contract": [r.__dict__ for r in results],
+        "by_stratum": _summarize_groups(stratum_totals),
     }
+    if blind:
+        report["blind"] = True
+    else:
+        report["by_compiler"] = _summarize_groups(compiler_totals)
+        report["per_contract"] = [r.__dict__ for r in results]
+    return report

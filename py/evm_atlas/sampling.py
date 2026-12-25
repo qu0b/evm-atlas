@@ -1,0 +1,305 @@
+"""Stratified random sampling of verified mainnet contracts into a dev or blind holdout catalog.
+
+Contracts come from Sourcify's public Parquet export. Its per-contract API is not for bulk
+collection, so nothing here calls it.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .rpc import ArchiveRpcClient
+from .sourcify import find_rust_cli, ingest_verified_contracts
+from .split import (
+    Fingerprints,
+    catalog_fingerprints,
+    fetch_codes,
+    golden_fingerprints,
+    interface_fingerprint,
+    mark_split,
+)
+
+EXPORT_URL = "s3://sourcify-production-parquet-export/v2"
+DEFAULT_RANGES = 12
+DEFAULT_QUOTAS: dict[str, int] = {
+    "solidity 0.4": 35,
+    "solidity 0.5": 25,
+    "solidity 0.6": 25,
+    "solidity 0.7": 20,
+    "solidity 0.8": 60,
+    "solidity 0.8 via-ir": 35,
+    "vyper 0.2": 12,
+    "vyper 0.3": 20,
+    "vyper 0.4": 12,
+}
+
+
+@dataclass(frozen=True)
+class Candidate:
+    compilation_id: str
+    address: str
+    block_number: int | None
+    exact_match: bool
+    compiler: str
+    version: str
+    via_ir: bool
+    # Where the export stores the compilation, so its ABI can be read without a table scan.
+    created_at: str
+    file: str
+
+    @property
+    def stratum(self) -> str:
+        return compiler_stratum(self.version, self.compiler, self.via_ir)
+
+
+@dataclass(frozen=True)
+class Details:
+    name: str
+    abi: list[dict[str, Any]]
+    settings: dict[str, Any]
+
+
+class ContractSource(Protocol):
+    def candidates(self, rng: random.Random) -> list[Candidate]: ...
+
+    def details(self, candidates: list[Candidate]) -> dict[str, Details]: ...
+
+
+class SourcifyExport:
+    """Reads the Parquet export in place with DuckDB (an optional dependency)."""
+
+    def __init__(self, url: str = EXPORT_URL, ranges: int = DEFAULT_RANGES) -> None:
+        try:
+            import duckdb
+        except ImportError as exc:
+            raise RuntimeError(
+                "sampling needs DuckDB: run `uv run --with duckdb evm-atlas-py sample-catalog ...`"
+            ) from exc
+        self.url = url.rstrip("/")
+        self.ranges = ranges
+        self._db = duckdb.connect()
+        self._db.execute("SET enable_progress_bar = false")
+        if self.url.startswith("s3://"):
+            self._db.execute("INSTALL httpfs; LOAD httpfs")
+            self._db.execute(
+                "CREATE SECRET sourcify (TYPE s3, PROVIDER config, KEY_ID '', SECRET '', "
+                "ENDPOINT 'storage.googleapis.com', URL_STYLE 'path')"
+            )
+
+    def _files(self, table: str) -> dict[str, str]:
+        """Map each row range of a table, such as `0_1000000`, to its file."""
+        found = self._db.execute(
+            "SELECT file FROM glob(?)", [f"{self.url}/{table}/*.parquet"]
+        ).fetchall()
+        return {
+            f.rsplit("/", 1)[1].removeprefix(f"{table}_").removesuffix(".parquet"): f
+            for (f,) in found
+        }
+
+    def candidates(self, rng: random.Random) -> list[Candidate]:
+        """Return mainnet runtime matches from randomly chosen row ranges, one per compilation.
+
+        Deployments and verifications are written together, so equal row ranges of the two
+        tables cover the same contracts; the few that straddle a boundary are dropped.
+        """
+        verified, deployed = self._files("verified_contracts"), self._files("contract_deployments")
+        shared = sorted(verified.keys() & deployed.keys())
+        chosen = rng.sample(shared, min(self.ranges, len(shared)))
+        rows = self._db.execute(
+            """
+            WITH mainnet AS (
+                SELECT v.compilation_id AS id, arg_min(d, d.address) AS d,
+                       arg_min(coalesce(v.runtime_metadata_match, false), d.address) AS exact
+                FROM read_parquet($verified) v
+                JOIN read_parquet($deployed) d ON d.id = v.deployment_id
+                WHERE d.chain_id = 1 AND v.runtime_match
+                GROUP BY 1
+            )
+            SELECT c.id, lower(hex(m.d.address)), m.d.block_number, m.exact, c.compiler, c.version,
+                   coalesce(c.compiler_settings->>'$.viaIR' = 'true', false),
+                   c.created_at::VARCHAR, c.filename
+            FROM read_parquet($compiled, filename = true) c JOIN mainnet m ON m.id = c.id
+            ORDER BY c.id
+            """,
+            {
+                "verified": [verified[r] for r in chosen],
+                "deployed": [deployed[r] for r in chosen],
+                "compiled": sorted(self._files("compiled_contracts").values()),
+            },
+        ).fetchall()
+        return [Candidate(row[0], f"0x{row[1]}", *row[2:]) for row in rows]
+
+    def details(self, candidates: list[Candidate]) -> dict[str, Details]:
+        """Read names, ABIs, and compiler settings; unusable rows are omitted."""
+        if not candidates:
+            return {}
+        # The timestamps let DuckDB skip row groups: the artifacts column is ~40 GB overall.
+        rows = self._db.execute(
+            """
+            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings
+            FROM read_parquet($files)
+            WHERE created_at IN (SELECT unnest($created)::TIMESTAMP_NS) AND id IN (SELECT unnest($ids))
+            """,
+            {
+                "files": sorted({c.file for c in candidates}),
+                "created": [c.created_at for c in candidates],
+                "ids": [c.compilation_id for c in candidates],
+            },
+        ).fetchall()
+        result: dict[str, Details] = {}
+        for compilation_id, name, abi_json, settings_json in rows:
+            abi, settings = json.loads(abi_json or "null"), json.loads(settings_json or "null")
+            if isinstance(name, str) and isinstance(abi, list):
+                settings = settings if isinstance(settings, dict) else {}
+                result[compilation_id] = Details(name, abi, settings)
+        return result
+
+
+def stratum_counts(db_path: Path) -> Counter[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verified_ground_truth'"
+        ).fetchone()
+        if exists is None:
+            return Counter()
+        rows = conn.execute(
+            f"SELECT gt.compiler_version, gt.compiler, {VIA_IR_SQL} FROM verified_ground_truth gt"
+        ).fetchall()
+    finally:
+        conn.close()
+    return Counter(compiler_stratum(*row) for row in rows)
+
+
+def sample_catalog(
+    db_path: Path,
+    split: str,
+    quotas: Mapping[str, int],
+    exclude_dbs: list[Path],
+    golden_dir: Path,
+    *,
+    source: ContractSource,
+    rpc: ArchiveRpcClient,
+    seed: int | None = None,
+    progress: Callable[[str], None] = lambda _: None,
+) -> dict[str, Any]:
+    """Fill per-stratum quotas with randomly ordered candidates from `source`.
+
+    Contracts sharing a codehash, opcode skeleton, or name+ABI with the excluded catalogs, the
+    golden corpus, or anything already sampled are rejected. Progress and the returned stats
+    contain counts only. `seed` is for tests: publishing the seed of a holdout would publish
+    the holdout.
+    """
+    cli_bin = find_rust_cli()
+    seen = golden_fingerprints(golden_dir)
+    for path in exclude_dbs:
+        seen.update(catalog_fingerprints(path, rpc))
+    mark_split(db_path, split)
+    seen.update(catalog_fingerprints(db_path, rpc))
+
+    counts = stratum_counts(db_path)
+    stats: Counter[str] = Counter(without_skeleton=seen.without_skeleton)
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    queues: dict[str, list[Candidate]] = {stratum: [] for stratum in quotas}
+    for candidate in source.candidates(rng):
+        if candidate.stratum in queues:
+            queues[candidate.stratum].append(candidate)
+    for queue in queues.values():
+        rng.shuffle(queue)
+    progress(f"pool: { {stratum: len(queue) for stratum, queue in queues.items()} }")
+
+    while True:
+        missing = {s: quota - counts[s] for s, quota in quotas.items() if counts[s] < quota}
+        batch: list[Candidate] = []
+        for stratum, wanted in missing.items():
+            # Take spares, since many candidates turn out to be clones.
+            batch += queues[stratum][: 2 * wanted]
+            del queues[stratum][: 2 * wanted]
+        if not batch:
+            break
+        progress(f"still needed: {missing}")
+        stats["candidates"] += len(batch)
+
+        codes = fetch_codes(rpc, [c.address for c in batch])
+        fresh: list[Candidate] = []
+        batch_seen = Fingerprints()
+        for candidate in batch:
+            code = codes[candidate.address]
+            if not code:
+                stats["no_code"] += 1
+            elif seen.has_codehash(code) or batch_seen.has_codehash(code):
+                stats["duplicate_codehash"] += 1
+            elif seen.has_code(code) or batch_seen.has_code(code):
+                stats["duplicate_skeleton"] += 1
+            else:
+                batch_seen.add(code)
+                fresh.append(candidate)
+
+        details = source.details(fresh)
+        rows: list[dict[str, Any]] = []
+        ground_truth: dict[str, dict[str, Any]] = {}
+        for candidate in fresh:
+            info = details.get(candidate.compilation_id)
+            if info is None:
+                stats["no_ground_truth"] += 1
+                continue
+            if counts[candidate.stratum] >= quotas[candidate.stratum]:
+                stats["spare"] += 1
+                continue
+            if interface_fingerprint(info.name, info.abi) in seen.interfaces:
+                stats["duplicate_interface"] += 1
+                continue
+            code = codes[candidate.address]
+            rows.append(
+                {
+                    "address": candidate.address,
+                    "bytecode": "0x" + code.hex(),
+                    "block_number": candidate.block_number,
+                }
+            )
+            ground_truth[candidate.address] = {
+                "source_provider": "sourcify_export",
+                "contract_name": info.name,
+                "compiler": candidate.compiler,
+                "compiler_version": candidate.version,
+                "abi_json": json.dumps(info.abi),
+                "sources_json": json.dumps({"files": {}, "compilerSettings": info.settings}),
+                "match_type": "exact_match" if candidate.exact_match else "match",
+            }
+            seen.add(code, info.name, info.abi)
+            counts[candidate.stratum] += 1
+        if rows:
+            ingest_verified_contracts(rows, ground_truth, db_path, cli_bin)
+            stats["ingested"] += len(rows)
+
+    return {
+        "split": split,
+        "complete": all(counts[stratum] >= quota for stratum, quota in quotas.items()),
+        "strata": {stratum: counts[stratum] for stratum in sorted(counts)},
+        "stats": dict(sorted(stats.items())),
+    }
+
+
+def check_split(
+    db_path: Path, against: list[Path], golden_dir: Path, rpc: ArchiveRpcClient | None
+) -> dict[str, Any]:
+    """Count contracts shared between `db_path` and each other catalog and the golden corpus."""
+    prints = catalog_fingerprints(db_path, rpc)
+    others: list[tuple[str, Fingerprints]] = [("golden", golden_fingerprints(golden_dir))]
+    others += [(f"catalog {n}", catalog_fingerprints(p, rpc)) for n, p in enumerate(against, 1)]
+    overlaps = {label: prints.overlap(other) for label, other in others}
+    unchecked = prints.without_skeleton + sum(other.without_skeleton for _, other in others)
+    return {
+        "contracts": len(prints.codehashes),
+        "disjoint": not any(any(overlap.values()) for overlap in overlaps.values()),
+        "overlaps": overlaps,
+        "without_skeleton": unchecked,
+    }
