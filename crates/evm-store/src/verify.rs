@@ -7,14 +7,21 @@
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
 //!   recovered `evm-re` ABI selectors/proxy structure.
+//!
+//! Only a recompilation proves that the submitted *sources* belong to the bytecode. Without a
+//! compiler, `compiled_runtime_hex` is the submitter's claim (copying the on-chain code gives an
+//! exact match), so such a report has no [`VerificationReport::recompiled_with`] and
+//! `dataset promote` does not accept it.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use tiny_keccak::{Hasher, Keccak};
+
+mod solc;
+
+pub use solc::{CompiledRuntime, build_solc_standard_json, compile_submission_with_solc};
 
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
 pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
@@ -102,9 +109,14 @@ pub struct SubmissionBundle {
     pub via_ir: bool,
     #[serde(default)]
     pub sources: BTreeMap<String, String>,
-    /// Optional target contract name when `sources` declares multiple contracts.
+    /// Optional target contract when `sources` declares several: `Name` or `path/File.sol:Name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_name: Option<String>,
+    /// Complete solc Standard JSON `settings`, for what the fields above cannot express
+    /// (remappings, libraries, optimizer details, metadata options). Replaces `evm_version`,
+    /// `optimizer_runs` and `via_ir`, which must then be left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub immutable_ranges: Vec<ImmutableRange>,
     /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with `--solc`).
@@ -133,6 +145,13 @@ pub struct VerificationReport {
     pub selector_recall: f64,
     pub selector_f1: f64,
     pub reason: String,
+    /// Exact version of the compiler that rebuilt the bytecode from `sources`. Absent when the
+    /// bytecode was supplied by the submitter, in which case the report says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recompiled_with: Option<String>,
+    /// Values found in the target at the positions the compiler left open, by immutable or library.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub immutable_values: BTreeMap<String, String>,
 }
 
 /// Compute lowercase `0x`-prefixed Keccak-256 hex digest.
@@ -333,192 +352,259 @@ fn prf(tp: usize, pred: usize, gt: usize) -> (f64, f64, f64) {
     (p, r, f1)
 }
 
-/// Deterministically verify compiled runtime bytecode against `target_runtime`.
+/// Mask the bytes the compiler itself left open. Unlike [`validate_immutable_ranges`] there is no
+/// size limit: the positions come from the compiler, and every other byte still has to match.
+fn compiler_mask(ranges: &[ImmutableRange], exec_len: usize) -> Result<Vec<bool>> {
+    let mut mask = vec![false; exec_len];
+    for r in ranges {
+        let slots = r
+            .offset
+            .checked_add(r.len)
+            .and_then(|end| mask.get_mut(r.offset..end))
+            .ok_or_else(|| {
+                anyhow::anyhow!("compiler reference at {} is out of bounds", r.offset)
+            })?;
+        slots.fill(true);
+    }
+    Ok(mask)
+}
+
+/// Read the value of each immutable or library from the target. One name has one value, so two
+/// references that disagree mean the target was not built from this source.
+fn read_open_values(
+    target_exec: &[u8],
+    ranges: &[ImmutableRange],
+) -> std::result::Result<BTreeMap<String, String>, String> {
+    let mut values = BTreeMap::new();
+    for r in ranges {
+        let label = r.label.clone().unwrap_or_default();
+        let value = format!(
+            "0x{}",
+            hex::encode(&target_exec[r.offset..r.offset + r.len])
+        );
+        if let Some(prev) = values.insert(label.clone(), value.clone())
+            && prev != value
+        {
+            return Err(format!(
+                "{label} has conflicting values {prev} and {value} in the target"
+            ));
+        }
+    }
+    Ok(values)
+}
+
+/// Mask source digests in metadata of *embedded* contracts (a factory carries its children's
+/// creation code). Like the trailing metadata, they change with comments and file paths. Only the
+/// digest bytes are masked, and only where both sides have metadata at the same position; compiler
+/// version and everything else in it still has to match.
+fn mask_embedded_digests(target_exec: &[u8], compiled_exec: &[u8], mask: &mut [bool]) {
+    let ours: BTreeMap<usize, _> = evm_re::metadata::find_all_metadata(compiled_exec)
+        .into_iter()
+        .map(|m| (m.offset, m))
+        .collect();
+    for theirs in evm_re::metadata::find_all_metadata(target_exec) {
+        let Some(own) = ours.get(&theirs.offset) else {
+            continue;
+        };
+        if own.tail_len != theirs.tail_len {
+            continue;
+        }
+        let region = theirs.offset..theirs.offset + theirs.tail_len;
+        for (a, b) in [
+            (&theirs.ipfs_hex, &own.ipfs_hex),
+            (&theirs.swarm_hex, &own.swarm_hex),
+        ] {
+            let at = digest_position(&target_exec[region.clone()], a);
+            if let Some((start, len)) = at
+                && at == digest_position(&compiled_exec[region.clone()], b)
+            {
+                mask[region.start + start..region.start + start + len].fill(true);
+            }
+        }
+    }
+}
+
+fn digest_position(region: &[u8], digest_hex: &Option<String>) -> Option<(usize, usize)> {
+    let digest = hex::decode(digest_hex.as_deref()?.strip_prefix("0x")?).ok()?;
+    if digest.is_empty() {
+        return None;
+    }
+    let start = region.windows(digest.len()).position(|w| w == digest)?;
+    Some((start, digest.len()))
+}
+
+/// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
+/// `immutable_ranges`, which are both the submitter's: ranges are limited in size.
 pub fn verify_compiled_bytecode(
     target_runtime: &[u8],
     compiled_runtime: &[u8],
     immutable_ranges: &[ImmutableRange],
 ) -> VerificationReport {
-    let target_codehash = keccak256_hex(target_runtime);
-    let compiled_codehash = keccak256_hex(compiled_runtime);
+    let mask = validate_immutable_ranges(immutable_ranges, executable_slice(target_runtime).len());
+    compare_runtime(target_runtime, compiled_runtime, mask, None)
+}
+
+/// Verify bytecode that was just recompiled from source against `target_runtime`.
+pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> VerificationReport {
+    let mask = compiler_mask(
+        &compiled.open_ranges,
+        executable_slice(&compiled.runtime).len(),
+    );
+    compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
+}
+
+fn compare_runtime(
+    target_runtime: &[u8],
+    compiled_runtime: &[u8],
+    mask: Result<Vec<bool>>,
+    recompiled: Option<&CompiledRuntime>,
+) -> VerificationReport {
     let target_exec = executable_slice(target_runtime);
     let compiled_exec = executable_slice(compiled_runtime);
+    let rejected = VerificationReport {
+        accepted: false,
+        tier: None,
+        target_codehash: keccak256_hex(target_runtime),
+        compiled_codehash: keccak256_hex(compiled_runtime),
+        target_raw_len: target_runtime.len(),
+        target_exec_len: target_exec.len(),
+        compiled_raw_len: compiled_runtime.len(),
+        compiled_exec_len: compiled_exec.len(),
+        masked_bytes: 0,
+        first_mismatch_offset: None,
+        selector_precision: 0.0,
+        selector_recall: 0.0,
+        selector_f1: 0.0,
+        reason: String::new(),
+        recompiled_with: recompiled.map(|c| c.compiler_version.clone()),
+        immutable_values: BTreeMap::new(),
+    };
 
     // Tier 0: Exact bit-for-bit bytecode match (including metadata).
     if target_runtime == compiled_runtime && !target_runtime.is_empty() {
         return VerificationReport {
             accepted: true,
             tier: Some(VerificationTier::BytecodeExact),
-            target_codehash,
-            compiled_codehash,
-            target_raw_len: target_runtime.len(),
-            target_exec_len: target_exec.len(),
-            compiled_raw_len: compiled_runtime.len(),
-            compiled_exec_len: compiled_exec.len(),
-            masked_bytes: 0,
-            first_mismatch_offset: None,
             selector_precision: 1.0,
             selector_recall: 1.0,
             selector_f1: 1.0,
             reason: "exact runtime bytecode match (T0)".to_string(),
+            ..rejected
         };
     }
-
     if compiled_runtime.is_empty() {
         return VerificationReport {
-            accepted: false,
-            tier: None,
-            target_codehash,
-            compiled_codehash,
-            target_raw_len: target_runtime.len(),
-            target_exec_len: target_exec.len(),
-            compiled_raw_len: 0,
-            compiled_exec_len: 0,
-            masked_bytes: 0,
             first_mismatch_offset: Some(0),
-            selector_precision: 0.0,
-            selector_recall: 0.0,
-            selector_f1: 0.0,
             reason: "compiled runtime bytecode is empty".to_string(),
+            ..rejected
         };
     }
-
-    // Validate immutable ranges strictly before checking T1.
-    let mask = match validate_immutable_ranges(immutable_ranges, target_exec.len()) {
-        Ok(m) => m,
+    let mut mask = match mask {
+        Ok(mask) => mask,
         Err(err) => {
             return VerificationReport {
-                accepted: false,
-                tier: None,
-                target_codehash,
-                compiled_codehash,
-                target_raw_len: target_runtime.len(),
-                target_exec_len: target_exec.len(),
-                compiled_raw_len: compiled_runtime.len(),
-                compiled_exec_len: compiled_exec.len(),
-                masked_bytes: 0,
-                first_mismatch_offset: None,
-                selector_precision: 0.0,
-                selector_recall: 0.0,
-                selector_f1: 0.0,
                 reason: format!("invalid immutable_ranges: {err}"),
+                ..rejected
             };
         }
     };
     let masked_bytes = mask.iter().filter(|&&b| b).count();
 
     // Tier 1: Executable bytecode match after CBOR stripping and bounded immutable masks.
-    let mut first_mismatch = None;
-    if target_exec.len() == compiled_exec.len() && !target_exec.is_empty() {
-        for i in 0..target_exec.len() {
-            if !mask[i] && target_exec[i] != compiled_exec[i] {
-                first_mismatch = Some(i);
-                break;
+    let mismatch = |mask: &[bool]| {
+        let differs =
+            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_exec[i] != compiled_exec[i];
+        let common = target_exec.len().min(compiled_exec.len());
+        (0..common)
+            .find(|&i| differs(i))
+            .or((target_exec.len() != compiled_exec.len()).then_some(common))
+    };
+    let mut first_mismatch = mismatch(&mask);
+    let mut digest_bytes = 0;
+    if first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
+        mask_embedded_digests(target_exec, compiled_exec, &mut mask);
+        digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
+        first_mismatch = mismatch(&mask);
+    }
+    let mut conflict = String::new();
+    if first_mismatch.is_none() && !target_exec.is_empty() {
+        let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
+        match read_open_values(target_exec, ranges) {
+            Ok(immutable_values) => {
+                let mut reason = "executable bytecode match after CBOR metadata strip".to_string();
+                if masked_bytes > 0 {
+                    reason += &format!(", {masked_bytes} masked immutable bytes");
+                }
+                if digest_bytes > 0 {
+                    reason += &format!(", {digest_bytes} embedded metadata digest bytes");
+                }
+                return VerificationReport {
+                    accepted: true,
+                    tier: Some(VerificationTier::BytecodeExecMatch),
+                    masked_bytes: masked_bytes + digest_bytes,
+                    selector_precision: 1.0,
+                    selector_recall: 1.0,
+                    selector_f1: 1.0,
+                    reason: reason + " (T1)",
+                    immutable_values,
+                    ..rejected
+                };
             }
+            Err(err) => conflict = format!("; {err}"),
         }
-        if first_mismatch.is_none() {
-            return VerificationReport {
-                accepted: true,
-                tier: Some(VerificationTier::BytecodeExecMatch),
-                target_codehash,
-                compiled_codehash,
-                target_raw_len: target_runtime.len(),
-                target_exec_len: target_exec.len(),
-                compiled_raw_len: compiled_runtime.len(),
-                compiled_exec_len: compiled_exec.len(),
-                masked_bytes,
-                first_mismatch_offset: None,
-                selector_precision: 1.0,
-                selector_recall: 1.0,
-                selector_f1: 1.0,
-                reason: if masked_bytes > 0 {
-                    format!(
-                        "executable bytecode match after CBOR strip and {masked_bytes} masked immutable bytes (T1)"
-                    )
-                } else {
-                    "executable bytecode match after CBOR metadata strip (T1)".to_string()
-                },
-            };
-        }
-    } else {
-        let min_len = target_exec.len().min(compiled_exec.len());
-        first_mismatch = (0..min_len)
-            .find(|&i| !mask.get(i).copied().unwrap_or(false) && target_exec[i] != compiled_exec[i])
-            .or(Some(min_len));
     }
 
     // Tier 3: Compiled candidate with verified ABI selector / proxy structural alignment.
     let (target_analysis, _, _) = evm_re::analyze_bytecode(target_runtime);
     let (compiled_analysis, _, _) = evm_re::analyze_bytecode(compiled_runtime);
-
-    let gt_sels: BTreeSet<&str> = target_analysis
-        .dispatch
-        .functions
-        .iter()
-        .map(|f| f.selector.as_str())
-        .collect();
-    let pred_sels: BTreeSet<&str> = compiled_analysis
-        .dispatch
-        .functions
-        .iter()
-        .map(|f| f.selector.as_str())
-        .collect();
+    let selectors = |functions: &[evm_re::selector::FunctionEntry]| -> BTreeSet<String> {
+        functions.iter().map(|f| f.selector.clone()).collect()
+    };
+    let gt_sels = selectors(&target_analysis.dispatch.functions);
+    let pred_sels = selectors(&compiled_analysis.dispatch.functions);
     let tp = gt_sels.intersection(&pred_sels).count();
     let (selector_precision, selector_recall, selector_f1) =
         prf(tp, pred_sels.len(), gt_sels.len());
 
-    let abi_aligned = if !gt_sels.is_empty() {
-        selector_f1 >= 0.80
+    // Two contracts without recovered selectors agree on nothing: without a shared, recognized
+    // proxy structure there is no evidence that they are related.
+    let (target_proxy, compiled_proxy) = (&target_analysis.proxy, &compiled_analysis.proxy);
+    let same_proxy = target_proxy.kind != evm_re::proxy::ProxyKind::None
+        && target_proxy.kind == compiled_proxy.kind
+        && target_proxy.static_target == compiled_proxy.static_target;
+    let abi_aligned = if gt_sels.is_empty() {
+        pred_sels.is_empty() && same_proxy
     } else {
-        pred_sels.is_empty() && target_analysis.proxy.kind == compiled_analysis.proxy.kind
+        selector_f1 >= 0.80
     };
 
-    if abi_aligned {
-        VerificationReport {
-            accepted: true,
-            tier: Some(VerificationTier::CandidateCompiled),
-            target_codehash,
-            compiled_codehash,
-            target_raw_len: target_runtime.len(),
-            target_exec_len: target_exec.len(),
-            compiled_raw_len: compiled_runtime.len(),
-            compiled_exec_len: compiled_exec.len(),
-            masked_bytes,
-            first_mismatch_offset: first_mismatch,
-            selector_precision,
-            selector_recall,
-            selector_f1,
-            reason: format!(
-                "compiled candidate matches recovered ABI (selector_f1={selector_f1:.4}, T3)"
-            ),
-        }
-    } else {
-        VerificationReport {
-            accepted: false,
-            tier: None,
-            target_codehash,
-            compiled_codehash,
-            target_raw_len: target_runtime.len(),
-            target_exec_len: target_exec.len(),
-            compiled_raw_len: compiled_runtime.len(),
-            compiled_exec_len: compiled_exec.len(),
-            masked_bytes,
-            first_mismatch_offset: first_mismatch,
-            selector_precision,
-            selector_recall,
-            selector_f1,
-            reason: format!(
-                "bytecode mismatch and insufficient ABI alignment (selector_f1={selector_f1:.4})"
-            ),
-        }
+    VerificationReport {
+        accepted: abi_aligned,
+        tier: abi_aligned.then_some(VerificationTier::CandidateCompiled),
+        masked_bytes: masked_bytes + digest_bytes,
+        first_mismatch_offset: first_mismatch,
+        selector_precision,
+        selector_recall,
+        selector_f1,
+        reason: if abi_aligned {
+            format!(
+                "compiled candidate matches recovered ABI (selector_f1={selector_f1:.4}, T3){conflict}"
+            )
+        } else if gt_sels.is_empty() && pred_sels.is_empty() {
+            format!(
+                "bytecode mismatch, and no selectors or common proxy structure to compare{conflict}"
+            )
+        } else {
+            format!(
+                "bytecode mismatch and insufficient ABI alignment (selector_f1={selector_f1:.4}){conflict}"
+            )
+        },
+        ..rejected
     }
 }
 
-/// Validate a [`SubmissionBundle`] envelope and verify its compiled runtime against `target_runtime`.
-pub fn verify_submission_bundle(
-    submission: &SubmissionBundle,
-    target_runtime: &[u8],
-) -> Result<VerificationReport> {
+/// Check everything about a [`SubmissionBundle`] that does not depend on compiled bytecode.
+fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Result<()> {
     if submission.schema_version != 1 {
         bail!(
             "unsupported submission schema_version {} (expected 1)",
@@ -542,6 +628,15 @@ pub fn verify_submission_bundle(
             "submission codehash {claimed_codehash} does not match target bytecode codehash {expected_codehash}"
         );
     }
+    Ok(())
+}
+
+/// Validate a [`SubmissionBundle`] envelope and verify its compiled runtime against `target_runtime`.
+pub fn verify_submission_bundle(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+) -> Result<VerificationReport> {
+    validate_envelope(submission, target_runtime)?;
     let compiled = decode_hex_bytecode(&submission.compiled_runtime_hex)
         .context("failed to decode compiled_runtime_hex")?;
     Ok(verify_compiled_bytecode(
@@ -551,249 +646,40 @@ pub fn verify_submission_bundle(
     ))
 }
 
-fn validate_source_path(name: &str) -> Result<()> {
-    if name.trim().is_empty()
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name.split('/').any(|seg| seg == "..")
-    {
-        bail!("invalid source path {:?} in submission bundle", name);
-    }
-    Ok(())
-}
-
-/// Build a deterministic Solidity Standard JSON Input payload for `solc --standard-json`.
-pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<serde_json::Value> {
-    if !submission.language.eq_ignore_ascii_case("solidity") {
-        bail!(
-            "solc standard-json runner only supports language=\"solidity\" (got {:?})",
-            submission.language
-        );
-    }
-    if submission.sources.is_empty() {
-        bail!("submission bundle has empty `sources`; cannot compile with solc");
-    }
-
-    let mut sources_obj = serde_json::Map::new();
-    for (filename, content) in &submission.sources {
-        validate_source_path(filename)?;
-        sources_obj.insert(filename.clone(), serde_json::json!({ "content": content }));
-    }
-
-    let mut settings = serde_json::Map::new();
-    if let Some(runs) = submission.optimizer_runs {
-        settings.insert(
-            "optimizer".to_string(),
-            serde_json::json!({ "enabled": true, "runs": runs }),
-        );
-    } else {
-        settings.insert(
-            "optimizer".to_string(),
-            serde_json::json!({ "enabled": false }),
-        );
-    }
-    if let Some(evm_ver) = &submission.evm_version {
-        settings.insert(
-            "evmVersion".to_string(),
-            serde_json::Value::String(evm_ver.clone()),
-        );
-    }
-    if submission.via_ir {
-        settings.insert("viaIR".to_string(), serde_json::Value::Bool(true));
-    }
-    settings.insert(
-        "outputSelection".to_string(),
-        serde_json::json!({
-            "*": {
-                "*": [
-                    "evm.deployedBytecode.object",
-                    "evm.deployedBytecode.immutableReferences"
-                ]
-            }
-        }),
-    );
-
-    Ok(serde_json::json!({
-        "language": "Solidity",
-        "sources": sources_obj,
-        "settings": settings,
-    }))
-}
-
-/// Compile `submission.sources` deterministically via `solc_bin --standard-json` and extract
-/// `(compiled_runtime_bytes, compiler_immutable_ranges)`.
-pub fn compile_submission_with_solc(
-    submission: &SubmissionBundle,
-    solc_bin: &Path,
-) -> Result<(Vec<u8>, Vec<ImmutableRange>)> {
-    let std_json = build_solc_standard_json(submission)?;
-    let input_bytes = serde_json::to_vec(&std_json)?;
-
-    let mut child = Command::new(solc_bin)
-        .arg("--standard-json")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn solc binary {}", solc_bin.display()))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&input_bytes)
-            .context("failed to write standard-json input to solc stdin")?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .context("failed while waiting for solc")?;
-    if !output.status.success() {
-        bail!(
-            "solc exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .context("failed to parse solc standard-json stdout")?;
-
-    if let Some(errors) = parsed.get("errors").and_then(|v| v.as_array()) {
-        let fatal: Vec<String> = errors
-            .iter()
-            .filter(|e| e.get("severity").and_then(|s| s.as_str()) == Some("error"))
-            .map(|e| {
-                e.get("formattedMessage")
-                    .or_else(|| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("compiler error")
-                    .trim()
-                    .to_string()
-            })
-            .collect();
-        if !fatal.is_empty() {
-            bail!("solc compilation failed: {}", fatal.join("; "));
-        }
-    }
-
-    let contracts = parsed
-        .get("contracts")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| anyhow::anyhow!("solc output missing `contracts` object"))?;
-
-    let mut candidates: Vec<(String, String, Vec<ImmutableRange>)> = Vec::new();
-    for (_file, file_contracts) in contracts {
-        let Some(map) = file_contracts.as_object() else {
-            continue;
-        };
-        for (name, artifact) in map {
-            if let Some(want) = &submission.contract_name
-                && name != want
-            {
-                continue;
-            }
-            let Some(deployed) = artifact.get("evm").and_then(|e| e.get("deployedBytecode")) else {
-                continue;
-            };
-            let Some(obj_hex) = deployed.get("object").and_then(|o| o.as_str()) else {
-                continue;
-            };
-            let trimmed = obj_hex.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut imm_ranges = Vec::new();
-            if let Some(imm_map) = deployed
-                .get("immutableReferences")
-                .and_then(|m| m.as_object())
-            {
-                for (ast_id, arr) in imm_map {
-                    if let Some(items) = arr.as_array() {
-                        for item in items {
-                            if let (Some(off), Some(len)) = (
-                                item.get("start").and_then(|v| v.as_u64()),
-                                item.get("length").and_then(|v| v.as_u64()),
-                            ) {
-                                imm_ranges.push(ImmutableRange {
-                                    offset: off as usize,
-                                    len: len as usize,
-                                    label: Some(format!("immutable_{ast_id}")),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            imm_ranges.sort_by_key(|r| (r.offset, r.len));
-            candidates.push((name.clone(), trimmed.to_string(), imm_ranges));
-        }
-    }
-
-    if candidates.is_empty() {
-        bail!(
-            "solc produced no non-empty deployedBytecode.object (contract_name={:?})",
-            submission.contract_name
-        );
-    }
-    if candidates.len() > 1 {
-        let names: Vec<&str> = candidates.iter().map(|(n, _, _)| n.as_str()).collect();
-        bail!(
-            "solc produced multiple contracts ({}); specify `contract_name` in submission bundle",
-            names.join(", ")
-        );
-    }
-
-    let (_, obj_hex, imm_ranges) = candidates.into_iter().next().unwrap();
-    if obj_hex.contains("__$") {
-        bail!("compiled deployedBytecode contains unlinked library placeholder");
-    }
-    let bytes = decode_hex_bytecode(&obj_hex)
-        .context("failed to decode solc deployedBytecode.object hex")?;
-    Ok((bytes, imm_ranges))
-}
-
-/// Validate a [`SubmissionBundle`] and verify it either via live `solc_bin --standard-json`
-/// compilation (when `solc_bin` is `Some`) or via its embedded `compiled_runtime_hex`.
+/// Validate a [`SubmissionBundle`] and verify it either by recompiling its sources (when `solc` is
+/// a compiler, or a directory of compilers by version) or via its embedded `compiled_runtime_hex`.
 pub fn verify_submission_with_compiler(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
-    solc_bin: Option<&Path>,
+    solc: Option<&Path>,
 ) -> Result<VerificationReport> {
-    let Some(bin) = solc_bin else {
+    let Some(solc) = solc else {
         return verify_submission_bundle(submission, target_runtime);
     };
+    validate_envelope(submission, target_runtime)?;
+    let compiled = compile_submission_with_solc(submission, solc)?;
 
-    if submission.schema_version != 1 {
-        bail!(
-            "unsupported submission schema_version {} (expected 1)",
-            submission.schema_version
-        );
+    // The compiler knows where its immutables are. Declared ranges are only documentation, and
+    // must not claim freedom for bytes that the source fixes.
+    for r in &submission.immutable_ranges {
+        let covered = |i| {
+            compiled
+                .open_ranges
+                .iter()
+                .any(|c| (c.offset..c.offset + c.len).contains(&i))
+        };
+        let end = r.offset.checked_add(r.len);
+        if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
+            || !end.is_some_and(|end| (r.offset..end).all(covered))
+        {
+            bail!(
+                "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",
+                r.offset,
+                r.len
+            );
+        }
     }
-    if submission.submitter.trim().is_empty() {
-        bail!("submission submitter must not be empty");
-    }
-    if !is_allowed_submission_license(&submission.license) {
-        bail!(
-            "submission license {:?} is not in permissive allowlist {:?}",
-            submission.license,
-            ALLOWED_SUBMISSION_LICENSES
-        );
-    }
-    let expected_codehash = keccak256_hex(target_runtime);
-    let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
-    if claimed_codehash != expected_codehash {
-        bail!(
-            "submission codehash {claimed_codehash} does not match target bytecode codehash {expected_codehash}"
-        );
-    }
-
-    let (compiled, compiler_immutables) = compile_submission_with_solc(submission, bin)?;
-    let ranges = if submission.immutable_ranges.is_empty() {
-        &compiler_immutables
-    } else {
-        &submission.immutable_ranges
-    };
-    Ok(verify_compiled_bytecode(target_runtime, &compiled, ranges))
+    Ok(verify_recompiled(target_runtime, &compiled))
 }
 
 #[cfg(test)]
@@ -902,5 +788,39 @@ mod tests {
             200,
         );
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn contracts_without_selectors_need_a_common_proxy_structure() {
+        // `CALLDATASIZE; ISZERO; ...` against an unrelated contract: no selectors on either side.
+        let target = [0x36, 0x15, 0x60, 0x05, 0x57, 0x5b, 0x00];
+        let unrelated = [0x60, 0x00, 0x60, 0x00, 0xfd];
+        let report = verify_compiled_bytecode(&target, &unrelated, &[]);
+        assert_eq!(report.tier, None);
+        assert!(report.reason.contains("no selectors"), "{}", report.reason);
+
+        // EIP-1167 clones: same structure, but the implementation address is what they are.
+        let clone = |target: u8| {
+            let mut code = hex::decode("363d3d373d3d3d363d73").unwrap();
+            code.extend_from_slice(&[target; 20]);
+            code.extend_from_slice(&hex::decode("5af43d82803e903d91602b57fd5bf3").unwrap());
+            code
+        };
+        let report = verify_compiled_bytecode(&clone(0x11), &clone(0x22), &[]);
+        assert_eq!(report.tier, None);
+
+        // Two EIP-1967 proxies that differ only after the forwarding code.
+        let proxy = |tail: &[u8]| {
+            let mut code = hex::decode("363d3d373d3d363d7f").unwrap();
+            let slot = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+            code.extend_from_slice(&hex::decode(slot).unwrap());
+            code.extend_from_slice(
+                &hex::decode("545af43d6000803e6038573d6000fd5b3d6000f3").unwrap(),
+            );
+            code.extend_from_slice(tail);
+            code
+        };
+        let report = verify_compiled_bytecode(&proxy(&[]), &proxy(&[0x00]), &[]);
+        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
     }
 }
