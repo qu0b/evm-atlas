@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from evm_atlas.slot_trace import fold_precomputed, used_variables
+from evm_atlas.slot_trace import can_declare, fold_precomputed, is_library, used_variables
 from evm_atlas.split import keccak_hex
 
 SOLC = b"\x64solc\x43\x00\x08\x1c\x00\x33"
@@ -135,6 +135,17 @@ def test_only_the_word_that_the_compiler_puts_there_can_be_the_slot():
         assert used(code, [keccak(raw)], [raw]) == set()
 
 
+def test_a_library_declares_no_small_slots():
+    library = b"\x73" + bytes(range(20)) + b"\x30\x14" + push(5, NAMESPACE) + SOLC
+    contract = push(5, NAMESPACE) + SOLC
+    # Only the check of the own address at the very start tells: other code compares addresses too.
+    similar = [b"\x5b" + library, library[:22] + b"\x18" + library[23:], library[:22], b"\x73", b""]
+    assert is_library(library)
+    assert not any(map(is_library, [contract, *similar]))
+    assert [can_declare(slot, library) for slot in (0, 5, NAMESPACE)] == [False, False, True]
+    assert [can_declare(slot, contract) for slot in (0, 5, NAMESPACE)] == [True, True, True]
+
+
 def test_unrelated_hashes_explain_nothing():
     code = push(5) + SOLC
     computed, other = word(KEY) + word(KEY + 1), word(KEY) + word(5)
@@ -161,6 +172,28 @@ def test_hashes_evaluated_by_the_compiler():
     assert fold(code, values=[first, role, listed, 9]) == {"mappings": {0, 2}, "values": {4, 9}}
     # `m[0][key]`: the constant is the slot of an inner mapping.
     assert fold(code, mappings=[first]) == {"mappings": {0}, "values": set()}
+
+
+@pytest.mark.parametrize("base", [NAMESPACE, NAMESPACE + 0x1F])
+def test_hashes_of_a_large_base(base):
+    entry = keccak(word(KEY), word(base))
+    code = push(KEY, base, entry, 2, 4) + SOLC
+    assert fold(code, values=[entry]) == {"mappings": {base}, "values": set()}
+    # `roles[KEY].members[..]`: the constant is the slot of an inner mapping.
+    assert fold(code, mappings=[entry]) == {"mappings": {base}, "values": set()}
+
+
+def test_hashes_of_a_large_base_behind_the_code():
+    entry = keccak(word(KEY), word(NAMESPACE))
+
+    def code(offset):
+        body = push(KEY, entry) + b"\x60" + bytes([offset]) + b"\xfe"
+        return body + word(NAMESPACE) + SOLC
+
+    at = len(push(KEY, entry)) + 3
+    assert fold(code(at), values=[entry]) == {"mappings": {NAMESPACE}, "values": set()}
+    # A word that no pushed offset points to is not tried.
+    assert fold(code(at + 1), values=[entry]) == {"mappings": set(), "values": {entry}}
 
 
 def test_constants_that_are_not_such_a_hash_stay_as_they_are():

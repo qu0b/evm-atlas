@@ -28,7 +28,7 @@ _MAX_NESTING = 16
 # A struct at a constant such as an ERC-7201 base has its members right behind it. The ERC clears the
 # low byte of a base to keep this many slots free.
 _NAMESPACE_SIZE = 256
-# `fold_precomputed` tries only smaller slots, because it hashes each with every constant.
+# `fold_precomputed` hashes each slot with every constant, so of the small ones it tries only these.
 _MAX_FOLDED_SLOT = 1024
 _PROXY_SLOTS = {
     int(slot, 16)
@@ -89,6 +89,23 @@ def _is_vyper(code: bytes) -> bool | None:
     if b"evyper\x83" in code:
         return True
     return False if b"solcC\x00" in code or b"bzzr" in code else None
+
+
+def is_library(code: bytes) -> bool:
+    """Whether this is a library of solc >= 0.4.20: it starts with a check of its own address.
+
+    Those built with via-IR do that elsewhere and are not recognized.
+    """
+    return code[:1] == b"\x73" and code[21:23] == b"\x30\x14"
+
+
+def can_declare(slot: int, code: bytes) -> bool:
+    """False for a library's small slots. It has no variables, and reads those of its callers.
+
+    `used_variables` drops slots that are passed, but not the members of a struct at a passed slot.
+    A library can still place a struct at a large constant itself.
+    """
+    return slot >= _MAX_OFFSET or not is_library(code)
 
 
 def is_constant(slot: int, code: bytes) -> bool:
@@ -174,6 +191,16 @@ def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[st
     return found
 
 
+def _constant_bases(code: bytes) -> set[int]:
+    """Constants that can be the slot of a mapping or array whose hash the compiler evaluated."""
+    literals = _literals(code)
+    # solc moves a repeated constant behind the code, and copies it from an offset that is pushed.
+    data = (code[at : at + 32] for at in literals if at + 32 <= len(code))
+    # Most of these offsets are other numbers. Of ERC-7201 bases, the low byte is zero.
+    moved = {int.from_bytes(word, "big") for word in data if word[-1] == 0}
+    return {base for base in literals | moved if base < _MAX_FOLDED_SLOT or base >> 192}
+
+
 def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[int]]:
     """Attribute slots whose hash the compiler evaluated to the variable they belong to.
 
@@ -190,7 +217,7 @@ def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[i
     if not hashes:
         return found
     keys = [key.to_bytes(32, "big") for key in _literals(code)]
-    slots = [key for key in keys if int.from_bytes(key, "big") < _MAX_FOLDED_SLOT]
+    slots = [slot.to_bytes(32, "big") for slot in _constant_bases(code)]
     resolver = SlotResolver(code, [*slots, *(key + slot for slot in slots for key in keys)])
     folded: dict[str, set[int]] = {kind: set() for kind in found}
     for kind, used in found.items():

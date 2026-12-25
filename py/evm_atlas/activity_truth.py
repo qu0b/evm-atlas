@@ -34,7 +34,7 @@ from typing import Any
 
 from .eval_loop import attainable_hashes
 from .rpc import ArchiveRpcClient
-from .slot_trace import TRACER, fold_precomputed, used_variables
+from .slot_trace import TRACER, can_declare, fold_precomputed, used_variables
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
     SPLITS,
@@ -342,8 +342,10 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
         "events": attainable_hashes(activity.events, code),
         "errors": attainable_hashes(activity.errors, code),
         # Whoever recorded them checked that the code contains them.
-        "mappings": activity.mappings,
-        "values": activity.values,
+        **{
+            kind: {slot for slot in getattr(activity, kind) if can_declare(int(slot, 16), code)}
+            for kind in STORAGE_KINDS
+        },
     }
     found |= {
         kind: {hex(slot) for slot in slots} for kind, slots in recovered_slots(analysis).items()

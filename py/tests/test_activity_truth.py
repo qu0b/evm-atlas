@@ -228,6 +228,17 @@ def test_a_slot_of_the_wrong_kind_is_missed():
     assert (score["counts"]["values_found"], score["counts"]["values_attainable"]) == (1, 2)
 
 
+def test_slots_of_the_callers_of_a_library_are_not_missed():
+    large = hex(1 << 200)
+    activity = Activity(mappings={"0x5"}, values={"0x7", large})
+    library = b"\x73" + bytes(20) + b"\x30\x14" + CODE
+    score = score_activity(activity, {}, library)
+    assert score["errors"] == {"values": [large]}
+    counts = score["counts"]
+    assert (counts["values_observed"], counts["values_attainable"]) == (2, 1)
+    assert score_activity(activity, {}, CODE)["counts"]["values_attainable"] == 2
+
+
 def test_a_variable_seen_stored_to_is_not_read_only():
     entries = [(5, False, "read"), (6, False, "read_write"), (5, True, "write")]
     recovered = [{"slot": hex(s), "is_mapping": m, "access": a} for s, m, a in entries]

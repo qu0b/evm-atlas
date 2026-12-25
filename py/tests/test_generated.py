@@ -460,7 +460,7 @@ def test_ground_truth_from_a_real_compiler():
     compiler = _installed_solc()
     with ThreadPoolExecutor(max_workers=6) as pool:
         draws = [
-            pool.submit(generated.generate_contract, compiler, random.Random(n)) for n in range(6)
+            pool.submit(generated.generate_contract, compiler, random.Random(n)) for n in range(12)
         ]
         outcomes = [draw.result() for draw in draws]
     contracts = [o for o in outcomes if isinstance(o, generated.Generated)]

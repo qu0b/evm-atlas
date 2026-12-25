@@ -54,6 +54,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
   low slots that no deployed code accesses: unused variables, those that only the constructor sets,
   and those that are only handed to external libraries. Take recall from `activity-eval`.
+- A deployed library has no variables. The small slots it reads belong to its callers, so `activity-eval`
+  lists them as observed but not as attainable. Libraries built with via-IR are not recognized.
 - Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
   add two scores: `namespaces` for `erc7201_slots`, and `writes` for the `access` of each recovered
   variable. A variable reported as read-only although some function writes it is a missed write.
