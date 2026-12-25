@@ -3,6 +3,7 @@
 
 With the content "hang in child:<file>" it behaves like the official Vyper binaries: a child process
 does the work, and only gets the signals that this one can pass on. Its ID is written to the file.
+Some other contents make it use too much of something, see below.
 """
 
 import json
@@ -25,4 +26,12 @@ if content.startswith("hang in child:"):
     with open(content.split(":", 1)[1], "w") as f:
         f.write(f"{child.pid}\n")
     sys.exit(child.wait())
+if content.startswith("allocate MiB:"):
+    # Not touched, so this takes address space but no memory.
+    content = str(len(bytearray(int(content.split(":", 1)[1]) << 20)))
+if content == "print without end":
+    while True:
+        print("x" * 65536)
+if content.startswith("fail with message of length:"):
+    sys.exit("é" * int(content.split(":", 1)[1]))
 print(content)

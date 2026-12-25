@@ -7,7 +7,7 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_TIMEOUT, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
+    COMPILER_LIMITS, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
     validate_source_path,
 };
 use super::{ImmutableRange, SubmissionBundle};
@@ -174,12 +174,8 @@ pub fn compile_submission_with_vyper(
     let input = ascii_json(&build_vyper_standard_json(submission)?);
     let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
     let compile = |attempt: usize| {
-        let output = run_standard_json(
-            "vyper",
-            &vyper,
-            input.clone(),
-            COMPILER_TIMEOUT,
-            |command| {
+        let output =
+            run_standard_json("vyper", &vyper, input.clone(), COMPILER_LIMITS, |command| {
                 // The caller's environment would move the compiler's objects in memory, so it is
                 // not passed on. Each name added here puts one more small object before them. A
                 // name of more than 15 bytes is stored elsewhere and has no effect.
@@ -190,8 +186,7 @@ pub fn compile_submission_with_vyper(
                     }
                 }
                 command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
-            },
-        )?;
+            })?;
         read_vyper_output(submission, &output)
     };
     let started = Instant::now();
@@ -201,7 +196,7 @@ pub fn compile_submission_with_vyper(
     }
     for attempt in 1..ORDER_ATTEMPTS {
         // The limit is for the submission, not for each of the attempts.
-        if started.elapsed() > COMPILER_TIMEOUT {
+        if started.elapsed() > COMPILER_LIMITS.time {
             break;
         }
         let other = compile(attempt)?;
