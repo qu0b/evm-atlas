@@ -7,13 +7,14 @@
 //!
 //! The trace knows exact constants and pointers of the form `symbol + constant`, plus a log of
 //! memory accesses. A selector is reported only when the four bytes at the revert offset were last
-//! written by a word holding exactly that selector, and the length is provably at least four.
+//! written by one constant word that has nothing but zeros after them, and the length is provably at
+//! least four.
 //!
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use crate::cfa::{EntryConstants, Word, fold_binary, fold_unary};
+use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
@@ -89,6 +90,8 @@ struct Path {
     /// Bottom to top. Items below it are unknown and materialize on demand.
     stack: Vec<Val>,
     log: Vec<LogEntry>,
+    /// Whether the oldest accesses were forgotten, so that memory known at the start may be stale.
+    truncated: bool,
 }
 
 /// Recover the selectors of all errors whose encoding can be followed to a `REVERT`.
@@ -103,9 +106,11 @@ pub(super) fn recover_revert_selectors(
         symbols: Vec::new(),
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
+        entry_memory: &BTreeMap::new(),
     };
+    let unknown = EntryState::default();
     for &pc in cfg.blocks.keys() {
-        tracer.trace(pc, entry.get(&pc).map_or(&[], Vec::as_slice));
+        tracer.trace(pc, entry.get(&pc).unwrap_or(&unknown));
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     tracer.selectors.iter().map(hex_selector).collect()
@@ -117,13 +122,16 @@ struct Tracer<'a> {
     symbols: Vec<Symbol>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
+    /// Memory at the start of the current trace, for example variables that via-IR moved there.
+    entry_memory: &'a BTreeMap<u64, Word>,
 }
 
-impl Tracer<'_> {
-    fn trace(&mut self, start: usize, entry: &[Option<Word>]) {
+impl<'a> Tracer<'a> {
+    fn trace(&mut self, start: usize, entry: &'a EntryState) {
         self.symbols.clear();
-        let mut seeded = Vec::with_capacity(entry.len() + 16);
-        for word in entry {
+        self.entry_memory = &entry.memory;
+        let mut seeded = Vec::with_capacity(entry.stack.len() + 16);
+        for word in &entry.stack {
             seeded.push(word.map_or_else(|| self.fresh(), Val::Const));
         }
         let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
@@ -132,6 +140,7 @@ impl Tracer<'_> {
             Path {
                 stack: seeded,
                 log: Vec::new(),
+                truncated: false,
             },
         )];
         for _ in 0..MAX_TRACE_BLOCKS {
@@ -274,12 +283,12 @@ impl Tracer<'_> {
         let Some((Val::Const(word), offset)) = self.lookup(path, at, 4) else {
             return;
         };
-        // The selector must be all the word holds, or it is some other left-aligned data.
-        let offset = offset as usize;
-        let (before, rest) = word.split_at(offset);
-        if let Some((selector, after)) = rest.split_first_chunk::<4>()
+        // The rest of the word must be empty, or it is some other left-aligned data. What precedes
+        // the offset is not returned: hand-written code packs two selectors into one word.
+        let returned = &word[offset as usize..];
+        if let Some((selector, after)) = returned.split_first_chunk::<4>()
             && *selector != [0; 4]
-            && before.iter().chain(after).all(|&b| b == 0)
+            && after.iter().all(|&b| b == 0)
         {
             self.selectors.insert(*selector);
         }
@@ -414,7 +423,10 @@ impl Tracer<'_> {
                 (Overlap::Disjoint, _) | (Overlap::Unknown, Access::Read(_)) => {}
             }
         }
-        None
+        let at = as_u64(&at).filter(|_| !path.truncated)?;
+        let (&start, word) = self.entry_memory.range(..=at).next_back()?;
+        let covered = at.checked_add(len)? <= start.checked_add(32)?;
+        covered.then_some((Val::Const(*word), at - start))
     }
 
     fn overlap(&self, entry: &LogEntry, at: Val, len: u64) -> Overlap {
@@ -483,6 +495,7 @@ impl Path {
         }
         if self.log.len() >= MAX_LOG {
             self.log.remove(0);
+            self.truncated = true;
         }
         self.log.push(LogEntry { at, len, access });
     }
@@ -494,10 +507,11 @@ impl Path {
             Access::Read(_) => None,
         });
         self.stack.iter().copied().chain(stored).any(|v| match v {
-            // Low values up to 16 bits are offsets, lengths, and code addresses.
+            // One left-aligned selector, or up to two right-aligned ones. Values up to 16 bits are
+            // offsets, lengths, and code addresses.
             Val::Const(w) => {
                 (w[..4] != [0; 4] && w[4..] == [0; 28])
-                    || (w[28..30] != [0; 2] && w[..28] == [0; 28])
+                    || (w[24..30] != [0; 6] && w[..24] == [0; 24])
             }
             Val::Sym { .. } => false,
         })

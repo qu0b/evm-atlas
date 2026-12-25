@@ -6,12 +6,14 @@
 //! `CALLVALUE == 0` revert guards.
 
 mod domain;
+#[cfg(test)]
+mod lockstep;
 mod reachability;
 mod step;
 mod word;
 
-pub(crate) use domain::EntryConstants;
 pub use domain::{CfaResult, ResolvedLogTopic};
+pub(crate) use domain::{EntryConstants, EntryState};
 pub(crate) use reachability::entry_constants;
 pub use reachability::run_rc_cfa;
 pub(crate) use word::{Word, fold_binary, fold_unary};

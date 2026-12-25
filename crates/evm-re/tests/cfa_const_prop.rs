@@ -97,14 +97,21 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
         ("run(uint256)", "nonpayable"),
         ("twice(uint256)", "pure"),
     ];
+    let data: &[(&str, &str)] = &[
+        ("mint(uint256)", "nonpayable"),
+        ("burn(uint256)", "nonpayable"),
+        ("move(address,uint256)", "nonpayable"),
+        ("topic()", "pure"),
+    ];
     let rows = matrix();
-    assert_eq!(rows.len(), 19);
+    assert_eq!(rows.len(), 27);
     for (contract, label, code) in rows {
         let (functions, events): (_, &[&str]) = match contract {
             "FlowProbe" => (
                 flow,
                 &["Added(uint256)", "Folded(uint256)", "Made(address)"],
             ),
+            "DataProbe" => (data, &["Moved(address,address,uint256)"]),
             _ => (immutable, &[]),
         };
         let analysis = analyze_bytecode(&hex::decode(code).expect("hex runtime")).0;
@@ -177,6 +184,18 @@ fn addition_does_not_wrap_at_64_bits() {
     let (code, pc) = with_target(&prefix, &[0x01, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
+}
+
+#[test]
+fn powers_of_two_fold_in_masks_and_targets() {
+    // solc before 0.5 writes the 160-bit mask as `2 ** 0xa0 - 1`. Operands: 1, 0xa0, 2.
+    let mask = [0x60, 1, 0x60, 0xa0, 0x60, 2, 0x0a, 0x03];
+    let (code, pc) = with_target(&mask, &[0x16, 0x56]);
+    assert!(reaches(&code, pc));
+    // `0xa0 ** 2 - 1` is 0x63ff, which clears bits of the target or keeps it: use the exponent 0.
+    let zero = [0x60, 1, 0x60, 0, 0x60, 2, 0x0a, 0x03];
+    let (code, pc) = with_target(&zero, &[0x16, 0x56]);
+    assert!(!reaches(&code, pc), "2 ** 0 - 1 masks everything");
 }
 
 #[test]
@@ -262,6 +281,78 @@ fn unknown_length_or_offset_is_treated_as_possible_overwrite() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Constants in a data section
+// ---------------------------------------------------------------------------------------------
+
+/// Emit `mem[load]` as an event topic after `CODECOPY(0, <data> + skip, len)`, where the data section
+/// is the word `0xab..ab` followed by eight more bytes. Returns the reported topics.
+fn topics_from_data(skip: u8, len: &[u8], load: u8) -> Vec<String> {
+    let mut code = len.to_vec();
+    let data = code.len() + 15;
+    code.extend([0x60, data as u8 + skip, 0x60, 0, 0x39]);
+    code.extend([0x60, load, 0x51, 0x60, 0, 0x60, 0, 0xa1]);
+    code.extend([0x00, 0xfe]);
+    assert_eq!(code.len(), data, "test bug");
+    code.extend([0xab; 32]);
+    code.extend([0xcd; 8]);
+    let insns = disassemble(&code);
+    let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+    let topics = cfa.resolved_log_topics.into_iter();
+    topics.map(|t| t.topic0).collect()
+}
+
+#[test]
+fn a_word_copied_from_the_code_is_a_constant() {
+    let word = |bytes: [u8; 32]| vec![format!("0x{}", hex::encode(bytes))];
+    let one_word = [0x60, 0x20];
+    assert_eq!(topics_from_data(0, &one_word, 0), word([0xab; 32]));
+    let shifted = std::array::from_fn(|i| if i < 24 { 0xab } else { 0xcd });
+    assert_eq!(topics_from_data(8, &one_word, 0), word(shifted));
+    // The copy ends behind the known code: metadata may follow, so the bytes are unknown.
+    assert!(topics_from_data(9, &one_word, 0).is_empty());
+    // Another length, an unknown length, and a load that is not aligned with the copy.
+    assert!(topics_from_data(0, &[0x60, 0x1f], 0).is_empty());
+    assert!(topics_from_data(0, &[0x36, 0x5b], 0).is_empty());
+    assert!(topics_from_data(0, &one_word, 1).is_empty());
+}
+
+#[test]
+fn a_word_copied_from_the_code_never_prunes_a_branch() {
+    // Vyper keeps immutables behind the code. Here one is zero, which another deployment may not have:
+    // CODECOPY(0, <data>, 32); if (mem[0]) { sink }
+    let program = |data: u8| {
+        let copy = [0x60, 0x20, 0x60, data, 0x60, 0, 0x39, 0x60, 0, 0x51];
+        with_target(&copy, &[0x57])
+    };
+    let data = program(0).0.len() as u8;
+    let (mut code, pc) = program(data);
+    code.extend([0; 32]);
+    code.push(0xfe); // Keeps the zeros from looking like padding.
+    assert!(reaches(&code, pc));
+    // Known to be zero because memory was overwritten with a literal.
+    let overwrite = [0x60, 0, 0x60, 0, 0x52, 0x60, 0, 0x51];
+    let (code, pc) = with_target(&overwrite, &[0x57]);
+    assert!(!reaches(&code, pc));
+}
+
+#[test]
+fn padding_of_a_truncated_push_is_not_data() {
+    // CODECOPY(0, 15, 32); LOG1(0, 0, mem[0]); STOP. The code ends inside the operand of a `PUSH32`,
+    // which the disassembler pads with zeros up to 33 bytes.
+    let program = |data: &[u8]| {
+        let head = [
+            0x60, 0x20, 0x60, 15, 0x60, 0, 0x39, 0x5f, 0x51, 0x5f, 0x5f, 0xa1, 0x00, 0xfe, 0xfe,
+        ];
+        let insns = disassemble(&[&head, data].concat());
+        run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[])
+    };
+    let mut data = vec![0x7f];
+    data.extend([0xab; 32]);
+    assert_eq!(program(&data).resolved_log_topics.len(), 1);
+    assert!(program(&data[..20]).resolved_log_topics.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
 // Immutables
 // ---------------------------------------------------------------------------------------------
 
@@ -344,6 +435,154 @@ fn widening_covers_every_caller_of_a_shared_block() {
     code.extend([JUMPDEST, 0x60, layers, 0x14]);
     let (code, pc) = with_target(&code, &[0x57]);
     assert!(reaches(&code, pc));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Contexts
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn nested_calls_of_one_helper_are_separate_contexts() {
+    // The helper `JUMPDEST; JUMP` returns to itself several times before it returns to the sink.
+    for nesting in 1..=7u8 {
+        let helper = 3 + usize::from(nesting) * 2 + 1;
+        let sink = helper + 2;
+        let mut code = vec![0x61, 0, sink as u8];
+        code.extend([0x60, helper as u8].repeat(nesting.into()));
+        code.extend([0x56, JUMPDEST, 0x56]);
+        code.extend(sink_block());
+        assert!(reaches(&code, sink), "nesting {nesting}");
+        assert!(!has_unresolved_jump(&code), "nesting {nesting}");
+    }
+}
+
+#[test]
+fn a_log_shared_by_many_events_reports_every_topic() {
+    // if (CALLDATASIZE == i) { topic = 0x5i5i..5i; goto log; } for each i, then one LOG1.
+    let events = 9u8;
+    let mut code = Vec::new();
+    for i in 0..events {
+        let next = u16::from(i + 1) * 46;
+        let log = u16::from(events) * 46 + 2;
+        code.extend([JUMPDEST, 0x36, 0x60, i, 0x18, 0x61]);
+        code.extend(next.to_be_bytes());
+        code.push(0x57);
+        code.extend(push32([0x50 + i; 32]));
+        code.push(0x61);
+        code.extend(log.to_be_bytes());
+        code.push(0x56);
+    }
+    code.extend([JUMPDEST, 0x00, JUMPDEST, 0x60, 0, 0x60, 0, 0xa1, 0x00]);
+    let insns = disassemble(&code);
+    let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+    let topics: BTreeSet<String> = cfa
+        .resolved_log_topics
+        .into_iter()
+        .map(|t| t.topic0)
+        .collect();
+    let expected = (0..events).map(|i| format!("0x{}", hex::encode([0x50 + i; 32])));
+    assert_eq!(topics, expected.collect());
+}
+
+#[test]
+fn computed_words_do_not_multiply_contexts() {
+    // h = <literal>; while (GAS) { h = h * 31 + 1; }, then the sink. Every round yields a new long
+    // constant, but only literals in the code tell contexts apart.
+    let mut code = push32([0x5a; 32]);
+    let header = code.len() as u8;
+    code.extend([JUMPDEST, 0x5a, 0x15, 0x60, header + 15, 0x57]);
+    code.extend([0x60, 31, 0x02, 0x60, 1, 0x01, 0x60, header, 0x56]);
+    let pc = code.len();
+    assert_eq!(pc, usize::from(header) + 15, "test bug");
+    code.extend(sink_block());
+    assert!(reaches(&code, pc));
+    let insns = disassemble(&code);
+    let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+    assert!(cfa.states_explored < 20, "{} states", cfa.states_explored);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exhausted budget
+// ---------------------------------------------------------------------------------------------
+
+/// Blocks found from PC 0 within a budget, and whether a jump target is unknown.
+fn reach_within(code: &[u8], states: usize) -> (BTreeSet<usize>, bool) {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, states)
+}
+
+/// `calls` calls of one helper, then `tail`. `call` emits the return address, given the PC it is
+/// emitted at and the PC to return to, with a fixed length. The code is 0x400 bytes long and has one
+/// more JUMPDEST, at 0x300, that nothing calls. Every call enters the helper in another context, so
+/// there are almost twice as many states as blocks.
+fn repeated_calls(calls: usize, call: impl Fn(usize, usize) -> Vec<u8>, tail: &[u8]) -> Vec<u8> {
+    let helper = 0x200u16.to_be_bytes();
+    let mut code = Vec::new();
+    for _ in 0..calls {
+        let pc = code.len();
+        let ret = pc + call(pc, 0).len() + 4;
+        code.extend(call(pc, ret));
+        code.extend([0x61, helper[0], helper[1], 0x56, JUMPDEST]);
+    }
+    code.extend(tail);
+    for island in [0x200, 0x300] {
+        code.resize(island, 0x00);
+        code.extend([JUMPDEST, 0x56]);
+    }
+    code.resize(0x400, 0x00);
+    code
+}
+
+#[test]
+fn an_exhausted_budget_keeps_every_block() {
+    let literal = |_: usize, ret: usize| vec![0x61, (ret >> 8) as u8, ret as u8];
+    // solc function pointers hold the creation address above the runtime address.
+    let pointer = |_: usize, ret: usize| {
+        let mut word = [0; 32];
+        word[24..].copy_from_slice(&[0, 0, 0x03, 0, 0, 0, (ret >> 8) as u8, ret as u8]);
+        [push32(word), vec![0x63, 0xff, 0xff, 0xff, 0xff, 0x16]].concat()
+    };
+    // Vyper adds the PC of the second instruction.
+    let relative = |pc: usize, ret: usize| vec![0x60, ret.wrapping_sub(pc + 2) as u8, 0x58, 0x01];
+    let programs = [
+        repeated_calls(10, literal, &[0x00]),
+        repeated_calls(10, pointer, &[0x00]),
+        repeated_calls(10, relative, &[0x00]),
+    ];
+    for code in programs {
+        let (blocks, unresolved) = reach_within(&code, 2_048);
+        assert_eq!(blocks.len(), 12, "10 calls, the end, and the helper");
+        assert!(!unresolved && !blocks.contains(&0x300));
+        // Exploring takes 21 states; with fewer, contexts are ignored for the rest.
+        for budget in 12..=21 {
+            assert_eq!(reach_within(&code, budget), (blocks.clone(), false));
+        }
+        for budget in 0..12 {
+            assert_eq!(reach_within(&code, budget).0.len(), budget, "bound");
+        }
+    }
+}
+
+#[test]
+fn short_literals_and_unrelated_sums_are_not_addresses() {
+    let literal = |_: usize, ret: usize| vec![0x61, (ret >> 8) as u8, ret as u8];
+    // With a budget of 13, one block more than are reachable fits in.
+    let blocks = |tail: &[u8]| reach_within(&repeated_calls(10, literal, tail), 13).0;
+    let first_return = 7;
+    assert!(blocks(&[0x61, 0x03, 0x00, 0x00]).contains(&0x300));
+    assert!(!blocks(&[0x61, 0x03, 0x01, 0x00]).contains(&0x300));
+    // The code needs two-byte addresses, so `PUSH1` is an offset or a length.
+    let one_byte = repeated_calls(10, |_, _| vec![0x60, first_return], &[0x00]);
+    assert_eq!(reach_within(&one_byte, 2).0, [0x00, 0x200].into());
+    // `n + PC` must be a sum.
+    let tail_pc = 80;
+    let relative = |op: u8| {
+        let distance = (0x300 - (tail_pc + 3) as u16).to_be_bytes();
+        blocks(&[0x61, distance[0], distance[1], 0x58, op, 0x00]).contains(&0x300)
+    };
+    assert!(relative(0x01));
+    assert!(!relative(0x02));
 }
 
 // ---------------------------------------------------------------------------------------------

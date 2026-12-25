@@ -1,5 +1,5 @@
-use super::domain::{AbsState, AbsVal, CfaResult, EntryConstants, Frontier};
-use super::step::step_insn;
+use super::domain::{AbsState, AbsVal, CfaResult, EntryConstants, Frontier, is_likely_bitmask};
+use super::step::{Program, step_insn};
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -13,6 +13,10 @@ impl CfaResult {
     /// Because return-PC continuations are tracked strictly along `entry_pc`'s own stack and
     /// static memory frame, shared ABI/math helpers return ONLY to `entry_pc`'s caller sites
     /// (zero cross-function bleeding into other selectors' `SSTORE` bodies!).
+    ///
+    /// The flag tells that an explored jump has an unknown target. When `max_states` cuts the
+    /// exploration short, the remaining blocks are added without regard to contexts, but never more
+    /// than `max_states` blocks in total.
     pub fn reachable_from_context_sensitive(
         insns: &[Instruction],
         cfg: &ControlFlowGraph,
@@ -25,12 +29,20 @@ impl CfaResult {
             return (blocks, false);
         }
 
-        let mut frontier = Frontier::new(PRECISE_VISITS_PER_FUNCTION_KEY, &cfg.valid_jumpdests);
+        let mut frontier = Frontier::new(
+            PRECISE_VISITS_PER_FUNCTION_KEY,
+            &cfg.valid_jumpdests,
+            BTreeSet::new(),
+        );
         frontier.push(entry_pc, AbsState::new());
+        let program = Program::new(insns, &cfg.valid_jumpdests);
         let mut steps = 0usize;
 
         while let Some((block_pc, mut state)) = frontier.pop() {
             if steps >= max_states {
+                let waiting = std::iter::from_fn(|| frontier.pop()).map(|(pc, _)| pc);
+                let waiting = std::iter::once(block_pc).chain(waiting).collect();
+                close_over_written_targets(insns, cfg, &mut blocks, waiting, max_states);
                 break;
             }
             let Some(blk) = cfg.blocks.get(&block_pc) else {
@@ -47,7 +59,7 @@ impl CfaResult {
                 step_insn(
                     &mut state,
                     insn,
-                    &cfg.valid_jumpdests,
+                    &program,
                     &mut jump_target_val,
                     &mut jump_cond_val,
                     None,
@@ -117,6 +129,51 @@ impl CfaResult {
     }
 }
 
+/// Add the `waiting` blocks and every block that they or the `reached` ones can lead to, until there
+/// are `max_blocks`. Takes time linear in the code size.
+///
+/// A return address is written by the caller, so a helper can only come back to an address that
+/// occurs in reached code. Compilers write them in three ways: as a literal, which has the width that
+/// the largest code address needs (narrower ones are data); in the low 32 bits of a solc function
+/// pointer, next to the one for creation code; and as `n + PC` in Vyper before 0.3.
+fn close_over_written_targets(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reached: &mut BTreeSet<usize>,
+    waiting: Vec<usize>,
+    max_blocks: usize,
+) {
+    let code_len = insns.last().map_or(0, |insn| insn.pc);
+    let address_width = if code_len > 0xff { 2 } else { 1 };
+    let low_bits = |insn: &Instruction| {
+        let low = *insn.imm_as_word32()?.last_chunk()?;
+        usize::try_from(u32::from_be_bytes(low)).ok()
+    };
+    let mut work: Vec<usize> = reached.iter().copied().collect();
+    let mut found = waiting;
+    loop {
+        for pc in found.drain(..) {
+            if reached.len() < max_blocks && reached.insert(pc) {
+                work.push(pc);
+            }
+        }
+        let Some(blk) = work.pop().and_then(|pc| cfg.blocks.get(&pc)) else {
+            return;
+        };
+        let body = &insns[blk.insn_start..blk.insn_end];
+        let literals = body.iter().filter(|i| i.immediate.len() >= address_width);
+        let relative = body.windows(3).filter_map(|w| match w {
+            [n, pc, add] if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
+                low_bits(n)?.checked_add(pc.pc)
+            }
+            _ => None,
+        });
+        let written = literals.filter_map(low_bits).chain(relative);
+        found.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+        found.extend(blk.edges.iter().map(|e| e.target_pc));
+    }
+}
+
 /// Run bounded Return-Continuation CFA (`RC-CFA`) over the bytecode CFG.
 pub fn run_rc_cfa(
     insns: &[Instruction],
@@ -126,7 +183,7 @@ pub fn run_rc_cfa(
     explore(insns, cfg, extra_roots).0
 }
 
-/// Stack words that hold the same constant whenever a block is entered from PC 0. Empty when the
+/// Stack and memory words that hold the same constant whenever a block is entered from PC 0. Empty when the
 /// exploration was cut short, because a missed path could disagree.
 pub(crate) fn entry_constants(insns: &[Instruction], cfg: &ControlFlowGraph) -> EntryConstants {
     let (result, frontier) = explore(insns, cfg, &[]);
@@ -142,7 +199,16 @@ fn explore<'a>(
     extra_roots: &[usize],
 ) -> (CfaResult, Frontier<'a>) {
     let mut result = CfaResult::default();
-    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests);
+    let program = Program::new(insns, &cfg.valid_jumpdests);
+    // solc merges the `LOG` of several events into one block, which they enter with different topics.
+    // There are only as many contexts as literals in the code, so loops cannot add any.
+    let topics = insns
+        .iter()
+        .filter(|insn| insn.opcode.byte == 0x7f)
+        .filter_map(Instruction::imm_as_word32)
+        .filter(|word| !is_likely_bitmask(word))
+        .collect();
+    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests, topics);
     if !cfg.blocks.contains_key(&0) {
         return (result, frontier);
     }
@@ -188,7 +254,7 @@ fn explore<'a>(
                 step_insn(
                     &mut state,
                     insn,
-                    &cfg.valid_jumpdests,
+                    &program,
                     &mut jump_target_val,
                     &mut jump_cond_val,
                     Some((&mut seen_log_topics, &mut result.resolved_log_topics)),
