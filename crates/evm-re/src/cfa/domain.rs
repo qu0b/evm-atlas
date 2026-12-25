@@ -330,7 +330,7 @@ pub(super) struct CfaContextKey {
 #[derive(Debug, Clone)]
 pub(super) struct SlotMap<T>(Rc<Vec<(u64, T)>>);
 
-impl<T: Copy> SlotMap<T> {
+impl<T: Copy + PartialEq> SlotMap<T> {
     fn new() -> Self {
         Self(Rc::new(Vec::new()))
     }
@@ -345,10 +345,17 @@ impl<T: Copy> SlotMap<T> {
     }
 
     fn insert(&mut self, slot: u64, value: T) {
-        let entries = Rc::make_mut(&mut self.0);
-        match entries.binary_search_by_key(&slot, |e| e.0) {
-            Ok(idx) => entries[idx].1 = value,
-            Err(idx) => entries.insert(idx, (slot, value)),
+        match self.0.binary_search_by_key(&slot, |e| e.0) {
+            Ok(idx) if self.0[idx].1 == value => {}
+            Ok(idx) => Rc::make_mut(&mut self.0)[idx].1 = value,
+            Err(idx) => {
+                // Explored states are kept, so they must not carry spare capacity.
+                let mut entries = Vec::with_capacity(self.0.len() + 1);
+                entries.extend_from_slice(&self.0[..idx]);
+                entries.push((slot, value));
+                entries.extend_from_slice(&self.0[idx..]);
+                self.0 = Rc::new(entries);
+            }
         }
     }
 
@@ -599,7 +606,8 @@ impl<'a> Frontier<'a> {
         }
     }
 
-    pub(super) fn push(&mut self, block_pc: usize, state: AbsState) {
+    pub(super) fn push(&mut self, block_pc: usize, mut state: AbsState) {
+        state.stack.shrink_to_fit();
         let key = build_context_key(block_pc, &state, self.valid_jumpdests, &self.literals);
         if let Some(seen) = self.seen.get_mut(&key) {
             seen.explored &= !seen.joined.join_from(&state);

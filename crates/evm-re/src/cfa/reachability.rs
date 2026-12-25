@@ -244,6 +244,13 @@ fn facts_in_order(
         mut explored,
         unresolved_jump,
     } = explore(insns, cfg, &program, &[]);
+    // Before the states below, so that only one set of them is in memory.
+    let entry_constants = if result.hit_state_cap {
+        drop(frontier);
+        EntryConstants::new()
+    } else {
+        frontier.entry_constants()
+    };
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
@@ -259,11 +266,7 @@ fn facts_in_order(
         }
     }
     let known = ContractFacts {
-        entry_constants: if result.hit_state_cap {
-            EntryConstants::new()
-        } else {
-            frontier.entry_constants()
-        },
+        entry_constants,
         storage: facts.storage,
         data_words: facts.data_words,
     };
