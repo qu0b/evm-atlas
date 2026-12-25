@@ -9,8 +9,11 @@ For Solidity the layout also covers structs that assembly places (ERC-7201 and d
 and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
 are built in scratch memory, and calls leave their selector there.
-That only holds while every statement can be reached and has an effect, because the optimizer deletes
-the others and the ground truth still lists what they use. Keep this in mind when adding statements.
+Functions take and return values of many types, including enums, structs, and arrays. Unlike the rest,
+those are not always recoverable: the optimizer drops a cleanup that a narrower value makes redundant.
+
+The ground truth is only exact while every statement can be reached and has an effect, because the
+optimizer deletes the others and the truth still lists what they use. Mind this when adding some.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +58,16 @@ _VALUE_TYPES = (
     *("uint256", "uint256", "address", "address", "bool", "bytes32"),
     *("uint128", "uint64", "uint8", "int256", "int24", "bytes4"),
 )
+# Only parameters and results have these as well. solc cleans each width in its own way.
+_NARROW_TYPES = (
+    *("uint16", "uint24", "uint32", "uint96", "uint112", "uint160", "int8", "int128"),
+    *("bytes1", "bytes16", "bytes20", "Phase"),
+)
+_INTERFACE_TYPES = (*_VALUE_TYPES, *_VALUE_TYPES, *_NARROW_TYPES)
 _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "uint8", "string")
 _RECORD = "struct Record { uint256 count; address owner; bool open; }"
+_NOTE = "struct Note { int24 level; string text; bytes32[] tags; }"
+_PHASE = "enum Phase { Idle, Open, Closed }"
 _SET, _LEDGER = "Sets.Set", "Ledgers.Ledger"
 # Storage is passed to these by reference, so one piece of code serves several variables.
 _LIBRARIES = """library Sets {
@@ -201,9 +213,12 @@ class _Generator:
         create2: bool = False,
         name: str = _CONTRACT,
         depth: int = 0,
+        structured: bool = True,
     ) -> None:
         self.rng = rng
         self.version = version
+        # Whether the ABI coder supports structs and arrays of dynamic types.
+        self.structured = structured
         self.create2 = create2
         self.name = name
         # Contracts that this one deploys, whose creation code it therefore contains.
@@ -215,6 +230,7 @@ class _Generator:
                 create2=create2,
                 name=f"{name}Child{n}",
                 depth=depth + 1,
+                structured=structured,
             )
             for n in range(rng.choice(_CHILDREN[depth]))
         ]
@@ -290,6 +306,8 @@ class _Generator:
             return rng.choice(("true", "false"))
         if kind == "string":
             return f'"text {rng.getrandbits(rng.choice((8, 400)))}"'
+        if kind == "Phase":
+            return f"Phase.{rng.choice(('Idle', 'Open', 'Closed'))}"
         if kind == "address":
             return f"address(uint160({rng.getrandbits(152)}))"
         bits = 8 * int(kind[5:]) if kind.startswith("bytes") else int(kind.split("int")[1]) - 1
@@ -300,20 +318,28 @@ class _Generator:
         """Convert between value types through uint256, which every solc version accepts."""
         if source == target:
             return expression
-        to_number = {
-            "bool": "uint256({} ? 1 : 0)",
-            "address": "uint256(uint160({}))",
-            "bytes4": "uint256(uint32({}))",
-            "int24": "uint256(int256({}))",
-        }.get(source, "uint256({})")
+        to_number = {"bool": "uint256({} ? 1 : 0)", "address": "uint256(uint160({}))"}
         from_number = {
             "bool": "({} > 7)",
             "address": "address(uint160({}))",
-            "bytes4": "bytes4(uint32({}))",
-            "int24": "int24(int256({}))",
-        }.get(target, target + "({})")
-        number = expression if source == "uint256" else to_number.format(expression)
-        return number if target == "uint256" else from_number.format(number)
+            "Phase": "Phase(({}) % 3)",
+        }
+        for kind in (source, target):
+            if kind.startswith("bytes") and kind != "bytes32":
+                same_size = f"uint{8 * int(kind[5:])}"
+                to_number[kind] = f"uint256({same_size}({{}}))"
+                from_number[kind] = f"{kind}({same_size}({{}}))"
+            elif kind.startswith("int") and kind != "int256":
+                to_number[kind] = "uint256(int256({}))"
+                from_number[kind] = f"{kind}(int256({{}}))"
+        number = expression
+        if source != "uint256":
+            number = to_number.get(source, "uint256({})").format(expression)
+        return (
+            number
+            if target == "uint256"
+            else from_number.get(target, target + "({})").format(number)
+        )
 
     def place(self, variable: _Variable, *, whole_array: bool = False) -> str:
         """Name one random element of `variable`, or one whole array."""
@@ -403,6 +429,101 @@ class _Generator:
             return f"{free} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
         return f"{free} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
 
+    # Structs, arrays, and byte strings in the interface
+
+    def composite(self) -> str:
+        """Return a type that is not a value type, if the ABI coder supports it."""
+        rng = self.rng
+        value = rng.choice(_INTERFACE_TYPES)
+        kinds = ["string", "bytes", f"{value}[]", f"{value}[{rng.randint(2, 4)}]"]
+        if self.structured:
+            kinds += ["Record", "Note", "string[]", "Record[]", "bytes[2]", f"{value}[2][]"]
+        return rng.choice(kinds)
+
+    def build(self, kind: str, name: str) -> list[str]:
+        """Return statements that declare `name` as a composite in memory, and fill it."""
+        value, _, dimension = kind.rpartition("[")
+        if value:
+            place = f"{name}[at_{name}]"
+            if dimension != "]":
+                size = int(dimension[:-1])
+                index = self.expression("uint256", 1)
+                return [
+                    f"{kind} memory {name};",
+                    f"{name}[{index} % {size}] = {self.element(value)};",
+                    f"{name}[{self.rng.randrange(size)}] = {self.element(value)};",
+                ]
+            size = self.parameter("uint8")
+            if value.endswith("]"):
+                fill = f"{place}[1] = {self.element(value[: value.index('[')])};"
+            else:
+                fill = f"{place} = {self.element(value)};"
+            return [
+                f"{kind} memory {name} = new {kind}({size});",
+                f"for (uint256 at_{name} = 0; at_{name} < {name}.length; at_{name}++) {{ {fill} }}",
+            ]
+        if kind == "Note":
+            return [
+                f"Note memory {name};",
+                f"{name}.level = {self.expression('int24', 1)};",
+                f"{name}.text = {self.expression('string')};",
+            ]
+        return [f"{kind} memory {name} = {self.element(kind)};"]
+
+    def element(self, kind: str) -> str:
+        if kind == "Record":
+            members = ("uint256", "address", "bool")
+            return f"Record({', '.join(self.expression(member, 1) for member in members)})"
+        if kind == "bytes":
+            values = ", ".join(self.expression(k, 1) for k in ("uint256", "address"))
+            return f"abi.encode{self.rng.choice(('', 'Packed'))}({values})"
+        return self.expression(kind, 1)
+
+    def accept(self) -> str:
+        """Add a composite parameter, and a local variable that is taken from it."""
+        kind = self.composite()
+        name = self.parameter(f"{kind} memory")
+        value, _, dimension = kind.rpartition("[")
+        if kind == "string":
+            text = f"bytes({name}).length"
+        elif kind == "Record":
+            text = f"{name}.count"
+        elif kind == "Note":
+            text = f"{name}.tags.length"
+        elif kind == "bytes" or dimension == "]":
+            text = f"{name}.length"
+        elif value == "bytes":
+            text = f"{name}[1].length"
+        else:
+            text = self.convert(f"{name}[1]", value, "uint256")
+        self.scope.append(("uint256", f"local{len(self.scope)}"))
+        return f"uint256 {self.scope[-1][1]} = {text};"
+
+    def whole(self, variable: _Variable) -> str | None:
+        """Return the type of `variable` or of an element, if a function can return all of it."""
+        kind = variable.value + variable.array
+        if variable.value in (_SET, _LEDGER):
+            return None
+        needs_structs = "Record" in kind or (variable.value == "string" and variable.array)
+        is_composite = variable.array or variable.value in ("string", "Record")
+        return kind if is_composite and (self.structured or not needs_structs) else None
+
+    def _all_of(self, variable: _Variable, _: str) -> str:
+        return self.place(variable, whole_array=True)
+
+    def conclude(self, kinds: list[str], main: int, purpose: Callable[[str], str]) -> str:
+        """Return values of all `kinds`, with the one at `main` from `purpose`."""
+        lines, values = [], []
+        for n, kind in enumerate(kinds):
+            if n == main:
+                values.append(purpose(kind))
+            elif kind in _INTERFACE_TYPES:
+                values.append(self.expression(kind, 1))
+            else:
+                values.append(f"made{n}")
+                lines += self.build(kind, f"made{n}")
+        return " ".join([*lines, f"return ({', '.join(values)});"])
+
     # Inline assembly
 
     def picks_assembly(self, variable: _Variable | None = None) -> bool:
@@ -464,7 +585,7 @@ class _Generator:
         code, slot = self.hash_keys(variable)
         value = f"word{len(keys)}"
         if self.rng.random() < 0.5:
-            code += f" let slot := {slot} sstore(slot, add(sload(slot), {value}))"
+            code += f" let slot := {slot} sstore(slot, add(sload(slot), or({value}, 1)))"
         else:
             code += f" sstore({slot}, {value})"
         statement = self.assembly([*keys, self.expression("uint256", 1)], code)
@@ -538,6 +659,13 @@ class _Generator:
         return f"require({self.condition()}, {self.literal('string')});"
 
     def write(self, variable: _Variable) -> str:
+        """Change `variable`, without a value read from it: the optimizer deletes `x = x`."""
+        plain, self.plain = self.plain, [other for other in self.plain if other is not variable]
+        statement = self._write(variable)
+        self.plain = plain
+        return statement
+
+    def _write(self, variable: _Variable) -> str:
         if self.picks_assembly(variable):
             return self.store(variable)
         kind, roll = variable.value, self.rng.random()
@@ -562,9 +690,7 @@ class _Generator:
             value = self.expression(kind, 1)
         if variable.array == "[]" and self.rng.random() < 0.5:
             return f"{self.place(variable, whole_array=True)}.push({value});"
-        place = self.place(variable)
-        # The optimizer deletes `x = x`.
-        return f"{place} = {value if value != place else self.literal(kind)};"
+        return f"{self.place(variable)} = {value};"
 
     def interact(self) -> str:
         """Call another contract, which also puts a selector in memory without reverting."""
@@ -611,30 +737,46 @@ class _Generator:
             return f"try {call} returns (uint256) {{ {statement} }} catch {{ {self.check()} }}"
         return statement
 
-    def function(self, level: str, purpose: Callable[[], str], result: str = "") -> None:
+    def function(
+        self,
+        level: str,
+        purpose: Callable[[], str] | None,
+        result: Callable[[str], str] | None = None,
+        whole: str | None = None,
+    ) -> None:
         """Add a function that runs the `purpose` statement and random ones.
 
-        `result` is `return` if `purpose` is an expression to return instead.
+        If there is a `result` instead, it returns an expression of the type it is called with, which
+        is `whole` or any value type. The function returns it, and maybe others.
         """
         rng = self.rng
         self.level = level
-        types = [rng.choice((*_VALUE_TYPES, "string")) for _ in range(rng.randint(0, 4))]
+        types = [rng.choice((*_INTERFACE_TYPES, "string")) for _ in range(rng.randint(0, 4))]
         self.scope = [(kind, f"argument{n}") for n, kind in enumerate(types)]
         self.free = []
         declared = [f"{k}{' memory' * (k == 'string')} {name}" for k, name in self.scope]
         lines = [self.local() for _ in range(rng.choice(self.locals))]
+        lines += [self.accept() for _ in range(rng.choice((0, 0, 0, 1)))]
         lines += [self.check() for _ in range(rng.choice((0, 0, 1, 2)))]
-        statement = purpose()
+        kinds: list[str] = []
         if result:
-            lines.append(f"return {statement};")
+            others = [
+                self.composite() if rng.random() < 0.4 else rng.choice(_INTERFACE_TYPES)
+                for _ in range(rng.choice((0, 0, 0, 1, 1, 2)))
+            ]
+            main = rng.randint(0, len(others))
+            kinds = [*others[:main], whole or rng.choice(_INTERFACE_TYPES), *others[main:]]
+            lines.append(self.conclude(kinds, main, result))
         else:
-            lines.append(self.nest(statement))
+            lines.append(self.nest(purpose()))
         body = " ".join(lines)
         if self.version >= (0, 8, 0) and rng.random() < 0.2 and not result:
             body = f"unchecked {{ {body} }}"
         form = rng.choice(("", "", "", "", "inner", "inner", "recursive", "pointer"))
         name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
-        returns = " returns (uint256)" if result else ""
+        located = [k if k in _INTERFACE_TYPES else f"{k} memory" for k in kinds]
+        returns = f" returns ({', '.join(located)})" if result else ""
+        leave_with = "return" if result else ""
         modifier = _MODIFIERS[level]
         inner = modifier.replace(" payable", "")
         if level in ("write", "payable") and rng.random() < 0.15:
@@ -644,21 +786,23 @@ class _Generator:
         if form == "pointer":  # to one of two functions, as only the caller knows
             self.scope = self.scope[: len(types)]  # the locals belong to the other function
             choice = self.condition()
-            other = f"{result} {purpose()}{';' * bool(result)}"
+            other = self.conclude(kinds, main, result) if result else purpose()
         if form == "recursive":
             depth = self.parameter("uint256")
         declared += self.free
+        if self.version >= (0, 6, 9) and rng.random() < 0.3:
+            declared = [parameter.replace(" memory ", " calldata ") for parameter in declared]
         parameters = ", ".join(declared)
         arguments = ", ".join(parameter.split()[-1] for parameter in declared)
         if form == "recursive":
-            again = f"{result} inner_{name}({arguments});"
+            again = f"{leave_with} inner_{name}({arguments});"
             leave = " return;" if not result and rng.random() < 0.5 else ""
             body = f"if ({depth} != 0) {{ {depth}--; {again}{leave} }} {body}"
         if form:
             helpers.append(
                 f"function inner_{name}({parameters}) internal{inner}{returns} {{ {body} }}"
             )
-            body = f"{result} inner_{name}({arguments});"
+            body = f"{leave_with} inner_{name}({arguments});"
         if form == "pointer":
             helpers.append(
                 f"function other_{name}({parameters}) internal{inner}{returns} {{ {other} }}"
@@ -666,7 +810,7 @@ class _Generator:
             kinds = ", ".join(parameter.rsplit(" ", 1)[0] for parameter in declared)
             body = (
                 f"function({kinds}) internal{inner}{returns} target = inner_{name}; "
-                f"if ({choice}) target = other_{name}; {result} target({arguments});"
+                f"if ({choice}) target = other_{name}; {leave_with} target({arguments});"
             )
         text = f"function {name}({parameters}) public{modifier}{returns} {{ {body} }}"
         self.functions.append("\n".join([text, *helpers]))
@@ -678,6 +822,7 @@ class _Generator:
         return "\n".join(
             [
                 "pragma solidity >=0.4.22;",
+                *self._coder(),
                 "interface ICallee {",
                 "function notify0(uint256) external; function notify1(uint256) external;",
                 "function peek() external view returns (uint256);",
@@ -687,6 +832,12 @@ class _Generator:
                 self.contract(),
             ]
         )
+
+    def _coder(self) -> list[str]:
+        """Select the ABI coder, if it is not the default."""
+        if self.version >= (0, 8, 0):
+            return [] if self.structured else ["pragma abicoder v1;"]
+        return ["pragma experimental ABIEncoderV2;"] if self.structured else []
 
     def _probe(self) -> list[str]:
         names = [namespace.name for namespace in self.namespaces]
@@ -750,7 +901,12 @@ class _Generator:
     def contract(self) -> str:
         """Return this contract, after the ones it deploys."""
         rng = self.rng
-        declarations = [_RECORD, f"using Sets for {_SET}; using Ledgers for {_LEDGER};"]
+        declarations = [
+            _RECORD,
+            _NOTE,
+            _PHASE,
+            f"using Sets for {_SET}; using Ledgers for {_LEDGER};",
+        ]
         declarations += [namespace.declaration() for namespace in self.namespaces]
         for variable in self.variables:
             # Arrays and mappings inside a struct are left out of its getter, so these have none.
@@ -763,7 +919,11 @@ class _Generator:
                 level = "payable" if rng.random() < 0.2 else "write"
                 self.function(level, lambda v=variable: self.write(v))
             elif not public:
-                self.function("view", lambda v=variable: self.read(v, "uint256"), "return")
+                whole = self.whole(variable) if rng.random() < 0.6 else None
+                result = partial(self.read, variable)
+                if whole:
+                    result = partial(self._all_of, variable)
+                self.function("view", None, result, whole)
         for event in self.events:
             declarations.append(f"event {event.name}({self._event_parameters(event)});")
             self.function("write", lambda e=event: self.log(e))
@@ -778,7 +938,7 @@ class _Generator:
         for _ in range(rng.randint(0, 2)):
             self.function("write", self.interact)
         for _ in range(rng.randint(0, 2)):
-            self.function("pure", lambda: self.expression("uint256"), "return")
+            self.function("pure", None, self.expression)
         for kind, name in self.constants:
             declarations.append(f"{kind} constant {name} = {self.literal(kind)};")
         for kind, name in self.immutables:
@@ -842,7 +1002,15 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
     # Without an EVM version, solc targets the newest fork it knows.
     can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
     create2 = compiler.version >= (0, 6, 2) and settings.get("evmVersion") != "byzantium"
-    generator = _Generator(rng, compiler.version, transient=can_tstore, create2=create2)
+    generator = _Generator(
+        rng,
+        compiler.version,
+        transient=can_tstore,
+        create2=create2,
+        # via-IR has only the newer ABI coder.
+        structured=rng.random() < (0.8 if compiler.version >= (0, 8, 0) else 0.4)
+        or "viaIR" in settings,
+    )
     source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]
     if compiler.version >= (0, 5, 13):

@@ -70,10 +70,31 @@ def test_mutability_is_tight(version):
 
 def test_reading_a_struct_reads_every_member():
     """The layout lists each member as a variable of its own."""
-    generator = Generator(random.Random(1), (0, 4, 3))
-    kind, text = generator.read(Variable("var0", (), 0, False, "Record"))
-    assert kind == "uint256"
-    assert all(f"self.var0.{member}" in text for member in ("count", "owner", "open"))
+    kinds = set()
+    for seed in range(20):
+        generator = Generator(random.Random(seed), (0, 4, 3))
+        kind, text = generator.read(Variable("var0", (), 0, False, "Record"))
+        kinds.add(kind)
+        if kind == "Record":
+            assert text == "self.var0"
+        else:
+            assert all(f"self.var0.{member}" in text for member in ("count", "owner", "open"))
+    assert kinds == {"Record", "uint256"}
+
+
+def test_a_function_returns_as_many_values_as_it_declares():
+    seen = set()
+    for seed in range(60):
+        text = source(seed)
+        for kinds, value in re.findall(r"-> (.*):\n(?:    .*\n)*?    return (.*)", text):
+            names = re.sub(r"[\[(][^\[()]*?, \d+\]", "", kinds)  # `DynArray[uint256, 5]`
+            seen |= {re.sub(r"\d+", "N", kind) for kind in names.strip("()").split(", ")}
+            depth = count = 0
+            for character in value:
+                depth += (character in "([{") - (character in ")]}")
+                count += character == "," and depth == 0
+            assert value.startswith("self._") or count == names.count(",")
+    assert seen >= {"uintN", "bool", "address", "Record", "String[N]", "uintN[N]"}
 
 
 def test_checks_can_pass_and_fail():

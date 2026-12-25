@@ -227,6 +227,10 @@ class Generator:
 
     def read(self, variable: Variable) -> tuple[str, str]:
         """Return the type and text of an expression that reads `variable`, with all its members."""
+        is_composite = variable.length or variable.value == "Record" or "String" in variable.value
+        if is_composite and variable.length <= 50 and self.rng.random() < 0.5:
+            element = Variable("", (), variable.length, variable.dynamic, variable.value)
+            return element.type, self.place(variable, whole_array=True)
         if variable.value == "Record":
             place = self.place(variable)
             members = [
@@ -340,6 +344,17 @@ class Generator:
         self.scope.append((kind, f"local{len(self.scope)}"))
         return [f"{self.scope[-1][1]}: {kind} = {value}"]
 
+    def extra(self) -> tuple[str, str]:
+        """Return the type and text of one more value that a function returns."""
+        roll = self.rng.random()
+        if roll < 0.1:
+            return "Record", self.record()
+        kind = self.rng.choice((*self.value_types, _TEXT))
+        if roll < 0.3 and kind != _TEXT:
+            values = [self.expression(kind, 1) for _ in range(self.rng.randint(2, 4))]
+            return f"{kind}[{len(values)}]", f"[{', '.join(values)}]"
+        return kind, self.expression(kind, 1)
+
     def _loop(self, body: list[str]) -> list[str]:
         kind = ": uint256" if self.version >= (0, 4, 0) else ""
         return [f"for i{kind} in range({self.rng.randint(2, 9)}):", *("    " + b for b in body)]
@@ -362,9 +377,11 @@ class Generator:
             lines += self.check()
         returns = ""
         if result:
-            kind, text = result()
-            returns = f" -> {kind}"
-            lines.append(f"return {text}")
+            values = [result()] + [self.extra() for _ in range(rng.choice((0, 0, 0, 1, 2)))]
+            rng.shuffle(values)
+            kinds = ", ".join(kind for kind, _ in values)
+            returns = f" -> ({kinds})" if len(values) > 1 else f" -> {kinds}"
+            lines.append(f"return {', '.join(text for _, text in values)}")
         elif statement:
             body = statement()
             lines += self._loop(body) if rng.random() < 0.2 else body
@@ -428,7 +445,7 @@ class Generator:
         for _ in range(rng.randint(0, 2)):
             self.function("write", self.interact)
         for _ in range(rng.randint(0, 2)):
-            self.function("pure", None, lambda: ("uint256", self.expression("uint256")))
+            self.function("pure", None, self.extra)
         helpers = [
             f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"
             f"    c: uint256 = max(a, b)\n    return c % {rng.randint(2, 999)} + b % 1000"

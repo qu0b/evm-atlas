@@ -105,6 +105,91 @@ def test_missing_types_are_only_credited_where_there_are_types():
     assert pick(invented["returns"], "tp", "pred", "gt") == (0, 1, 0)
 
 
+def struct(*types, suffix=""):
+    return {"type": f"tuple{suffix}", "components": params(*types)}
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (params("uint256"), params("bytes32")),
+        (params("int256[]"), params("uint[]")),
+        (params("address"), params("uint160")),
+        (params("string"), params("bytes")),
+        (params("uint8[3]"), params("uint8", "uint8", "uint8")),
+        (params("bool[2][2]"), params("bool[4]")),
+        ([struct("uint256", "address")], params("bytes32", "address")),
+        ([struct("bool", "address", suffix="[2]")], params("bool", "address", "bool", "address")),
+        ([struct("bool", "bool", suffix="[]")], params("bool[2][]")),
+        # A dynamic array of fixed length is encoded like a dynamic struct.
+        (params("string[2]"), [struct("string", "bytes")]),
+    ],
+)
+def test_types_with_the_same_encoding(one, other):
+    assert skeleton_abi.encoding(one) == skeleton_abi.encoding(other)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (params("uint256"), params("uint128")),
+        (params("uint32"), params("bytes4")),
+        (params("uint24"), params("int24")),
+        (params("address"), params("bytes20")),
+        (params("bool"), params("uint8")),
+        (params("uint256"), params("uint256", "uint256")),
+        (params("uint256"), []),
+        (params("bytes"), params("uint8[]")),
+        (params("uint256[2]"), params("uint256[]")),
+        # The members of a dynamic struct are behind an offset.
+        ([struct("uint256", "string")], params("uint256", "string")),
+        (params("uint256[][2]"), params("uint256[]", "uint256[]")),
+        (params("bool[2][]"), params("bool[][2]")),
+        ([struct("uint256", suffix="[]"), *params("bool")], [struct("uint256", "bool")]),
+    ],
+)
+def test_types_with_different_encodings(one, other):
+    assert skeleton_abi.encoding(one) != skeleton_abi.encoding(other)
+
+
+def test_encoding_of_unusual_types_stays_small():
+    huge = [struct("address", "bool", suffix="[1000000000]")]
+    assert skeleton_abi.encoding(huge) == "<address,bool>*1000000000"
+    assert skeleton_abi.encoding(params("uint256[1000000000]")) == "uint256*1000000000"
+    for malformed in (None, "uint256", [None, "x"], [{"type": 1}], [{"type": "a\nb[2"}]):
+        assert isinstance(skeleton_abi.encoding(malformed), str)
+    assert skeleton_abi.encoding([{"type": "tuple"}]) == ""
+
+
+def test_same_encoding_is_scored_next_to_the_exact_types():
+    truth = [function("f", ["bytes32"], ["int256"]), function("g", ["bool"], ["bool"])]
+    skeleton = [
+        unresolved(truth[0], inputs=["uint256"], outputs=["uint256"]),
+        unresolved(truth[1], inputs=["uint256"], outputs=["bool"]),
+    ]
+    report = score(truth, skeleton)
+    assert pick(report["returns"], "tp", "pred", "gt") == (1, 2, 2)
+    assert pick(report["returns"]["same_encoding"], "tp", "precision", "recall") == (2, 1.0, 1.0)
+    assert pick(report["unnamed_parameters"], "tp", "pred", "gt") == (0, 2, 2)
+    assert report["unnamed_parameters"]["same_encoding"]["tp"] == 1
+    assert "same_encoding" not in report["functions"]
+
+
+def test_type_differences_list_only_what_is_wrong():
+    truth = [function("f", ["bytes32"], ["int256"]), function("g", ["bool"], ["bool"])]
+    truth.append(function("silent", ["bool"]))
+    skeleton = [
+        unresolved(truth[0], inputs=["uint256"], outputs=["uint256"]),  # same encoding
+        unresolved(truth[1], outputs=["uint8"]),  # claims nothing about the parameters
+        function("silent", ["bool"], ["string"]),
+        function("unknown", [], ["bool"]),  # not in the ABI, so nothing to compare with
+    ]
+    assert skeleton_abi.type_differences(truth, skeleton) == {
+        "returns: bool -> uint8": 1,
+        "returns: nothing -> bytes": 1,
+    }
+
+
 def test_selector_collision_is_a_wrong_name():
     """Both signatures hash to 0x42966c68, so a selector comparison would accept either."""
     burn = function("burn", ["uint256"], mutability="nonpayable")

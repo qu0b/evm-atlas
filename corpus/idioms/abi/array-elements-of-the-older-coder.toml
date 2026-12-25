@@ -1,0 +1,37 @@
+# Before solc 0.8, array elements are returned without a cleanup that would show their type.
+id = "array-elements-of-the-older-coder"
+license = "MIT"
+compilers = ["solc legacy, before 0.8 unless the source selects ABIEncoderV2", "solc legacy with `pragma abicoder v1`"]
+
+mechanism = """
+solc cleans a value before it returns it, and how it does that shows the type: `AND` with 128 ones is
+a `uint128`. The newer ABI coder does so for each element of an array as well. The older one copies the
+whole array from memory in a loop of `MLOAD` and `MSTORE`, because the elements are clean already.
+"""
+
+rule = """
+An element that reaches the output through such a copy has an unknown type, not `uint256`. The number
+of elements is still known. The type may show where the element is written to memory: storing an
+argument or an unpacked storage slot cleans it there.
+"""
+
+counterexamples = [
+  "`full` returns a `uint256[3]` through the same loop, so the loop does not show a narrow type either.",
+  "The same source has an `AND` for each element of `narrow` if it is compiled with solc 0.8, or with `pragma experimental ABIEncoderV2`.",
+  "Values outside of arrays are cleaned by both coders.",
+]
+
+[reproduction]
+solc = "0.7.6"
+optimizer_runs = 200
+returns = { "narrow(uint128)" = "(uint128[3])", "full(uint256)" = "(uint256[3])" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.5.0 <0.9.0;
+contract Results {
+    function narrow(uint128 a) external pure returns (uint128[3] memory r) { r[1] = a; }
+    function full(uint256 a) external pure returns (uint256[3] memory r) { r[1] = a; }
+}
+"""
+runtime = "0x6080604052348015600f57600080fd5b506004361060325760003560e01c8063d17b272f146037578063e32aadd1146087575b600080fd5b605160048036036020811015604b57600080fd5b503560aa565b6040518082606080838360005b838110156074578181015183820152602001605e565b5050505090500191505060405180910390f35b605160048036036020811015609b57600080fd5b50356001600160801b031660bb565b60b060d4565b602081019190915290565b60c160d4565b6001600160801b03909116602082015290565b6040518060600160405280600390602082028036833750919291505056fea2646970667358221220573af2fc14cbf30226dfc5f11a77a8145cd5858a1655bf747ff4f19abf3d44ec64736f6c63430007060033"
+runtime_newer_coder = "0x608060405234801561001057600080fd5b50600436106100365760003560e01c8063d17b272f1461003b578063e32aadd114610064575b600080fd5b61004e6100493660046100d0565b610084565b60405161005b91906100e9565b60405180910390f35b61007761007236600461011a565b610097565b60405161005b919061014a565b61008c6100b2565b602081019190915290565b61009f6100b2565b6001600160801b03909116602082015290565b60405180606001604052806003906020820280368337509192915050565b6000602082840312156100e257600080fd5b5035919050565b60608101818360005b60038110156101115781518352602092830192909101906001016100f2565b50505092915050565b60006020828403121561012c57600080fd5b81356001600160801b038116811461014357600080fd5b9392505050565b60608101818360005b60038110156101115781516001600160801b031683526020928301929091019060010161015356fea2646970667358221220e7b3f8771da0aa27ec296f746ed15cb1ab8c1027f011ee02095eb9304e5e352764736f6c63430008110033" # solc 0.8.17

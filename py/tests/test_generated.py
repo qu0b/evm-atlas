@@ -143,6 +143,7 @@ def test_only_uses_what_the_version_supports(version):
     assert ("sstore(" in text) == (version >= (0, 7, 0))
     assert ('("memory-safe")' in text) == (version >= (0, 8, 13))
     assert (" layout at " in text) == (version >= (0, 8, 29))
+    assert (" calldata " in text) == (version >= (0, 6, 9))
     forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
     assert forks == {f for f, first in generated._EVM_VERSIONS.items() if version >= first}
 
@@ -160,6 +161,16 @@ def test_checks_can_pass_and_fail():
         for line in text.splitlines():
             used = re.findall(r"(?:require\(|if \(|i < )(free\d+)\b", line)
             assert len(used) == len(set(used))
+
+
+def test_writes_do_not_store_what_is_there_already():
+    """The optimizer deletes such a write, and the function that does it is `view` then."""
+    for seed in range(60):
+        text = source(seed)
+        for name, value in re.findall(r"\b(var\d+) = (.*?);", text):
+            assert not re.search(rf"\b(load_)?{name}\b", value)
+        for added in re.findall(r"sstore\(slot, add\(sload\(slot\), (.*?)\)\) ", text):
+            assert re.fullmatch(r"or\(word\d, 1\)", added)
 
 
 def test_checked_arithmetic_cannot_always_overflow():
@@ -184,6 +195,56 @@ def test_draws_every_construct():
         *(r"call\(gas\(\)", r"mstore\(0x20, keccak256\(0x00, 0x40\)\)", r"place\.slot"),
     ):
         assert re.search(construct, text, re.M), construct
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_structs_need_the_newer_abi_coder(version):
+    """The older one supports neither structs nor arrays of dynamic types."""
+    signature = re.compile(
+        r"^function function\d+_\w+\((.*?)\) public.*?(?: returns \((.*?)\))? \{"
+    )
+    unsupported = r"Record|Note|(string|bytes|\])\[|\]\["
+    pragma = {True: "pragma experimental ABIEncoderV2;", False: "pragma abicoder v1;"}
+    for structured in (True, False):
+        text = "\n".join(
+            generated._Generator(random.Random(seed), version, structured=structured).source()
+            for seed in range(40)
+        )
+        found = [t for m in map(signature.match, text.splitlines()) if m for t in m.groups()]
+        assert any(re.search(unsupported, types or "") for types in found) == structured
+        assert (pragma[structured] in text) == (structured == (version < (0, 8, 0)))
+
+
+def test_functions_return_many_types():
+    text = "\n".join(source(seed) for seed in range(120))
+    returned = {
+        kind.removesuffix(" memory")
+        for types in re.findall(r"^function function\d+.* returns \((.*?)\) \{", text, re.M)
+        for kind in types.split(", ")
+    }
+    assert returned >= set(generated._INTERFACE_TYPES)
+    assert returned >= {"string", "bytes", "Record", "Note", "string[]", "Record[]", "bytes[2]"}
+    assert any(re.fullmatch(r"\w+\[\d\]\[\]", kind) for kind in returned)
+    assert re.search(r"return \((namespace\d\(\)\.)?var\d+\)", text)  # all of a variable
+
+
+def test_a_function_returns_as_many_values_as_it_declares():
+    for seed in range(60):
+        contract = generator(seed)
+        kinds = ["uint256", "string[]", "Phase", "Note"]
+        text = contract.conclude(kinds, 0, lambda kind: f"main_{kind}")
+        assert re.search(r"return \(main_uint256, made1, [^;]*, made3\);$", text)
+        assert "string[] memory made1 = new string[](free" in text and "Note memory made3;" in text
+
+
+def test_conversions_keep_the_size_of_byte_strings():
+    """solc converts between `bytesN` and an integer only if both have the same width."""
+    convert = generator(0).convert
+    assert convert("x", "uint256", "bytes16") == "bytes16(uint128(x))"
+    assert convert("x", "bytes20", "address") == "address(uint160(uint256(uint160(x))))"
+    assert convert("x", "int8", "int128") == "int128(int256(uint256(int256(x))))"
+    assert convert("x", "uint24", "Phase") == "Phase((uint256(x)) % 3)"
+    assert convert("x", "bytes32", "uint256") == "uint256(x)"
 
 
 def test_deploys_each_child_with_the_arguments_of_its_constructor():
@@ -404,3 +465,5 @@ def test_ground_truth_from_a_real_compiler():
             assert any(0 <= int(entry["slot"]) - base < 64 for entry in layout["storage"])
         functions = [item for item in contract.abi if item["type"] == "function"]
         assert len({f["name"] for f in functions}) == len(functions) > 0
+    results = {r["type"] for c in contracts for f in c.abi for r in f.get("outputs", ())}
+    assert len(results) > 5

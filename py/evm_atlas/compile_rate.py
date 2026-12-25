@@ -17,12 +17,14 @@ from .skeleton_abi import (
     score_interface,
     summarize_consistency,
     summarize_interface,
+    type_differences,
 )
 from .split import blind_strata, is_blind
 
 _SOLC_TIMEOUT_SECONDS = 180
 # The emitter says so in the header of a skeleton that the legacy code generator cannot compile.
 _NEEDS_VIA_IR = "// Compile with `solc --via-ir`"
+_MAX_DIFFERENCES = 30
 _PRAGMA_MISMATCH = "ParserError 5333"
 
 
@@ -131,11 +133,14 @@ def measure_compile_rate(
     interfaces: dict[str, Counter[str]] = {}
     consistency: Counter[str] = Counter()
     errors: Counter[str] = Counter()
+    differences: Counter[str] = Counter()
     for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
         outcome = skeleton.error
+        abi = json.loads(row[4])
         interfaces.setdefault(published[stratum], Counter()).update(
-            score_interface(json.loads(row[4]), skeleton.abi)
+            score_interface(abi, skeleton.abi)
         )
+        differences.update(type_differences(abi, skeleton.abi))
         if outcome is None:
             consistency.update(
                 score_consistency(json.loads(row[5]), skeleton.abi, skeleton.storage_layout)
@@ -174,4 +179,5 @@ def measure_compile_rate(
             for row, outcome in zip(rows, outcomes, strict=True)
             if outcome is not None
         }
+        report["wrong_types"] = dict(differences.most_common(_MAX_DIFFERENCES))
     return report
