@@ -111,7 +111,7 @@ fn only_a_halting_opcode_hides_the_code_behind_it() {
 /// Code behind a later halting instruction can be the target of a jump.
 #[test]
 fn code_behind_a_jump_is_kept() {
-    for code in ["600456005b33ff", "34600657005b33ff", "5f3556005b33ff"] {
+    for code in ["600456005b33ff", "34600557005b33ff", "5f3556005b33ff"] {
         let analysis = analyze_bytecode(&hex::decode(code).unwrap()).0;
         assert_eq!(analysis.symbolic.selfdestruct_count, 1, "{code}");
     }
