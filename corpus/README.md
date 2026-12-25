@@ -79,7 +79,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `returns` covers every function, `unnamed_parameters` only those without a name. A signature
     database cannot supply either, so these two measure type recovery from bytecode. Two empty type
     lists are not counted as a match.
-  - `fallbacks` compares `fallback` and `receive` by kind and mutability.
+  - `fallbacks` compares `fallback` and `receive` by kind and mutability. Recall cannot reach 1.0, because
+    a declared fallback may do nothing but revert, and newer solc merges the two if both are empty. A
+    fallback of solc 0.4 or 0.5 that refuses calldata acts like a `receive` and counts as wrong.
   - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
     database that contains the evaluated contracts' own verified signatures makes these scores
     circular. Always state which database was used.
