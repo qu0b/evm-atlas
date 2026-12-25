@@ -105,6 +105,13 @@ fn refuses_a_protected_snapshot_with_an_interrupted_transaction() {
              UPDATE filler SET x = randomblob(3000);",
         )
         .unwrap();
+    // SQLite writes to the file once its cache is full, and before that the header of the journal.
+    // Connections of other tests in this process make the cache larger, so one update may not do.
+    while fs::read(from.0.join("atlas.db-journal")).unwrap()[0] == 0 {
+        writer
+            .execute_batch("INSERT INTO filler SELECT randomblob(3000) FROM filler;")
+            .unwrap();
+    }
     let dir = Dir::new();
     for name in ["atlas.db", "atlas.db-journal"] {
         fs::copy(from.0.join(name), dir.0.join(name)).unwrap();
