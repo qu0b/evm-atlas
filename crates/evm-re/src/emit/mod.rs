@@ -3,6 +3,7 @@
 //! The public entrypoint [`emit_solidity_skeleton`] is split across focused submodules:
 //! - [`header`]: SPDX + NatSpec metadata/proxy header and contract name
 //! - [`storage`]: storage declarations laid out at the recovered slots
+//! - [`storage_types`]: types of the storage variables, read from how the code accesses them
 //! - [`structs`]: structs synthesized for ABI tuples
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
@@ -21,6 +22,7 @@ mod functions;
 mod header;
 mod returns;
 mod storage;
+mod storage_types;
 mod structs;
 mod types;
 
@@ -29,6 +31,7 @@ use abicoder::AbiCoder;
 pub use returns::return_types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use storage_types::{StorageTypes, storage_types};
 use structs::StructRegistry;
 use types::{AbiType, TypeBase, canonical_list};
 
@@ -40,30 +43,34 @@ use types::{AbiType, TypeBase, canonical_list};
 /// Candidate signatures may come from untrusted external 4-byte/event databases, so they are
 /// parsed and re-rendered as canonical Solidity declarations instead of being interpolated raw.
 ///
-/// Functions are declared without return types, which the analysis does not hold. Use
-/// [`emit_solidity_skeleton_with_code`] if the bytecode is at hand.
+/// Functions are declared without return types, and storage variables as whole words: the analysis
+/// does not hold these types. Use [`emit_solidity_skeleton_with_code`] if the bytecode is at hand.
 pub fn emit_solidity_skeleton(
     analysis: &ContractAnalysis,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    emit(analysis, &BTreeMap::new(), fn_names, ev_names)
+    let (returns, storage) = (BTreeMap::new(), StorageTypes::default());
+    emit(analysis, &returns, &storage, fn_names, ev_names)
 }
 
-/// Like [`emit_solidity_skeleton`], with the return types that the bytecode shows. `code` is the
-/// runtime that `analysis` describes.
+/// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
+/// shows. `code` is the runtime that `analysis` describes.
 pub fn emit_solidity_skeleton_with_code(
     code: &[u8],
     analysis: &ContractAnalysis,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    emit(analysis, &return_types(code, analysis), fn_names, ev_names)
+    let returns = return_types(code, analysis);
+    let storage = storage_types(code, analysis);
+    emit(analysis, &returns, &storage, fn_names, ev_names)
 }
 
 fn emit(
     analysis: &ContractAnalysis,
     returns: &BTreeMap<String, Vec<String>>,
+    storage: &StorageTypes,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
@@ -127,7 +134,7 @@ fn emit(
     let _ = writeln!(out);
     header::write_header(&mut out, analysis);
     let _ = writeln!(out, "contract {contract_name} {{");
-    storage::write_storage(&mut out, analysis, &taken);
+    storage::write_storage(&mut out, analysis, storage, &taken);
     structs.write(&mut out);
     out.push_str(&body);
     let _ = writeln!(out, "}}");

@@ -796,6 +796,19 @@ impl Compiler {
     }
 }
 
+/// Whether solc built `code`, which `analysis` describes. Without metadata, its free memory pointer
+/// gives it away.
+pub(super) fn is_solc(code: &[u8], analysis: &ContractAnalysis) -> bool {
+    let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = Program {
+        code,
+        insns: &insns,
+        cfg: &cfg,
+    };
+    Compiler::detect(analysis, &program).is_some()
+}
+
 /// The return types that all observations of one function agree on. `?` stands for a word whose type
 /// the code does not show.
 fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>> {

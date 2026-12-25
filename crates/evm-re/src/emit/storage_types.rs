@@ -1,0 +1,1844 @@
+//! Types of storage variables, read from how the code accesses them.
+//!
+//! A slot number says nothing about what is in the slot, but each access does. solc reads and writes
+//! a variable that is narrower than a word with a mask, which tells its place and size exactly, and
+//! hashes the key of a mapping after cleaning it to its type.
+//!
+//! The code is run once from PC 0 with unknown calldata, following both sides of every branch that
+//! is not decided. Each word is described byte by byte: a byte is either a known literal or byte `n`
+//! of some source, such as a storage slot. Shifts and masks by whole bytes, whatever instructions
+//! spell them, only move and clear bytes, so what remains of a slot when it is used is one variable,
+//! and what does not come from the slot itself when it is written is another.
+//!
+//! Some types have the same accesses. Those get the most common name of their group: `uint256` for
+//! `int256` and `bytes32`, `address` for `uint160` and contracts, `string` for `bytes`, and `uint8`
+//! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
+//! other.
+
+use super::returns::is_solc;
+use crate::ContractAnalysis;
+use crate::cfg::ControlFlowGraph;
+use crate::disasm::{Instruction, disassemble};
+use crate::selector::word::Word;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use tiny_keccak::{Hasher, Keccak};
+
+/// Instructions evaluated per contract. Entering a block costs extra for its state.
+const MAX_WORK: usize = 200_000;
+/// Memory words tracked per path.
+const MAX_CELLS: usize = 128;
+/// Operations nested in one another that are kept apart. Deeper ones are just some word.
+const MAX_OPERATION_DEPTH: u8 = 10;
+/// Words looked at to find out whether a stored value has a part of the old one in it.
+const MAX_PARTS: usize = 64;
+/// Return addresses, counted from the top of the stack, that keep the states of a block apart.
+const MAX_CONTEXT: usize = 5;
+/// Different states of a block in one context that are kept apart before the others are merged.
+const MAX_VARIANTS: usize = 2;
+/// Literals that one word is known to be one of: numbers, and return addresses.
+const MAX_CHOICES: usize = 8;
+const MAX_TARGETS: usize = 64;
+/// Depth of nested mappings, arrays, and structs, words of one struct, and variables in it.
+const MAX_TYPE_DEPTH: usize = 6;
+const MAX_STRUCT_WORDS: u64 = 64;
+
+/// The type of a variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StorageType {
+    /// A value type of at most 32 bytes, with its size.
+    Value(String, u8),
+    /// `string` or `bytes`.
+    Text,
+    Mapping(String, Box<StorageType>),
+    Array(Box<StorageType>),
+    Struct(Vec<Field>),
+}
+
+/// A variable inside of a struct or, with word 0, of a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Field {
+    pub(super) word: u64,
+    /// The place of the lowest byte in the word.
+    pub(super) byte: u8,
+    pub(super) ty: StorageType,
+}
+
+impl StorageType {
+    fn word() -> Self {
+        Self::Value("uint256".to_string(), 32)
+    }
+}
+
+/// What the code shows about the variables in the slots below `2**64`. The analysis knows which of
+/// them are mappings, so a slot can be in both lists.
+#[derive(Debug, Default)]
+pub(super) struct StorageTypes {
+    /// The variables in each slot if it is not a mapping, by place.
+    pub(super) values: BTreeMap<u64, Vec<Field>>,
+    pub(super) mappings: BTreeMap<u64, StorageType>,
+}
+
+/// Where a word is stored: a number of words behind a base, see [`Base`].
+type Location = (usize, u64);
+
+/// Start of an area of storage. Every element of a mapping or array has the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Base {
+    Slot(u64),
+    /// `keccak256(key . slot)` for the slot at this location.
+    Mapping(Location),
+    /// `keccak256(slot)`, where solc keeps the elements of a dynamic array.
+    Data(Location),
+    /// One of several slots, all of which this code accesses. The number of a [`Source::OneOf`].
+    OneOf(u32),
+}
+
+/// Index into [`Terms::words`]: equal words have equal numbers.
+type Term = u32;
+
+/// Where the bytes of a word come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// Nothing is known, not even whether the word was cleaned.
+    Unknown,
+    /// A word that may use all bits, and was not cleaned.
+    Full,
+    /// An address that the EVM provides.
+    Address,
+    /// Zero or one.
+    Bool,
+    /// A number that was sign-extended from this many bytes.
+    Signed(u8),
+    Load(Location),
+    /// The word of the calldata at this offset.
+    Input(Term),
+    /// The start of a hashed area.
+    Hash(usize),
+    /// One of several literals, see [`Terms::choices`].
+    OneOf(u32),
+    Operation(u8, Term, Term),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Byte {
+    Literal(u8),
+    /// A byte of a source, counted from the lowest one.
+    Of(u32, u8),
+}
+
+const ZERO: Byte = Byte::Literal(0);
+
+/// Bytes of a word from the lowest to the highest.
+type Bytes = [Byte; 32];
+
+/// Bytes next to each other that are also next to each other in one source.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    at: u8,
+    len: u8,
+    source: u32,
+    from: u8,
+}
+
+fn runs(bytes: &Bytes) -> Vec<Run> {
+    let mut found: Vec<Run> = Vec::new();
+    for (at, byte) in (0u8..).zip(bytes) {
+        let &Byte::Of(source, from) = byte else {
+            continue;
+        };
+        match found.last_mut() {
+            Some(run)
+                if run.at + run.len == at && run.source == source && run.from + run.len == from =>
+            {
+                run.len += 1;
+            }
+            _ => found.push(Run {
+                at,
+                len: 1,
+                source,
+                from,
+            }),
+        }
+    }
+    found
+}
+
+/// How a value is used, as far as that tells a `bool` from a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Use {
+    Truth,
+    Number,
+    /// Moved to a fixed place in memory, from where it may be read again to be cleaned.
+    Spill,
+}
+
+/// What the accesses to one variable show besides its place.
+#[derive(Debug, Clone, Copy, Default)]
+struct Traits {
+    truth: bool,
+    number: bool,
+    signed: bool,
+    /// Moved to or from the high end of a word, where `bytesN` are kept.
+    left: bool,
+}
+
+impl Traits {
+    fn merge(&mut self, other: Self) {
+        self.truth |= other.truth;
+        self.number |= other.number;
+        self.signed |= other.signed;
+        self.left |= other.left;
+    }
+
+    fn value(self, size: u8) -> StorageType {
+        let bits = 8 * u32::from(size);
+        let name = match size {
+            32 => "uint256".to_string(),
+            20 => "address".to_string(),
+            _ if self.signed => format!("int{bits}"),
+            _ if self.left => format!("bytes{size}"),
+            1 if self.truth && !self.number => "bool".to_string(),
+            _ => format!("uint{bits}"),
+        };
+        StorageType::Value(name, size)
+    }
+}
+
+/// Places in a word, as the lowest byte and the number of bytes.
+type Places = BTreeMap<(u8, u8), Traits>;
+
+#[derive(Debug, Default)]
+struct Evidence {
+    read: Places,
+    /// Written while the rest of the slot was kept, or together with other variables.
+    written: Places,
+    /// Written, but it may be several variables or only a part of one.
+    vague: Places,
+    /// Elements of an array of which several share a slot, at byte 0.
+    packed: Places,
+    read_whole: bool,
+    written_whole: bool,
+    /// A narrower value was written without keeping the rest: either a number that was widened, or
+    /// the first of several variables that are written together.
+    widened: bool,
+    /// The lowest bit was tested, which tells long texts from short ones.
+    low_bit: bool,
+    /// The length of a short text was taken from the lowest byte.
+    short_length: bool,
+}
+
+impl Evidence {
+    fn merge(&mut self, other: &Self) {
+        for (places, others) in [
+            (&mut self.read, &other.read),
+            (&mut self.written, &other.written),
+            (&mut self.vague, &other.vague),
+            (&mut self.packed, &other.packed),
+        ] {
+            for (place, traits) in others {
+                places.entry(*place).or_default().merge(*traits);
+            }
+        }
+        self.read_whole |= other.read_whole;
+        self.written_whole |= other.written_whole;
+        self.widened |= other.widened;
+        self.low_bit |= other.low_bit;
+        self.short_length |= other.short_length;
+    }
+
+    /// Whether other variables fill this place, so that it is only copied together.
+    fn is_tiled(&self, (start, size): (u8, u8)) -> bool {
+        let mut at = start;
+        while at < start + size {
+            let next = (self.read.keys().chain(self.written.keys()))
+                .filter(|&&(from, len)| from == at && len < size && at + len <= start + size)
+                .map(|&(_, len)| len)
+                .max();
+            let Some(len) = next else {
+                return false;
+            };
+            at += len;
+        }
+        true
+    }
+
+    /// Whether the length of a text was taken from this word. Texts are written as whole words.
+    fn is_text(&self) -> bool {
+        self.low_bit && self.short_length && self.written.is_empty()
+    }
+
+    /// The variables in this word, by place.
+    fn variables(&self) -> Vec<Field> {
+        let value = |((byte, size), traits): (&(u8, u8), &Traits)| Field {
+            word: 0,
+            byte: *byte,
+            ty: traits.value(*size),
+        };
+        let whole = vec![Field {
+            word: 0,
+            byte: 0,
+            ty: StorageType::word(),
+        }];
+        if self.is_text() {
+            return vec![Field {
+                word: 0,
+                byte: 0,
+                ty: StorageType::Text,
+            }];
+        }
+        // Reading a word without a mask means less than keeping parts of it: assembly does that.
+        let is_widened = self.widened && self.read.keys().all(|(at, _)| *at == 0);
+        if self.written_whole || ((self.read_whole || is_widened) && self.written.is_empty()) {
+            return whole;
+        }
+        if let ([element], true) = (
+            self.packed.iter().collect::<Vec<_>>().as_slice(),
+            self.read.is_empty() && self.written.is_empty(),
+        ) {
+            return vec![value(*element)];
+        }
+        let mut chosen = Places::new();
+        let overlaps = |chosen: &Places, (at, size): (u8, u8)| {
+            (chosen.keys()).any(|&(other, len)| at < other + len && other < at + size)
+        };
+        for (is_vague, places) in [
+            (false, &self.written),
+            (false, &self.read),
+            (true, &self.vague),
+        ] {
+            let mut places: Vec<_> = places.iter().collect();
+            places.sort_by_key(|((at, size), _)| (std::cmp::Reverse(*size), *at));
+            for (&place, traits) in places {
+                if !self.written.contains_key(&place) && self.is_tiled(place) {
+                    continue;
+                }
+                if !overlaps(&chosen, place) {
+                    chosen.insert(place, *traits);
+                } else if let Some(known) = chosen.get_mut(&place) {
+                    known.merge(*traits);
+                } else if !is_vague
+                    && !(chosen.keys()).any(|&(at, len)| {
+                        at <= place.0 && place.0 + place.1 <= at + len
+                            || place.0 <= at && at + len <= place.0 + place.1
+                    })
+                {
+                    return whole;
+                }
+            }
+        }
+        if chosen.is_empty() {
+            return whole;
+        }
+        chosen.iter().map(value).collect()
+    }
+}
+
+/// Evidence for the type of a mapping's keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Text,
+    /// Not cleaned.
+    Full,
+    Value(u8, bool, bool),
+    Bool,
+}
+
+/// A source and what was found out about it when it was first seen.
+#[derive(Debug, Clone, Copy)]
+struct Origin {
+    source: Source,
+    /// Operations nested in one another.
+    depth: u8,
+    /// This is an address that was hashed, or something behind one.
+    is_hashed: bool,
+    /// This could be any address.
+    is_vague: bool,
+}
+
+/// What a slot that is not a mapping is used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Text,
+    Array,
+    Values,
+}
+
+struct Terms {
+    words: Vec<Bytes>,
+    /// The values of `words` that are literals, and the sources of those that are exact copies.
+    literals: Vec<Option<Word>>,
+    copies: Vec<Option<Source>>,
+    numbers: HashMap<Bytes, Term>,
+    sources: Vec<Origin>,
+    source_numbers: HashMap<Source, u32>,
+    bases: Vec<Base>,
+    base_numbers: HashMap<Base, usize>,
+    /// The words behind each base that are the slot of a mapping or array.
+    parents: BTreeMap<usize, BTreeSet<u64>>,
+    /// Hashes that the optimizer computed: where the data of an array in a known slot starts.
+    data: BTreeMap<Word, u64>,
+    results: HashMap<(u8, Term, Term), Term>,
+    choices: Vec<BTreeSet<u64>>,
+    choice_numbers: HashMap<BTreeSet<u64>, u32>,
+    /// Where jumps can go.
+    targets: BTreeSet<u64>,
+    evidence: BTreeMap<Location, Evidence>,
+    keys: BTreeMap<usize, Vec<Key>>,
+    /// Words from one element of an array to the next.
+    strides: BTreeMap<usize, u64>,
+    recorded: HashSet<(Term, Use)>,
+    /// Results of [`Self::locate`].
+    located: HashMap<Term, Option<Location>>,
+    /// Words and what they are after a cleanup that is not a mask.
+    cleaned: HashSet<(Term, Term)>,
+}
+
+impl Terms {
+    fn new(slots: impl Iterator<Item = u64>, targets: BTreeSet<u64>) -> Self {
+        let hash = |slot: u64| {
+            let mut word = [0; 32];
+            word[24..].copy_from_slice(&slot.to_be_bytes());
+            let mut hash = [0; 32];
+            let mut hasher = Keccak::v256();
+            hasher.update(&word);
+            hasher.finalize(&mut hash);
+            Word::from_be_bytes(hash)
+        };
+        Self {
+            words: Vec::new(),
+            literals: Vec::new(),
+            copies: Vec::new(),
+            numbers: HashMap::new(),
+            sources: Vec::new(),
+            source_numbers: HashMap::new(),
+            bases: Vec::new(),
+            base_numbers: HashMap::new(),
+            parents: BTreeMap::new(),
+            data: slots.map(|slot| (hash(slot), slot)).collect(),
+            results: HashMap::new(),
+            choices: Vec::new(),
+            choice_numbers: HashMap::new(),
+            targets,
+            evidence: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            strides: BTreeMap::new(),
+            recorded: HashSet::new(),
+            located: HashMap::new(),
+            cleaned: HashSet::new(),
+        }
+    }
+
+    fn term(&mut self, bytes: Bytes) -> Term {
+        let next = self.words.len() as Term;
+        let Entry::Vacant(new) = self.numbers.entry(bytes) else {
+            return self.numbers[&bytes];
+        };
+        new.insert(next);
+        let mut literal = [0; 32];
+        let is_literal = (bytes.iter().zip(literal.iter_mut().rev())).all(|(byte, out)| {
+            let Byte::Literal(value) = byte else {
+                return false;
+            };
+            *out = *value;
+            true
+        });
+        let copied = match bytes[0] {
+            Byte::Of(source, 0)
+                if (0u8..)
+                    .zip(&bytes)
+                    .all(|(i, byte)| *byte == Byte::Of(source, i)) =>
+            {
+                Some(self.sources[source as usize].source)
+            }
+            _ => None,
+        };
+        self.words.push(bytes);
+        self.literals
+            .push(is_literal.then(|| Word::from_be_bytes(literal)));
+        self.copies.push(copied);
+        next
+    }
+
+    fn constant(&mut self, word: Word) -> Term {
+        let bytes = word.to_be_bytes();
+        self.term(std::array::from_fn(|i| Byte::Literal(bytes[31 - i])))
+    }
+
+    fn word(&self, term: Term) -> Option<Word> {
+        self.literals[term as usize]
+    }
+
+    fn small(&self, term: Term) -> Option<usize> {
+        self.word(term)?.as_usize().filter(|&n| n < 1 << 31)
+    }
+
+    /// The word that `source` gives, of which only the lowest `len` bytes can be other than zero.
+    fn source(&mut self, source: Source, len: u8) -> Term {
+        let depth = match source {
+            Source::Operation(_, a, b) => 1 + self.depth(a).max(self.depth(b)),
+            Source::Input(at) => 1 + self.depth(at),
+            _ => 0,
+        };
+        if depth > MAX_OPERATION_DEPTH {
+            return self.source(Source::Full, 32);
+        }
+        let next = self.sources.len() as u32;
+        let number = *self.source_numbers.entry(source).or_insert(next);
+        if number == next {
+            let (is_hashed, is_vague) = match source {
+                Source::Hash(_) => (true, false),
+                Source::Unknown => (false, true),
+                Source::Operation(0x01, a, b) => (
+                    self.is_hashed(a) || self.is_hashed(b),
+                    self.is_vague(a) || self.is_vague(b),
+                ),
+                _ => (false, false),
+            };
+            self.sources.push(Origin {
+                source,
+                depth,
+                is_hashed,
+                is_vague,
+            });
+        }
+        self.term(std::array::from_fn(|i| {
+            if i < usize::from(len) {
+                Byte::Of(number, i as u8)
+            } else {
+                ZERO
+            }
+        }))
+    }
+
+    fn unknown(&mut self) -> Term {
+        self.source(Source::Unknown, 32)
+    }
+
+    fn depth(&self, term: Term) -> u8 {
+        let depth = |byte: &Byte| match byte {
+            Byte::Literal(_) => 0,
+            Byte::Of(source, _) => self.sources[*source as usize].depth,
+        };
+        self.words[term as usize]
+            .iter()
+            .map(depth)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The source that this word is an exact copy of.
+    fn whole(&self, term: Term) -> Option<Source> {
+        self.copies[term as usize]
+    }
+
+    fn base(&mut self, base: Base) -> usize {
+        let next = self.bases.len();
+        let number = *self.base_numbers.entry(base).or_insert(next);
+        if number == next {
+            self.bases.push(base);
+            if let Base::Mapping((outer, at)) | Base::Data((outer, at)) = base {
+                self.parents.entry(outer).or_default().insert(at);
+            }
+        }
+        number
+    }
+
+    /// The word that `slot` addresses, without the index of an element.
+    fn locate(&mut self, slot: Term) -> Option<Location> {
+        if let Some(&known) = self.located.get(&slot) {
+            return known;
+        }
+        let found = self.locate_uncached(slot);
+        self.located.insert(slot, found);
+        found
+    }
+
+    fn locate_uncached(&mut self, slot: Term) -> Option<Location> {
+        if let Some(word) = self.word(slot) {
+            if let Some(slot) = word.as_u128().and_then(|n| u64::try_from(n).ok()) {
+                return Some((self.base(Base::Slot(slot)), 0));
+            }
+            let (start, &array) = self.data.range(..=word).next_back()?;
+            let at = Word::apply(0x03, word, *start)?.as_usize()?;
+            let slot = self.base(Base::Slot(array));
+            return (at < 1 << 20).then(|| (self.base(Base::Data((slot, 0))), at as u64));
+        }
+        let Source::Operation(0x01, a, b) = self.whole(slot)? else {
+            return match self.whole(slot)? {
+                Source::Hash(base) => Some((base, 0)),
+                Source::OneOf(choice) => Some((self.base(Base::OneOf(choice)), 0)),
+                _ => None,
+            };
+        };
+        for (address, index) in [(a, b), (b, a)] {
+            // A number is only an address if the other one is not. If that is not known, the number
+            // can also be the place of a member in a struct.
+            if self.word(address).is_some() && (self.is_hashed(index) || self.is_vague(index)) {
+                continue;
+            }
+            let Some((base, at)) = self.locate(address) else {
+                continue;
+            };
+            if let Some(offset) = self.word(index) {
+                let offset = offset.as_usize().filter(|&n| n < 1 << 20)?;
+                return Some((base, at + offset as u64));
+            }
+            let stride = match self.whole(index) {
+                Some(Source::Operation(0x02, x, y)) => self.small(x).or(self.small(y)),
+                Some(Source::Operation(0x1b, by, _)) => {
+                    self.small(by).filter(|&by| by < 8).map(|by| 1 << by)
+                }
+                _ => None,
+            };
+            if let Some(stride) = stride.filter(|&stride| stride > 0) {
+                self.strides.insert(base, stride as u64);
+            }
+            return Some((base, at));
+        }
+        None
+    }
+
+    /// Where this comes from if it is an exact copy.
+    fn origin(&self, term: Term) -> Option<&Origin> {
+        self.copies[term as usize]?;
+        match self.words[term as usize][0] {
+            Byte::Of(source, _) => self.sources.get(source as usize),
+            Byte::Literal(_) => None,
+        }
+    }
+
+    fn is_vague(&self, term: Term) -> bool {
+        self.origin(term).is_some_and(|origin| origin.is_vague)
+    }
+
+    fn is_hashed(&self, term: Term) -> bool {
+        match self.word(term) {
+            Some(word) => word.as_u128().is_none(),
+            None => self.origin(term).is_some_and(|origin| origin.is_hashed),
+        }
+    }
+
+    fn evidence(&mut self, location: Location) -> &mut Evidence {
+        self.evidence.entry(location).or_default()
+    }
+
+    /// The slot in memory at which an element of a mapping with this key starts.
+    fn mapping(&mut self, key: Key, slot: Term) -> Option<Term> {
+        let parent = self.locate(slot)?;
+        let base = self.base(Base::Mapping(parent));
+        let keys = self.keys.entry(base).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        Some(self.source(Source::Hash(base), 32))
+    }
+
+    fn mapping_with_value_key(&mut self, key: Term, slot: Term) -> Option<Term> {
+        let parent = self.locate(slot)?;
+        let base = self.base(Base::Mapping(parent));
+        if let Some(key) = self.key(key) {
+            return self.mapping(key, slot);
+        }
+        self.keys.entry(base).or_default();
+        Some(self.source(Source::Hash(base), 32))
+    }
+
+    /// What a key shows about its type. `None` for literals and words of unknown origin.
+    fn key(&self, key: Term) -> Option<Key> {
+        let runs = runs(&self.words[key as usize]);
+        let first = runs.first()?;
+        let len = runs.last()?.at + runs.last()?.len - first.at;
+        let source = |run: &Run| self.sources[run.source as usize].source;
+        match (first.at, len, source(first)) {
+            (0, 32, Source::Unknown | Source::OneOf(_)) => None,
+            (0, 32, Source::Signed(size)) => Some(Key::Value(size, true, false)),
+            (0, 32, _) => Some(Key::Full),
+            (0, 1, Source::Bool) => Some(Key::Bool),
+            // The word of a bitmap: `i / 256`, not a `uint248`. Longer shifts mostly take a field out of
+            // packed data, such as the address in the highest bytes.
+            (0, 31, _) if first.from == 1 => Some(Key::Full),
+            (0, ..) => Some(Key::Value(len, false, false)),
+            // `bytesN`, unless it is an address that is compared at this end of the word.
+            (at, ..) if at + len == 32 => Some(Key::Value(len, false, true)),
+            _ => None,
+        }
+    }
+
+    /// Record that `term` is used for something other than moving it.
+    fn record_use(&mut self, term: Term, usage: Use) {
+        if !self.recorded.insert((term, usage)) {
+            return;
+        }
+        let runs = runs(&self.words[term as usize]);
+        for run in &runs {
+            let traits = Traits {
+                truth: usage == Use::Truth && runs.len() == 1,
+                number: usage == Use::Number,
+                signed: false,
+                left: run.at > run.from && run.at + run.len == 32,
+            };
+            match self.sources[run.source as usize].source {
+                Source::Load(location) if run.len == 32 => {
+                    if usage != Use::Spill {
+                        self.evidence(location).read_whole = true;
+                    }
+                }
+                Source::Load(location) => {
+                    let place = (run.from, run.len);
+                    let read = &mut self.evidence(location).read;
+                    read.entry(place).or_default().merge(traits);
+                }
+                Source::Operation(op, a, b) if run.from == 0 && run.len < 32 => {
+                    if let Some(location) = self.indexed_load(op, a, b) {
+                        let packed = &mut self.evidence(location).packed;
+                        packed.entry((0, run.len)).or_default().merge(traits);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The word of which this operation moves an element at an unknown place to the low end.
+    fn indexed_load(&self, op: u8, a: Term, b: Term) -> Option<Location> {
+        let (word, by) = match op {
+            0x1c => (b, a),
+            0x04 => (a, b),
+            _ => return None,
+        };
+        let is_power = matches!(self.whole(by), Some(Source::Operation(0x0a | 0x1b, ..)));
+        match self.whole(word)? {
+            Source::Load(at) if self.word(by).is_none() && (op == 0x1c || is_power) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Whether `term` was put together from the word at `location` in a way that is not understood.
+    /// Assumed of a term with too many parts to tell.
+    fn keeps_part_of(&self, term: Term, location: Location) -> bool {
+        let (mut work, mut seen) = (vec![term], HashSet::from([term]));
+        while let Some(term) = work.pop() {
+            if seen.len() > MAX_PARTS {
+                return true;
+            }
+            for run in runs(&self.words[term as usize]) {
+                match self.sources[run.source as usize].source {
+                    Source::Load(at) if at == location => return true,
+                    Source::Operation(0x16..=0x19, a, b) => {
+                        work.extend([a, b].into_iter().filter(|&term| seen.insert(term)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// The size of an element that is written to an unknown place in a word, whose rest is kept:
+    /// `(word & ~(mask * 2**at)) | (element * 2**at)`.
+    fn packed_store(&self, value: Term, location: Location) -> Option<(u8, Traits)> {
+        let Some(Source::Operation(0x17, x, y)) = self.whole(value) else {
+            return None;
+        };
+        // Setting a bit does not clear it before.
+        let is_cleared = |kept| matches!(self.whole(kept), Some(Source::Operation(0x16, ..)));
+        [(x, y), (y, x)].into_iter().find_map(|(kept, moved)| {
+            let element = self.moved_element(moved)?;
+            (is_cleared(kept) && self.keeps_part_of(kept, location)).then_some(element)
+        })
+    }
+
+    /// The size of the element in `element * 2**at` or `(word * 2**at) & (mask * 2**at)`.
+    fn moved_element(&self, moved: Term) -> Option<(u8, Traits)> {
+        let only_run = |bytes: &Bytes| match runs(bytes).as_slice() {
+            [run] if run.at == 0 && run.len < 32 => Some((run.len, self.written_traits(run))),
+            _ => None,
+        };
+        match self.whole(moved)? {
+            Source::Operation(0x02, a, b) => {
+                let found = [a, b].map(|term| only_run(&self.words[term as usize]));
+                found[0].or(found[1])
+            }
+            Source::Operation(0x1b, _, element) => only_run(&self.words[element as usize]),
+            Source::Operation(0x16, a, b) => {
+                [(a, b), (b, a)].into_iter().find_map(|(mask, word)| {
+                    let Source::Operation(0x1b, by, mask) = self.whole(mask)? else {
+                        return None;
+                    };
+                    let Source::Operation(0x1b, same, word) = self.whole(word)? else {
+                        return None;
+                    };
+                    let mask = self.word(mask).filter(|_| by == same)?.to_be_bytes();
+                    let zeros = mask.iter().take_while(|&&byte| byte == 0).count();
+                    let mut bytes = self.words[word as usize];
+                    bytes[32 - zeros..].fill(ZERO);
+                    let is_mask = mask[zeros..].iter().all(|&byte| byte == 0xff);
+                    only_run(&bytes).filter(|_| is_mask)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// What a value shows about the type of the variable that it is written to.
+    fn written_traits(&self, run: &Run) -> Traits {
+        let source = self.sources[run.source as usize].source;
+        let is_load = matches!(source, Source::Load(_));
+        Traits {
+            truth: source == Source::Bool,
+            number: source != Source::Bool,
+            signed: source == Source::Signed(run.len),
+            left: !is_load && run.from > 0 && run.from + run.len == 32,
+        }
+    }
+
+    fn record_store(&mut self, slot: Term, value: Term) {
+        let Some(location) = self.locate(slot) else {
+            return;
+        };
+        self.evidence(location);
+        let bytes = self.words[value as usize];
+        let is_kept = |at: usize| {
+            matches!(bytes[at], Byte::Of(source, from) if usize::from(from) == at
+                && self.sources[source as usize].source == Source::Load(location))
+        };
+        let kept: [bool; 32] = std::array::from_fn(is_kept);
+        let mut new = bytes;
+        for (byte, kept) in new.iter_mut().zip(kept) {
+            if kept {
+                *byte = ZERO;
+            }
+        }
+        let new_runs = runs(&new);
+        if !kept.contains(&true) && new_runs.len() < 2 {
+            // The whole word. Zero clears a struct at once, and other literals can also be all
+            // members of one.
+            let source = new_runs
+                .first()
+                .filter(|run| run.len == 32)
+                .map(|run| self.sources[run.source as usize].source);
+            let is_known = !matches!(source, None | Some(Source::Unknown | Source::Load(_)));
+            if let Some((size, traits)) = self.packed_store(value, location) {
+                let packed = &mut self.evidence(location).packed;
+                packed.entry((0, size)).or_default().merge(traits);
+            } else if is_known && !self.keeps_part_of(value, location) {
+                self.evidence(location).written_whole = true;
+            }
+            if let [run] = new_runs.as_slice()
+                && run.at == 0
+                && run.len < 32
+            {
+                self.evidence(location).widened = true;
+            }
+            self.record_use(value, Use::Spill);
+            return;
+        }
+        let new_term = self.term(new);
+        self.record_use(new_term, Use::Number);
+
+        // Every stretch of new bytes: the runs in it are variables, unless literals are next to them.
+        let mut at = 0;
+        while at < 32 {
+            let end = (at..32).find(|&i| kept[i]).unwrap_or(32);
+            if end > at {
+                self.record_stretch(location, &new, at as u8, end as u8);
+            }
+            at = end + 1;
+        }
+    }
+
+    fn record_stretch(&mut self, location: Location, bytes: &Bytes, start: u8, end: u8) {
+        let inside: Vec<Run> = (runs(bytes).into_iter())
+            .filter(|run| start <= run.at && run.at < end)
+            .collect();
+        let literals = &bytes[usize::from(start)..usize::from(end)];
+        if inside.is_empty() {
+            let is_one = literals[0] == Byte::Literal(1);
+            let traits = Traits {
+                truth: is_one,
+                number: !is_one && literals[0] != ZERO,
+                ..Traits::default()
+            };
+            let vague = &mut self.evidence(location).vague;
+            vague.entry((start, end - start)).or_default().merge(traits);
+            return;
+        }
+        for (i, run) in inside.iter().enumerate() {
+            let traits = self.written_traits(run);
+            let next = inside.get(i + 1).map_or(end, |next| next.at);
+            let evidence = self.evidence(location);
+            let places = if run.at + run.len == next {
+                &mut evidence.written
+            } else {
+                // Zeros above it are its own high bytes, or another variable that is cleared.
+                let wide = (evidence.vague.entry((run.at, next - run.at))).or_default();
+                wide.merge(traits);
+                &mut evidence.vague
+            };
+            places.entry((run.at, run.len)).or_default().merge(traits);
+        }
+    }
+
+    /// `op(a, b)` with `a` on top of the stack.
+    fn binary(&mut self, op: u8, a: Term, b: Term) -> Term {
+        if let Some(&known) = self.results.get(&(op, a, b)) {
+            return known;
+        }
+        let result = self.evaluate(op, a, b);
+        self.results.insert((op, a, b), result);
+        result
+    }
+
+    fn evaluate(&mut self, op: u8, a: Term, b: Term) -> Term {
+        let (x, y) = (self.word(a), self.word(b));
+        if let (Some(x), Some(y)) = (x, y)
+            && let Some(word) = Word::apply(op, x, y)
+        {
+            return self.constant(word);
+        }
+        // The operand that is not a literal, if one is.
+        let (literal, other) = match (x, y) {
+            (Some(x), None) => (Some(x), b),
+            (None, Some(y)) => (Some(y), a),
+            _ => (None, a),
+        };
+        let bytes = self.words[other as usize];
+        let shift_left =
+            |by: usize| std::array::from_fn(|i| if i < by { ZERO } else { bytes[i - by] });
+        let shift_right = |by: usize| std::array::from_fn(|i| *bytes.get(i + by).unwrap_or(&ZERO));
+        // The number of bytes in a shift by whole bytes, spelled as a factor or in bits.
+        let factor = literal.and_then(byte_shift);
+        let whole_bytes = (x.and_then(|x| x.as_usize()))
+            .filter(|bits| bits % 8 == 0)
+            .map(|bits| (bits / 8).min(32));
+        let moved = match op {
+            0x01 | 0x17 | 0x18 if literal == Some(Word::ZERO) => return other,
+            0x03 | 0x1b | 0x1c if op != 0x03 && x == Some(Word::ZERO) => return b,
+            0x03 if y == Some(Word::ZERO) => return a,
+            0x02 | 0x04 if literal == Some(Word::ONE) && (op == 0x02 || y.is_some()) => {
+                return other;
+            }
+            0x02 => factor.map(shift_left),
+            0x04 if y.is_some() => factor.map(shift_right),
+            0x1b if y.is_none() => whole_bytes.map(shift_left),
+            0x1c if y.is_none() => whole_bytes.map(shift_right),
+            0x16 | 0x17 => self.combine(op, a, b),
+            _ => None,
+        };
+        if let Some(bytes) = moved {
+            return self.term(bytes);
+        }
+        if matches!(op, 0x10..=0x14) {
+            let is_test = op == 0x14 && literal == Some(Word::ZERO);
+            let usage = if is_test { Use::Truth } else { Use::Number };
+            for operand in [a, b] {
+                self.record_use(operand, usage);
+            }
+            return self.source(Source::Bool, 1);
+        }
+        if op == 0x0b {
+            return self.sign_extend(x, b);
+        }
+        self.recognize_text(op, a, b);
+        // These can still be steps in moving a part of a word.
+        let is_partial = match op {
+            0x16..=0x18 | 0x1b | 0x1c => true,
+            0x02 | 0x04 => literal.is_none() || self.halves(op, a, b),
+            _ => false,
+        };
+        if !is_partial {
+            for operand in [a, b] {
+                self.record_use(operand, Use::Number);
+            }
+        }
+        self.source(Source::Operation(op, a, b), 32)
+    }
+
+    /// `AND` or `OR` of bytes of which one is a literal that decides it. `None` if there are others.
+    fn combine(&self, op: u8, a: Term, b: Term) -> Option<Bytes> {
+        let neutral = Byte::Literal(if op == 0x16 { 0xff } else { 0 });
+        let absorbing = Byte::Literal(if op == 0x16 { 0 } else { 0xff });
+        let mut out = [ZERO; 32];
+        for (i, out) in out.iter_mut().enumerate() {
+            let (x, y) = (self.words[a as usize][i], self.words[b as usize][i]);
+            *out = match (x, y) {
+                _ if x == absorbing || y == absorbing => absorbing,
+                _ if x == neutral || x == y => y,
+                _ if y == neutral => x,
+                (Byte::Literal(x), Byte::Literal(y)) => {
+                    Byte::Literal(if op == 0x16 { x & y } else { x | y })
+                }
+                _ => return None,
+            };
+        }
+        Some(out)
+    }
+
+    /// `SIGNEXTEND(last, value)`, which also cuts a variable out of a slot.
+    fn sign_extend(&mut self, last: Option<Word>, value: Term) -> Term {
+        let Some(size) = last.and_then(|last| last.as_usize()).filter(|&n| n < 31) else {
+            return self.source(Source::Full, 32);
+        };
+        let size = size as u8 + 1;
+        let mut bytes = self.words[value as usize];
+        bytes[usize::from(size)..].fill(ZERO);
+        if let [run] = runs(&bytes).as_slice()
+            && run.at == 0
+        {
+            match self.sources[run.source as usize].source {
+                // A value that was cut out before is a number that is converted.
+                Source::Load(location)
+                    if run.from + run.len == 32 || self.words[value as usize] != bytes =>
+                {
+                    let read = &mut self.evidence(location).read;
+                    read.entry((run.from, run.len)).or_default().signed = true;
+                }
+                Source::Operation(op, a, b) if run.from == 0 => {
+                    if let Some(location) = self.indexed_load(op, a, b) {
+                        let packed = &mut self.evidence(location).packed;
+                        packed.entry((0, run.len)).or_default().signed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let result = self.source(Source::Signed(size), 32);
+        self.cleaned.insert((value, result));
+        result
+    }
+
+    /// What the EVM uses of an operand that is an address.
+    fn address(&mut self, operand: Term) -> Term {
+        let mut bytes = self.words[operand as usize];
+        bytes[20..].fill(ZERO);
+        self.term(bytes)
+    }
+
+    /// Whether `clean` is `raw` cut down to a type. Comparing the two is how solc checks an argument,
+    /// which then is used without a cleanup.
+    fn is_cleaned(&self, raw: Term, clean: Term) -> bool {
+        let is_known = !matches!(self.whole(raw), None | Some(Source::Unknown | Source::Full));
+        let is_masked = |(raw, clean): (&Byte, &Byte)| *clean == ZERO || raw == clean;
+        let mut bytes = (self.words[raw as usize].iter()).zip(&self.words[clean as usize]);
+        is_known
+            && raw != clean
+            && self.word(clean).is_none()
+            && (self.cleaned.contains(&(raw, clean)) || bytes.all(is_masked))
+    }
+
+    /// Whether this halves the word in a slot, as code that takes the length of a text does.
+    fn halves(&self, op: u8, a: Term, b: Term) -> bool {
+        let (word, by, two) = match op {
+            0x04 => (a, b, 2),
+            0x1c => (b, a, 1),
+            _ => return false,
+        };
+        self.word(by) == Some(Word::new(two)) && matches!(self.whole(word), Some(Source::Load(_)))
+    }
+
+    /// Look for the steps by which solc takes the length of a `string` or `bytes` out of its slot.
+    fn recognize_text(&mut self, op: u8, a: Term, b: Term) {
+        if op != 0x16 {
+            return;
+        }
+        for (value, mask) in [(a, b), (b, a)] {
+            match (self.whole(value), self.word(mask)) {
+                (Some(Source::Load(location)), Some(Word::ONE)) => {
+                    self.evidence(location).low_bit = true;
+                }
+                // Since 0.8: `(word >> 1) & 0x7f`.
+                (Some(Source::Operation(op, x, y)), Some(mask)) if mask == Word::new(0x7f) => {
+                    let word = if op == 0x04 { x } else { y };
+                    if self.halves(op, x, y)
+                        && let Some(Source::Load(location)) = self.whole(word)
+                    {
+                        self.evidence(location).short_length = true;
+                    }
+                }
+                // Before: `word & (0x100 * !(word & 1) - 1)`, which is all or the lowest byte.
+                (Some(Source::Load(location)), None) if self.is_length_mask(mask) => {
+                    self.evidence(location).short_length = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_length_mask(&self, mask: Term) -> bool {
+        let minus_one = Word::apply(0x03, Word::ZERO, Word::ONE);
+        let factor = match self.whole(mask) {
+            Some(Source::Operation(0x03, x, y)) if self.word(y) == Some(Word::ONE) => x,
+            Some(Source::Operation(0x01, x, y)) if self.word(x) == minus_one => y,
+            Some(Source::Operation(0x01, x, y)) if self.word(y) == minus_one => x,
+            _ => return false,
+        };
+        let bytes = &self.words[factor as usize];
+        let is_flag = |byte| matches!(byte, Byte::Of(source, 0) if self.sources[source as usize].source == Source::Bool);
+        is_flag(bytes[1]) && (0..32).all(|i| i == 1 || bytes[i] == ZERO)
+    }
+
+    /// The literals that `term` is one of, if that is known.
+    fn one_of(&self, term: Term) -> Option<BTreeSet<u64>> {
+        if let Some(Source::OneOf(choice)) = self.whole(term) {
+            return Some(self.choices[choice as usize].clone());
+        }
+        let literal = self.word(term)?.as_u128()?;
+        Some(BTreeSet::from([u64::try_from(literal).ok()?]))
+    }
+
+    /// What two paths leave in the same place.
+    fn join(&mut self, a: Term, b: Term) -> Term {
+        if a == b {
+            return a;
+        }
+        let (x, y) = (self.words[a as usize], self.words[b as usize]);
+        let is_kind = |bytes: &Bytes, kind: fn(Source) -> bool| matches!(bytes[0], Byte::Of(source, 0) if kind(self.sources[source as usize].source));
+        let is_bool = |bytes: &Bytes| {
+            is_kind(bytes, |source| source == Source::Bool) && bytes[1..] == [ZERO; 31]
+        };
+        let is_literal_bool = |term| self.word(term).is_some_and(|word| word <= Word::ONE);
+        if (is_bool(&x) && (is_bool(&y) || is_literal_bool(b)))
+            || (is_literal_bool(a) && is_bool(&y))
+        {
+            return self.source(Source::Bool, 1);
+        }
+        if let (Some(x), Some(y)) = (self.one_of(a), self.one_of(b)) {
+            let all: BTreeSet<u64> = x.union(&y).copied().collect();
+            let limit = if all.is_subset(&self.targets) {
+                MAX_TARGETS
+            } else {
+                MAX_CHOICES
+            };
+            if all.len() > limit {
+                return self.unknown();
+            }
+            let next = self.choices.len() as u32;
+            let choice = *self.choice_numbers.entry(all.clone()).or_insert(next);
+            if choice == next {
+                self.choices.push(all);
+            }
+            return self.source(Source::OneOf(choice), 32);
+        }
+        let is_zero = |term| self.word(term) == Some(Word::ZERO);
+        // Any other literal could be a value of a wider type than what it is joined with.
+        if [a, b]
+            .iter()
+            .any(|&t| self.word(t).is_some() && !is_zero(t))
+        {
+            return self.unknown();
+        }
+        let unknown = self.unknown();
+        let unknown = self.words[unknown as usize];
+        self.term(std::array::from_fn(|i| match (x[i], y[i]) {
+            (ZERO, ZERO) => ZERO,
+            _ => unknown[i],
+        }))
+    }
+
+    /// The words of one element that starts at `base`. Elements that are not in an array of structs
+    /// have one word, unless something is known to be further behind.
+    fn stride(&self, base: usize) -> Option<u64> {
+        matches!(self.bases[base], Base::Data(_)).then(|| {
+            self.strides
+                .get(&base)
+                .map_or(1, |&words| words.min(MAX_STRUCT_WORDS))
+        })
+    }
+
+    /// Everything that was recorded about the word at `at` behind one of `bases`, which stand for the
+    /// same place. Accesses to an element of an array count for all of them, also where the index is
+    /// a literal.
+    fn evidence_at(&self, bases: &[usize], at: u64) -> Evidence {
+        let mut found = Evidence::default();
+        for &base in bases {
+            for (&(_, place), evidence) in self.evidence.range((base, 0)..(base + 1, 0)) {
+                if self.stride(base).map_or(place, |stride| place % stride) == at {
+                    found.merge(evidence);
+                }
+            }
+        }
+        found
+    }
+
+    /// The areas that `kind` gives for the word at `at` behind one of `bases`.
+    fn inner(&self, bases: &[usize], at: u64, kind: fn(Location) -> Base) -> Vec<usize> {
+        (bases.iter())
+            .filter_map(|&base| self.base_numbers.get(&kind((base, at))).copied())
+            .collect()
+    }
+
+    /// The variables in an element that starts at `bases`. Empty if nothing is known.
+    fn members(&self, bases: &[usize], depth: usize) -> Vec<Field> {
+        let mut words = BTreeSet::new();
+        for &base in bases {
+            let stride = self.stride(base);
+            let places = (self.evidence.range((base, 0)..(base + 1, 0))).map(|((_, at), _)| *at);
+            words.extend(places.map(|at| stride.map_or(at, |stride| at % stride)));
+            words.extend(self.parents.get(&base).into_iter().flatten());
+            if let Some(stride) = stride {
+                words.retain(|&at| at < stride);
+            }
+        }
+        if depth == 0 || words.last().is_some_and(|&last| last >= MAX_STRUCT_WORDS) {
+            return Vec::new();
+        }
+        let variables = |word| {
+            let fields = self.variables(bases, word, depth).into_iter();
+            fields.map(move |field| Field { word, ..field })
+        };
+        words.into_iter().flat_map(variables).collect()
+    }
+
+    /// The type of an element that starts at `bases`.
+    fn element(&self, bases: &[usize], depth: usize) -> StorageType {
+        let mut fields = self.members(bases, depth);
+        let stride = bases.iter().filter_map(|&base| self.stride(base)).max();
+        let last = stride.unwrap_or(1) - 1;
+        match fields.as_slice() {
+            [] if last == 0 => return StorageType::word(),
+            [
+                Field {
+                    word: 0,
+                    byte: 0,
+                    ty,
+                },
+            ] if last == 0 => return ty.clone(),
+            _ => {}
+        }
+        if fields.iter().all(|field| field.word < last) {
+            fields.push(Field {
+                word: last,
+                byte: 0,
+                ty: StorageType::word(),
+            });
+        }
+        StorageType::Struct(fields)
+    }
+
+    /// How the slot at the start of `base` is used. `None` if that does not say what it holds.
+    fn shape(&self, base: usize) -> Option<Shape> {
+        let evidence = self.evidence_at(&[base], 0);
+        if evidence.is_text() {
+            Some(Shape::Text)
+        } else if self.base_numbers.contains_key(&Base::Data((base, 0))) {
+            Some(Shape::Array)
+        } else {
+            let is_partial = !(evidence.read.is_empty() && evidence.written.is_empty());
+            is_partial.then_some(Shape::Values)
+        }
+    }
+
+    /// Those of `bases`, which may all stand for one slot, that use it in the same way.
+    ///
+    /// The slot itself comes first and counts most: a set of slots can have one too many, which was
+    /// left on the stack by another path.
+    fn agreeing(&self, bases: &[usize]) -> Vec<usize> {
+        let shapes: Vec<_> = bases.iter().map(|&base| self.shape(base)).collect();
+        let shape = shapes.iter().copied().flatten().next();
+        (bases.iter().zip(shapes))
+            .filter(|(_, found)| found.is_none() || *found == shape)
+            .map(|(&base, _)| base)
+            .collect()
+    }
+
+    /// The type of the mapping in the word at `at` behind `bases`, if there is one.
+    fn mapping_type(&self, bases: &[usize], at: u64, depth: usize) -> Option<StorageType> {
+        let elements = self.inner(bases, at, Base::Mapping);
+        if elements.is_empty() || depth == 0 {
+            return None;
+        }
+        let value = Box::new(self.element(&elements, depth - 1));
+        Some(StorageType::Mapping(self.key_type(&elements), value))
+    }
+
+    /// The variables in the word at `at` behind `bases`, by place. Empty if nothing is known.
+    fn variables(&self, bases: &[usize], at: u64, depth: usize) -> Vec<Field> {
+        self.mapping_type(bases, at, depth).map_or_else(
+            || self.values(bases, at, depth),
+            |ty| {
+                vec![Field {
+                    word: 0,
+                    byte: 0,
+                    ty,
+                }]
+            },
+        )
+    }
+
+    /// As [`Self::variables`], for a word that is not a mapping.
+    fn values(&self, bases: &[usize], at: u64, depth: usize) -> Vec<Field> {
+        if depth == 0 {
+            return Vec::new();
+        }
+        let one = |ty| {
+            vec![Field {
+                word: 0,
+                byte: 0,
+                ty,
+            }]
+        };
+        let is_known = |&base: &usize| {
+            let mut places = self.evidence.range((base, 0)..(base + 1, 0));
+            places.any(|((_, place), _)| self.stride(base).map_or(*place, |n| place % n) == at)
+        };
+        let found = if bases.iter().any(is_known) {
+            self.evidence_at(bases, at).variables()
+        } else {
+            Vec::new()
+        };
+        let is_text = matches!(found.as_slice(), [field] if field.ty == StorageType::Text);
+        let elements = self.inner(bases, at, Base::Data);
+        if !is_text && !self.members(&elements, depth - 1).is_empty() {
+            return one(StorageType::Array(Box::new(
+                self.element(&elements, depth - 1),
+            )));
+        }
+        found
+    }
+
+    /// The narrowest type that covers all keys: solc cleans each of them to the declared one.
+    fn key_type(&self, bases: &[usize]) -> String {
+        let keys: Vec<Key> = (bases.iter())
+            .flat_map(|base| self.keys[base].iter().copied())
+            .collect();
+        if keys.contains(&Key::Text) {
+            return "string".to_string();
+        }
+        let widest = keys.iter().max_by_key(|key| match key {
+            Key::Bool => 0,
+            Key::Value(size, ..) => *size,
+            Key::Full | Key::Text => 32,
+        });
+        let traits = |signed, left| Traits {
+            signed,
+            left,
+            ..Traits::default()
+        };
+        match widest {
+            Some(Key::Bool) => "bool".to_string(),
+            Some(&Key::Value(size, signed, left)) => match traits(signed, left).value(size) {
+                StorageType::Value(name, _) => name,
+                _ => "uint256".to_string(),
+            },
+            _ => "uint256".to_string(),
+        }
+    }
+}
+
+/// `2**(8 * n)` as `n`.
+fn byte_shift(word: Word) -> Option<usize> {
+    let bytes = word.to_be_bytes();
+    let at = bytes.iter().position(|&b| b != 0)?;
+    let is_power = bytes[at] == 1 && bytes[at + 1..].iter().all(|&b| b == 0);
+    is_power.then_some(31 - at)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Machine {
+    stack: Vec<Term>,
+    memory: BTreeMap<usize, Term>,
+    /// The words that this block stored last at addresses other than solc's scratch space, with
+    /// their addresses. A text that is hashed as the key of a mapping is followed by the slot.
+    appended: [Option<(Term, Term)>; 2],
+}
+
+impl Machine {
+    /// Forget `len` bytes of memory from `to`. An address that is not known is that of an
+    /// allocation, not of the words below `0x80` that solc reserves.
+    fn clobber(&mut self, to: Option<usize>, len: Option<usize>) {
+        match (to, len) {
+            (_, Some(0)) => {}
+            (Some(to), len) => {
+                let end = len.map_or(usize::MAX, |len| to.saturating_add(len));
+                self.memory.retain(|&at, _| at + 32 <= to || at >= end);
+            }
+            (None, _) => self.memory.retain(|&at, _| at < 0x80),
+        }
+    }
+
+    fn replace(&mut self, old: Term, new: Term) {
+        for term in self.stack.iter_mut().chain(self.memory.values_mut()) {
+            if *term == old {
+                *term = new;
+            }
+        }
+    }
+
+    /// Merge `other` into this state. Returns whether that changed anything.
+    fn join(&mut self, other: &Self, terms: &mut Terms) -> bool {
+        let len = self.stack.len().min(other.stack.len());
+        let mut is_changed = len < self.stack.len();
+        self.stack.drain(..self.stack.len() - len);
+        let others = &other.stack[other.stack.len() - len..];
+        let mut merge = |term: &mut Term, other: Term| {
+            let joined = terms.join(*term, other);
+            is_changed |= joined != *term;
+            *term = joined;
+        };
+        for (term, other) in self.stack.iter_mut().zip(others) {
+            merge(term, *other);
+        }
+        let cells = self.memory.len();
+        self.memory.retain(|at, term| {
+            let other = other.memory.get(at);
+            if let Some(other) = other {
+                merge(term, *other);
+            }
+            other.is_some()
+        });
+        is_changed || self.memory.len() < cells
+    }
+}
+
+enum Step {
+    Next,
+    Jump(Term, Option<Term>),
+    Halt,
+}
+
+struct Program<'a> {
+    code: &'a [u8],
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+}
+
+impl Program<'_> {
+    /// Follow all paths, as far as `budget` allows, and record the accesses in `terms`.
+    ///
+    /// States with the same innermost return addresses are merged, which keeps the callers of a
+    /// function apart.
+    fn run(&self, terms: &mut Terms, budget: &mut usize) {
+        // PC, return addresses, and variant.
+        type Context = (usize, Vec<(usize, usize)>, usize);
+        let mut states: HashMap<Context, (Machine, usize)> = HashMap::new();
+        // The contexts to visit. Those with the fewest visits come first, so that a budget that is
+        // too small covers as many of them as possible.
+        let mut work: BTreeSet<(usize, Context)> = BTreeSet::new();
+        states.insert((0, Vec::new(), 0), (Machine::default(), 0));
+        work.insert((0, (0, Vec::new(), 0)));
+        while let Some((_, context)) = work.pop_first() {
+            let Some(block) = self.cfg.blocks.get(&context.0) else {
+                continue;
+            };
+            let Some((state, visits)) = states.get_mut(&context) else {
+                continue;
+            };
+            *visits += 1;
+            let mut machine = state.clone();
+            let cost = block.insn_end - block.insn_start
+                + (machine.stack.len() + machine.memory.len()) / 8;
+            let Some(rest) = budget.checked_sub(cost) else {
+                *budget = 0;
+                return;
+            };
+            *budget = rest;
+            let mut next = vec![block.end_pc];
+            for insn in &self.insns[block.insn_start..block.insn_end] {
+                match self.step(terms, &mut machine, insn) {
+                    Step::Next => {}
+                    Step::Halt => {
+                        next.clear();
+                        break;
+                    }
+                    Step::Jump(target, condition) => {
+                        let holds = match condition {
+                            Some(condition) => terms.word(condition).map(|w| w != Word::ZERO),
+                            None => Some(true),
+                        };
+                        if holds == Some(true) {
+                            next.clear();
+                        }
+                        if holds != Some(false) {
+                            let targets = terms.one_of(target).unwrap_or_default();
+                            let targets = targets.intersection(&terms.targets);
+                            next.extend(targets.map(|&pc| pc as usize));
+                        }
+                        break;
+                    }
+                }
+            }
+            let addresses: Vec<_> = (machine.stack.iter().rev().enumerate())
+                .filter_map(|(depth, &term)| Some((depth, terms.small(term)?)))
+                .filter(|(_, address)| self.cfg.valid_jumpdests.contains(address))
+                .take(MAX_CONTEXT)
+                .collect();
+            machine.appended = [None; 2];
+            for pc in next {
+                let mut context = (pc, addresses.clone(), 0);
+                while context.2 < MAX_VARIANTS
+                    && states
+                        .get(&context)
+                        .is_some_and(|(state, _)| *state != machine)
+                {
+                    context.2 += 1;
+                }
+                match states.entry(context.clone()) {
+                    Entry::Vacant(new) => {
+                        new.insert((machine.clone(), 0));
+                        work.insert((0, context));
+                    }
+                    Entry::Occupied(mut known) => {
+                        let (state, visits) = known.get_mut();
+                        if state.join(&machine, terms) {
+                            work.insert((*visits, context));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(&self, terms: &mut Terms, machine: &mut Machine, insn: &Instruction) -> Step {
+        let op = insn.opcode;
+        if op.is_push() {
+            // Room for an immutable, which deployment fills in: solc pushes literals without
+            // leading zeros.
+            let is_immutable = op.byte == 0x7f && insn.immediate.first() == Some(&0);
+            let word = insn.imm_as_word32().filter(|_| !is_immutable);
+            let term = match word {
+                Some(word) => terms.constant(Word::from_be_bytes(word)),
+                None => terms.unknown(),
+            };
+            machine.stack.push(term);
+            return Step::Next;
+        }
+        if let Some(depth) = op.dup_depth() {
+            let at = machine.stack.len().checked_sub(depth.into());
+            let term = at.map_or_else(|| terms.unknown(), |at| machine.stack[at]);
+            machine.stack.push(term);
+            return Step::Next;
+        }
+        if let Some(depth) = op.swap_depth() {
+            let depth = usize::from(depth);
+            if machine.stack.len() <= depth {
+                let missing = depth + 1 - machine.stack.len();
+                machine.stack.splice(0..0, vec![terms.unknown(); missing]);
+            }
+            let top = machine.stack.len() - 1;
+            machine.stack.swap(top, top - depth);
+            return Step::Next;
+        }
+        let inputs: Vec<Term> = (0..op.inputs)
+            .map(|_| machine.stack.pop().unwrap_or_else(|| terms.unknown()))
+            .collect();
+        let result = match (op.byte, inputs.as_slice()) {
+            (0x00 | 0xf3 | 0xfd | 0xfe | 0xff, _) => return Step::Halt,
+            (0x56, &[target]) => return Step::Jump(target, None),
+            (0x57, &[target, condition]) => {
+                terms.record_use(condition, Use::Truth);
+                return Step::Jump(target, Some(condition));
+            }
+            (0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1b | 0x1c, &[a, b]) => {
+                if matches!(op.byte, 0x03 | 0x14 | 0x18) {
+                    for (raw, clean) in [(a, b), (b, a)] {
+                        if terms.is_cleaned(raw, clean) {
+                            machine.replace(raw, clean);
+                        }
+                    }
+                }
+                terms.binary(op.byte, a, b)
+            }
+            (0x15, &[value]) => match terms.word(value) {
+                Some(word) => terms.constant(Word::from_bool(word == Word::ZERO)),
+                None => {
+                    terms.record_use(value, Use::Truth);
+                    let result = terms.source(Source::Bool, 1);
+                    terms.cleaned.insert((value, result));
+                    result
+                }
+            },
+            (0x19, &[value]) => match terms.word(value).and_then(|w| Word::apply_unary(0x19, w)) {
+                Some(word) => terms.constant(word),
+                None => terms.source(Source::Operation(0x19, value, value), 32),
+            },
+            (0x20, &[from, len]) => self.hash(terms, machine, from, len),
+            (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => terms.source(Source::Address, 20),
+            (0x35, &[at]) => terms.source(Source::Input(at), 32),
+            (0x51, &[from]) => {
+                let known = terms.small(from).and_then(|at| machine.memory.get(&at));
+                known.copied().unwrap_or_else(|| terms.unknown())
+            }
+            (0x52, &[address, value]) => {
+                let to = terms.small(address);
+                let usage = if to.is_some() {
+                    Use::Spill
+                } else {
+                    Use::Number
+                };
+                terms.record_use(value, usage);
+                machine.clobber(to, Some(32));
+                match to {
+                    Some(to) if machine.memory.len() < MAX_CELLS => {
+                        machine.memory.insert(to, value);
+                    }
+                    _ => {}
+                }
+                if to.is_none_or(|to| to >= 0x80) {
+                    machine.appended = [machine.appended[1], Some((address, value))];
+                }
+                return Step::Next;
+            }
+            (0x53, &[to, _]) => {
+                machine.clobber(terms.small(to), Some(1));
+                return Step::Next;
+            }
+            (0x39, &[to, from, len]) => {
+                let (to, len) = (terms.small(to), terms.small(len));
+                machine.clobber(to, len);
+                // solc keeps constants that are used often behind the code.
+                if let (Some(to), Some(from), Some(32)) = (to, terms.small(from), len)
+                    && let Some(bytes) = self.code.get(from..from + 32)
+                    && machine.memory.len() < MAX_CELLS
+                {
+                    let word = Word::from_be_bytes(std::array::from_fn(|i| bytes[i]));
+                    machine.memory.insert(to, terms.constant(word));
+                }
+                return Step::Next;
+            }
+            (0x37 | 0x3e | 0x5e, &[to, _, len]) | (0x3c, &[_, to, _, len]) => {
+                machine.clobber(terms.small(to), terms.small(len));
+                return Step::Next;
+            }
+            (0x54, &[slot]) => match terms.locate(slot) {
+                Some(location) => {
+                    terms.evidence(location);
+                    terms.source(Source::Load(location), 32)
+                }
+                None => terms.unknown(),
+            },
+            (0x55, &[slot, value]) => {
+                terms.record_store(slot, value);
+                return Step::Next;
+            }
+            (0xf1 | 0xf2, &[.., to, len]) | (0xf4 | 0xfa, &[.., to, len]) => {
+                machine.clobber(terms.small(to), terms.small(len));
+                let target = terms.address(inputs[1]);
+                terms.record_use(target, Use::Number);
+                if let [_, _, value, _, _, _, _] = *inputs {
+                    terms.record_use(value, Use::Number);
+                }
+                terms.source(Source::Bool, 1)
+            }
+            _ if op.is_unknown() => return Step::Halt,
+            (0x50, _) => return Step::Next,
+            (0x31 | 0x3b | 0x3f, &[account]) => {
+                let account = terms.address(account);
+                terms.record_use(account, Use::Number);
+                terms.source(Source::Full, 32)
+            }
+            _ => {
+                for &input in &inputs {
+                    terms.record_use(input, Use::Number);
+                }
+                terms.source(Source::Full, 32)
+            }
+        };
+        machine
+            .stack
+            .extend(std::iter::repeat_n(result, op.outputs.into()));
+        Step::Next
+    }
+
+    /// `KECCAK256`, which gives the slots of the elements of mappings and arrays.
+    fn hash(&self, terms: &mut Terms, machine: &Machine, from: Term, len: Term) -> Term {
+        let (from, len) = (terms.small(from), terms.small(len));
+        let cell = |at: usize| machine.memory.get(&at).copied();
+        let found = match (from, len) {
+            (Some(from), Some(0x20)) => cell(from).and_then(|slot| {
+                let slot = terms.locate(slot)?;
+                let base = terms.base(Base::Data(slot));
+                Some(terms.source(Source::Hash(base), 32))
+            }),
+            (Some(from), Some(0x40)) => cell(from + 32).and_then(|slot| match cell(from) {
+                Some(key) => terms.mapping_with_value_key(key, slot),
+                None => {
+                    let key = terms.unknown();
+                    terms.mapping_with_value_key(key, slot)
+                }
+            }),
+            _ => match machine.appended {
+                [before, Some((address, slot))] => {
+                    // A text ends at an address that depends on its length. Otherwise another word
+                    // right before the slot is the key, unless it is a literal text.
+                    let ends_text = matches!(terms.whole(address), Some(Source::Operation(0x01, x, y))
+                        if terms.word(x).is_none() && terms.word(y).is_none());
+                    match before.filter(|(_, key)| !ends_text && terms.word(*key).is_none()) {
+                        Some((_, key)) => terms.mapping_with_value_key(key, slot),
+                        None => terms.mapping(Key::Text, slot),
+                    }
+                }
+                _ => None,
+            },
+        };
+        found.unwrap_or_else(|| terms.source(Source::Full, 32))
+    }
+}
+
+/// The types of the storage variables of `analysis`, as far as `code` shows them. `code` is the
+/// runtime that `analysis` describes.
+pub(super) fn storage_types(code: &[u8], analysis: &ContractAnalysis) -> StorageTypes {
+    storage_types_within(code, analysis, &mut { MAX_WORK })
+}
+
+fn storage_types_within(
+    code: &[u8],
+    analysis: &ContractAnalysis,
+    budget: &mut usize,
+) -> StorageTypes {
+    let mut types = StorageTypes::default();
+    if analysis.symbolic.storage_slots.is_empty() || !is_solc(code, analysis) {
+        return types;
+    }
+    let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = Program {
+        code,
+        insns: &insns,
+        cfg: &cfg,
+    };
+    let slots = (analysis.symbolic.storage_slots.iter())
+        .filter_map(|slot| u64::from_str_radix(slot.slot.strip_prefix("0x")?, 16).ok());
+    let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
+    let mut terms = Terms::new(slots, targets);
+    program.run(&mut terms, budget);
+
+    let mut slots: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (number, base) in terms.bases.iter().enumerate() {
+        match *base {
+            Base::Slot(slot) => slots.entry(slot).or_default().insert(0, number),
+            Base::OneOf(choice) => {
+                for &slot in &terms.choices[choice as usize] {
+                    slots.entry(slot).or_default().push(number);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (slot, bases) in slots {
+        if let Some(ty) = terms.mapping_type(&bases, 0, MAX_TYPE_DEPTH) {
+            types.mappings.insert(slot, ty);
+        }
+        let values = terms.values(&terms.agreeing(&bases), 0, MAX_TYPE_DEPTH);
+        if !values.is_empty() {
+            types.values.insert(slot, values);
+        }
+    }
+    types
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze_bytecode;
+
+    /// `body` behind the first instructions of a contract from solc.
+    fn contract(body: &[u8]) -> Vec<u8> {
+        [&[0x60, 0x80, 0x60, 0x40, 0x52][..], body].concat()
+    }
+
+    /// `if (sload(slot) & 0xff == 0) sstore(slot, 0)` for each slot, one after the other.
+    fn flags(count: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        for slot in 0..count {
+            let end = (5 + body.len() + 14) as u16;
+            body.extend([0x60, slot, 0x54, 0x60, 0xff, 0x16, 0x61]);
+            body.extend(end.to_be_bytes());
+            body.extend([0x57, 0x5f, 0x60, slot, 0x55, 0x5b]);
+        }
+        contract(&body)
+    }
+
+    #[test]
+    fn a_small_budget_covers_what_it_reaches() {
+        let code = flags(60);
+        let analysis = analyze_bytecode(&code).0;
+        let mut budget = MAX_WORK;
+        let all = storage_types_within(&code, &analysis, &mut budget).values;
+        assert_eq!(all.len(), 60);
+        assert!(budget > MAX_WORK / 2, "{budget}");
+
+        let some = storage_types_within(&code, &analysis, &mut { 200 }).values;
+        assert!((1..60).contains(&some.len()), "{}", some.len());
+        for (slot, fields) in some {
+            assert_eq!(fields[0].ty, StorageType::Value("bool".to_string(), 1));
+            assert_eq!(all[&slot], fields);
+        }
+        assert!(
+            storage_types_within(&code, &analysis, &mut { 0 })
+                .values
+                .is_empty()
+        );
+    }
+
+    /// Every value that a loop computes is new, but it stops at the budget, and a value that is
+    /// nested without end becomes just some word.
+    #[test]
+    fn loops_that_never_settle_end() {
+        // PUSH0, JUMPDEST, PUSH1 1, ADD, DUP1, SLOAD, XOR, DUP1, PUSH0, SSTORE, PUSH1 6, JUMP
+        let body = [
+            0x5f, 0x5b, 0x60, 1, 0x01, 0x80, 0x54, 0x18, 0x80, 0x5f, 0x55, 0x60, 6, 0x56,
+        ];
+        let code = contract(&body);
+        let analysis = analyze_bytecode(&code).0;
+        let mut budget = MAX_WORK;
+        storage_types_within(&code, &analysis, &mut budget);
+        assert!(budget > MAX_WORK / 2, "{budget}");
+    }
+
+    fn terms() -> Terms {
+        Terms::new(0..4, BTreeSet::new())
+    }
+
+    /// Looking for the old value of a slot in a new one stops at a limit, and then assumes the worst.
+    #[test]
+    fn a_value_with_too_many_parts_is_not_a_whole_write() {
+        let mut terms = terms();
+        let slot = terms.constant(Word::ZERO);
+        let mut inputs = Vec::new();
+        for at in 0..2 * MAX_PARTS as u128 {
+            let at = terms.constant(Word::new(at));
+            inputs.push(terms.source(Source::Input(at), 32));
+        }
+        let mut join = |inputs: &[Term]| {
+            let mut layer = inputs.to_vec();
+            while layer.len() > 1 {
+                let pairs = layer.chunks(2);
+                layer = pairs
+                    .map(|pair| terms.binary(0x18, pair[0], pair[1]))
+                    .collect();
+            }
+            layer[0]
+        };
+        let (few, many) = (join(&inputs[..8]), join(&inputs));
+        let location = terms.locate(slot).unwrap();
+        assert!(!terms.keeps_part_of(few, location));
+        assert!(terms.keeps_part_of(many, location));
+        terms.record_store(slot, many);
+        assert!(!terms.evidence[&location].written_whole);
+        terms.record_store(slot, few);
+        assert!(terms.evidence[&location].written_whole);
+    }
+
+    /// Bytes only move or vanish in shifts and masks, whatever instructions spell them.
+    #[test]
+    fn spellings_of_a_shift_are_the_same_word() {
+        let mut terms = terms();
+        let slot = terms.constant(Word::ZERO);
+        let location = terms.locate(slot).unwrap();
+        let word = terms.source(Source::Load(location), 32);
+        let (bits, factor) = (
+            terms.constant(Word::new(16)),
+            terms.constant(Word::new(1 << 16)),
+        );
+        let shifted = terms.binary(0x1c, bits, word);
+        assert_eq!(terms.binary(0x04, word, factor), shifted);
+        let back = terms.binary(0x1b, bits, shifted);
+        assert_eq!(terms.binary(0x02, factor, shifted), back);
+        assert_ne!(back, word);
+        // Clearing the lowest two bytes gives the same.
+        let mask = Word::apply_unary(0x19, Word::new(0xffff)).unwrap();
+        let mask = terms.constant(mask);
+        assert_eq!(terms.binary(0x16, mask, word), back);
+    }
+}
