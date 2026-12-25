@@ -82,7 +82,7 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `mappings`, `values`: storage variables that were accessed, and not found with the right kind. The
     slot number comes from the preimages of the hashes that the code computed, so this works for every
     compiler, while a `storageLayout` needs solc 0.5.13. Only slots that are constants of the code
-    count. An element of a fixed-size array can still be counted as a variable of its own, when its
+    count, and members of a struct at a large constant such as an ERC-7201 base. An element of a fixed-size array can still be counted as a variable of its own, when its
     slot happens to equal some other constant.
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
@@ -172,6 +172,9 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 - The Solidity programs also cover what makes control flow and storage hard to follow: recursion, calls
   through function pointers, `try`/`catch`, loops with `break` and `continue`, reentrancy locks in
   persistent and transient storage, and libraries that receive storage by reference.
+- From solc 0.7 on, 40% of them use inline assembly the way gas-saving libraries do: they build errors,
+  events, and mapping slots in scratch memory, and leave the selector of an outgoing call there when they
+  pass on its revert data. That selector is not an error of the contract.
 - Their storage also lies in structs at ERC-7201 and `keccak256("...")` slots, and behind `layout at` from
   solc 0.8.29 on. solc prints no layout for such structs, so a second contract in the same source declares
   them as ordinary variables, and their slots are moved to the base.

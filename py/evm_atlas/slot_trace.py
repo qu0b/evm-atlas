@@ -25,6 +25,9 @@ from .split import instructions, keccak_hex, strip_cbor_metadata
 # Struct members and array elements lie this close behind the hash that locates them.
 _MAX_OFFSET = 1 << 64
 _MAX_NESTING = 16
+# A struct at a constant such as an ERC-7201 base has its members right behind it. The ERC clears the
+# low byte of a base to keep this many slots free.
+_NAMESPACE_SIZE = 256
 # `fold_precomputed` tries only smaller slots, because it hashes each with every constant.
 _MAX_FOLDED_SLOT = 1024
 _PROXY_SLOTS = {
@@ -93,6 +96,16 @@ def is_constant(slot: int, code: bytes) -> bool:
     return slot in _literals(code) or (slot >= _MAX_OFFSET and slot.to_bytes(32, "big") in code)
 
 
+@lru_cache(maxsize=4096)
+def _is_named(slot: int, code: bytes) -> bool:
+    """Whether the code determines `slot`: as a constant, or as a member of a struct at a large one."""
+    if is_constant(slot, code):
+        return True
+    if slot < _MAX_OFFSET:
+        return False
+    return any(is_constant(slot - offset, code) for offset in range(1, _NAMESPACE_SIZE))
+
+
 class SlotResolver:
     """Attributes the slots that one call frame accessed to variables of the code it ran."""
 
@@ -116,7 +129,7 @@ class SlotResolver:
         possible = [
             slot
             for slot in (first, last)
-            if slot < _MAX_OFFSET or self._origin(slot) or is_constant(slot, self._code)
+            if slot < _MAX_OFFSET or self._origin(slot) or _is_named(slot, self._code)
         ]
         if len(possible) == 2 and self._vyper is not None:
             return first if self._vyper else last
@@ -129,7 +142,7 @@ class SlotResolver:
             raw = self._origin(slot)
             if raw is None:
                 # Anything else was computed, or passed in.
-                return (kind, slot) if is_constant(slot, self._code) else None
+                return (kind, slot) if _is_named(slot, self._code) else None
             is_array = len(raw) == 32
             base = int.from_bytes(raw, "big") if is_array else self._mapping_slot(raw)
             if base is None:

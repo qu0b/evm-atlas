@@ -78,6 +78,31 @@ def test_mapping_in_a_namespace_and_with_a_string_key():
     assert used(code, [keccak(named)], [named]) == {("mappings", 5)}
 
 
+def test_members_of_a_struct_at_a_constant():
+    code = push(5, NAMESPACE) + SOLC
+    assert used(code, [NAMESPACE + 2, NAMESPACE + 255]) == {
+        ("values", NAMESPACE + 2),
+        ("values", NAMESPACE + 255),
+    }
+    member = word(KEY) + word(NAMESPACE + 3)
+    assert used(code, [keccak(member)], [member]) == {("mappings", NAMESPACE + 3)}
+    # A small key is not taken for the slot.
+    small = word(5) + word(NAMESPACE + 3)
+    assert used(code, [keccak(small)], [small]) == {("mappings", NAMESPACE + 3)}
+    # Neither before the base nor beyond its reserve, and small constants are no bases.
+    assert used(code, [NAMESPACE - 1, NAMESPACE + 256, 6]) == set()
+    passed = "0x11223344" + word(NAMESPACE + 2).hex()
+    assert used(code, [NAMESPACE + 2], calldata=passed) == set()
+
+
+def test_elements_of_an_array_whose_hash_the_compiler_evaluated():
+    data = keccak(word(4))
+    code = push(data, 4) + SOLC
+    found = used(code, [data + 15])
+    assert found == {("values", data + 15)}
+    assert fold(code, values=[slot for _, slot in found]) == {"mappings": set(), "values": {4}}
+
+
 def test_word_order_of_a_mapping_depends_on_the_compiler():
     solc, vyper, unknown = (push(5, 7) + tail for tail in (SOLC, VYPER, b""))
     both_small = word(5) + word(7)  # either could be the slot
