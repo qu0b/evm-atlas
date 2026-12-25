@@ -190,6 +190,7 @@ fn read_solc_output(submission: &SubmissionBundle, output: &Value) -> Result<Com
         open_ranges,
         compiler_version: compiler_version.to_string(),
         without_digest: false,
+        unknown_tail: false,
     })
 }
 

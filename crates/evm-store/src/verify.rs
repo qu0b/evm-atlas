@@ -731,9 +731,15 @@ pub fn verify_submission_with_compiler(
                 .iter()
                 .any(|c| (c.offset..c.offset + c.len).contains(&i))
         };
+        // Bytes behind the compiled code are not fixed by the source either.
+        let in_unknown_tail = |end| {
+            compiled.unknown_tail
+                && r.offset >= compiled.runtime.len()
+                && end <= target_runtime.len()
+        };
         let end = r.offset.checked_add(r.len);
         if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
-            || !end.is_some_and(|end| (r.offset..end).all(covered))
+            || !end.is_some_and(|end| in_unknown_tail(end) || (r.offset..end).all(covered))
         {
             bail!(
                 "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",

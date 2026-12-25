@@ -27,6 +27,9 @@ pub struct CompiledRuntime {
     pub compiler_version: String,
     /// The compiler puts no digest of the source into the code, so nothing at its end may differ.
     pub without_digest: bool,
+    /// The deployed contract may be longer than `runtime`, but the compiler does not say by how
+    /// much. Such a target is never a bytecode match.
+    pub unknown_tail: bool,
 }
 
 pub(super) fn validate_source_path(name: &str) -> Result<()> {

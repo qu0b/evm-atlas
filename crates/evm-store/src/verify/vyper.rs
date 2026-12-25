@@ -38,6 +38,9 @@ const UNORDERED_RELEASES: &[&str] = &["0.3.4", "0.3.5", "0.3.6", "0.3.7"];
 /// Each try moves the objects by one place, and the order of a small set repeats after 8.
 const ORDER_ATTEMPTS: usize = 16;
 
+/// The first version with immutables. Its IR is text, which does not tell their size.
+const UNSIZED_IMMUTABLES_RELEASE: &str = "0.3.1";
+
 /// Largest section of immutables to allocate. Deployed code is far smaller.
 const MAX_IMMUTABLES_LEN: u64 = 1 << 20;
 
@@ -334,8 +337,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         bail!("vyper produced an empty deployedBytecode.object");
     }
 
-    // Version 0.3.1 has immutables, but does not tell their size. Then the target is longer than the
-    // result, which is no match.
+    // Without the size, the target is longer than the result, which is no match.
     let immutables_len = artifact.ir.immutables_len.unwrap_or(0);
     if immutables_len > MAX_IMMUTABLES_LEN {
         bail!("vyper reports {immutables_len} bytes of immutables");
@@ -353,6 +355,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
     Ok(CompiledRuntime {
         runtime,
         open_ranges,
+        unknown_tail: release(compiler_version) == UNSIZED_IMMUTABLES_RELEASE,
         compiler_version: compiler_version.to_string(),
         without_digest: true,
     })

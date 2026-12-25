@@ -148,6 +148,7 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
         without_digest: true,
+        unknown_tail: false,
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -432,6 +433,50 @@ mod with_fake_compiler {
                 assert_eq!(result.is_ok(), ok);
             }
         }
+    }
+
+    /// The first fixture with immutables is of a version that does not tell their size, so nothing
+    /// shows that the declared range is right. It must not be an error, and it proves nothing.
+    #[test]
+    fn declared_immutables_of_unknown_size_are_accepted_but_prove_nothing() {
+        let fixture = fixtures().nth(1).unwrap();
+        assert_eq!(fixture["compiler_version"], "0.3.1");
+        let (mut b, target) = printing(&fixture, &fixture["output"]);
+        let code_len = target.len() - IMMUTABLES_LEN;
+        for (offset, len, ok) in [
+            (code_len, 32, true),
+            (target.len() - 32, 32, true),
+            // Code, data the target does not have, and sizes no immutable has.
+            (code_len - 1, 32, false),
+            (0, 1, false),
+            (target.len() - 31, 32, false),
+            (usize::MAX, 32, false),
+            (code_len, 0, false),
+            (code_len, 33, false),
+        ] {
+            let label = None;
+            b.immutable_ranges = vec![ImmutableRange { offset, len, label }];
+            match verify_submission_with_compiler(&b, &target, &with_vyper()) {
+                Ok(report) => {
+                    assert!(ok, "{offset} {len}");
+                    assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+                }
+                Err(err) => {
+                    assert!(!ok, "{offset} {len}: {err}");
+                    assert!(err.to_string().contains("immutable range at offset"));
+                }
+            }
+        }
+
+        // A version that has no immutables: there is nothing behind its code.
+        let fixture = fixtures().next().unwrap();
+        let (mut b, target) = printing(&fixture, &fixture["output"]);
+        b.immutable_ranges = vec![ImmutableRange {
+            offset: target.len() - IMMUTABLES_LEN,
+            len: 32,
+            label: None,
+        }];
+        assert!(verify_submission_with_compiler(&b, &target, &with_vyper()).is_err());
     }
 
     #[test]
