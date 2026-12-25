@@ -58,9 +58,19 @@ pub(super) struct Number(u128);
 pub(super) struct Range {
     low: Number,
     high: Number,
-    /// Whether nothing else was known about the number, so that it is an index from zero. The variable
-    /// of a loop may start anywhere in the range.
-    is_index: bool,
+    origin: Origin,
+}
+
+/// Why a number is known to be in a range, from the best evidence for an index to the worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Origin {
+    /// It was compared with the end, and nothing else is known about it. So it counts from zero.
+    Checked,
+    /// Its upper bits were cleared, as for any narrow integer. It counts from zero too, but need not be an
+    /// index unless something is added to it.
+    Masked,
+    /// It was a constant on some path. The variable of a loop may start anywhere in the range.
+    Varying,
 }
 
 /// The variable a hashed storage address belongs to, however deeply nested the access is.
@@ -161,7 +171,7 @@ impl StorageAccess {
                 (r.root, is_mapping)
             }
             // An element of an array in place, which starts at the lowest possible address.
-            AbsVal::Range(r) if r.is_index => (word_from(r.low.0), false),
+            AbsVal::Range(r) if r.is_element() => (word_from(r.low.0), false),
             _ => (address.as_word32()?, false),
         };
         Some(Self {
@@ -169,6 +179,17 @@ impl StorageAccess {
             is_mapping,
             is_write,
         })
+    }
+}
+
+impl Range {
+    /// Whether this is the address of an element of an array in place, if it is one of storage.
+    fn is_element(self) -> bool {
+        match self.origin {
+            Origin::Checked => true,
+            Origin::Masked => self.low.0 > 0,
+            Origin::Varying => false,
+        }
     }
 }
 
@@ -216,9 +237,12 @@ impl AbsVal {
             return AbsVal::Region(Region { shows_order, ..a });
         }
         if range && let (Some(a), Some(b)) = (self.range(), other.range()) {
-            let is_index = |v: Self| matches!(v, AbsVal::Range(r) if r.is_index);
-            let is_index = is_index(self) && is_index(other);
-            return AbsVal::between(a.0.min(b.0), a.1.max(b.1), is_index);
+            let origin = |v: Self| match v {
+                AbsVal::Range(r) => r.origin,
+                _ => Origin::Varying,
+            };
+            let origin = origin(self).max(origin(other));
+            return AbsVal::between(a.0.min(b.0), a.1.max(b.1), origin);
         }
         let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
         if was_constant(self) || was_constant(other) {
@@ -232,7 +256,7 @@ impl AbsVal {
     pub(super) fn is_varying(&self) -> bool {
         match self {
             AbsVal::Varying => true,
-            AbsVal::Range(r) => !r.is_index,
+            AbsVal::Range(r) => r.origin == Origin::Varying,
             _ => false,
         }
     }
@@ -259,13 +283,9 @@ impl AbsVal {
         self.as_word32().is_some() && self.range().is_some()
     }
 
-    fn between(low: u128, high: u128, is_index: bool) -> Self {
+    fn between(low: u128, high: u128, origin: Origin) -> Self {
         let (low, high) = (Number(low), Number(high));
-        AbsVal::Range(Range {
-            low,
-            high,
-            is_index,
-        })
+        AbsVal::Range(Range { low, high, origin })
     }
 
     /// The same number when it is known not to exceed `limit`.
@@ -276,7 +296,13 @@ impl AbsVal {
             _ => return self,
         };
         if low <= high {
-            AbsVal::between(low, high, !self.is_varying())
+            let is_varying = self.is_varying();
+            let origin = if is_varying {
+                Origin::Varying
+            } else {
+                Origin::Checked
+            };
+            AbsVal::between(low, high, origin)
         } else {
             // This branch is never taken.
             self
@@ -286,7 +312,12 @@ impl AbsVal {
     /// Arithmetic on numbers of which at least one is only known to be in a range. `a` is the top of
     /// the stack. Every operation here is monotonic, so the bounds of the operands give the result's.
     pub(super) fn fold_range(op: u8, a: Self, b: Self) -> Option<Self> {
-        let is_index = !a.is_varying() && !b.is_varying();
+        // A constant changes nothing about where the number comes from.
+        let origin = |v: Self| match v {
+            AbsVal::Range(r) => r.origin,
+            _ => Origin::Checked,
+        };
+        let origin = origin(a).max(origin(b));
         let (a, b) = (a.range()?, b.range()?);
         let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
         let (low, high) = match op {
@@ -298,7 +329,19 @@ impl AbsVal {
             0x1c => (b.0 / power(a.1)?, b.1 / power(a.0)?),
             _ => return None,
         };
-        Some(AbsVal::between(low, high, is_index))
+        Some(AbsVal::between(low, high, origin))
+    }
+
+    /// A number of which `mask` clears some bits.
+    pub(super) fn masked(self, mask: Self) -> Option<Self> {
+        let limit = mask.as_word32().and(mask.range())?.1;
+        let (high, origin) = match self {
+            AbsVal::Top => (limit, Origin::Masked),
+            AbsVal::Varying => (limit, Origin::Varying),
+            AbsVal::Range(r) => (limit.min(r.high.0), r.origin),
+            _ => return None,
+        };
+        Some(AbsVal::between(0, high, origin))
     }
 
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
@@ -307,9 +350,9 @@ impl AbsVal {
         let is_hash = |w: &Word| w[..8] != [0; 8] && w[..8] != [0xff; 8];
         let base = |v: Self, other: Self| match v {
             AbsVal::Region(r) if r.layout == Layout::InPlace => Some(r.root),
-            _ => v
-                .as_word32()
-                .filter(|w| is_hash(w) && matches!(other, AbsVal::Range(r) if r.is_index)),
+            _ => v.as_word32().filter(|w| {
+                is_hash(w) && matches!(other, AbsVal::Range(r) if r.origin != Origin::Varying)
+            }),
         };
         let (base, offset) = match base(a, b) {
             Some(slot) => (slot, b),
@@ -330,7 +373,9 @@ impl AbsVal {
     /// alone, with no slot added to it, may be any number that is hashed next to another one.
     fn element_base(self) -> Self {
         match self {
-            AbsVal::Range(r) if r.is_index && r.low.0 > 0 => AbsVal::Const(word_from(r.low.0)),
+            AbsVal::Range(r) if r.origin != Origin::Varying && r.low.0 > 0 => {
+                AbsVal::Const(word_from(r.low.0))
+            }
             AbsVal::Region(r) if r.layout == Layout::InPlace => AbsVal::Const(r.root),
             _ => self,
         }
