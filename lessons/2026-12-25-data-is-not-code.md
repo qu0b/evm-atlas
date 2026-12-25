@@ -25,6 +25,15 @@
     in 6 to 18% of small generated programs with such jumps. No real contract had it. Ending data at the
     stated length alone brought false events back in 137 of 1,921 compiled contracts: data that follows
     directly may not start a block, because the data in front of it can end in what reads as a `PUSH`.
+  - Letting data of unknown length go on up to the next address that a `PUSH` holds. It hid code that runs
+    in 72 to 92 of 500 small programs that take the length from the calldata. Hiding nothing instead
+    brought false findings back in 57 of 1,921 compiled contracts, but not because compilers leave the
+    length open: it was in the code, and the rule did not read it. The bound of the index and the size of
+    an entry say where a table ends, and an address that only a copy uses says where the data before it
+    ends. Before keeping a guess because its removal costs something, look at what the cases have in
+    common.
+  - Asking only code that something mentions where data is. solc keeps internal functions that nothing
+    calls, and one of them was the only place that named the second of two embedded contracts.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
   - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about

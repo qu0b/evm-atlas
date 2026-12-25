@@ -17,7 +17,7 @@ use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use tiny_keccak::{Hasher, Keccak};
 
 /// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
@@ -175,9 +175,9 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   `JUMPDEST` and some running jump has a computed target.
 /// - An undefined opcode does not hide what follows it, because a later fork may define it.
 /// - A computed jump does not land in data. Data begins at an address where nothing can run, although
-///   code before it mentions that address, and may copy from there. It ends where the code says: the
-///   address of the code behind it may be computed. If the code states no length, it ends at the next
-///   block that the code gets to or mentions.
+///   code before it mentions that address, and may copy from there. It ends where the code says, because
+///   the address of the code behind it may be computed. If the code does not say where data ends, that
+///   data hides nothing.
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     // One flag per PC.
     let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
@@ -222,12 +222,20 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
             .collect()
     };
     let mentioned_outside = |data: &[bool]| follow_mentions(insns, cfg, |_, _, pc| !data[pc]);
+    // A computed jump may land at a `JUMPDEST` before all data, so what the code there says about data counts
+    // as well. solc keeps internal functions that nothing calls, also those that deploy a contract.
+    let stated_ranges = |mentioned: &[bool], starts: &BTreeSet<usize>, tables: bool| {
+        let mut code = mentioned.to_vec();
+        let before = cfg.valid_jumpdests.range(..starts.first().unwrap_or(&0));
+        before.for_each(|&pc| code[pc] = true);
+        stated_ranges(insns, cfg, &code, starts, tables)
+    };
 
     // Any number can equal the address of a `JUMPDEST` in data by chance, so a number that names one
     // where the code states both the start and the length of the data does not count.
     let mut mentioned = mentioned_outside(&none);
     let mut starts = data_starts(&mentioned);
-    let mut stated = stated_ranges(insns, cfg, &mentioned, &starts);
+    let mut stated = stated_ranges(&mentioned, &starts, false);
     if !stated.is_empty() {
         let mut data = none;
         let mut done = 0;
@@ -240,33 +248,19 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         }
         mentioned = mentioned_outside(&data);
         starts = data_starts(&mentioned);
-        stated = stated_ranges(insns, cfg, &mentioned, &starts);
     }
 
     let mut entries = vec![0];
     if cfg.dynamic_jump_blocks.iter().any(|&pc| mentioned[pc]) {
-        let ends: BTreeMap<usize, usize> = stated.into_iter().collect(); // The largest of each start.
-        let sources = sources_within_blocks(insns, cfg, &mentioned);
-        let mut sources = sources.into_iter().peekable();
-        let (mut data_start, mut data_end) = (usize::MAX, 0);
+        stated = stated_ranges(&mentioned, &starts, true);
+        let mut stated = stated.into_iter().peekable();
+        let mut data_end = 0;
         for &pc in cfg.blocks.keys() {
-            if mentioned[pc] {
-                (data_start, data_end) = (usize::MAX, pc);
-            } else if starts.contains(&pc) {
-                if pc >= data_end {
-                    data_start = pc;
-                }
-                let end = ends.get(&pc).copied().unwrap_or(usize::MAX);
-                data_start = data_start.min(pc);
+            while let Some((_, end)) = stated.next_if(|&(start, _)| start <= pc) {
                 data_end = data_end.max(end);
             }
-            // More data can follow directly.
-            while data_end < usize::MAX
-                && let Some((start, end)) = sources.next_if(|&(start, _)| start <= data_end)
-            {
-                if data_start <= start && (end.is_some() || start == data_end) {
-                    data_end = data_end.max(end.unwrap_or(usize::MAX));
-                }
+            if mentioned[pc] {
+                data_end = pc;
             }
             if jumpdests[pc] && pc >= data_end {
                 entries.push(pc);
@@ -355,7 +349,7 @@ fn mentioned_addresses(
     })
 }
 
-/// For each `CODECOPY` in `block`, the positions of the constants that it takes as length, offset, and
+/// For each `CODECOPY` in `block`, the positions of the instructions that computed its length, offset, and
 /// destination.
 fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
     let mut copies = Vec::new();
@@ -364,11 +358,54 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
     }
     trace_operands(block, |at, operands| {
         if let (0x39, &[length, offset, to]) = (block[at].opcode.byte, operands) {
-            let constant = |from: Option<usize>| from.filter(|&at| block[at].opcode.is_push());
-            copies.push([length, offset, to].map(constant));
+            copies.push([length, offset, to]);
         }
     });
     copies
+}
+
+/// For each `CODECOPY` in `block` of one entry of a table, the address of the table and the end of the last
+/// entry. The code states it: compilers bound the index with `MOD` or `AND`, multiply it by the size of an
+/// entry, and add the address.
+fn table_copies(block: &[Instruction]) -> Vec<(usize, usize)> {
+    let mut tables = Vec::new();
+    if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
+        return tables;
+    }
+    // The largest value that each instruction can compute, and the terms of each sum.
+    let mut largest: Vec<Option<usize>> = vec![None; block.len()];
+    let mut sums = vec![[None; 2]; block.len()];
+    trace_operands(block, |at, operands| {
+        let of = |operand: Option<usize>| largest[operand?];
+        let constant =
+            |operand: Option<usize>| of(operand.filter(|&at| block[at].opcode.is_push()));
+        let both = |a, b| of(a).zip(of(b));
+        let value = match (block[at].opcode.byte, operands) {
+            (0x01, &[a, b]) => {
+                sums[at] = [a, b];
+                both(a, b).and_then(|(a, b)| a.checked_add(b))
+            }
+            (0x02, &[a, b]) => both(a, b).and_then(|(a, b)| a.checked_mul(b)),
+            (0x06, &[divisor, _]) => of(divisor).map(|n| n.saturating_sub(1)),
+            (0x16, &[a, b]) => of(a).into_iter().chain(of(b)).min(),
+            (0x1b, &[value, shift]) => both(value, shift).and_then(|(value, shift)| {
+                value.checked_mul(1usize.checked_shl(shift.try_into().ok()?)?)
+            }),
+            (0x39, &[length, Some(offset), _]) => {
+                if let Some((length, last)) = constant(length).zip(largest[offset]) {
+                    let starts = sums[offset].into_iter().filter_map(constant);
+                    tables.extend(starts.map(|start| (start, last.saturating_add(length))));
+                }
+                None
+            }
+            _ if block[at].opcode.is_push() => {
+                block[at].imm_as_u64().and_then(|n| n.try_into().ok())
+            }
+            _ => None,
+        };
+        largest[at] = value;
+    });
+    tables
 }
 
 /// Whether a value can be the address of data.
@@ -458,28 +495,35 @@ fn trace_operands(
     stack
 }
 
-/// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as
+/// Sorted `(start, end)` of the data for which the `code` blocks state both start and length: as
 /// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
-/// from one of the `starts` to where other data starts or to the end of the code. If several numbers fit a
-/// start, the largest covers the others. A number can fit by chance, so none is searched for a start of
-/// which a copy states the length.
+/// from the start to where other data starts or to the end of the code. If several numbers fit a start,
+/// the largest covers the others. A number can fit by chance, so none is searched for a start of which a
+/// copy states the length, takes a length that an instruction next to it computes, or reads one entry of
+/// a table.
+///
+/// With `tables`, also the tables. An index can be bounded by more than the
+/// table has entries, so this is no reason to ignore an address in there.
 fn stated_ranges(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    mentioned: &[bool],
+    code: &[bool],
     starts: &BTreeSet<usize>,
+    tables: bool,
 ) -> BTreeSet<(usize, usize)> {
     let Some(last) = insns.last() else {
         return BTreeSet::new();
     };
     // The operand of a truncated last `PUSH` is longer than the code.
     let code_ends = last.pc + 1..=last.pc + last.byte_len();
-    let mut ranges = BTreeSet::new();
     let mut is_stated = vec![false; code_ends.end() + 1];
-    // Read as code, data can end in a `PUSH` that reaches into the data behind it. Then no block starts
-    // there. This also tells such an address from that of a `JUMPDEST` to return to.
     let mut ends: BTreeSet<usize> = starts.iter().copied().chain(code_ends.clone()).collect();
-    for block in cfg.blocks.values().filter(|b| mentioned[b.start_pc]) {
+    // Data that follows directly on other data. What comes before it is no code, but was read as such: as
+    // instructions that run into it, or as a `PUSH` that reaches into it, so that no block starts there.
+    let mut following = BTreeSet::new();
+    let mut copies = Vec::new();
+    let mut computed = BTreeSet::new();
+    for block in cfg.blocks.values().filter(|b| code[b.start_pc]) {
         let block = block_insns(insns, block);
         let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
         for number in (0..block.len()).filter_map(|at| value(Some(at))) {
@@ -487,84 +531,62 @@ fn stated_ranges(
                 *stated = true;
             }
         }
-        if (block.last().zip(starts.first())).is_some_and(|(last, &start)| last.pc < start) {
+        // Nothing asks for ends before the first data.
+        let mut behind = mentioned_addresses(block, Instruction::imm_as_u64)
+            .filter(|(_, pc)| {
+                starts.first().is_some_and(|start| start < pc) && pc <= code_ends.end()
+            })
+            .peekable();
+        if behind.peek().is_some() && block.last().map(|last| last.pc) < starts.first().copied() {
             let uses = data_uses(block);
-            ends.extend(
-                mentioned_addresses(block, Instruction::imm_as_u64)
-                    .filter(|&(at, pc)| uses[at] != DataUse::None && pc <= *code_ends.end())
-                    .filter(|(_, pc)| !cfg.blocks.contains_key(pc))
+            following.extend(
+                behind
+                    .filter(|(at, pc)| match uses[*at] {
+                        // An address to return to has another use, or is left for a later block.
+                        DataUse::OnlyCopied => code.get(*pc) != Some(&true),
+                        DataUse::Possible => !cfg.blocks.contains_key(pc),
+                        DataUse::None => false,
+                    })
                     .map(|(_, pc)| pc),
             );
         }
         for [length, start, _] in code_copies(block) {
-            if let (Some(length), Some(start)) = (value(length), value(start))
-                && starts.contains(&start)
-            {
-                ranges.insert((start, start.saturating_add(length)));
+            if let Some(start) = value(start) {
+                match value(length) {
+                    Some(length) => copies.push((start, start.saturating_add(length))),
+                    None if length.is_some() => _ = computed.insert(start),
+                    None => {} // It was on the stack before, so another block may push it.
+                }
+            }
+        }
+        for table in table_copies(block) {
+            computed.insert(table.0);
+            if tables {
+                copies.push(table);
             }
         }
     }
+    ends.extend(&following);
     let ends: Vec<usize> = ends.into_iter().collect();
-    let copied: BTreeSet<usize> = ranges.iter().map(|&(start, _)| start).collect();
-    for &start in starts.difference(&copied) {
+    computed.extend(copies.iter().map(|&(start, _)| start));
+    for &start in starts
+        .union(&following)
+        .filter(|start| !computed.contains(start))
+    {
         let later = &ends[ends.partition_point(|&end| end <= start)..];
         let end = later.iter().rfind(|&&end| is_stated[end - start]);
-        ranges.extend(end.map(|&end| (start, end)));
+        copies.extend(end.map(|&end| (start, end)));
     }
-    // Data that follows directly, if a copy states its length.
-    let sources = sources_within_blocks(insns, cfg, mentioned);
-    let sources = sources
-        .into_iter()
-        .filter_map(|(start, end)| Some((start, end?, true)));
-    let mut parts: Vec<_> = (ranges.iter().map(|&(start, end)| (start, end, false)))
-        .chain(sources)
-        .collect();
-    parts.sort_unstable();
-    let (mut data_start, mut data_end) = (usize::MAX, 0);
-    for (start, end, is_source) in parts {
-        if !is_source && start > data_end {
-            data_start = start;
-        } else if is_source && !(data_start..=data_end).contains(&start) {
-            continue;
+    copies.sort_unstable();
+    let mut ranges = BTreeSet::new();
+    let mut data_end = 0;
+    for (start, end) in copies {
+        if starts.contains(&start) || following.contains(&start) && start <= data_end {
+            data_end = data_end.max(end);
+            ranges.insert((start, end));
         }
-        data_start = data_start.min(start);
-        data_end = data_end.max(end);
-        ranges.insert((start, end));
     }
     ranges
-}
-
-/// Where the `mentioned` blocks may copy from without a block starting there, with the end of the data if
-/// a copy states its length. The data in front of it was read as a `PUSH` that reaches into it.
-fn sources_within_blocks(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
-    mentioned: &[bool],
-) -> BTreeMap<usize, Option<usize>> {
-    let mut sources = BTreeMap::new();
-    for block in cfg.blocks.values().filter(|b| mentioned[b.start_pc]) {
-        let first = block.start_pc;
-        let block = block_insns(insns, block);
-        let mut found = mentioned_addresses(block, Instruction::imm_as_u64)
-            .filter(|(_, pc)| (first..mentioned.len()).contains(pc) && !cfg.blocks.contains_key(pc))
-            .peekable();
-        if found.peek().is_none() {
-            continue;
-        }
-        let uses = data_uses(block);
-        for (_, pc) in found.filter(|&(at, _)| uses[at] != DataUse::None) {
-            sources.entry(pc).or_insert(None);
-        }
-        let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
-        for [length, start, _] in code_copies(block) {
-            if let (Some(length), Some(start)) = (value(length), value(start))
-                && let Some(end) = sources.get_mut(&start)
-            {
-                *end = (*end).max(Some(start.saturating_add(length)));
-            }
-        }
-    }
-    sources
 }
 
 /// The low 32 bits of a constant. Function pointers of solc have a second address above them.
