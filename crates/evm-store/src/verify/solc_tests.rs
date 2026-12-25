@@ -17,6 +17,9 @@ const FIXTURES: &[&str] = &[
 ];
 const FILE: &str = "src/Vault.sol";
 
+/// `Vault` has a constant that looks like metadata and contains the address of its owner.
+const CONSTANT: &str = include_str!("../../tests/fixtures/solc/constant-0.8.28.json");
+
 fn fixtures() -> impl Iterator<Item = Value> {
     FIXTURES.iter().map(|f| serde_json::from_str(f).unwrap())
 }
@@ -45,6 +48,28 @@ fn bundle(fixture: &Value, contract: &str) -> SubmissionBundle {
 
 fn compiled(fixture: &Value, contract: &str) -> CompiledRuntime {
     read_solc_output(&bundle(fixture, contract), &fixture["output"]).unwrap()
+}
+
+fn runtime(hex: &Value) -> Vec<u8> {
+    hex::decode(hex.as_str().unwrap()).unwrap()
+}
+
+/// `compiled` with the digests that code compiled from other white space confirms.
+fn confirm(compiled: CompiledRuntime, changed: &[u8]) -> CompiledRuntime {
+    let changed = CompiledRuntime {
+        runtime: changed.to_vec(),
+        ..compiled.clone()
+    };
+    with_digests(compiled, &changed)
+}
+
+/// `code` with other bytes in the `ranges`.
+fn invert(code: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
+    let mut code = code.to_vec();
+    for i in ranges.iter().cloned().flatten() {
+        code[i] ^= 0xff;
+    }
+    code
 }
 
 /// What deployment does: write one value per name into every position left open.
@@ -148,20 +173,200 @@ fn an_immutable_has_one_value() {
 fn a_factory_matches_despite_the_source_digest_of_its_child() {
     for fixture in fixtures() {
         let compiled = compiled(&fixture, "Factory");
-        let target = hex::decode(fixture["other_comment_factory"].as_str().unwrap()).unwrap();
-        let report = verify_recompiled(&target, &compiled);
-        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
-        assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
-        assert!(report.reason.contains("embedded metadata digest bytes"));
+        let changed = runtime(&fixture["other_comment_factory"]);
+        let compiled = confirm(compiled, &changed);
+        assert_eq!(compiled.embedded_digests.len(), 1);
+        // The changed source only told where the digest is. The target can have any.
+        let third = invert(&changed, &compiled.embedded_digests);
+        for target in [changed, third] {
+            let report = verify_recompiled(&target, &compiled);
+            assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
+            assert!(report.reason.contains("embedded metadata digest bytes"));
 
-        // Only the digest is free, not the rest of the child or of its metadata.
-        let child = &evm_re::metadata::find_all_metadata(&target)[0];
-        for i in [child.offset - 1, child.offset, child.offset + 1] {
-            let mut other = target.clone();
-            other[i] ^= 1;
-            let report = verify_recompiled(&other, &compiled);
-            assert_ne!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            // Only the digest is free, not the rest of the child or of its metadata.
+            let child = &evm_re::metadata::find_all_metadata(&target)[0];
+            let digest = &compiled.embedded_digests[0];
+            for i in [
+                child.offset - 1,
+                child.offset,
+                child.offset + 1,
+                digest.start - 1,
+                digest.end,
+            ] {
+                let mut other = target.clone();
+                other[i] ^= 1;
+                let report = verify_recompiled(&other, &compiled);
+                assert_ne!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            }
         }
+    }
+}
+
+#[test]
+fn a_constant_that_looks_like_metadata_must_match() {
+    let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
+    let compiled = compiled(&fixture, "Vault");
+    let candidates = digest_candidates(&compiled);
+    assert_eq!(candidates.len(), 2, "the child and the constant");
+
+    let compiled = confirm(compiled, &runtime(&fixture["with_newline"]));
+    assert_eq!(compiled.embedded_digests.len(), 1);
+    let child = compiled.embedded_digests.clone();
+    let constant: Vec<_> = candidates
+        .into_iter()
+        .filter(|range| !child.contains(range))
+        .collect();
+
+    let same_owner = invert(&compiled.runtime, &child);
+    let report = verify_recompiled(&same_owner, &compiled);
+    assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+    for other_owner in [
+        runtime(&fixture["other_owner"]),
+        invert(&compiled.runtime, &constant),
+        invert(&same_owner, &constant),
+    ] {
+        let report = verify_recompiled(&other_owner, &compiled);
+        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+    }
+}
+
+#[test]
+fn a_digest_is_confirmed_by_most_of_its_bytes() {
+    let fixture = fixtures().last().unwrap();
+    let compiled = compiled(&fixture, "Factory");
+    let digest = digest_candidates(&compiled).remove(0);
+    let confirmed = |changed: Range<usize>| {
+        let changed = invert(&compiled.runtime, &[changed]);
+        confirm(compiled.clone(), &changed).embedded_digests
+    };
+    assert_eq!(confirmed(0..0), []);
+    // A real digest next to it that reaches into the constant.
+    assert_eq!(confirmed(digest.start..digest.start + 16), []);
+    assert_eq!(
+        confirmed(digest.start + 2..digest.end),
+        vec![digest.clone()]
+    );
+
+    let mut longer = invert(&compiled.runtime, std::slice::from_ref(&digest));
+    longer.push(0);
+    assert_eq!(confirm(compiled, &longer).embedded_digests, []);
+}
+
+/// CBOR metadata of `entries`, each a key and an encoded value, with its length at the end.
+fn metadata(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cbor = vec![0xa0 + entries.len() as u8];
+    for (key, value) in entries {
+        cbor.push(0x60 + key.len() as u8);
+        cbor.extend_from_slice(key.as_bytes());
+        cbor.extend_from_slice(value);
+    }
+    cbor.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+    cbor
+}
+
+#[test]
+fn only_metadata_that_solc_writes_may_differ_at_the_end() {
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0xfe];
+    let offset = |tail: &[u8]| metadata_offset(&[&code[..], tail].concat());
+
+    let ipfs = [&[0x58, 0x22, 0x12, 0x20][..], &[0x5b; 32]].concat();
+    let swarm = [&[0x58, 0x20][..], &[0x5b; 32]].concat();
+    let release = [0x43, 0, 8, 28];
+    let text = |text: &str| [&[0x78, text.len() as u8][..], text.as_bytes()].concat();
+    let nightly = text("0.8.29-nightly.2025.1.15+commit.a62a9307");
+    let yes = [0xf5];
+    for entries in [
+        &[("ipfs", &ipfs[..]), ("solc", &release)][..],
+        &[("bzzr1", &swarm), ("solc", &release)],
+        &[("ipfs", &ipfs), ("experimental", &yes), ("solc", &nightly)],
+        &[("bzzr0", &swarm)],
+        &[("bzzr0", &swarm), ("experimental", &yes)],
+        &[("solc", &release)],
+    ] {
+        let tail = metadata(entries);
+        assert_eq!(offset(&tail), Some(code.len()), "{entries:?}");
+        for cut in 1..tail.len() {
+            assert_eq!(offset(&tail[..cut]), None);
+        }
+    }
+
+    let hidden = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
+    let not_sha256 = [&[0x58, 0x22, 0x5b, 0x5b][..], &[0x5b; 32]].concat();
+    let numbers = [&[0x98, 0x20][..], &[0x18, 0x5b].repeat(32)].concat();
+    let four = [0x84, 0, 8, 28, 1];
+    let long = text(&format!("0.8.29-{}", "x".repeat(200)));
+    let control = text("0.8.29-nightly.[[[[[[[[[[[[[[[");
+    for entries in [
+        &[("ipfs", &hidden[..]), ("solc", &release)][..],
+        &[("ipfs", &swarm), ("solc", &release)],
+        &[("ipfs", &not_sha256), ("solc", &release)],
+        &[("bzzr1", &ipfs), ("solc", &release)],
+        &[("bzzr1", &swarm), ("ipfs", &ipfs), ("solc", &release)],
+        &[("ipfs", &ipfs), ("ipfs", &ipfs)],
+        &[("solc", &release), ("solc", &release)],
+        &[("ipfs", &ipfs), ("more", &hidden), ("solc", &release)],
+        &[("solc", &hidden)],
+        &[("solc", &numbers)],
+        &[("solc", &four)],
+        &[("solc", &long)],
+        &[("solc", &control)],
+        &[("solc", &yes)],
+        &[("vyper", &release)],
+        &[("solang", &release)],
+    ] {
+        assert_eq!(offset(&metadata(entries)), None, "{entries:?}");
+    }
+    // Vyper puts immutables behind its metadata. The parser counts them as part of it.
+    let mut tail = metadata(&[("vyper", &[0x83, 0, 4, 0])]);
+    tail.extend_from_slice(&[0x5b; 2000]);
+    assert!(evm_re::metadata::parse_metadata(&[&code[..], &tail].concat()).is_some());
+    assert_eq!(offset(&tail), None);
+}
+
+#[test]
+fn code_in_place_of_metadata_is_no_match() {
+    let hidden = [&[0x59, 0x03, 0x00][..], &[0x5b; 0x300]].concat();
+    let ipfs = [&[0x58, 0x22, 0x12, 0x20][..], &[0x11; 32]].concat();
+    let mut behind_vyper = metadata(&[("vyper", &[0x83, 0, 4, 0])]);
+    behind_vyper.extend_from_slice(&[0x5b; 2000]);
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Child");
+        let end = metadata_offset(&compiled.runtime).unwrap();
+        let tier = |tail: &[u8]| {
+            let target = [&compiled.runtime[..end], tail].concat();
+            verify_recompiled(&target, &compiled).tier
+        };
+        let release = [0x43, 0, 8, 1];
+        let other = metadata(&[("ipfs", &ipfs), ("solc", &release)]);
+        assert_eq!(tier(&other), Some(VerificationTier::BytecodeExecMatch));
+        for tail in [&metadata(&[("ipfs", &hidden)]), &behind_vyper] {
+            assert_eq!(tier(tail), Some(VerificationTier::CandidateCompiled));
+        }
+    }
+}
+
+#[test]
+fn without_metadata_the_whole_code_must_match() {
+    let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
+    let mut b = bundle(&fixture, "Vault");
+    for (metadata, without_digest) in [
+        (json!({"appendCBOR": false}), true),
+        (json!({"appendCBOR": true}), false),
+        (json!({"bytecodeHash": "none"}), false),
+    ] {
+        let settings = b.compiler_settings.as_mut().unwrap();
+        settings.insert("metadata".into(), metadata);
+        let compiled = read_solc_output(&b, &fixture["output"]).unwrap();
+        assert_eq!(compiled.without_digest, without_digest);
+
+        // Without metadata, what looks like it is the end of the contract's data.
+        let mut target = compiled.runtime.clone();
+        let end = metadata_offset(&target).unwrap();
+        target[end + 20] ^= 1;
+        let report = verify_recompiled(&target, &compiled);
+        let is_match = report.tier == Some(VerificationTier::BytecodeExecMatch);
+        assert_eq!(is_match, !without_digest);
     }
 }
 
@@ -457,6 +662,33 @@ mod with_fake_compiler {
             .output()
             .unwrap();
         assert!(!running.status.success(), "the child is still running");
+    }
+
+    #[test]
+    fn digests_are_found_by_compiling_twice() {
+        let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
+        let compiled = confirm(
+            compiled(&fixture, "Vault"),
+            &runtime(&fixture["with_newline"]),
+        );
+        let child = &compiled.embedded_digests[0];
+        // The stand-in writes the digest of its input there.
+        let output = fixture["output"].to_string();
+        let output = output.replace(&hex::encode(&compiled.runtime[child.clone()]), "<digest>");
+        assert!(output.contains("<digest>"));
+        let mut b = bundle(&fixture, "Vault");
+        b.sources = BTreeMap::from([(FILE.into(), output)]);
+
+        let mut tier = |target: &[u8]| {
+            b.codehash = keccak256_hex(target);
+            let report = verify_submission_with_compiler(&b, target, &with_solc()).unwrap();
+            (report.tier, report.reason)
+        };
+        let (matching, reason) = tier(&compiled.runtime);
+        assert_eq!(matching, Some(VerificationTier::BytecodeExecMatch));
+        assert!(reason.contains("32 embedded metadata digest bytes"));
+        let (other_owner, _) = tier(&runtime(&fixture["other_owner"]));
+        assert_eq!(other_owner, Some(VerificationTier::CandidateCompiled));
     }
 
     #[test]

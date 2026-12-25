@@ -5,9 +5,7 @@
 //! rules of the solc runner apply to it.
 
 use super::SubmissionBundle;
-use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, release, run_compiler, validate_source_path,
-};
+use super::compiler::{CompiledRuntime, Limits, release, run_compiler, validate_source_path};
 use super::solc::{read_solc_output, solc_settings};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -139,7 +137,11 @@ fn read_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledR
     Ok(compiled)
 }
 
-pub(super) fn compile(submission: &SubmissionBundle, solc: &Path) -> Result<CompiledRuntime> {
+pub(super) fn compile(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    limits: Limits,
+) -> Result<CompiledRuntime> {
     let mut sources = submission.sources.iter();
     let (Some((file, content)), None) = (sources.next(), sources.next()) else {
         bail!("solc before 0.4.11 can only verify a submission with exactly one source file");
@@ -147,7 +149,7 @@ pub(super) fn compile(submission: &SubmissionBundle, solc: &Path) -> Result<Comp
     validate_source_path(file)?;
     let options = options(submission)?;
     let input = content.clone().into_bytes();
-    let output = run_compiler("solc", solc, &options, input, COMPILER_LIMITS, |_| {})?;
+    let output = run_compiler("solc", solc, &options, input, limits, |_| {})?;
     read_output(submission, &output)
 }
 

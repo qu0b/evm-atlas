@@ -5,9 +5,12 @@ With the content "hang in child:<file>" it behaves like the official Vyper binar
 does the work, and only gets the signals that this one can pass on. Its ID is written to the file.
 Some other contents make it use too much of something, see below.
 
+"<digest>" in the content becomes the SHA-256 of the content, like the digest in real metadata.
+
 With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
 """
 
+import hashlib
 import json
 import os
 import signal
@@ -39,4 +42,4 @@ if content == "print without end":
         print("x" * 65536)
 if content.startswith("fail with message of length:"):
     sys.exit("é" * int(content.split(":", 1)[1]))
-print(content)
+print(content.replace("<digest>", hashlib.sha256(content.encode()).hexdigest()))

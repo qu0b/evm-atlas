@@ -144,6 +144,7 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         code
     };
     let mut compiled = CompiledRuntime {
+        embedded_digests: vec![],
         runtime: with_constant(0xaa),
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
