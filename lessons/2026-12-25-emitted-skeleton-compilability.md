@@ -23,7 +23,7 @@
   to compile. It found a solc rule that no contract, unit test, or fuzzing run had hit: an `error`
   cannot have the selector `0x00000000` or `0xffffffff`. It also showed that errors which lose a name
   clash were printed without their known signature.
-  - Not done: `function` as a parameter type (14 signatures). solc accepts `function() external`, but
+  - Not done: `function` as a parameter type (12 signatures). solc accepts `function() external`, but
     it takes two stack slots, which the decoding plan does not model.
 - Retry of: no
 - Killed by: -
