@@ -1,0 +1,298 @@
+{
+  "name": "CustomErrors",
+  "bytecode": "0x60806040526004361015610011575f80fd5b5f3560e01c806316c38b3c146100d457806329dcb0cf146100cf5780633086f9fe146100ca57806356397c35146100c55780635c975abb146100c057806370a08231146100bb5780638da5cb5b146100b6578063987ff31c146100b15780639ecab3f7146100ac578063c28e83fd146100a7578063cd6bd23e146100a25763d5a084e81461009d575f80fd5b6105bf565b610539565b610487565b61042f565b6102ce565b6102a7565b61026c565b610237565b61020f565b61018b565b610140565b3461013257602036600319011261013257600435801515809103610132575f54906001600160a01b038216330361011f5760ff60a01b1990911660a09190911b60ff60a01b16175f55005b63245aecd360e01b5f523360045260245ffd5b5f80fd5b5f91031261013257565b34610132575f366003190112610132576020600154604051908152f35b9181601f840112156101325782359167ffffffffffffffff8311610132576020838186019501011161013257565b346101325760403660031901126101325760043567ffffffffffffffff811161013257366023820112156101325780600401359067ffffffffffffffff8211610132573660248360051b83010111610132576024359067ffffffffffffffff82116101325761020d92610204602493369060040161015d565b9390920161060b565b005b34610132575f366003190112610132576002546040516001600160a01b039091168152602090f35b34610132575f36600319011261013257602060ff5f5460a01c166040519015158152f35b6001600160a01b0381160361013257565b34610132576020366003190112610132576004356102898161025b565b60018060a01b03165f526003602052602060405f2054604051908152f35b34610132575f366003190112610132575f546040516001600160a01b039091168152602090f35b34610132576040366003190112610132576004356102eb8161025b565b5f54602435919060a01c60ff1661042057600154421161041157335f908152600360205260409020548281106103f6578261032591610687565b335f90815260036020526040808220929092556001600160a01b0383168152208054610352908490610699565b90556040518281526001600160a01b0382169033907e0e6e1d52477156459d942cdb0bc0970a404c1ea857ab5b75b5ad32f334dfc190602090a36002546001600160a01b031691823b156101325760405163c668561760e01b81526001600160a01b039290921660048301526024820152905f908290604490829084905af180156103f1576103dd57005b806103eb5f61020d936106ba565b80610136565b6106e1565b63db42144d60e01b5f5233600452602452604482905260645ffd5b630407b05b60e31b5f5260045ffd5b6313d0ff5960e31b5f5260045ffd5b346101325760403660031901126101325760043561044c8161025b565b5f5460243591906001600160a01b0316330361011f57600280546001600160a01b0319166001600160a01b0392909216919091179055600155005b34610132576040366003190112610132576004356104a48161025b565b60243567ffffffffffffffff8111610132576104c490369060040161015d565b5f549092906001600160a01b03163303610508575f928380936104ec604051809481936106ec565b03925af16104f86106f9565b901561050057005b602081519101fd5b60405162461bcd60e51b81526020600482015260096024820152683737ba1037bbb732b960b91b6044820152606490fd5b346101325760203660031901126101325760043567ffffffffffffffff81116101325761056a90369060040161015d565b6020811161059757335f52600360205261059360405f2054604051918291829190602083019252565b0390f35b6105bb6040519283926373f398f960e11b84526020600485015260248401916105eb565b0390fd5b346101325760203660031901126101325760043580156105de57600155005b631a262ea75f526004601cfd5b908060209392818452848401375f828201840152601f01601f1916010190565b9291811561061c5750505035600155565b60408051630c1a3e7b60e01b8152600481019190915260448101839052928491906001600160fb1b0384116101325760646105bb93869560051b8091838801378501858103820160031901602487015201916105eb565b634e487b7160e01b5f52601160045260245ffd5b9190820391821161069457565b610673565b9190820180921161069457565b634e487b7160e01b5f52604160045260245ffd5b90601f8019910116810190811067ffffffffffffffff8211176106dc57604052565b6106a6565b6040513d5f823e3d90fd5b908092918237015f815290565b3d15610733573d9067ffffffffffffffff82116106dc5760405191610728601f8201601f1916602001846106ba565b82523d5f602084013e565b60609056fea164736f6c634300081c000a",
+  "abi": [
+    {
+      "inputs": [],
+      "stateMutability": "nonpayable",
+      "type": "constructor"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256[]",
+          "name": "ids",
+          "type": "uint256[]"
+        },
+        {
+          "internalType": "bytes",
+          "name": "data",
+          "type": "bytes"
+        }
+      ],
+      "name": "BadBatch",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "label",
+          "type": "string"
+        }
+      ],
+      "name": "BadLabel",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Expired",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "account",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "available",
+          "type": "uint256"
+        },
+        {
+          "internalType": "uint256",
+          "name": "required",
+          "type": "uint256"
+        }
+      ],
+      "name": "InsufficientBalance",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "LowLevel",
+      "type": "error"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "caller",
+          "type": "address"
+        }
+      ],
+      "name": "NotOwner",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "Paused",
+      "type": "error"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "from",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "amount",
+          "type": "uint256"
+        }
+      ],
+      "name": "Moved",
+      "type": "event"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "balanceOf",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256[]",
+          "name": "ids",
+          "type": "uint256[]"
+        },
+        {
+          "internalType": "bytes",
+          "name": "data",
+          "type": "bytes"
+        }
+      ],
+      "name": "batch",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "deadline",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "string",
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "name": "label",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "ledger",
+      "outputs": [
+        {
+          "internalType": "contract ILedger",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "value",
+          "type": "uint256"
+        }
+      ],
+      "name": "lowLevel",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "to",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "amount",
+          "type": "uint256"
+        }
+      ],
+      "name": "move",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "owner",
+      "outputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "paused",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "target",
+          "type": "address"
+        },
+        {
+          "internalType": "bytes",
+          "name": "data",
+          "type": "bytes"
+        }
+      ],
+      "name": "relay",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract ILedger",
+          "name": "next",
+          "type": "address"
+        },
+        {
+          "internalType": "uint256",
+          "name": "until",
+          "type": "uint256"
+        }
+      ],
+      "name": "setLedger",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "value",
+          "type": "bool"
+        }
+      ],
+      "name": "setPaused",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    }
+  ]
+}

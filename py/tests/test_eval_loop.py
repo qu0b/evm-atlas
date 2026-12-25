@@ -4,6 +4,9 @@ import json
 import math
 import sqlite3
 
+import pytest
+import zstandard
+
 from evm_atlas.eval_loop import (
     abi_signature,
     canonical_abi_type,
@@ -856,6 +859,94 @@ def test_evaluate_store_compiler_column_and_deterministic_diagnostics(tmp_path):
             for predicted, count in bucket.items():
                 dest[predicted] = dest.get(predicted, 0) + count
     assert merged == report["mutability_confusion"]
+
+
+def _error(name, *types):
+    return {"type": "error", "name": name, "inputs": [{"type": t} for t in types]}
+
+
+def _selector(signature):
+    return keccak256_hex(signature)[:10]
+
+
+def test_custom_errors_scored_without_builtins():
+    abi = [_error("Paused"), _error("NotOwner", "address"), {"type": "error", "name": ""}]
+    analysis = {
+        "symbolic": {
+            "revert_selectors": [
+                _selector("Paused()").upper().replace("0X", "0x"),
+                _selector("Error(string)"),
+                _selector("Panic(uint256)"),
+                "0xdeadbeef",
+                None,
+            ]
+        }
+    }
+    result, _ = evaluate_contract(abi, analysis)
+    assert (result.gt_errors, result.pred_errors, result.tp_errors) == (2, 2, 1)
+    assert result.missed_errors == [f"{_selector('NotOwner(address)')} (NotOwner(address))"]
+    assert result.extra_errors == ["0xdeadbeef"]
+    assert result.attainable_errors is None and result.attainable_events is None
+
+
+@pytest.mark.parametrize(
+    "analysis", [None, {}, {"symbolic": None}, {"symbolic": {"revert_selectors": "0xdeadbeef"}}]
+)
+def test_custom_errors_tolerate_malformed_analysis(analysis):
+    result, _ = evaluate_contract([_error("Paused")], analysis)
+    assert (result.gt_errors, result.pred_errors, result.tp_errors) == (1, 0, 0)
+
+
+# Paused() is 0x9e87fac8, so solc may drop its three trailing zero bits.
+@pytest.mark.parametrize(
+    ("code", "attainable"),
+    [
+        ("639e87fac860e01b", 1),  # PUSH4 selector, SHL 224
+        ("6313d0ff5960e31b", 1),  # PUSH4 selector >> 3, SHL 227
+        ("7f9e87fac8" + "00" * 28, 1),  # PUSH32, left-aligned
+        ("00fe9e87fac8" + "00" * 28, 1),  # data section, loaded with CODECOPY
+        ("6313d0ff5860e31b", 0),  # another constant
+        ("629e87fa60c81b", 0),  # only part of the selector
+        ("63", 0),  # truncated PUSH
+        ("", 0),
+    ],
+)
+def test_attainable_errors_by_encoding(code, attainable):
+    result, _ = evaluate_contract([_error("Paused")], {}, code=bytes.fromhex(code))
+    assert result.attainable_errors == attainable
+
+
+def test_attainable_never_falls_below_what_was_found():
+    analysis = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
+    result, _ = evaluate_contract([_error("Paused")], analysis, code=b"\x00")
+    assert result.tp_errors == result.attainable_errors == 1
+
+
+def test_store_reports_attainable_recall_only_with_all_bytecode(tmp_path):
+    topic = keccak256_hex("Ping()")
+    abi = [{"type": "event", "name": n, "inputs": []} for n in ("Ping", "NeverEmitted")]
+    found = {"dispatch": {"events": [{"topic0": topic}]}}
+    db = tmp_path / "eval.db"
+    _create_eval_db(db, [("0x01", "A", "0.8.20", abi, found), ("0x02", "B", "0.8.20", abi, {})])
+    events = evaluate_store(db)["events"]
+    assert events["recall"] == 0.25 and "attainable" not in events
+
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE bytecodes ADD COLUMN bytecode_zstd BLOB")
+    blob = zstandard.ZstdCompressor(write_content_size=False).compress(
+        bytes.fromhex("7f" + topic[2:] + "5f5fa1")
+    )
+    conn.execute("UPDATE bytecodes SET bytecode_zstd = ? WHERE codehash = '0x01'", (blob,))
+    conn.commit()
+    assert "attainable" not in evaluate_store(db)["events"]
+
+    conn.execute("UPDATE bytecodes SET bytecode_zstd = ?", (blob,))
+    conn.commit()
+    conn.close()
+    report = evaluate_store(db)
+    assert report["events"]["attainable"] == 2
+    assert report["events"]["attainable_recall"] == 0.5
+    assert report["by_stratum"]["solidity 0.8"]["events"] == report["events"]
 
 
 def test_llm_config_defaults(monkeypatch):

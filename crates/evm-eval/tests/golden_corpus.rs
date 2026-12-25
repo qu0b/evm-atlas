@@ -82,7 +82,19 @@ fn golden_corpus_meets_coverage_requirements() {
             entry.id
         );
         assert_eq!(entry.license, "MIT", "{} license", entry.id);
-        assert_eq!(entry.provenance, "synthetic", "{} provenance", entry.id);
+        match entry.provenance.as_str() {
+            "synthetic" => {}
+            "compiled" => {
+                let source = dir.join(format!("sources/{}.sol", entry.name));
+                let text = fs::read_to_string(&source).expect("source of compiled fixture");
+                assert!(
+                    text.starts_with("// SPDX-License-Identifier: MIT\n"),
+                    "{} source license",
+                    entry.id
+                );
+            }
+            other => panic!("unexpected provenance {other} for {}", entry.id),
+        }
 
         let contract_path = dir.join(&entry.path);
         let file_bytes = fs::metadata(&contract_path).unwrap().len() as usize;
@@ -207,8 +219,8 @@ fn golden_corpus_passes_current_baseline() {
         "golden corpus regressed against baseline: {:?}",
         outcome.regressions
     );
-    assert_eq!(outcome.report.scores.contracts_evaluated, 24);
-    assert_eq!(outcome.baseline.contracts, 24);
+    assert_eq!(outcome.report.scores.contracts_evaluated, 28);
+    assert_eq!(outcome.baseline.contracts, 28);
     assert_eq!(
         BaselineMetrics::from_scores(&outcome.report.scores),
         outcome.baseline.baseline,
@@ -234,6 +246,9 @@ fn gate_fails_when_any_threshold_is_raised() {
         "event_precision",
         "event_recall",
         "event_f1",
+        "error_precision",
+        "error_recall",
+        "error_f1",
         "mutability_accuracy",
     ] {
         let mut raised = original.clone();
@@ -349,7 +364,7 @@ fn gate_rejects_baseline_contract_count_mismatch() {
     let mut baseline: Value =
         serde_json::from_str(&fs::read_to_string(golden_dir().join("baseline.json")).unwrap())
             .unwrap();
-    baseline["contracts"] = json!(23);
+    baseline["contracts"] = json!(27);
     fs::write(
         &baseline_path,
         serde_json::to_string_pretty(&baseline).unwrap(),
@@ -358,7 +373,7 @@ fn gate_rejects_baseline_contract_count_mismatch() {
     let err = run_gate(&golden_dir(), &baseline_path).unwrap_err();
     let message = format!("{err:#}");
     assert!(
-        message.contains("baseline expects 23 contracts but corpus evaluated 24"),
+        message.contains("baseline expects 27 contracts but corpus evaluated 28"),
         "{message}"
     );
     let _ = fs::remove_dir_all(dir);
@@ -388,8 +403,9 @@ fn binary_exit_codes_and_markdown_summary() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("selector_f1=1.0000"));
-    assert!(stdout.contains("event_f1=0.9655"));
-    assert!(stdout.contains("mutability_accuracy=0.9855"));
+    assert!(stdout.contains("event_f1=0.9697"));
+    assert!(stdout.contains("error_f1=0.1333"));
+    assert!(stdout.contains("mutability_accuracy=0.9915"));
     assert!(stdout.contains("eval-gate: PASS"));
     let markdown = fs::read_to_string(&summary).unwrap();
     assert!(markdown.contains("### Offline golden eval gate"));

@@ -22,6 +22,14 @@ uv run evm-atlas-py compile-rate --db "$CATALOG" --solc /path/to/solc-0.8.28
   scores whatever analyses are stored, which in a shared catalog may come from another build.
 - Pass `compile-rate` an explicit solc. A `solc-select` shim can resolve to another version inside
   a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
+- Custom errors are scored like events. Errors the ABI does not list are not always wrong: they can
+  come from inline assembly or from embedded creation code.
+- `attainable` counts the declared events or errors that are recovered or whose constant occurs in
+  the bytecode. ABIs also list ones the code never uses, so compare `attainable_recall`, not
+  `recall`, with 1.0. It is an upper bound: a constant can occur for another reason.
+- An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
+  reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
+  always an error from solc 0.5 on.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout both commands omit per-contract output and pool strata smaller than five contracts,

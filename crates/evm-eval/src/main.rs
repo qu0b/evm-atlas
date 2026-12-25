@@ -20,7 +20,7 @@ struct Cli {
     /// Optional Markdown summary destination (defaults to $GITHUB_STEP_SUMMARY when set).
     #[arg(long)]
     summary_file: Option<PathBuf>,
-    /// Print per-contract missed/extra selectors and events.
+    /// Print per-contract missed/extra selectors, events, and custom errors.
     #[arg(long)]
     verbose: bool,
 }
@@ -37,6 +37,10 @@ fn print_report(outcome: &GateOutcome, verbose: bool) {
         scores.events.precision, scores.events.recall, scores.events.f1
     );
     println!(
+        "error_precision={:.4} error_recall={:.4} error_f1={:.4}",
+        scores.errors.precision, scores.errors.recall, scores.errors.f1
+    );
+    println!(
         "mutability_accuracy={:.4} (exact={}, checked={})",
         scores.mutability.accuracy, scores.mutability.exact, scores.mutability.checked
     );
@@ -47,18 +51,22 @@ fn print_report(outcome: &GateOutcome, verbose: bool) {
                 || !result.extra_selectors.is_empty()
                 || !result.missed_events.is_empty()
                 || !result.extra_events.is_empty()
+                || !result.missed_errors.is_empty()
+                || !result.extra_errors.is_empty()
                 || !result.mutability_mismatches.is_empty();
             if !has_findings {
                 continue;
             }
             println!(
-                "contract {} ({}): missed_selectors={:?} extra_selectors={:?} missed_events={:?} extra_events={:?} mutability_mismatches={:?}",
+                "contract {} ({}): missed_selectors={:?} extra_selectors={:?} missed_events={:?} extra_events={:?} missed_errors={:?} extra_errors={:?} mutability_mismatches={:?}",
                 result.contract_name,
                 result.compiler_version,
                 result.missed_selectors,
                 result.extra_selectors,
                 result.missed_events,
                 result.extra_events,
+                result.missed_errors,
+                result.extra_errors,
                 result.mutability_mismatches
             );
         }
