@@ -5,7 +5,7 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_TIMEOUT, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
+    COMPILER_LIMITS, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
     validate_source_path,
 };
 use super::{ImmutableRange, SubmissionBundle};
@@ -106,7 +106,7 @@ pub fn compile_submission_with_solc(
 ) -> Result<CompiledRuntime> {
     let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
     let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
-    let output = run_standard_json("solc", &solc, input, COMPILER_TIMEOUT, |_| {})?;
+    let output = run_standard_json("solc", &solc, input, COMPILER_LIMITS, |_| {})?;
     let output: Value =
         serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
     read_solc_output(submission, &output)

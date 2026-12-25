@@ -306,6 +306,7 @@ fn a_directory_provides_the_compiler_for_each_version() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use crate::verify::compiler::Limits;
     use std::time::Duration;
 
     fn fake_solc() -> PathBuf {
@@ -326,15 +327,17 @@ mod with_fake_compiler {
         };
         let long = "x".repeat(1 << 20);
         let output =
-            run_standard_json("solc", &fake_solc(), input(&long), COMPILER_TIMEOUT, |_| {})
-                .unwrap();
+            run_standard_json("solc", &fake_solc(), input(&long), COMPILER_LIMITS, |_| {}).unwrap();
         assert_eq!(output.len(), long.len() + 1);
 
         let err = run_standard_json(
             "solc",
             &fake_solc(),
             input("hang"),
-            Duration::from_secs(1),
+            Limits {
+                time: Duration::from_secs(1),
+                ..COMPILER_LIMITS
+            },
             |_| {},
         )
         .unwrap_err();
@@ -345,11 +348,63 @@ mod with_fake_compiler {
             "solc",
             Path::new("false"),
             input(&long),
-            COMPILER_TIMEOUT,
+            COMPILER_LIMITS,
             |_| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("solc exited with"), "{err}");
+    }
+
+    fn run(content: &str, limits: Limits) -> Result<String, String> {
+        let input = json!({"sources": {"a": {"content": content}}}).to_string();
+        run_standard_json("solc", &fake_solc(), input.into(), limits, |_| {})
+            .map(|output| String::from_utf8(output).unwrap())
+            .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn a_compiler_that_prints_too_much_is_stopped() {
+        let limits = |output_bytes| Limits {
+            output_bytes,
+            ..COMPILER_LIMITS
+        };
+        let err = run("print without end", limits(1 << 20)).unwrap_err();
+        assert_eq!(err, "solc printed more than 1048576 bytes");
+
+        // Four bytes with the line break.
+        assert_eq!(run("abc", limits(4)).unwrap(), "abc\n");
+        assert!(run("abc", limits(3)).unwrap_err().contains("more than 3"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_compiler_cannot_take_all_memory() {
+        let limits = Limits {
+            memory_kib: 1 << 20,
+            ..COMPILER_LIMITS
+        };
+        let err = run("allocate MiB:2048", limits).unwrap_err();
+        assert!(err.contains("MemoryError"), "{err}");
+        // The same amount is fine with the limit for real compilations.
+        let output = run("allocate MiB:2048", COMPILER_LIMITS).unwrap();
+        assert_eq!(output, "2147483648\n");
+    }
+
+    #[test]
+    fn long_messages_of_a_compiler_are_cut() {
+        // More than a pipe holds: the compiler must not wait for a reader.
+        let err = run("fail with message of length:1000000", COMPILER_LIMITS).unwrap_err();
+        assert!(err.contains("solc exited with"), "{err}");
+        assert!(err.contains("éé") && err.ends_with(" [...]"), "{err}");
+        assert!(err.len() < 5000, "{}", err.len());
+        let err = run("fail with message of length:3", COMPILER_LIMITS).unwrap_err();
+        assert!(err.ends_with(": ééé"), "{err}");
+
+        let error = |len| [json!({"severity": "error", "message": "é".repeat(len)})];
+        let err = check_errors("solc", &error(1_000_000)).unwrap_err();
+        assert!(err.to_string().len() < 5000);
+        let err = check_errors("solc", &error(3)).unwrap_err();
+        assert_eq!(err.to_string(), "solc compilation failed: ééé");
     }
 
     #[test]
@@ -359,7 +414,10 @@ mod with_fake_compiler {
         let input = serde_json::to_vec(&json!({"sources": {"a": {"content": content}}})).unwrap();
         // On a busy machine the child may not have started after the first limit.
         let child = [1, 4, 16, 50].into_iter().find_map(|seconds| {
-            let limit = Duration::from_secs(seconds);
+            let limit = Limits {
+                time: Duration::from_secs(seconds),
+                ..COMPILER_LIMITS
+            };
             let err = run_standard_json("solc", &fake_solc(), input.clone(), limit, |_| {});
             assert!(err.unwrap_err().to_string().contains("did not finish"));
             let id = fs::read_to_string(&file).ok()?;

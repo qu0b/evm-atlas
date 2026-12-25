@@ -12,8 +12,26 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-/// Longest time one compilation may take. Large `viaIR` contracts need more than a minute.
-pub(super) const COMPILER_TIMEOUT: Duration = Duration::from_secs(600);
+/// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
+/// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    pub time: Duration,
+    /// Address space of each process, in KiB. Not every system can limit it (macOS cannot).
+    pub memory_kib: u64,
+    pub output_bytes: usize,
+}
+
+/// The largest of 42 mainnet contracts needed 620 MB and printed 5 MB. Large `viaIR` contracts need more
+/// than a minute.
+pub(super) const COMPILER_LIMITS: Limits = Limits {
+    time: Duration::from_secs(600),
+    memory_kib: 4 << 20,
+    output_bytes: 64 << 20,
+};
+
+/// How much of a compiler's messages is kept. They quote the sources, so they can be of any size.
+const MAX_MESSAGE_BYTES: usize = 4096;
 
 /// Runtime bytecode as the compiler emits it: positions whose value is only known at deployment
 /// are zero.
@@ -154,17 +172,52 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The command `compiler --standard-json`, with limited memory where the system supports it.
+fn limited_command(compiler: &Path, limits: Limits) -> Command {
+    #[cfg(unix)]
+    let mut command = {
+        // The standard library cannot set the limit. The shell replaces itself with the compiler, so
+        // signals reach it. The variables are those that shells add; Vyper's output depends on the
+        // number of them.
+        const SCRIPT: &str = "ulimit -v \"$0\" 2>/dev/null; unset PWD OLDPWD SHLVL; exec \"$@\"";
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", SCRIPT, &limits.memory_kib.to_string()])
+            .arg(compiler);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = {
+        let _ = limits.memory_kib;
+        Command::new(compiler)
+    };
+    command.arg("--standard-json");
+    command
+}
+
+/// The beginning of `message`, cut to [`MAX_MESSAGE_BYTES`].
+pub(crate) fn shorten(message: &str) -> String {
+    let message = message.trim();
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return message.to_string();
+    }
+    let mut end = MAX_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [...]", &message[..end])
+}
+
 /// Run `compiler --standard-json` (`name` is for messages). `configure` can change the command, for example its environment.
 pub(super) fn run_standard_json(
     name: &str,
     compiler: &Path,
     input: Vec<u8>,
-    timeout: Duration,
+    limits: Limits,
     configure: impl FnOnce(&mut Command),
 ) -> Result<Vec<u8>> {
     let dir = EmptyDir::new()?;
-    let mut command = Command::new(compiler);
-    command.arg("--standard-json");
+    let mut command = limited_command(compiler, limits);
     configure(&mut command);
     let mut child = command
         .current_dir(&dir.0)
@@ -191,16 +244,37 @@ pub(super) fn run_standard_json(
     thread::spawn(move || {
         let errors = thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
+            // Read everything, or the compiler would wait. Keep one byte more than is shown.
+            let _ = (&mut stderr)
+                .take(MAX_MESSAGE_BYTES as u64 + 1)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
             buf
         });
         let mut buf = Vec::new();
-        let read = stdout.read_to_end(&mut buf).map(|_| buf);
-        let _ = sender.send((read, errors.join().unwrap_or_default()));
+        let read = (&mut stdout)
+            .take(limits.output_bytes as u64 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        // The compiler may still be running if it has more to print.
+        let _ = match read {
+            Ok(buf) if buf.len() > limits.output_bytes => sender.send(None),
+            read => sender.send(Some((read, errors.join().unwrap_or_default()))),
+        };
     });
-    let Ok((stdout, stderr)) = finished.recv_timeout(timeout) else {
-        stop(&mut child);
-        bail!("{name} did not finish within {} seconds", timeout.as_secs());
+    let (stdout, stderr) = match finished.recv_timeout(limits.time) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            stop(&mut child);
+            bail!("{name} printed more than {} bytes", limits.output_bytes);
+        }
+        Err(_) => {
+            stop(&mut child);
+            bail!(
+                "{name} did not finish within {} seconds",
+                limits.time.as_secs()
+            );
+        }
     };
     let status = child
         .wait()
@@ -208,7 +282,7 @@ pub(super) fn run_standard_json(
     if !status.success() {
         bail!(
             "{name} exited with {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
+            shorten(&String::from_utf8_lossy(&stderr))
         );
     }
     stdout.context("failed to read compiler output")
@@ -228,7 +302,7 @@ pub(super) fn check_errors(name: &str, errors: &[Value]) -> Result<()> {
         })
         .collect();
     if !errors.is_empty() {
-        bail!("{name} compilation failed: {}", errors.join("; "));
+        bail!("{name} compilation failed: {}", shorten(&errors.join("; ")));
     }
     Ok(())
 }
