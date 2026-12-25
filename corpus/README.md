@@ -134,6 +134,9 @@ every mutability is as strict as possible. A miss, an extra event, or a wrong mu
 an engine error, not a limit of the ABI, and 1.0 is reachable. It needs no network and takes
 about half a minute for 400 Solidity contracts. Vyper starts slowly: allow 2 CPU seconds per contract.
 
+- The Solidity programs also cover what makes control flow and storage hard to follow: recursion, calls
+  through function pointers, `try`/`catch`, loops with `break` and `continue`, reentrancy locks in
+  persistent and transient storage, and libraries that receive storage by reference.
 - Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
   is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
 - After fixing what one seed shows, measure with a new seed.

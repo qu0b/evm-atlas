@@ -48,6 +48,29 @@ _VALUE_TYPES = (
 )
 _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "uint8", "string")
 _RECORD = "struct Record { uint256 count; address owner; bool open; }"
+_SET, _LEDGER = "Sets.Set", "Ledgers.Ledger"
+# Storage is passed to these by reference, so one piece of code serves several variables.
+_LIBRARIES = """library Sets {
+struct Set { bytes32[] items; mapping(bytes32 => uint256) places; }
+function add(Set storage set, bytes32 item) internal {
+if (set.places[item] != 0) return;
+set.items.push(item); set.places[item] = set.items.length;
+}
+function remove(Set storage set, bytes32 item) internal {
+uint256 place = set.places[item]; if (place == 0) return;
+bytes32 last = set.items[set.items.length - 1];
+set.items[place - 1] = last; set.places[last] = place; delete set.places[item];
+}
+function rank(Set storage set, bytes32 item) internal view returns (uint256) {
+return set.items.length - set.places[item];
+}
+}
+library Ledgers {
+struct Ledger { mapping(address => uint256) balances; }
+function move(Ledger storage ledger, address to, uint256 amount) internal {
+ledger.balances[msg.sender] -= amount; ledger.balances[to] += amount;
+}
+}"""
 _MODIFIERS = {"write": "", "payable": " payable", "view": " view", "pure": " pure"}
 
 
@@ -115,9 +138,11 @@ class _Generator:
     They all succeed if every parameter is zero and every storage array is long enough.
     """
 
-    def __init__(self, rng: random.Random, version: Version) -> None:
+    def __init__(self, rng: random.Random, version: Version, *, transient: bool = False) -> None:
         self.rng = rng
         self.version = version
+        self.lock_type = rng.choice(("uint256", "uint256 transient" if transient else "bool"))
+        self.uses_lock = False
         self.scope: list[tuple[str, str]] = []
         # Parameters with one use each, so that the check or loop using them can go either way.
         self.free: list[str] = []
@@ -139,7 +164,7 @@ class _Generator:
         rng = self.rng
         keys = tuple(rng.choice(_KEY_TYPES) for _ in range(rng.choice((0, 0, 0, 1, 1, 2))))
         array = rng.choice(("", "", "", "", "[]", f"[{rng.randint(2, 5)}]"))
-        value = rng.choice((*_VALUE_TYPES, "string", "Record"))
+        value = rng.choice((*_VALUE_TYPES, "string", "Record", _SET, _LEDGER))
         return _Variable(name, keys, array, value)
 
     def _signature(self, name: str) -> _Signature:
@@ -196,6 +221,10 @@ class _Generator:
             text, kind = f"({text}.count ^ uint256(uint160({text}.owner)))", "uint256"
         elif kind == "string":
             text, kind = f"bytes({text}).length", "uint256"
+        elif kind == _SET:
+            text, kind = f"{text}.rank({self.unknown('bytes32')})", "uint256"
+        elif kind == _LEDGER:
+            text, kind = f"{text}.balances[{self.unknown('address')}]", "uint256"
         return self.convert(text, kind, wanted)
 
     def unknown(self, wanted: str) -> str:
@@ -233,7 +262,12 @@ class _Generator:
         if roll < 0.9 and depth < 2:
             left, right = (self.expression("uint256", depth + 1) for _ in range(2))
             if rng.random() < 0.2:
-                return self.convert(f"keccak256(abi.encode({left}, {right}))", "bytes32", wanted)
+                # The last two call a precompile, which a `pure` function may.
+                function = rng.choice(("keccak256", "keccak256", "sha256", "ripemd160"))
+                if function == "ripemd160":
+                    text = f"address(ripemd160(abi.encode({left}, {right})))"
+                    return self.convert(text, "address", wanted)
+                return self.convert(f"{function}(abi.encode({left}, {right}))", "bytes32", wanted)
             operator = rng.choice(("+", "-", "*", "&", "|", "^", ">>"))
             if operator in "+-*":  # these revert on overflow, but not if the right side is zero
                 zeroes = [n for k, n in self.scope if k == "uint256" and n.startswith("argument")]
@@ -245,8 +279,9 @@ class _Generator:
 
     def parameter(self, kind: str) -> str:
         """Add a parameter that nothing else in the function depends on."""
-        self.free.append(f"{kind} free{len(self.free)}")
-        return self.free[-1].split()[1]
+        name = f"free{len(self.free)}"
+        self.free.append(f"{kind} {name}")
+        return name
 
     def condition(self) -> str:
         """Return a condition that can be true and can be false, whatever happened before."""
@@ -266,7 +301,21 @@ class _Generator:
         return f"require({self.condition()}, {self.literal('string')});"
 
     def write(self, variable: _Variable) -> str:
-        kind = variable.value
+        kind, roll = variable.value, self.rng.random()
+        if kind == _SET:
+            method = self.rng.choice(("add", "remove"))
+            return f"{self.place(variable)}.{method}({self.unknown('bytes32')});"
+        if kind == _LEDGER:
+            to, amount = self.unknown("address"), self.parameter("uint256")
+            return f"{self.place(variable)}.move({to}, {amount});"
+        if roll < 0.1:
+            return f"delete {self.place(variable, whole_array=self.rng.random() < 0.5)};"
+        if kind == "Record" and roll < 0.4:
+            count, is_open = self.expression("uint256", 1), self.expression("bool", 1)
+            return (
+                f"{{ Record storage record = {self.place(variable)}; "
+                f"record.count = {count}; record.open = {is_open}; }}"
+            )
         if kind == "Record":
             members = ("uint256", "address", "bool")
             value = f"Record({', '.join(self.expression(member, 1) for member in members)})"
@@ -280,15 +329,38 @@ class _Generator:
 
     def interact(self) -> str:
         """Call another contract, which also puts a selector in memory without reverting."""
-        target = self.expression("address", 1)
         if self.rng.random() < 0.3:
             return "new Child();"
+        target = self.unknown("address")  # as a constant it could be a precompile, which is `pure`
         return f"ICallee({target}).notify{self.rng.randrange(2)}({self.expression('uint256', 1)});"
 
     def local(self) -> str:
         kind = self.rng.choice(_VALUE_TYPES)
         statement = f"{kind} local{len(self.scope)} = {self.expression(kind)};"
         self.scope.append((kind, f"local{len(self.scope)}"))
+        return statement
+
+    def nest(self, statement: str) -> str:
+        """Put a statement behind control flow that may or may not reach it."""
+        form = self.rng.choice(("", "", "", "for", "each", "while", "if", "try"))
+        if form == "for":
+            return f"for (uint256 i = 0; i < {self.parameter('uint8')}; i++) {{ {statement} }}"
+        if form == "each":
+            items = self.parameter("uint256[] memory")
+            return f"for (uint256 i = 0; i < {items}.length; i++) {{ {statement} }}"
+        if form == "while":
+            return (
+                f"uint256 step = 0; while (step < {self.parameter('uint256')}) {{ step++; "
+                f"if ({self.condition()}) continue; {statement} if ({self.condition()}) break; }}"
+            )
+        if form == "if":
+            first, second, third = (self.condition() for _ in range(3))
+            return (
+                f"if ({first} && ({second} || {third})) {{ {statement} }} else {{ {self.check()} }}"
+            )
+        if form == "try" and self.version >= (0, 6, 0):
+            call = f"ICallee({self.unknown('address')}).peek()"
+            return f"try {call} returns (uint256) {{ {statement} }} catch {{ {self.check()} }}"
         return statement
 
     def function(self, level: str, purpose: Callable[[], str], result: str = "") -> None:
@@ -307,38 +379,59 @@ class _Generator:
         statement = purpose()
         if result:
             lines.append(f"return {statement};")
-        elif rng.random() < 0.2:
-            bound = self.parameter("uint8")
-            lines.append(f"for (uint256 i = 0; i < {bound}; i++) {{ {statement} }}")
         else:
-            lines.append(statement)
+            lines.append(self.nest(statement))
         body = " ".join(lines)
         if self.version >= (0, 8, 0) and rng.random() < 0.2 and not result:
             body = f"unchecked {{ {body} }}"
-        declared += self.free
-        parameters = ", ".join(declared)
-        arguments = ", ".join(parameter.split()[-1] for parameter in declared)
+        form = rng.choice(("", "", "", "", "inner", "inner", "recursive", "pointer"))
         name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
         returns = " returns (uint256)" if result else ""
         modifier = _MODIFIERS[level]
-        text = f"function {name}({parameters}) public{modifier}{returns} {{ {body} }}"
-        if rng.random() < 0.25:
-            inner = modifier.replace(" payable", "")
-            text = (
-                f"function {name}({parameters}) public{modifier}{returns} "
-                f"{{ {result} inner_{name}({arguments}); }}\n"
+        inner = modifier.replace(" payable", "")
+        if level in ("write", "payable") and rng.random() < 0.15:
+            self.uses_lock = True
+            modifier += " locked"
+        helpers = []
+        if form == "pointer":  # to one of two functions, as only the caller knows
+            self.scope = self.scope[: len(types)]  # the locals belong to the other function
+            choice = self.condition()
+            other = f"{result} {purpose()}{';' * bool(result)}"
+        if form == "recursive":
+            depth = self.parameter("uint256")
+        declared += self.free
+        parameters = ", ".join(declared)
+        arguments = ", ".join(parameter.split()[-1] for parameter in declared)
+        if form == "recursive":
+            again = f"{result} inner_{name}({arguments});"
+            leave = " return;" if not result and rng.random() < 0.5 else ""
+            body = f"if ({depth} != 0) {{ {depth}--; {again}{leave} }} {body}"
+        if form:
+            helpers.append(
                 f"function inner_{name}({parameters}) internal{inner}{returns} {{ {body} }}"
             )
-        self.functions.append(text)
+            body = f"{result} inner_{name}({arguments});"
+        if form == "pointer":
+            helpers.append(
+                f"function other_{name}({parameters}) internal{inner}{returns} {{ {other} }}"
+            )
+            kinds = ", ".join(parameter.rsplit(" ", 1)[0] for parameter in declared)
+            body = (
+                f"function({kinds}) internal{inner}{returns} target = inner_{name}; "
+                f"if ({choice}) target = other_{name}; {result} target({arguments});"
+            )
+        text = f"function {name}({parameters}) public{modifier}{returns} {{ {body} }}"
+        self.functions.append("\n".join([text, *helpers]))
 
     # Contract
 
     def source(self) -> str:
         """Return Solidity source in which every declared item is used by some function."""
         rng = self.rng
-        declarations = [_RECORD]
+        declarations = [_RECORD, f"using Sets for {_SET}; using Ledgers for {_LEDGER};"]
         for variable in self.variables:
-            public = rng.random() < 0.3
+            # Arrays and mappings inside a struct are left out of its getter, so these have none.
+            public = rng.random() < 0.3 and variable.value not in (_SET, _LEDGER)
             declarations.append(variable.declaration("public" if public else "internal"))
             if rng.random() < 0.7:
                 level = "payable" if rng.random() < 0.2 else "write"
@@ -362,6 +455,13 @@ class _Generator:
             declarations.append(f"{kind} constant {name} = {self.literal(kind)};")
         for kind, name in self.immutables:
             declarations.append(f"{kind} immutable {name} = {self.literal(kind)};")
+        if self.uses_lock:
+            free, taken = ("false", "true") if self.lock_type == "bool" else ("0", "1")
+            declarations.append(f"{self.lock_type} internal lock;")
+            declarations.append(
+                f'modifier locked() {{ require(lock == {free}, "locked"); '
+                f"lock = {taken}; _; lock = {free}; }}"
+            )
         if rng.random() < 0.3:
             keyword = "receive" if self.version >= (0, 6, 0) else "function"
             declarations.append(f"{keyword}() external payable {{}}")
@@ -371,7 +471,9 @@ class _Generator:
                 "pragma solidity >=0.4.22;",
                 "interface ICallee {",
                 "function notify0(uint256) external; function notify1(uint256) external;",
+                "function peek() external view returns (uint256);",
                 "}",
+                _LIBRARIES,
                 "contract Child {",
                 "event Born(address); constructor() public { emit Born(msg.sender); }",
                 "function hatch() public { emit Born(address(this)); }",
@@ -416,7 +518,9 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         outcome = generate_vyper(compiler.path, compiler.version, rng)
         return outcome if isinstance(outcome, str) else Generated(compiler, *outcome)
     settings = random_settings(rng, compiler.version)
-    source = _Generator(rng, compiler.version).source()
+    # Without an EVM version, solc targets the newest fork it knows.
+    can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
+    source = _Generator(rng, compiler.version, transient=can_tstore).source()
     outputs = ["abi", "evm.deployedBytecode"]
     if compiler.version >= (0, 5, 13):
         outputs.append("storageLayout")

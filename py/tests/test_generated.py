@@ -77,8 +77,41 @@ def test_checks_can_pass_and_fail():
 
 def test_checked_arithmetic_cannot_always_overflow():
     for seed in range(30):
-        for right in re.findall(r" [-+*] ([^ )]+\)?)", source(seed)):
+        for right in re.findall(r" [-+*] ([^ )]+\)?)", body_of(source(seed))):
             assert right.startswith("argument") or right.startswith("uint256(0)")
+
+
+def test_draws_every_construct():
+    """One missing from all of these seeds is no longer generated."""
+    text = "\n".join(source(seed) for seed in range(60))
+    functions = re.findall(r"^function (\w+)\(.*?\{(.*)", text, re.M)
+    assert any(f"{name}(" in body for name, body in functions)  # recursion
+    for construct in (
+        *(r"\btarget\(", r" catch \{", r"while \(", r"&& \(", r"\.length; i\+\+"),
+        *(r"\.add\(", r"\.remove\(", r"\.rank\(", r"\.move\(", r"\.balances\["),
+        *("sha256", "ripemd160", r"\bdelete var", "Record storage", " locked "),
+    ):
+        assert re.search(construct, body_of(text)), construct
+
+
+def test_locks_are_declared_and_only_transient_on_request():
+    def locks(**options):
+        texts = [
+            generated._Generator(random.Random(seed), (0, 8, 28), **options).source()
+            for seed in range(40)
+        ]
+        assert all((" locked " in t) == ("internal lock;" in t) for t in texts)
+        return {t for text in texts for t in re.findall(r"^(.*) internal lock;$", text, re.M)}
+
+    assert locks() == {"uint256", "bool"}
+    assert locks(transient=True) == {"uint256", "uint256 transient"}
+
+
+def test_calls_never_target_a_constant():
+    """A constant can be the address of a precompile, and calling one changes no state."""
+    calls = [t for seed in range(60) for t in re.findall(r"ICallee\((.*?)\)\.", source(seed))]
+    assert calls
+    assert all(re.search(r"argument|msg|block|var\d|IMMUTABLE", target) for target in calls)
 
 
 def test_deploy_fills_in_immutables():

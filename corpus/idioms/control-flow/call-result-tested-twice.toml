@@ -1,0 +1,46 @@
+# Legacy `try` tests the success of its call twice. Only two of the four combinations can happen.
+id = "call-result-tested-twice"
+license = "MIT"
+compilers = ["solc legacy"]
+
+mechanism = """
+Legacy solc compiles `try f() returns (T x) { A } catch { B }` to
+
+        CALL ... DUP1 ISZERO PUSH2 <test> JUMPI     failed: jump with the zero still on the stack
+        (decode x)  PUSH1 1                         succeeded: push x and 1
+    test: JUMPDEST PUSH2 <A> JUMPI                  1 goes to A, the zero falls through to B
+
+The stack is higher by x on the way to A. An analysis that does not know that the copy left by DUP1 is
+zero also goes from the failed call to A. There x is missing, everything above it is off, and the
+function ends in a jump to an unknown address that no execution reaches.
+"""
+
+rule = """
+After `DUP1 ISZERO PUSH <target> JUMPI`, the value left on the stack is zero if the jump is taken. After
+`DUP1 PUSH <target> JUMPI` it is zero if the jump is not taken. The next test of it is then decided.
+"""
+
+counterexamples = [
+  "On the other branch the value is only known to be nonzero, not to be 1.",
+  "Without the DUP1, the tested value is gone, and the one below it is unrelated.",
+]
+
+# Both statements run, depending on the call, and every jump has a known target.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+selectors = ["0x0b41e37f"]
+unresolved_jumps = false
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.6.0 <0.9.0;
+interface ITarget { function peek() external returns (uint256); }
+contract Attempts {
+    uint256 last; uint256 failures;
+    function attempt(ITarget t) external {
+        try t.peek() returns (uint256 got) { last = got; } catch { failures += 1; }
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610029575f3560e01c80630b41e37f1461002d575b5f5ffd5b61004061003b3660046100c3565b610042565b005b806001600160a01b03166359e02dd76040518163ffffffff1660e01b81526004016020604051808303815f875af192505050801561009d575060408051601f3d908101601f1916820190925261009a918101906100f0565b60015b6100bd576001805f8282546100b29190610107565b909155506100c09050565b5f555b50565b5f602082840312156100d3575f5ffd5b81356001600160a01b03811681146100e9575f5ffd5b9392505050565b5f60208284031215610100575f5ffd5b5051919050565b8082018082111561012657634e487b7160e01b5f52601160045260245ffd5b9291505056"
+runtime_via_ir = "0x60808060405260043610156011575f80fd5b5f3560e01c630b41e37f146023575f80fd5b3460cf57602036600319011260cf576004356001600160a01b0381169081900360cf57816004815f6020946359e02dd760e01b83525af15f91816090575b50608c575060015460018101809111607857600155005b634e487b7160e01b5f52601160045260245ffd5b5f55005b90915060203d60201160e7575b601f8101601f1916820167ffffffffffffffff81118382101760d35760209183916040528101031260cf5751905f6061565b5f80fd5b634e487b7160e01b5f52604160045260245ffd5b503d609d56"
