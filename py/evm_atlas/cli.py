@@ -14,6 +14,7 @@ from typing import Any
 
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .compile_rate import measure_compile_rate
+from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .eval_loop import evaluate_store, fresh_catalog
 from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
@@ -154,6 +155,18 @@ def build_parser() -> argparse.ArgumentParser:
         "activity-eval", help="Score analyses against activity stored by sample-active"
     )
     p_activity.add_argument("--db", type=Path, required=True)
+
+    p_cost = sub.add_parser(
+        "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
+    )
+    p_cost.add_argument("--db", type=Path, required=True)
+    p_cost.add_argument(
+        "--baseline", type=Path, help="evm-atlas binary of another build to measure alongside"
+    )
+    p_cost.add_argument("--jobs", type=int, default=4)
+    p_cost.add_argument(
+        "--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per contract"
+    )
 
     p_generate = sub.add_parser(
         "generate-catalog",
@@ -452,6 +465,13 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "activity-eval":
         print(json.dumps(evaluate_activity(args.db), indent=2))
+        return 0
+
+    if args.cmd == "cost-eval":
+        report = measure_costs(
+            args.db, find_rust_cli(), args.baseline, jobs=args.jobs, timeout=args.timeout
+        )
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "check-split":

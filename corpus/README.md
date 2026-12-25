@@ -19,6 +19,7 @@ uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
+uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
@@ -73,6 +74,13 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
+- `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
+  timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
+  differ by what else the machine was doing, and small differences stay noise even then. Look at
+  `p99`, `max`, and `slowest`, not only at `cpu_ratio`: a search that runs into its limit costs the same
+  on 500 bytes of code as on 24,000, and hardly shows in a total. `max_peak_mb` is never less than what
+  Python itself uses. `EVM_ATLAS_BIN` selects the engine; there is no `--fresh`, because stored analyses
+  are not used.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
