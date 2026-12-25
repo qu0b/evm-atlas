@@ -25,6 +25,7 @@ mod solc;
 mod vyper;
 
 pub use compiler::CompiledRuntime;
+pub(crate) use compiler::shorten;
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
 

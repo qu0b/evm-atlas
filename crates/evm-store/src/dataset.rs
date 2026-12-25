@@ -13,13 +13,15 @@ use crate::segment::{
     NO_ADDRESS, Row, collect_segment_files, promote_segment, read_segment, write_segment,
 };
 use crate::verify::{
-    Compilers, SubmissionBundle, VerificationTier, sha256_hex, verify_submission_with_compiler,
+    Compilers, SubmissionBundle, VerificationTier, sha256_hex, shorten,
+    verify_submission_with_compiler,
 };
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Options for exporting indexed contract references from local SQLite.
@@ -75,6 +77,28 @@ pub struct PromotionSummary {
 pub struct RejectedBundle {
     pub path: String,
     pub reason: String,
+}
+
+/// Reasons can quote what a submitter wrote, at any length.
+fn rejected(path: &Path, reason: impl AsRef<str>) -> RejectedBundle {
+    RejectedBundle {
+        path: path.to_string_lossy().into_owned(),
+        reason: shorten(reason.as_ref()),
+    }
+}
+
+/// Largest staged bundle, about ten times the largest one of a verified contract seen so far.
+const MAX_BUNDLE_BYTES: u64 = 16 << 20;
+
+fn read_bundle(path: &Path) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_BUNDLE_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_BUNDLE_BYTES {
+        bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
+    }
+    Ok(raw)
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -256,10 +280,8 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
                 Ok(_) => segments_promoted += 1,
                 Err(err) => {
                     segments_rejected += 1;
-                    rejected_details.push(RejectedBundle {
-                        path: file.to_string_lossy().into_owned(),
-                        reason: format!("invalid staged segment: {err:#}"),
-                    });
+                    rejected_details
+                        .push(rejected(&file, format!("invalid staged segment: {err:#}")));
                 }
             }
         }
@@ -286,14 +308,11 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
 
     for bundle_path in bundle_files {
         staged_bundles_checked += 1;
-        let raw = match fs::read(&bundle_path) {
+        let raw = match read_bundle(&bundle_path) {
             Ok(b) => b,
             Err(err) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: format!("read error: {err}"),
-                });
+                rejected_details.push(rejected(&bundle_path, format!("read error: {err}")));
                 continue;
             }
         };
@@ -302,20 +321,20 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             Ok(b) => b,
             Err(err) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: format!("invalid SubmissionBundle JSON: {err}"),
-                });
+                rejected_details.push(rejected(
+                    &bundle_path,
+                    format!("invalid SubmissionBundle JSON: {err}"),
+                ));
                 continue;
             }
         };
 
         let Some(ref st) = store else {
             bundles_rejected += 1;
-            rejected_details.push(RejectedBundle {
-                path: bundle_path.to_string_lossy().into_owned(),
-                reason: "no --db store configured to resolve target runtime bytecode".to_string(),
-            });
+            rejected_details.push(rejected(
+                &bundle_path,
+                "no --db store configured to resolve target runtime bytecode",
+            ));
             continue;
         };
 
@@ -330,10 +349,10 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
 
         if let Err(option) = opts.compilers.select(&bundle) {
             bundles_rejected += 1;
-            rejected_details.push(RejectedBundle {
-                path: bundle_path.to_string_lossy().into_owned(),
-                reason: format!("no {option} configured to recompile the submitted sources"),
-            });
+            rejected_details.push(rejected(
+                &bundle_path,
+                format!("no {option} configured to recompile the submitted sources"),
+            ));
             continue;
         }
 
@@ -341,18 +360,18 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             Ok(Some(c)) => c,
             Ok(None) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: format!("target codehash {} not found in store", bundle.codehash),
-                });
+                rejected_details.push(rejected(
+                    &bundle_path,
+                    format!("target codehash {} not found in store", bundle.codehash),
+                ));
                 continue;
             }
             Err(err) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: format!("store lookup failed: {err}"),
-                });
+                rejected_details.push(rejected(
+                    &bundle_path,
+                    format!("store lookup failed: {err}"),
+                ));
                 continue;
             }
         };
@@ -389,25 +408,16 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
                     });
                 } else {
                     bundles_rejected += 1;
-                    rejected_details.push(RejectedBundle {
-                        path: bundle_path.to_string_lossy().into_owned(),
-                        reason: "verification produced no tier".to_string(),
-                    });
+                    rejected_details.push(rejected(&bundle_path, "verification produced no tier"));
                 }
             }
             Ok(report) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: report.reason,
-                });
+                rejected_details.push(rejected(&bundle_path, report.reason));
             }
             Err(err) => {
                 bundles_rejected += 1;
-                rejected_details.push(RejectedBundle {
-                    path: bundle_path.to_string_lossy().into_owned(),
-                    reason: err.to_string(),
-                });
+                rejected_details.push(rejected(&bundle_path, err.to_string()));
             }
         }
     }
@@ -882,6 +892,51 @@ mod tests {
             assert!(rejected.reason.contains("control characters"));
         }
         assert_eq!(summary.progress.totals.covered_unique_codehashes, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_huge_bundle_is_not_loaded_and_a_reason_does_not_repeat_it() {
+        let root = temp_dir("promote_huge");
+        let bundles = root.join("staging/bundles");
+        fs::create_dir_all(&bundles).unwrap();
+        // Holes in the file: it takes no space.
+        let file = |name: &str, len: u64| {
+            let path = bundles.join(name);
+            fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let largest = file("a-largest.json", MAX_BUNDLE_BYTES);
+        assert_eq!(
+            read_bundle(&largest).unwrap().len() as u64,
+            MAX_BUNDLE_BYTES
+        );
+        file("b-too-large.json", MAX_BUNDLE_BYTES + 1);
+        file("c-huge.json", 1 << 40);
+        // The error message quotes the wrong value.
+        let long = serde_json::json!({ "schema_version": "x".repeat(1_000_000) });
+        fs::write(bundles.join("d-quoted.json"), long.to_string()).unwrap();
+
+        let summary = promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: None,
+            compilers: Compilers::default(),
+            chain_id: 1,
+        })
+        .unwrap();
+        assert_eq!(summary.bundles_rejected, 4);
+        let reasons: Vec<&str> = summary
+            .rejected_details
+            .iter()
+            .map(|rejected| rejected.reason.as_str())
+            .collect();
+        assert!(reasons[0].contains("invalid SubmissionBundle JSON"));
+        assert!(reasons[1].contains("bundle is larger than"));
+        assert!(reasons[2].contains("bundle is larger than"));
+        assert!(reasons[3].contains("xxx") && reasons[3].ends_with(" [...]"));
+        assert!(reasons[3].len() < 5000);
         let _ = fs::remove_dir_all(&root);
     }
 
