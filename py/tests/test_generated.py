@@ -215,6 +215,21 @@ def test_structs_need_the_newer_abi_coder(version):
         assert (pragma[structured] in text) == (structured == (version < (0, 8, 0)))
 
 
+def test_forks_that_solc_dropped_are_not_drawn():
+    drawn = [random_settings(random.Random(seed), (0, 9, 0)) for seed in range(200)]
+    forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
+    assert forks == set(generated._EVM_VERSIONS) - {"byzantium"}
+
+
+def test_the_older_abi_coder_is_only_drawn_where_it_exists():
+    def drawn(version, **settings):
+        draws = (random.Random(seed) for seed in range(50))
+        return {generated._picks_newer_coder(rng, version, settings) for rng in draws}
+
+    assert drawn((0, 4, 22)) == drawn((0, 8, 28)) == {True, False}
+    assert drawn((0, 8, 28), viaIR=True) == drawn((0, 9, 0)) == {True}
+
+
 def test_functions_return_many_types():
     text = "\n".join(source(seed) for seed in range(120))
     returned = {

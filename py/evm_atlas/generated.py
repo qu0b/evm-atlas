@@ -129,10 +129,17 @@ def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
         "optimizer": {"enabled": rng.random() < 0.75, "runs": rng.choice([1, 200, 1_000_000])}
     }
     if rng.random() < 0.6:
-        settings["evmVersion"] = rng.choice([f for f, v in _EVM_VERSIONS.items() if version >= v])
+        forks = [f for f, first in _EVM_VERSIONS.items() if version >= first]
+        settings["evmVersion"] = rng.choice(forks[version >= (0, 9, 0) :])  # 0.9 lacks byzantium
     if version >= (0, 8, 13) and rng.random() < 0.5:
         settings["viaIR"] = True
     return settings
+
+
+def _picks_newer_coder(rng: random.Random, version: Version, settings: dict[str, Any]) -> bool:
+    """Choose between the two ABI coders. via-IR and solc 0.9 have only the newer one."""
+    is_chosen = rng.random() < (0.8 if version >= (0, 8, 0) else 0.4)
+    return is_chosen or "viaIR" in settings or version >= (0, 9, 0)
 
 
 @dataclass(frozen=True)
@@ -1007,9 +1014,7 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         compiler.version,
         transient=can_tstore,
         create2=create2,
-        # via-IR has only the newer ABI coder.
-        structured=rng.random() < (0.8 if compiler.version >= (0, 8, 0) else 0.4)
-        or "viaIR" in settings,
+        structured=_picks_newer_coder(rng, compiler.version, settings),
     )
     source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]
