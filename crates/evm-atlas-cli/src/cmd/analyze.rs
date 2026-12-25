@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Hex bytecode string (0x...) or @path/to/file.hex
+    /// Hex bytecode string (0x...), @path/to/file.hex, or - for stdin
     #[arg(required_unless_present = "input", conflicts_with = "input")]
     pub bytecode: Option<String>,
     #[arg(long, value_enum, default_value_t = Format::Human)]
@@ -106,12 +106,14 @@ fn fail(
     Ok(stream.finish()?)
 }
 
-/// Loads a positional hex or `@path` argument. Failing to read the file (missing, a directory,
+/// Loads a positional hex, `@path`, or `-` (stdin) argument, like `load_bytecode_arg`. Failing to read the file (missing, a directory,
 /// no permission) is an I/O error; anything that reads but does not decode is bad hex.
 fn load_item(arg: &str) -> Result<Vec<u8>, (ErrorCode, String)> {
     let hex = match arg.strip_prefix('@') {
         Some(path) => std::fs::read_to_string(path)
             .map_err(|err| (ErrorCode::Io, format!("failed to read {path}: {err}")))?,
+        None if arg == "-" => std::io::read_to_string(std::io::stdin())
+            .map_err(|err| (ErrorCode::Io, format!("failed to read stdin: {err}")))?,
         None => arg.to_owned(),
     };
     decode_hex_bytecode(&hex).map_err(|err| {

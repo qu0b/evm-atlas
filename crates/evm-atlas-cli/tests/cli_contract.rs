@@ -133,6 +133,25 @@ fn invalid_hex_is_an_item_error() {
     assert_eq!((s.items, s.ok, s.errors), (1, 0, 1));
 }
 
+/// Both formats accept the same arguments.
+#[test]
+fn a_dash_reads_one_bytecode_from_stdin() {
+    let human = engine(&["analyze", "-"], TOTAL_SUPPLY);
+    let human: serde_json::Value = serde_json::from_slice(&human.stdout).unwrap();
+    let args = [
+        "analyze",
+        "--format",
+        "ndjson",
+        "--include",
+        "analysis",
+        "-",
+    ];
+    let records = ndjson(&args, TOTAL_SUPPLY, 0);
+    assert_eq!(contracts(&records)[0].analysis.as_ref(), Some(&human));
+    let bad = ndjson(&args, "0xzz", 3);
+    assert_eq!(errors(&bad)[0].code, ErrorCode::InvalidHex);
+}
+
 #[test]
 fn at_path_errors_distinguish_io_from_bad_hex() {
     let dir = std::env::temp_dir().join(format!("evm-atlas-at-path-{}", std::process::id()));
