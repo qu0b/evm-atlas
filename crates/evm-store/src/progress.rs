@@ -213,6 +213,13 @@ pub struct ProgressReport {
     pub contributors: Vec<AttributionEntry>,
     pub models: Vec<AttributionEntry>,
     pub dedup_stats: DedupStats,
+    /// Unresolved codehashes with a decompilation in the local store that nobody verified.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unverified_decompilations: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn default_chain_id() -> u64 {
@@ -297,6 +304,7 @@ struct Rollup<A> {
     addresses: HashMap<A, Sighting>,
     blocks: BTreeSet<u64>,
     dedup_stats: DedupStats,
+    unverified_decompilations: u64,
 }
 
 impl<A: Eq + Hash> Rollup<A> {
@@ -308,6 +316,7 @@ impl<A: Eq + Hash> Rollup<A> {
             addresses: HashMap::new(),
             blocks: BTreeSet::new(),
             dedup_stats: DedupStats::default(),
+            unverified_decompilations: 0,
         }
     }
 
@@ -373,7 +382,7 @@ impl<A: Eq + Hash> Rollup<A> {
         &mut self,
         codehash: Codehash,
         tier: VerificationTier,
-        submitter: Option<String>,
+        submitter: String,
         model: Option<String>,
     ) {
         let Some(&id) = self.codehash_ids.get(&codehash) else {
@@ -387,7 +396,7 @@ impl<A: Eq + Hash> Rollup<A> {
             self.dedup_stats.duplicate_submissions_skipped += 1;
         } else {
             current.tier = tier;
-            current.submitter = submitter;
+            current.submitter = Some(submitter);
             current.model = model;
         }
     }
@@ -460,6 +469,7 @@ impl<A: Eq + Hash> Rollup<A> {
             contributors: attribution(contributors),
             models: attribution(models),
             dedup_stats: self.dedup_stats,
+            unverified_decompilations: self.unverified_decompilations,
         }
     }
 }
@@ -523,12 +533,9 @@ pub fn rollup_segments(
                         rollup.see_address(address, false, None, id, "sourcify");
                     }
                 }
-                Row::Submission { codehash, record } => rollup.see_submission(
-                    codehash,
-                    record.tier,
-                    Some(record.submitter),
-                    record.model,
-                ),
+                Row::Submission { codehash, record } => {
+                    rollup.see_submission(codehash, record.tier, record.submitter, record.model)
+                }
                 Row::Indexed { .. } | Row::Sourcify { .. } => {}
             })?);
         }
@@ -543,6 +550,9 @@ pub fn rollup_segments(
 impl AtlasStore {
     /// Compute an overarching [`ProgressReport`] directly from the local SQLite store
     /// (`bytecodes`, `addresses`, `verified_ground_truth`, and `decompilations`).
+    ///
+    /// A decompilation is whatever a model answered. Nothing in its row shows that it compiles, so
+    /// it is counted, but earns no tier. Only `dataset promote` assigns one.
     pub fn progress_report(&self) -> Result<ProgressReport> {
         // Addresses stay text: `ingest-jsonl` stores whatever the input calls an address.
         let mut rollup = Rollup::<String>::new();
@@ -575,34 +585,21 @@ impl AtlasStore {
             rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT codehash, pass_name, model FROM decompilations \
-             ORDER BY created_at ASC, codehash ASC",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT codehash FROM decompilations")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            rollup.see_submission(
-                parse_codehash(row.get_ref(0)?.as_str()?)?,
-                infer_local_pass_tier(row.get_ref(1)?.as_str()?),
-                None,
-                Some(row.get(2)?),
-            );
+            let codehash = parse_codehash(row.get_ref(0)?.as_str()?)?;
+            let Some(&id) = rollup.codehash_ids.get(&codehash) else {
+                continue;
+            };
+            if rollup.codehashes[id as usize].tier == VerificationTier::Unresolved {
+                rollup.unverified_decompilations += 1;
+            }
         }
 
         Ok(rollup.finish(1))
-    }
-}
-
-fn infer_local_pass_tier(pass_name: &str) -> VerificationTier {
-    let lower = pass_name.to_ascii_lowercase();
-    if lower.contains("exact") || lower.contains("t0") {
-        VerificationTier::BytecodeExact
-    } else if lower.contains("exec") || lower.contains("t1") {
-        VerificationTier::BytecodeExecMatch
-    } else if lower.contains("revm") || lower.contains("t2") {
-        VerificationTier::RevmEquivalent
-    } else {
-        VerificationTier::CandidateCompiled
     }
 }
 
@@ -714,6 +711,14 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
             label,
             count.unique_codehashes,
             count.addresses
+        );
+    }
+
+    if report.unverified_decompilations > 0 {
+        let _ = writeln!(
+            out,
+            "       unverified decompilation {:>10} codehashes (counted as unresolved)",
+            report.unverified_decompilations
         );
     }
 
@@ -1011,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn local_sqlite_progress_report_tracks_ground_truth_and_decompilations() {
+    fn local_decompilations_are_counted_but_earn_no_tier() {
         let mut store = AtlasStore::open_in_memory().unwrap();
         let c1 = [0x60, 0x01, 0x00];
         let c2 = [0x60, 0x02, 0x00];
@@ -1061,24 +1066,55 @@ mod tests {
                 [&a1.codehash],
             )
             .unwrap();
-        // Mark c2 as decompiled T0 exact match
-        store
-            .conn
-            .execute(
-                "INSERT INTO decompilations (codehash, pass_name, model, source_code) VALUES (?1, 't0_exact', 'test-model', 'contract C {}')",
-                [&a2.codehash],
-            )
-            .unwrap();
+        // No name of a pass is evidence. c1 is on Sourcify, so it does not need a decompilation.
+        for (codehash, pass_name) in [
+            (&a2.codehash, "t0_exact"),
+            (&a2.codehash, "semantic_v1"),
+            (&a2.codehash, "prompt1"),
+            (&a2.codehash, "revm"),
+            (&a1.codehash, "semantic_v1"),
+        ] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO decompilations (codehash, pass_name, model, source_code) VALUES (?1, ?2, 'test-model', 'I cannot help with that')",
+                    [codehash.as_str(), pass_name],
+                )
+                .unwrap();
+        }
 
         let report = store.progress_report().unwrap();
         assert_eq!(report.totals.unique_codehashes, 3);
         assert_eq!(report.totals.total_addresses, 4);
-        assert_eq!(report.totals.covered_unique_codehashes, 2);
-        assert_eq!(report.totals.covered_addresses, 3);
+        assert_eq!(report.totals.covered_unique_codehashes, 1);
+        assert_eq!(report.totals.covered_addresses, 1);
         assert_eq!(report.tiers.sourcify_ref.unique_codehashes, 1);
-        assert_eq!(report.tiers.bytecode_exact.unique_codehashes, 1);
-        assert_eq!(report.tiers.bytecode_exact.addresses, 2);
-        assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
+        assert_eq!(report.tiers.unresolved.unique_codehashes, 2);
+        assert_eq!(report.tiers.unresolved.addresses, 3);
+        assert_eq!(report.unverified_decompilations, 1);
+        assert!(report.models.is_empty());
+        assert!(render_progress_summary(&report).contains("unverified decompilation "));
+
+        store
+            .conn
+            .execute("DELETE FROM decompilations", [])
+            .unwrap();
+        let without = store.progress_report().unwrap();
+        assert!(!render_progress_summary(&without).contains("unverified decompilation "));
+        // Reports written before the field existed can still be read.
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("unverified_decompilations"));
+        assert_eq!(
+            serde_json::from_str::<ProgressReport>(&json).unwrap(),
+            without
+        );
+        assert_eq!(
+            ProgressReport {
+                unverified_decompilations: 0,
+                ..report
+            },
+            without
+        );
     }
 
     /// Roll up `(address, block, code)` rows, one file each, and `(address, code)` references.
