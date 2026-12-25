@@ -8,6 +8,7 @@ use evm_re::disasm::disassemble;
 use std::collections::BTreeMap;
 
 const ADD: u8 = 0x01;
+const LT: u8 = 0x10;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const SHL: u8 = 0x1b;
@@ -17,6 +18,7 @@ const POP: u8 = 0x50;
 const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
+const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
@@ -124,11 +126,8 @@ fn one_long_block_is_no_reason_to_stop() {
     assert_eq!(cfa.resolved_log_topics.len(), 1);
 }
 
-/// A slot below everything that `levels` three-way branches push. Each arm pushes its own address, so
-/// contexts multiply, and the slot is only read behind all of them.
-fn slot_behind_branches(levels: usize) -> Vec<u8> {
-    let mut code = Code::default();
-    code.push(0x2a);
+/// `levels` three-way branches. Each arm pushes its own address, so contexts multiply.
+fn branches(code: &mut Code, levels: usize) {
     for level in 0..levels {
         let next = format!("join{level}");
         let arms = ["a", "b", "c"].map(|arm| format!("{arm}{level}"));
@@ -142,6 +141,13 @@ fn slot_behind_branches(levels: usize) -> Vec<u8> {
         }
         code.label(&next);
     }
+}
+
+/// A slot below everything that the branches push, which is only read behind all of them.
+fn slot_behind_branches(levels: usize) -> Vec<u8> {
+    let mut code = Code::default();
+    code.push(0x2a);
+    branches(&mut code, levels);
     code.ops(&vec![POP; levels]).ops(&[SLOAD, POP, STOP]);
     code.finish()
 }
@@ -158,6 +164,35 @@ fn facts_are_found_behind_more_states_than_the_dispatcher_run_has() {
 fn facts_have_a_budget_too() {
     // The code behind the branches is still read, but on its own, where the slot is unknown.
     assert_eq!(value_slots(&slot_behind_branches(14)), [""; 0]);
+}
+
+/// Stores a text of `len` bytes in slot 0x2a, behind branches that take more states than the dispatcher run
+/// has, but not more than facts have. Only a text of more than 31 bytes goes to code of its own, as solc
+/// does it, which writes to slot 0x2b here.
+///
+/// The length is a constant, or an unknown word if there is none.
+fn text_behind_branches(len: Option<u8>) -> Vec<u8> {
+    let mut code = Code::default();
+    branches(&mut code, 8);
+    match len {
+        Some(len) => code.push(len),
+        None => code.ops(&[TIMESTAMP]),
+    };
+    code.ops(&[DUP1]).push(31).ops(&[LT]);
+    code.push_label("long").ops(&[JUMPI]);
+    code.push(0x2a).ops(&[SSTORE, STOP]);
+    code.label("long").push(0x2b).ops(&[SSTORE, STOP]);
+    code.finish()
+}
+
+#[test]
+fn code_that_cannot_run_is_left_out_once_all_paths_are_known() {
+    assert!(whole_contract(&text_behind_branches(None)).hit_state_cap);
+    let written = |len| value_slots(&text_behind_branches(len));
+    assert_eq!(written(Some(31)), ["0x2a"]);
+    // Counterexamples: the same code can run if the text is longer, or may be.
+    assert_eq!(written(Some(32)), ["0x2b"]);
+    assert_eq!(written(None), ["0x2a", "0x2b"]);
 }
 
 /// Keeps its return address in memory, stores `turns` unknown words behind it, and returns. The loop ends
