@@ -464,3 +464,25 @@ fn unusual_but_honest_compression_is_accepted() {
     assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
     assert_eq!(fs::read(&entry.path).unwrap(), packed);
 }
+
+#[test]
+fn the_limit_on_overhead_grows_with_the_content() {
+    let dir = TempDir::new("large");
+    let mut state = 1u64;
+    let mut noise = || {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        char::from(b'0' + (state >> 58) as u8)
+    };
+    // Text that hardly compresses, so that few rows are enough.
+    let mut rows = Vec::new();
+    for i in 0..400 {
+        let mut row = serde_json::to_value(row(i)).unwrap();
+        let url: String = (0..60_000).map(|_| noise()).collect();
+        row["bytecode_ref"]["url"] = url.into();
+        rows.extend((row.to_string() + "\n").into_bytes());
+    }
+    let packed = zstd(&rows);
+    assert!(packed.len() as u64 > FREE_OVERHEAD_BYTES + (1 << 20));
+    let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
+    assert_eq!(entry.row_count, 400);
+}
