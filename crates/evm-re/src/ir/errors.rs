@@ -424,7 +424,10 @@ impl<'a> Tracer<'a> {
             }
         }
         let at = as_u64(&at).filter(|_| !path.truncated)?;
-        let (&start, word) = self.entry_memory.range(..=at).next_back()?;
+        // The free pointer has to stay a symbol: writes at an unknown distance above a symbol are
+        // known to be above it, and nothing is known about them if it is a number.
+        let known = self.entry_memory.range(..=at).next_back();
+        let (&start, word) = known.filter(|(at, _)| **at != FREE_POINTER_SLOT)?;
         let covered = at.checked_add(len)? <= start.checked_add(32)?;
         covered.then_some((Val::Const(*word), at - start))
     }
