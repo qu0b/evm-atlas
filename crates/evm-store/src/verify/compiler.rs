@@ -61,7 +61,10 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
         || name.contains('\0')
         || name.split('/').any(|seg| seg == "..")
     {
-        bail!("invalid source path {:?} in submission bundle", name);
+        bail!(
+            "invalid source path {name:?} in submission bundle: use a relative path without \"..\" and \
+             backslashes. If the files keep their order, new names only change the digest of the source"
+        );
     }
     Ok(())
 }

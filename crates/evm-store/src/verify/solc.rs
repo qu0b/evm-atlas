@@ -19,14 +19,19 @@ use std::time::Instant;
 
 /// Standard JSON settings a bundle may set. Everything else is refused; `modelChecker`, for
 /// example, makes solc start other programs.
+///
+/// `experimental` (since 0.8.35) only permits features that something else selects. A bundle can
+/// select code generators and EVM versions, but no other input language and no other output.
 const ALLOWED_SETTINGS: &[&str] = &[
     "debug",
     "evmVersion",
+    "experimental",
     "libraries",
     "metadata",
     "optimizer",
     "remappings",
     "viaIR",
+    "viaSSACFG",
 ];
 
 pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
