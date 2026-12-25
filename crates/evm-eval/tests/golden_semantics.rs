@@ -5,7 +5,7 @@
 //! fails the gate as soon as the engine gets polarity right. Executing the fixtures prevents that.
 
 use evm_eval::abi::{AbiItem, abi_signature, keccak256_hex, normalize_abi_mutability};
-use evm_eval::load_corpus;
+use evm_eval::{GoldenContract, load_corpus};
 use evm_re::disasm::disassemble;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -179,7 +179,8 @@ fn hand_assembled_fixtures_behave_as_their_abi_declares() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/golden");
     let corpus = load_corpus(&dir).expect("load golden corpus");
     let mut functions = 0;
-    for contract in &corpus.contracts {
+    let hand_assembled = |c: &&GoldenContract| c.entry.provenance == "synthetic";
+    for contract in corpus.contracts.iter().filter(hand_assembled) {
         // Delegation designators and minimal clones carry no dispatcher and declare no functions.
         let declared = contract.abi.iter().filter(|i| i.item_type == "function");
         let declared = declared.count();
