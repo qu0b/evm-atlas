@@ -12,6 +12,10 @@
   - Taking every constant for a possible jump target. The length of a deployed contract often equals
     the address of a `JUMPDEST` in it, and then all of it was kept. Numbers do not count where the code
     states start and length of the data.
+  - Taking every constant for a possible start of data. Dead code can lie at an address that equals a
+    distance to shift by, and then the live code behind it was hidden: 8 of 10 functions of one Vyper
+    contract. It showed only when new contracts were drawn. Now only a number that may get to the source
+    of a `CODECOPY` counts.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
   - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about

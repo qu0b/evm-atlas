@@ -166,7 +166,8 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   `JUMPDEST` and some running jump has a computed target.
 /// - An undefined opcode does not hide what follows it, because a later fork may define it.
 /// - A computed jump does not land in data. Data begins at an address where nothing can run, although
-///   code before it mentions that address. It ends at the next block that the code gets to or mentions.
+///   code before it mentions that address, and may copy from there. It ends at the next block that the
+///   code gets to or mentions.
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     // One flag per PC.
     let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
@@ -190,8 +191,13 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         (cfg.blocks.values())
             .filter(|block| mentioned[block.start_pc])
             .flat_map(|block| {
-                mentioned_addresses(block_insns(insns, block), Instruction::imm_as_u64)
-                    .filter(|&(_, pc)| pc > block.start_pc && is_gap(pc))
+                let start = block.start_pc;
+                let block = block_insns(insns, block);
+                let mut gaps = mentioned_addresses(block, Instruction::imm_as_u64)
+                    .filter(move |&(_, pc)| pc > start && is_gap(pc))
+                    .peekable();
+                let may_name_data = gaps.peek().map(|_| may_name_data(block));
+                gaps.filter(move |&(at, _)| may_name_data.as_ref().is_some_and(|may| may[at]))
             })
             .map(|(_, pc)| pc)
             .collect()
@@ -316,7 +322,45 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
     if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
         return copies;
     }
-    // For each stack item, the position of the `PUSH` that it comes from.
+    trace_operands(block, |at, operands| {
+        if let (0x39, &[length, offset, to]) = (block[at].opcode.byte, operands) {
+            let constant = |from: Option<usize>| from.filter(|&at| block[at].opcode.is_push());
+            copies.push([length, offset, to].map(constant));
+        }
+    });
+    copies
+}
+
+/// For each instruction of `block`, whether its result may be the address of data: a `CODECOPY` reads
+/// from there or from a sum with it, or it is still on the stack at the end, so that a later block can.
+///
+/// Dead code can lie anywhere, also at an address that equals a distance to shift by or a length.
+fn may_name_data(block: &[Instruction]) -> Vec<bool> {
+    let mut may = vec![false; block.len()];
+    let mut sums = Vec::new();
+    let left = trace_operands(block, |at, operands| {
+        match (block[at].opcode.byte, operands) {
+            (0x39, &[_, Some(offset), _]) => may[offset] = true,
+            (0x01 | 0x03, &[a, b]) => sums.push((at, [a, b])),
+            _ => {}
+        }
+    });
+    left.into_iter().flatten().for_each(|at| may[at] = true);
+    for (sum, terms) in sums.into_iter().rev() {
+        if may[sum] {
+            terms.into_iter().flatten().for_each(|at| may[at] = true);
+        }
+    }
+    may
+}
+
+/// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
+/// of the instructions that computed its operands, the top of the stack last. Returns the same for the
+/// stack at the end. `None` stands for what was on the stack before.
+fn trace_operands(
+    block: &[Instruction],
+    mut visit: impl FnMut(usize, &[Option<usize>]),
+) -> Vec<Option<usize>> {
     let mut stack: Vec<Option<usize>> = Vec::new();
     for (at, insn) in block.iter().enumerate() {
         let op = insn.opcode;
@@ -325,22 +369,18 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
             stack.splice(0..0, vec![None; inputs - stack.len()]);
         }
         let first = stack.len() - inputs;
-        if op.is_push() {
-            stack.push(Some(at));
-        } else if op.is_dup() {
+        if op.is_dup() {
             stack.push(stack[first]);
         } else if op.is_swap() {
             let top = stack.len() - 1;
             stack.swap(first, top);
         } else {
-            if op.byte == 0x39 {
-                copies.push([stack[first], stack[first + 1], stack[first + 2]]);
-            }
+            visit(at, &stack[first..]);
             stack.truncate(first);
-            stack.resize(first + usize::from(op.outputs), None);
+            stack.resize(first + usize::from(op.outputs), Some(at));
         }
     }
-    copies
+    stack
 }
 
 /// Sorted `(start, end)` of the data for which the `mentioned` blocks state both start and length: as

@@ -80,29 +80,65 @@ const COMPUTED_JUMP: [u8; 3] = [0x5f, 0x35, 0x56];
 
 #[test]
 fn a_computed_jump_does_not_land_in_mentioned_data() {
-    // PUSH1 6; POP. The tail starts at 6, and its JUMPDEST is at 8.
-    assert!(!tail_is_reported(&[0x60, 6, 0x50], &COMPUTED_JUMP));
+    // PUSH1 6; DUP1. The tail starts at 6, and its JUMPDEST is at 8.
+    assert!(!tail_is_reported(&[0x60, 6, 0x80], &COMPUTED_JUMP));
     // Not mentioned, or a number that is no address of an instruction, or of one that can run.
-    assert!(tail_is_reported(&[0x60, 0, 0x50], &COMPUTED_JUMP));
-    assert!(tail_is_reported(&[0x60, 7, 0x50], &COMPUTED_JUMP));
-    assert!(tail_is_reported(&[0x60, 3, 0x50], &COMPUTED_JUMP));
+    assert!(tail_is_reported(&[0x60, 0, 0x80], &COMPUTED_JUMP));
+    assert!(tail_is_reported(&[0x60, 7, 0x80], &COMPUTED_JUMP));
+    assert!(tail_is_reported(&[0x60, 3, 0x80], &COMPUTED_JUMP));
+}
+
+/// Dead code can lie at an address that equals some other number. Vyper leaves a jump behind the `RETURN`
+/// of a function, and one of them was at 0xe0, by which every dispatcher shifts the selector.
+#[test]
+fn a_number_that_no_copy_can_read_from_names_no_data() {
+    // The tail starts behind the number, `uses`, and the computed jump.
+    let named = |uses: &[u8]| {
+        let data = 2 + uses.len() + COMPUTED_JUMP.len();
+        let head = [&[0x60, data as u8], uses].concat();
+        !tail_is_reported(&head, &COMPUTED_JUMP)
+    };
+    // CALLDATASIZE; SWAP1; and SHR, LT, MSTORE as the offset, or a sum that MLOAD reads from; then POP
+    for uses in [
+        &[0x36, 0x90, 0x1c, 0x50][..],
+        &[0x36, 0x90, 0x10, 0x50],
+        &[0x36, 0x90, 0x52],
+        &[0x36, 0x01, 0x51, 0x50],
+        &[0x50],
+        // CALLDATASIZE; SWAP1; PUSH0; CODECOPY: the length. PUSH0; SWAP2; CODECOPY: the destination.
+        &[0x36, 0x5f, 0x39],
+        &[0x5f, 0x36, 0x91, 0x39],
+    ] {
+        assert!(!named(uses), "{uses:x?}");
+    }
+    // The source of a copy, also as a sum or difference and through DUP and SWAP, or still on the stack.
+    for uses in [
+        &[0x36, 0x90, 0x5f, 0x39][..],
+        &[0x36, 0x01, 0x36, 0x90, 0x5f, 0x39],
+        &[0x36, 0x90, 0x03, 0x36, 0x01, 0x36, 0x90, 0x5f, 0x39],
+        &[0x80, 0x36, 0x90, 0x5f, 0x39, 0x50],
+        &[],
+        &[0x36, 0x01],
+    ] {
+        assert!(named(uses), "{uses:x?}");
+    }
 }
 
 /// If the code mentions a `JUMPDEST`, it may jump there, whatever else it says about the bytes before.
 #[test]
 fn a_mentioned_jumpdest_is_kept() {
-    // PUSH1 data; POP; PUSH1 JUMPDEST; POP
+    // PUSH1 data; DUP1; PUSH1 JUMPDEST; POP
     assert!(tail_is_reported(
-        &[0x60, 9, 0x50, 0x60, 11, 0x50],
+        &[0x60, 9, 0x80, 0x60, 11, 0x50],
         &COMPUTED_JUMP
     ));
     // The same with a function pointer of solc, whose upper half is for creation code.
-    let mut pointer = vec![0x60, 16, 0x50, 0x67, 0, 0, 0, 1, 0, 0, 0, 18, 0x50];
+    let mut pointer = vec![0x60, 16, 0x80, 0x67, 0, 0, 0, 1, 0, 0, 0, 18, 0x50];
     assert!(tail_is_reported(&pointer, &COMPUTED_JUMP));
     pointer[11] = 17;
     assert!(!tail_is_reported(&pointer, &COMPUTED_JUMP));
-    // PUSH1 data; POP; PUSH1 n; PC; ADD; POP, with the JUMPDEST at n + 5.
-    let relative = |n| [0x60, 11, 0x50, 0x60, n, 0x58, 0x01, 0x50];
+    // PUSH1 data; DUP1; PUSH1 n; PC; ADD; POP, with the JUMPDEST at n + 5.
+    let relative = |n| [0x60, 11, 0x80, 0x60, n, 0x58, 0x01, 0x50];
     assert!(tail_is_reported(&relative(8), &COMPUTED_JUMP));
     assert!(!tail_is_reported(&relative(7), &COMPUTED_JUMP));
 }
@@ -110,8 +146,8 @@ fn a_mentioned_jumpdest_is_kept() {
 /// The length of a `CODECOPY` is not an address, even if it equals that of a `JUMPDEST` in the data.
 #[test]
 fn an_operand_of_codecopy_is_no_jump_target() {
-    // PUSH1 data; POP; PUSH1 length; DUP1; CALLDATASIZE; PUSH0; CODECOPY; POP
-    let mut copy = vec![0x60, 13, 0x50, 0x60, 15, 0x80, 0x36, 0x5f, 0x39, 0x50];
+    // PUSH1 data; DUP1; PUSH1 length; DUP1; CALLDATASIZE; PUSH0; CODECOPY; POP
+    let mut copy = vec![0x60, 13, 0x80, 0x60, 15, 0x80, 0x36, 0x5f, 0x39, 0x50];
     assert!(!tail_is_reported(&copy, &COMPUTED_JUMP));
     // The same number again, not for the copy.
     copy.extend([0x60, 18, 0x50]);
@@ -134,9 +170,9 @@ fn a_number_is_no_jump_target_in_data_that_is_copied() {
 /// The IR code generator of solc often states offset and length in other blocks than the `CODECOPY`.
 #[test]
 fn a_length_that_fits_the_data_is_no_jump_target() {
-    // PUSH1 data; POP; PUSH1 length; POP. Behind the tail, data goes on up to `length`.
+    // PUSH1 data; DUP1; PUSH1 length; POP. Behind the tail, data goes on up to `length`.
     let code = |data, length, more: usize| {
-        let head = [0x60, data, 0x50, 0x60, length, 0x50, 0x5f, 0x35, 0x56];
+        let head = [0x60, data, 0x80, 0x60, length, 0x50, 0x5f, 0x35, 0x56];
         let tail = [0x60, 0x00, 0x5b, 0x33, 0xff];
         [&head[..], &tail, &vec![0x00; more]].concat()
     };
@@ -155,7 +191,7 @@ fn a_length_that_fits_the_data_is_no_jump_target() {
 #[test]
 fn the_largest_length_that_fits_the_data_counts() {
     let code = |more: usize| {
-        let mentions = [15, 18, 3, 20].map(|n| [0x60, n, 0x50]).concat();
+        let mentions = [15, 18, 3, 20].map(|n| [0x60, n, 0x80]).concat();
         let data = [0x60, 0x00, 0x00, 0x60, 0x00, 0x5b, 0x33, 0xff]; // 15, 18; the JUMPDEST is at 20
         [&mentions[..], &COMPUTED_JUMP, &data, &vec![0x00; more]].concat()
     };
@@ -203,9 +239,9 @@ fn an_event_is_reported_only_if_its_log_can_run() {
     let hex = |topic: &[u8; 32]| format!("0x{}", hex::encode(topic));
 
     // Data that the code mentions, and code that only a computed jump leads to.
-    assert!(logs(&[0x60, 6, 0x50], &COMPUTED_JUMP, &[topic]).is_empty());
+    assert!(logs(&[0x60, 6, 0x80], &COMPUTED_JUMP, &[topic]).is_empty());
     assert_eq!(
-        logs(&[0x60, 0, 0x50], &COMPUTED_JUMP, &[topic]),
+        logs(&[0x60, 0, 0x80], &COMPUTED_JUMP, &[topic]),
         [hex(&topic)]
     );
     // No jump leads there, a static one does, and an undefined opcode may continue there.
