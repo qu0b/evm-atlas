@@ -16,11 +16,9 @@ use crate::verify::VerificationTier;
 use crate::{AtlasStore, normalize_address};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::hash_map::Entry;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::hash::Hash;
 use std::path::PathBuf;
 
 /// External canonical pointer for a runtime bytecode blob (avoids duplicating Xatu/Sourcify data).
@@ -293,32 +291,60 @@ struct CodehashState {
     model: Option<String>,
 }
 
-/// What one row says about the code at an address. Codehash and source are positions in the tables
-/// of [`Rollup`], because there can be tens of millions of these.
-struct Sighting {
-    indexed: bool,
-    block: Option<u64>,
+/// How much a row says about which code an address has now, in rising order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence {
+    Reference,
+    Indexed,
+    IndexedInBlock,
+}
+
+impl Evidence {
+    fn indexed(block: Option<u64>) -> Self {
+        match block {
+            Some(_) => Self::IndexedInBlock,
+            None => Self::Indexed,
+        }
+    }
+}
+
+/// What one row says about the code at an address. There can be tens of millions of these, so they
+/// have 40 bytes: codehash and source are positions in the tables of [`Rollup`], and the block is
+/// split into halves, high one first, which orders like the number and needs no padding.
+#[derive(Debug, Clone)]
+struct Sighting<A> {
+    address: A,
+    block: [u32; 2],
     codehash: u32,
     source: u32,
+    evidence: Evidence,
 }
+
+/// How many rows are collected before the superseded ones are dropped for the first time. Small in
+/// tests, so that they cover it.
+const FIRST_COMPACTION: usize = if cfg!(test) { 64 } else { 1 << 20 };
 
 /// Everything known so far, by address (`A`) and codehash.
 struct Rollup<A> {
     codehash_ids: HashMap<Codehash, u32>,
     codehashes: Vec<CodehashState>,
     sources: Vec<String>,
-    addresses: HashMap<A, Sighting>,
+    /// Can have several rows for one address until [`Rollup::compact`]. A hash table would need
+    /// about three times the memory: part of it is empty, and it exists twice while it grows.
+    sightings: Vec<Sighting<A>>,
+    compact_at: usize,
     blocks: BTreeSet<u64>,
     dedup_stats: DedupStats,
 }
 
-impl<A: Eq + Hash> Rollup<A> {
+impl<A: Ord> Rollup<A> {
     fn new() -> Self {
         Self {
             codehash_ids: HashMap::new(),
             codehashes: Vec::new(),
             sources: Vec::new(),
-            addresses: HashMap::new(),
+            sightings: Vec::new(),
+            compact_at: FIRST_COMPACTION,
             blocks: BTreeSet::new(),
             dedup_stats: DedupStats::default(),
         }
@@ -336,14 +362,10 @@ impl<A: Eq + Hash> Rollup<A> {
         })
     }
 
-    /// An address has one code, although it can get another one (`CREATE2` after `SELFDESTRUCT`,
-    /// EIP-7702). The newest indexed row counts. Without an indexed row, a Sourcify reference does.
-    /// Rows that contradict each other in the same block are ordered by content, so the result
-    /// does not depend on the order of the files.
     fn see_address(
         &mut self,
         address: A,
-        indexed: bool,
+        evidence: Evidence,
         block: Option<u64>,
         codehash: u32,
         source: &str,
@@ -356,30 +378,43 @@ impl<A: Eq + Hash> Rollup<A> {
                 self.sources.len() - 1
             }
         } as u32;
-        let new = Sighting {
-            indexed,
-            block,
+        let block = block.unwrap_or(0);
+        self.sightings.push(Sighting {
+            address,
+            block: [(block >> 32) as u32, block as u32],
             codehash,
             source,
-        };
-        let key = |s: &Sighting| {
-            (
-                s.indexed,
-                s.block,
-                self.codehashes[s.codehash as usize].codehash,
-                &self.sources[s.source as usize],
-            )
-        };
-        match self.addresses.entry(address) {
-            Entry::Vacant(entry) => {
-                entry.insert(new);
-            }
-            Entry::Occupied(mut entry) => {
-                if key(&new) > key(entry.get()) {
-                    entry.insert(new);
-                }
-            }
+            evidence,
+        });
+        if self.sightings.len() >= self.compact_at {
+            self.compact();
+            // Twice what is left, so that sorting stays a small part of the work.
+            self.compact_at = FIRST_COMPACTION.max(2 * self.sightings.len());
         }
+    }
+
+    /// Keep one row per address. An address has one code, although it can get another one
+    /// (`CREATE2` after `SELFDESTRUCT`, EIP-7702). The newest indexed row counts. Without an
+    /// indexed row, a Sourcify reference does. Rows that contradict each other in the same block
+    /// are ordered by content, so the result does not depend on the order of the files.
+    fn compact(&mut self) {
+        let (codehashes, sources) = (&self.codehashes, &self.sources);
+        let by_content = |a: &Sighting<A>, b: &Sighting<A>| -> Ordering {
+            let codehash = |s: &Sighting<A>| &codehashes[s.codehash as usize].codehash;
+            let source = |s: &Sighting<A>| &sources[s.source as usize];
+            codehash(a)
+                .cmp(codehash(b))
+                .then_with(|| source(a).cmp(source(b)))
+        };
+        // The row that counts comes first, and `dedup_by` keeps the first one.
+        self.sightings.sort_unstable_by(|a, b| {
+            a.address
+                .cmp(&b.address)
+                .then_with(|| (b.evidence, b.block).cmp(&(a.evidence, a.block)))
+                .then_with(|| by_content(b, a))
+        });
+        self.sightings
+            .dedup_by(|next, kept| next.address == kept.address);
     }
 
     fn see_submission(
@@ -405,10 +440,11 @@ impl<A: Eq + Hash> Rollup<A> {
         }
     }
 
-    fn finish(self, chain_id: u64) -> ProgressReport {
+    fn finish(mut self, chain_id: u64) -> ProgressReport {
+        self.compact();
         let mut address_counts = vec![0u64; self.codehashes.len()];
         let mut source_counts = vec![0u64; self.sources.len()];
-        for sighting in self.addresses.values() {
+        for sighting in &self.sightings {
             address_counts[sighting.codehash as usize] += 1;
             source_counts[sighting.source as usize] += 1;
         }
@@ -440,7 +476,7 @@ impl<A: Eq + Hash> Rollup<A> {
         }
 
         let unique_codehashes = self.codehashes.len() as u64;
-        let total_addresses = self.addresses.len() as u64;
+        let total_addresses = self.sightings.len() as u64;
         let covered_unique_codehashes = unique_codehashes - tiers.unresolved.unique_codehashes;
         let covered_addresses = total_addresses - tiers.unresolved.addresses;
         let unverified_unique_codehashes = unique_codehashes - tiers.sourcify_ref.unique_codehashes;
@@ -523,7 +559,13 @@ pub fn rollup_segments(
                     source,
                 } if chain == chain_id => {
                     let codehash = rollup.see_codehash(codehash);
-                    rollup.see_address(address, true, block_number, codehash, source);
+                    rollup.see_address(
+                        address,
+                        Evidence::indexed(block_number),
+                        block_number,
+                        codehash,
+                        source,
+                    );
                 }
                 Row::Sourcify {
                     chain_id: chain,
@@ -533,7 +575,7 @@ pub fn rollup_segments(
                     let id = rollup.see_codehash(codehash);
                     rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
                     if address != NO_ADDRESS {
-                        rollup.see_address(address, false, None, id, "sourcify");
+                        rollup.see_address(address, Evidence::Reference, None, id, "sourcify");
                     }
                 }
                 Row::Submission { codehash, record } => rollup.see_submission(
@@ -576,7 +618,13 @@ impl AtlasStore {
             let block = row
                 .get::<_, Option<i64>>(2)?
                 .and_then(|b| u64::try_from(b).ok());
-            rollup.see_address(address, true, block, codehash, row.get_ref(3)?.as_str()?);
+            rollup.see_address(
+                address,
+                Evidence::indexed(block),
+                block,
+                codehash,
+                row.get_ref(3)?.as_str()?,
+            );
         }
 
         let mut stmt = self.conn.prepare(
@@ -1314,6 +1362,83 @@ mod tests {
         }
     }
 
+    /// The rows of one address arrive far apart and in any order. Compares with the obvious way to
+    /// do this, a table with the best row of each address.
+    #[test]
+    fn dropping_superseded_rows_early_changes_nothing() {
+        const ADDRESSES: u64 = 300;
+        let mut state = 1u64;
+        let mut random = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        // The halves of a block number are compared separately, so some differ only in one half.
+        let blocks = [
+            0,
+            1,
+            7,
+            1 << 32,
+            (1 << 32) + 7,
+            7 << 32,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        // In another order than their names have.
+        let sources = ["xatu", "rpc", "sourcify", "blob"];
+
+        let mut rollup = Rollup::<Address>::new();
+        let mut best = HashMap::new();
+        for _ in 0..20_000 {
+            let mut address = [0; 20];
+            address[12..].copy_from_slice(&random(ADDRESSES).to_be_bytes());
+            let codehash = [random(40) as u8; 32];
+            let indexed = random(4) > 0;
+            let block = (indexed && random(4) > 0).then(|| blocks[random(8) as usize]);
+            let (evidence, source) = if indexed {
+                (Evidence::indexed(block), sources[random(4) as usize])
+            } else {
+                (Evidence::Reference, "sourcify")
+            };
+
+            let id = rollup.see_codehash(codehash);
+            rollup.see_address(address, evidence, block, id, source);
+            let row = (indexed, block, codehash, source);
+            let current = best.entry(address).or_insert(row);
+            *current = row.max(*current);
+
+            // The memory depends on the number of addresses, not on the number of rows.
+            assert!(rollup.sightings.len() < FIRST_COMPACTION.max(2 * best.len()));
+        }
+        assert_eq!(best.len() as u64, ADDRESSES);
+
+        rollup.compact();
+        let kept: Vec<_> = rollup
+            .sightings
+            .iter()
+            .map(|s| {
+                let block = (u64::from(s.block[0]) << 32) | u64::from(s.block[1]);
+                let row = (
+                    s.evidence != Evidence::Reference,
+                    (s.evidence == Evidence::IndexedInBlock).then_some(block),
+                    rollup.codehashes[s.codehash as usize].codehash,
+                    rollup.sources[s.source as usize].as_str(),
+                );
+                (s.address, row)
+            })
+            .collect();
+        let mut expected: Vec<_> = best.into_iter().collect();
+        expected.sort_unstable();
+        assert_eq!(kept, expected);
+    }
+
+    /// Mainnet has about 70 million addresses, so every 8 bytes here are half a gigabyte.
+    #[test]
+    fn a_sighting_has_40_bytes() {
+        assert_eq!(size_of::<Sighting<Address>>(), 40);
+    }
+
     /// Selectors alone make a T3, so a summary has to tell such coverage from proven code. Reports
     /// that were published before have the same `tiers`, and need no new field.
     #[test]
@@ -1322,7 +1447,7 @@ mod tests {
             let mut rollup = Rollup::<Address>::new();
             for (byte, &tier) in (1u8..).zip(tiers) {
                 let id = rollup.see_codehash([byte; 32]);
-                rollup.see_address([byte; 20], true, None, id, "rpc");
+                rollup.see_address([byte; 20], Evidence::Indexed, None, id, "rpc");
                 rollup.see_submission([byte; 32], tier, None, None);
             }
             render_progress_summary(&rollup.finish(1))

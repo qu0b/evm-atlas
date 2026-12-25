@@ -3,7 +3,6 @@
 //! Export, verification, promotion and rollup all read segments through [`read_segment`]. What one
 //! of them accepts, the others accept too, so a promoted segment cannot break a later rollup.
 
-use crate::normalize_hex_lower;
 use crate::progress::{
     IndexedContractRef, SegmentKind, SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord,
 };
@@ -62,7 +61,12 @@ pub(crate) enum Row {
 
 fn parse_hex<const N: usize>(what: &str, text: &str) -> Result<[u8; N]> {
     let mut out = [0; N];
-    hex::decode_to_slice(&normalize_hex_lower(text)[2..], &mut out)
+    let digits = text.trim();
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(digits);
+    hex::decode_to_slice(digits, &mut out)
         .map_err(|_| anyhow::anyhow!("invalid {what} {text:?}"))?;
     Ok(out)
 }
