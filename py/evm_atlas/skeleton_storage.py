@@ -1,0 +1,223 @@
+"""Score the types of the storage variables that a skeleton declares against solc's `storageLayout`.
+
+`eval` scores which slots were found, and tells only mappings from other variables. A skeleton that
+declares each of them as `uint256` or `mapping(uint256 => uint256)` passes that, although it is wrong
+about every string, every nested mapping, and every slot that several variables share.
+
+Only slots that the analysis found are judged here, so a missed or an invented slot does not count
+twice. Both layouts come from solc, which allows several grades of agreement, see `GRADES`.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from .skeleton_abi import SAME_ENCODING
+from .storage_truth import FIRST_HASHED_SLOT, KINDS, Slots, recovered_slots, score_ratios
+
+# From strict to lenient. `exact` compares names of types, with a contract as an `address` and an enum
+# as an integer. `same_encoding` does not separate types that no bytecode can tell apart, such as
+# `bytes32` and `uint256`. `same_bytes` asks only which bytes belong to one variable.
+GRADES = ("exact", "same_encoding", "same_bytes")
+# For mappings also: the types of the keys, and thus how deeply it is nested, whatever the value.
+SAME_KEYS = "same_keys"
+_KIND_GRADES = {"values": GRADES, "mappings": (*GRADES, SAME_KEYS)}
+_LENGTH = re.compile(r"\[(\d+)\]$")
+
+
+@dataclass(frozen=True)
+class Typed:
+    """A variable that is not a struct or a fixed-size array, but maybe inside of these."""
+
+    kind: str
+    slots: Slots
+    offset: int  # of its lowest byte in the slot
+    type: str
+
+
+def _name(type_id: str, kind: dict[str, Any], grade: str) -> str:
+    label, size = kind["label"], int(kind["numberOfBytes"])
+    if kind["encoding"] == "bytes":
+        return label if grade == "exact" else "bytes"
+    if grade == "same_bytes":
+        return f"{size} bytes"
+    if label.startswith(("contract ", "address")):
+        label = "address"
+    elif label.startswith("function "):
+        label = f"bytes{size}"
+    elif label.startswith("enum "):
+        label = f"uint{8 * size}"
+    elif type_id.startswith("t_userDefinedValueType"):
+        # The layout does not say what it stands for. This is a guess, but only for `exact`, and for
+        # types as rare as `int24`.
+        label = "address" if size == 20 else f"uint{8 * size}"
+    return label if grade == "exact" else SAME_ENCODING.get(label, label)
+
+
+def _key(types: dict[str, Any], type_id: str, grade: str) -> str:
+    # Any value type fills a word when it is hashed, so its size says nothing about bytes in storage.
+    if grade == "same_bytes" and types[type_id]["encoding"] != "bytes":
+        return "word"
+    return _name(type_id, types[type_id], grade)
+
+
+def _describe(types: dict[str, Any], type_id: str, grade: str, around: tuple[str, ...]) -> str:
+    """Write a type down such that equal texts mean equal types to `grade`.
+
+    `around` holds the structs that contain it: one can contain a mapping to itself.
+    """
+    kind = types[type_id]
+    if kind["encoding"] == "mapping":
+        value = _describe(types, kind["value"], grade, around)
+        return f"mapping({_key(types, kind['key'], grade)} => {value})"
+    if grade == SAME_KEYS and "members" not in kind:
+        return "any"
+    if kind["encoding"] == "dynamic_array":
+        return _describe(types, kind["base"], grade, around) + "[]"
+    if "members" not in kind and "base" not in kind:
+        return _name(type_id, kind, grade)
+    if type_id in around:
+        return "recursive"
+    parts = list(_variables(types, type_id, grade, around=(*around, type_id)))
+    if len(parts) == 1 and parts[0].slots == Slots(0) and parts[0].offset == 0:
+        return parts[0].type  # a struct with one member is stored like the member
+    if grade == SAME_KEYS:
+        return "any"
+    texts = []
+    for part in parts:
+        repeated = "".join(f"*{count}" for count, _ in part.slots.arrays)
+        texts.append(f"{part.slots.start}.{part.offset} {part.type}{repeated}")
+    return f"{{{', '.join(texts)}}}"
+
+
+def _variables(
+    types: dict[str, Any],
+    type_id: str,
+    grade: str,
+    slot: int = 0,
+    offset: int = 0,
+    arrays: tuple[tuple[int, int], ...] = (),
+    around: tuple[str, ...] = (),
+) -> Iterator[Typed]:
+    """Yield the variables inside a type at `slot` and `offset`, which the `arrays` repeat."""
+    kind = types[type_id]
+    if "members" in kind:
+        for member in kind["members"]:
+            place = slot + int(member["slot"]), int(member["offset"])
+            yield from _variables(types, member["type"], grade, *place, arrays, around)
+    elif kind["encoding"] == "inplace" and "base" in kind:
+        size = int(types[kind["base"]]["numberOfBytes"])
+        # The size of the array is that of whole slots, of which the last may not be full.
+        count = int(_LENGTH.search(kind["label"])[1])
+        shared = max(32 // size, 1)
+        for n in range(min(shared, count)):
+            repeated = ((count - n + shared - 1) // shared, (size + 31) // 32)
+            place = slot, n * size
+            yield from _variables(types, kind["base"], grade, *place, (*arrays, repeated), around)
+    else:
+        name = "mappings" if kind["encoding"] == "mapping" else "values"
+        text = _describe(types, type_id, grade, around)
+        yield Typed(name, Slots(slot, arrays), offset, text)
+
+
+def typed_variables(layout: Any, grade: str) -> list[Typed] | None:
+    """Flatten a solc `storageLayout`, or return None if it has no usable types."""
+    try:
+        return [
+            variable
+            for entry in layout["storage"]
+            for variable in _variables(
+                layout["types"], entry["type"], grade, int(entry["slot"]), int(entry["offset"])
+            )
+        ]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _judged(
+    layout: Any, skeleton_layout: Any, analysis: Any, grade: str, kind: str
+) -> tuple[list[Typed], list[Typed]] | None:
+    """Return the true and the declared variables in slots that the analysis is right about."""
+    truth = typed_variables(layout, grade)
+    if not truth:
+        return None
+    # The skeleton can only name larger slots, because it cannot lay variables out there.
+    found = {slot for slot in recovered_slots(analysis)[kind] if slot < FIRST_HASHED_SLOT}
+    truth = [v for v in truth if v.kind == kind and any(slot in v.slots for slot in found)]
+    declared = [
+        d
+        for d in typed_variables(skeleton_layout, grade) or []
+        if d.kind == kind
+        and d.slots.start in found
+        and any(d.slots.start in v.slots for v in truth)
+    ]
+    return truth, declared
+
+
+def _agree(truth: Typed, declared: Typed) -> bool:
+    """Whether they have the same place and type. The lengths of arrays are not compared."""
+    return (truth.offset, truth.type) == (
+        declared.offset,
+        declared.type,
+    ) and declared.slots.start in truth.slots
+
+
+def score_storage_types(layout: Any, skeleton_layout: Any, analysis: Any) -> Counter[str]:
+    """Count the variables of right type. Empty if the layout cannot judge the contract.
+
+    Pass None as `skeleton_layout` if the skeleton does not compile: it then declares nothing.
+    """
+    counts: Counter[str] = Counter()
+    for kind in KINDS:
+        for grade in _KIND_GRADES[kind]:
+            judged = _judged(layout, skeleton_layout, analysis, grade, kind)
+            if judged is None:
+                return Counter()
+            truth, declared = judged
+            counts[f"gt_{kind}"], counts[f"pred_{kind}"] = len(truth), len(declared)
+            counts[f"correct_{grade}_{kind}"] = sum(
+                any(_agree(v, d) for v in truth) for d in declared
+            )
+            counts[f"found_{grade}_{kind}"] = sum(
+                any(_agree(v, d) for d in declared) for v in truth
+            )
+    counts["contracts"] = 1
+    return counts
+
+
+def storage_type_differences(layout: Any, skeleton_layout: Any, analysis: Any) -> Counter[str]:
+    """Count slots whose encoding is declared wrongly, as `kind: truth -> skeleton`."""
+    found: Counter[str] = Counter()
+    for kind in KINDS:
+        truth, declared = _judged(layout, skeleton_layout, analysis, "same_encoding", kind) or (
+            [],
+            [],
+        )
+        for slot in {d.slots.start for d in declared}:
+            texts = [
+                sorted({(v.offset, v.type) for v in variables if slot in v.slots})
+                for variables in (truth, declared)
+            ]
+            if texts[0] != texts[1]:
+                there, here = (" + ".join(text for _, text in entries) for entries in texts)
+                found[f"{kind}: {there} -> {here}"] += 1
+    return found
+
+
+def summarize_storage_types(counts: Counter[str]) -> dict[str, Any]:
+    summary: dict[str, Any] = {"contracts": counts["contracts"]}
+    for kind in KINDS:
+        pred, gt = counts[f"pred_{kind}"], counts[f"gt_{kind}"]
+        summary[kind] = {"pred": pred, "gt": gt}
+        for grade in _KIND_GRADES[kind]:
+            correct, found = (counts[f"{name}_{grade}_{kind}"] for name in ("correct", "found"))
+            summary[kind][grade] = {
+                "correct": correct,
+                "found": found,
+                **score_ratios(correct, pred, found, gt),
+            }
+    return summary

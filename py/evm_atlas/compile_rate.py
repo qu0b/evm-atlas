@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .eval_loop import STORAGE_LAYOUT_SQL, VIA_IR_SQL, compiler_stratum
 from .skeleton_abi import (
     score_consistency,
     score_interface,
@@ -19,7 +19,12 @@ from .skeleton_abi import (
     summarize_interface,
     type_differences,
 )
-from .split import blind_strata, is_blind
+from .skeleton_storage import (
+    score_storage_types,
+    storage_type_differences,
+    summarize_storage_types,
+)
+from .split import MIN_BLIND_STRATUM, blind_strata, is_blind
 
 _SOLC_TIMEOUT_SECONDS = 180
 # The emitter says so in the header of a skeleton that the legacy code generator cannot compile.
@@ -105,8 +110,8 @@ def measure_compile_rate(
         blind = is_blind(conn)
         rows = conn.execute(
             f"SELECT gt.codehash, gt.compiler_version, gt.compiler, {VIA_IR_SQL}, gt.abi_json, "
-            "b.analysis_json FROM verified_ground_truth gt JOIN bytecodes b USING (codehash) "
-            "ORDER BY gt.codehash"
+            f"b.analysis_json, {STORAGE_LAYOUT_SQL} FROM verified_ground_truth gt "
+            "JOIN bytecodes b USING (codehash) ORDER BY gt.codehash"
         ).fetchall()
     finally:
         conn.close()
@@ -131,20 +136,23 @@ def measure_compile_rate(
 
     totals: dict[str, Counter[str]] = {}
     interfaces: dict[str, Counter[str]] = {}
+    storage: dict[str, Counter[str]] = {}
     consistency: Counter[str] = Counter()
     errors: Counter[str] = Counter()
     differences: Counter[str] = Counter()
+    storage_differences: Counter[str] = Counter()
     for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
         outcome = skeleton.error
-        abi = json.loads(row[4])
+        abi, analysis = json.loads(row[4]), json.loads(row[5])
+        layouts = json.loads(row[6] or "null"), skeleton.storage_layout, analysis
         interfaces.setdefault(published[stratum], Counter()).update(
             score_interface(abi, skeleton.abi)
         )
+        storage.setdefault(published[stratum], Counter()).update(score_storage_types(*layouts))
         differences.update(type_differences(abi, skeleton.abi))
+        storage_differences.update(storage_type_differences(*layouts))
         if outcome is None:
-            consistency.update(
-                score_consistency(json.loads(row[5]), skeleton.abi, skeleton.storage_layout)
-            )
+            consistency.update(score_consistency(analysis, skeleton.abi, skeleton.storage_layout))
         bucket = totals.setdefault(published[stratum], Counter())
         bucket["contracts"] += 1
         bucket["compiled"] += outcome is None
@@ -152,6 +160,7 @@ def measure_compile_rate(
             errors[outcome] += 1
 
     compiled = outcomes.count(None)
+    min_judged = MIN_BLIND_STRATUM if blind else 1
     report: dict[str, Any] = {
         "solc": version.stdout.strip().splitlines()[-1],
         "contracts": len(rows),
@@ -160,6 +169,7 @@ def measure_compile_rate(
         "need_via_ir": via_ir,
         "errors": dict(errors.most_common()),
         "interface": summarize_interface(sum(interfaces.values(), Counter())),
+        "storage_types": summarize_storage_types(sum(storage.values(), Counter())),
         "consistency": summarize_consistency(consistency),
         "by_stratum": {
             stratum: {
@@ -167,6 +177,12 @@ def measure_compile_rate(
                 "compiled": bucket["compiled"],
                 "rate": round(bucket["compiled"] / bucket["contracts"], 4),
                 "interface": summarize_interface(interfaces[stratum]),
+                # A few judged contracts would not be anonymous in a large stratum either.
+                **(
+                    {"storage_types": summarize_storage_types(storage[stratum])}
+                    if storage[stratum]["contracts"] >= min_judged
+                    else {}
+                ),
             }
             for stratum, bucket in sorted(totals.items())
         },
@@ -180,4 +196,5 @@ def measure_compile_rate(
             if outcome is not None
         }
         report["wrong_types"] = dict(differences.most_common(_MAX_DIFFERENCES))
+        report["wrong_storage_types"] = dict(storage_differences.most_common(_MAX_DIFFERENCES))
     return report

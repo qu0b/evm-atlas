@@ -223,7 +223,7 @@ VIA_IR_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.compilerSettings.viaIR') END"
 )
-_STORAGE_LAYOUT_SQL = (
+STORAGE_LAYOUT_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.storageLayout') END"
 )
@@ -528,7 +528,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         compiler_expr = "gt.compiler" if "compiler" in gt_columns else "NULL AS compiler"
         has_sources = "sources_json" in gt_columns
         via_ir_expr = VIA_IR_SQL if has_sources else "NULL"
-        layout_expr = _STORAGE_LAYOUT_SQL if has_sources else "NULL"
+        layout_expr = STORAGE_LAYOUT_SQL if has_sources else "NULL"
         own_expr = _OWN_INSTRUCTIONS_SQL if has_sources else "NULL"
         bytecode_columns = {row["name"] for row in conn.execute("PRAGMA table_info(bytecodes)")}
         code_expr = "b.bytecode_zstd" if "bytecode_zstd" in bytecode_columns else "NULL"

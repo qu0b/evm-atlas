@@ -73,6 +73,14 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
     database that contains the evaluated contracts' own verified signatures makes these scores
     circular. Always state which database was used.
+  - `storage_types` compares the types of the declared variables with solc's `storageLayout`, in slots that the
+    analysis found with the right kind. `eval` only scores the slots, so a skeleton that declares
+    `uint256` and `mapping(uint256 => uint256)` everywhere passes there. Its scores go from strict to lenient:
+    `exact`, `same_encoding` (types that no bytecode can tell apart are equal; **judge by this one**),
+    `same_bytes` (only the place and size, and for mappings the size of what they contain), and for
+    mappings `same_keys` (the keys and the nesting, whatever the value). Variables that share a slot count
+    one by one. `wrong_storage_types` lists the wrong slots, on dev only. Vyper is not judged: Solidity
+    would pack what Vyper does not, so its types cannot be declared faithfully.
   - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
     recovered slots must hold a variable. Anything below 100% is an emitter error.
 - `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it

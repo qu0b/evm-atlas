@@ -197,6 +197,16 @@ def _ratio(part: int, whole: int) -> float:
     return part / whole if whole else 0.0
 
 
+def score_ratios(correct: int, pred: int, found: int, gt: int) -> dict[str, float]:
+    """Return P/R/F1 where precision and recall count different things."""
+    precision, recall = _ratio(correct, pred), _ratio(found, gt)
+    return {
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(_ratio(2 * precision * recall, precision + recall), 4),
+    }
+
+
 def summarize_storage(counts: Counter[str]) -> dict[str, Any]:
     """Turn summed counts into P/R/F1.
 
@@ -214,15 +224,12 @@ def summarize_storage(counts: Counter[str]) -> dict[str, Any]:
         pred, correct, gt, found, attainable = (
             counts[f"{name}_{kind}"] for name in ("pred", "correct", "gt", "found", "attainable")
         )
-        precision, recall = _ratio(correct, pred), _ratio(found, gt)
         summary[kind] = {
             "correct": correct,
             "pred": pred,
             "found": found,
             "gt": gt,
-            "precision": round(precision, 4),
-            "recall": round(recall, 4),
-            "f1": round(_ratio(2 * precision * recall, precision + recall), 4),
+            **score_ratios(correct, pred, found, gt),
         }
         if kind in KINDS and counts["with_code"] == contracts:
             summary[kind]["attainable"] = attainable

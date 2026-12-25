@@ -31,7 +31,7 @@ _SCORES = ("functions", "events", "errors", "returns", "unnamed_parameters", "fa
 # Scores of inferred types, which also count the lists with the same encoding.
 _INFERRED = ("returns", "unnamed_parameters")
 # Types whose values have the same encoding, checks, and cleanup, by the most common one.
-_SAME_ENCODING = {
+SAME_ENCODING = {
     "int256": "uint256",
     "bytes32": "uint256",
     "uint160": "address",
@@ -93,7 +93,7 @@ def _encoded(param: Any) -> tuple[list[tuple[str, int]], bool]:
         if dynamic:
             runs = [(f"({_joined(runs)})", 1)]
     else:
-        name = _SAME_ENCODING.get(base, base)
+        name = SAME_ENCODING.get(base, base)
         runs, dynamic = [(name, 1)], name == "bytes"
     for length in re.findall(r"\[(\d*)\]", dimensions):
         if not length:

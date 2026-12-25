@@ -9,8 +9,9 @@ For Solidity the layout also covers structs that assembly places (ERC-7201 and d
 and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
 are built in scratch memory, and calls leave their selector there.
-Functions take and return values of many types, including enums, structs, and arrays. Unlike the rest,
-those are not always recoverable: the optimizer drops a cleanup that a narrower value makes redundant.
+Functions take and return values of many types, including enums, structs, and arrays, and variables
+have many types too. Unlike the rest, types are not always recoverable: the optimizer drops a cleanup
+that a narrower value makes redundant, and `delete` does not show what an array contains.
 
 The ground truth is only exact while every statement can be reached and has an effect, because the
 optimizer deletes the others and the truth still lists what they use. Mind this when adding some.
@@ -58,6 +59,7 @@ _VALUE_TYPES = (
     *("uint256", "uint256", "address", "address", "bool", "bytes32"),
     *("uint128", "uint64", "uint8", "int256", "int24", "bytes4"),
 )
+_WORDS = ("uint256", "bytes32", "int256")
 # Only parameters and results have these as well. solc cleans each width in its own way.
 _NARROW_TYPES = (
     *("uint16", "uint24", "uint32", "uint96", "uint112", "uint160", "int8", "int128"),
@@ -364,7 +366,8 @@ class _Generator:
             return self.convert(self.load(variable), "uint256", wanted)
         text, kind = self.place(variable), variable.value
         if kind == "Record":
-            text, kind = f"({text}.count ^ uint256(uint160({text}.owner)))", "uint256"
+            members = f"{text}.count ^ uint256(uint160({text}.owner))"
+            text, kind = f"({text}.open ? 7 : {members})", "uint256"
         elif kind == "string":
             text, kind = f"bytes({text}).length", "uint256"
         elif kind == _SET:
@@ -539,7 +542,8 @@ class _Generator:
             return False
         return variable is None or not (
             variable.array
-            or variable.value not in _VALUE_TYPES
+            # A whole word shows nothing of a narrower type, and would overwrite its neighbors.
+            or variable.value not in _WORDS
             or "string" in variable.keys
             # Assembly cannot name a member of a struct in storage, only a mapping by reference.
             or (variable.accessor and not variable.keys)
