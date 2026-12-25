@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const BLOCK_LEN: usize = 4096;
-pub(super) const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Open `path` for reading, waiting up to `lock_wait` for a process that is writing to it.
 pub(super) fn open(path: &Path, lock_wait: Duration) -> Result<Database, SigsError> {
@@ -27,7 +27,7 @@ pub(super) fn open(path: &Path, lock_wait: Duration) -> Result<Database, SigsErr
         return Err(unreadable("not a regular file".to_string()));
     }
     let file = File::open(path).map_err(|err| unreadable(err.to_string()))?;
-    lock_shared(&file, path, lock_wait)?;
+    wait_for_lock(path, lock_wait, || file.try_lock_shared())?;
     let backend = ReadOnlyFile::new(file).map_err(|err| unreadable(err.to_string()))?;
     // `redb` would initialize a new database in an empty backend.
     if backend.state().len == 0 {
@@ -36,10 +36,15 @@ pub(super) fn open(path: &Path, lock_wait: Duration) -> Result<Database, SigsErr
     super::guarded(path, || Ok(Builder::new().create_with_backend(backend)?))
 }
 
-fn lock_shared(file: &File, path: &Path, lock_wait: Duration) -> Result<(), SigsError> {
+/// Repeat `try_lock` for up to `lock_wait` while another process holds the lock.
+pub(super) fn wait_for_lock(
+    path: &Path,
+    lock_wait: Duration,
+    try_lock: impl Fn() -> Result<(), TryLockError>,
+) -> Result<(), SigsError> {
     let start = Instant::now();
     loop {
-        match file.try_lock_shared() {
+        match try_lock() {
             Ok(()) => return Ok(()),
             // `redb` does not lock on such platforms either.
             Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {

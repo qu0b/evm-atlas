@@ -1,15 +1,16 @@
 use anyhow::{Context, Result, bail};
 use redb::{
-    Database, DatabaseError, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
+    Database, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
     TableDefinition, TableError,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod import;
 mod read_only;
+mod replace;
 
 pub use import::{ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature};
 
@@ -88,7 +89,8 @@ enum KeyKind {
 /// Read-only wrapper around an optional local 4-byte / event topic0 signature database (`sigs.redb`).
 ///
 /// Any number of processes can read one database at the same time, and reading never modifies the
-/// file. Readers and a writer (such as [`write_signatures`]) exclude each other.
+/// file. Readers and [`write_signatures`] exclude each other; [`import_signatures`] replaces the file
+/// and does not affect readers.
 #[derive(Default)]
 pub struct SigLookup {
     db: Option<(PathBuf, Database)>,
@@ -272,7 +274,18 @@ pub fn write_signatures(
 ) -> Result<(usize, usize)> {
     validate_entries(functions, FN_KEY_HEX_LEN, "function selector")?;
     validate_entries(events, EV_KEY_HEX_LEN, "event topic0")?;
-    let db = open_for_writing(path, Duration::ZERO)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for signature db {}",
+                path.display()
+            )
+        })?;
+    }
+    let db = Database::create(path)
+        .with_context(|| format!("failed to open signature db {}", path.display()))?;
     let write_txn = db
         .begin_write()
         .context("failed to start signature db write transaction")?;
@@ -291,32 +304,6 @@ pub fn write_signatures(
         .context("failed to commit signature db write transaction")?;
     let rtxn = db.begin_read().context("failed to read signature db")?;
     Ok((entry_count(&rtxn, FN_TABLE)?, entry_count(&rtxn, EV_TABLE)?))
-}
-
-/// Open or create the database at `path`, waiting up to `lock_wait` while other processes use it.
-fn open_for_writing(path: &Path, lock_wait: Duration) -> Result<Database> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory for signature db {}",
-                path.display()
-            )
-        })?;
-    }
-    let start = Instant::now();
-    loop {
-        match Database::create(path) {
-            Err(DatabaseError::DatabaseAlreadyOpen) if start.elapsed() < lock_wait => {
-                std::thread::sleep(read_only::LOCK_POLL_INTERVAL);
-            }
-            result => {
-                return result
-                    .with_context(|| format!("failed to open signature db {}", path.display()));
-            }
-        }
-    }
 }
 
 /// Canonical 4-byte selector -> signature lookup for standard Ethereum interfaces.

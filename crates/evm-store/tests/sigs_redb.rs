@@ -1113,24 +1113,35 @@ fn import_keeps_input_order_and_places_it_around_existing_candidates() {
 }
 
 #[test]
-fn import_waits_for_readers_and_then_reports_them() {
+fn import_does_not_wait_for_readers() {
     let dir = TempDir::new();
     let path = dir.path().join("sigs.redb");
     import(&path, "alpha()", Placement::AfterExisting);
-    let run = |wait| import_signatures(&path, &b"beta()"[..], Placement::AfterExisting, wait);
-
     let reader = SigLookup::open(&path).unwrap();
-    let err = run(Duration::from_millis(60)).unwrap_err();
-    assert!(format!("{err:#}").contains("already open"), "{err:#}");
+    let report = import(&path, "beta()", Placement::AfterExisting);
+    assert_eq!((report.added, report.selectors), (1, 2));
     assert_eq!(reader.counts(), (1, 0));
+    assert_eq!(SigLookup::open(&path).unwrap().counts(), (2, 0));
+}
 
+/// Imports that overlap must wait for each other, or the last one would drop the names of the rest.
+#[test]
+fn parallel_imports_all_arrive() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let start = std::sync::Barrier::new(8);
     std::thread::scope(|scope| {
-        let import = scope.spawn(|| run(Duration::from_secs(60)));
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!import.is_finished());
-        drop(reader);
-        assert_eq!(import.join().unwrap().unwrap().selectors, 2);
+        for i in 0..8 {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let input = format!("first{i}()\nsecond{i}(uint256)");
+                start.wait();
+                let wait = Duration::from_secs(60);
+                import_signatures(path, input.as_bytes(), Placement::AfterExisting, wait).unwrap()
+            });
+        }
     });
+    assert_eq!(SigLookup::open(&path).unwrap().counts(), (16, 0));
 }
 
 /// Another file named by mistake must be refused as it is.

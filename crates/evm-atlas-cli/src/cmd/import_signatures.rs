@@ -9,7 +9,8 @@ pub struct Args {
     /// Text file with one canonical signature per line, such as `transfer(address,uint256)`, or
     /// `-` for stdin. If a selector has several signatures, the first one in the file is preferred.
     pub path: PathBuf,
-    /// The redb signature database to create or extend
+    /// The redb signature database to create or extend. It is replaced at the end, so other
+    /// processes can use it during the import. Needs free space for a copy in the same directory
     #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
     pub sigs_db: PathBuf,
     /// Prefer the imported signatures over the ones already in the database

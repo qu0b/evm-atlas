@@ -4,7 +4,7 @@
 //! cannot put a name under a selector that the name does not have.
 
 use super::{
-    FN_TABLE, Placement, entry_count, guarded, has_other_spellings, merge_entry, open_for_writing,
+    FN_TABLE, Placement, entry_count, has_other_spellings, merge_entry, replace::replace,
     table_key_candidates,
 };
 use anyhow::{Context, Result, bail};
@@ -41,8 +41,9 @@ pub struct ImportReport {
 /// their hash, where [`super::SigLookup`] finds them. Lines that [`is_canonical_signature`] refuses
 /// are counted and skipped. Input order is the order of the candidates for one selector.
 ///
-/// The input is read completely before the database is opened, and written in one transaction. If
-/// other processes use the database, this waits up to `lock_wait` for them.
+/// The input is read completely before the database is opened. Processes that read the database are
+/// not disturbed: the import changes a copy, which then takes the place of the file. If another
+/// process is writing, this waits for it, up to `lock_wait` for each kind of writer.
 pub fn import_signatures(
     path: &Path,
     input: impl BufRead,
@@ -57,8 +58,7 @@ pub fn import_signatures(
             report.rejected
         );
     }
-    let (added, selectors) = guarded(path, || {
-        let db = open_for_writing(path, lock_wait)?;
+    let (added, selectors) = replace(path, lock_wait, |db| {
         let transaction = db.begin_write()?;
         let mut added = 0;
         {

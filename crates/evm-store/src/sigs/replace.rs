@@ -1,0 +1,282 @@
+//! Changing a signature database without getting in the way of its readers.
+//!
+//! A large import writes for half a minute. `redb` locks the file for all of it, so every reader
+//! would give up, and readers that overlap would keep the import from ever starting. Instead the
+//! import changes a copy in the same directory and then renames it over the database. Readers see
+//! the old content or the new one, and an import that fails or is killed changes nothing.
+
+use super::{SigsError, guarded, read_only};
+use anyhow::{Context, Result, bail};
+use redb::Database;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Run `edit` on a copy of the database at `path`, or on a new one, and put the result in its place.
+///
+/// Waits up to `lock_wait` for another call that changes the same database, and as long again for a
+/// process that writes to the file directly. Two files appear next to the database: the copy
+/// (`*.import.redb`), which is reused if a killed import left it behind, and an empty lock file
+/// (`*.import.lock`), which stays, because removing it would let two imports hold "the" lock.
+pub(super) fn replace<T>(
+    path: &Path,
+    lock_wait: Duration,
+    edit: impl FnOnce(&Database) -> Result<T>,
+) -> Result<T> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    // Replace the file that a symbolic link points to, not the link.
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(err) if err.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_path_buf(),
+        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
+    };
+
+    let lock_path = sibling(&target, ".import.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    read_only::wait_for_lock(path, lock_wait, || lock.try_lock())?;
+
+    let copy = Copy(sibling(&target, ".import.redb"));
+    // Held until the end: a process that writes to the file directly must not lose its changes.
+    let _original = copy_database(path, &target, &copy.0, lock_wait)?;
+    let result = guarded(path, || {
+        let db = Database::create(&copy.0)
+            .with_context(|| format!("failed to open {}", copy.0.display()))?;
+        edit(&db)
+    })?;
+    OpenOptions::new()
+        .write(true)
+        .open(&copy.0)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| std::fs::rename(&copy.0, &target))
+        .with_context(|| format!("failed to replace signature db {}", path.display()))?;
+    Ok(result)
+}
+
+/// Copy `target` to `copy` and return it with a shared lock. Without a `target`, make sure that no
+/// old `copy` is left.
+fn copy_database(
+    path: &Path,
+    target: &Path,
+    copy: &Path,
+    lock_wait: Duration,
+) -> Result<Option<File>> {
+    match std::fs::remove_file(copy) {
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("failed to remove {}", copy.display()));
+        }
+        _ => {}
+    }
+    // Checked before opening: opening a FIFO would block.
+    match std::fs::metadata(target) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!(SigsError::unreadable(
+            path,
+            "not a regular file".to_string()
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
+    }
+    // Renaming would also replace a write-protected file, so ask for write access here.
+    let original = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .with_context(|| format!("failed to open signature db {} for writing", path.display()))?;
+    read_only::wait_for_lock(path, lock_wait, || original.try_lock_shared())?;
+    std::fs::copy(target, copy)
+        .with_context(|| format!("failed to copy {} to {}", path.display(), copy.display()))?;
+    Ok(Some(original))
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// The path of the copy, removed at the end unless it was renamed.
+struct Copy(PathBuf);
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{SigLookup, write_signatures};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const KEY: &str = "11111111";
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let name = format!(
+                "evm-atlas-replace-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(&self.0).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn insert(db: &Database, sig: &str) -> Result<()> {
+        let transaction = db.begin_write()?;
+        transaction
+            .open_table(super::super::FN_TABLE)?
+            .insert(KEY, sig)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn name_in(path: &Path) -> String {
+        let sigs = SigLookup::open_with_wait(path, Duration::ZERO).unwrap();
+        sigs.try_lookup_functions(&[KEY.to_string()]).unwrap()[KEY].join(";")
+    }
+
+    #[test]
+    fn readers_can_open_the_old_content_until_the_new_one_is_complete() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        write_signatures(&path, &[(KEY, &["old()"])], &[]).unwrap();
+        let early = SigLookup::open(&path).unwrap();
+        replace(&path, Duration::ZERO, |db| {
+            assert_eq!(name_in(&path), "old()");
+            insert(db, "new()")?;
+            assert_eq!(name_in(&path), "old()");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(name_in(&path), "new()");
+        // A reader from before keeps the content that it opened.
+        let found = early.try_lookup_functions(&[KEY.to_string()]).unwrap();
+        assert_eq!(found[KEY], ["old()"]);
+        assert_eq!(dir.files(), ["sigs.redb", "sigs.redb.import.lock"]);
+    }
+
+    #[test]
+    fn a_failed_change_leaves_the_database_as_it_was() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        write_signatures(&path, &[(KEY, &["old()"])], &[]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        for panics in [false, true] {
+            let result: Result<()> = replace(&path, Duration::ZERO, |db| {
+                insert(db, "new()")?;
+                assert!(!panics, "expected by the test");
+                bail!("stopped")
+            });
+            assert!(result.is_err());
+            assert!(std::fs::read(&path).unwrap() == before);
+            assert_eq!(dir.files(), ["sigs.redb", "sigs.redb.import.lock"]);
+        }
+    }
+
+    #[test]
+    fn a_copy_left_by_a_killed_import_is_not_used() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        let copy = dir.0.join("sigs.redb.import.redb");
+        // Without a database, then with one.
+        for name in ["first()", "second()"] {
+            write_signatures(&copy, &[("22222222", &["leftover()"])], &[]).unwrap();
+            replace(&path, Duration::ZERO, |db| insert(db, name)).unwrap();
+            assert_eq!(name_in(&path), name);
+            assert_eq!(SigLookup::open(&path).unwrap().counts(), (1, 0));
+        }
+    }
+
+    #[test]
+    fn other_writers_are_reported() {
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        let assert_locked = |result: Result<()>| {
+            let err = result.unwrap_err();
+            let locked = matches!(err.downcast_ref(), Some(SigsError::Locked { .. }));
+            assert!(locked, "{err:#}");
+        };
+        let nested = || replace(&path, Duration::from_millis(30), |db| insert(db, "b()"));
+        replace(&path, Duration::ZERO, |db| {
+            assert_locked(nested());
+            insert(db, "a()")
+        })
+        .unwrap();
+        assert_eq!(name_in(&path), "a()");
+
+        let direct = Database::open(&path).unwrap();
+        assert_locked(nested());
+        drop(direct);
+        nested().unwrap();
+        // A direct writer is kept out as well, or its changes would be lost.
+        replace(&path, Duration::ZERO, |_| {
+            assert!(write_signatures(&path, &[(KEY, &["lost()"])], &[]).is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(name_in(&path), "b()");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_modes_and_write_protection_are_respected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = Dir::new();
+        let path = dir.0.join("sigs.redb");
+        let link = dir.0.join("link.redb");
+        write_signatures(&path, &[(KEY, &["old()"])], &[]).unwrap();
+        symlink("sigs.redb", &link).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o640);
+        replace(&link, Duration::ZERO, |db| insert(db, "new()")).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(name_in(&path), "new()");
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+
+        set_mode(0o440);
+        // The superuser may write to it anyway.
+        if OpenOptions::new().write(true).open(&path).is_err() {
+            assert!(replace(&path, Duration::ZERO, |db| insert(db, "no()")).is_err());
+            assert_eq!(name_in(&path), "new()");
+        }
+
+        let dangling = dir.0.join("dangling.redb");
+        symlink("missing.redb", &dangling).unwrap();
+        assert!(replace(&dangling, Duration::ZERO, |db| insert(db, "no()")).is_err());
+        assert!(dangling.is_symlink());
+        assert!(replace(&dir.0, Duration::ZERO, |db| insert(db, "no()")).is_err());
+    }
+}
