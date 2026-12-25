@@ -1,4 +1,5 @@
-//! Return types of code from Vyper, read from where values come from and what they are used for.
+//! Types of results and storage variables in code from Vyper, read from where values come from and what
+//! they are used for.
 //!
 //! Vyper returns words as they are, so the code that encodes a result says nothing about its type.
 //! But each value has one static type, and a narrow value is checked where it enters the contract:
@@ -12,9 +13,11 @@
 //! is checked is collected for the whole contract, and the types are worked out at the end. A type
 //! that the code does not show, such as that of a constant, is not claimed.
 
+use super::returns::UNKNOWN;
+use super::storage_types::{Field, StorageType, StorageTypes};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
-use crate::disasm::Instruction;
+use crate::disasm::{Instruction, disassemble};
 use crate::selector::FunctionEntry;
 use crate::selector::word::Word;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -36,6 +39,9 @@ const MAX_CONTEXT: usize = 6;
 /// saved variables of an internal function have to be followed round by round.
 const MAX_VARIANTS: usize = 12;
 const MAX_STACK: usize = 1024;
+/// Depth of nested mappings and structs, and words of one struct.
+const MAX_TYPE_DEPTH: usize = 6;
+const MAX_STRUCT_WORDS: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Kind {
@@ -96,8 +102,10 @@ type PlaceId = u32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Place {
     Slot(Word),
-    /// `keccak256(slot . key)` or `keccak256(slot)`.
+    /// `keccak256(slot . key)`, the elements of a mapping.
     Hashed(PlaceId),
+    /// `keccak256(slot)`, where releases before 0.3.0 keep structs and arrays.
+    Area(PlaceId),
     Element(PlaceId),
     /// A number of words behind another place.
     Behind(PlaceId, u64),
@@ -352,6 +360,8 @@ struct Program<'a> {
     checks_outputs: bool,
     places: HashMap<Place, PlaceId>,
     facts: BTreeMap<Origin, Facts>,
+    /// Where the keys of the mapping at a place come from.
+    keys: BTreeMap<PlaceId, BTreeSet<Origin>>,
     /// The function that is run changes the state, or calls something that may do so.
     has_effects: bool,
 }
@@ -367,7 +377,7 @@ fn shape(insns: &[Instruction]) -> Vec<u8> {
 
 /// Whether Vyper built the code. Most releases leave no metadata in it, but how they dispatch calls
 /// gives them away.
-pub(super) fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
+fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
     let metadata = analysis.metadata.as_ref();
     if let Some(name) = metadata.and_then(|m| m.compiler.as_deref()) {
         return name == "vyper";
@@ -388,13 +398,12 @@ pub(super) fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bo
     has_table || tests_size
 }
 
-/// The types that each function returns, with `None` for a word of unknown type. Functions whose
-/// result is not understood are left out.
-pub(super) fn return_types(
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
+/// Run all functions. Returns what they return, and whether they have effects.
+fn explore<'a>(
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
     functions: &[FunctionEntry],
-) -> BTreeMap<usize, Vec<Option<String>>> {
+) -> (Program<'a>, Vec<(Option<Shape>, bool)>) {
     let constants = (insns.windows(3).take(40))
         .filter(|w| w[0].opcode.is_push() && w[1].opcode.is_push() && w[2].opcode.byte == 0x52)
         .filter_map(|w| {
@@ -411,6 +420,7 @@ pub(super) fn return_types(
         checks_outputs: !keeps_selector,
         places: HashMap::new(),
         facts: BTreeMap::new(),
+        keys: BTreeMap::new(),
         has_effects: false,
     };
     let mut budget = MAX_CONTRACT_WORK;
@@ -420,9 +430,42 @@ pub(super) fn return_types(
         let found = program.run(number, function.entry_pc, &mut budget);
         returned.push((found, program.has_effects));
     }
+    (program, returned)
+}
+
+/// What [`types`] finds.
+pub(super) struct Types {
+    /// See [`super::return_types`].
+    pub(super) returns: BTreeMap<String, Vec<String>>,
+    pub(super) storage: StorageTypes,
+}
+
+/// The types of results and of storage variables. `None` if Vyper did not build `code`.
+pub(super) fn types(code: &[u8], analysis: &ContractAnalysis) -> Option<Types> {
+    let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+    if !is_vyper(&insns, analysis) {
+        return None;
+    }
+    let cfg = ControlFlowGraph::build(&insns);
+    let functions = &analysis.dispatch.functions;
+    let (program, returned) = explore(&insns, &cfg, functions);
     let known = program.solve();
+    Some(Types {
+        returns: return_types(&program, functions, returned, &known),
+        storage: storage_types(&program, &known),
+    })
+}
+
+/// The types that each function returns, with [`UNKNOWN`] for a word of unknown type. Functions whose
+/// result is not understood are left out.
+fn return_types(
+    program: &Program,
+    functions: &[FunctionEntry],
+    returned: Vec<(Option<Shape>, bool)>,
+    known: &BTreeMap<Origin, Finding>,
+) -> BTreeMap<String, Vec<String>> {
     let mut types = BTreeMap::new();
-    for (number, (returned, has_effects)) in returned.into_iter().enumerate() {
+    for (function, (returned, has_effects)) in functions.iter().zip(returned) {
         let names = match returned {
             // Nothing else than success is left to tell if a function has effects and always returns 1.
             Some(Shape::Words(words))
@@ -431,15 +474,170 @@ pub(super) fn return_types(
                 vec![Some(Kind::Bool.name())]
             }
             Some(Shape::Words(words)) => {
-                let kinds = words.iter().map(|origins| program.result(origins, &known));
+                let kinds = words.iter().map(|origins| program.result(origins, known));
                 kinds.map(|kind| kind.map(Kind::name)).collect()
             }
             Some(Shape::Text) => vec![Some("string".to_string())],
             None => continue,
         };
-        types.insert(number, names);
+        let names = (names.into_iter()).map(|name| name.unwrap_or(UNKNOWN.to_string()));
+        types.insert(function.selector.clone(), names.collect());
     }
     types
+}
+
+/// The types of the storage variables. Slots about which nothing is known are left out.
+///
+/// Vyper stores each value in a slot of its own, so there is one variable per slot.
+fn storage_types(program: &Program, known: &BTreeMap<Origin, Finding>) -> StorageTypes {
+    let layout = Layout {
+        program,
+        known,
+        operands: (program.facts.iter())
+            .filter(|(origin, _)| matches!(origin, Origin::Sum(_)))
+            .flat_map(|(_, facts)| facts.sources.iter().copied())
+            .collect(),
+        within: (program.places.iter())
+            .filter_map(|(&place, &id)| match place {
+                Place::Hashed(outer) | Place::Area(outer) | Place::Element(outer) => {
+                    Some((outer, (place, id)))
+                }
+                Place::Behind(outer, _) => Some((outer, (place, id))),
+                Place::Slot(_) | Place::Code(_) | Place::Constant(_) => None,
+            })
+            .fold(BTreeMap::new(), |mut within, (outer, inner)| {
+                let all: &mut BTreeSet<(Place, PlaceId)> = within.entry(outer).or_default();
+                all.insert(inner);
+                within
+            }),
+    };
+    let mut types = StorageTypes::default();
+    for (&place, &id) in &program.places {
+        let Place::Slot(slot) = place else {
+            continue;
+        };
+        let Some(slot) = slot.as_u128().and_then(|slot| u64::try_from(slot).ok()) else {
+            continue;
+        };
+        if let Some(kind) = layout.kind(id) {
+            let field = Field {
+                word: 0,
+                byte: 0,
+                ty: value(kind),
+            };
+            types.values.insert(slot, vec![field]);
+        }
+        if let Some(mapping) = layout.mapping(id, MAX_TYPE_DEPTH) {
+            types.mappings.insert(slot, mapping);
+        }
+    }
+    types
+}
+
+/// How a variable of type `kind` is declared.
+fn value(kind: Kind) -> StorageType {
+    let size = match kind {
+        Kind::Bool => 1,
+        Kind::Address => 20,
+        Kind::Uint(bits) | Kind::Int(bits) => (bits / 8) as u8,
+        Kind::Bytes(len) => len as u8,
+        Kind::Full => 32,
+    };
+    StorageType::Value(kind.name(), size)
+}
+
+/// How the places of the storage are nested.
+struct Layout<'a> {
+    program: &'a Program<'a>,
+    known: &'a BTreeMap<Origin, Finding>,
+    /// The places that are found from a place.
+    within: BTreeMap<PlaceId, BTreeSet<(Place, PlaceId)>>,
+    /// What is added to something, multiplied, and so on.
+    operands: BTreeSet<Origin>,
+}
+
+impl Layout<'_> {
+    fn within(&self, place: PlaceId) -> impl Iterator<Item = (Place, PlaceId)> + '_ {
+        self.within.get(&place).into_iter().flatten().copied()
+    }
+
+    /// The type of the word at `place`.
+    fn kind(&self, place: PlaceId) -> Option<Kind> {
+        match self.known.get(&Origin::Variable(place)) {
+            Some(&Finding::Known(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Whether an element of a mapping is only ever set to one, or to one and zero, and nothing is
+    /// computed with it. Outside of mappings, the lock against reentrancy looks the same.
+    fn is_flag(&self, place: PlaceId) -> bool {
+        let facts = self.program.facts.get(&Origin::Variable(place));
+        let one = Origin::Literal(Word::ONE);
+        if self.operands.contains(&Origin::Variable(place)) {
+            return false;
+        }
+        facts.filter(|facts| !facts.is_odd).is_some_and(|facts| {
+            let mut sources = facts.sources.iter();
+            facts.sources.contains(&one)
+                && sources.all(|source| [one, Origin::Literal(Word::ZERO)].contains(source))
+        })
+    }
+
+    /// The mapping at `place`, if its elements are used.
+    fn mapping(&self, place: PlaceId, depth: usize) -> Option<StorageType> {
+        let depth = depth.checked_sub(1)?;
+        let is_element = |place: &Place| matches!(place, Place::Hashed(_));
+        let (_, element) = self.within(place).find(|(place, _)| is_element(place))?;
+        // All keys have the same type, so those that are not understood say nothing against the others.
+        let keys = self.program.keys.get(&place)?.iter();
+        let keys = keys.filter(|&&key| {
+            let found = self.known.get(&key).copied();
+            found.unwrap_or_else(|| self.program.unchecked(key)) != Finding::Unclear
+        });
+        let key = match self.program.kind(keys, self.known) {
+            Finding::Known(kind) => kind,
+            _ => Kind::Full,
+        };
+        let element = self.element(element, depth);
+        Some(StorageType::Mapping(key.name(), Box::new(element)))
+    }
+
+    /// The type of what a mapping holds. A struct takes one word for each member.
+    fn element(&self, place: PlaceId, depth: usize) -> StorageType {
+        if let Some(mapping) = self.mapping(place, depth) {
+            return mapping;
+        }
+        let word = || {
+            let flag = self.is_flag(place).then_some(Kind::Bool);
+            value(self.kind(place).or(flag).unwrap_or(Kind::Full))
+        };
+        let mut fields = Vec::new();
+        for (inner, id) in self.within(place) {
+            match inner {
+                // An array, whose length the code does not show here.
+                Place::Element(_) => return word(),
+                Place::Behind(_, word) if word < MAX_STRUCT_WORDS && depth > 0 => {
+                    fields.push(Field {
+                        word,
+                        byte: 0,
+                        ty: self.element(id, depth - 1),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if fields.is_empty() {
+            return word();
+        }
+        let first = Field {
+            word: 0,
+            byte: 0,
+            ty: word(),
+        };
+        fields.insert(0, first);
+        StorageType::Struct(fields)
+    }
 }
 
 /// What is known about the type of a word.
@@ -796,7 +994,18 @@ impl Program<'_> {
                 let slot = machine.load(from.small());
                 let is_place = matches!(len.small(), Some(0x20 | 0x40));
                 let outer = self.addressed(&slot).filter(|_| is_place);
-                let place = outer.map(|outer| self.place(Place::Hashed(outer)));
+                let has_key = len.small() == Some(0x40);
+                if let (Some(outer), Some(from), true) = (outer, from.small(), has_key) {
+                    let key = machine.load(Some(from + 32));
+                    let keys = self.keys.entry(outer).or_default();
+                    keys.extend(key.origins.iter().copied());
+                }
+                let place = outer.map(|outer| {
+                    self.place(match has_key {
+                        true => Place::Hashed(outer),
+                        false => Place::Area(outer),
+                    })
+                });
                 Value {
                     place,
                     ..kind(Kind::Full)

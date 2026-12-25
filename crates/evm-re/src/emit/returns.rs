@@ -1150,16 +1150,7 @@ fn return_types_within(
         cfg: &cfg,
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
-        if vyper::is_vyper(&insns, analysis) {
-            let functions = &analysis.dispatch.functions;
-            for (function, found) in vyper::return_types(&insns, &cfg, functions) {
-                let names = found
-                    .into_iter()
-                    .map(|name| name.unwrap_or(UNKNOWN.to_string()));
-                types.insert(functions[function].selector.clone(), names.collect());
-            }
-        }
-        return types;
+        return vyper::types(code, analysis).map_or(types, |found| found.returns);
     };
     for function in &analysis.dispatch.functions {
         let digits = function.selector.trim_start_matches("0x");
