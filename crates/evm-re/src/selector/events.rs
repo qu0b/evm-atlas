@@ -32,11 +32,15 @@ pub(super) fn runnable_blocks(
     cfg.blocks.range(..data_start).map(|(pc, _)| *pc).collect()
 }
 
-/// The lowest address that running code mentions although nothing can run there: it is no
+/// The lowest address that running code may copy from although nothing can run there: it is no
 /// `JUMPDEST`, and the instruction before it does not continue. It must be where data begins.
 ///
-/// Data lies behind the code that mentions it. That also discounts creation code that is taken for
-/// running code here: whatever it mentions further on lies behind the start of the data as well.
+/// `CODECOPY` is the only way to read data from the code, so any other number that equals such an
+/// address, such as an amount, says nothing. Compilers can push the source blocks earlier, for example
+/// in front of a loop. If one source is not known, every constant may be it.
+///
+/// Data lies behind the code that names it. That also discounts creation code that is taken for
+/// running code here: whatever it names further on lies behind the start of the data as well.
 fn data_start(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -47,16 +51,25 @@ fn data_start(
         .collect();
     let can_run =
         |pc: &usize| *pc == 0 || cfg.valid_jumpdests.contains(pc) || continued.contains(pc);
-    (running.iter())
-        .filter_map(|pc| cfg.blocks.get(pc))
+    let blocks = || running.iter().filter_map(|pc| cfg.blocks.get(pc));
+    let sources: Option<Vec<(usize, usize)>> = blocks()
         .flat_map(|block| {
-            let block_pc = block.start_pc;
-            written_addresses(body(insns, block), |insn| {
-                usize::try_from(insn.imm_as_u64()?).ok()
-            })
-            .filter(move |pc| *pc > block_pc)
+            let copied = dispatcher::copied_code(body(insns, block));
+            (copied.into_iter()).map(|source| Some((block.start_pc, source?)))
         })
-        .filter(|pc| cfg.blocks.contains_key(pc) && !can_run(pc))
+        .collect();
+    let sources = sources.unwrap_or_else(|| {
+        let read = |insn: &Instruction| usize::try_from(insn.imm_as_u64()?).ok();
+        blocks()
+            .flat_map(|block| {
+                let written = written_addresses(body(insns, block), read);
+                written.map(|address| (block.start_pc, address))
+            })
+            .collect()
+    });
+    (sources.into_iter())
+        .filter(|(named_at, pc)| pc > named_at && cfg.blocks.contains_key(pc) && !can_run(pc))
+        .map(|(_, pc)| pc)
         .min()
 }
 

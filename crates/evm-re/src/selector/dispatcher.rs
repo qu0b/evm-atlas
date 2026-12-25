@@ -22,6 +22,7 @@ use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 /// Total instructions evaluated and table indices enumerated per contract. A dispatcher costs
@@ -1131,13 +1132,35 @@ fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
 
 /// The `LOG1`..`LOG4` instructions of a block whose topic0 is the same for every entry state.
 pub(super) fn logged_topics(block: &[Instruction]) -> Vec<(&Instruction, [u8; 32])> {
-    let mut machine = Machine::anywhere();
+    // Operands: offset, size, topic0, ...
+    (operands(block, 0xa1..=0xa4, 2).into_iter())
+        .filter_map(|(insn, topic)| Some((insn, topic?.to_be_bytes())))
+        .collect()
+}
+
+/// Where in the code each `CODECOPY` of a block reads, or `None` if the block does not determine it.
+pub(super) fn copied_code(block: &[Instruction]) -> Vec<Option<usize>> {
+    // Operands: destination, source, size. Reading past any possible code yields zeros.
+    (operands(block, 0x39..=0x39, 1).into_iter())
+        .map(|(_, source)| source.map(|word| word.as_usize().unwrap_or(usize::MAX)))
+        .collect()
+}
+
+/// The `n`-th operand, counted from the top of the stack, of each instruction in `opcodes`. `None` if
+/// it depends on the state in which the block is entered.
+fn operands(
+    block: &[Instruction],
+    opcodes: RangeInclusive<u8>,
+    n: usize,
+) -> Vec<(&Instruction, Option<Word>)> {
     let mut found = Vec::new();
-    for insn in block {
-        if matches!(insn.opcode.byte, 0xa1..=0xa4) {
-            // Operands: offset, size, topic0, ...
-            let topic = machine.peek(2).and_then(Value::as_word);
-            found.extend(topic.map(|word| (insn, word.to_be_bytes())));
+    let Some(last) = block.iter().rposition(|i| opcodes.contains(&i.opcode.byte)) else {
+        return found;
+    };
+    let mut machine = Machine::anywhere();
+    for insn in &block[..=last] {
+        if opcodes.contains(&insn.opcode.byte) {
+            found.push((insn, machine.peek(n).and_then(Value::as_word)));
         }
         execute_in_body(&mut machine, insn);
     }

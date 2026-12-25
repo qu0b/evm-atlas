@@ -130,7 +130,15 @@ fn log(seed: u8) -> String {
 fn creation_code_logs_elsewhere() {
     // create(0, 0, size) of code that logs in its first block and behind a jump of its own.
     let child = format!("{} 602f 56 fe 5b {} 00", log(2), log(3));
-    for copy in ["6080 @data 5f 39", "36 @data 5f 39", "@data 6080 90 5f 39"] {
+    for copy in [
+        "6080 @data 5f 39",
+        "36 @data 5f 39",
+        "@data 6080 90 5f 39",
+        // solc's IR optimizer moves the address in front of a loop.
+        "@data @copy 56 copy: 6080 90 5f 39",
+        // Another copy, with a known source, does not hide that one.
+        "@data 6004 5f 5f 39 @copy 56 copy: 6080 90 5f 39",
+    ] {
         let code = asm(&format!(
             "{copy} 6080 5f 5f f0 50 {} 00 fe data= {child}",
             log(1)
@@ -173,6 +181,24 @@ fn addresses_inside_the_creation_code_do_not_move_the_start_of_the_data() {
         log(2)
     ));
     assert_eq!(topics(&code), [topic(1)].into());
+}
+
+/// Hand-written code can have gaps where nothing runs. An amount that equals the address of one does
+/// not end the code: the only way to read data from the code is to copy it.
+#[test]
+fn a_number_that_names_a_gap_does_not_end_the_code() {
+    for amount in [
+        "@gap 50",
+        "@gap 5f 52",
+        "@gap 5f 5f 39",
+        "@gap 5f 5f 39 @gap 50",
+    ] {
+        let code = asm(&format!(
+            "5f35 @set 57 {amount} 5f 54 56 set: @hook 5f 55 00 gap= 5f 50 00 hook: {} 00",
+            log(1)
+        ));
+        assert_eq!(topics(&code), [topic(1)].into(), "{amount}");
+    }
 }
 
 /// Copying code does not make it foreign: this contract deploys a clone of itself.
