@@ -30,10 +30,6 @@ use std::rc::Rc;
 const MAX_INSTRUCTIONS: usize = 50_000;
 /// Total basic-block visits per contract.
 const MAX_BLOCK_VISITS: usize = 4_096;
-/// Memory bytes of different states that the walk keeps to recognize a state it has seen. Past this,
-/// it goes on without remembering more, so a large contract loses time and not functions. Of 3,572
-/// deployed and generated contracts, none needs more than 368,000, and 99% need less than 2,300.
-const MAX_REMEMBERED_BYTES: usize = 1 << 19;
 /// Largest selector-derived table index that is enumerated.
 const MAX_FANOUT: u128 = 1_024;
 /// Operand stack entries kept per path; deeper entries read as unknown.
@@ -1321,34 +1317,20 @@ impl Behavior {
 }
 
 /// How often each block was entered in each state.
+///
+/// Only a hash of each state is kept, since a state can hold a kilobyte of memory and a walk can
+/// enter thousands. If two of them ever had the same hash, one path would not be followed.
 #[derive(Default)]
-struct Visits {
-    seen: HashMap<(usize, Machine), u8>,
-    /// The memories in `seen`, which states share until one of them writes. They stay allocated as
-    /// long as `seen` holds them, so an address names one memory.
-    memories: HashSet<*const Contents>,
-    remembered_bytes: usize,
-}
+struct Visits(HashMap<u64, u8>);
 
 impl Visits {
-    /// Count this visit and return the number so far. A state that is not remembered is always new.
+    /// Count this visit and return the number so far.
     fn count(&mut self, pc: usize, machine: &Machine) -> u8 {
-        let key = (pc, machine.clone());
-        if let Some(seen) = self.seen.get_mut(&key) {
-            *seen = seen.saturating_add(1);
-            return *seen;
-        }
-        let memory = Rc::as_ptr(&machine.memory.contents);
-        if !self.memories.contains(&memory) {
-            let bytes = machine.memory.contents.bytes.len();
-            if self.remembered_bytes + bytes > MAX_REMEMBERED_BYTES {
-                return 1;
-            }
-            self.remembered_bytes += bytes;
-            self.memories.insert(memory);
-        }
-        self.seen.insert(key, 1);
-        1
+        let mut hasher = DefaultHasher::new();
+        (pc, machine).hash(&mut hasher);
+        let seen = self.0.entry(hasher.finish()).or_default();
+        *seen = seen.saturating_add(1);
+        *seen
     }
 }
 
@@ -1926,31 +1908,15 @@ mod tests {
     }
 
     #[test]
-    fn states_share_the_memory_they_did_not_change() {
+    fn a_visit_is_known_by_its_block_and_state() {
         let mut visits = Visits::default();
-        let machine = state(256, 1);
-        for pc in 0..100 {
-            assert_eq!(visits.count(pc, &machine), 1);
-            assert_eq!(visits.count(pc, &machine.clone()), 2);
+        for pc in 0..2 {
+            for byte in 1..3 {
+                assert_eq!(visits.count(pc, &state(256, byte)), 1);
+                assert_eq!(visits.count(pc, &state(256, byte)), 2);
+            }
+            assert_eq!(visits.count(pc, &state(128, 1)), 1);
+            assert_eq!(visits.count(pc, &Machine::at_call_start()), 1);
         }
-        assert_eq!(visits.remembered_bytes, 256);
-        assert_eq!(visits.count(0, &state(256, 2)), 1);
-        assert_eq!(visits.remembered_bytes, 512);
-    }
-
-    #[test]
-    fn remembered_memory_is_bounded() {
-        let mut visits = Visits::default();
-        let room = MAX_REMEMBERED_BYTES / MAX_MEMORY_BYTES;
-        for pc in 0..room + 10 {
-            assert_eq!(visits.count(pc, &state(MAX_MEMORY_BYTES, 1)), 1);
-        }
-        assert_eq!(visits.remembered_bytes, MAX_REMEMBERED_BYTES);
-        assert_eq!(visits.seen.len(), room);
-        // Known states are still recognized, and so are states that need no more memory.
-        assert_eq!(visits.count(0, &state(MAX_MEMORY_BYTES, 1)), 2);
-        let empty = Machine::at_call_start();
-        assert_eq!(visits.count(0, &empty), 1);
-        assert_eq!(visits.count(0, &empty), 2);
     }
 }
