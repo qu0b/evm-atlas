@@ -54,7 +54,7 @@ from .storage_truth import recovered_slots
 
 DEFAULT_BLOCKS = 60
 _WORKERS = 6
-_CALLS = {"CALL", "CALLCODE", "STATICCALL", "DELEGATECALL"}
+CALLS = {"CALL", "CALLCODE", "STATICCALL", "DELEGATECALL"}
 _CREATES = {"CREATE", "CREATE2", "SELFDESTRUCT"}
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _EIP7702_PREFIX = b"\xef\x01\x00"
@@ -121,10 +121,10 @@ def _writes(frame: dict[str, Any]) -> bool:
     return False
 
 
-def _frames(frame: dict[str, Any]) -> Iterator[dict[str, Any]]:
+def frames(frame: dict[str, Any]) -> Iterator[dict[str, Any]]:
     yield frame
     for call in frame.get("calls") or []:
-        yield from _frames(call)
+        yield from frames(call)
 
 
 def observe_transaction(
@@ -136,8 +136,8 @@ def observe_transaction(
     """
     codes = codes or {}
     seen: dict[str, Activity] = {}
-    for frame in _frames(root):
-        if frame["type"] not in _CALLS or not frame.get("to"):
+    for frame in frames(root):
+        if frame["type"] not in CALLS or not frame.get("to"):
             continue
         activity = seen.setdefault(frame["to"].lower(), Activity())
         data = frame.get("input") or "0x"
@@ -194,7 +194,7 @@ def observe_block(rpc: ArchiveRpcClient, block: int) -> dict[bytes, tuple[str, A
     for root, slots in zip(calls, trace(TRACER), strict=True):
         if root is None or slots is None:
             continue
-        for frame, used in zip(_frames(root), slots, strict=True):
+        for frame, used in zip(frames(root), slots, strict=True):
             frame["slots"] = used
         for address, activity in observe_transaction(root, codes).items():
             if address in codes:

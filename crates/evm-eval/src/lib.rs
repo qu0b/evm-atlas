@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub mod corpus;
+pub mod flow;
 pub mod gate;
 pub mod score;
 
@@ -12,6 +13,7 @@ pub use abi::{
 pub use corpus::{
     ContractFile, GoldenContract, GoldenCorpus, Manifest, ManifestEntry, load_corpus,
 };
+pub use flow::{FlowCounts, FlowReport, Miss, MissKind, TracedCall, TracedContract, score_flow};
 pub use gate::{
     Baseline, BaselineMetrics, GateOutcome, Regression, check_regressions, render_markdown_summary,
     run_gate,

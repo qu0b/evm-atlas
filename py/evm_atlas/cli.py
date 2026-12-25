@@ -16,6 +16,7 @@ from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .compile_rate import measure_compile_rate
 from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .eval_loop import evaluate_store, fresh_catalog
+from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .proxy_truth import evaluate_proxies
@@ -155,6 +156,19 @@ def build_parser() -> argparse.ArgumentParser:
         "activity-eval", help="Score analyses against activity stored by sample-active"
     )
     p_activity.add_argument("--db", type=Path, required=True)
+
+    p_trace_flow = sub.add_parser(
+        "trace-flow", help="Add the jumps that calls took to a catalog made by sample-active"
+    )
+    p_trace_flow.add_argument("--db", type=Path, required=True)
+    p_trace_flow.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_flow = sub.add_parser(
+        "flow-eval",
+        help="Score the code that the engine reaches against the jumps stored by trace-flow",
+    )
+    p_flow.add_argument("--db", type=Path, required=True)
+    p_flow.add_argument("--jobs", type=int, default=4)
 
     p_cost = sub.add_parser(
         "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
@@ -465,6 +479,18 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "activity-eval":
         print(json.dumps(evaluate_activity(args.db), indent=2))
+        return 0
+
+    if args.cmd == "trace-flow":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            stats = trace_flow(
+                args.db, rpc, progress=lambda line: print(line, file=sys.stderr, flush=True)
+            )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "flow-eval":
+        print(json.dumps(evaluate_flow(args.db, find_scorer(), args.jobs), indent=2))
         return 0
 
     if args.cmd == "cost-eval":

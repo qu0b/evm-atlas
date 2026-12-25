@@ -1,16 +1,20 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use evm_eval::flow::score_lines;
 use evm_eval::gate::{GateOutcome, render_markdown_summary, run_gate};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "evm-eval",
-    about = "Offline golden-corpus ABI scorer and baseline regression gate"
+    about = "Offline golden-corpus ABI scorer and baseline regression gate",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Directory containing manifest.toml, baseline.json, and contract files.
     #[arg(long, default_value = "corpus/golden")]
     corpus: PathBuf,
@@ -23,6 +27,29 @@ struct Cli {
     /// Print per-contract missed/extra selectors, events, and custom errors.
     #[arg(long)]
     verbose: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Compare recovered control flow with traced calls: one JSON contract per line on stdin, one JSON
+    /// report per line on stdout, ordered by codehash.
+    Flow {
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+    },
+}
+
+fn run_flow(jobs: usize) -> Result<(), String> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|err| err.to_string())?;
+    let mut out = std::io::stdout().lock();
+    for report in score_lines(&input, jobs)? {
+        let line = serde_json::to_string(&report).map_err(|err| err.to_string())?;
+        writeln!(out, "{line}").map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 fn print_report(outcome: &GateOutcome, verbose: bool) {
@@ -110,6 +137,15 @@ fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::Flow { jobs }) = cli.command {
+        return match run_flow(jobs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("evm-eval flow: error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     match run_gate(&cli.corpus, &cli.baseline) {
         Ok(outcome) => {
             print_report(&outcome, cli.verbose);

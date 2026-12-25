@@ -19,6 +19,7 @@ uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
+uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
 uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
@@ -74,6 +75,21 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
+- `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
+  traced calls took. Everything else is recovered from reached code only, so look here first when several
+  scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
+  - `claimed_complete_wrongly` counts functions for which the analysis reports no unknown jump although
+    a block that ran is missing. It must be 0: mutability relies on that claim.
+  - `misses` holds the points where a path is lost, not everything behind them. `unknown_target` is a
+    jump whose target was not derived, `out_of_states` a block that a larger budget reaches, and
+    `not_decoded` an address without a block. `excluded_branch` is a branch whose condition is constant
+    on every path that was followed: usually another path was lost earlier, else the condition was
+    evaluated wrongly.
+  - `computed_jump_recall` is about the exploration of the whole contract, which events and errors come
+    from, and `out_of_states` counts the contracts where that was cut short. 1.0 is not reachable: jump
+    tables that only the dispatcher analysis reads count as unresolved here.
+  - It scores the `evm-re` that `evm-eval` was built with: `EVM_EVAL_BIN`, or the one next to the
+    `evm-atlas` in use. Blocks that no traced call ran are unknown, so there is no precision.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at
@@ -110,7 +126,8 @@ uv run evm-atlas-py sample-active --split holdout --db "$ACTIVE_HOLDOUT" --exclu
 
 `sample-active` instead takes all code that ran in random blocks (`--blocks`) and records what it
 did. It needs `debug_traceBlockByNumber` and no other source. The hash of its opcode skeleton assigns
-each code to one split, so the splits are equally distributed and new draws never overlap.
+each code to one split, so the splits are equally distributed and new draws never overlap. Run
+`trace-flow --db "$ACTIVE"` after each draw: it traces the same blocks again for `flow-eval`.
 
 Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
 candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`
