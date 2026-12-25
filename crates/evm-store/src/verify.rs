@@ -77,6 +77,12 @@ pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 /// Longest text that goes into the published record of a submission, in bytes.
 const MAX_RECORD_TEXT_LEN: usize = 256;
 
+/// Largest code whose ABI is recovered to compare it with a target of ordinary size, in bytes.
+/// Contracts on chain have at most 24,576 (EIP-170), but compilers do not enforce that, and the
+/// analysis takes about 550 times the size of the code in memory. This leaves room for candidates
+/// that were compiled without the optimizer.
+const MAX_ANALYZED_LEN: usize = 128 << 10;
+
 /// Permissive SPDX license expressions accepted for decompiled source submissions.
 pub const ALLOWED_SUBMISSION_LICENSES: &[&str] = &[
     "CC0-1.0",
@@ -521,6 +527,17 @@ fn compare_runtime(
     }
 
     // Tier 3: Compiled candidate with verified ABI selector / proxy structural alignment.
+    if compiled_runtime.len() > MAX_ANALYZED_LEN.max(target_runtime.len()) {
+        return VerificationReport {
+            masked_bytes: masked_bytes + digest_bytes,
+            first_mismatch_offset: first_mismatch,
+            reason: format!(
+                "bytecode mismatch, and {} bytes of compiled code are too many to compare its ABI",
+                compiled_runtime.len()
+            ),
+            ..rejected
+        };
+    }
     let (target_analysis, _, _) = evm_re::analyze_bytecode(target_runtime);
     let (compiled_analysis, _, _) = evm_re::analyze_bytecode(compiled_runtime);
     let selectors = |functions: &[evm_re::selector::FunctionEntry]| -> BTreeSet<String> {
@@ -793,6 +810,35 @@ mod tests {
             200,
         );
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn only_code_of_a_plausible_size_is_analyzed() {
+        // One function, followed by data that is not reached.
+        let dispatcher = |value: u8, len: usize| {
+            let mut code = hex::decode("5f3560e01c63aabbccdd14600f57005b600000").unwrap();
+            code[17] = value;
+            code.resize(len, 0x5b);
+            code
+        };
+        let tier = |target: &[u8], compiled: &[u8]| {
+            let report = verify_compiled_bytecode(target, compiled, &[]);
+            assert_eq!(report.accepted, report.tier.is_some());
+            assert_eq!(report.accepted, !report.reason.contains("too many"));
+            report.tier
+        };
+        let small = dispatcher(1, 19);
+        let candidate = Some(VerificationTier::CandidateCompiled);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN)), candidate);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN + 1)), None);
+
+        // A target of that size was analyzed before, and equal code needs no analysis.
+        let large = dispatcher(1, MAX_ANALYZED_LEN + 1);
+        let same_size = dispatcher(2, MAX_ANALYZED_LEN + 1);
+        assert_eq!(tier(&large, &same_size), candidate);
+        assert_eq!(tier(&large, &dispatcher(2, MAX_ANALYZED_LEN + 2)), None);
+        let exact = Some(VerificationTier::BytecodeExact);
+        assert_eq!(tier(&large, &large), exact);
     }
 
     #[test]
