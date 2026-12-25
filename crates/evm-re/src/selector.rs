@@ -2,7 +2,12 @@ use crate::cfa::{CfaResult, run_rc_cfa};
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+
+mod dispatcher;
+mod word;
+
+use dispatcher::Entry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,7 +48,9 @@ pub struct EventTopic {
 pub struct DispatchAnalysis {
     pub functions: Vec<FunctionEntry>,
     pub events: Vec<EventTopic>,
+    /// True if a call matching no recovered selector can do something other than revert.
     pub has_fallback_or_receive: bool,
+    /// Blocks whose outgoing edge depends on the selector.
     pub dispatcher_blocks: Vec<usize>,
     #[serde(default)]
     pub resolved_dynamic_jump_blocks: usize,
@@ -51,153 +58,27 @@ pub struct DispatchAnalysis {
     pub cfa_states_explored: usize,
 }
 
-/// Walk the dispatcher subgraph from PC 0 to recover function selectors, entry PCs, and mutability,
-/// and scan all blocks for static `LOG1`..`LOG4` event topic0 hashes.
+/// Evaluate the dispatcher from PC 0 to recover function selectors, entry PCs, and mutability, and
+/// scan all blocks for static `LOG1`..`LOG4` event topic0 hashes.
 pub fn analyze_dispatch_and_events(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> DispatchAnalysis {
-    let mut selector_entries: BTreeMap<[u8; 4], usize> = BTreeMap::new();
-    let mut visited_dispatch = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    let mut has_fallback_or_receive = false;
-
-    if cfg.blocks.contains_key(&0) {
-        visited_dispatch.insert(0usize);
-        queue.push_back(0usize);
-    }
-
-    // Track whether we have seen calldata selector extraction (CALLDATALOAD / SHR 0xe0 / DIV 2**224).
-    let mut saw_selector_extract = false;
-
-    while let Some(block_pc) = queue.pop_front() {
-        if visited_dispatch.len() > 2048 {
-            break;
-        }
-        let Some(block) = cfg.blocks.get(&block_pc) else {
-            continue;
-        };
-        let b_insns = &insns[block.insn_start..block.insn_end];
-
-        // Detect selector extraction (`CALLDATALOAD` followed by `SHR` or `DIV` or `AND`).
-        if b_insns.iter().any(|i| i.opcode.byte == 0x35) {
-            saw_selector_extract = true;
-        }
-
-        // Detect CALLDATASIZE < 4 branch -> fallback / receive candidate.
-        if b_insns.iter().any(|i| i.opcode.byte == 0x36)
-            && b_insns
-                .iter()
-                .any(|i| i.opcode.byte == 0x10 || i.opcode.byte == 0x15)
-        {
-            for edge in &block.edges {
-                if edge.kind == EdgeKind::ConditionalJumpTrue
-                    && let Some(target_blk) = cfg.blocks.get(&edge.target_pc)
-                    && !target_blk.ends_with_revert
-                {
-                    has_fallback_or_receive = true;
-                }
-            }
-        }
-
-        // Classify this block's terminal comparison if it ends with JUMPI.
-        let last = b_insns.last();
-        if let Some(last_insn) = last {
-            if last_insn.opcode.byte == 0x57 {
-                // Constant-true Vyper skip-over-internal-functions jump:
-                // `PUSH1 0x00 / PUSH0; ISZERO; PUSH <target>; JUMPI`
-                if is_const_true_jumpi(b_insns) {
-                    if let Some(edge) = block
-                        .edges
-                        .iter()
-                        .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-                        && cfg.blocks.contains_key(&edge.target_pc)
-                        && visited_dispatch.insert(edge.target_pc)
-                    {
-                        queue.push_back(edge.target_pc);
-                    }
-                    continue;
-                }
-
-                // JUMPI
-                if let Some(match_info) =
-                    classify_dispatcher_jumpi(b_insns, block, saw_selector_extract)
-                {
-                    match match_info {
-                        DispatcherBranch::SelectorEq {
-                            selector,
-                            body_pc,
-                            next_dispatch_pc,
-                        } => {
-                            selector_entries.entry(selector).or_insert(body_pc);
-                            if let Some(next_pc) = next_dispatch_pc
-                                && cfg.blocks.contains_key(&next_pc)
-                                && visited_dispatch.insert(next_pc)
-                            {
-                                queue.push_back(next_pc);
-                            }
-                            continue;
-                        }
-                        DispatcherBranch::BinaryPivot { true_pc, false_pc } => {
-                            for pc in [true_pc, false_pc].into_iter().flatten() {
-                                if cfg.blocks.contains_key(&pc) && visited_dispatch.insert(pc) {
-                                    queue.push_back(pc);
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Non-selector guard in preamble (e.g., CALLDATASIZE < 4):
-                // Follow false (fallthrough) branch into the selector table, and also follow
-                // jump target only if we haven't seen selector extraction yet (e.g. JUMPI to dispatch table).
-                for edge in &block.edges {
-                    match edge.kind {
-                        EdgeKind::ConditionalJumpFalse => {
-                            if cfg.blocks.contains_key(&edge.target_pc)
-                                && visited_dispatch.insert(edge.target_pc)
-                            {
-                                queue.push_back(edge.target_pc);
-                            }
-                        }
-                        EdgeKind::ConditionalJumpTrue if !saw_selector_extract => {
-                            if let Some(target_blk) = cfg.blocks.get(&edge.target_pc)
-                                && !target_blk.ends_with_revert
-                                && visited_dispatch.insert(edge.target_pc)
-                            {
-                                queue.push_back(edge.target_pc);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else if last_insn.opcode.byte == 0x56 || !last_insn.opcode.is_terminator {
-                // Unconditional JUMP or Fallthrough within dispatcher preamble
-                for edge in &block.edges {
-                    if cfg.blocks.contains_key(&edge.target_pc)
-                        && visited_dispatch.insert(edge.target_pc)
-                    {
-                        queue.push_back(edge.target_pc);
-                    }
-                }
-            }
-        }
-    }
+    let dispatcher = dispatcher::walk(insns, cfg);
 
     // Run Stage 3A RC-CFA to resolve dynamic jumps, global/dominating CALLVALUE guards,
     // and cross-block LOG1..LOG4 topic0 values!
-    let entry_pcs: Vec<usize> = selector_entries.values().copied().collect();
+    let entry_pcs: Vec<usize> = dispatcher.entries.values().map(|e| e.pc).collect();
     let cfa = run_rc_cfa(insns, cfg, &entry_pcs);
 
     // Build FunctionEntry list with RC-CFA-backed mutability inference.
-    let mut functions = Vec::with_capacity(selector_entries.len());
-    for (sel, entry_pc) in selector_entries {
+    let mut functions = Vec::with_capacity(dispatcher.entries.len());
+    for (sel, entry) in dispatcher.entries {
         let (mutability, has_nonpayable_guard, reachable_blocks, has_dynamic_jumps) =
-            infer_function_mutability(insns, cfg, &cfa, entry_pc);
+            infer_function_mutability(insns, cfg, &cfa, entry);
         functions.push(FunctionEntry {
             selector: format!("0x{}", hex::encode(sel)),
-            entry_pc,
+            entry_pc: entry.pc,
             mutability,
             has_nonpayable_guard,
             reachable_blocks,
@@ -226,189 +107,28 @@ pub fn analyze_dispatch_and_events(
     DispatchAnalysis {
         functions,
         events,
-        has_fallback_or_receive,
-        dispatcher_blocks: visited_dispatch.into_iter().collect(),
+        has_fallback_or_receive: dispatcher.accepts_unmatched_calls,
+        dispatcher_blocks: dispatcher.blocks.into_iter().collect(),
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
     }
 }
 
-enum DispatcherBranch {
-    SelectorEq {
-        selector: [u8; 4],
-        body_pc: usize,
-        next_dispatch_pc: Option<usize>,
-    },
-    BinaryPivot {
-        true_pc: Option<usize>,
-        false_pc: Option<usize>,
-    },
-}
-
-/// Detect `PUSH0 / PUSH1 0x00; ISZERO; PUSH <dst>; JUMPI` (Vyper 0.2.x constant-true jump over helpers).
-fn is_const_true_jumpi(b_insns: &[Instruction]) -> bool {
-    let n = b_insns.len();
-    if n < 4 {
-        return false;
-    }
-    b_insns[n - 1].opcode.byte == 0x57
-        && b_insns[n - 2].opcode.is_push()
-        && b_insns[n - 3].opcode.byte == 0x15
-        && b_insns[n - 4].opcode.is_push()
-        && b_insns[n - 4].imm_as_u64() == Some(0)
-}
-
-/// Inspect the tail of a basic block ending in `JUMPI` to see if it is:
-/// - `PUSH1..4 <sel>`, `EQ` (or `XOR`/`SUB` + optional `ISZERO`), [`ISZERO`], `PUSH <dst>`, `JUMPI`
-/// - `DUP1`, `ISZERO`, `PUSH <dst>`, `JUMPI` (mined `0x00000000` zero-selector optimization)
-/// - `PUSH1..4 <pivot>`, `GT`/`LT`, `PUSH <dst>`, `JUMPI`
-fn classify_dispatcher_jumpi(
-    b_insns: &[Instruction],
-    block: &crate::cfg::BasicBlock,
-    saw_selector_extract: bool,
-) -> Option<DispatcherBranch> {
-    if b_insns.len() < 4 {
-        return None;
-    }
-    let true_pc = block
-        .edges
-        .iter()
-        .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-        .map(|e| e.target_pc);
-    let false_pc = block
-        .edges
-        .iter()
-        .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
-        .map(|e| e.target_pc);
-
-    // Last instruction is JUMPI (idx = len - 1), preceded by PUSH <target> (idx = len - 2).
-    let n = b_insns.len();
-    if !b_insns[n - 2].opcode.is_push() {
-        return None;
-    }
-
-    // Mined zero selector (`0x00000000`): `DUP1; ISZERO; PUSH <body_pc>; JUMPI` after selector extraction.
-    if saw_selector_extract
-        && b_insns[n - 3].opcode.byte == 0x15
-        && b_insns[n - 4].opcode.byte == 0x80
-        && let Some(body_pc) = true_pc
-    {
-        return Some(DispatcherBranch::SelectorEq {
-            selector: [0, 0, 0, 0],
-            body_pc,
-            next_dispatch_pc: false_pc,
-        });
-    }
-
-    let mut cmp_idx = n - 3;
-    let mut inverted = false;
-    // Handle `EQ; ISZERO; PUSH <next>; JUMPI` (via-ir / Vyper / inverted branch)
-    if b_insns[cmp_idx].opcode.byte == 0x15 {
-        inverted = true;
-        if cmp_idx == 0 {
-            return None;
-        }
-        cmp_idx -= 1;
-    }
-
-    let cmp_byte = b_insns[cmp_idx].opcode.byte;
-    let sel_opt = find_nearby_selector_push(b_insns, cmp_idx);
-
-    match cmp_byte {
-        0x14 => {
-            // EQ
-            let selector = sel_opt?;
-            if inverted {
-                // If selector != target, jump to next_dispatch; else fall through to body
-                let body_pc = false_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: true_pc,
-                })
-            } else {
-                // If selector == target, jump to body; else fall through to next_dispatch
-                let body_pc = true_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: false_pc,
-                })
-            }
-        }
-        0x18 | 0x03 => {
-            // XOR/SUB:
-            // - With ISZERO (`inverted == true`): zero => equal => jump to `true_pc` (body)
-            // - Without ISZERO (`inverted == false`): non-zero => not equal => jump to `true_pc` (next/revert), fall through to `false_pc` (body)
-            let selector = sel_opt?;
-            if inverted {
-                let body_pc = true_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: false_pc,
-                })
-            } else {
-                let body_pc = false_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: true_pc,
-                })
-            }
-        }
-        0x10 | 0x11 => {
-            // LT or GT binary-search pivot in dispatcher
-            if sel_opt.is_some() {
-                Some(DispatcherBranch::BinaryPivot { true_pc, false_pc })
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn find_nearby_selector_push(b_insns: &[Instruction], cmp_idx: usize) -> Option<[u8; 4]> {
-    let start = cmp_idx.saturating_sub(4);
-    // Avoid mistaking `CALLDATASIZE < 4` (`PUSH1 0x04; CALLDATASIZE; LT`) for a selector pivot.
-    if b_insns[start..cmp_idx]
-        .iter()
-        .any(|i| i.opcode.byte == 0x36)
-    {
-        return None;
-    }
-
-    let mut idx = cmp_idx;
-    while idx > start {
-        idx -= 1;
-        let insn = &b_insns[idx];
-        // Skip Vyper's `PUSH1 0x00 / PUSH0; MLOAD` (loads the 4-byte selector from scratch memory 0x00).
-        if insn.opcode.byte == 0x51 && idx > start && b_insns[idx - 1].opcode.is_push() {
-            idx -= 1;
-            continue;
-        }
-        if (0x60..=0x63).contains(&insn.opcode.byte) {
-            return insn.imm_as_selector4();
-        }
-        if insn.opcode.byte == 0x5f {
-            return Some([0, 0, 0, 0]);
-        }
-    }
-    None
-}
-
-/// Infer mutability for a function entrypoint using RC-CFA global/dominating `CALLVALUE == 0`
-/// guards, bounded prologue guard scanning (handling Vyper `@nonreentrant` decorators),
-/// and resolved-CFG reachability across dynamic return `JUMP`s.
+/// Infer mutability for a function entrypoint using the call-value check seen while dispatching
+/// (decisive for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, bounded prologue
+/// guard scanning (handling Vyper `@nonreentrant` decorators), and resolved-CFG reachability
+/// across dynamic return `JUMP`s.
 fn infer_function_mutability(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     cfa: &CfaResult,
-    entry_pc: usize,
+    entry: Entry,
 ) -> (Mutability, bool, usize, bool) {
-    let has_nonpayable_guard = cfa.callvalue_guarded_blocks.contains(&entry_pc)
-        || detect_nonpayable_guard(insns, cfg, entry_pc);
+    let entry_pc = entry.pc;
+    let has_nonpayable_guard = entry.value_rejected
+        || !entry.from_table
+            && (cfa.callvalue_guarded_blocks.contains(&entry_pc)
+                || detect_nonpayable_guard(insns, cfg, entry_pc));
     let (reachable, has_unresolved_dynamic_jumps) =
         CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 2_048);
     let mut modifies_state = false;
@@ -489,26 +209,38 @@ fn block_has_callvalue_guard(
     blk: &crate::cfg::BasicBlock,
 ) -> bool {
     let slice = &insns[blk.insn_start..blk.insn_end];
-    let has_callvalue = slice.iter().any(|i| i.opcode.byte == 0x34);
-    if !has_callvalue {
+    dispatcher::branches_on_call_value(slice)
+        && (jumps_to_invalid_destination(slice, cfg)
+            || blk
+                .edges
+                .iter()
+                .any(|e| always_aborts(insns, cfg, e.target_pc)))
+}
+
+/// Check if the block at `pc` reverts (directly or via 1-hop jump).
+fn always_aborts(insns: &[Instruction], cfg: &ControlFlowGraph, pc: usize) -> bool {
+    let reverts = |pc: usize| cfg.blocks.get(&pc).is_some_and(|b| b.ends_with_revert);
+    let Some(blk) = cfg.blocks.get(&pc) else {
         return false;
-    }
-    let has_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
-    if !has_jumpi {
+    };
+    let slice = &insns[blk.insn_start..blk.insn_end];
+    reverts(pc)
+        || matches!(blk.edges.as_slice(), [e] if e.kind == EdgeKind::Jump && reverts(e.target_pc))
+        || slice.last().is_some_and(|i| i.opcode.byte == 0x56)
+            && jumps_to_invalid_destination(slice, cfg)
+}
+
+/// solc before 0.4.10 compiled `throw` to a jump to a constant that is not a `JUMPDEST`.
+fn jumps_to_invalid_destination(block: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+    let [.., push, jump] = block else {
         return false;
-    }
-    // Check if either branch goes straight to a reverting block (directly or via 1-hop jump).
-    blk.edges.iter().any(|e| {
-        cfg.blocks.get(&e.target_pc).is_some_and(|t| {
-            t.ends_with_revert
-                || (t.edges.len() == 1
-                    && t.edges[0].kind == EdgeKind::Jump
-                    && cfg
-                        .blocks
-                        .get(&t.edges[0].target_pc)
-                        .is_some_and(|tt| tt.ends_with_revert))
-        })
-    })
+    };
+    matches!(jump.opcode.byte, 0x56 | 0x57)
+        && push.opcode.is_push()
+        && push
+            .imm_as_u64()
+            .and_then(|pc| usize::try_from(pc).ok())
+            .is_none_or(|pc| !cfg.valid_jumpdests.contains(&pc))
 }
 
 /// Extract static 32-byte event topic0 constants feeding `LOG1`..`LOG4`.
