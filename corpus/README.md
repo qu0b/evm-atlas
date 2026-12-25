@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog` | everyone |
+| Generated | made on demand by `generate-catalog`, and 20 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -202,6 +202,31 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.
+
+### Known errors
+
+`corpus/generated/` holds 20 of these contracts, with their sources, for CI: `cargo test` compares what the
+engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
+error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
+
+```bash
+cargo run --release -p evm-eval -- known-errors
+cargo run --release -p evm-eval -- known-errors --record
+```
+
+- A fixed error passes without `--record`, so branches that fix different errors do not conflict.
+- An item that was `missed` may get any other error without failing: finding it is an improvement.
+- `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
+  the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
+- Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the
+  holdout and on a new seed.
+- To replace them all, with one contract per compiler given, run `generate-suite` from `py/`, then `--record`.
+  Do so for new compilers or constructs, never because of what an engine gets wrong. The current ones
+  are the first draw of seed 20261225, with the compilers that the file names show:
+
+```bash
+uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .. --vyper /path/to/vyper-0.2.8 ..
+```
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.

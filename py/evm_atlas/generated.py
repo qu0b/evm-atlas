@@ -1065,15 +1065,13 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
     )
 
 
-def generate_catalog(
-    db_path: Path, compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
-) -> dict[str, Any]:
-    """Add `count` contracts to a dev catalog, spread evenly over `compilers`.
+def generate_contracts(
+    compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
+) -> tuple[list[Generated], dict[str, int]]:
+    """Generate `count` contracts, spread evenly over `compilers`, and count the rejected programs.
 
     The same seed and compilers give the same contracts. A program its compiler rejects is replaced.
     """
-    cli_bin = find_rust_cli()
-    mark_split(db_path, "dev")
     rejected: Counter[str] = Counter()
 
     def generate(index: int) -> Generated:
@@ -1085,6 +1083,16 @@ def generate_catalog(
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         contracts = list(pool.map(generate, range(count)))
+    return contracts, dict(rejected.most_common())
+
+
+def generate_catalog(
+    db_path: Path, compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
+) -> dict[str, Any]:
+    """Add `count` contracts of `generate_contracts` to a dev catalog."""
+    cli_bin = find_rust_cli()
+    mark_split(db_path, "dev")
+    contracts, rejected = generate_contracts(compilers, count, seed=seed, jobs=jobs)
     rows, ground_truth = [], {}
     for index, contract in enumerate(contracts):
         # Not a real address: the catalog links code to its ground truth by address.
@@ -1107,4 +1115,4 @@ def generate_catalog(
             "match_type": "exact_match",
         }
     ingest_verified_contracts(rows, ground_truth, db_path, cli_bin, source="generated")
-    return {"generated": len(rows), "rejected": dict(rejected.most_common())}
+    return {"generated": len(rows), "rejected": rejected}

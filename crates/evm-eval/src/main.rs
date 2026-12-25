@@ -1,9 +1,10 @@
 use clap::{Parser, Subcommand};
 use evm_eval::flow::score_lines;
 use evm_eval::gate::{GateOutcome, Regression, record_baseline, render_markdown_summary, run_gate};
+use evm_eval::known_errors::{SuiteErrors, check_suite};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -40,6 +41,15 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         jobs: usize,
     },
+    /// Compare what the engine gets wrong on the generated contracts with the list of known errors.
+    KnownErrors {
+        /// Directory containing known-errors.json and contract files.
+        #[arg(long, default_value = "corpus/generated")]
+        corpus: PathBuf,
+        /// Drop fixed errors from the list and add new contracts first. Fails if there is a new error.
+        #[arg(long)]
+        record: bool,
+    },
 }
 
 fn run_flow(jobs: usize) -> Result<(), String> {
@@ -53,6 +63,35 @@ fn run_flow(jobs: usize) -> Result<(), String> {
         writeln!(out, "{line}").map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+fn print_errors(label: &str, errors: &SuiteErrors) {
+    for (contract, errors) in errors {
+        for (item, problem) in errors {
+            println!("{label}: {contract}: {item}: {problem}");
+        }
+    }
+}
+
+/// Returns whether the gate passed.
+fn run_known_errors(corpus: &Path, record: bool) -> anyhow::Result<bool> {
+    let comparison = check_suite(corpus, record)?;
+    print_errors("fixed", &comparison.fixed);
+    print_errors("new error", &comparison.new);
+    for name in &comparison.unrecorded {
+        println!("not recorded: {name}");
+    }
+    for name in &comparison.stale {
+        println!("recorded, but gone: {name}");
+    }
+    let count = |errors: &SuiteErrors| errors.values().map(|e| e.len()).sum::<usize>();
+    println!(
+        "known-errors: {} ({} new, {} fixed)",
+        if comparison.passed() { "PASS" } else { "FAIL" },
+        count(&comparison.new),
+        count(&comparison.fixed)
+    );
+    Ok(comparison.passed())
 }
 
 fn print_report(outcome: &GateOutcome, verbose: bool) {
@@ -141,14 +180,27 @@ fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Some(Command::Flow { jobs }) = cli.command {
-        return match run_flow(jobs) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("evm-eval flow: error: {err}");
-                ExitCode::from(1)
-            }
-        };
+    match cli.command {
+        Some(Command::Flow { jobs }) => {
+            return match run_flow(jobs) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("evm-eval flow: error: {err}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        Some(Command::KnownErrors { corpus, record }) => {
+            return match run_known_errors(&corpus, record) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
+                Err(err) => {
+                    eprintln!("known-errors: error: {err:#}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        None => {}
     }
     if cli.record {
         match record_baseline(&cli.corpus, &cli.baseline) {

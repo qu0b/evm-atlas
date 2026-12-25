@@ -102,7 +102,7 @@ fn validate_abi_param(param: &AbiParam, context: &str) -> Result<()> {
 
 /// Reject structurally malformed ABI items that would otherwise be silently ignored or produce
 /// bogus canonical signatures during scoring.
-fn validate_abi(abi: &[AbiItem]) -> Result<()> {
+pub(crate) fn validate_abi(abi: &[AbiItem]) -> Result<()> {
     for (index, item) in abi.iter().enumerate() {
         let context = format!("ABI item #{index}");
         if !KNOWN_ABI_ITEM_TYPES.contains(&item.item_type.as_str()) {

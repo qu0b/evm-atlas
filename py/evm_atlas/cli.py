@@ -21,6 +21,7 @@ from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .proxy_truth import evaluate_proxies
+from .regression_suite import write_suite
 from .rpc import ArchiveRpcClient
 from .sampling import (
     DEFAULT_QUOTAS,
@@ -35,7 +36,9 @@ from .split import SPLITS, BlindCatalogError
 from .storage_truth import KINDS
 
 MAX_BLOCK_RANGE = 100_000
-GOLDEN_DIR = Path(__file__).resolve().parents[2] / "corpus" / "golden"
+_CORPUS_DIR = Path(__file__).resolve().parents[2] / "corpus"
+GOLDEN_DIR = _CORPUS_DIR / "golden"
+GENERATED_DIR = _CORPUS_DIR / "generated"
 
 
 def parse_quota(raw: str) -> tuple[str, int]:
@@ -188,17 +191,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fill a dev catalog with random Solidity and Vyper compiled with random settings",
     )
     p_generate.add_argument("--db", type=Path, required=True)
-    p_generate.add_argument(
-        *("--solc", "--vyper"),
-        dest="compilers",
-        nargs="+",
-        action="extend",
-        required=True,
-        help="Compiler binaries to spread over",
-    )
     p_generate.add_argument("--count", type=int, default=300)
-    p_generate.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
-    p_generate.add_argument("--jobs", type=int, default=4)
+
+    p_suite = sub.add_parser(
+        "generate-suite",
+        help="Rewrite the generated contracts that `evm-eval known-errors` checks in CI",
+    )
+    p_suite.add_argument("--out", type=Path, default=GENERATED_DIR)
+
+    for p_generator, use in (
+        (p_generate, "Binaries to spread over"),
+        (p_suite, "One per contract"),
+    ):
+        p_generator.add_argument(
+            *("--solc", "--vyper"),
+            dest="compilers",
+            nargs="+",
+            action="extend",
+            required=True,
+            help=f"Compilers. {use}",
+        )
+        p_generator.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
+        p_generator.add_argument("--jobs", type=int, default=4)
 
     for p_measure in (p_eval, p_compile, p_proxy, p_activity):
         p_measure.add_argument(
@@ -471,6 +485,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         compilers = [load_compiler(path) for path in args.compilers]
         stats = generate_catalog(args.db, compilers, args.count, seed=args.seed, jobs=args.jobs)
         print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "generate-suite":
+        compilers = [load_compiler(path) for path in args.compilers]
+        print(
+            json.dumps(write_suite(args.out, compilers, seed=args.seed, jobs=args.jobs), indent=2)
+        )
         return 0
 
     if args.cmd == "sample-catalog":

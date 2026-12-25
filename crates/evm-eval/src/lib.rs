@@ -1,9 +1,10 @@
-//! Offline golden-corpus ABI scoring and regression gate for `evm-atlas`.
+//! Offline golden-corpus ABI scoring and regression gates for `evm-atlas`.
 
 pub mod abi;
 pub mod corpus;
 pub mod flow;
 pub mod gate;
+pub mod known_errors;
 pub mod score;
 
 pub use abi::{
