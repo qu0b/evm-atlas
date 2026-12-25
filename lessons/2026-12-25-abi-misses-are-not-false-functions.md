@@ -12,7 +12,8 @@
   `upgradeToAndCall` or `masterCopy` by hand. One declared function cannot be found by anybody: `claim()` did the same as the
   fallback, so solc dropped the comparison, and the selector is not in the code.
 - Yield of the control: 1,526 true functions of 72 dev contracts in all nine compiler groups are confirmed, and none of 3,478
-  others: random selectors, neighbours of true ones, and 4-byte constants that the code uses for something else.
+  others: random selectors, neighbours of true ones, and 4-byte constants that the code uses for something else. That
+  was with calls by a stranger and by known addresses; the later circumstances were checked on fewer contracts (#342).
 - Traps, each of which looked like an engine error at first:
   1. A proxy compares the selector only if its admin calls, a bot only if `tx.origin` is its owner or the caller is on a
      list. Ask as everybody whom the code or its storage names, and with the empty slots filled.

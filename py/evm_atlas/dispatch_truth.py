@@ -201,18 +201,20 @@ def answered(
     - by each address that the code knows, or in a transaction that it started.
     """
     rng = random.Random(account)
-    some = {f"0x{rng.getrandbits(32):08x}" for _ in range(_RANDOM_CONTROLS)}
-    left = set(asked)
+    some = [f"0x{rng.getrandbits(32):08x}" for _ in range(_RANDOM_CONTROLS)]
+    left, usual = set(asked), set()
     attempts = [Attempt()]
     is_first = True
     while left and attempts:
         attempt = attempts.pop(0)
-        unknown = some | {other for selector in left for other in neighbours(selector)}
+        # A transaction for each is slow, and the jumps that all of them took before still count.
+        unknown = set(some[:4] if attempt.together == 1 else some)
+        unknown |= {other for selector in left for other in neighbours(selector)}
         unknown -= known | asked
         selectors = sorted(left) + sorted(unknown)
         taken = _jumps(rpc, account, code, attempt, selectors, block)
         if taken:
-            usual = set().union(*(taken[selector] for selector in unknown))
+            usual = usual.union(*(taken[selector] for selector in unknown))
             left -= {selector for selector in left if taken[selector] - usual}
         elif is_first:
             return None
