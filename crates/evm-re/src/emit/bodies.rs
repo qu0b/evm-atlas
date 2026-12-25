@@ -132,17 +132,16 @@ impl<'a> Bodies<'a> {
         let calldata = speller.calldata(&function.selector)?;
         let is_payable = function.mutability == Mutability::Payable;
         let is_text = matches!(returns, [ty] if ty.canonical() == "string");
-        // A text in storage has more than one way through the code, and is recognized as a whole.
-        let forks = if is_text { 0 } else { MAX_FORKS };
-        let end = self.follow(&calldata, is_payable, &[], &mut speller.sources, forks);
+        let end = self.follow(&calldata, is_payable, &[], &mut speller.sources, MAX_FORKS);
         let slots = speller.params.len() + returns.len();
         let is_too_wide =
             speller.params.len() > MAX_PARAMETERS || slots > MAX_PARAMETERS_AND_RESULTS;
         if is_too_wide && !matches!(end, Some(End::Revert(_))) {
             return None;
         }
-        let text = match end {
-            Some(end) => speller.ending(&end, params.is_some(), returns)?.text(),
+        let ending = end.and_then(|end| speller.ending(&end, params.is_some(), returns));
+        let text = match ending {
+            Some(ending) => ending.text(),
             None if is_text => {
                 let text = self.text_variable(&calldata, is_payable, &mut speller)?;
                 format!("return {text};")
@@ -432,11 +431,10 @@ impl<'a> Speller<'a> {
                 Some(match (yes, no) {
                     (Ending::Flag(yes), Ending::Flag(no)) => {
                         let (is_so, is_not) = (is(true)?, is(false)?);
-                        // Where the answer itself is returned, it is known.
-                        let shown = |value: String, answer: bool| match value {
-                            value if value == is_so => answer.to_string(),
-                            value if value == is_not => (!answer).to_string(),
-                            value => value,
+                        // A flag in storage is still returned as it is where the answer says what it is.
+                        let shown = |value: String, answer: bool| match value == is_not {
+                            true => (!answer).to_string(),
+                            false => value,
                         };
                         let (yes, no) = (shown(yes, true), shown(no, false));
                         match (yes.as_str(), no.as_str()) {
@@ -784,6 +782,124 @@ mod tests {
         let flag = speller.argument(2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
         assert_eq!(speller.spell(&flag, "uint256"), None);
+    }
+
+    #[test]
+    fn a_condition_says_what_was_compared() {
+        let variables = variables(vec![
+            value("uint256", 32),
+            value("int256", 32),
+            value("bool", 1),
+            value("address", 20),
+        ]);
+        let params = types(&["uint256", "bool", "int256"]);
+        let mut speller = speller(&variables, &params);
+        let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
+        let [count, delta] = [slots[0], slots[1]];
+        let (flag, owner) = (piece(&slots[2], 0, 1, 0), piece(&slots[3], 0, 20, 0));
+        let n = speller.argument(0, "uint256").unwrap();
+        let is = speller.argument(1, "bool").unwrap();
+        let signed = speller.argument(2, "int256").unwrap();
+        const LT: u8 = 0x10;
+        const GT: u8 = 0x11;
+        const SLT: u8 = 0x12;
+        const SGT: u8 = 0x13;
+        const EQ: u8 = 0x14;
+        // The words that are compared, and the expressions for the result and its opposite.
+        let is_zero = {
+            let zero = number(0);
+            speller.sources.binary(EQ, &count, &zero)
+        };
+        let cases = [
+            (LT, count, n, "v0 < arg0", "v0 >= arg0"),
+            // Both words were seen before, in the other order.
+            (LT, n, count, "arg0 < v0", "arg0 >= v0"),
+            (GT, n, count, "v0 < arg0", "v0 >= arg0"),
+            (LT, number(5), n, "arg0 > 5", "arg0 <= 5"),
+            (LT, n, number(5), "arg0 < 5", "arg0 >= 5"),
+            (LT, number(0), n, "arg0 != 0", "arg0 == 0"),
+            (LT, n, number(1), "arg0 == 0", "arg0 != 0"),
+            (SLT, delta, signed, "v1 < arg2", "v1 >= arg2"),
+            (SGT, delta, signed, "arg2 < v1", "arg2 >= v1"),
+            (SLT, number(0), signed, "arg2 > 0", "arg2 <= 0"),
+            (SLT, signed, number(1), "arg2 < 1", "arg2 >= 1"),
+            (EQ, n, count, "v0 == arg0", "v0 != arg0"),
+            (EQ, number(5), n, "arg0 == 5", "arg0 != 5"),
+            (EQ, number(0), owner, "v3 == address(0)", "v3 != address(0)"),
+            (EQ, is_zero, is, "(v0 == 0) == arg1", "(v0 == 0) != arg1"),
+        ];
+        for (op, a, b, expected, opposite) in cases {
+            let word = speller.sources.binary(op, &a, &b);
+            assert_eq!(speller.spell(&word, "bool").as_deref(), Some(expected));
+            let zero = number(0);
+            let word = speller.sources.binary(EQ, &word, &zero);
+            assert_eq!(speller.spell(&word, "bool").as_deref(), Some(opposite));
+            // At another place it is 256, which is no flag.
+            assert_eq!(speller.spell(&piece(&word, 0, 1, 1), "bool"), None);
+        }
+        // Bytes of a flag and an address are not in one order, and a flag is not a number.
+        let word = speller.sources.binary(LT, &flag, &n);
+        assert_eq!(speller.spell(&word, "bool"), None);
+        let word = speller.sources.binary(EQ, &flag, &owner);
+        assert_eq!(speller.spell(&word, "bool"), None);
+    }
+
+    #[test]
+    fn two_ways_become_one_body() {
+        let params = types(&["uint256", "uint256", "bool", "bool"]);
+        let mut speller = speller(&[], &params);
+        let [n, m] = [0, 1].map(|number| speller.argument(number, "uint256").unwrap());
+        let [p, q] = [2, 3].map(|number| speller.argument(number, "bool").unwrap());
+        let equal = speller.sources.binary(0x14, &n, &m);
+        let data = |word: &Bytes| End::Return(word.iter().rev().copied().collect());
+        let either = |flag: &Bytes, yes: End, no: End| End::Either(*flag, Box::new([yes, no]));
+        let (yes, no) = (data(&number(1)), data(&number(0)));
+        let p_or_q = either(&p, yes.clone(), data(&q));
+        let p_and_q = either(&p, data(&q), no.clone());
+        let nothing = End::Revert(Vec::new());
+        let cases = [
+            (either(&p, yes.clone(), no.clone()), "return arg2;"),
+            (either(&p, no.clone(), yes.clone()), "return !arg2;"),
+            (either(&p, yes.clone(), yes.clone()), "return true;"),
+            (either(&p, data(&q), yes.clone()), "return !arg2 || arg3;"),
+            (either(&p, no.clone(), data(&q)), "return !arg2 && arg3;"),
+            (p_or_q.clone(), "return arg2 || arg3;"),
+            (p_and_q.clone(), "return arg2 && arg3;"),
+            (
+                either(&equal, p_or_q.clone(), no.clone()),
+                "return arg0 == arg1 && (arg2 || arg3);",
+            ),
+            (
+                either(&equal, no.clone(), p_or_q),
+                "return arg0 != arg1 && (arg2 || arg3);",
+            ),
+            (
+                either(&equal, yes.clone(), p_and_q),
+                "return arg0 == arg1 || arg2 && arg3;",
+            ),
+            (
+                either(&equal, data(&p), data(&q)),
+                "if (arg0 == arg1) { return arg2; } return arg3;",
+            ),
+            (
+                either(&equal, nothing.clone(), data(&p)),
+                "require(arg0 != arg1); return arg2;",
+            ),
+            (
+                either(&equal, data(&p), nothing.clone()),
+                "require(arg0 == arg1); return arg2;",
+            ),
+        ];
+        let flag = types(&["bool"]);
+        for (end, expected) in cases {
+            let ending = speller.ending(&end, true, &flag).unwrap();
+            assert_eq!(ending.text(), expected);
+        }
+        // Without the signature, the call that fails may lack arguments.
+        assert_eq!(
+            speller.ending(&either(&p, nothing, yes), false, &flag),
+            None
+        );
     }
 
     #[test]
