@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import zstandard
 
+from evm_atlas.cli import format_eval_summary
 from evm_atlas.eval_loop import (
     abi_signature,
     canonical_abi_type,
@@ -949,6 +950,51 @@ def test_attainable_never_falls_below_what_was_found():
     analysis = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
     result, _ = evaluate_contract([_error("Paused")], analysis, code=b"\x00")
     assert result.tp_errors == result.attainable_errors == 1
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "declared", "unlistable"),
+    [
+        ("solc", "0.5.17+commit.d19bba13", False, 1),
+        ("solc", "0.8.3+commit.8d00100c", False, 1),
+        ("solc", "v0.8.3", False, 1),
+        ("", "0.8.3", False, 1),
+        # `error` exists from here on, so the ABI would list it.
+        ("solc", "0.8.4+commit.c7e474f2", False, 0),
+        ("solc", "0.8.28", False, 0),
+        ("solc", "0.10.0", False, 0),
+        ("solc", "0.8", False, 0),
+        # An ABI that lists errors can list this one too, whatever the version says.
+        ("solc", "0.8.3", True, 0),
+        ("vyper", "0.3.10", False, 0),
+        ("solc", "unknown", False, 0),
+        ("solc", None, False, 0),
+    ],
+)
+def test_errors_that_an_old_abi_cannot_list(compiler, version, declared, unlistable):
+    analysis = {"symbolic": {"revert_selectors": [_selector("Paused()"), _selector("Extra()")]}}
+    abi = [_error("Paused")] if declared else []
+    if not declared:
+        analysis["symbolic"]["revert_selectors"].pop()
+    result, _ = evaluate_contract(abi, analysis, compiler=compiler, compiler_version=version)
+    assert result.unlistable_errors == unlistable
+    assert len(result.extra_errors) == 1  # still reported as extra
+
+
+def test_store_reports_precision_with_and_without_unlistable_errors(tmp_path):
+    found = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
+    wrong = {"symbolic": {"revert_selectors": [_selector("Paused()"), _selector("Wrong()")]}}
+    db = tmp_path / "eval.db"
+    rows = [
+        ("0x01", "Old", "0.5.17", [], found),
+        ("0x02", "New", "0.8.20", [_error("Paused")], wrong),
+    ]
+    _create_eval_db(db, rows)
+    report = evaluate_store(db)
+    errors = report["errors"]
+    assert (errors["tp"], errors["pred"], errors["precision"]) == (1, 3, 0.3333)
+    assert (errors["unlistable"], errors["listable_precision"]) == (1, 0.5)
+    assert "P=0.5000 without 1 from" in format_eval_summary(report)
 
 
 def test_store_reports_attainable_recall_only_with_all_bytecode(tmp_path):

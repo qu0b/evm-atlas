@@ -32,6 +32,10 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
 - Custom errors are scored like events. Errors the ABI does not list are not always wrong: they can
   come from inline assembly or from embedded creation code.
+- Before solc 0.8.4 there is no `error`, so no ABI lists one, but libraries encode and throw them all the
+  same. `precision` counts these as wrong. `unlistable` is their number, and `listable_precision` leaves them
+  out. If an engine change lowers only `precision`, check the new errors in the bytecode or by running it
+  before you call the change overfit.
 - `attainable` counts the declared events or errors that are recovered or whose constant occurs in
   the bytecode. ABIs also list ones the code never uses, so compare `attainable_recall`, not
   `recall`, with 1.0. It is an upper bound: a constant can occur for another reason.

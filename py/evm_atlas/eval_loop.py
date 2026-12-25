@@ -137,6 +137,8 @@ class ContractEvalResult:
     tp_errors: int = 0
     missed_errors: list[str] = field(default_factory=list)
     extra_errors: list[str] = field(default_factory=list)
+    # Extra errors that this compiler has no way to list in an ABI, so they are not known to be wrong.
+    unlistable_errors: int = 0
     # Declared events/errors whose constant occurs in the code; None without bytecode.
     attainable_events: int | None = None
     attainable_errors: int | None = None
@@ -212,6 +214,17 @@ def _compiler_group(compiler_version: Any, compiler: Any = None) -> str:
     return family
 
 
+def _abi_can_list_errors(compiler_version: Any, compiler: Any = None) -> bool:
+    """False for solc before 0.8.4, which has no `error`. Contracts throw custom errors there too:
+    libraries encode them with `abi.encodeWithSelector` and revert in assembly."""
+    if not _compiler_group(compiler_version, compiler).startswith("solidity"):
+        return True
+    match = _SEMVER_RE.search(compiler_version) if isinstance(compiler_version, str) else None
+    # Without a patch version, 0.8 counts as listable: extra errors then stay errors.
+    patch = match.group(3) or "999" if match else None
+    return patch is None or (int(match[1]), int(match[2]), int(patch)) >= (0, 8, 4)
+
+
 def compiler_stratum(compiler_version: Any, compiler: Any = None, via_ir: Any = False) -> str:
     """Compiler group refined by codegen pipeline, which changes idioms more than versions do."""
     group = _compiler_group(compiler_version, compiler)
@@ -265,6 +278,7 @@ def evaluate_contract(
     codehash: str = "",
     contract_name: str = "Unknown",
     compiler_version: str = "unknown",
+    compiler: str = "",
     code: bytes | None = None,
     storage_layout: Any = None,
     own_instructions: Any = None,
@@ -362,6 +376,7 @@ def evaluate_contract(
     gt_e_set = set(gt_ev_map)
     tp_e = gt_e_set & pred_ev_set
     gt_err_set = set(gt_err_map)
+    errors_listed = bool(gt_err_set) or _abi_can_list_errors(compiler_version, compiler)
     tp_err = gt_err_set & pred_err_set
 
     mut_confusion: dict[str, dict[str, int]] = {}
@@ -393,6 +408,7 @@ def evaluate_contract(
         tp_errors=len(tp_err),
         missed_errors=[f"{sel} ({gt_err_map[sel]})" for sel in sorted(gt_err_set - tp_err)],
         extra_errors=sorted(pred_err_set - gt_err_set),
+        unlistable_errors=0 if errors_listed else len(pred_err_set - gt_err_set),
         attainable_events=_attainable(gt_e_set, tp_e, code),
         attainable_errors=_attainable(gt_err_set, tp_err, code),
         gt_fallback=int(gt_fallback),
@@ -431,6 +447,7 @@ def _add_to_group(
         if attainable is not None:
             counts[f"attainable_{kind}"] += attainable
             counts[f"with_code_{kind}"] += 1
+    counts["unlistable_errors"] += result.unlistable_errors
     if result.storage is not None:
         bucket["storage"].update(result.storage["counts"])
     if result.code is not None:
@@ -459,6 +476,9 @@ def _summarize(bucket: dict[str, Any], min_known: int) -> dict[str, Any]:
             attainable = counts[f"attainable_{kind}"]
             summary[kind]["attainable"] = attainable
             summary[kind]["attainable_recall"] = round(tp / attainable, 4) if attainable else 0.0
+    errors, unlistable = summary["errors"], counts["unlistable_errors"]
+    judged = precision_recall_f1(errors["tp"], errors["pred"] - unlistable, errors["gt"])
+    errors.update(unlistable=unlistable, listable_precision=judged["precision"])
     exact, checked = counts["mut_exact"], counts["mut_checked"]
     summary["mutability"] = {
         "exact": exact,
@@ -567,6 +587,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             codehash=codehash,
             contract_name=contract_name,
             compiler_version=compiler_version,
+            compiler=compiler,
             code=decompress_code(row["bytecode_zstd"]) if row["bytecode_zstd"] else None,
             storage_layout=_load_json(row["storage_layout"], None),
             own_instructions=row["own_instructions"],

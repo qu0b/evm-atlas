@@ -279,6 +279,11 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             f"  {label:<10}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
             f"(tp={k['tp']} pred={k['pred']} gt={k['gt']}){ceiling}"
         )
+        if k.get("unlistable"):
+            lines.append(
+                f"              P={k['listable_precision']:.4f} without {k['unlistable']} from "
+                "compilers whose ABI cannot list errors"
+            )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
     f = report["fallback"]
