@@ -198,9 +198,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_behavior = sub.add_parser(
         "behavior-eval",
-        help="Run the function bodies in skeletons next to the original code, with real calls",
+        help="Run the function bodies in skeletons next to the original code, on mainnet state",
     )
-    p_behavior.add_argument("--db", type=Path, required=True, help="Made by sample-active")
+    p_behavior.add_argument(
+        "--db",
+        type=Path,
+        required=True,
+        help="From sample-active (repeats real calls) or sample-catalog (calls made from the ABI)",
+    )
+    p_behavior.add_argument(
+        "--contracts", type=int, default=240, help="How many verified ones, spread over compilers"
+    )
+    p_behavior.add_argument(
+        "--block", type=int, default=None, help="For verified ones; the report names the one used"
+    )
     p_behavior.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
     p_behavior.add_argument("--solc", default="solc")
     p_behavior.add_argument("--no-sigs", action="store_true")
@@ -618,6 +629,8 @@ def _dispatch(args: argparse.Namespace) -> int:
                 args.solc,
                 no_sigs=args.no_sigs,
                 jobs=args.jobs,
+                contracts=args.contracts,
+                block=args.block,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(report, indent=2))

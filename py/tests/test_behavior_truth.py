@@ -273,9 +273,11 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "wrong": 1,
         "idle": 1,
         "not_replayed": 1,
+        "not_chosen": 0,
         "empty": 1,
         "precision": 0.5,
         "coverage": 0.2,
+        "have_body": 0.8,
         **({"blind": True} if split == "holdout" else {}),
     }
     assert sum(s["contracts"] for s in strata.values()) == 2

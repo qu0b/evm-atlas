@@ -22,6 +22,7 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
 uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
 uv run evm-atlas-py call-eval --fresh --no-sigs --db "$ACTIVE"  # needs trace-calls run once
 uv run evm-atlas-py behavior-eval --fresh --db "$ACTIVE"    # needs debug_traceCall with stateOverrides
+uv run evm-atlas-py behavior-eval --fresh --db "$CATALOG"   # the same with calls made from the ABI
 uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
@@ -160,6 +161,19 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - Skeletons are compiled for the EVM of the block. Otherwise all of them fail at `PUSH0` in old blocks.
   - `same` covers the arguments and the state of real calls only. Random calls, as in differential fuzzing,
     reach other states, but only calls that seem well-formed: use both.
+  - On a catalog from `sample-catalog` there are no traced calls, so it makes up 3 to 5 calls per function from
+    the verified ABI, on the state of one recent block (`--block` repeats an earlier run). This covers old
+    contracts and Vyper, which real traffic hardly touches. Owners and tokens that the contract names in its
+    own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
+  - Calls that only return zeros are repeated with something in the empty slots that the original code read,
+    the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
+    `filled_slots` in `failures` names these slots.
+  - It takes `--contracts` of them, equally many of each compiler, so totals are not those of the catalog:
+    read `by_stratum`. At most 3 bodies per contract are run, those with arguments first. The others are
+    `not_chosen`, and `coverage` is then null. `have_body` is the share of functions with a body, run or not.
+  - These calls are made by a small contract in the place of the caller, one after the other. So `msg.sender`
+    is not `tx.origin`, and a call sees what the ones before it changed. A caller that is itself a contract
+    in the original state does not answer if it is called back.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at

@@ -167,7 +167,9 @@ def _pairs(truth_abi: Any, skeleton_abi: Any) -> Iterator[tuple[str, dict[str, A
 def declared_types(abi: Any) -> dict[str, list[tuple[str, list[dict[str, Any]]]]]:
     """Map each selector to its parameters and its results, both also written as text."""
     return {
-        selector: [(",".join(_types(item, key)), item[key]) for key in ("inputs", "outputs")]
+        selector: [
+            (",".join(_types(item, key)), item.get(key) or []) for key in ("inputs", "outputs")
+        ]
         for selector, _, item, _ in _functions(abi)
     }
 
