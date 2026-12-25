@@ -139,6 +139,42 @@ fn creation_code_logs_elsewhere() {
     }
 }
 
+/// A size or an amount can equal the address of a `JUMPDEST` in the creation code by chance.
+#[test]
+fn a_number_that_names_a_block_of_the_creation_code_is_no_mention() {
+    let factory = |number: &str, end: &str| {
+        asm(&format!(
+            "{number} 5f 55 6080 @data 5f 39 6080 5f 5f f0 50 {} 00 {end} child: {} 00",
+            log(1),
+            log(2)
+        ))
+    };
+    assert_eq!(
+        topics(&factory("@child", "fe data= 602f 56 fe")),
+        [topic(1)].into()
+    );
+    // Without data in between, the same number is a function pointer.
+    assert_eq!(
+        topics(&factory("@child", "data: 00")),
+        [topic(1), topic(2)].into()
+    );
+}
+
+/// Code in the data has addresses of its own. One that names a gap in the contract's code does not
+/// move the start of the data there: compilers put data behind the code that uses it.
+#[test]
+fn addresses_inside_the_creation_code_do_not_move_the_start_of_the_data() {
+    // `gap` follows a `STOP` and is no JUMPDEST. The code behind it is never mentioned, as if a
+    // constructor had stored its address.
+    let code = asm(&format!(
+        "@child 5f 55 6080 @data 5f 39 6080 5f 5f f0 50 5f 54 56 gap= fe 5b {} 00
+         fe data= 602f 56 fe child: @gap 5f 52 {} 00",
+        log(1),
+        log(2)
+    ));
+    assert_eq!(topics(&code), [topic(1)].into());
+}
+
 /// Copying code does not make it foreign: this contract deploys a clone of itself.
 #[test]
 fn code_that_is_copied_and_run_still_counts() {

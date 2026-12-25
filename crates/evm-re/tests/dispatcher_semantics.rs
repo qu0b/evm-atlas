@@ -422,3 +422,79 @@ fn only_a_branch_on_the_call_value_itself_is_a_nonpayable_guard() {
         assert!(!rejects_value(payable), "{payable:02x?}");
     }
 }
+
+/// `i = 0; do { i += 1 } while (<stop>)`, where `test` leaves the stop condition above `i`.
+fn counting_loop(at: u8, test: &[u8]) -> Vec<u8> {
+    let done = at + 8 + test.len() as u8 + 3;
+    let mut code = vec![0x5f, 0x5b, 0x60, 0x01, 0x01];
+    code.extend_from_slice(test);
+    // PUSH1 done, JUMPI, PUSH1 loop, JUMP, done: JUMPDEST, POP
+    code.extend([0x60, done, 0x57, 0x60, at + 1, 0x56, 0x5b, 0x50]);
+    code
+}
+
+/// The number of rounds is concrete but unknown to the engine, or simply large. Neither may use up
+/// what is needed to evaluate the comparison behind the loop.
+#[test]
+fn a_long_loop_does_not_hide_the_functions_behind_it() {
+    // selector == 0x11223344 ? JUMPDEST, STOP : REVERT
+    let dispatch_from = |at: u8| {
+        let mut code = vec![
+            0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x11, 0x22, 0x33, 0x44, 0x14,
+        ];
+        code.extend([0x60, at + 17, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+        code
+    };
+    // DUP1, PUSH2 9999, LT: stop when 9999 < i
+    let counted = [0x80, 0x61, 0x27, 0x0f, 0x10];
+    // DUP1, SLOAD: stop when a storage slot says so
+    let unknown = [0x80, 0x54];
+    for (name, test) in [("counted", &counted[..]), ("unknown", &unknown[..])] {
+        let mut code = counting_loop(0, test);
+        code.extend(dispatch_from(code.len() as u8));
+        assert_eq!(
+            recovered(&code).into_keys().collect::<Vec<_>>(),
+            ["0x11223344"],
+            "{name}"
+        );
+        assert!(!dispatch(&code).has_fallback_or_receive, "{name}");
+    }
+}
+
+/// What a loop computed is not the selector, however long it ran and whatever it is compared with.
+#[test]
+fn a_comparison_with_a_loop_counter_is_not_a_function() {
+    for test in [&[0x80, 0x61, 0x27, 0x0f, 0x10][..], &[0x80, 0x54][..]] {
+        let mut code = counting_loop(0, test);
+        // Replace the final POP: PUSH4 0x11223344, EQ, PUSH1 to, JUMPI, REVERT, JUMPDEST, STOP
+        code.pop();
+        let at = code.len() as u8;
+        code.extend([0x63, 0x11, 0x22, 0x33, 0x44, 0x14, 0x60, at + 12, 0x57]);
+        code.extend([0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+        assert_eq!(recovered(&code), BTreeMap::new());
+    }
+}
+
+/// Yul measures a short string by reading bytes until one is zero. That loop is over before its state
+/// is forgotten, so the return address below it survives and leads to the `REVERT`.
+#[test]
+fn measuring_a_revert_string_is_not_a_fallback() {
+    let code = |end: [u8; 3]| {
+        // 00: PUSH1 end, PUSH32 "02", PUSH0
+        let mut code = vec![0x60, 0x37, 0x7f, 0x30, 0x32];
+        code.extend([0; 30]);
+        code.push(0x5f);
+        // 24: JUMPDEST, DUP2, DUP2, BYTE, ISZERO, PUSH1 done, JUMPI
+        code.extend([0x5b, 0x81, 0x81, 0x1a, 0x15, 0x60, 0x32, 0x57]);
+        // 2c: PUSH1 1, ADD, PUSH1 24, JUMP
+        code.extend([0x60, 0x01, 0x01, 0x60, 0x24, 0x56]);
+        // 32: JUMPDEST, SWAP2, SWAP1, POP, JUMP
+        code.extend([0x5b, 0x91, 0x90, 0x50, 0x56]);
+        // 37: JUMPDEST
+        code.push(0x5b);
+        code.extend(end);
+        code
+    };
+    assert!(!dispatch(&code([0x5f, 0x5f, 0xfd])).has_fallback_or_receive);
+    assert!(dispatch(&code([0x5f, 0x5f, 0xf3])).has_fallback_or_receive);
+}

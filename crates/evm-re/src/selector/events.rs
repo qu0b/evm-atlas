@@ -16,6 +16,9 @@ fn body<'a>(insns: &'a [Instruction], block: &BasicBlock) -> &'a [Instruction] {
 /// Blocks that may run in a call to this contract, which excludes the creation code of contracts that
 /// it deploys. Compilers append that and other data to the code.
 ///
+/// A constant in the contract can equal the address of a `JUMPDEST` in that creation code by chance,
+/// so nothing behind the start of the data counts. If the contract does jump there, RC-CFA follows.
+///
 /// Code that is never mentioned counts as long as it lies before that data. An internal function
 /// pointer set by the constructor can lead there. solc also leaves functions there that only the
 /// constructor calls, so their events are logged once, at deployment.
@@ -26,13 +29,14 @@ pub(super) fn runnable_blocks(
 ) -> BTreeSet<usize> {
     let mentioned = mentioned_blocks(insns, cfg, entry_pcs);
     let data_start = data_start(insns, cfg, &mentioned).unwrap_or(usize::MAX);
-    (cfg.blocks.keys().copied())
-        .filter(|pc| mentioned.contains(pc) || *pc < data_start)
-        .collect()
+    cfg.blocks.range(..data_start).map(|(pc, _)| *pc).collect()
 }
 
 /// The lowest address that running code mentions although nothing can run there: it is no
 /// `JUMPDEST`, and the instruction before it does not continue. It must be where data begins.
+///
+/// Data lies behind the code that mentions it. That also discounts creation code that is taken for
+/// running code here: whatever it mentions further on lies behind the start of the data as well.
 fn data_start(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -45,8 +49,13 @@ fn data_start(
         |pc: &usize| *pc == 0 || cfg.valid_jumpdests.contains(pc) || continued.contains(pc);
     (running.iter())
         .filter_map(|pc| cfg.blocks.get(pc))
-        .flat_map(|block| body(insns, block))
-        .filter_map(|insn| usize::try_from(insn.imm_as_u64()?).ok())
+        .flat_map(|block| {
+            let block_pc = block.start_pc;
+            written_addresses(body(insns, block), |insn| {
+                usize::try_from(insn.imm_as_u64()?).ok()
+            })
+            .filter(move |pc| *pc > block_pc)
+        })
         .filter(|pc| cfg.blocks.contains_key(pc) && !can_run(pc))
         .min()
 }
@@ -71,19 +80,27 @@ fn mentioned_blocks(
         if !reached.insert(pc) {
             continue;
         }
-        let body = body(insns, block);
-        let literals = body.iter().filter_map(low_bits);
-        let relative = body.windows(3).filter_map(|w| match w {
-            [n, pc, add] if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
-                low_bits(n)?.checked_add(pc.pc)
-            }
-            _ => None,
-        });
-        let written = literals.chain(relative);
+        let written = written_addresses(body(insns, block), low_bits);
         found.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
         found.extend(block.edges.iter().map(|edge| edge.target_pc));
     }
     reached
+}
+
+/// Every constant in `body` read as an address. `n` in `PUSH n; PC; ADD` is only an offset.
+fn written_addresses<'a>(
+    body: &'a [Instruction],
+    read: impl Fn(&Instruction) -> Option<usize> + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    body.iter().enumerate().filter_map(move |(at, insn)| {
+        let written = read(insn)?;
+        match body.get(at + 1..at + 3) {
+            Some([pc, add]) if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
+                written.checked_add(pc.pc)
+            }
+            _ => Some(written),
+        }
+    })
 }
 
 /// The low 32 bits of the word that `insn` pushes.

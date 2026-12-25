@@ -45,6 +45,11 @@ const MAX_VALUE_CHECK_INSTRUCTIONS: usize = 2_000;
 /// Visits of one block with exact state, enough to return from shared helpers, before a loop is
 /// summarized by forgetting the state.
 const MAX_EXACT_VISITS: usize = 8;
+/// Backward jumps on one path of the dispatcher walk before each further one is taken with its state
+/// forgotten. A loop over concrete values, such as copying a long constant, would otherwise run until
+/// the budget is spent. Counting visits per block instead would also hit blocks that many functions
+/// share.
+const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 
 /// Instructions evaluated behind the first state change of an unmatched call. Here and in the next
 /// budget, entering a block costs extra for the state that must be compared with earlier visits.
@@ -828,9 +833,25 @@ struct Path {
     block_pc: usize,
     insn: usize,
     machine: Machine,
+    history: History,
+}
+
+/// How a path got to where it is.
+#[derive(Debug, Clone, Default)]
+struct History {
     facts: Facts,
     /// The path has changed state or called out, so the compiler's dispatcher is behind it.
     late: bool,
+    backward_jumps: u32,
+}
+
+impl History {
+    fn assuming(&self, predicate: Predicate, holds: bool) -> Self {
+        Self {
+            facts: self.facts.with(predicate, holds),
+            ..*self
+        }
+    }
 }
 
 enum Step {
@@ -1020,7 +1041,7 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         found: Dispatcher::default(),
         candidates: BTreeSet::new(),
     };
-    walker.enter(0, Machine::at_call_start(), Facts::default(), false);
+    walker.enter(0, Machine::at_call_start(), History::default());
     walker.run();
     walker.decide_candidates();
     walker.found
@@ -1081,21 +1102,20 @@ impl Behavior {
 }
 
 impl Walker<'_> {
-    fn enter(&mut self, pc: usize, machine: Machine, facts: Facts, late: bool) {
+    fn enter(&mut self, pc: usize, machine: Machine, history: History) {
         if let Some(block) = self.cfg.blocks.get(&pc) {
             let insn = block.insn_start;
             self.enqueue(Path {
                 block_pc: pc,
                 insn,
                 machine,
-                facts,
-                late,
+                history,
             });
         }
     }
 
     fn enqueue(&mut self, path: Path) {
-        if path.late {
+        if path.history.late {
             self.late.push_back(path);
         } else {
             self.queue.push_back(path);
@@ -1112,7 +1132,7 @@ impl Walker<'_> {
             let block = &self.cfg.blocks[&path.block_pc];
             if path.insn == block.insn_start {
                 blocks += 1;
-                if path.late {
+                if path.history.late {
                     late_instructions += path.machine.weight();
                     let visit = late_visits.entry(path.block_pc).or_default();
                     *visit += 1;
@@ -1128,14 +1148,14 @@ impl Walker<'_> {
                 *seen = seen.saturating_add(1);
                 match *seen {
                     1 => {}
-                    2 => path.facts = Facts::default(),
+                    2 => path.history.facts = Facts::default(),
                     _ => continue,
                 }
             }
             if blocks > MAX_BLOCK_VISITS {
                 return;
             }
-            let (spent, limit) = if path.late {
+            let (spent, limit) = if path.history.late {
                 (&mut late_instructions, MAX_LATE_INSTRUCTIONS)
             } else {
                 (&mut instructions, MAX_INSTRUCTIONS)
@@ -1308,12 +1328,11 @@ impl Walker<'_> {
             block_pc,
             insn,
             machine,
-            facts,
-            late,
+            history,
         } = path;
         match step {
             Step::Next if self.cfg.blocks.contains_key(&next_pc) => {
-                self.enter(next_pc, machine, facts, late);
+                self.enter(next_pc, machine, history);
             }
             // Running off the end of the code is an implicit `STOP`.
             Step::Next => self.found.accepts_unmatched_calls |= machine.matched.is_none(),
@@ -1326,16 +1345,18 @@ impl Walker<'_> {
                         block_pc,
                         insn,
                         machine,
-                        facts,
-                        late: true,
+                        history: History {
+                            late: true,
+                            ..history
+                        },
                     });
                 }
             }
             Step::Abort => {}
-            Step::Jump(target) => self.jump(block_pc, &target, machine, facts, late),
+            Step::Jump(target) => self.jump(block_pc, &target, machine, history),
             Step::Branch(target, condition) => {
                 let from = (block_pc, next_pc);
-                self.branch(from, target, &condition, machine, facts, late);
+                self.branch(from, target, &condition, machine, history);
             }
             Step::Fork(step, hash, bound) => {
                 self.found.blocks.insert(block_pc);
@@ -1354,8 +1375,7 @@ impl Walker<'_> {
                         block_pc,
                         insn,
                         machine: fork,
-                        facts: facts.with(predicate, true),
-                        late,
+                        history: history.assuming(predicate, true),
                     });
                 }
             }
@@ -1366,9 +1386,8 @@ impl Walker<'_> {
         &mut self,
         block_pc: usize,
         target: &Value,
-        machine: Machine,
-        facts: Facts,
-        late: bool,
+        mut machine: Machine,
+        mut history: History,
     ) {
         let Value::Const { word, from_code } = target else {
             // Real code follows, it just cannot be named. A failed dispatch would be static.
@@ -1388,13 +1407,19 @@ impl Walker<'_> {
                     pc,
                     value_rejected: machine.value_rejected,
                     from_table: true,
-                    in_source: late,
+                    in_source: history.late,
                 };
                 self.record(selector, entry);
                 return;
             }
         }
-        self.enter(pc, machine, facts, late);
+        if pc <= block_pc {
+            history.backward_jumps += 1;
+            if history.backward_jumps > MAX_EXACT_BACKWARD_JUMPS {
+                machine = machine.forget();
+            }
+        }
+        self.enter(pc, machine, history);
     }
 
     fn branch(
@@ -1403,8 +1428,7 @@ impl Walker<'_> {
         target: Value,
         condition: &Value,
         machine: Machine,
-        facts: Facts,
-        late: bool,
+        history: History,
     ) {
         let constant = condition.as_word().map(|word| word != Word::ZERO);
         let condition = condition.as_condition();
@@ -1415,7 +1439,7 @@ impl Walker<'_> {
         }) = &condition
         {
             in_source |= hash.first() == Some(&LEFT_ALIGN);
-            if in_source || late {
+            if in_source || history.late {
                 self.found.source_blocks.insert(block_pc);
             } else {
                 self.found.blocks.insert(block_pc);
@@ -1431,7 +1455,7 @@ impl Walker<'_> {
                 Value::constant(Word::new(next_pc as u128))
             };
             let mut machine = machine.clone();
-            let mut facts = facts.clone();
+            let mut history = history.clone();
             let mut proven = None;
             if let Some(c) = &condition
                 && let Some(holds) = if taken { c.if_nonzero } else { c.if_zero }
@@ -1453,7 +1477,7 @@ impl Walker<'_> {
                             self.found.accepts_unmatched_calls |= selector == 0;
                             continue;
                         }
-                        facts = facts.with(c.predicate.clone(), holds);
+                        history = history.assuming(c.predicate.clone(), holds);
                         if hash.is_empty() && *op == 0x14 && holds {
                             proven = Some((*constant, *from_code));
                         }
@@ -1462,7 +1486,7 @@ impl Walker<'_> {
             }
             if let Some((constant, from_code)) = proven {
                 let selector = constant.as_u128().and_then(|v| u32::try_from(v).ok());
-                let Some(selector) = selector.filter(|&s| facts.admit(s)) else {
+                let Some(selector) = selector.filter(|&s| history.facts.admit(s)) else {
                     continue;
                 };
                 let selector = selector.to_be_bytes();
@@ -1474,7 +1498,7 @@ impl Walker<'_> {
                         pc,
                         value_rejected: machine.value_rejected,
                         from_table: false,
-                        in_source: late,
+                        in_source: history.late,
                     };
                     self.record(selector, entry);
                 }
@@ -1484,9 +1508,9 @@ impl Walker<'_> {
                 machine.matched = Some(selector);
             }
             if taken {
-                self.jump(block_pc, &to, machine, facts, late);
+                self.jump(block_pc, &to, machine, history);
             } else if self.cfg.blocks.contains_key(&next_pc) {
-                self.enter(next_pc, machine, facts, late);
+                self.enter(next_pc, machine, history);
             } else {
                 self.found.accepts_unmatched_calls |= machine.matched.is_none();
             }
@@ -1528,7 +1552,7 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
         0x90..=0x9f => m.swap(usize::from(op - 0x8f)),
         0x50 => drop(m.pop()),
         0x5b => {}
-        0x01..=0x04 | 0x06 | 0x0a | 0x10 | 0x11 | 0x14 | 0x16..=0x18 | 0x1b | 0x1c => {
+        0x01..=0x04 | 0x06 | 0x0a | 0x10 | 0x11 | 0x14 | 0x16..=0x18 | 0x1a..=0x1c => {
             let (a, b) = (m.pop(), m.pop());
             if let Some(fork) = table_index(op, &a, &b) {
                 return fork;

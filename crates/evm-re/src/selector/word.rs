@@ -137,6 +137,11 @@ impl Word {
                 hi: a.hi ^ b.hi,
                 lo: a.lo ^ b.lo,
             },
+            // `a` counts bytes from the most significant one.
+            0x1a => {
+                let byte = a.as_usize().and_then(|i| b.to_be_bytes().get(i).copied());
+                Self::new(byte.unwrap_or(0).into())
+            }
             0x1b => b.shl(a),
             0x1c => b.shr(a),
             _ => return None,
@@ -205,6 +210,17 @@ mod tests {
         assert_eq!(op(0x10, Word::ONE, MAX), Word::ONE);
         assert_eq!(op(0x11, Word::ONE, MAX), Word::ZERO);
         assert_eq!(Word::from_be_bytes(MAX.to_be_bytes()), MAX);
+    }
+
+    #[test]
+    fn byte_counts_from_the_most_significant_end() {
+        let word = Word::from_be_bytes(std::array::from_fn(|i| i as u8 + 1));
+        for i in 0..32 {
+            assert_eq!(op(0x1a, Word::new(i), word), Word::new(i + 1));
+        }
+        for past_the_end in [Word::new(32), MAX_LOW, MAX] {
+            assert_eq!(op(0x1a, past_the_end, word), Word::ZERO);
+        }
     }
 
     #[test]
