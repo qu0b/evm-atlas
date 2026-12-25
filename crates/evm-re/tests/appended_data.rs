@@ -124,6 +124,26 @@ fn a_number_that_no_copy_can_read_from_names_no_data() {
     }
 }
 
+/// An instruction that halts discards the stack, so a number that is left on it cannot reach a copy.
+#[test]
+fn a_number_that_is_left_when_execution_halts_names_no_data() {
+    // PUSH0; CALLDATALOAD; PUSH1 10; JUMPI; PUSH1 data; PUSH0; PUSH0; `end`; JUMPDEST. The data is at 14.
+    let named = |end: u8| {
+        let head = [0x5f, 0x35, 0x60, 10, 0x57, 0x60, 14, 0x5f, 0x5f, end, 0x5b];
+        let code = [&head[..], &COMPUTED_JUMP, &[0x60, 0x00, 0x5b, 0x33, 0xff]].concat();
+        let before = usize::from(end == 0xff);
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == before
+    };
+    // STOP, RETURN, REVERT, INVALID, SELFDESTRUCT
+    for halt in [0x00, 0xf3, 0xfd, 0xfe, 0xff] {
+        assert!(!named(halt), "{halt:02x}");
+    }
+    // POP runs on, a JUMP hands the number to another block, and an undefined opcode may do so.
+    for goes_on in [0x50, 0x56, 0x0c] {
+        assert!(named(goes_on), "{goes_on:02x}");
+    }
+}
+
 /// If the code mentions a `JUMPDEST`, it may jump there, whatever else it says about the bytes before.
 #[test]
 fn a_mentioned_jumpdest_is_kept() {
@@ -252,6 +272,35 @@ fn an_event_is_reported_only_if_its_log_can_run() {
     let other = topic.map(|byte| byte ^ 0x55);
     assert_eq!(logs(&[0x60, 5], &[0x56], &[topic, other]), [hex(&topic)]);
     assert_eq!(logs(&[0x60, 43], &[0x56], &[topic, other]), [hex(&other)]);
+}
+
+/// The same event twice: in dead bytes that a static jump skips, and in a function behind them that only a
+/// computed jump leads to. The copy that cannot run must not cost the event of the one that can.
+#[test]
+fn an_event_that_dead_bytes_repeat_is_kept() {
+    let topic: [u8; 32] = std::array::from_fn(|i| i as u8 + 1);
+    let log = |arity: u8| [&[0x7f][..], &topic, &[0x5f, 0x5f, 0xa0 + arity, 0x00]].concat();
+    let code = |end: &[u8]| {
+        // PUSH1 40; JUMP; the dead event at 3; JUMPDEST at 40; `end`; JUMPDEST; the event
+        [
+            &[0x60, 40, 0x56][..],
+            &log(1),
+            &[0x5b],
+            end,
+            &[0x5b],
+            &log(2),
+        ]
+        .concat()
+    };
+    let events = |code: &[u8]| {
+        let events = analyze_bytecode(code).0.dispatch.events;
+        (events.iter().map(|e| (e.log_arity, e.pc))).collect::<Vec<_>>()
+    };
+    let live = code(&COMPUTED_JUMP);
+    assert_eq!(live[80], 0xa2);
+    assert_eq!(events(&live), [(2, 80)]);
+    // Without a computed jump, neither runs.
+    assert_eq!(events(&code(&[0x5f, 0x50, 0x00])), []);
 }
 
 /// Deterministic pseudo-random bytes, with enough jumps and small constants to form paths.

@@ -121,11 +121,20 @@ pub fn analyze_bytecode(
     } else {
         runnable_cfg(&insns, &cfg)
     };
-    let proxy = detect_proxy(raw_bytecode, &running_insns(code, &runnable));
+    let running = running_insns(code, &runnable);
+    let proxy = detect_proxy(raw_bytecode, &running);
     // These two may read the data that the code loads, so they get all instructions.
     let mut dispatch = analyze_dispatch_and_events(code, &runnable);
     // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
-    (dispatch.events).retain(|event| runnable.block_containing_pc(event.pc).is_some());
+    let events = &mut dispatch.events;
+    let found = events.len();
+    events.retain(|event| runnable.block_containing_pc(event.pc).is_some());
+    if events.len() < found {
+        // It keeps one `LOG` per topic. Another one with the same topic may run, so search without the rest.
+        let mut known: BTreeSet<String> = events.iter().map(|e| e.topic0.clone()).collect();
+        let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
+        events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
+    }
     let symbolic = analyze_symbolic(code, &runnable);
 
     let analysis = ContractAnalysis {
@@ -333,6 +342,7 @@ fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
 
 /// For each instruction of `block`, whether its result may be the address of data: a `CODECOPY` reads
 /// from there or from a sum with it, or it is still on the stack at the end, so that a later block can.
+/// If execution halts at the end, there is no later block.
 ///
 /// Dead code can lie anywhere, also at an address that equals a distance to shift by or a length.
 fn may_name_data(block: &[Instruction]) -> Vec<bool> {
@@ -345,7 +355,9 @@ fn may_name_data(block: &[Instruction]) -> Vec<bool> {
             _ => {}
         }
     });
-    left.into_iter().flatten().for_each(|at| may[at] = true);
+    if !block.last().is_some_and(|last| last.opcode.is_halting()) {
+        left.into_iter().flatten().for_each(|at| may[at] = true);
+    }
     for (sum, terms) in sums.into_iter().rev() {
         if may[sum] {
             terms.into_iter().flatten().for_each(|at| may[at] = true);
