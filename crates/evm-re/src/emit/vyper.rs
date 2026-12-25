@@ -608,6 +608,9 @@ impl Layout<'_> {
         if let Some(mapping) = self.mapping(place, depth) {
             return mapping;
         }
+        // Releases before 0.3.0 keep a struct behind another hash.
+        let mut areas = (self.within(place)).filter(|(place, _)| matches!(place, Place::Area(_)));
+        let place = areas.next().map_or(place, |(_, area)| area);
         let word = || {
             let flag = self.is_flag(place).then_some(Kind::Bool);
             value(self.kind(place).or(flag).unwrap_or(Kind::Full))
@@ -1317,4 +1320,42 @@ fn sign_limit(word: Word) -> Option<usize> {
     let negative = Word::apply(0x03, Word::ZERO, word)?;
     let is_limit = |word| power_of_two(word).filter(|bits| bits % 8 == 7);
     is_limit(next).or(is_limit(negative)).map(|bits| bits + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze_bytecode;
+
+    /// What is found about slot 1 if `body` is the only function of a contract from Vyper 0.3.10.
+    fn mapping(body: &str) -> Option<StorageType> {
+        let body = body.replace(' ', "");
+        let fail = 21 + body.len() / 2;
+        let code =
+            format!("5f3560e01c6312345678811860{fail:02x}576004361060{fail:02x}57{body}5b5f5ffd");
+        let code = hex::decode(code).unwrap();
+        let types = types(&code, &analyze_bytecode(&code).0).unwrap();
+        types.storage.mappings.get(&1).cloned()
+    }
+
+    /// The analysis does not report such a slot yet, so no skeleton shows this.
+    #[test]
+    fn old_structs_are_behind_another_hash() {
+        // keccak256(keccak256(1 . caller))
+        let base = "33602052 60015f52 60405f20 5f52 60205f20";
+        let first = format!("42 {base} 55");
+        let to = |ty| Some(StorageType::Mapping("address".to_string(), Box::new(ty)));
+        let field = |word, ty| Field { word, byte: 0, ty };
+        assert_eq!(mapping(&format!("{first} 00")), to(value(Kind::Full)));
+        let account = format!("33 {base} 55");
+        assert_eq!(mapping(&format!("{account} 00")), to(value(Kind::Address)));
+        let second = format!("33 {base} 6001 01 55");
+        let members = vec![field(0, value(Kind::Full)), field(1, value(Kind::Address))];
+        let found = mapping(&format!("{first} {second} 00"));
+        assert_eq!(found, to(StorageType::Struct(members)));
+        // An index that is not known: the elements of an array.
+        let element = format!("33 {base} 600435 01 55");
+        let found = mapping(&format!("{first} {second} {element} 00"));
+        assert_eq!(found, to(value(Kind::Full)));
+    }
 }

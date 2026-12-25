@@ -14,8 +14,11 @@
   still counts: an address and a number together mean `uint256`.
 - What looks like evidence and is not: a variable that is only set to 1 and 0 can be a `bool` or the lock
   against reentrancy. Locks are never in mappings, so only elements of mappings are declared `bool`.
-- Not found: structs in mappings before 0.2.16. They are behind two hashes, and the analysis does not report
-  such a slot. The largest rest are flags, and variables that only the constructor writes.
+- Mostly not found: flags outside of mappings, and variables that only the constructor writes.
+- Nearly lost: before 0.2.16, structs in mappings are behind a second hash. The analysis did not report
+  such slots, so the rule for them changed no skeleton and was removed. Together with the storage work of
+  re-flow it does matter. "Changes nothing" was only true for one half of the code.
+- Look at a merge of all open engine branches before removing a rule that seems to have no effect.
 - Retry of: 2026-12-25-vyper-shows-types-at-the-entrance.md, which named this as worth trying
 - Killed by: -
-- Worth retrying: structs behind two hashes, once the analysis reports their slot
+- Worth retrying: arrays, whose length only shows where the index is checked
