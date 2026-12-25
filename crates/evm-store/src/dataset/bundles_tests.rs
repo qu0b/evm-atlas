@@ -150,6 +150,58 @@ fn the_result_does_not_depend_on_the_number_of_jobs() {
     }
 }
 
+/// A copy of a T1 bundle cannot improve anything, so compiling it again would only take time.
+#[test]
+fn a_copy_of_a_proven_bundle_is_not_compiled() {
+    // PUSH32 <immutable> STOP
+    let code = |value: u8| [&[0x7f][..], &[value; 32], &[0x00]].concat();
+    let setup = Setup::new("copy", &[code(1)]);
+    let log = setup.root.join("compiled");
+    let output = json!({"B.sol": {"B": {
+        "metadata": r#"{"compiler":{"version":"0.8.26+commit.8a97fa7a"}}"#,
+        "evm": {"deployedBytecode": {
+            "object": hex::encode(code(0)),
+            "immutableReferences": {"1": [{"start": 1, "length": 32}]},
+        }},
+    }}});
+    let more = json!({"contracts": output, "create": log});
+    setup.stage("1-t1", &code(1), &[], more);
+    fs::copy(setup.bundle("1-t1"), setup.bundle("2-copy")).unwrap();
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 1);
+    assert_eq!(summary.bundles_skipped_duplicate, 1);
+    let tiers = summary.progress.tiers;
+    assert_eq!(tiers.bytecode_exact.unique_codehashes, 0);
+    let record = (
+        keccak256_hex(&code(1)),
+        VerificationTier::BytecodeExecMatch.rank(),
+        "1-t1".to_string(),
+    );
+    assert_eq!(setup.records("out"), BTreeSet::from([record]));
+    assert_eq!(fs::read_to_string(log).unwrap(), "compiled\n");
+}
+
+/// The thread that fails is not the only one that has to stop.
+#[test]
+fn no_thread_takes_a_bundle_after_a_failure() {
+    let files = ["1.json", "2.json"].map(PathBuf::from);
+    let worker = Worker {
+        files: &files,
+        store: None,
+        compilers: &Compilers::default(),
+        submissions_dir: Path::new("unused"),
+        save_interval: Duration::MAX,
+        state: Mutex::new(State::new(Promoted {
+            tiers: BTreeMap::new(),
+            proven_artifacts: BTreeSet::new(),
+        })),
+    };
+    assert_eq!(worker.take(), Some(0));
+    worker.state().failed = Some(anyhow::anyhow!("disk full"));
+    assert_eq!(worker.take(), None);
+}
+
 #[test]
 fn no_more_bundles_are_compiled_after_a_failure_to_save() {
     let targets: Vec<Vec<u8>> = (1..=4).map(dispatcher).collect();

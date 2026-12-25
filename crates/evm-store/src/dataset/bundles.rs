@@ -83,6 +83,21 @@ struct State {
     failed: Option<anyhow::Error>,
 }
 
+impl State {
+    fn new(promoted: Promoted) -> Self {
+        Self {
+            promoted,
+            outcome: Outcome::default(),
+            records: Vec::new(),
+            last_save: Instant::now(),
+            taken: 0,
+            counted: 0,
+            waiting: BTreeMap::new(),
+            failed: None,
+        }
+    }
+}
+
 pub(super) struct BundleQueue<'a> {
     pub files: &'a [PathBuf],
     pub store: Option<AtlasStore>,
@@ -102,20 +117,11 @@ impl BundleQueue<'_> {
             compilers: self.compilers,
             submissions_dir: self.submissions_dir,
             save_interval: self.save_interval,
-            state: Mutex::new(State {
-                promoted: load_existing_submissions(
-                    self.sourcify_dir,
-                    self.submissions_dir,
-                    self.chain_id,
-                )?,
-                outcome: Outcome::default(),
-                records: Vec::new(),
-                last_save: Instant::now(),
-                taken: 0,
-                counted: 0,
-                waiting: BTreeMap::new(),
-                failed: None,
-            }),
+            state: Mutex::new(State::new(load_existing_submissions(
+                self.sourcify_dir,
+                self.submissions_dir,
+                self.chain_id,
+            )?)),
         };
         thread::scope(|scope| {
             for _ in 0..jobs.get().min(self.files.len()) {

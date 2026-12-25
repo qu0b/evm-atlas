@@ -8,7 +8,7 @@ Some other contents make it use too much of something, see below.
 "<digest>" in the content becomes the SHA-256 of the content, like the digest in real metadata.
 
 A JSON object as content can have two more keys, for tests that compile several sources at once: "create"
-names a file to create, and "wait for" one that has to exist before the output is printed.
+names a file that gets another line, and "wait for" one that has to exist before the output is printed.
 
 With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
 """
@@ -48,7 +48,8 @@ if content.startswith("fail with message of length:"):
 if content.startswith("{"):
     asked = json.loads(content)
     if "create" in asked:
-        open(asked["create"], "w").close()
+        with open(asked["create"], "a") as f:
+            f.write("compiled\n")
     deadline = time.monotonic() + 30
     while "wait for" in asked and not os.path.exists(asked["wait for"]):
         if time.monotonic() > deadline:
