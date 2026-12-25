@@ -53,7 +53,7 @@ pub fn run(args: Args) -> Result<()> {
         (Some(_), Some(_)) => bail!("specify either --bytecode or --db, not both"),
         (Some(raw), None) => load_bytecode_arg(raw)?,
         (None, Some(db_path)) => {
-            let store = AtlasStore::open(db_path)?;
+            let store = AtlasStore::open_existing(db_path)?;
             let stored = if let Some(addr) = &args.address {
                 store.get_by_address(addr)?
             } else {

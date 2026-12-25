@@ -127,6 +127,13 @@ impl AtlasStore {
         Ok(Self { conn })
     }
 
+    /// Like [`AtlasStore::open`], but fail if there is no such file. For commands that need stored
+    /// contracts: after a typing error, an empty database would look like a result.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        anyhow::ensure!(path.is_file(), "no database at {}", path.display());
+        Self::open(path)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;

@@ -32,7 +32,7 @@ pub fn run(args: Args) -> Result<()> {
         let bytes = load_bytecode_arg(&hex_str)?;
         analyze_bytecode(&bytes).0
     } else {
-        let store = AtlasStore::open(&args.db)?;
+        let store = AtlasStore::open_existing(&args.db)?;
         let stored = if let Some(addr) = args.address {
             store.get_by_address(&addr)?
         } else if let Some(ch) = args.codehash {

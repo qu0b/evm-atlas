@@ -703,3 +703,40 @@ fn query_selector_handles_empty_db_and_malformed_input() {
         "malformed selector must fail before opening the db"
     );
 }
+
+#[test]
+fn reading_commands_do_not_create_a_database() {
+    let dir = TempDir::new("missing-db");
+    let bundle = r#"{"schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.28"}"#;
+    std::fs::write(dir.path().join("bundle.json"), bundle).unwrap();
+    let hash = format!("0x{}", "11".repeat(32));
+    for command in [
+        vec!["disasm", "--codehash", &hash],
+        vec!["emit", "--codehash", &hash],
+        vec!["progress", "show"],
+        vec!["verify-submission", "--submission", "bundle.json"],
+        vec!["dataset", "export-indexed", "--out", "out.ndjson"],
+        vec!["dataset", "export-sourcify-refs", "--out", "out.ndjson"],
+        vec![
+            "dataset",
+            "promote",
+            "--staging",
+            "a",
+            "--segments",
+            "b",
+            "--index",
+            "c",
+        ],
+    ] {
+        let args = [command.as_slice(), &["--db", "no/such.db"]].concat();
+        let output = run_in(dir.path(), &args, None);
+        let err = assert_failure(&output, &command.join(" "));
+        assert!(err.contains("no database at no/such.db"), "{err}");
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["bundle.json"], "{command:?}");
+    }
+}

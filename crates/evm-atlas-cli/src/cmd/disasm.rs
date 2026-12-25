@@ -35,7 +35,7 @@ pub fn run(args: Args) -> Result<()> {
     let bytes = if let Some(bc) = args.bytecode {
         load_bytecode_arg(&bc)?
     } else {
-        let store = AtlasStore::open(&args.db)?;
+        let store = AtlasStore::open_existing(&args.db)?;
         if let Some(addr) = args.address {
             store
                 .get_by_address(&addr)?

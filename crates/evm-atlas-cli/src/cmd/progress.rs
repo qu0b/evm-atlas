@@ -118,7 +118,7 @@ fn run_show(args: ShowArgs) -> Result<()> {
             .with_context(|| format!("invalid ProgressReport JSON from {url}"))?
     } else {
         let db_path = args.db.unwrap_or_else(|| PathBuf::from("data/atlas.db"));
-        let store = AtlasStore::open(&db_path)?;
+        let store = AtlasStore::open_existing(&db_path)?;
         store.progress_report()?
     };
 

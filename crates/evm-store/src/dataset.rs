@@ -210,6 +210,11 @@ fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     opts.compilers.check()?;
+    let store = opts
+        .db_path
+        .as_deref()
+        .map(AtlasStore::open_existing)
+        .transpose()?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -267,11 +272,6 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     collect_bundle_files(&opts.staging_dir.join("candidates"), &mut bundle_files)?;
     bundle_files.sort();
     bundle_files.dedup();
-
-    let store = match &opts.db_path {
-        Some(p) => Some(AtlasStore::open(p)?),
-        None => None,
-    };
 
     let mut staged_bundles_checked = 0u64;
     let mut bundles_accepted = 0u64;
@@ -801,6 +801,83 @@ mod tests {
         assert_eq!(summary.progress.totals.unique_codehashes, 2);
         assert_eq!(summary.progress.tiers.sourcify_ref.unique_codehashes, 1);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Every text of a bundle that is published. One bundle must not stop the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_cannot_break_the_segment_it_would_be_written_to() {
+        let root = temp_dir("promote_texts");
+        let db_path = root.join("atlas.db");
+        let codes = [[0x60, 0x0d, 0x00], [0x60, 0x0e, 0x00]];
+        {
+            let mut store = AtlasStore::open(&db_path).unwrap();
+            for (i, code) in codes.iter().enumerate() {
+                let address = format!("0x{}", hex::encode([i as u8 + 1; 20]));
+                store
+                    .upsert_bytecode(code, Some(&address), Some(7), "xatu", None)
+                    .unwrap();
+            }
+            let indexed = root.join("staging/indexed/i.ndjson");
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+        }
+        let bundles = root.join("staging/bundles");
+        fs::create_dir_all(&bundles).unwrap();
+        // As long as allowed: 255 bytes.
+        let longest = "\u{20ac}".repeat(85);
+        let bundle = |code: &[u8], field: &str, text: &str| {
+            let mut bundle = serde_json::json!({
+                "schema_version": 1, "codehash": keccak256_hex(code), "submitter": longest,
+                "license": "MIT", "language": "solidity", "compiler": longest,
+                "compiler_version": "0.8.26", "pass_name": longest, "model": longest,
+                "sources": {"B.sol": solc_output("B", code)},
+            });
+            bundle[field] = text.into();
+            bundle.to_string()
+        };
+        fs::write(
+            bundles.join("good.json"),
+            bundle(&codes[0], "license", "MIT"),
+        )
+        .unwrap();
+        // The start of each text is valid, so only its length or the line break can be the reason.
+        let fields = [
+            ("submitter", "eve"),
+            ("license", "MIT"),
+            ("compiler", "solc"),
+            ("compiler_version", "0.8.26"),
+            ("pass_name", "lift"),
+            ("model", "m"),
+        ];
+        for (field, valid) in fields {
+            for (kind, tail) in [("long", " ".repeat(70_000)), ("control", "\n".into())] {
+                fs::write(
+                    bundles.join(format!("{field}-{kind}.json")),
+                    bundle(&codes[1], field, &format!("{valid}{tail}")),
+                )
+                .unwrap();
+            }
+        }
+
+        let summary = promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: Some(db_path),
+            compilers: Compilers {
+                solc: Some(fake_solc()),
+                vyper: None,
+            },
+            chain_id: 1,
+        })
+        .unwrap();
+        assert_eq!(summary.bundles_accepted, 1);
+        assert_eq!(summary.bundles_rejected, 2 * fields.len() as u64);
+        for rejected in &summary.rejected_details {
+            assert!(rejected.reason.contains("control characters"));
+        }
+        assert_eq!(summary.progress.totals.covered_unique_codehashes, 1);
         let _ = fs::remove_dir_all(&root);
     }
 

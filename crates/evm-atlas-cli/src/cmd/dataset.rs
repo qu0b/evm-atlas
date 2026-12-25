@@ -114,7 +114,7 @@ pub struct PromoteArgs {
 pub fn run(args: Args) -> Result<()> {
     match args.action {
         DatasetAction::ExportIndexed(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_indexed_segment(
                 &store,
                 &a.out,
@@ -140,7 +140,7 @@ pub fn run(args: Args) -> Result<()> {
             write_stdout_ignore_broken_pipe(&out)
         }
         DatasetAction::ExportSourcifyRefs(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_sourcify_refs_segment(&store, &a.out, a.chain_id)?;
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&entry)?)

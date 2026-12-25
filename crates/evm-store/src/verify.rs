@@ -69,6 +69,9 @@ pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 
+/// Longest text that goes into the published record of a submission, in bytes.
+const MAX_RECORD_TEXT_LEN: usize = 256;
+
 /// Permissive SPDX license expressions accepted for decompiled source submissions.
 pub const ALLOWED_SUBMISSION_LICENSES: &[&str] = &[
     "CC0-1.0",
@@ -586,6 +589,23 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
     }
     if submission.submitter.trim().is_empty() {
         bail!("submission submitter must not be empty");
+    }
+    // These are published. A segment takes no row above a certain size, and a terminal would obey
+    // control characters.
+    for (name, text) in [
+        ("submitter", Some(&submission.submitter)),
+        ("license", Some(&submission.license)),
+        ("compiler", Some(&submission.compiler)),
+        ("compiler_version", Some(&submission.compiler_version)),
+        ("pass_name", submission.pass_name.as_ref()),
+        ("model", submission.model.as_ref()),
+    ] {
+        let text = text.map_or("", String::as_str);
+        if text.len() > MAX_RECORD_TEXT_LEN || text.contains(char::is_control) {
+            bail!(
+                "submission {name} has control characters or more than {MAX_RECORD_TEXT_LEN} bytes"
+            );
+        }
     }
     if !is_allowed_submission_license(&submission.license) {
         bail!(

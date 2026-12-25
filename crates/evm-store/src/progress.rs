@@ -617,6 +617,11 @@ fn ascii_bar(pct_val: f64, width: usize) -> String {
     format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
 }
 
+/// Reports also come from a URL (`progress show --url`), and a terminal obeys control characters.
+fn printable(name: &str) -> String {
+    name.replace(char::is_control, "\u{fffd}")
+}
+
 /// Render a concise, deterministic ASCII overarching progress dashboard for terminal output.
 pub fn render_progress_summary(report: &ProgressReport) -> String {
     let t = &report.totals;
@@ -715,7 +720,7 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
     if !report.by_bytecode_source.is_empty() {
         let _ = writeln!(out, "\nBytecode index sources (addresses):");
         for (src, count) in &report.by_bytecode_source {
-            let _ = writeln!(out, "  {src:<16} {count}");
+            let _ = writeln!(out, "  {:<16} {count}", printable(src));
         }
     }
 
@@ -725,7 +730,9 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
             let _ = writeln!(
                 out,
                 "  {:<24} {:>8} codehashes | {:>10} addresses",
-                c.name, c.unique_codehashes, c.addresses
+                printable(&c.name),
+                c.unique_codehashes,
+                c.addresses
             );
         }
     }
@@ -736,7 +743,9 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
             let _ = writeln!(
                 out,
                 "  {:<24} {:>8} codehashes | {:>10} addresses",
-                m.name, m.unique_codehashes, m.addresses
+                printable(&m.name),
+                m.unique_codehashes,
+                m.addresses
             );
         }
     }
@@ -1185,5 +1194,22 @@ mod tests {
             assert_eq!(roll_up(&indexed, &refs), expected);
             indexed.reverse();
         }
+    }
+
+    #[test]
+    fn names_from_a_report_cannot_control_the_terminal() {
+        let name = "a\u{1b}[2J\nb\u{9b}c";
+        let entry = AttributionEntry {
+            name: name.into(),
+            unique_codehashes: 1,
+            addresses: 1,
+        };
+        let mut report = Rollup::<Address>::new().finish(1);
+        report.contributors = vec![entry.clone()];
+        report.models = vec![entry];
+        report.by_bytecode_source = BTreeMap::from([(name.into(), 1)]);
+        let shown = render_progress_summary(&report);
+        assert!(!shown.contains(|c: char| c.is_control() && c != '\n'));
+        assert_eq!(shown.matches("a\u{fffd}[2J\u{fffd}b\u{fffd}c").count(), 3);
     }
 }
