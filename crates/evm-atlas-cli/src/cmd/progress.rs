@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
+use evm_store::dataset::write_json_atomic;
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
 use std::io::{self, Write};
@@ -128,19 +129,6 @@ fn run_show(args: ShowArgs) -> Result<()> {
         render_progress_summary(&report)
     };
     write_stdout_ignore_broken_pipe(&output)
-}
-
-fn write_json_atomic<T: serde::Serialize>(path: &PathBuf, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {

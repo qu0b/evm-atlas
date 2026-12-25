@@ -258,11 +258,11 @@ fn read_open_segment(
 }
 
 /// A file that is removed unless [`TempFile::rename`] gives it its final name, so that no reader
-/// ever sees an incomplete segment. The name does not look like one of a segment.
-struct TempFile(PathBuf);
+/// ever sees an incomplete file. The name does not look like one of a segment.
+pub(crate) struct TempFile(PathBuf);
 
 impl TempFile {
-    fn create(dir: &Path) -> Result<(Self, File)> {
+    pub(crate) fn create(dir: &Path) -> Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -272,7 +272,7 @@ impl TempFile {
         Ok((Self(path), file))
     }
 
-    fn rename(self, to: &Path) -> Result<()> {
+    pub(crate) fn rename(self, to: &Path) -> Result<()> {
         fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))
     }
 }
@@ -281,6 +281,13 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         // Fails after `rename`, when there is nothing left to remove.
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 
@@ -303,11 +310,7 @@ pub(crate) fn write_segment<T: Serialize>(
 ) -> Result<SegmentManifestEntry> {
     let by_hash = path.is_dir();
     let compressed = by_hash || is_compressed(path);
-    let dir = match path.parent() {
-        _ if by_hash => path,
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let dir = if by_hash { path } else { parent_dir(path) };
     let (temp, mut file) = TempFile::create(dir)?;
     if compressed {
         let mut encoder = zstd::stream::write::Encoder::new(&mut file, 3)?;

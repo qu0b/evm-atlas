@@ -10,7 +10,8 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::segment::{
-    NO_ADDRESS, Row, collect_segment_files, promote_segment, read_segment, write_segment,
+    NO_ADDRESS, Row, TempFile, collect_segment_files, parent_dir, promote_segment, read_segment,
+    write_segment,
 };
 use crate::verify::{
     Compilers, SubmissionBundle, VerificationTier, sha256_hex, shorten,
@@ -21,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -116,17 +117,24 @@ fn save_records(records: &mut Vec<VerifiedSubmissionRecord>, dest: &Path) -> Res
     Ok(1)
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+/// Replace `path` with `value` as JSON. Readers and other writers never see an incomplete file.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let (temp, mut file) = TempFile::create(parent_dir(path))?;
+    file.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    temp.rename(path)
+}
+
+/// Wait until no other promotion updates the index in `index_dir`, and keep others waiting until
+/// the returned file is closed.
+fn lock_index(index_dir: &Path) -> Result<fs::File> {
+    let path = index_dir.join(".promote.lock");
+    let context = || format!("failed to lock {}", path.display());
+    let file = fs::File::create(&path).with_context(context)?;
+    match file.lock() {
+        Err(err) if err.kind() != ErrorKind::Unsupported => Err(err).with_context(context),
+        _ => Ok(file),
     }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 /// Export zero-duplication [`IndexedContractRef`] rows from SQLite to `.ndjson` or `.ndjson.zst`.
@@ -253,7 +261,7 @@ fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 ///
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
-/// what was saved.
+/// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     promote_staging_saving_every(opts, SAVE_INTERVAL)
 }
@@ -461,7 +469,9 @@ fn promote_staging_saving_every(
 
     segments_promoted += save_records(&mut promoted_records, &submissions_dest)?;
 
-    // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json
+    // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
+    //    promotion may have added segments, and must not replace this index with an older one.
+    let _lock = lock_index(&opts.index_dir)?;
     let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
         &[indexed_dest],
         &[sourcify_dest],
@@ -1067,6 +1077,57 @@ mod tests {
             assert_eq!(again.progress, at_the_end.progress);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Contributors have separate staging directories, so promotions may overlap. The index must
+    /// describe every segment as soon as all of them are done.
+    #[test]
+    fn promotions_that_overlap_leave_a_complete_index() {
+        const RUNS: usize = 8;
+        let root = temp_dir("overlap");
+        for round in 0..5 {
+            let dir = root.join(round.to_string());
+            let start = std::sync::Barrier::new(RUNS);
+            std::thread::scope(|scope| {
+                for run in 1..=RUNS {
+                    let (dir, start) = (&dir, &start);
+                    scope.spawn(move || {
+                        let staging_dir = dir.join(format!("staging-{run}"));
+                        let row = IndexedContractRef {
+                            chain_id: 1,
+                            address: format!("0x{run:040x}"),
+                            codehash: format!("0x{run:064x}"),
+                            block_number: Some(run as u64),
+                            bytecode_ref: BytecodeRef::Rpc {
+                                block_number: None,
+                                tx_hash: None,
+                            },
+                        };
+                        let segment = staging_dir.join("indexed/rows.ndjson");
+                        write_segment(&segment, SegmentKind::Indexed, [Ok(row)].into_iter())
+                            .unwrap();
+                        start.wait();
+                        promote_staging(&PromoteOptions {
+                            staging_dir,
+                            segments_dir: dir.join("segments"),
+                            index_dir: dir.join("index"),
+                            db_path: None,
+                            compilers: Compilers::default(),
+                            chain_id: 1,
+                        })
+                        .unwrap();
+                    });
+                }
+            });
+            let read = |name: &str| fs::read(dir.join("index").join(name)).unwrap();
+            let manifest: SegmentManifest = serde_json::from_slice(&read("manifest.json")).unwrap();
+            assert_eq!(manifest.segments.len(), RUNS);
+            let progress: ProgressReport = serde_json::from_slice(&read("progress.json")).unwrap();
+            let (expected, _) = rollup_segments(&[dir.join("segments")], &[], &[], 1).unwrap();
+            assert_eq!(progress, expected);
+            assert_eq!(expected.by_bytecode_source["rpc"], RUNS as u64);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
