@@ -31,6 +31,7 @@ import httpx
 
 from .eval_loop import evaluate_store
 from .sourcify import find_rust_cli
+from .split import require_not_blind
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
@@ -622,6 +623,7 @@ async def batch_lift_contracts(
     pass_name: str = "semantic_v1",
 ) -> list[dict[str, Any]]:
     """Run async concurrent semantic lifting via any configured LLM provider and persist to SQLite."""
+    require_not_blind(db_path, "llm-lift")
     cfg = resolve_llm_config(provider=provider, base_url=base_url, model=model, api_key=api_key)
     mdl = cfg["model"]
     if not mdl:
@@ -718,6 +720,7 @@ async def diagnose_eval_failures(
     api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """Feed top `eval` misses + disassembly to any configured LLM API to discover new EVM patterns."""
+    require_not_blind(db_path, "llm-diagnose")
     cfg = resolve_llm_config(provider=provider, base_url=base_url, model=model, api_key=api_key)
     if not cfg["model"]:
         raise ValueError("No LLM model configured. Pass --model or set EVM_ATLAS_LLM_MODEL.")

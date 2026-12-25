@@ -20,6 +20,7 @@ import httpx
 from .rpc import ArchiveRpcClient
 
 SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields=all"
+SOURCIFY_V2_LIST_URL = "https://sourcify.dev/server/v2/contracts/{chain_id}"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 MAX_RETRY_AFTER_SECONDS = 30.0
 _ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
@@ -108,8 +109,38 @@ def fetch_sourcify_contract(
     normalized = normalize_address(address)
     if normalized is None:
         return None
-
     url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized)
+    return _get_json(url, client, max_retries, backoff_base, sleep_fn)
+
+
+def list_verified_contracts(
+    client: httpx.Client,
+    chain_id: int = 1,
+    after_match_id: int | None = None,
+    limit: int = 200,
+    sort: str = "asc",
+    max_retries: int = 5,
+    backoff_base: float = 1.0,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> list[dict[str, Any]]:
+    """List verified contracts ordered by Sourcify match id, starting after a cursor."""
+    _validate_chain_id(chain_id)
+    url = f"{SOURCIFY_V2_LIST_URL.format(chain_id=chain_id)}?sort={sort}&limit={limit}"
+    if after_match_id is not None:
+        url += f"&afterMatchId={after_match_id}"
+    data = _get_json(url, client, max_retries, backoff_base, sleep_fn)
+    results = data.get("results") if isinstance(data, dict) else None
+    return [row for row in results if isinstance(row, dict)] if isinstance(results, list) else []
+
+
+def _get_json(
+    url: str,
+    client: httpx.Client,
+    max_retries: int,
+    backoff_base: float,
+    sleep_fn: Callable[[float], None] | None,
+) -> Any:
+    """GET JSON with bounded retries; a 404 returns None."""
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     retries = max(0, max_retries)
     if not math.isfinite(backoff_base) or backoff_base < 0:
@@ -287,6 +318,18 @@ def bootstrap_from_sourcify(
     if not rows_to_ingest:
         return stats
 
+    ingest_verified_contracts(rows_to_ingest, ground_truth_by_addr, db_path, cli_bin)
+    stats["ingested"] = len(rows_to_ingest)
+    return stats
+
+
+def ingest_verified_contracts(
+    rows_to_ingest: list[dict[str, Any]],
+    ground_truth_by_addr: dict[str, dict[str, Any]],
+    db_path: Path,
+    cli_bin: Path,
+) -> None:
+    """Analyze and store bytecode rows, then link their verified ground truth by codehash."""
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -307,7 +350,6 @@ def bootstrap_from_sourcify(
             ],
             check=True,
         )
-        stats["ingested"] = len(rows_to_ingest)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -352,5 +394,3 @@ def bootstrap_from_sourcify(
         conn.commit()
     finally:
         conn.close()
-
-    return stats
