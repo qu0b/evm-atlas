@@ -61,12 +61,15 @@ const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
-/// Instructions evaluated per function to follow all of its paths.
-const MAX_BODY_INSTRUCTIONS: usize = 20_000;
+/// Work to follow all paths of a function: instructions evaluated, and the size of the state for each
+/// block entered. Every function is tried with the first limit before any is tried again with the next,
+/// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
+/// 1.4% need more than the first limit, and seven more than the last.
+pub(super) const BODY_WORK_LIMITS: [usize; 3] = [20_000, 100_000, 400_000];
 /// Limits on the same two walks for all functions of a contract together. Entering a block costs extra
-/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 and 981,000.
+/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 for value checks.
 const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
-const MAX_CONTRACT_BODY_WORK: usize = 2_000_000;
+const MAX_CONTRACT_BODY_WORK: usize = 4_000_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -1084,8 +1087,15 @@ pub(super) struct Body {
 /// A block, and the return addresses on the stack when it is entered: `(depth, address)`.
 type CallSite = (usize, Vec<(usize, usize)>);
 
-/// Follow every path through the function at `entry_pc`. `None` if a jump target is not known, or if
-/// there are too many states, so a result leaves nothing out.
+/// Why some paths of a function were not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unfollowed {
+    UnknownJump,
+    OutOfWork,
+}
+
+/// Follow every path through the function at `entry_pc`, with at most `max_work`. A result leaves
+/// nothing out.
 ///
 /// Immutables count as unknown, so that branches which this deployment never takes are included.
 /// States that will return to the same places are merged, and an entry on which they differ becomes
@@ -1094,20 +1104,27 @@ pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pc: usize,
+    max_work: usize,
     limits: &mut Limits,
-) -> Option<Body> {
+) -> Result<Body, Unfollowed> {
+    // Every constant on the stack is looked up at every block.
+    let mut is_jumpdest = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
+    for pc in &cfg.valid_jumpdests {
+        is_jumpdest[*pc] = true;
+    }
+    let is_jumpdest = |pc: usize| is_jumpdest.get(pc) == Some(&true);
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
     let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
     let mut work = vec![(entry_pc, Machine::anywhere())];
-    let mut budget = MAX_BODY_INSTRUCTIONS;
+    let mut budget = max_work;
     while let Some((pc, mut machine)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
         };
         let addresses = (machine.stack.iter().rev().enumerate())
             .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
-            .filter(|(_, address)| cfg.valid_jumpdests.contains(address))
+            .filter(|(_, address)| is_jumpdest(*address))
             .collect();
         match states.entry((pc, addresses)) {
             hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
@@ -1122,8 +1139,8 @@ pub(super) fn follow_all_paths(
         body.blocks.insert(pc);
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
-        budget = budget.checked_sub(cost)?;
-        spend(&mut limits.bodies, cost)?;
+        spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
+        spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
         let mut next = vec![block.end_pc];
         for insn in insns {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
@@ -1150,14 +1167,17 @@ pub(super) fn follow_all_paths(
             }
             if taken != Some(false) {
                 // A known target that is no `JUMPDEST` halts.
-                let target = target.as_word()?.as_usize();
-                next.extend(target.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+                let target = target.as_word().ok_or(Unfollowed::UnknownJump)?;
+                next.extend(target.as_usize().filter(|pc| is_jumpdest(*pc)));
             }
         }
-        work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+        if let Some(last) = next.pop() {
+            work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+            work.push((last, machine));
+        }
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));
-    Some(body)
+    Ok(body)
 }
 
 /// Keep what both stacks hold, counted from the top.
