@@ -1,0 +1,186 @@
+use super::*;
+use crate::dataset::{PromoteOptions, PromotionSummary, promote_staging_saving_every};
+use crate::segment::{Row, collect_segment_files, read_segment};
+use crate::verify::keccak256_hex;
+use serde_json::{Value, json};
+
+/// A dispatcher with one function, and a constant that the source fixes.
+fn dispatcher(value: u8) -> Vec<u8> {
+    let mut code = hex::decode("5f3560e01c63aabbccdd14600f57005b600000").unwrap();
+    code[17] = value;
+    code
+}
+
+struct Setup {
+    root: PathBuf,
+}
+
+impl Setup {
+    /// A database with `targets`, and nothing staged.
+    fn new(label: &str, targets: &[Vec<u8>]) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "evm_atlas_bundles_test_{label}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("staging/bundles")).unwrap();
+        let mut store = AtlasStore::open(&root.join("atlas.db")).unwrap();
+        for code in targets {
+            store
+                .upsert_bytecode(code, None, None, "xatu", None)
+                .unwrap();
+        }
+        Self { root }
+    }
+
+    /// Stage a bundle whose source "compiles" to `runtime`. `more` is for the fake compiler.
+    fn stage(&self, name: &str, target: &[u8], runtime: &[u8], more: Value) {
+        let metadata = r#"{"compiler":{"version":"0.8.26+commit.8a97fa7a"}}"#;
+        let mut source = json!({"contracts": {"B.sol": {"B": {
+            "metadata": metadata,
+            "evm": {"deployedBytecode": {"object": hex::encode(runtime)}},
+        }}}});
+        let more = more.as_object().unwrap().clone();
+        source.as_object_mut().unwrap().extend(more);
+        let bundle = json!({
+            "schema_version": 1, "codehash": keccak256_hex(target), "submitter": name,
+            "license": "MIT", "language": "solidity", "compiler": "solc",
+            "compiler_version": "0.8.26", "sources": {"B.sol": source.to_string()},
+        });
+        fs::write(self.bundle(name), bundle.to_string()).unwrap();
+    }
+
+    fn bundle(&self, name: &str) -> PathBuf {
+        self.root.join(format!("staging/bundles/{name}.json"))
+    }
+
+    fn promote(&self, out: &str, jobs: usize, save_interval: Duration) -> Result<PromotionSummary> {
+        let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
+        let opts = PromoteOptions {
+            staging_dir: self.root.join("staging"),
+            segments_dir: self.segments(out),
+            index_dir: self.root.join(out).join("index"),
+            db_path: Some(self.root.join("atlas.db")),
+            compilers: Compilers {
+                solc: Some(solc),
+                vyper: None,
+            },
+            jobs: NonZeroUsize::new(jobs).unwrap(),
+            chain_id: 1,
+        };
+        promote_staging_saving_every(&opts, save_interval)
+    }
+
+    fn segments(&self, out: &str) -> PathBuf {
+        self.root.join(out).join("segments")
+    }
+
+    /// Who submitted the promoted records, by codehash and tier.
+    fn records(&self, out: &str) -> BTreeSet<(String, u8, String)> {
+        let mut records = BTreeSet::new();
+        for path in collect_segment_files(&[self.segments(out)]).unwrap() {
+            read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
+                if let Row::Submission { record, .. } = row {
+                    records.insert((record.codehash, record.tier.rank(), record.submitter));
+                }
+            })
+            .unwrap();
+        }
+        records
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn the_result_does_not_depend_on_the_number_of_jobs() {
+    let (x, y) = (dispatcher(1), dispatcher(2));
+    let setup = Setup::new("jobs", &[x.clone(), y.clone()]);
+    let marker = setup.root.join("last-was-compiled");
+    // The first bundle is done after the last one was compiled, which needs two jobs. It is the
+    // first candidate for `x` all the same, and the exact match for `x` makes the later ones
+    // duplicates, whatever they are.
+    setup.stage("1-slow-t3", &x, &dispatcher(8), json!({"wait for": marker}));
+    setup.stage("2-t3", &x, &dispatcher(9), json!({}));
+    setup.stage("3-t0", &x, &x, json!({}));
+    setup.stage("4-empty", &x, &[], json!({}));
+    setup.stage("5-t0", &x, &x, json!({}));
+    fs::write(setup.bundle("6-invalid"), "{").unwrap();
+    setup.stage("7-empty", &y, &[], json!({}));
+    setup.stage("8-t0", &y, &y, json!({"create": marker}));
+    fs::copy(setup.bundle("8-t0"), setup.bundle("9-copy")).unwrap();
+
+    fs::write(&marker, "").unwrap();
+    let one = setup.promote("one", 1, Duration::MAX).unwrap();
+    let counts = |s: &PromotionSummary| {
+        (
+            s.staged_bundles_checked,
+            s.bundles_accepted,
+            s.bundles_skipped_duplicate,
+            s.bundles_rejected,
+        )
+    };
+    assert_eq!(counts(&one), (9, 3, 4, 2));
+    let record = |code: &[u8], tier: VerificationTier, submitter: &str| {
+        (keccak256_hex(code), tier.rank(), submitter.to_string())
+    };
+    let expected = BTreeSet::from([
+        record(&x, VerificationTier::CandidateCompiled, "1-slow-t3"),
+        record(&x, VerificationTier::BytecodeExact, "3-t0"),
+        record(&y, VerificationTier::BytecodeExact, "8-t0"),
+    ]);
+    assert_eq!(setup.records("one"), expected);
+
+    for (jobs, save_interval) in [
+        (2, Duration::MAX),
+        (4, Duration::ZERO),
+        (100, Duration::MAX),
+    ] {
+        fs::remove_file(&marker).unwrap();
+        let out = format!("jobs-{jobs}");
+        let many = setup.promote(&out, jobs, save_interval).unwrap();
+        assert_eq!(counts(&many), counts(&one), "{jobs} jobs");
+        assert_eq!(many.rejected_details, one.rejected_details, "{jobs} jobs");
+        assert_eq!(many.progress, one.progress, "{jobs} jobs");
+        assert_eq!(setup.records(&out), expected, "{jobs} jobs");
+    }
+}
+
+#[test]
+fn no_more_bundles_are_compiled_after_a_failure_to_save() {
+    let targets: Vec<Vec<u8>> = (1..=4).map(dispatcher).collect();
+    let setup = Setup::new("save", &targets);
+    let compiled = |i: usize| setup.root.join(format!("compiled-{i}"));
+    for (i, target) in targets.iter().enumerate() {
+        let create = json!({"create": compiled(i)});
+        setup.stage(&i.to_string(), target, target, create);
+    }
+    // With one job and a save before every bundle, the first segment has the first record.
+    setup.promote("good", 1, Duration::ZERO).unwrap();
+    let first = keccak256_hex(&targets[0]);
+    let segment = collect_segment_files(&[setup.segments("good")])
+        .unwrap()
+        .into_iter()
+        .find(|path| {
+            let mut found = false;
+            read_segment(path, crate::progress::SegmentKind::Submissions, |row| {
+                found |= matches!(row, Row::Submission { record, .. } if record.codehash == first);
+            })
+            .unwrap();
+            found
+        })
+        .unwrap();
+    (0..4).for_each(|i| fs::remove_file(compiled(i)).unwrap());
+
+    // A directory with the name of this segment is in the way.
+    let submissions = setup.segments("bad").join("submissions");
+    fs::create_dir_all(submissions.join(segment.file_name().unwrap())).unwrap();
+    let err = setup.promote("bad", 1, Duration::ZERO).unwrap_err();
+    assert!(err.to_string().contains("failed to replace"), "{err:#}");
+    assert!(compiled(0).exists());
+    assert!((1..4).all(|i| !compiled(i).exists()));
+}

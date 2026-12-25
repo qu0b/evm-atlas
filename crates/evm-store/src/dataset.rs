@@ -13,18 +13,19 @@ use crate::segment::{
     NO_ADDRESS, Row, TempFile, collect_segment_files, parent_dir, promote_segment, read_segment,
     write_segment,
 };
-use crate::verify::{
-    Compilers, SubmissionBundle, VerificationTier, sha256_hex, shorten,
-    verify_submission_with_compiler,
-};
+use crate::verify::{Compilers, VerificationTier, shorten};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
+use bundles::{BundleQueue, Promoted};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod bundles;
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub struct PromoteOptions {
     /// Compilers for staged bundles. A bundle without one for its language is never accepted,
     /// because nothing connects its sources to the bytecode.
     pub compilers: Compilers,
+    /// How many bundles to compile at once.
+    pub jobs: NonZeroUsize,
     pub chain_id: u64,
 }
 
@@ -91,17 +94,6 @@ fn rejected(path: &Path, reason: impl AsRef<str>) -> RejectedBundle {
 
 /// Largest staged bundle, about ten times the largest one of a verified contract seen so far.
 const MAX_BUNDLE_BYTES: u64 = 16 << 20;
-
-fn read_bundle(path: &Path) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_BUNDLE_BYTES {
-        bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
-    }
-    Ok(raw)
-}
 
 /// How often a promotion saves accepted records, checked before each bundle. Every save adds a
 /// segment.
@@ -262,6 +254,7 @@ fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 ///
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
 /// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
+/// With more than one job, a result is saved once those of all earlier files are known.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     promote_staging_saving_every(opts, SAVE_INTERVAL)
 }
@@ -320,11 +313,6 @@ fn promote_staging_saving_every(
         }
     }
 
-    // Load already-covered codehash tiers from promoted segments so we skip writing redundant
-    // submission segments for already-Sourcify-verified or equal/higher-tier codehashes.
-    let (mut best_tier_seen, mut proven_artifacts) =
-        load_existing_submissions(&sourcify_dest, &submissions_dest, opts.chain_id)?;
-
     // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
     let mut bundle_files = Vec::new();
     collect_bundle_files(&opts.staging_dir.join("bundles"), &mut bundle_files)?;
@@ -332,142 +320,19 @@ fn promote_staging_saving_every(
     bundle_files.sort();
     bundle_files.dedup();
 
-    let mut staged_bundles_checked = 0u64;
-    let mut bundles_accepted = 0u64;
-    let mut bundles_rejected = 0u64;
-    let mut bundles_skipped_duplicate = 0u64;
-    let mut promoted_records = Vec::new();
-    let mut last_save = Instant::now();
-
-    for bundle_path in bundle_files {
-        if last_save.elapsed() >= save_interval {
-            segments_promoted += save_records(&mut promoted_records, &submissions_dest)?;
-            last_save = Instant::now();
-        }
-        staged_bundles_checked += 1;
-        let raw = match read_bundle(&bundle_path) {
-            Ok(b) => b,
-            Err(err) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(&bundle_path, format!("read error: {err}")));
-                continue;
-            }
-        };
-        let artifact_sha256 = sha256_hex(&raw);
-        // The same sources and settings give the same result again.
-        if proven_artifacts.contains(&artifact_sha256) {
-            bundles_skipped_duplicate += 1;
-            continue;
-        }
-        let bundle: SubmissionBundle = match serde_json::from_slice(&raw) {
-            Ok(b) => b,
-            Err(err) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(
-                    &bundle_path,
-                    format!("invalid SubmissionBundle JSON: {err}"),
-                ));
-                continue;
-            }
-        };
-
-        let Some(ref st) = store else {
-            bundles_rejected += 1;
-            rejected_details.push(rejected(
-                &bundle_path,
-                "no --db store configured to resolve target runtime bytecode",
-            ));
-            continue;
-        };
-
-        // Nothing a bundle can achieve beats these, so do not spend a compilation on it.
-        if best_tier_seen
-            .get(&normalize_hex_lower(&bundle.codehash))
-            .is_some_and(|t| t.rank() >= VerificationTier::BytecodeExact.rank())
-        {
-            bundles_skipped_duplicate += 1;
-            continue;
-        }
-
-        if let Err(option) = opts.compilers.select(&bundle) {
-            bundles_rejected += 1;
-            rejected_details.push(rejected(
-                &bundle_path,
-                format!("no {option} configured to recompile the submitted sources"),
-            ));
-            continue;
-        }
-
-        let target_contract = match st.get_by_codehash(&bundle.codehash) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(
-                    &bundle_path,
-                    format!("target codehash {} not found in store", bundle.codehash),
-                ));
-                continue;
-            }
-            Err(err) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(
-                    &bundle_path,
-                    format!("store lookup failed: {err}"),
-                ));
-                continue;
-            }
-        };
-
-        match verify_submission_with_compiler(
-            &bundle,
-            &target_contract.raw_bytecode,
-            &opts.compilers,
-        ) {
-            Ok(report) if report.accepted => {
-                if let Some(tier) = report.tier {
-                    let prev_rank = best_tier_seen
-                        .get(&report.target_codehash)
-                        .copied()
-                        .unwrap_or(VerificationTier::Unresolved)
-                        .rank();
-                    if tier.rank() <= prev_rank {
-                        bundles_skipped_duplicate += 1;
-                        continue;
-                    }
-                    best_tier_seen.insert(report.target_codehash.clone(), tier);
-                    bundles_accepted += 1;
-                    if is_proven(tier) {
-                        proven_artifacts.insert(artifact_sha256.clone());
-                    }
-                    promoted_records.push(VerifiedSubmissionRecord {
-                        codehash: report.target_codehash,
-                        tier,
-                        submitter: bundle.submitter,
-                        license: bundle.license,
-                        compiler: Some(bundle.compiler),
-                        compiler_version: report.recompiled_with,
-                        pass_name: bundle.pass_name,
-                        model: bundle.model,
-                        selector_f1: Some(report.selector_f1),
-                        artifact_sha256: Some(artifact_sha256),
-                    });
-                } else {
-                    bundles_rejected += 1;
-                    rejected_details.push(rejected(&bundle_path, "verification produced no tier"));
-                }
-            }
-            Ok(report) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(&bundle_path, report.reason));
-            }
-            Err(err) => {
-                bundles_rejected += 1;
-                rejected_details.push(rejected(&bundle_path, err.to_string()));
-            }
-        }
+    let bundles = BundleQueue {
+        files: &bundle_files,
+        store,
+        compilers: &opts.compilers,
+        sourcify_dir: &sourcify_dest,
+        submissions_dir: &submissions_dest,
+        chain_id: opts.chain_id,
+        save_interval,
     }
-
-    segments_promoted += save_records(&mut promoted_records, &submissions_dest)?;
+    .run(opts.jobs)?;
+    segments_promoted += bundles.segments;
+    let bundles_rejected = bundles.rejected.len() as u64;
+    rejected_details.extend(bundles.rejected);
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
     //    promotion may have added segments, and must not replace this index with an older one.
@@ -499,10 +364,10 @@ fn promote_staging_saving_every(
     write_json_atomic(&progress_path, &progress)?;
 
     Ok(PromotionSummary {
-        staged_bundles_checked,
-        bundles_accepted,
+        staged_bundles_checked: bundle_files.len() as u64,
+        bundles_accepted: bundles.accepted,
         bundles_rejected,
-        bundles_skipped_duplicate,
+        bundles_skipped_duplicate: bundles.skipped_duplicate,
         rejected_details,
         segments_promoted,
         segments_rejected,
@@ -518,12 +383,11 @@ fn is_proven(tier: VerificationTier) -> bool {
     tier.rank() >= VerificationTier::BytecodeExecMatch.rank()
 }
 
-/// The best tier of each promoted codehash, and the digests of the bundles that proved one.
 fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
     chain_id: u64,
-) -> Result<(BTreeMap<String, VerificationTier>, BTreeSet<String>)> {
+) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
     let mut proven_artifacts = BTreeSet::new();
     for (dir, kind) in [
@@ -555,13 +419,17 @@ fn load_existing_submissions(
             })?;
         }
     }
-    Ok((tiers, proven_artifacts))
+    Ok(Promoted {
+        tiers,
+        proven_artifacts,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::bundles::read_bundle;
     use super::*;
-    use crate::verify::keccak256_hex;
+    use crate::verify::{SubmissionBundle, keccak256_hex};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -703,6 +571,7 @@ mod tests {
                 solc: Some(fake_solc()),
                 vyper: None,
             },
+            jobs: NonZeroUsize::MIN,
             chain_id: 1,
         })
         .unwrap();
@@ -750,6 +619,7 @@ mod tests {
                 index_dir: root.join("index"),
                 db_path: None,
                 compilers: Compilers { solc, vyper },
+                jobs: NonZeroUsize::MIN,
                 chain_id: 1,
             })
             .unwrap_err();
@@ -849,6 +719,7 @@ mod tests {
             index_dir: root.join("index"),
             db_path: Some(db_path),
             compilers: Compilers::default(),
+            jobs: NonZeroUsize::MIN,
             chain_id: 1,
         })
         .unwrap();
@@ -936,6 +807,7 @@ mod tests {
                 solc: Some(fake_solc()),
                 vyper: None,
             },
+            jobs: NonZeroUsize::MIN,
             chain_id: 1,
         })
         .unwrap();
@@ -1029,6 +901,7 @@ mod tests {
                     solc: Some(solc),
                     vyper: None,
                 },
+                jobs: NonZeroUsize::MIN,
                 chain_id: 1,
             };
             promote_staging_saving_every(&opts, save_interval).unwrap()
@@ -1113,6 +986,7 @@ mod tests {
                             index_dir: dir.join("index"),
                             db_path: None,
                             compilers: Compilers::default(),
+                            jobs: NonZeroUsize::MIN,
                             chain_id: 1,
                         })
                         .unwrap();
@@ -1158,6 +1032,7 @@ mod tests {
             index_dir: root.join("index"),
             db_path: None,
             compilers: Compilers::default(),
+            jobs: NonZeroUsize::MIN,
             chain_id: 1,
         })
         .unwrap();
@@ -1215,6 +1090,7 @@ mod tests {
             index_dir: root.join("index"),
             db_path: Some(db_path),
             compilers: Compilers::default(),
+            jobs: NonZeroUsize::MIN,
             chain_id: 1,
         })
         .unwrap();

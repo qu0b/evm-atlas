@@ -7,6 +7,7 @@ use evm_store::dataset::{
 use evm_store::progress::{SegmentKind, render_progress_summary};
 use evm_store::verify::Compilers;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -105,6 +106,10 @@ pub struct PromoteArgs {
     /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
     #[arg(long)]
     pub vyper: Option<PathBuf>,
+    /// How many bundles to compile at once. Each compiler process can take up to 4 GiB of memory,
+    /// although most need far less. The result does not depend on this number.
+    #[arg(long, default_value = "1")]
+    pub jobs: NonZeroUsize,
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -183,6 +188,7 @@ pub fn run(args: Args) -> Result<()> {
                     solc: a.solc,
                     vyper: a.vyper,
                 },
+                jobs: a.jobs,
                 chain_id: a.chain_id,
             })?;
             let out = if a.json {
