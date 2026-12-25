@@ -808,3 +808,79 @@ fn promote_confirms_references_only_with_a_database() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Serve one request: an HTTP header, then `body` again and again until the client hangs up or has
+/// `limit` bytes. Returns the URL and how many bytes were sent.
+fn serve_once(body: Vec<u8>, limit: usize) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/progress.json", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+        while !request.next().unwrap().unwrap().is_empty() {}
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut sent = 0;
+        while sent < limit && stream.write_all(&body).is_ok() {
+            sent += body.len();
+        }
+        sent
+    });
+    (url, server)
+}
+
+#[test]
+fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
+    let root = temp_dir("show_url");
+    let indexed = root.join("indexed.ndjson");
+    let row = |n: u64| {
+        format!(
+            "{{\"chain_id\":1,\"address\":\"0x{n:040x}\",\"codehash\":\"0x{n:064x}\",\
+             \"block_number\":{},\"bytecode_ref\":{{\"kind\":\"rpc\"}}}}\n",
+            n * 2
+        )
+    };
+    // Every second block: 2,999 gaps, more than a report lists.
+    fs::write(&indexed, (1..=3_000).map(row).collect::<String>()).unwrap();
+    let report = root.join("progress.json");
+    let rollup = Command::new(cli_bin())
+        .args(["progress", "rollup", "--indexed"])
+        .arg(&indexed)
+        .arg("--out")
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert!(rollup.status.success(), "{rollup:?}");
+    let body = fs::read(&report).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["indexed_blocks"]["omitted_gaps"], 1_999);
+    assert_eq!(parsed["indexed_blocks"]["omitted_gap_blocks"], 1_999);
+
+    let show = |url: &str| {
+        Command::new(cli_bin())
+            .args(["progress", "show", "--url", url])
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap()
+    };
+    let len = body.len();
+    let (url, server) = serve_once(body, len);
+    let shown = show(&url);
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(shown.stdout, rollup.stdout);
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(text.contains("(3000 range(s), 2999 gap(s))"), "{text}");
+    server.join().unwrap();
+
+    // Spaces are valid at the start of a JSON text, so only the size can stop this one.
+    let limit = 256 << 20;
+    let (url, server) = serve_once(vec![b' '; 1 << 20], limit);
+    let refused = show(&url);
+    assert!(!refused.status.success());
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(message.contains("larger than 16777216 bytes"), "{message}");
+    assert!(server.join().unwrap() < limit);
+    let _ = fs::remove_dir_all(&root);
+}

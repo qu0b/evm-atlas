@@ -16,6 +16,7 @@ use crate::verify::VerificationTier;
 use crate::{AtlasStore, normalize_address};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -155,8 +156,23 @@ pub struct BlockCoverage {
     pub min_block: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_block: Option<u64>,
+    /// Everything between the listed gaps, so the omitted ones are inside these ranges.
     pub ranges: Vec<[u64; 2]>,
+    /// The longest gaps, at most [`MAX_LISTED_GAPS`], in the order of the blocks.
     pub gaps: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_gaps: u64,
+    /// Number of blocks in the omitted gaps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_gap_blocks: u64,
+}
+
+/// Many blocks create no contract, so an index of all of them has more than a million gaps. The
+/// report is a summary that is fetched as a whole, and must not grow with the chain.
+const MAX_LISTED_GAPS: usize = 1000;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,41 +251,38 @@ fn pct(num: u64, den: u64) -> f64 {
 }
 
 fn compute_block_coverage(blocks: &BTreeSet<u64>) -> BlockCoverage {
-    let Some(&min_block) = blocks.first() else {
+    let (Some(&min_block), Some(&max_block)) = (blocks.first(), blocks.last()) else {
         return BlockCoverage::default();
     };
-    let Some(&max_block) = blocks.last() else {
-        return BlockCoverage::default();
-    };
-    let mut ranges: Vec<[u64; 2]> = Vec::new();
-    let mut iter = blocks.iter().copied();
-    let mut start = iter.next().unwrap();
-    let mut prev = start;
-    for b in iter {
-        if b == prev.saturating_add(1) {
-            prev = b;
-        } else {
-            ranges.push([start, prev]);
-            start = b;
-            prev = b;
-        }
-    }
-    ranges.push([start, prev]);
+    let mut gaps: Vec<[u64; 2]> = blocks
+        .iter()
+        .zip(blocks.iter().skip(1))
+        .filter(|&(before, after)| after - before > 1)
+        .map(|(before, after)| [before + 1, after - 1])
+        .collect();
 
-    let mut gaps = Vec::new();
-    for win in ranges.windows(2) {
-        let gap_start = win[0][1].saturating_add(1);
-        let gap_end = win[1][0].saturating_sub(1);
-        if gap_start <= gap_end {
-            gaps.push([gap_start, gap_end]);
-        }
+    let mut omitted = Vec::new();
+    if gaps.len() > MAX_LISTED_GAPS {
+        gaps.sort_unstable_by_key(|&[first, last]| (Reverse(last - first), first));
+        omitted = gaps.split_off(MAX_LISTED_GAPS);
+        gaps.sort_unstable();
     }
+
+    let mut ranges = Vec::with_capacity(gaps.len() + 1);
+    let mut start = min_block;
+    for &[first, last] in &gaps {
+        ranges.push([start, first - 1]);
+        start = last + 1;
+    }
+    ranges.push([start, max_block]);
 
     BlockCoverage {
         min_block: Some(min_block),
         max_block: Some(max_block),
         ranges,
         gaps,
+        omitted_gaps: omitted.len() as u64,
+        omitted_gap_blocks: omitted.iter().map(|[first, last]| last - first + 1).sum(),
     }
 }
 
@@ -676,13 +689,15 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
         report.indexed_blocks.min_block,
         report.indexed_blocks.max_block,
     ) {
+        // Each omitted gap splits one of the listed ranges.
+        let omitted = report.indexed_blocks.omitted_gaps;
         let _ = writeln!(
             out,
             "  Indexed blocks    : {}..={} ({} range(s), {} gap(s))",
             min_b,
             max_b,
-            report.indexed_blocks.ranges.len(),
-            report.indexed_blocks.gaps.len()
+            (report.indexed_blocks.ranges.len() as u64).saturating_add(omitted),
+            (report.indexed_blocks.gaps.len() as u64).saturating_add(omitted),
         );
     }
 
@@ -793,6 +808,96 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Blocks with `count` gaps between them, of 1 to 1,500 blocks in mixed order.
+    fn blocks_with_gaps(count: u64) -> BTreeSet<u64> {
+        let mut block = 1_000;
+        let mut blocks = BTreeSet::from([block]);
+        for i in 0..count {
+            block += 2 + i * 7 % 1_500;
+            blocks.insert(block);
+        }
+        blocks
+    }
+
+    #[test]
+    fn block_coverage_lists_the_longest_gaps_and_counts_the_others() {
+        for count in [0, 1, 999, 1_000, 1_001, 5_000] {
+            let blocks = blocks_with_gaps(count);
+            let coverage = compute_block_coverage(&blocks);
+            let (min, max) = (coverage.min_block.unwrap(), coverage.max_block.unwrap());
+            let size = |[first, last]: &[u64; 2]| last - first + 1;
+
+            assert_eq!(coverage.gaps.len() as u64, count.min(1_000));
+            assert_eq!(coverage.omitted_gaps, count.saturating_sub(1_000));
+
+            // Ranges and gaps take turns and cover every block once.
+            assert_eq!(coverage.ranges.len(), coverage.gaps.len() + 1);
+            let mut next = min;
+            for (i, range) in coverage.ranges.iter().enumerate() {
+                for part in [Some(range), coverage.gaps.get(i)].into_iter().flatten() {
+                    assert_eq!(part[0], next);
+                    assert!(part[1] >= part[0]);
+                    next = part[1] + 1;
+                }
+            }
+            assert_eq!(next, max + 1);
+
+            // Listed gaps have no indexed block, and the numbers account for all others.
+            let listed: u64 = coverage.gaps.iter().map(size).sum();
+            assert!(
+                coverage
+                    .gaps
+                    .iter()
+                    .all(|&[first, last]| blocks.range(first..=last).next().is_none())
+            );
+            assert_eq!(
+                blocks.len() as u64 + listed + coverage.omitted_gap_blocks,
+                max - min + 1
+            );
+
+            // No omitted gap is longer than a listed one.
+            let mut all: Vec<u64> = (0..count).map(|i| 1 + i * 7 % 1_500).collect();
+            all.sort_unstable_by_key(|&n| Reverse(n));
+            all.truncate(1_000);
+            assert_eq!(listed, all.iter().sum::<u64>());
+
+            let json = serde_json::to_string_pretty(&coverage).unwrap();
+            assert!(json.len() < 150_000, "{} bytes", json.len());
+            assert_eq!(json.contains("omitted"), count > 1_000);
+            assert_eq!(
+                serde_json::from_str::<BlockCoverage>(&json).unwrap(),
+                coverage
+            );
+        }
+    }
+
+    #[test]
+    fn block_coverage_accepts_every_block_number() {
+        assert_eq!(
+            compute_block_coverage(&BTreeSet::new()),
+            BlockCoverage::default()
+        );
+        let coverage = compute_block_coverage(&BTreeSet::from([0, u64::MAX]));
+        assert_eq!(coverage.ranges, [[0, 0], [u64::MAX, u64::MAX]]);
+        assert_eq!(coverage.gaps, [[1, u64::MAX - 1]]);
+    }
+
+    #[test]
+    fn summary_counts_omitted_gaps() {
+        let mut rollup = Rollup::<u64>::new();
+        rollup.blocks = blocks_with_gaps(5_000);
+        let mut report = rollup.finish(1);
+        let summary = render_progress_summary(&report);
+        assert!(
+            summary.contains("(5001 range(s), 5000 gap(s))"),
+            "{summary}"
+        );
+
+        // A report can come from anywhere.
+        report.indexed_blocks.omitted_gaps = u64::MAX;
+        render_progress_summary(&report);
     }
 
     #[test]
