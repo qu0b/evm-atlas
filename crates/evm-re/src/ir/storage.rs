@@ -1,6 +1,6 @@
 //! Storage slot, mapping layout, and ERC-7201 namespace recovery.
 
-use crate::cfa::{StorageAccess, Word, fold_binary};
+use crate::cfa::{ContractFacts, StorageAccess, Word, fold_binary, is_namespace};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,28 +25,18 @@ pub struct StorageSlotSummary {
     pub access: StorageAccessKind,
 }
 
-/// Whether `word` looks like an ERC-7201 namespace slot.
-///
-/// ERC-7201 storage slots are computed as
-/// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`,
-/// so genuine namespace bases are full 256-bit, high-entropy words whose low byte is
-/// cleared. Requiring those properties keeps ordinary 32-byte constants (padded
-/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list.
-fn is_namespace(word: &Word) -> bool {
-    word[0] != 0 && word[31] == 0 && word.iter().collect::<BTreeSet<_>>().len() >= 8
-}
-
 /// Merge accesses per variable and find the ERC-7201 namespaces they belong to.
 pub(super) fn summarize_storage(
     insns: &[Instruction],
-    accesses: &BTreeSet<StorageAccess>,
+    facts: &ContractFacts,
 ) -> (Vec<StorageSlotSummary>, Vec<String>) {
     let literals: BTreeSet<Word> = insns
         .iter()
         .filter(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
         .filter_map(Instruction::imm_as_word32)
+        .chain(facts.data_words.iter().copied())
         .collect();
-    let accesses = resolve_precomputed(accesses, &literals);
+    let accesses = resolve_precomputed(&facts.storage, &literals);
     let mut merged: BTreeMap<(String, bool), StorageAccessKind> = BTreeMap::new();
     let mut namespaces: BTreeSet<String> = BTreeSet::new();
     let mut record = |slot: &Word, access: &StorageAccess| {

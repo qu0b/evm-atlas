@@ -1,6 +1,7 @@
 use super::domain::{AbsState, AbsVal, ResolvedLogTopic, StorageAccess, is_likely_bitmask};
-use super::word::{fold_binary, fold_unary};
+use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 
 /// What a whole-contract exploration observes along the way.
@@ -9,12 +10,15 @@ pub(super) struct Facts {
     seen_topics: BTreeSet<(String, u8)>,
     pub(super) log_topics: Vec<ResolvedLogTopic>,
     pub(super) storage: BTreeSet<StorageAccess>,
+    /// Words loaded from the code: literals that solc keeps behind it.
+    pub(super) data_words: BTreeSet<Word>,
 }
 
 /// The parts of a contract that instructions refer to by address.
 pub(super) struct Program<'a> {
     jumpdests: &'a BTreeSet<usize>,
     code: Vec<u8>,
+    namespaces: OnceCell<BTreeSet<Word>>,
 }
 
 impl<'a> Program<'a> {
@@ -28,7 +32,21 @@ impl<'a> Program<'a> {
         let last_operand = insns.last().map_or(&[][..], |insn| &insn.immediate);
         let padding = last_operand.iter().rev().take_while(|&&b| b == 0).count();
         code.truncate(code.len() - padding);
-        Self { jumpdests, code }
+        Self {
+            jumpdests,
+            code,
+            namespaces: OnceCell::new(),
+        }
+    }
+
+    /// Whether `slot` belongs to a struct at an ERC-7201 namespace that occurs in the code, in a
+    /// `PUSH32` or behind it.
+    fn is_namespaced(&self, slot: &Word) -> bool {
+        let words = || self.code.array_windows().filter(|w| is_namespace(w));
+        let namespaces = self.namespaces.get_or_init(|| words().copied().collect());
+        let mut base = *slot;
+        base[31] = 0;
+        namespaces.contains(&base)
     }
 
     /// The word a `CODECOPY` of one word loads. solc stores long constants it needs repeatedly behind
@@ -144,7 +162,7 @@ pub(super) fn step_insn(
         0x20 => {
             let off = state.stack.pop().unwrap_or(AbsVal::Top);
             let len = state.stack.pop().unwrap_or(AbsVal::Top);
-            let region = state.hash_region(off, len);
+            let region = state.hash_region(off, len, |slot| program.is_namespaced(slot));
             state.stack.push(region.map_or(AbsVal::Top, AbsVal::Region));
         }
         0x54 | 0x55 => {
@@ -201,7 +219,12 @@ pub(super) fn step_insn(
                 };
                 let (offset, len) = (arg(offset), arg(len));
                 match program.data_word(arg(1), len).filter(|_| b == 0x39) {
-                    Some(word) => state.store_word(offset, word, program.jumpdests),
+                    Some(word) => {
+                        if let Some(facts) = facts {
+                            facts.data_words.extend(word.as_word32());
+                        }
+                        state.store_word(offset, word, program.jumpdests);
+                    }
                     None => state.clobber_memory(offset, len),
                 }
             }

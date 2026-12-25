@@ -2,6 +2,7 @@ use super::domain::{
     AbsState, AbsVal, CfaResult, EntryConstants, Frontier, StorageAccess, is_likely_bitmask,
 };
 use super::step::{Facts, Program, step_insn};
+use super::word::Word;
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -213,6 +214,8 @@ pub(crate) struct ContractFacts {
     /// Empty when the exploration was cut short, because a missed path could disagree.
     pub(crate) entry_constants: EntryConstants,
     pub(crate) storage: BTreeSet<StorageAccess>,
+    /// Literals that are not in a `PUSH`.
+    pub(crate) data_words: BTreeSet<Word>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
@@ -245,6 +248,7 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
             frontier.entry_constants()
         },
         storage: facts.storage,
+        data_words: facts.data_words,
     }
 }
 

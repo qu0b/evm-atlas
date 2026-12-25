@@ -16,12 +16,15 @@ const MUL: u8 = 0x02;
 const KECCAK256: u8 = 0x20;
 const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
+const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const CODECOPY: u8 = 0x39;
 const POP: u8 = 0x50;
 const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
+const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
 const PUSH1: u8 = 0x60;
 const SWAP1: u8 = 0x90;
@@ -121,7 +124,20 @@ fn compiled_contracts_report_exactly_their_layout() {
             ]
             .map(String::from)
             .to_vec(),
+            "StringKeyProbe" => [
+                "0x0 r",
+                "map 0x1 rw",
+                "map 0x2 w",
+                "map 0x3 rw",
+                "map 0x4 r",
+                "map 0x5 r",
+            ]
+            .map(String::from)
+            .to_vec(),
             "VyperProbe" => ["0x0 rw", "0x1 w", "map 0x2 rw", "map 0x3 rw", "map 0x4 r"]
+                .map(String::from)
+                .to_vec(),
+            "VyperRoleProbe" => ["0x0 w", "map 0x1 rw", "map 0x2 r"]
                 .map(String::from)
                 .to_vec(),
             "NamespaceProbe" => namespaced.to_vec(),
@@ -139,7 +155,7 @@ fn compiled_contracts_report_exactly_their_layout() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 23);
+    assert_eq!(rows, 40);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -179,6 +195,28 @@ fn a_constant_key_is_not_a_declared_slot() {
     // With both words known, the second one is the slot.
     let both = concat(&[&hash_pair(&key, &[PUSH1, 3]), &READ]);
     assert_eq!(storage(&both), ["map 0x3 r"]);
+    let long_key = hash_pair(&[PUSH1, 3], &key);
+    assert_eq!(storage(&concat(&[&long_key, &READ])), ["map 0x3 r"]);
+}
+
+#[test]
+fn a_long_constant_is_a_slot_only_in_a_namespace_of_the_code() {
+    // sload(<base>); then hash 3 . (<base> + 2): Solidity's `$.map[3]` if the base is a namespace.
+    let program = |base: [u8; 32]| {
+        let mut slot = base;
+        slot[31] += 2;
+        let known = concat(&[&push32(base), &[SLOAD, POP]]);
+        let code = concat(&[&known, &hash_pair(&[PUSH1, 3], &push32(slot)), &READ]);
+        storage(&code)
+    };
+    let mut base = keccak(&[word(1)]);
+    base[31] = 0;
+    let hex = hex::encode(&base[..31]);
+    let namespaced = [format!("0x{hex}00 r"), format!("map 0x{hex}02 r")];
+    assert_eq!(program(base), namespaced);
+    // Otherwise it is the key of Vyper's variable 3.
+    base[31] = 1;
+    assert_eq!(program(base), [format!("0x{hex}01 r"), "map 0x3 r".into()]);
 }
 
 #[test]
@@ -228,6 +266,59 @@ fn array_elements_and_members_stay_in_their_variable() {
     assert!(storage(&unused).is_empty());
 }
 
+#[test]
+fn a_key_of_any_length_is_followed_by_its_slot() {
+    // ptr = calldataload(0); mstore(ptr, <slot>); <between>; sload(keccak256(<start>, <len>))
+    let program = |slot: &[u8], between: &[u8], len: &[u8]| {
+        let ptr = [PUSH1, 0, CALLDATALOAD];
+        let store = concat(&[slot, &ptr, &[MSTORE], between]);
+        concat(&[&store, len, &[PUSH1, 4, CALLDATALOAD, KECCAK256], &READ])
+    };
+    let slot = [PUSH1, 7];
+    let unknown = [CALLDATASIZE];
+    assert_eq!(storage(&program(&slot, &[], &unknown)), ["map 0x7 r"]);
+    assert_eq!(storage(&program(&slot, &[], &[PUSH1, 0x23])), ["map 0x7 r"]);
+    // An inner mapping under the key.
+    let nested = hash_pair(&[CALLER], &slot);
+    assert_eq!(storage(&program(&nested, &[], &unknown)), ["map 0x7 r"]);
+
+    // Copying nothing keeps the slot last; any other write may be behind it.
+    let copy = |len: u8| [PUSH1, len, PUSH1, 0, PUSH1, 0x80, CALLDATACOPY];
+    assert_eq!(storage(&program(&slot, &copy(0), &unknown)), ["map 0x7 r"]);
+    let store = [CALLER, PUSH1, 0x80, MSTORE];
+    for between in [&copy(1)[..], &store] {
+        assert!(storage(&program(&slot, between, &unknown)).is_empty());
+    }
+    // Several whole words are `abi.encode`, less than one holds no slot, and a long constant is part
+    // of a literal.
+    for len in [0x1f, 0x60, 0x80] {
+        assert!(storage(&program(&slot, &[], &[PUSH1, len])).is_empty());
+    }
+    let text = push32([b'a'; 32]);
+    assert!(storage(&program(&text, &[], &unknown)).is_empty());
+    // A copied string ends with a zero word, which is not slot 0 when the string alone is hashed.
+    let zero = [PUSH1, 0];
+    assert!(storage(&program(&zero, &[], &unknown)).is_empty());
+    assert_eq!(storage(&program(&zero, &[], &[PUSH1, 0x23])), ["map 0x0 r"]);
+}
+
+#[test]
+fn paths_that_store_different_slots_last_do_not_agree() {
+    // mstore(calldataload(0), <a or b>) on two paths into one block that hashes.
+    let program = |a: u8, b: u8| {
+        let mut code = vec![CALLDATASIZE, PUSH1, 0, JUMPI];
+        code.extend([PUSH1, a, PUSH1, 0, CALLDATALOAD, MSTORE, PUSH1, 0, JUMP]);
+        code[2] = code.len() as u8;
+        code.extend([JUMPDEST, PUSH1, b, PUSH1, 0, CALLDATALOAD, MSTORE, JUMPDEST]);
+        code[11] = code.len() as u8 - 1;
+        code.extend([CALLDATASIZE, PUSH1, 4, CALLDATALOAD, KECCAK256]);
+        concat(&[&code, &READ])
+    };
+    assert_eq!(storage(&program(7, 7)), ["map 0x7 r"]);
+    // Both paths are explored on their own first, so both slots are found and nothing else.
+    assert_eq!(storage(&program(7, 8)), ["map 0x7 r", "map 0x8 r"]);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Precomputed hashes
 // ---------------------------------------------------------------------------------------------
@@ -257,6 +348,25 @@ fn literal_hashes_resolve_to_the_slot_they_were_computed_from() {
     );
     let member = plus_one(keccak(&[word(0x40), word(3)]));
     assert_eq!(storage(&read_literal(9, member)), known);
+}
+
+#[test]
+fn a_key_behind_the_code_resolves_literal_hashes_too() {
+    // m3[caller]; codecopy(0, <key>, <len>); sload(keccak256(key . 3)), with the key as data.
+    let key = keccak(&[word(9)]);
+    let program = |len: u8| {
+        let mapping = concat(&[&hash_pair(&[CALLER], &[PUSH1, 3]), &[SLOAD, POP]]);
+        let address = push32(keccak(&[key, word(3)]));
+        let mut code = concat(&[&mapping, &[PUSH1, len, PUSH1, 0, PUSH1, 0, CODECOPY]]);
+        let operand = code.len() - 4;
+        code.extend(concat(&[&address, &READ]));
+        code[operand] = code.len() as u8;
+        concat(&[&code, &key])
+    };
+    assert_eq!(storage(&program(32)), ["map 0x3 r"]);
+    // Bytes that are not loaded as a word are no literal.
+    let kept = format!("0x{} r", hex::encode(keccak(&[key, word(3)])));
+    assert_eq!(storage(&program(31)), [kept, "map 0x3 r".to_string()]);
 }
 
 #[test]

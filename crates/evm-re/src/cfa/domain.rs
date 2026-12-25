@@ -177,6 +177,9 @@ pub(super) struct AbsState {
     /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on every
     /// write so context-key construction never has to rescan all `const_mem` entries.
     mem_returns: SlotMap<usize>,
+    /// The word stored last, if it can be a declared slot or a storage address, and nothing else was
+    /// written to memory since.
+    last_store: Option<AbsVal>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
 }
@@ -187,6 +190,7 @@ impl AbsState {
             stack: Vec::with_capacity(32),
             const_mem: SlotMap::new(),
             mem_returns: SlotMap::new(),
+            last_store: None,
             callvalue_guarded: false,
         }
     }
@@ -194,6 +198,10 @@ impl AbsState {
     /// Widen `self` to cover `other` as well; returns whether anything was lost.
     fn join_from(&mut self, other: &Self) -> bool {
         let mut changed = join_stack(&mut self.stack, &other.stack);
+        if self.last_store.is_some() && self.last_store != other.last_store {
+            self.last_store = None;
+            changed = true;
+        }
         if Rc::ptr_eq(&self.const_mem.0, &other.const_mem.0) {
             return changed;
         }
@@ -225,6 +233,7 @@ impl AbsState {
         if len.as_u64() == Some(0) {
             return;
         }
+        self.last_store = None;
         let (start, end) = match offset.as_word32() {
             None => (0, u64::MAX),
             Some(_) => {
@@ -240,9 +249,13 @@ impl AbsState {
 
     /// `KECCAK256(offset, len)` as a storage address. An inner region wins over a constant because
     /// a nested access hashes the outer address where the declared slot would be.
-    pub(super) fn hash_region(&self, offset: AbsVal, len: AbsVal) -> Option<Region> {
-        let offset = offset.as_u64()?;
-        let first = self.const_mem.get(offset);
+    pub(super) fn hash_region(
+        &self,
+        offset: AbsVal,
+        len: AbsVal,
+        is_namespaced: impl Fn(&Word) -> bool,
+    ) -> Option<Region> {
+        let at = |by: u64| self.const_mem.get(offset.as_u64()?.checked_add(by)?);
         let root = |word: Option<AbsVal>, layout: Layout| {
             let root = word?.as_word32()?;
             Some(Region { root, layout })
@@ -251,18 +264,32 @@ impl AbsState {
             Some(AbsVal::Region(region)) => Some(region),
             _ => None,
         };
-        match len.as_u64()? {
-            0x20 => nested(first).or_else(|| root(first, Layout::Array)),
-            0x40 => {
-                let second = self.const_mem.get(offset.checked_add(0x20)?);
+        let first = at(0);
+        match len.as_u64() {
+            Some(0x20) => nested(first).or_else(|| root(first, Layout::Array)),
+            Some(0x40) => {
+                let second = at(0x20);
+                // Vyper numbers its variables, so a longer constant is a key next to a short one. In
+                // Solidity it may be a slot, but then its namespace is in the code.
+                let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.as_u64().is_some());
+                let is_key = |w: &AbsVal| {
+                    is_short(first)
+                        && w.as_u64().is_none()
+                        && !w.as_word32().is_some_and(|w| is_namespaced(&w))
+                };
                 nested(second)
                     .filter(|r| r.layout != Layout::SlotThenKey)
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
-                    .or_else(|| root(second, Layout::KeyThenSlot))
-                    // Vyper numbers its variables, so a longer constant here is a Solidity key.
-                    .or_else(|| root(first.filter(|w| w.as_u64().is_some()), Layout::SlotThenKey))
+                    .or_else(|| root(second.filter(|w| !is_key(w)), Layout::KeyThenSlot))
+                    .or_else(|| root(first.filter(|_| is_short(first)), Layout::SlotThenKey))
             }
-            _ => None,
+            // Several whole words are the `abi.encode` of a custom address scheme.
+            Some(len) if len < 0x20 || len % 0x20 == 0 => None,
+            // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
+            // it. A zero may also be what terminates a copied string that is hashed on its own.
+            length => nested(self.last_store)
+                .or_else(|| root(self.last_store, Layout::KeyThenSlot))
+                .filter(|r| length.is_some() || r.root != [0; 32]),
         }
     }
 
@@ -274,6 +301,10 @@ impl AbsState {
         valid_jumpdests: &BTreeSet<usize>,
     ) {
         self.clobber_memory(offset, AbsVal::from_u64(32));
+        self.last_store = match value {
+            AbsVal::Region(_) => Some(value),
+            _ => value.as_u64().map(|_| value),
+        };
         let Some(slot) = offset.as_u64().filter(|&o| o <= MAX_CONST_MEM_OFFSET) else {
             return;
         };

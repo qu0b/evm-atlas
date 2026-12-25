@@ -286,7 +286,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
     }
 
     let facts = contract_facts(insns, cfg);
-    let (storage_slots, erc7201_slots) = summarize_storage(insns, &facts.storage);
+    let (storage_slots, erc7201_slots) = summarize_storage(insns, &facts);
 
     SymbolicSummary {
         storage_slots,

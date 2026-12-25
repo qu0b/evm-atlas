@@ -132,35 +132,29 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
 }
 
 /// The declared slots that `address` may belong to, and whether each is a mapping. solc hashes
-/// `key . slot` and Vyper `slot . key`, so a pair of words has two candidates. An array hashes its
-/// slot alone. Elements and members follow the hash at a small distance.
+/// `key . slot` and Vyper `slot . key`, so a pair of words has two candidates. The slot alone is an
+/// array, or a mapping with an empty string as key. Elements and members follow the hash at a small
+/// distance.
 fn variables(address: U256, preimages: &BTreeMap<U256, Vec<u8>>) -> Vec<(U256, bool)> {
     let hash = preimages.range(..=address).next_back();
     let Some((_, input)) = hash.filter(|(h, _)| address.sub(**h) < U256::from(1 << 32)) else {
         return vec![(address, false)];
     };
-    let is_mapping = input.len() > 32;
     let Some(last) = input.len().checked_sub(32) else {
         return Vec::new();
     };
-    let slots = if input.len() == 64 {
-        vec![0, last]
-    } else {
-        vec![last]
-    };
-    let outer = slots.iter().flat_map(|&at| {
+    let mut out = Vec::new();
+    for at in BTreeSet::from([if last == 32 { 0 } else { last }, last]) {
         let slot = U256::from_be(&input[at..at + 32]);
-        let hashed = !slot.sub(address).is_zero() && slot >= U256::from(1).shl(64);
-        let outer = if hashed {
-            variables(slot, preimages)
+        if slot >= U256::from(1).shl(64) {
+            // The outermost hash tells what the variable is.
+            out.extend(variables(slot, preimages));
         } else {
-            vec![(slot, false)]
-        };
-        // The outermost hash tells what the variable is.
-        let direct = move |(root, mapping)| (root, if root == slot { is_mapping } else { mapping });
-        outer.into_iter().map(direct)
-    });
-    outer.collect()
+            out.push((slot, true));
+            out.extend((last == 0).then_some((slot, false)));
+        }
+    }
+    out
 }
 
 fn modifies_state(op: u8) -> bool {
@@ -255,7 +249,13 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
             })
         };
         let candidates = variables(address, &run.preimages);
-        if !candidates.iter().any(listed) {
+        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
+        let given = |(slot, _): &(U256, bool)| {
+            let word = slot.to_be();
+            input.calldata.windows(32).any(|w| w == word)
+        };
+        let checkable = !candidates.is_empty() && !candidates.iter().any(given);
+        if checkable && !candidates.iter().any(listed) {
             let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
             out.push(format!("storage: {slots:x?} at {pc:#x}"));
         }
