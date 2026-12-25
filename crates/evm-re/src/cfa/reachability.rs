@@ -1,11 +1,12 @@
-use super::domain::{AbsState, AbsVal, CfaContextKey, CfaResult, build_context_key};
+use super::domain::{AbsState, AbsVal, CfaResult, Frontier};
 use super::step::step_insn;
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_STATES_TOTAL: usize = 24_000;
-const MAX_VISITS_PER_KEY: usize = 3;
+const PRECISE_VISITS_PER_KEY: usize = 3;
+const PRECISE_VISITS_PER_FUNCTION_KEY: usize = 2;
 
 impl CfaResult {
     /// Context-sensitive reachability starting from a single function `entry_pc`.
@@ -24,24 +25,17 @@ impl CfaResult {
             return (blocks, false);
         }
 
-        let mut visits: HashMap<CfaContextKey, usize> = HashMap::new();
-        let mut queue: VecDeque<(usize, AbsState)> = VecDeque::new();
-        queue.push_back((entry_pc, AbsState::new()));
+        let mut frontier = Frontier::new(PRECISE_VISITS_PER_FUNCTION_KEY, &cfg.valid_jumpdests);
+        frontier.push(entry_pc, AbsState::new());
         let mut steps = 0usize;
 
-        while let Some((block_pc, mut state)) = queue.pop_front() {
+        while let Some((block_pc, mut state)) = frontier.pop() {
             if steps >= max_states {
                 break;
             }
             let Some(blk) = cfg.blocks.get(&block_pc) else {
                 continue;
             };
-            let key = build_context_key(block_pc, &state, &cfg.valid_jumpdests);
-            let cnt = visits.entry(key).or_insert(0);
-            if *cnt >= 2 {
-                continue;
-            }
-            *cnt += 1;
             steps += 1;
             blocks.insert(block_pc);
 
@@ -70,12 +64,12 @@ impl CfaResult {
                         .and_then(AbsVal::as_usize)
                         .filter(|pc| cfg.valid_jumpdests.contains(pc))
                     {
-                        queue.push_back((target_pc, state));
+                        frontier.push(target_pc, state);
                     } else if blk.has_dynamic_jump {
                         has_unresolved_dyn = true;
                     } else {
                         for e in &blk.edges {
-                            queue.push_back((e.target_pc, state.clone()));
+                            frontier.push(e.target_pc, state.clone());
                         }
                     }
                 }
@@ -95,25 +89,26 @@ impl CfaResult {
                         .iter()
                         .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
                         .map(|e| e.target_pc);
-                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_u64);
-                    if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(0) {
+                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
+                    if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false)
+                    {
                         has_unresolved_dyn = true;
                     }
-                    if const_cond != Some(0)
+                    if const_cond != Some(false)
                         && let Some(tpc) = true_pc
                     {
-                        queue.push_back((tpc, state.clone()));
+                        frontier.push(tpc, state.clone());
                     }
-                    if (const_cond.is_none() || const_cond == Some(0))
+                    if const_cond != Some(true)
                         && let Some(fpc) = false_pc
                     {
-                        queue.push_back((fpc, state));
+                        frontier.push(fpc, state);
                     }
                 }
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
                     for e in &blk.edges {
-                        queue.push_back((e.target_pc, state.clone()));
+                        frontier.push(e.target_pc, state.clone());
                     }
                 }
             }
@@ -137,11 +132,10 @@ pub fn run_rc_cfa(
     // `Some(false)` means at least one unguarded path reached this block.
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
     let mut seen_log_topics: BTreeSet<(String, u8)> = BTreeSet::new();
-    let mut visits: HashMap<CfaContextKey, usize> = HashMap::new();
-    let mut queue: VecDeque<(usize, AbsState)> = VecDeque::new();
+    let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests);
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    queue.push_back((0usize, AbsState::new()));
+    frontier.push(0usize, AbsState::new());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -150,7 +144,7 @@ pub fn run_rc_cfa(
     let mut pending_extra: VecDeque<usize> = extra_roots.iter().copied().collect();
 
     loop {
-        while let Some((block_pc, mut state)) = queue.pop_front() {
+        while let Some((block_pc, mut state)) = frontier.pop() {
             if result.states_explored >= MAX_STATES_TOTAL {
                 result.hit_state_cap = true;
                 break;
@@ -159,12 +153,6 @@ pub fn run_rc_cfa(
                 continue;
             };
 
-            let key = build_context_key(block_pc, &state, &cfg.valid_jumpdests);
-            let cnt = visits.entry(key).or_insert(0);
-            if *cnt >= MAX_VISITS_PER_KEY {
-                continue;
-            }
-            *cnt += 1;
             result.states_explored += 1;
 
             if seeded_from_zero {
@@ -208,10 +196,10 @@ pub fn run_rc_cfa(
                                 .or_default()
                                 .insert(target_pc);
                         }
-                        queue.push_back((target_pc, state));
+                        frontier.push(target_pc, state);
                     } else {
                         for e in &blk.edges {
-                            queue.push_back((e.target_pc, state.clone()));
+                            frontier.push(e.target_pc, state.clone());
                         }
                     }
                 }
@@ -244,9 +232,9 @@ pub fn run_rc_cfa(
                     }
 
                     // Constant-fold condition if known!
-                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_u64);
-                    let take_true = const_cond != Some(0);
-                    let take_false = const_cond.is_none() || const_cond == Some(0);
+                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
+                    let take_true = const_cond != Some(false);
+                    let take_false = const_cond != Some(true);
 
                     let mut true_state = state.clone();
                     let mut false_state = state;
@@ -264,16 +252,16 @@ pub fn run_rc_cfa(
                     }
 
                     if take_true && let Some(tpc) = true_pc {
-                        queue.push_back((tpc, true_state));
+                        frontier.push(tpc, true_state);
                     }
                     if take_false && let Some(fpc) = false_pc {
-                        queue.push_back((fpc, false_state));
+                        frontier.push(fpc, false_state);
                     }
                 }
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
                     for e in &blk.edges {
-                        queue.push_back((e.target_pc, state.clone()));
+                        frontier.push(e.target_pc, state.clone());
                     }
                 }
             }
@@ -286,7 +274,7 @@ pub fn run_rc_cfa(
         let mut pushed_any = false;
         while let Some(root) = pending_extra.pop_front() {
             if !block_guard_status.contains_key(&root) && cfg.blocks.contains_key(&root) {
-                queue.push_back((root, AbsState::new()));
+                frontier.push(root, AbsState::new());
                 pushed_any = true;
                 break;
             }
