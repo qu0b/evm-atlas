@@ -57,7 +57,7 @@ fn found(code: &[u8]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Functions of `Types` and `Structs` whose type the code does not show, sorted.
+/// Functions of the Solidity contracts whose type the code does not show, sorted.
 fn not_shown(row: &Row) -> Vec<&'static str> {
     let compiler = row.compiler.as_str();
     let is_ir = compiler.ends_with("via-ir");
@@ -68,11 +68,24 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
         if is_ir {
             names.extend(["first", "position"]);
         }
+    } else if row.contract == "Encodings" {
+        // A text of one byte and an array with one element are the same. Enums in an array are checked
+        // where they are stored, and by then nothing shows that they were narrow before.
+        names.extend(["flagAndLetter", "phases"]);
+        if compiler < "solc 0.8" {
+            names.extend(["flags", "senders"]); // ABI coder v1.
+        }
+        if compiler != "solc 0.5.17 plain" {
+            names.push("phaseOf"); // Checked, but not cleaned as well.
+        }
+        if compiler > "solc 0.8.2" {
+            names.push("twoNumbers"); // The optimizer may have dropped a cleanup.
+        }
     } else {
         names.push("never"); // It always reverts.
         if compiler < "solc 0.8" {
-            // ABI coder v1 copies the elements of an array as they are.
-            names.extend(["members", "numbers"]);
+            // ABI coder v1 copies the elements of an array as they are, so these look like `bool[3]`.
+            names.extend(["members", "numbers", "triple"]);
             // A text of one byte and a `bytes1[]` with one element are the same.
             names.push("letter");
         }
@@ -226,6 +239,66 @@ fn paths_must_agree() {
     }
     // Results of different lengths come from inline assembly.
     assert_eq!(paths(&encode(flag), "5f 5f f3"), None);
+}
+
+/// `words` returned one after the other. Each is the code that computes it.
+fn encode_words(words: &[&str]) -> String {
+    let stores: String = (words.iter().enumerate())
+        .map(|(i, word)| format!("{word} 81 60{:02x} 01 52 ", 32 * i))
+        .collect();
+    format!("6040 51 {stores} 60{:02x} 90 f3", 32 * words.len())
+}
+
+/// The offset of a text of known size is a constant like any other, but what lies there must be a length
+/// and that many bytes.
+#[test]
+fn an_offset_among_the_results_leads_to_a_text() {
+    let ten_bytes = format!("7f{}{}", "61".repeat(10), "00".repeat(22));
+    let eleven_bytes = format!("7f{}{}", "61".repeat(11), "00".repeat(21));
+    let (flag, word) = ("5f54 15 15", "5f54");
+    for (words, expected) in [
+        (&[flag, "6040", "600a", &ten_bytes][..], Some("bool,string")),
+        (&["6040", flag, "600a", &ten_bytes], Some("string,bool")),
+        (
+            &["6040", "6080", "600a", &ten_bytes, "600a", &ten_bytes],
+            Some("string,string"),
+        ),
+        // The text is longer than its length says.
+        (&[flag, "6040", "600a", &eleven_bytes], None),
+        // Two bytes or an array of two words, and one byte or an array of one word.
+        (&[flag, "6040", "6002", word, word], None),
+        (&[flag, "6040", "6001", word], None),
+        // Nothing at the offset: no length, a length that does not fit, or an offset that is none.
+        (&["6040", word], Some("?,uint256")),
+        (&[flag, "6040", word, word], Some("bool,?,uint256,uint256")),
+        (&[flag, "6040", "6021", word], Some("bool,?,?,uint256")),
+        (&[flag, "6020", "600a", word], Some("bool,?,?,uint256")),
+        (&[flag, "6041", "600a", word], Some("bool,?,?,uint256")),
+    ] {
+        let found = returned(&encode_words(words));
+        assert_eq!(found.as_deref(), expected, "{words:?}");
+    }
+}
+
+/// An element that the encoder loads from memory may not have been cleaned, and a value that it compares
+/// with a small number may be an enum. Before the encoder starts, neither says anything.
+#[test]
+fn what_the_encoder_does_to_a_value_counts() {
+    for (body, expected) in [
+        ("5f54 5f 52 6040 51 5f 51 81 52 6020 90 f3", "?"),
+        ("5f54 5f 52 6040 51 5f 51 15 15 81 52 6020 90 f3", "bool"),
+        ("5f54 5f 52 5f 51 6040 51 90 81 52 6020 90 f3", "uint256"),
+        (
+            "5f54 6040 51 90 80 6003 11 @g 57 5f5ffd g: 81 52 6020 90 f3",
+            "?",
+        ),
+        (
+            "5f54 80 6003 11 @g 57 5f5ffd g: 6040 51 90 81 52 6020 90 f3",
+            "uint256",
+        ),
+    ] {
+        assert_eq!(returned(body).as_deref(), Some(expected), "{body}");
+    }
 }
 
 /// The result of a forwarded call is not known.

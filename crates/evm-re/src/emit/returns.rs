@@ -48,6 +48,10 @@ enum Cleanup {
     /// Not a cleanup: the distance between two places in memory, such as the offset of an encoded
     /// element. Never a result by itself.
     Distance,
+    /// Not a cleanup: a constant that was loaded from memory, as [`Evidence::copied`].
+    Copied,
+    /// Not a cleanup: the offset of a `bytes` or `string` among other results.
+    Text,
 }
 
 /// What is known about a word whose value is not.
@@ -57,6 +61,12 @@ struct Evidence {
     /// The cleanup came before the code that encodes the result, so it may belong to a conversion such
     /// as `uint256(uint8(x))`.
     early: bool,
+    /// The code that encodes the result loaded the value from memory. ABI coder v1 does that with the
+    /// elements of arrays and does not clean them.
+    copied: bool,
+    /// The code that encodes the result compared the value with a small constant, as it does with an
+    /// enum: a value past the last member is an error.
+    checked: bool,
     /// Two paths disagree.
     mixed: bool,
     /// Some path gives a value that may use all bits and was not cleaned.
@@ -71,6 +81,8 @@ impl Evidence {
     const NONE: Self = Self {
         cleanup: None,
         early: false,
+        copied: false,
+        checked: false,
         mixed: false,
         full: false,
         narrow: false,
@@ -97,6 +109,8 @@ impl Evidence {
         Self {
             cleanup: self.cleanup.or(other.cleanup),
             early: self.early || other.early,
+            copied: self.copied || other.copied,
+            checked: self.checked || other.checked,
             mixed: self.mixed || other.mixed || clash,
             full: self.full || other.full,
             narrow: self.narrow || other.narrow,
@@ -104,9 +118,12 @@ impl Evidence {
         }
     }
 
-    /// `None` if the evidence does not decide the type. `encoder_cleans` as in [`Compiler`].
-    fn type_name(self, encoder_cleans: bool) -> Option<String> {
-        if self.mixed {
+    /// `None` if the evidence does not decide the type.
+    fn type_name(self, compiler: Compiler) -> Option<String> {
+        let encoder_cleans = compiler.encoder_cleans;
+        let is_cleaned = self.cleanup.is_some() && !self.early;
+        let is_uncleaned_element = self.copied && !compiler.cleans_elements;
+        if self.mixed || (!is_cleaned && (self.checked || is_uncleaned_element)) {
             return None;
         }
         let full = || Some("uint256".to_string());
@@ -125,7 +142,8 @@ impl Evidence {
             Cleanup::Uint(bits) => (excess(0x1c, bits), format!("uint{bits}")),
             Cleanup::Int(bits) => (excess(0x1c, bits - 1), format!("int{bits}")),
             Cleanup::Bytes(len) => (excess(0x1b, 8 * len), format!("bytes{len}")),
-            Cleanup::Distance => return None,
+            Cleanup::Text => (Some(self.literals), "string".to_string()),
+            Cleanup::Distance | Cleanup::Copied => return None,
         };
         (!self.full && fits == Some(Word::ZERO)).then_some(name)
     }
@@ -175,6 +193,20 @@ impl Value {
             Self::Const(word, _) => Self::Const(word, None),
             Self::Unknown(evidence) => Self::Unknown(Evidence {
                 early: evidence.cleanup.is_some(),
+                copied: false,
+                checked: false,
+                ..evidence
+            }),
+            other => other,
+        }
+    }
+
+    /// This value where it was just loaded from memory.
+    fn copied(self) -> Self {
+        match self.cleaned_earlier() {
+            Self::Const(word, _) => Self::Const(word, Some(Cleanup::Copied)),
+            Self::Unknown(evidence) => Self::Unknown(Evidence {
+                copied: true,
                 ..evidence
             }),
             other => other,
@@ -190,11 +222,12 @@ impl Value {
 
     fn evidence(self) -> Evidence {
         match self {
-            Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
-            Self::Const(literals, None) => Evidence {
+            Self::Const(literals, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
                 literals,
+                copied: cleanup.is_some(),
                 ..Evidence::NONE
             },
+            Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
             Self::Unknown(evidence) => evidence,
             _ => Evidence::FULL,
         }
@@ -620,11 +653,12 @@ impl Machine {
             return self.returned_dynamic(region, start, len);
         }
         match len {
-            Some(len) if len / 32 <= MAX_RETURNED_WORDS => Returned::Words(
-                (0..len / 32)
-                    .map(|i| cell(i).map_or(Evidence::FULL, |value| value.evidence()))
-                    .collect(),
-            ),
+            Some(len) if len / 32 <= MAX_RETURNED_WORDS => {
+                let words: Vec<_> = (0..len / 32)
+                    .map(|i| cell(i).copied().unwrap_or(Value::FULL))
+                    .collect();
+                returned_words(&words).map_or(Returned::Unclear, Returned::Words)
+            }
             _ => Returned::Unclear,
         }
     }
@@ -682,6 +716,45 @@ impl Machine {
     }
 }
 
+/// The results in `words`, which may have texts of a known size among them. Those are encoded as the
+/// offset of their length and bytes, which follow behind all results. `None` if a word could be the
+/// offset of something else, such as an array.
+fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
+    let number = |i: usize| words.get(i)?.word().and_then(small);
+    // The first offset is the size of all results.
+    let results = (0..words.len()).find_map(|i| {
+        let results = number(i).filter(|n| n % 32 == 0)? / 32;
+        let len = number(results).filter(|_| results > i)?;
+        (results + 1 + len.div_ceil(32) <= words.len()).then_some(results)
+    });
+    let mut types: Vec<_> = words.iter().map(|word| word.evidence()).collect();
+    let Some(results) = results else {
+        return Some(types);
+    };
+    types.truncate(results);
+    let mut next = results;
+    for (i, result) in types.iter_mut().enumerate() {
+        if number(i) != Some(32 * next) || next == words.len() {
+            continue;
+        }
+        let len = number(next)?;
+        let end = next + 1 + len.div_ceil(32);
+        // An array with this many elements would take the same space.
+        if len < 2 || end > words.len() {
+            return None;
+        }
+        // Bytes behind the end of a text are zero.
+        let unused = (8 * (len.next_multiple_of(32) - len)) as u128;
+        let last = words[end - 1].word().unwrap_or(Word::ZERO);
+        if Word::apply(0x1b, Word::new(256 - unused), last).is_some_and(|w| w != Word::ZERO) {
+            return None;
+        }
+        *result = Evidence::cleaned(Cleanup::Text);
+        next = end;
+    }
+    (next == words.len()).then_some(types)
+}
+
 /// What the compiler that built the code is known to do.
 #[derive(Debug, Clone, Copy)]
 struct Compiler {
@@ -724,7 +797,7 @@ impl Compiler {
 /// The return types that all observations of one function agree on. `?` stands for a word whose type
 /// the code does not show.
 fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>> {
-    let name = |evidence: Evidence| evidence.type_name(compiler.encoder_cleans);
+    let name = |evidence: Evidence| evidence.type_name(compiler);
     let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
     let mut words: Option<Vec<Evidence>> = None;
     let (mut texts, mut arrays) = (false, Vec::new());
@@ -920,10 +993,11 @@ impl Program<'_> {
             // An enum is not cleaned but checked: a value past its last member is an error.
             (0x10 | 0x11, &[value @ Value::Unknown(evidence), Value::Const(members, _)])
             | (0x10 | 0x11, &[Value::Const(members, _), value @ Value::Unknown(evidence)])
-                if evidence.cleanup == Some(Cleanup::Uint(8)) && members <= Word::new(256) =>
+                if members <= Word::new(256) =>
             {
                 let checked = Value::Unknown(Evidence {
-                    early: false,
+                    early: evidence.early && evidence.cleanup != Some(Cleanup::Uint(8)),
+                    checked: true,
                     ..evidence
                 });
                 for copy in machine.stack.iter_mut().filter(|copy| **copy == value) {
@@ -951,7 +1025,7 @@ impl Program<'_> {
             (0x36, _) => Value::CalldataSize,
             (0x58, _) => Value::number(insn.pc),
             (0x51, &[from]) if from.word() == Some(Word::new(0x40)) => machine.free_memory(insn.pc),
-            (0x51, &[from]) => machine.memory.load(from).cleaned_earlier(),
+            (0x51, &[from]) => machine.memory.load(from).copied(),
             (0x52, &[to, Value::End(at)]) if to.word() == Some(Word::new(0x40)) => {
                 machine.allocate(at);
                 return Step::Next;
