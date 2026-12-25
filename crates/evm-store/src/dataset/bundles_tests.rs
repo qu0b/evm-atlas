@@ -3,6 +3,7 @@ use crate::dataset::{PromoteOptions, PromotionSummary, promote_staging_saving_ev
 use crate::segment::{Row, collect_segment_files, read_segment};
 use crate::verify::keccak256_hex;
 use serde_json::{Value, json};
+use std::fs;
 
 /// A dispatcher with one function, and a constant that the source fixes.
 fn dispatcher(value: u8) -> Vec<u8> {

@@ -315,3 +315,92 @@ fn only_segment_files_are_collected() {
     );
     assert!(collect_segment_files(&[dir.0.join("missing")]).is_err());
 }
+
+/// Entries that no contributor may use to stop a promotion or to read other files.
+#[cfg(unix)]
+#[test]
+fn staged_links_and_special_files_are_listed_but_never_opened() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let root = TempDir::new("staged_links");
+    let root = &root.0;
+    let staged = root.join("staged");
+    fs::create_dir_all(staged.join("alice/2026")).unwrap();
+    fs::write(root.join("outside.ndjson"), "").unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    fs::write(root.join("elsewhere/hidden.ndjson"), "").unwrap();
+    for good in ["a.ndjson", "alice/2026/b.jsonl.zst"] {
+        fs::write(staged.join(good), "").unwrap();
+    }
+    for ignored in ["README.md", "alice/.hidden.ndjson"] {
+        fs::write(staged.join(ignored), "").unwrap();
+    }
+    // Two links to their own directory have 2^40 paths before the system gives up.
+    symlink(".", staged.join("loop1")).unwrap();
+    symlink(".", staged.join("loop2")).unwrap();
+    symlink("../elsewhere", staged.join("dir")).unwrap();
+    symlink("../outside.ndjson", staged.join("alice/file.ndjson")).unwrap();
+    symlink("/dev/zero", staged.join("zero.ndjson")).unwrap();
+    symlink("nowhere", staged.join("dangling")).unwrap();
+    let _socket = UnixListener::bind(staged.join("socket.ndjson")).unwrap();
+
+    let files = collect_staged_files(&staged, is_segment_name).unwrap();
+    let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(f).is_ok());
+    let names = |files: Vec<&PathBuf>| -> Vec<String> {
+        let name = |f: &PathBuf| f.strip_prefix(&staged).unwrap().display().to_string();
+        files.into_iter().map(name).collect()
+    };
+    assert_eq!(names(good), ["a.ndjson", "alice/2026/b.jsonl.zst"]);
+    assert_eq!(
+        names(bad),
+        [
+            "alice/file.ndjson",
+            "dangling",
+            "dir",
+            "loop1",
+            "loop2",
+            "socket.ndjson",
+            "zero.ndjson"
+        ]
+    );
+
+    // A path may be longer than the system accepts, if it was made step by step. A directory
+    // without permissions fails in the same way, but not for root.
+    let deep = root.join("deep");
+    fs::create_dir(&deep).unwrap();
+    fs::write(deep.join("good.ndjson"), "").unwrap();
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"for i in $(seq 25); do mkdir "$1" && cd -P "$1" || exit 1; done"#,
+            "sh",
+        ])
+        .arg("d".repeat(200))
+        .current_dir(&deep)
+        .status();
+    assert!(made.unwrap().success());
+    let files = collect_staged_files(&deep, is_segment_name).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(open_staged(&files[0]).is_err());
+    assert_eq!(files[1], deep.join("good.ndjson"));
+    assert!(collect_segment_files(std::slice::from_ref(&deep)).is_err());
+
+    // The directory of a kind can be a link as well.
+    let link = root.join("indexed");
+    symlink("elsewhere", &link).unwrap();
+    assert_eq!(
+        collect_staged_files(&link, is_segment_name).unwrap(),
+        std::slice::from_ref(&link)
+    );
+    assert!(open_staged(&link).is_err());
+    assert!(
+        collect_staged_files(&root.join("missing"), is_segment_name)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Whoever runs a rollup chose its inputs, and may link them.
+    let linked = collect_segment_files(std::slice::from_ref(&link)).unwrap();
+    assert_eq!(linked, [link.join("hidden.ndjson")]);
+}

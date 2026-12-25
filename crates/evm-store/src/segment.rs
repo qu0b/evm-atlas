@@ -331,9 +331,9 @@ pub(crate) fn promote_segment(
     kind: SegmentKind,
     dest_dir: &Path,
 ) -> Result<Result<SegmentManifestEntry>> {
-    let mut source = match File::open(staged) {
+    let mut source = match open_staged(staged) {
         Ok(file) => file,
-        Err(err) => return Ok(Err(err.into())),
+        Err(err) => return Ok(Err(err)),
     };
     let (temp, mut file) = TempFile::create(dest_dir)?;
     if is_compressed(staged) {
@@ -370,7 +370,7 @@ pub(crate) fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> 
         if input.is_file() {
             files.push(input.clone());
         } else if input.is_dir() {
-            collect_files(input, &mut files)?;
+            collect_files(input, false, &is_segment_name, &mut files)?;
         } else {
             bail!("segment path does not exist: {}", input.display());
         }
@@ -380,23 +380,64 @@ pub(crate) fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> 
     Ok(files)
 }
 
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries =
-        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?;
+/// Files that a contributor staged at `path` or below, sorted. Links are listed instead of followed,
+/// because they can form cycles and lead out of the staging directory. Directories that cannot be
+/// read are listed as well. [`open_staged`] refuses both, so each of them is one rejection.
+pub(crate) fn collect_staged_files(
+    path: &Path,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => collect_files(path, true, &wanted, &mut files)?,
+        Ok(_) => files.push(path.to_path_buf()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Open a staged file, unless reading it could block, never end, or show a file from elsewhere.
+/// Does not protect against an owner who replaces the file between the check and the opening.
+pub(crate) fn open_staged(path: &Path) -> Result<File> {
+    // Checked before opening: opening a FIFO would block.
+    let file_type = fs::symlink_metadata(path)?.file_type();
+    ensure!(!file_type.is_symlink(), "symbolic links cannot be staged");
+    ensure!(!file_type.is_dir(), "the directory cannot be read");
+    ensure!(file_type.is_file(), "not a regular file");
+    Ok(File::open(path)?)
+}
+
+fn collect_files(
+    dir: &Path,
+    staged: bool,
+    wanted: &impl Fn(&Path) -> bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let context = || format!("failed to read directory {}", dir.display());
+    let entries = match fs::read_dir(dir) {
+        Err(_) if staged => {
+            out.push(dir.to_path_buf());
+            return Ok(());
+        }
+        entries => entries.with_context(context)?,
+    };
     for entry in entries {
-        let path = entry
-            .with_context(|| format!("failed to read directory {}", dir.display()))?
-            .path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else if is_segment_name(&path) {
+        let entry = entry.with_context(context)?;
+        let path = entry.path();
+        let file_type = entry.file_type().with_context(context)?;
+        let refused = staged && file_type.is_symlink();
+        if file_type.is_dir() || (!refused && path.is_dir()) {
+            collect_files(&path, staged, wanted, out)?;
+        } else if refused || wanted(&path) {
             out.push(path);
         }
     }
     Ok(())
 }
 
-fn is_segment_name(path: &Path) -> bool {
+pub(crate) fn is_segment_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {

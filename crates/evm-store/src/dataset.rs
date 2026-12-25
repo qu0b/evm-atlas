@@ -10,8 +10,8 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::segment::{
-    NO_ADDRESS, Row, TempFile, collect_segment_files, parent_dir, promote_segment, read_segment,
-    write_segment,
+    NO_ADDRESS, Row, TempFile, collect_segment_files, collect_staged_files, is_segment_name,
+    parent_dir, promote_segment, read_segment, write_segment,
 };
 use crate::verify::{Compilers, VerificationTier, shorten};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
@@ -231,26 +231,14 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
     read_segment(path, kind, |_| {})
 }
 
-fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_bundle_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "json") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 /// Run the full deterministic promoter pipeline:
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
+///
+/// Contributors control everything below `staging/`. A link or a special file there is rejected
+/// without opening it.
 ///
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
 /// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
@@ -291,10 +279,7 @@ fn promote_staging_saving_every(
         ("submissions", SegmentKind::Submissions, &submissions_dest),
     ] {
         let staged = opts.staging_dir.join(sub_dir);
-        if !staged.exists() {
-            continue;
-        }
-        for file in collect_segment_files(&[staged])? {
+        for file in collect_staged_files(&staged, is_segment_name)? {
             let promoted = if kind == SegmentKind::Submissions {
                 Err(anyhow::anyhow!(
                     "submission records cannot be staged; stage the SubmissionBundle under bundles/"
@@ -315,10 +300,12 @@ fn promote_staging_saving_every(
 
     // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
     let mut bundle_files = Vec::new();
-    collect_bundle_files(&opts.staging_dir.join("bundles"), &mut bundle_files)?;
-    collect_bundle_files(&opts.staging_dir.join("candidates"), &mut bundle_files)?;
-    bundle_files.sort();
-    bundle_files.dedup();
+    for sub_dir in ["bundles", "candidates"] {
+        bundle_files.extend(collect_staged_files(
+            &opts.staging_dir.join(sub_dir),
+            |path| path.extension().is_some_and(|ext| ext == "json"),
+        )?);
+    }
 
     let bundles = BundleQueue {
         files: &bundle_files,

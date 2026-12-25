@@ -7,13 +7,13 @@ use super::{
     MAX_BUNDLE_BYTES, RejectedBundle, is_proven, load_existing_submissions, rejected, save_records,
 };
 use crate::progress::VerifiedSubmissionRecord;
+use crate::segment::open_staged;
 use crate::verify::{
     Compilers, SubmissionBundle, VerificationTier, sha256_hex, verify_submission_with_compiler,
 };
 use crate::{AtlasStore, normalize_hex_lower};
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 pub(super) fn read_bundle(path: &Path) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    fs::File::open(path)?
+    open_staged(path)?
         .take(MAX_BUNDLE_BYTES + 1)
         .read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_BUNDLE_BYTES {
@@ -228,7 +228,7 @@ impl Worker<'_> {
         };
         checked.record = match read_bundle(path) {
             Ok(raw) => self.verify(&raw, &mut checked),
-            Err(err) => Err(format!("read error: {err}")),
+            Err(err) => Err(format!("read error: {err:#}")),
         };
         checked
     }

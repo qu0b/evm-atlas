@@ -672,3 +672,88 @@ print(json.dumps({{
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Each of these entries kept the promoter busy forever.
+#[cfg(unix)]
+#[test]
+fn staged_links_and_pipes_do_not_stop_a_promotion() {
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let root = temp_dir("staged_links");
+    let staging = root.join("staging");
+    fs::create_dir_all(staging.join("indexed")).unwrap();
+    fs::create_dir_all(staging.join("bundles")).unwrap();
+    let row = IndexedContractRef {
+        chain_id: 1,
+        address: format!("0x{}", "11".repeat(20)),
+        codehash: format!("0x{}", "22".repeat(32)),
+        block_number: Some(1),
+        bytecode_ref: BytecodeRef::Rpc {
+            block_number: Some(1),
+            tx_hash: None,
+        },
+    };
+    fs::write(
+        staging.join("indexed/good.ndjson"),
+        serde_json::to_string(&row).unwrap(),
+    )
+    .unwrap();
+    symlink("/dev/zero", staging.join("indexed/zero.ndjson")).unwrap();
+    symlink(".", staging.join("bundles/loop1")).unwrap();
+    symlink(".", staging.join("bundles/loop2")).unwrap();
+    fs::write(root.join("secret"), "\"do-not-quote-this\"").unwrap();
+    symlink("../../secret", staging.join("bundles/secret.json")).unwrap();
+    for pipe in ["indexed/pipe.ndjson", "bundles/pipe.json"] {
+        let made = Command::new("mkfifo").arg(staging.join(pipe)).status();
+        assert!(made.unwrap().success());
+    }
+
+    let mut child = Command::new(cli_bin())
+        .args(["dataset", "promote", "--json", "--staging"])
+        .arg(&staging)
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the promotion does not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.segments_promoted, 1);
+    assert_eq!(summary.progress.totals.unique_codehashes, 1);
+    let mut rejected: Vec<(&str, &str)> = summary
+        .rejected_details
+        .iter()
+        .map(|r| (r.path.rsplit('/').next().unwrap(), r.reason.as_str()))
+        .collect();
+    rejected.sort_unstable();
+    let link = "symbolic links cannot be staged";
+    assert_eq!(
+        rejected,
+        [
+            ("loop1", format!("read error: {link}").as_str()),
+            ("loop2", format!("read error: {link}").as_str()),
+            ("pipe.json", "read error: not a regular file"),
+            ("pipe.ndjson", "invalid staged segment: not a regular file"),
+            ("secret.json", format!("read error: {link}").as_str()),
+            (
+                "zero.ndjson",
+                format!("invalid staged segment: {link}").as_str()
+            ),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

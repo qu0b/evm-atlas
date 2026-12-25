@@ -6,4 +6,5 @@
 - Retry of: no
 - Killed by: -
 - Worth retrying: no. When adding a row check, add it to `parse_row` only. A check in `verify-segment` that the rollup does not share is useless, and one that only the rollup has lets a single upload break every later rollup. Check the copy, not the staged file, because its owner can replace it between the two.
+- Staged names are untrusted too: a link to `/dev/zero`, a FIFO, or two links to their own directory kept `promote` busy forever, a link to a file elsewhere got its text quoted in the rejection, and one directory without permissions stopped the whole run. Look at the type with `symlink_metadata` before opening, and make each such entry one rejection. This does not help against an owner who swaps the file between the look and the opening.
 - Evidence: branch `work/store-cli-segment-streaming`; tests in `crates/evm-store/src/segment_tests.rs` and `progress.rs`.
