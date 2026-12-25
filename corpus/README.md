@@ -36,7 +36,7 @@ uv run evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOU
 uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
 ```
 
-Contracts come from uniformly random Sourcify match-id cursors, at most 20 per page, until each
+Contracts come from uniformly random Sourcify match-id cursors, at most 60 per page of 200, until each
 stratum's quota is full. Rerunning resumes. Raising a `--quota` adds fresh contracts, which is how
 the holdout is rotated. Totals therefore weight strata by quota, not by mainnet frequency; compare
 strata, or the same catalog across engine versions.

@@ -475,19 +475,27 @@ def test_sampler_keeps_accepted_contracts_when_interrupted(tmp_path, monkeypatch
     assert sampling.stratum_counts(db) == {"solidity 0.8": 1}
 
 
-def test_sampler_skips_pages_sourcify_refuses(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "attempts"), [(429, sampling._SOURCIFY_ATTEMPTS), (503, 6), (400, 0)]
+)
+def test_sampler_skips_pages_sourcify_refuses(tmp_path, monkeypatch, status, attempts):
     monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
     real_list = sampling.list_verified_contracts
 
     def refuse_pages(http, chain_id, **kwargs):
         if kwargs.get("sort") == "desc":
             return real_list(http, chain_id, **kwargs)
-        raise httpx.ConnectError("429")
+        request = httpx.Request("GET", "http://sourcify.invalid")
+        raise httpx.HTTPStatusError(
+            str(status), request=request, response=httpx.Response(status, request=request)
+        )
 
     monkeypatch.setattr(sampling, "list_verified_contracts", refuse_pages)
     result = sample(tmp_path / "dev.db", FakeChain({"0x" + "04" * 20: {}}), [], {"x": 1}, "dev")
     assert result["complete"] is False
-    assert result["stats"] == {"pages": 2, "pages_failed": 2, "without_skeleton": 0}
+    assert result["stats"]["pages_failed"] == 2
+    # Two pages plus the prefetched third.
+    assert result["stats"].get("sourcify_retries", 0) == 3 * attempts
 
 
 def test_check_split_cli_exit_code(tmp_path, capsys):

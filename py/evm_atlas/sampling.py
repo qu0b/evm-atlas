@@ -18,6 +18,7 @@ import httpx
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .rpc import ArchiveRpcClient
 from .sourcify import (
+    RETRYABLE_STATUS_CODES,
     extract_sourcify_record,
     fetch_sourcify_contract,
     find_rust_cli,
@@ -50,7 +51,8 @@ _INGEST_BATCH = 25
 _PROGRESS_PAGES = 10
 _SOURCIFY_WORKERS = 3
 _SOURCIFY_INTERVAL_SECONDS = 0.25
-_SOURCIFY_RETRIES: dict[str, Any] = {"max_retries": 5, "backoff_base": 2.0}
+_SOURCIFY_ATTEMPTS = 6
+_SOURCIFY_COOLDOWN_SECONDS = 5.0
 _SOLC_VERSION_KEY = b"\x64solc\x43"
 _BZZR0_KEY = b"\x65bzzr0\x58\x20"
 _SOLC_PREAMBLES = (bytes.fromhex("6080604052"), bytes.fromhex("6060604052"))
@@ -110,7 +112,7 @@ def sample_catalog(
     http: httpx.Client,
     seed: int | None = None,
     max_pages: int = 500,
-    per_page: int = 20,
+    per_page: int = 60,
     chain_id: int = 1,
     sleep_fn: Callable[[float], None] = time.sleep,
     progress: Callable[[str], None] = lambda _: None,
@@ -184,33 +186,38 @@ def sample_catalog(
 
     sourcify_turn = threading.Lock()
 
-    def wait_for_sourcify() -> None:
-        with sourcify_turn:
-            sleep_fn(_SOURCIFY_INTERVAL_SECONDS)
+    def ask_sourcify(request: Callable[[], Any]) -> Any:
+        """Run one paced request; None once it keeps failing.
+
+        A rate limit holds the shared turn while cooling down. Threads backing off on their
+        own would keep each other limited.
+        """
+        for attempt in range(_SOURCIFY_ATTEMPTS):
+            with sourcify_turn:
+                sleep_fn(_SOURCIFY_INTERVAL_SECONDS)
+            try:
+                return request()
+            except httpx.HTTPError as exc:
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code not in RETRYABLE_STATUS_CODES
+                ):
+                    return None
+                stats["sourcify_retries"] += 1
+                with sourcify_turn:
+                    sleep_fn(_SOURCIFY_COOLDOWN_SECONDS * (attempt + 1))
+        return None
 
     def list_page() -> list[dict[str, Any]] | None:
         cursor = rng.randrange(max_match_id)
-        wait_for_sourcify()
-        try:
-            return list_verified_contracts(
-                http,
-                chain_id,
-                after_match_id=cursor,
-                limit=_LIST_LIMIT,
-                sleep_fn=sleep_fn,
-                **_SOURCIFY_RETRIES,
+        return ask_sourcify(
+            lambda: list_verified_contracts(
+                http, chain_id, after_match_id=cursor, limit=_LIST_LIMIT, max_retries=0
             )
-        except httpx.HTTPError:
-            return None
+        )
 
     def fetch(address: str) -> dict[str, Any] | None:
-        wait_for_sourcify()
-        try:
-            return fetch_sourcify_contract(
-                address, http, chain_id, sleep_fn=sleep_fn, **_SOURCIFY_RETRIES
-            )
-        except httpx.HTTPError:
-            return None
+        return ask_sourcify(lambda: fetch_sourcify_contract(address, http, chain_id, max_retries=0))
 
     try:
         with ThreadPoolExecutor(1) as lister, ThreadPoolExecutor(_SOURCIFY_WORKERS) as fetchers:
