@@ -14,6 +14,11 @@ contract Shared is Base {
     fallback() external payable { add(); }
 }
 contract Refuses is Base { fallback() external payable { revert(); } }
+contract RefusesLate is Base { fallback() external payable { n += 7; revert(); } }
+contract RefusesBoth is Base {
+    receive() external payable { n += msg.value; revert(); }
+    fallback() external { n += 7; revert(); }
+}
 contract OnlyShortData is Base { fallback() external payable { require(msg.data.length < 4); n += 7; } }
 contract ReceiveAndShortData is Base {
     receive() external payable { n += msg.value; }

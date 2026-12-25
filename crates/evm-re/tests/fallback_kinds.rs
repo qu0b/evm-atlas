@@ -54,13 +54,13 @@ fn declares_what_accepts_unmatched_calls() {
             "OnlyShortData" => &[PAYABLE],
             "ReceiveAndShortData" => &[RECEIVE, PAYABLE],
             // Nothing, or something that always reverts.
-            "Neither" | "OldNone" | "Refuses" => &[],
+            "Neither" | "OldNone" | "Refuses" | "RefusesLate" | "RefusesBoth" => &[],
             _ => panic!("no expectation for {contract}"),
         };
         assert_eq!(declared(&code), expected, "{contract}, {compiler}");
         count += 1;
     }
-    assert_eq!(count, 165);
+    assert_eq!(count, 185);
 }
 
 #[test]
