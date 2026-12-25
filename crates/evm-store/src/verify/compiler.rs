@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,9 @@ pub struct CompiledRuntime {
     /// Immutables, unlinked libraries, and a library's own address. References to the same value
     /// have the same label.
     pub open_ranges: Vec<ImmutableRange>,
+    /// Digests of the source in the metadata of embedded contracts (a factory carries the code of
+    /// its children). They change with comments and file paths, so they need not match.
+    pub embedded_digests: Vec<Range<usize>>,
     /// Version the compiler reports for itself, e.g. `0.8.28+commit.7893614a`.
     pub compiler_version: String,
     /// The compiler puts no digest of the source into the code, so nothing at its end may differ.

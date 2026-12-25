@@ -4,6 +4,8 @@
 //! - [`VerificationTier::BytecodeExact`] (`T0`): bit-for-bit `keccak256` match including metadata.
 //! - [`VerificationTier::BytecodeExecMatch`] (`T1`): bit-for-bit executable bytecode match after
 //!   stripping trailing Solidity/Vyper CBOR auxdata and masking bounded immutable/library ranges.
+//!   The digests of the source stay free. Inline assembly could read them or jump into them, so
+//!   only T0 says something about these 32 bytes.
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
 //!   recovered `evm-re` ABI selectors/proxy structure.
@@ -294,8 +296,9 @@ fn executable_slice(bytecode: &[u8]) -> &[u8] {
 /// The part of the code that has to match: all of it, or what precedes the digest of the source.
 fn comparable_slice<'a>(bytecode: &'a [u8], recompiled: Option<&CompiledRuntime>) -> &'a [u8] {
     match recompiled {
+        None => executable_slice(bytecode),
         Some(compiled) if compiled.without_digest => bytecode,
-        _ => executable_slice(bytecode),
+        Some(_) => &bytecode[..solc::metadata_offset(bytecode).unwrap_or(bytecode.len())],
     }
 }
 
@@ -358,46 +361,6 @@ fn read_open_values(
     Ok(values)
 }
 
-/// Mask source digests in metadata of *embedded* contracts (a factory carries its children's
-/// creation code). Like the trailing metadata, they change with comments and file paths. Only the
-/// digest bytes are masked, and only where both sides have metadata at the same position; compiler
-/// version and everything else in it still has to match.
-fn mask_embedded_digests(target_exec: &[u8], compiled_exec: &[u8], mask: &mut [bool]) {
-    let ours: BTreeMap<usize, _> = evm_re::metadata::find_all_metadata(compiled_exec)
-        .into_iter()
-        .map(|m| (m.offset, m))
-        .collect();
-    for theirs in evm_re::metadata::find_all_metadata(target_exec) {
-        let Some(own) = ours.get(&theirs.offset) else {
-            continue;
-        };
-        if own.tail_len != theirs.tail_len {
-            continue;
-        }
-        let region = theirs.offset..theirs.offset + theirs.tail_len;
-        for (a, b) in [
-            (&theirs.ipfs_hex, &own.ipfs_hex),
-            (&theirs.swarm_hex, &own.swarm_hex),
-        ] {
-            let at = digest_position(&target_exec[region.clone()], a);
-            if let Some((start, len)) = at
-                && at == digest_position(&compiled_exec[region.clone()], b)
-            {
-                mask[region.start + start..region.start + start + len].fill(true);
-            }
-        }
-    }
-}
-
-fn digest_position(region: &[u8], digest_hex: &Option<String>) -> Option<(usize, usize)> {
-    let digest = hex::decode(digest_hex.as_deref()?.strip_prefix("0x")?).ok()?;
-    if digest.is_empty() {
-        return None;
-    }
-    let start = region.windows(digest.len()).position(|w| w == digest)?;
-    Some((start, digest.len()))
-}
-
 /// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
 /// `immutable_ranges`, which are both the submitter's: ranges are limited in size.
 pub fn verify_compiled_bytecode(
@@ -420,10 +383,9 @@ pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> V
 
 /// Whether every byte the compiler fixes is the same in the target.
 fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
-    target_runtime.len() == compiled.runtime.len()
-        && verify_recompiled(target_runtime, compiled)
-            .tier
-            .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+    verify_recompiled(target_runtime, compiled)
+        .tier
+        .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
 }
 
 fn compare_runtime(
@@ -495,8 +457,14 @@ fn compare_runtime(
     };
     let mut first_mismatch = mismatch(&mask);
     let mut digest_bytes = 0;
-    if has_digest && first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
-        mask_embedded_digests(target_exec, compiled_exec, &mut mask);
+    if let Some(compiled) = recompiled
+        && first_mismatch.is_some()
+    {
+        for slot in compiled.embedded_digests.iter().cloned().flatten() {
+            if let Some(slot) = mask.get_mut(slot) {
+                *slot = true;
+            }
+        }
         digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
         first_mismatch = mismatch(&mask);
     }
@@ -661,10 +629,13 @@ pub fn verify_submission_with_compiler(
     };
     let compiled = if is_vyper(submission) {
         compile_submission_with_vyper(submission, compiler, |compiled| {
-            matches_bytecode(target_runtime, compiled)
+            target_runtime.len() == compiled.runtime.len()
+                && matches_bytecode(target_runtime, compiled)
         })?
     } else {
-        compile_submission_with_solc(submission, compiler)?
+        compile_submission_with_solc(submission, compiler, |compiled| {
+            matches_bytecode(target_runtime, compiled)
+        })?
     };
 
     // The compiler knows where its immutables are. Declared ranges are only documentation, and

@@ -5,13 +5,17 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, check_errors, release, resolve_compiler, run_standard_json,
-    validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
+    run_standard_json, validate_source_path,
 };
 use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
+use evm_re::metadata::ContractMetadata;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
+use std::time::Instant;
 
 /// Standard JSON settings a bundle may set. Everything else is refused; `modelChecker`, for
 /// example, makes solc start other programs.
@@ -100,19 +104,148 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
 }
 
 /// Compile `submission.sources` with `solc`, a compiler or a directory of compilers by version.
+///
+/// `is_target` tells whether a result is the wanted code. It only decides whether it is worth
+/// finding out where the result has digests of the source, which takes a second compilation.
 pub fn compile_submission_with_solc(
     submission: &SubmissionBundle,
     solc: &Path,
+    is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
-    let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
+    let started = Instant::now();
     let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
-    if solc_before_json::lacks_standard_json(&submission.compiler_version) {
-        return solc_before_json::compile(submission, &solc);
+    let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
+    let candidates = digest_candidates(&compiled);
+    if candidates.is_empty() || is_target(&compiled) {
+        return Ok(compiled);
     }
-    let output = run_standard_json("solc", &solc, input, COMPILER_LIMITS, |_| {})?;
+    let with_candidates = CompiledRuntime {
+        embedded_digests: candidates,
+        ..compiled.clone()
+    };
+    if !is_target(&with_candidates) {
+        return Ok(compiled);
+    }
+    // White space at the end of a file changes the digests and nothing else.
+    let mut changed = submission.clone();
+    for content in changed.sources.values_mut() {
+        content.push('\n');
+    }
+    let limits = Limits {
+        time: COMPILER_LIMITS.time.saturating_sub(started.elapsed()),
+        ..COMPILER_LIMITS
+    };
+    let changed = compile(&changed, &solc, limits)?;
+    Ok(with_digests(compiled, &changed))
+}
+
+fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result<CompiledRuntime> {
+    let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
+    if solc_before_json::lacks_standard_json(&submission.compiler_version) {
+        return solc_before_json::compile(submission, solc, limits);
+    }
+    let output = run_standard_json("solc", solc, input, limits, |_| {})?;
     let output: Value =
         serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
     read_solc_output(submission, &output)
+}
+
+/// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.
+const DIGEST_LEN: usize = 32;
+const IPFS_PREFIX: &str = "0x1220";
+
+/// Longest version of a prerelease in the metadata. They have about 45 characters.
+const MAX_VERSION_LEN: usize = 100;
+
+/// Whether solc writes metadata like this. The parser takes any map with a known key, in which
+/// a kilobyte of code could hide.
+fn is_solc_metadata(metadata: &ContractMetadata) -> bool {
+    let mut digests = 0;
+    let mut others = BTreeSet::new();
+    metadata.keys.iter().all(|key| match key.as_str() {
+        "ipfs" | "bzzr0" | "bzzr1" => {
+            digests += 1;
+            let (hex, prefix) = match key.as_str() {
+                "ipfs" => (&metadata.ipfs_hex, IPFS_PREFIX),
+                _ => (&metadata.swarm_hex, "0x"),
+            };
+            digests == 1
+                && hex
+                    .as_deref()
+                    .and_then(|hex| hex.strip_prefix(prefix))
+                    .is_some_and(|hash| hash.len() == 2 * DIGEST_LEN)
+        }
+        "solc" => {
+            let version = metadata.compiler_version.as_deref().unwrap_or_default();
+            others.insert(key) && is_solc_version(version)
+        }
+        "experimental" => others.insert(key),
+        _ => false,
+    })
+}
+
+/// `X.Y.Z`, or the text that prereleases write. The parser gives other bytes as `0x...`, and also
+/// reads longer lists of numbers.
+fn is_solc_version(version: &str) -> bool {
+    let is_release = version.split('.').count() == 3
+        && version.split('.').all(|part| part.parse::<u8>().is_ok());
+    let is_prerelease = version.contains('-')
+        && version.len() <= MAX_VERSION_LEN
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b));
+    is_release || is_prerelease
+}
+
+/// Where the metadata starts that solc put at the end of the code.
+pub(super) fn metadata_offset(code: &[u8]) -> Option<usize> {
+    evm_re::metadata::parse_metadata(code)
+        .filter(is_solc_metadata)
+        .map(|metadata| metadata.offset)
+}
+
+/// Everything in the code, except at its end, that looks like a digest. A constant can look the
+/// same, see [`with_digests`].
+fn digest_candidates(compiled: &CompiledRuntime) -> Vec<Range<usize>> {
+    let code = &compiled.runtime;
+    let end = metadata_offset(code).unwrap_or(code.len());
+    if compiled.without_digest {
+        return Vec::new();
+    }
+    evm_re::metadata::find_all_metadata(&code[..end])
+        .into_iter()
+        .filter(is_solc_metadata)
+        .filter_map(|metadata| {
+            let hex = metadata.ipfs_hex.or(metadata.swarm_hex)?;
+            let digest = hex::decode(&hex[hex.len() - 2 * DIGEST_LEN..]).ok()?;
+            let start = code[metadata.offset..]
+                .windows(DIGEST_LEN)
+                .position(|bytes| bytes == digest)?;
+            Some(metadata.offset + start..metadata.offset + start + DIGEST_LEN)
+        })
+        .collect()
+}
+
+/// Set the digests of `compiled`: candidates that differ in the code compiled from the same source
+/// with other white space. A constant stays the same, even one that repeats a real digest.
+pub(super) fn with_digests(
+    mut compiled: CompiledRuntime,
+    changed: &CompiledRuntime,
+) -> CompiledRuntime {
+    if compiled.runtime.len() != changed.runtime.len() {
+        return compiled;
+    }
+    let mut digests = digest_candidates(&compiled);
+    digests.retain(|range| {
+        // Two hashes have almost no bytes in common. A constant that overlaps one has many.
+        let same = range
+            .clone()
+            .filter(|&i| compiled.runtime[i] == changed.runtime[i])
+            .count();
+        same <= DIGEST_LEN / 4
+    });
+    compiled.embedded_digests = digests;
+    compiled
 }
 
 pub(super) fn read_solc_output(
@@ -195,7 +328,16 @@ pub(super) fn read_solc_output(
         runtime,
         open_ranges,
         compiler_version: compiler_version.to_string(),
-        without_digest: false,
+        embedded_digests: Vec::new(),
+        // What looks like metadata at the end of the code is then a constant.
+        without_digest: submission
+            .compiler_settings
+            .as_ref()
+            .is_some_and(|settings| {
+                settings
+                    .get("metadata")
+                    .is_some_and(|m| m["appendCBOR"] == false)
+            }),
         unknown_tail: false,
     })
 }

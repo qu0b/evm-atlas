@@ -371,6 +371,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
     Ok(CompiledRuntime {
         runtime,
         open_ranges,
+        embedded_digests: Vec::new(),
         unknown_tail: release(compiler_version) == UNSIZED_IMMUTABLES_RELEASE,
         compiler_version: compiler_version.to_string(),
         without_digest: true,

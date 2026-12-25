@@ -2,6 +2,7 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
+use crate::verify::solc::with_digests;
 use crate::verify::{
     ImmutableRange, VerificationReport, VerificationTier, compile_submission_with_solc,
     keccak256_hex, verify_recompiled,
@@ -156,6 +157,13 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
         let other = hex::decode(fixture["other_comment_factory"].as_str().unwrap()).unwrap();
         // Without digests, a comment changes nothing.
         assert_eq!(other == compiled.runtime, compiled.without_digest);
+        let changed = CompiledRuntime {
+            runtime: other.clone(),
+            ..compiled.clone()
+        };
+        let compiled = with_digests(compiled, &changed);
+        let digests = usize::from(!compiled.without_digest);
+        assert_eq!(compiled.embedded_digests.len(), digests);
         assert!(is_bytecode_match(&verify_recompiled(&other, &compiled)));
     }
 }
@@ -264,10 +272,10 @@ fn a_submission_is_compiled_from_stdin() {
         assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
         b.sources.insert("Other.sol".into(), String::new());
-        let err = compile_submission_with_solc(&b, &solc).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
         assert!(err.to_string().contains("exactly one"), "{err}");
         b.sources = BTreeMap::from([("../Vault.sol".into(), String::new())]);
-        let err = compile_submission_with_solc(&b, &solc).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
         assert!(err.to_string().contains("invalid source path"), "{err}");
     }
 }
