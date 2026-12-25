@@ -68,7 +68,10 @@ pub fn run(args: Args) -> Result<ExitCode> {
                 }
             };
             let mut index = 0;
-            for line in reader.lines() {
+            let mut lines = reader.lines();
+            while !stream.is_closed()
+                && let Some(line) = lines.next()
+            {
                 let line = match line {
                     Ok(line) => line,
                     Err(err) => {

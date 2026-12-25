@@ -271,6 +271,115 @@ fn human_analyze_output_is_unchanged() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected + "\n");
 }
 
+/// Accepts `room` bytes, then fails every write.
+struct Full {
+    room: usize,
+    kind: std::io::ErrorKind,
+}
+
+impl Write for Full {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.room == 0 {
+            return Err(self.kind.into());
+        }
+        let n = buf.len().min(self.room);
+        self.room -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream with one failed item, on an output that breaks after `room` bytes.
+fn broken_stream(room: usize, kind: std::io::ErrorKind) -> std::io::Result<(bool, v1::ExitCode)> {
+    let mut stream = v1::Stream::start(Full { room, kind }, "analyze")?;
+    stream.emit(Record::Error(v1::Error {
+        index: Some(0),
+        code: ErrorCode::InvalidHex,
+        message: "bad".into(),
+    }))?;
+    let closed = stream.is_closed();
+    Ok((closed, stream.finish()?))
+}
+
+#[test]
+fn a_client_may_stop_reading_after_any_byte() {
+    use std::io::ErrorKind::{BrokenPipe, StorageFull};
+    let mut closed_early = 0;
+    for room in 0..200 {
+        let (closed, exit) = broken_stream(room, BrokenPipe).unwrap();
+        assert_eq!(exit, v1::ExitCode::ItemErrors, "{room} bytes");
+        closed_early += usize::from(closed);
+        // Only a closed pipe is the client's choice. Other failures lose records it waits for.
+        let err = broken_stream(room, StorageFull).unwrap_err();
+        assert_eq!(err.kind(), StorageFull, "{room} bytes");
+    }
+    assert!((1..200).contains(&closed_early), "{closed_early}");
+}
+
+/// Runs the engine with a stdout that nobody reads, and a stdin that stays open.
+fn unread(args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn evm-atlas");
+    let stdin = child.stdin.take();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            child.kill().unwrap();
+            panic!("{args:?} still waits for input that nobody needs");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// `scripts/ci/contract.sh` reads one line with `head -n1` under `pipefail`.
+#[test]
+fn a_closed_stdout_does_not_change_the_exit_code() {
+    for (args, exit) in [
+        (&["version", "--format", "ndjson"][..], 0),
+        (&["analyze", "--format", "ndjson", TOTAL_SUPPLY], 0),
+        (&["analyze", "--format", "ndjson", "--input", "-"], 0),
+        (&["analyze", "--format", "ndjson", "0xzz"], 3),
+        (&["analyze", "--format", "ndjson", "--bogus"], 2),
+        (
+            &["--contract-version=2", "version", "--format", "ndjson"],
+            4,
+        ),
+    ] {
+        let out = unread(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(exit), "{args:?}: {stderr}");
+        assert!(!stderr.contains("pipe"), "{args:?}: {stderr}");
+    }
+}
+
+/// A full disk is a failure, unlike a client that has read enough.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_that_cannot_be_written_is_fatal() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["version", "--format", "ndjson"])
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}
+
 fn schemas_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas")
 }

@@ -179,8 +179,12 @@ pub fn schema_json() -> String {
 }
 
 /// Writes one framed NDJSON stream: header on start, records, and a summary on finish.
+///
+/// A client may stop reading at any time, as `head -n1` does. That is not an error: the rest of the
+/// stream is dropped, and `finish` returns the same exit code as for a client that reads it.
 pub struct Stream<W: Write> {
     out: W,
+    closed: bool,
     ok: u64,
     errors: u64,
     fatal: Option<ExitCode>,
@@ -190,6 +194,7 @@ impl<W: Write> Stream<W> {
     pub fn start(out: W, command: &str) -> io::Result<Self> {
         let mut stream = Self {
             out,
+            closed: false,
             ok: 0,
             errors: 0,
             fatal: None,
@@ -201,6 +206,11 @@ impl<W: Write> Stream<W> {
             engine_version: env!("CARGO_PKG_VERSION").into(),
         }))?;
         Ok(stream)
+    }
+
+    /// Whether the client has stopped reading, so that more records would be wasted work.
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// Writes a record, counting contracts as ok items and indexed errors as failed items.
@@ -241,12 +251,28 @@ impl<W: Write> Stream<W> {
             errors: self.errors,
             exit_code: exit as u8,
         }))?;
-        self.out.flush()?;
+        let flushed = self.out.flush();
+        self.note_closed(flushed)?;
         Ok(exit)
     }
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
-        serde_json::to_writer(&mut self.out, record)?;
-        self.out.write_all(b"\n")
+        if self.closed {
+            return Ok(());
+        }
+        let written = serde_json::to_writer(&mut self.out, record)
+            .map_err(io::Error::from)
+            .and_then(|()| self.out.write_all(b"\n"));
+        self.note_closed(written)
+    }
+
+    fn note_closed(&mut self, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                self.closed = true;
+                Ok(())
+            }
+            other => other,
+        }
     }
 }
