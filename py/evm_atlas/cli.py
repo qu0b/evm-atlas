@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .compile_rate import measure_compile_rate
-from .eval_loop import evaluate_fresh, evaluate_store
+from .eval_loop import evaluate_store, fresh_catalog
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .rpc import ArchiveRpcClient
 from .sampling import (
@@ -77,11 +77,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_eval.add_argument("--json", action="store_true")
-    p_eval.add_argument(
-        "--fresh",
-        action="store_true",
-        help="Re-analyze a private copy with this checkout's evm-atlas binary before scoring",
-    )
 
     p_sample = sub.add_parser(
         "sample-catalog",
@@ -129,6 +124,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_compile.add_argument("--solc", default="solc")
     p_compile.add_argument("--no-sigs", action="store_true")
+
+    for p_measure in (p_eval, p_compile):
+        p_measure.add_argument(
+            "--fresh",
+            action="store_true",
+            help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+        )
 
     p_llm_status = sub.add_parser(
         "llm-status",
@@ -245,6 +247,14 @@ def _run(argv: Sequence[str] | None) -> int:
         if args.max_cases < 1:
             parser.error("--max-cases must be >= 1")
 
+    if getattr(args, "fresh", False):
+        with fresh_catalog(args.db, find_rust_cli()) as copy:
+            args.db = copy
+            return _dispatch(args)
+    return _dispatch(args)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "rpc-check":
         with ArchiveRpcClient(url=args.rpc) as rpc:
             chain_id = rpc.chain_id()
@@ -333,7 +343,7 @@ def _run(argv: Sequence[str] | None) -> int:
         return 0
 
     if args.cmd == "eval":
-        report = evaluate_fresh(args.db, find_rust_cli()) if args.fresh else evaluate_store(args.db)
+        report = evaluate_store(args.db)
         if args.json:
             print(json.dumps(report, indent=2))
             return 0

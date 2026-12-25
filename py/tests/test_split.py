@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from evm_atlas import cli, compile_rate, sampling
-from evm_atlas.eval_loop import evaluate_fresh, evaluate_store, keccak256_hex
+from evm_atlas.eval_loop import evaluate_store, fresh_catalog, keccak256_hex
 from evm_atlas.rpc import ArchiveRpcClient, RpcError
 from evm_atlas.split import (
     BlindCatalogError,
@@ -225,28 +225,57 @@ def test_llm_commands_refuse_blind_catalog(tmp_path, capsys, command):
     assert "blind holdout" in capsys.readouterr().err
 
 
-# --- fresh eval -------------------------------------------------------------
+# --- fresh measurements -----------------------------------------------------
+
+FAKE_REANALYZE = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[sys.argv.index("--db") + 1])
+if sys.argv[1] == "reanalyze":
+    conn.execute("UPDATE bytecodes SET analysis_json = '{}'")
+    conn.commit()
+    raise SystemExit
+"""
+FAKE_EMIT_STORED = """
+print("bad" if conn.execute("SELECT analysis_json FROM bytecodes").fetchone()[0] == "{}" else "ok")
+"""
 
 
-def test_evaluate_fresh_scores_a_private_copy(tmp_path):
+def test_fresh_catalog_reanalyzes_a_private_copy(tmp_path):
     db = tmp_path / "dev.db"
     add_contract(db, 1)
-    engine = write_exe(
-        tmp_path / "engine",
-        "import sqlite3, sys\n"
-        "conn = sqlite3.connect(sys.argv[sys.argv.index('--db') + 1])\n"
-        "conn.execute(\"UPDATE bytecodes SET analysis_json = '{}'\")\n"
-        "conn.commit()\n",
-    )
-    assert evaluate_fresh(db, engine)["selectors"]["recall"] == 0.0
+    engine = write_exe(tmp_path / "engine", FAKE_REANALYZE)
+    with fresh_catalog(db, engine) as copy:
+        assert evaluate_store(copy)["selectors"]["recall"] == 0.0
+    assert not copy.exists()
     assert evaluate_store(db)["selectors"]["recall"] == 1.0
 
     broken = write_exe(tmp_path / "broken", "raise SystemExit(3)\n")
-    with pytest.raises(subprocess.CalledProcessError):
-        evaluate_fresh(db, broken)
-    with pytest.raises(FileNotFoundError):
-        evaluate_fresh(tmp_path / "typo.db", engine)
+    with pytest.raises(subprocess.CalledProcessError), fresh_catalog(db, broken):
+        pass
+    with pytest.raises(FileNotFoundError), fresh_catalog(tmp_path / "typo.db", engine):
+        pass
     assert not (tmp_path / "typo.db").exists()
+
+
+def test_fresh_applies_to_every_measurement(tmp_path, monkeypatch, capsys):
+    """Without `--fresh` both commands use the stored analysis, with it this engine's."""
+    db = tmp_path / "holdout.db"
+    mark_split(db, "holdout")
+    add_contract(db, 1)
+    solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "3546"))
+    engine = write_exe(tmp_path / "engine", FAKE_REANALYZE + FAKE_EMIT_STORED)
+    monkeypatch.setattr(cli, "find_rust_cli", lambda: engine)
+
+    def run(*argv):
+        assert cli.main([*argv, "--db", str(db)]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["blind"] is True  # the private copy keeps the marker
+        return report
+
+    assert run("compile-rate", "--solc", solc)["compiled"] == 1
+    assert run("compile-rate", "--solc", solc, "--fresh")["compiled"] == 0
+    assert run("eval", "--json")["selectors"]["recall"] == 1.0
+    assert run("eval", "--json", "--fresh")["selectors"]["recall"] == 0.0
 
 
 # --- compile rate -----------------------------------------------------------
