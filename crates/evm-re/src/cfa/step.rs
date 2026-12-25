@@ -193,7 +193,8 @@ pub(super) fn step_insn(
             let hashed = HashedRange {
                 offset: off,
                 len,
-                behind_last_store: &|| program.hash_end(insn.pc),
+                // Only storage accesses need it, and every function is explored with a `Program` of its own.
+                behind_last_store: &|| facts.as_ref().and_then(|_| program.hash_end(insn.pc)),
             };
             let constant = state.hash_of_string(&hashed, values);
             let address = constant.or_else(|| {

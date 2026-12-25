@@ -150,10 +150,17 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
 /// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list. So does leaving out
 /// short strings, which are padded with zeros: 31 bytes of a hash are not all printable.
 pub(crate) fn is_namespace(word: &Word) -> bool {
-    let text_len = word.iter().take_while(|b| matches!(b, 0x20..=0x7e)).count();
-    let is_text = text_len > 0 && word[text_len..].iter().all(|&b| b == 0);
-    let bytes: BTreeSet<_> = word.iter().collect();
-    word[0] != 0 && word[31] == 0 && bytes.len() >= 8 && !is_text
+    // Every position in the code is tried, so what is cheap comes first.
+    word[0] != 0
+        && word[31] == 0
+        && !is_padded_text(word)
+        && word.iter().collect::<BTreeSet<_>>().len() >= 8
+}
+
+fn is_padded_text(word: &Word) -> bool {
+    let is_printable = |b: &&u8| matches!(b, 0x20..=0x7e);
+    let len = word.iter().take_while(is_printable).count();
+    word[len..].iter().all(|&b| b == 0)
 }
 
 #[cfg(test)]

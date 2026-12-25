@@ -39,7 +39,9 @@ pub(super) fn summarize_storage(
         .filter_map(Instruction::imm_as_word32)
         .chain(facts.data_words.iter().copied())
         .collect();
-    let accesses = resolve_precomputed(&facts.storage, &literals);
+    let jump_targets = insns.iter().filter(|insn| insn.opcode.byte == 0x5b);
+    let jump_targets: BTreeSet<Word> = jump_targets.map(|insn| number(insn.pc)).collect();
+    let accesses = resolve_precomputed(&facts.storage, &literals, &jump_targets);
     let mut merged: BTreeMap<(String, bool), StorageAccessKind> = BTreeMap::new();
     let mut namespaces: BTreeSet<String> = BTreeSet::new();
     let mut record = |slot: &Word, access: &StorageAccess| {
@@ -59,10 +61,7 @@ pub(super) fn summarize_storage(
     };
     for access in &accesses {
         record(&access.slot, access);
-        // The members of a namespaced struct follow its base, which must occur in the code.
-        let mut base = access.slot;
-        base[31] = 0;
-        if is_namespace(&base) && (base == access.slot || literals.contains(&base)) {
+        if let Some(base) = namespace_of(&access.slot, &literals) {
             namespaces.insert(format_slot(&base));
         }
     }
@@ -84,6 +83,7 @@ pub(super) fn summarize_storage(
 fn resolve_precomputed(
     accesses: &BTreeSet<StorageAccess>,
     literals: &BTreeSet<Word>,
+    jump_targets: &BTreeSet<Word>,
 ) -> BTreeSet<StorageAccess> {
     if accesses.iter().all(|a| is_u64(&a.slot)) {
         return accesses.clone();
@@ -106,7 +106,9 @@ fn resolve_precomputed(
     for access in accesses {
         match resolve(access, &hashes) {
             Some(access) => drop(resolved.insert(access)),
-            None if is_u64(&access.slot) => drop(resolved.insert(*access)),
+            None if is_u64(&access.slot) || namespace_of(&access.slot, literals).is_some() => {
+                resolved.insert(*access);
+            }
             None => left.push(access),
         }
     }
@@ -118,13 +120,14 @@ fn resolve_precomputed(
     // number variables without gaps, so it is close to the others, or else it was chosen by hand and is a
     // long literal. The key of such a slot is tried if it is a small number. The slot of a mapping itself
     // holds nothing, so one that is accessed belongs to something else.
+    let words = literals.difference(jump_targets);
+    let words = || zero.iter().chain(words.clone());
     let numbered = accesses.iter().filter_map(|a| short_slot(&a.slot));
     let last = numbered.max().unwrap_or(0).saturating_add(UNSEEN_SLOTS);
     let is_unused = |slot: &Word| !plain.contains(slot);
     let elements = (0..=last).flat_map(|number| {
-        let mut short = [0; 32];
-        short[31] = number;
-        keys().flat_map(move |word| {
+        let short = self::number(usize::from(number));
+        words().flat_map(move |word| {
             let numbered = is_unused(&short).then(|| element(short, word));
             let by_hand = (!is_u64(word) && is_unused(word)).then(|| element(*word, &short));
             numbered.into_iter().chain(by_hand)
@@ -152,6 +155,20 @@ fn resolve(access: &StorageAccess, hashes: &BTreeMap<Word, (Word, bool)>) -> Opt
         found = Some(access);
     }
     found
+}
+
+/// The base of the namespace that `slot` belongs to. The members of a struct follow its base, which must
+/// occur in the code.
+fn namespace_of(slot: &Word, literals: &BTreeSet<Word>) -> Option<Word> {
+    let mut base = *slot;
+    base[31] = 0;
+    (is_namespace(&base) && (base == *slot || literals.contains(&base))).then_some(base)
+}
+
+fn number(n: usize) -> Word {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&(n as u64).to_be_bytes());
+    word
 }
 
 /// A slot as compilers number them, as opposed to one that was chosen by hand.
