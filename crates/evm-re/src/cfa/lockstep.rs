@@ -1,8 +1,9 @@
 //! Every instruction is executed on a concrete machine and on the abstract state side by side, and
 //! each value the abstract state claims to know must be the concrete one.
 
-use super::domain::{AbsState, AbsVal};
-use super::step::{Program, step_insn};
+use super::bounds::{MAX_STORED_BOUND, assume};
+use super::domain::{AbsState, AbsVal, HashOrder};
+use super::step::{Exit, Program, step_insn};
 use crate::disasm::disassemble;
 use crate::selector::analyze_dispatch_and_events;
 use oracle::generate::{Rng, interesting_words, program};
@@ -19,9 +20,14 @@ const MAX_STEPS: usize = 300;
 
 /// The first claim about a value that is wrong for the current concrete state.
 fn contradiction(state: &AbsState, machine: &Machine, input: &Input) -> Option<String> {
+    let number = |v: u128| U256::from_be(&v.to_be_bytes());
     let holds = |claim: &AbsVal, actual: U256| match claim {
         AbsVal::CallValue => actual.is_zero() == input.value.is_zero(),
         AbsVal::CallValueIsZero => actual.is_zero() != input.value.is_zero(),
+        AbsVal::Range(_) => claim.range().is_none_or(|(low, high)| {
+            // The end of a wider range may be assumed, also after a division.
+            high >= MAX_STORED_BOUND >> 32 || (number(low)..=number(high)).contains(&actual)
+        }),
         known => known.as_word32().is_none_or(|w| w == actual.to_be()),
     };
     for (depth, claim) in state.stack.iter().rev().enumerate() {
@@ -49,20 +55,42 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
         .filter(|insn| insn.opcode.byte == 0x5b)
         .map(|insn| insn.pc)
         .collect();
-    let program = Program::new(&insns, &jumpdests);
+    let program = Program::new(&insns, &jumpdests, HashOrder::default());
     let mut machine = Machine::new(code, input);
     let mut state = AbsState::new();
     let mut claims = 0;
+    // First instruction of the current block, and what the block compared.
+    let mut block_start = 0;
+    let mut exit = Exit::default();
+    // States seen at jump destinations. Joining with any of them must keep every claim true.
+    let mut earlier: Vec<AbsState> = Vec::new();
     for _ in 0..MAX_STEPS {
         let Ok(at) = insns.binary_search_by_key(&machine.pc, |insn| insn.pc) else {
             break;
         };
         let insn = &insns[at];
-        // Functions are also analyzed on their own, where nothing is known about the caller.
-        if insn.opcode.byte == 0x5b && rng.below(8) == 0 {
-            state = AbsState::new();
+        let after_jump = at.checked_sub(1).map(|i| insns[i].opcode.byte);
+        if insn.opcode.byte == 0x5b || after_jump == Some(0x57) {
+            block_start = at;
+            exit = Exit::default();
         }
-        step_insn(&mut state, insn, &program, &mut None, &mut None, None);
+        if insn.opcode.byte == 0x5b {
+            match rng.below(8) {
+                // Functions are also analyzed on their own, where nothing is known about the caller.
+                0 => state = AbsState::new(),
+                1 | 2 if !earlier.is_empty() => {
+                    state.join_from(&earlier[rng.below(earlier.len())]);
+                }
+                _ => earlier.push(state.clone()),
+            }
+        }
+        step_insn(&mut state, insn, &program, &mut exit, None);
+        if insn.opcode.byte == 0x57
+            && let (Some(compared), Some(condition)) = (&exit.compared, machine.peek(1))
+        {
+            let block = &insns[block_start..=at];
+            assume(&mut state, block, compared, !condition.is_zero());
+        }
         if machine.step().is_some() {
             break;
         }
@@ -70,7 +98,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
             let (name, pc) = (insn.opcode.name, insn.pc);
             panic!("{name} at {pc:#x}: {wrong}\n{}", hex::encode(code));
         }
-        claims += state.stack.iter().filter(|v| **v != AbsVal::Top).count();
+        claims += state.stack.iter().filter(|v| !v.is_unknown()).count();
         claims += state.const_mem.iter().count();
     }
     claims

@@ -193,9 +193,21 @@ fn recovers_erc7201_namespaced_storage_bases() {
 
     let sym = analyze(&code);
     assert_eq!(sym.erc7201_slots, vec![base_hex.clone()]);
-    let namespaced = slot(&sym, &base_hex).expect("namespaced storage base recorded");
-    assert!(!namespaced.is_mapping);
-    assert_eq!(namespaced.access, StorageAccessKind::ReadWrite);
+    // Each member has its own access: the write to the one at 2 does not write the base.
+    let members = [
+        (0x00, StorageAccessKind::Read),
+        (0x02, StorageAccessKind::Write),
+        (0x04, StorageAccessKind::Read),
+        (0x60, StorageAccessKind::Read),
+    ];
+    for (offset, access) in &members {
+        base[31] = *offset;
+        let member = format!("0x{}", hex::encode(base));
+        let found = slot(&sym, &member).expect("member recorded");
+        assert!(!found.is_mapping);
+        assert_eq!(found.access, *access, "{member}");
+    }
+    assert_eq!(sym.storage_slots.len(), members.len() + 1);
 }
 
 #[test]

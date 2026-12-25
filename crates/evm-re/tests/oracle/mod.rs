@@ -6,10 +6,11 @@
 //! `Input::pool`, so any choice is a state some deployment could be in. Gas is not modeled; a step
 //! limit and a memory limit end runaway programs instead.
 
+pub mod constants;
 pub mod generate;
 mod u256;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tiny_keccak::{Hasher, Keccak};
 pub use u256::U256;
 
@@ -49,7 +50,7 @@ pub struct Machine<'a> {
     /// Number of external calls so far, so that repeated calls may differ.
     calls: u64,
     /// Input of every 256-bit hash computed so far.
-    pub preimages: HashMap<U256, Vec<u8>>,
+    pub preimages: BTreeMap<U256, Vec<u8>>,
 }
 
 /// SplitMix64 finalizer.
@@ -99,7 +100,7 @@ impl<'a> Machine<'a> {
             storage: HashMap::new(),
             returndata: Vec::new(),
             calls: 0,
-            preimages: HashMap::new(),
+            preimages: BTreeMap::new(),
         }
     }
 

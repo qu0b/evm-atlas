@@ -14,6 +14,12 @@
   6. `2 ** n`, with which solc before 0.5 builds masks and selectors, was not folded.
   7. The first version of the fix for 1 missed two forms of code addresses: solc function pointers,
      and the `n + PC` of early Vyper.
+  Extending it to custom errors and storage found three more:
+  8. An error selector that shares a word with the selector of a call was rejected.
+  9. `mapping(string => ..)` and `mapping(bytes => ..)` were unknown: the hash has no constant length.
+     solc stores the slot last, right behind the key, whatever the version. The exception is a zero,
+     which also terminates a copied string.
+  10. A key that solc keeps behind the code was not tried on hashes that solc computed in advance.
 - Retry of: no
 - Killed by: -
 - Worth retrying: no for these variants:
@@ -25,4 +31,10 @@
     correct `view` labels into `nonpayable` and found no writer.
   An execution can only refute a claim. The oracle says nothing about code its inputs do not reach (a
   third of the blocks), nor about results that are merely imprecise.
+- Still open: `SLOAD(base + index)` of a fixed-size array. 38 dev contracts still access slots that are
+  not reported, 19 of them Vyper. The two solc ones that were traced are arrays; the rest is not
+  classified, and includes getters that read any slot. `unknown + constant` alone is no proof, because
+  `storage pointer + member` looks the same once the pointer is unknown.
+- Watch out: a rule that changed nothing on 610 dev contracts was removed as useless, and four golden
+  fixtures lost two errors each. Equal totals on one set do not show that a rule is dead.
 - Evidence: `crates/evm-re/src/cfa/lockstep.rs`, `crates/evm-re/tests/execution_oracle.rs`.

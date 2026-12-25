@@ -1,5 +1,10 @@
-use super::domain::{AbsState, AbsVal, CfaResult, EntryConstants, Frontier, is_likely_bitmask};
-use super::step::{Program, step_insn};
+use super::bounds::assume;
+use super::domain::{
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence, StorageAccess,
+    is_likely_bitmask,
+};
+use super::step::{Exit, Facts, Program, step_insn};
+use super::word::Word;
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -23,110 +28,134 @@ impl CfaResult {
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
-        let mut blocks = BTreeSet::new();
-        let mut has_unresolved_dyn = false;
-        if !cfg.blocks.contains_key(&entry_pc) {
-            return (blocks, false);
+        let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
+        let explored = explore_function(insns, cfg, &program, entry_pc, max_states, None);
+        let mut blocks = explored.blocks;
+        if !explored.waiting.is_empty() {
+            close_over_written_targets(insns, cfg, &mut blocks, explored.waiting, max_states);
+        }
+        (blocks, explored.unresolved_jump)
+    }
+}
+
+#[derive(Default)]
+struct FunctionExploration {
+    /// Blocks that were stepped through.
+    blocks: BTreeSet<usize>,
+    /// Blocks that were still to be explored when the budget ended.
+    waiting: Vec<usize>,
+    /// Some path ended at a jump whose target is unknown.
+    unresolved_jump: bool,
+    states: usize,
+}
+
+fn explore_function(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    program: &Program<'_>,
+    entry_pc: usize,
+    max_states: usize,
+    mut facts: Option<&mut Facts>,
+) -> FunctionExploration {
+    let mut out = FunctionExploration::default();
+    if !cfg.blocks.contains_key(&entry_pc) {
+        return out;
+    }
+
+    let mut frontier = Frontier::new(
+        PRECISE_VISITS_PER_FUNCTION_KEY,
+        &cfg.valid_jumpdests,
+        BTreeSet::new(),
+    );
+    frontier.push(entry_pc, AbsState::new());
+
+    while let Some((block_pc, mut state)) = frontier.pop() {
+        if out.states >= max_states {
+            let waiting = std::iter::from_fn(|| frontier.pop()).map(|(pc, _)| pc);
+            out.waiting = std::iter::once(block_pc).chain(waiting).collect();
+            break;
+        }
+        let Some(blk) = cfg.blocks.get(&block_pc) else {
+            continue;
+        };
+        out.states += 1;
+        out.blocks.insert(block_pc);
+
+        let b_insns = &insns[blk.insn_start..blk.insn_end];
+        let mut exit = Exit::default();
+
+        for insn in b_insns {
+            step_insn(&mut state, insn, program, &mut exit, facts.as_deref_mut());
         }
 
-        let mut frontier = Frontier::new(
-            PRECISE_VISITS_PER_FUNCTION_KEY,
-            &cfg.valid_jumpdests,
-            BTreeSet::new(),
-        );
-        frontier.push(entry_pc, AbsState::new());
-        let program = Program::new(insns, &cfg.valid_jumpdests);
-        let mut steps = 0usize;
-
-        while let Some((block_pc, mut state)) = frontier.pop() {
-            if steps >= max_states {
-                let waiting = std::iter::from_fn(|| frontier.pop()).map(|(pc, _)| pc);
-                let waiting = std::iter::once(block_pc).chain(waiting).collect();
-                close_over_written_targets(insns, cfg, &mut blocks, waiting, max_states);
-                break;
-            }
-            let Some(blk) = cfg.blocks.get(&block_pc) else {
-                continue;
-            };
-            steps += 1;
-            blocks.insert(block_pc);
-
-            let b_insns = &insns[blk.insn_start..blk.insn_end];
-            let mut jump_target_val: Option<AbsVal> = None;
-            let mut jump_cond_val: Option<AbsVal> = None;
-
-            for insn in b_insns {
-                step_insn(
-                    &mut state,
-                    insn,
-                    &program,
-                    &mut jump_target_val,
-                    &mut jump_cond_val,
-                    None,
-                );
-            }
-
-            let Some(last_insn) = b_insns.last() else {
-                continue;
-            };
-            match last_insn.opcode.byte {
-                0x56 => {
-                    if let Some(target_pc) = jump_target_val
-                        .as_ref()
-                        .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
-                    {
-                        frontier.push(target_pc, state);
-                    } else if blk.has_dynamic_jump {
-                        has_unresolved_dyn = true;
-                    } else {
-                        for e in &blk.edges {
-                            frontier.push(e.target_pc, state.clone());
-                        }
-                    }
-                }
-                0x57 => {
-                    let resolved_true = jump_target_val
-                        .as_ref()
-                        .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc));
-                    let true_pc = resolved_true.or_else(|| {
-                        blk.edges
-                            .iter()
-                            .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-                            .map(|e| e.target_pc)
-                    });
-                    let false_pc = blk
-                        .edges
-                        .iter()
-                        .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
-                        .map(|e| e.target_pc);
-                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
-                    if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false)
-                    {
-                        has_unresolved_dyn = true;
-                    }
-                    if const_cond != Some(false)
-                        && let Some(tpc) = true_pc
-                    {
-                        frontier.push(tpc, state.clone());
-                    }
-                    if const_cond != Some(true)
-                        && let Some(fpc) = false_pc
-                    {
-                        frontier.push(fpc, state);
-                    }
-                }
-                0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
-                _ => {
+        let Some(last_insn) = b_insns.last() else {
+            continue;
+        };
+        match last_insn.opcode.byte {
+            0x56 => {
+                if let Some(target_pc) = exit
+                    .target
+                    .as_ref()
+                    .and_then(AbsVal::as_usize)
+                    .filter(|pc| cfg.valid_jumpdests.contains(pc))
+                {
+                    frontier.push(target_pc, state);
+                } else if blk.has_dynamic_jump {
+                    out.unresolved_jump = true;
+                } else {
                     for e in &blk.edges {
                         frontier.push(e.target_pc, state.clone());
                     }
                 }
             }
+            0x57 => {
+                let resolved_true = exit
+                    .target
+                    .as_ref()
+                    .and_then(AbsVal::as_usize)
+                    .filter(|pc| cfg.valid_jumpdests.contains(pc));
+                let true_pc = resolved_true.or_else(|| {
+                    blk.edges
+                        .iter()
+                        .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
+                        .map(|e| e.target_pc)
+                });
+                let false_pc = blk
+                    .edges
+                    .iter()
+                    .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
+                    .map(|e| e.target_pc);
+                let const_cond = exit.condition.as_ref().and_then(AbsVal::as_branch_cond);
+                if blk.has_dynamic_jump && resolved_true.is_none() && const_cond != Some(false) {
+                    out.unresolved_jump = true;
+                }
+                if const_cond != Some(false)
+                    && let Some(tpc) = true_pc
+                {
+                    let mut state = state.clone();
+                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                        assume(&mut state, b_insns, compared, true);
+                    }
+                    frontier.push(tpc, state);
+                }
+                if const_cond != Some(true)
+                    && let Some(fpc) = false_pc
+                {
+                    if let Some(compared) = exit.compared.as_ref().filter(|_| facts.is_some()) {
+                        assume(&mut state, b_insns, compared, false);
+                    }
+                    frontier.push(fpc, state);
+                }
+            }
+            0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
+            _ => {
+                for e in &blk.edges {
+                    frontier.push(e.target_pc, state.clone());
+                }
+            }
         }
-        (blocks, has_unresolved_dyn)
     }
+    out
 }
 
 /// Add the `waiting` blocks and every block that they or the `reached` ones can lead to, until there
@@ -180,26 +209,83 @@ pub fn run_rc_cfa(
     cfg: &ControlFlowGraph,
     extra_roots: &[usize],
 ) -> CfaResult {
-    explore(insns, cfg, extra_roots).0
+    let program = Program::new(insns, &cfg.valid_jumpdests, HashOrder::default());
+    explore(insns, cfg, &program, extra_roots).result
 }
 
-/// Stack and memory words that hold the same constant whenever a block is entered from PC 0. Empty when the
-/// exploration was cut short, because a missed path could disagree.
-pub(crate) fn entry_constants(insns: &[Instruction], cfg: &ControlFlowGraph) -> EntryConstants {
-    let (result, frontier) = explore(insns, cfg, &[]);
-    if result.hit_state_cap {
-        return EntryConstants::new();
+/// What is known about a contract over every path from PC 0.
+pub(crate) struct ContractFacts {
+    /// Empty when the exploration was cut short, because a missed path could disagree.
+    pub(crate) entry_constants: EntryConstants,
+    pub(crate) storage: BTreeSet<StorageAccess>,
+    /// Literals that are not in a `PUSH`.
+    pub(crate) data_words: BTreeSet<Word>,
+}
+
+pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
+    let (facts, evidence) = facts_in_order(insns, cfg, HashOrder::default());
+    // Which order the contract uses is only known after all of it was explored.
+    match evidence.conclusion() {
+        Some(order) => facts_in_order(insns, cfg, order).0,
+        None => facts,
     }
-    frontier.entry_constants()
+}
+
+fn facts_in_order(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    order: HashOrder,
+) -> (ContractFacts, OrderEvidence) {
+    let program = Program::new(insns, &cfg.valid_jumpdests, order);
+    let Exploration {
+        result,
+        frontier,
+        mut facts,
+        mut explored,
+        unresolved_jump,
+    } = explore(insns, cfg, &program, &[]);
+    if unresolved_jump || result.hit_state_cap {
+        // Code that was not reached may still be live, so enter it with an unknown state. After a
+        // complete exploration it is dead, or creation code of another contract.
+        let mut budget = MAX_STATES_TOTAL;
+        for &pc in cfg.blocks.keys() {
+            if !explored.contains(&pc) {
+                // Without budget left, every block is still read on its own.
+                let states = budget.max(1);
+                let found = explore_function(insns, cfg, &program, pc, states, Some(&mut facts));
+                explored.extend(found.blocks);
+                budget = budget.saturating_sub(found.states);
+            }
+        }
+    }
+    let known = ContractFacts {
+        entry_constants: if result.hit_state_cap {
+            EntryConstants::new()
+        } else {
+            frontier.entry_constants()
+        },
+        storage: facts.storage,
+        data_words: facts.data_words,
+    };
+    (known, facts.hash_order)
+}
+
+struct Exploration<'a> {
+    result: CfaResult,
+    frontier: Frontier<'a>,
+    facts: Facts,
+    explored: BTreeSet<usize>,
+    /// Some path ended at a jump whose target is unknown.
+    unresolved_jump: bool,
 }
 
 fn explore<'a>(
     insns: &[Instruction],
     cfg: &'a ControlFlowGraph,
+    program: &Program<'_>,
     extra_roots: &[usize],
-) -> (CfaResult, Frontier<'a>) {
+) -> Exploration<'a> {
     let mut result = CfaResult::default();
-    let program = Program::new(insns, &cfg.valid_jumpdests);
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
     // There are only as many contexts as literals in the code, so loops cannot add any.
     let topics = insns
@@ -209,17 +295,16 @@ fn explore<'a>(
         .filter(|word| !is_likely_bitmask(word))
         .collect();
     let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests, topics);
-    if !cfg.blocks.contains_key(&0) {
-        return (result, frontier);
-    }
+    let mut facts = Facts::default();
+    let mut explored = BTreeSet::new();
+    let mut unresolved_jump = false;
 
     // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
     // `Some(false)` means at least one unguarded path reached this block.
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
-    let mut seen_log_topics: BTreeSet<(String, u8)> = BTreeSet::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0usize, AbsState::new());
+    frontier.push(0, AbsState::new());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -238,6 +323,7 @@ fn explore<'a>(
             };
 
             result.states_explored += 1;
+            explored.insert(block_pc);
 
             if seeded_from_zero {
                 block_guard_status
@@ -247,19 +333,14 @@ fn explore<'a>(
             }
 
             let b_insns = &insns[blk.insn_start..blk.insn_end];
-            let mut jump_target_val: Option<AbsVal> = None;
-            let mut jump_cond_val: Option<AbsVal> = None;
+            let mut exit = Exit::default();
 
             for insn in b_insns {
-                step_insn(
-                    &mut state,
-                    insn,
-                    &program,
-                    &mut jump_target_val,
-                    &mut jump_cond_val,
-                    Some((&mut seen_log_topics, &mut result.resolved_log_topics)),
-                );
+                step_insn(&mut state, insn, program, &mut exit, Some(&mut facts));
             }
+            unresolved_jump |= exit
+                .target
+                .is_some_and(|target| target.as_word32().is_none());
 
             // Enqueue successor states
             let Some(last_insn) = b_insns.last() else {
@@ -268,7 +349,8 @@ fn explore<'a>(
             match last_insn.opcode.byte {
                 0x56 => {
                     // JUMP
-                    if let Some(target_pc) = jump_target_val
+                    if let Some(target_pc) = exit
+                        .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
                         .filter(|pc| cfg.valid_jumpdests.contains(pc))
@@ -289,7 +371,8 @@ fn explore<'a>(
                 }
                 0x57 => {
                     // JUMPI: propagate CALLVALUE == 0 guard onto the non-reverting branch!
-                    let true_pc = jump_target_val
+                    let true_pc = exit
+                        .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
                         .filter(|pc| cfg.valid_jumpdests.contains(pc))
@@ -316,14 +399,18 @@ fn explore<'a>(
                     }
 
                     // Constant-fold condition if known!
-                    let const_cond = jump_cond_val.as_ref().and_then(AbsVal::as_branch_cond);
+                    let const_cond = exit.condition.as_ref().and_then(AbsVal::as_branch_cond);
                     let take_true = const_cond != Some(false);
                     let take_false = const_cond != Some(true);
 
                     let mut true_state = state.clone();
                     let mut false_state = state;
 
-                    match jump_cond_val {
+                    if let Some(compared) = &exit.compared {
+                        assume(&mut true_state, b_insns, compared, true);
+                        assume(&mut false_state, b_insns, compared, false);
+                    }
+                    match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
                             true_state.callvalue_guarded = true;
@@ -374,5 +461,12 @@ fn explore<'a>(
         }
     }
 
-    (result, frontier)
+    result.resolved_log_topics = std::mem::take(&mut facts.log_topics);
+    Exploration {
+        result,
+        frontier,
+        facts,
+        explored,
+        unresolved_jump,
+    }
 }
