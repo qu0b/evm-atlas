@@ -62,8 +62,13 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
   - `selectors`, `events`, `errors`: called, logged, or raised, and not found. Again compare
     `attainable_recall` with 1.0. `observed` also counts calls to contracts that do not dispatch on a
     selector, whose first four bytes mean something else.
-  - `writers`: functions that logged, created, or sent value, but are labelled `view` or `pure`. A
-    function that only stores is not recognized as a writer, because call traces do not show SSTORE.
+  - `mappings`, `values`: storage variables that were accessed, and not found with the right kind. The
+    slot number comes from the preimages of the hashes that the code computed, so this works for every
+    compiler, while a `storageLayout` needs solc 0.5.13. Only slots that are constants of the code
+    count. An element of a fixed-size array can still be counted as a variable of its own, when its
+    slot happens to equal some other constant.
+  - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
+  - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.

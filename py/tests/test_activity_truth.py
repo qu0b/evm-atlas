@@ -19,6 +19,7 @@ from evm_atlas.activity_truth import (
     score_activity,
     split_of,
 )
+from evm_atlas.slot_trace import TRACER
 from evm_atlas.split import keccak_hex, mark_split
 
 A, B, C = ("0x" + digit * 40 for digit in "abc")
@@ -38,6 +39,16 @@ def frame(to=A, data=SEL + ARGS, kind="CALL", value=0, topics=(), calls=(), **ex
         "logs": logs,
         "calls": list(calls),
         **extra,
+    }
+
+
+def slots(read=(), written=(), hashed=(), tload=False, tstore=False):
+    return {
+        "read": list(read),
+        "written": list(written),
+        "hashed": list(hashed),
+        "tload": tload,
+        "tstore": tstore,
     }
 
 
@@ -76,7 +87,15 @@ def test_topics_that_are_not_hashes_are_ignored(topic):
         (frame(calls=[frame(to=B, value=1)]), True),
         (frame(calls=[frame(to=B, kind="CREATE2")]), True),
         (frame(calls=[frame(to=B, kind="SELFDESTRUCT")]), True),
-        (frame(), False),  # an SSTORE would be invisible, so this proves nothing
+        (frame(slots=slots(written=["0"])), True),
+        (frame(slots=slots(tstore=True)), True),
+        (
+            frame(calls=[frame(B, OTHER, "DELEGATECALL", slots=slots(written=["0"]))]),
+            True,
+        ),
+        (frame(calls=[reverted("0x", to=B, slots=slots(written=["0"]))]), False),
+        (frame(slots=slots(read=["0"], tload=True)), False),
+        (frame(), False),
         (frame(calls=[frame(to=B)]), False),
         (frame(calls=[frame(to=B, kind="STATICCALL")]), False),
         # The callee reverted, so whatever it did is undone, and STATICCALL would revert too.
@@ -87,6 +106,31 @@ def test_topics_that_are_not_hashes_are_ignored(topic):
 )
 def test_writers(call, writes):
     assert observe_transaction(call)[A].writers == ({SEL} if writes else set())
+
+
+@pytest.mark.parametrize(
+    ("used", "reads"),
+    [
+        (slots(read=["0"]), True),
+        (slots(written=["0"]), True),
+        (slots(tload=True), True),
+        (slots(tstore=True), True),
+        (slots(hashed=["0x" + ARGS]), False),
+    ],
+)
+def test_readers(used, reads):
+    assert observe_transaction(frame(slots=used))[A].readers == ({SEL} if reads else set())
+    assert observe_transaction(reverted("0x", slots=used))[A].readers == set()
+
+
+def test_variables_belong_to_the_code_that_accessed_them():
+    codes = {A: bytes.fromhex("6005"), B: bytes.fromhex("6007")}
+    accessed = slots(read=["5", "7"])
+    delegate = frame(to=B, data=OTHER, kind="DELEGATECALL", slots=accessed)
+    seen = observe_transaction(reverted("0x", calls=[delegate], slots=accessed), codes)
+    assert (seen[A].values, seen[B].values) == ({"0x5"}, {"0x7"})  # even if the call failed
+    unknown = observe_transaction(frame(slots=accessed))[A]
+    assert unknown.values == set() and unknown.readers == {SEL}
 
 
 def test_only_a_call_with_value_proves_payable():
@@ -154,6 +198,21 @@ def test_contradicted_mutability(mutability):
     assert errors == {"writers_wrong": [SEL], "paid_wrong": [SEL]}
 
 
+def test_reading_storage_contradicts_pure_only():
+    activity = Activity(selectors={SEL}, readers={SEL})
+    assert score_activity(activity, analysis(mutability="view"), CODE)["errors"] == {}
+    errors = score_activity(activity, analysis(mutability="pure"), CODE)["errors"]
+    assert errors == {"readers_wrong": [SEL]}
+
+
+def test_a_slot_of_the_wrong_kind_is_missed():
+    recovered = [{"slot": "0x05", "is_mapping": True}, {"slot": "0x7", "is_mapping": False}]
+    activity = Activity(mappings={"0x5"}, values={"0x5", "0x7"})
+    score = score_activity(activity, {"symbolic": {"storage_slots": recovered}}, CODE)
+    assert score["errors"] == {"values": ["0x5"]}
+    assert (score["counts"]["values_found"], score["counts"]["values_attainable"]) == (1, 2)
+
+
 def test_missed_functions_and_events():
     activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC}, errors={SEL})
     score = score_activity(activity, {}, CODE)
@@ -200,6 +259,7 @@ def test_forwarding_is_a_proxy_only_for_selectors_missing_from_the_code():
         (b"\x65vyper\x83\x00\x03\x0a\x00\x33", "vyper 0.3"),
         (b"\xa1\x65bzzr0\x58\x20" + b"\x11" * 32 + b"\x00\x29", "solidity <0.5.9"),
         (b"\x64solc\x43\x00", "no version"),  # truncated
+        (b"\x64solc\x43\x36\x15\x00", "no version"),  # data that a verifier compares with
         (b"", "no version"),
     ],
 )
@@ -232,7 +292,7 @@ conn.commit()
 
 
 class FakeNode:
-    """Every block runs all `codes`; each logs once per call, and calls differ between blocks."""
+    """Every block runs all `codes`; each logs once and stores to a constant slot per call."""
 
     def __init__(self, codes: dict[str, bytes]) -> None:
         self.codes = codes
@@ -246,9 +306,13 @@ class FakeNode:
         if tracer == "prestateTracer":
             accounts = {a: {"code": "0x" + code.hex()} for a, code in self.codes.items()}
             return [{"result": accounts | {C: {"balance": "0x1"}}}]
+        accounts = [*self.codes, C]
+        failed = [{"error": "tracer timeout"}]  # one transaction that no tracer can replay
+        if tracer == TRACER:
+            return [{"result": [slots(written=[SEL[2:]])]} for _ in accounts] + failed
         assert params[1]["tracerConfig"] == {"withLog": True}
         data = "0x63" + f"{block:06x}"
-        return [{"result": frame(to=a, data=data, topics=[TOPIC])} for a in [*self.codes, C]]
+        return [{"result": frame(to=a, data=data, topics=[TOPIC])} for a in accounts] + failed
 
 
 @pytest.fixture
@@ -281,7 +345,9 @@ def test_splits_partition_the_active_code(world):
 
     # Activity is merged over blocks, and a second run adds nothing it already has.
     [raw] = sqlite3.connect(dev).execute("SELECT activity_json FROM observed_activity LIMIT 1")
-    assert len(Activity.from_json(raw[0]).selectors) == 3
+    activity = Activity.from_json(raw[0])
+    assert len(activity.selectors) == 3 and activity.writers == activity.selectors
+    assert activity.values == {SEL}
     assert sample(node, dev, "dev")["stats"]["ingested"] == 0
 
 

@@ -6,7 +6,10 @@ what was declared. Tracing a block needs no ABI and yields facts about all code 
 - a call that succeeded with a selector whose bytes occur in the code: that function exists;
 - a log: the code that ran the LOG emits that topic;
 - a revert whose data no callee returned: the code itself raises that error;
-- a call that logged, created, self-destructed, or moved value: that function is not `view`;
+- a call that stored, logged, created, self-destructed, or moved value: that function is not `view`;
+- a call that accessed storage: that function is not `pure`;
+- a storage access whose slot is a constant of the code, or a hash derived from one: that variable
+  exists, and it is a mapping or not (`slot_trace`);
 - a CALL that succeeded with value: that function is payable. A DELEGATECALL only inherits its
   caller's value, which the functions of a library accept although they cannot be payable;
 - calldata passed on by DELEGATECALL although its selector is not in the code: this is a proxy.
@@ -30,6 +33,7 @@ from typing import Any
 
 from .eval_loop import attainable_hashes
 from .rpc import ArchiveRpcClient
+from .slot_trace import TRACER, fold_precomputed, used_variables
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
     SPLITS,
@@ -45,6 +49,8 @@ from .split import (
     strip_trailing_zero_bits,
     with_rate_limit_backoff,
 )
+from .storage_truth import KINDS as STORAGE_KINDS
+from .storage_truth import recovered_slots
 
 DEFAULT_BLOCKS = 60
 _WORKERS = 6
@@ -52,7 +58,13 @@ _CALLS = {"CALL", "CALLCODE", "STATICCALL", "DELEGATECALL"}
 _CREATES = {"CREATE", "CREATE2", "SELFDESTRUCT"}
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _EIP7702_PREFIX = b"\xef\x01\x00"
-_KINDS = ("selectors", "events", "errors")
+_KINDS = ("selectors", "events", "errors", *STORAGE_KINDS)
+# What functions were seen doing, and the labels that rule it out.
+_CALLED_AS = {
+    "writers": "called_view_or_pure",
+    "readers": "called_pure",
+    "paid": "called_not_payable",
+}
 
 
 @dataclass
@@ -61,9 +73,13 @@ class Activity:
 
     selectors: set[str] = field(default_factory=set)
     writers: set[str] = field(default_factory=set)
+    readers: set[str] = field(default_factory=set)
     paid: set[str] = field(default_factory=set)
     events: set[str] = field(default_factory=set)
     errors: set[str] = field(default_factory=set)
+    # Slots of variables, as hex numbers.
+    mappings: set[str] = field(default_factory=set)
+    values: set[str] = field(default_factory=set)
     # Selectors of calls whose calldata was delegated onward unchanged.
     forwarded: set[str] = field(default_factory=set)
 
@@ -93,8 +109,9 @@ def _value(frame: dict[str, Any]) -> int:
 
 
 def _writes(frame: dict[str, Any]) -> bool:
-    """Whether a frame certainly did what STATICCALL forbids. SSTORE is not visible in the trace."""
-    if frame.get("logs"):
+    """Whether a frame certainly did what STATICCALL forbids."""
+    slots = frame.get("slots")
+    if frame.get("logs") or (slots and (slots["written"] or slots["tstore"])):
         return True
     for call in frame.get("calls") or []:
         if "error" in call or call["type"] == "STATICCALL":
@@ -110,8 +127,14 @@ def _frames(frame: dict[str, Any]) -> Iterator[dict[str, Any]]:
         yield from _frames(call)
 
 
-def observe_transaction(root: dict[str, Any]) -> dict[str, Activity]:
-    """Attribute each frame of a `callTracer` trace (with logs) to the address of the code it ran."""
+def observe_transaction(
+    root: dict[str, Any], codes: dict[str, bytes] | None = None
+) -> dict[str, Activity]:
+    """Attribute each frame of a `callTracer` trace (with logs) to the address of the code it ran.
+
+    Storage accesses need the code and, under `slots` in each frame, the frame's `TRACER` result.
+    """
+    codes = codes or {}
     seen: dict[str, Activity] = {}
     for frame in _frames(root):
         if frame["type"] not in _CALLS or not frame.get("to"):
@@ -120,6 +143,10 @@ def observe_transaction(root: dict[str, Any]) -> dict[str, Activity]:
         data = frame.get("input") or "0x"
         calls = frame.get("calls") or []
         output = frame.get("output") or "0x"
+        slots, code = frame.get("slots"), codes.get(frame["to"].lower())
+        if slots and code:
+            for kind, used in used_variables(slots, code, data).items():
+                getattr(activity, kind).update(map(hex, used))
         if "error" in frame:
             own = not any(call.get("output") == output for call in calls)
             is_error = len(output) >= 10 and (len(output) - 10) % 64 == 0
@@ -140,6 +167,8 @@ def observe_transaction(root: dict[str, Any]) -> dict[str, Activity]:
         activity.selectors.add(selector)
         if _writes(frame):
             activity.writers.add(selector)
+        if slots and (slots["read"] or slots["written"] or slots["tload"] or slots["tstore"]):
+            activity.readers.add(selector)
         if frame["type"] == "CALL" and _value(frame):
             activity.paid.add(selector)
     return seen
@@ -148,21 +177,26 @@ def observe_transaction(root: dict[str, Any]) -> dict[str, Activity]:
 def observe_block(rpc: ArchiveRpcClient, block: int) -> dict[bytes, tuple[str, Activity]]:
     """Return `code -> (address, activity)` for all code that ran in a block."""
 
-    def trace(tracer: str, config: dict[str, bool]) -> list[dict[str, Any]]:
-        params = [hex(block), {"tracer": tracer, "tracerConfig": config}]
+    def trace(tracer: str, **config: Any) -> list[Any]:
+        params = [hex(block), {"tracer": tracer, "timeout": "120s", **config}]
         traces = with_rate_limit_backoff(lambda: rpc.call("debug_traceBlockByNumber", params))
-        return [t["result"] for t in traces if isinstance(t.get("result"), dict)]
+        return [t.get("result") for t in traces]  # None if the node failed to trace it
 
     # The state before each transaction includes the code of every account it touches.
     codes: dict[str, bytes] = {}
-    for accounts in trace("prestateTracer", {"disableStorage": True}):
-        for address, account in accounts.items():
+    for accounts in trace("prestateTracer", tracerConfig={"disableStorage": True}):
+        for address, account in (accounts or {}).items():
             code = parse_code(account.get("code"))
             if code and not code.startswith(_EIP7702_PREFIX):
                 codes.setdefault(address.lower(), code)
     seen: dict[bytes, tuple[str, Activity]] = {}
-    for root in trace("callTracer", {"withLog": True}):
-        for address, activity in observe_transaction(root).items():
+    calls = trace("callTracer", tracerConfig={"withLog": True})
+    for root, slots in zip(calls, trace(TRACER), strict=True):
+        if root is None or slots is None:
+            continue
+        for frame, used in zip(_frames(root), slots, strict=True):
+            frame["slots"] = used
+        for address, activity in observe_transaction(root, codes).items():
             if address in codes:
                 seen.setdefault(codes[address], (address, Activity()))[1].update(activity)
     return seen
@@ -219,6 +253,9 @@ def sample_active(
             stats["duplicate"] += 1
         else:
             prints.add(code)
+            used = {kind: {int(s, 16) for s in getattr(activity, kind)} for kind in STORAGE_KINDS}
+            for kind, slots in fold_precomputed(used, code).items():
+                setattr(activity, kind, set(map(hex, slots)))
             rows.append({"address": address, "bytecode": "0x" + code.hex(), "block_number": block})
             activities.append((keccak_hex(code), activity.to_json()))
     if rows:
@@ -239,12 +276,12 @@ def sample_active(
 
 def embedded_compiler(code: bytes) -> str:
     """Compiler named by the metadata trailer; bytecode without one can be anything."""
-    at = code.rfind(b"dsolcC")
+    at = code.rfind(b"dsolcC\x00")  # a contract can also contain the bytes `dsolcC` as data
     if at >= 0 and len(code) >= at + 9:
-        return f"solidity {code[at + 6]}.{code[at + 7]}"
-    at = code.rfind(b"evyper\x83")
+        return f"solidity 0.{code[at + 7]}"
+    at = code.rfind(b"evyper\x83\x00")
     if at >= 0 and len(code) >= at + 9:
-        return f"vyper {code[at + 7]}.{code[at + 8]}"
+        return f"vyper 0.{code[at + 8]}"
     return "solidity <0.5.9" if b"bzzr0\x58\x20" in code else "no version"
 
 
@@ -284,11 +321,18 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
         "selectors": {s for s in activity.selectors if _selector_in_code(s, code)},
         "events": attainable_hashes(activity.events, code),
         "errors": attainable_hashes(activity.errors, code),
+        # Whoever recorded them checked that the code contains them.
+        "mappings": activity.mappings,
+        "values": activity.values,
     }
-    writers, paid = activity.writers & set(mutability), activity.paid & set(mutability)
+    found |= {
+        kind: {hex(slot) for slot in slots} for kind, slots in recovered_slots(analysis).items()
+    }
+    called = {name: getattr(activity, name) & set(mutability) for name in _CALLED_AS}
     contradicted = {
-        "writers": {s for s in writers if mutability[s] in ("view", "pure")},
-        "paid": {s for s in paid if mutability[s] != "payable"},
+        "writers": {s for s in called["writers"] if mutability[s] in ("view", "pure")},
+        "readers": {s for s in called["readers"] if mutability[s] == "pure"},
+        "paid": {s for s in called["paid"] if mutability[s] != "payable"},
     }
     # A declared function can also delegate its own call, typically to a library.
     forwards = any(not _selector_in_code(s, code) for s in activity.forwarded)
@@ -298,8 +342,8 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
         counts[f"{kind}_observed"] = len(getattr(activity, kind))
         counts[f"{kind}_attainable"] = len(attainable[kind])
         counts[f"{kind}_found"] = len(attainable[kind] & found[kind])
-    counts["writers"], counts["writers_wrong"] = len(writers), len(contradicted["writers"])
-    counts["paid"], counts["paid_wrong"] = len(paid), len(contradicted["paid"])
+    for name, wrong in contradicted.items():
+        counts[name], counts[f"{name}_wrong"] = len(called[name]), len(wrong)
     counts["proxies"], counts["proxies_found"] = int(forwards), int(forwards and proxy)
     missed = {kind: sorted(attainable[kind] - found[kind]) for kind in _KINDS}
     missed |= {f"{name}_wrong": sorted(wrong) for name, wrong in contradicted.items()}
@@ -322,7 +366,7 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
             "observed": counts[f"{kind}_observed"],
             "attainable_recall": _ratio(found, attainable),
         }
-    for name, key in (("writers", "called_view_or_pure"), ("paid", "called_not_payable")):
+    for name, key in _CALLED_AS.items():
         wrong, total = counts[f"{name}_wrong"], counts[name]
         summary[name] = {key: wrong, "total": total, "accuracy": _ratio(total - wrong, total)}
     found, total = counts["proxies_found"], counts["proxies"]

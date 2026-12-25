@@ -92,6 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude-db",
         type=Path,
         nargs="+",
+        action="extend",
         required=True,
         help="The other split's catalog(s); their contracts and clones are never sampled",
     )
@@ -120,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
         "check-split", help="Exit 1 if a catalog shares contracts or clones with other catalogs"
     )
     p_check.add_argument("--db", type=Path, required=True)
-    p_check.add_argument("--against", type=Path, nargs="+", required=True)
+    p_check.add_argument("--against", type=Path, nargs="+", action="extend", required=True)
     p_check.add_argument("--golden", type=Path, default=GOLDEN_DIR)
 
     p_compile = sub.add_parser(
@@ -143,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_active.add_argument("--db", type=Path, required=True)
     p_active.add_argument("--split", choices=SPLITS, required=True)
-    p_active.add_argument("--exclude-db", type=Path, nargs="+", required=True)
+    p_active.add_argument("--exclude-db", type=Path, nargs="+", action="extend", required=True)
     p_active.add_argument("--golden", type=Path, default=GOLDEN_DIR)
     p_active.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
     p_active.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")

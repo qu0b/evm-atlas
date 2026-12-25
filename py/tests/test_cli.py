@@ -910,3 +910,17 @@ def test_llm_diagnose_never_prints_api_key(monkeypatch, capsys, mode):
     captured = capsys.readouterr()
     assert secret not in captured.out
     assert secret not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("command", "flag"),
+    [
+        (["sample-active", "--db", "x", "--split", "dev"], "--exclude-db"),
+        (["sample-catalog", "--db", "x", "--split", "dev"], "--exclude-db"),
+        (["check-split", "--db", "x"], "--against"),
+    ],
+)
+def test_repeated_catalog_flags_add_up(command, flag):
+    # Keeping only the last one would silently leave clones of the other catalogs in the split.
+    args = cli.build_parser().parse_args([*command, flag, "a", "b", flag, "c"])
+    assert getattr(args, flag[2:].replace("-", "_")) == [Path("a"), Path("b"), Path("c")]
