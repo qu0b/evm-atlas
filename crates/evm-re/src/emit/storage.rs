@@ -58,7 +58,12 @@ fn sanitize_identifier(raw: &str) -> String {
     }
 }
 
-pub(crate) fn write_storage(out: &mut String, analysis: &ContractAnalysis) {
+/// `taken` holds the contract-level identifiers already used by recovered declarations.
+pub(crate) fn write_storage(
+    out: &mut String,
+    analysis: &ContractAnalysis,
+    taken: &BTreeSet<String>,
+) {
     if analysis.symbolic.storage_slots.is_empty() {
         return;
     }
@@ -82,7 +87,7 @@ pub(crate) fn write_storage(out: &mut String, analysis: &ContractAnalysis) {
         };
         let mut name = format!("{prefix}{id}");
         let mut counter = 2usize;
-        while !used_names.insert(name.clone()) {
+        while taken.contains(&name) || !used_names.insert(name.clone()) {
             name = format!("{prefix}{id}_{counter}");
             counter += 1;
         }

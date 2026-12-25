@@ -477,7 +477,7 @@ fn malicious_signatures_are_rejected_or_normalized_never_injected() {
         "event Transfer(address,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
     ));
     assert!(out.contains(
-        "event SafeEvent(bytes,(address,uint256)[]); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
+        "event SafeEvent(bytes,Struct_0[]); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
     ));
     assert!(out.contains("// event UnknownEvent_bbbbbbbb (LOG1,"));
 
@@ -587,14 +587,13 @@ fn signatures_normalize_data_locations_tuple_types_and_whitespace() {
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
 
     assert!(out.contains(
-        "function withRefs(string calldata,bytes calldata,uint256[] calldata,(address,uint256)[] calldata,(address,bytes) calldata,bytes32,address) external view {"
+        "function withRefs(string calldata,bytes calldata,uint256[] calldata,Struct_0[] calldata,Struct_1 calldata,bytes32,address) external view {"
     ));
     assert!(out.contains("function transferFrom(address,uint256) external {"));
-    assert!(
-        out.contains(
-            "event TransferWithRefs(address,string,bytes,(address,uint256)[],uint256[2]);"
-        )
-    );
+    assert!(out.contains("event TransferWithRefs(address,string,bytes,Struct_0[],uint256[2]);"));
+    // Solidity has no inline tuple types; tuples are declared as structs with the same encoding.
+    assert!(out.contains("struct Struct_0 { address field0; uint256 field1; }"));
+    assert!(out.contains("struct Struct_1 { address field0; bytes field1; }"));
     assert!(out.contains("event Deposit(string,uint256[]);"));
     assert!(!out.contains("indexed"));
     assert!(!out.contains("memory"));

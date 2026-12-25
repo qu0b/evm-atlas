@@ -1,3 +1,4 @@
+use super::structs::StructRegistry;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_line_comment};
 use crate::ContractAnalysis;
 use crate::selector::EventTopic;
@@ -21,15 +22,20 @@ fn topic_fragment(topic0: &str) -> String {
     }
 }
 
-pub(crate) fn write_events(
-    out: &mut String,
-    analysis: &ContractAnalysis,
-    ev_names: &BTreeMap<String, Vec<String>>,
-) {
-    if analysis.dispatch.events.is_empty() {
-        return;
-    }
+pub(crate) enum EventDecl {
+    Declared(ParsedSig),
+    /// A resolved event whose declaration would clash with an earlier one.
+    Clash(ParsedSig),
+    Unresolved,
+}
 
+/// Pick a declaration for each recovered topic0. Names in `taken` (functions and the contract)
+/// cannot be events as well; the names of declared events are added to it.
+pub(crate) fn plan<'a>(
+    analysis: &'a ContractAnalysis,
+    ev_names: &BTreeMap<String, Vec<String>>,
+    taken: &mut BTreeSet<String>,
+) -> Vec<(&'a EventTopic, EventDecl)> {
     let mut rows: Vec<(&EventTopic, Vec<ParsedSig>)> = analysis
         .dispatch
         .events
@@ -63,35 +69,62 @@ pub(crate) fn write_events(
             .then_with(|| a.pc.cmp(&b.pc))
     });
 
-    let _ = writeln!(out, "    // --- Recovered Events ---");
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for (ev, candidates) in rows {
+    let mut event_names: BTreeSet<String> = BTreeSet::new();
+    let planned = rows
+        .into_iter()
+        .map(|(ev, candidates)| {
+            let chosen = candidates
+                .iter()
+                .find(|sig| !emitted.contains(&sig.canonical) && !taken.contains(&sig.name));
+            let decl = if let Some(sig) = chosen {
+                emitted.insert(sig.canonical.clone());
+                event_names.insert(sig.name.clone());
+                EventDecl::Declared(sig.clone())
+            } else if let Some(sig) = candidates.into_iter().next() {
+                EventDecl::Clash(sig)
+            } else {
+                EventDecl::Unresolved
+            };
+            (ev, decl)
+        })
+        .collect();
+    taken.append(&mut event_names);
+    planned
+}
+
+pub(crate) fn write_events(
+    out: &mut String,
+    rows: &[(&EventTopic, EventDecl)],
+    structs: &mut StructRegistry,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "    // --- Recovered Events ---");
+    for (ev, decl) in rows {
         let safe_topic = sanitize_line_comment(&ev.topic0);
-        if let Some(sig) = candidates
-            .iter()
-            .find(|sig| !emitted.contains(&sig.canonical))
-        {
-            emitted.insert(sig.canonical.clone());
-            let _ = writeln!(
+        let _ = match decl {
+            EventDecl::Declared(sig) => writeln!(
                 out,
-                "    event {}; // topic0={safe_topic} log_arity={}",
-                sig.declaration, ev.log_arity
-            );
-        } else if let Some(sig) = candidates.first() {
-            let _ = writeln!(
+                "    event {}({}); // topic0={safe_topic} log_arity={}",
+                sig.name,
+                structs.render_list(&sig.params),
+                ev.log_arity
+            ),
+            EventDecl::Clash(sig) => writeln!(
                 out,
                 "    // duplicate event declaration {} (topic0={safe_topic} log_arity={})",
                 sanitize_line_comment(&sig.canonical),
                 ev.log_arity
-            );
-        } else {
-            let _ = writeln!(
+            ),
+            EventDecl::Unresolved => writeln!(
                 out,
                 "    // event UnknownEvent_{} (LOG{}, topic0={safe_topic})",
                 topic_fragment(&ev.topic0),
                 ev.log_arity
-            );
-        }
+            ),
+        };
     }
     let _ = writeln!(out);
 }
