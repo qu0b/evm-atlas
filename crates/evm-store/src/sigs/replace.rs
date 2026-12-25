@@ -33,7 +33,12 @@ pub(super) fn replace<T>(
     }
     // Replace the file that a symbolic link points to, not the link.
     let target = match path.canonicalize() {
-        Ok(target) => target,
+        Ok(target) if target.is_file() => target,
+        // Refused before opening, which would block on a FIFO, and before leaving a lock file.
+        Ok(_) => bail!(SigsError::unreadable(
+            path,
+            "not a regular file".to_string()
+        )),
         Err(err) if err.kind() == ErrorKind::NotFound && !path.is_symlink() => path.to_path_buf(),
         Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
     };
@@ -89,22 +94,16 @@ fn copy_database(
         }
         _ => {}
     }
-    // Checked before opening: opening a FIFO would block.
-    match std::fs::metadata(target) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => bail!(SigsError::unreadable(
-            path,
-            "not a regular file".to_string()
-        )),
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("failed to open {}", path.display())),
-    }
     // Renaming would also replace a write-protected file, so ask for write access here.
-    let original = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(target)
-        .with_context(|| format!("failed to open signature db {} for writing", path.display()))?;
+    let original = match OpenOptions::new().read(true).write(true).open(target) {
+        Ok(original) => original,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("failed to open signature db {} for writing", path.display())
+            });
+        }
+    };
     read_only::wait_for_lock(path, lock_wait, || original.try_lock_shared())?;
     std::fs::copy(target, copy)
         .with_context(|| format!("failed to copy {} to {}", path.display(), copy.display()))?;
@@ -382,5 +381,6 @@ mod tests {
         assert!(replace(&dangling, Duration::ZERO, |db| insert(db, "no()")).is_err());
         assert!(dangling.is_symlink());
         assert!(replace(&dir.0, Duration::ZERO, |db| insert(db, "no()")).is_err());
+        assert!(!sibling(&dir.0, ".import.lock").exists());
     }
 }
