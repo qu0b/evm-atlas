@@ -117,6 +117,10 @@ impl<'a> Machine<'a> {
     fn draw(&self, tag: u8, key: U256) -> U256 {
         let limbs = key.0.iter().fold(mix(self.input.seed), |h, &l| mix(h ^ l));
         let hash = mix(limbs ^ u64::from(tag));
+        // Contracts often compare a stored address with the caller.
+        if tag == 0x54 && hash >> 62 == 0 {
+            return self.input.caller;
+        }
         self.input.pool[(hash % self.input.pool.len() as u64) as usize]
     }
 
