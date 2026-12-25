@@ -14,7 +14,8 @@ This directory holds the deterministic, network-free golden ABI corpus scored by
   directory, or a bytecode `codehash` that does not match the manifest.
 - Hand-assembled bytecode must also *behave* as its ABI declares: every function succeeds on
   zeroed arguments, and only `payable` ones accept value. `tests/golden_semantics.rs` in
-  `crates/evm-eval` executes each fixture to check this, because the scorer cannot notice it.
+  `crates/evm-eval` executes each fixture to check this, because the scorer cannot notice it. A proxy
+  must pass unknown calldata on unchanged to the implementation its storage names.
 
 ## Files
 

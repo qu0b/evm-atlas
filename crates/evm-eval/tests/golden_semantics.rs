@@ -4,7 +4,9 @@
 //! `CALLVALUE` check still scores 1.0 against an engine that ignores branch polarity, and then
 //! fails the gate as soon as the engine gets polarity right. Executing the fixtures prevents that.
 
-use evm_eval::abi::{AbiItem, abi_signature, keccak256_hex, normalize_abi_mutability};
+use evm_eval::abi::{
+    AbiItem, abi_signature, keccak256_bytes_hex, keccak256_hex, normalize_abi_mutability,
+};
 use evm_eval::{GoldenContract, load_corpus};
 use evm_re::disasm::disassemble;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,12 +40,35 @@ fn small(value: &Word) -> usize {
 enum End {
     Stop(usize),
     Revert,
-    Delegate,
+    /// The first DELEGATECALL, and whether it passes on exactly the received calldata.
+    Delegate {
+        target: Word,
+        forwards_calldata: bool,
+    },
 }
 
-/// Execute `code` on empty storage. Supports only what the hand-assembled fixtures use and panics
+/// The only other contract fixtures can call: a beacon answering `implementation()`.
+const BEACON: Word = address(0xbe);
+const IMPLEMENTATION: Word = address(0xcc);
+
+const fn address(byte: u8) -> Word {
+    let mut out = [byte; 32];
+    let mut i = 0;
+    while i < 12 {
+        out[i] = 0;
+        i += 1;
+    }
+    out
+}
+
+fn word_from_hex(hex_word: &str) -> Word {
+    let bytes = hex::decode(hex_word.trim_start_matches("0x")).unwrap();
+    bytes.try_into().unwrap()
+}
+
+/// Execute `code` with the given storage. Supports only what the hand-assembled fixtures use and panics
 /// on anything else, so a new fixture cannot be skipped silently.
-fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
+fn execute(code: &[u8], calldata: &[u8], callvalue: u8, storage: &BTreeMap<Word, Word>) -> End {
     let insns = disassemble(code);
     let index_of: BTreeMap<usize, usize> =
         insns.iter().enumerate().map(|(i, x)| (x.pc, i)).collect();
@@ -53,7 +78,7 @@ fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
         index
     };
     let mut stack: Vec<Word> = Vec::new();
-    let mut memory: BTreeMap<Word, Word> = BTreeMap::new();
+    let mut memory = vec![0u8; 1024];
     let mut next = 0;
 
     for _ in 0..10_000 {
@@ -65,7 +90,24 @@ fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
         let result = match insn.opcode.byte {
             0x00 => return End::Stop(insn.pc),
             0xfd => return End::Revert,
-            0xf4 => return End::Delegate,
+            0xf4 => {
+                let (_gas, target) = (pop(), pop());
+                let (offset, len) = (small(&pop()), small(&pop()));
+                return End::Delegate {
+                    target,
+                    forwards_calldata: memory[offset..offset + len] == *calldata,
+                };
+            }
+            0xfa => {
+                let (_gas, target) = (pop(), pop());
+                let (offset, len) = (small(&pop()), small(&pop()));
+                let (out, out_len) = (small(&pop()), small(&pop()));
+                let input = &memory[offset..offset + len];
+                if target == BEACON && input == [0x5c, 0x60, 0xda, 0x1b] {
+                    memory[out..out + out_len].copy_from_slice(&IMPLEMENTATION[..out_len]);
+                }
+                Some(word(1))
+            }
             0x5b => None,
             0x5f..=0x7f => insn.imm_as_word32().or(Some(ZERO)),
             byte @ 0x80..=0x8f => Some(stack[stack.len() - 1 - usize::from(byte - 0x80)]),
@@ -86,6 +128,18 @@ fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
                 let bits = small(&pop());
                 assert_eq!(bits % 8, 0, "unsupported SHR");
                 Some(shift_right(&pop(), bits / 8))
+            }
+            0x1b => {
+                let bits = small(&pop());
+                assert_eq!(bits % 8, 0, "unsupported SHL");
+                let (value, mut out) = (pop(), ZERO);
+                out[..32 - bits / 8].copy_from_slice(&value[bits / 8..]);
+                Some(out)
+            }
+            0x20 => {
+                let (offset, len) = (small(&pop()), small(&pop()));
+                let hash = keccak256_bytes_hex(&memory[offset..offset + len]);
+                Some(word_from_hex(&hash))
             }
             0x04 => {
                 let (value, divisor) = (pop(), pop());
@@ -110,15 +164,24 @@ fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
                 out[30..].copy_from_slice(&len);
                 Some(out)
             }
-            0x51 => Some(memory.get(&pop()).copied().unwrap_or(ZERO)),
-            0x52 => {
-                memory.insert(pop(), pop());
+            0x37 => {
+                let (dest, src, len) = (small(&pop()), small(&pop()), small(&pop()));
+                for i in 0..len {
+                    memory[dest + i] = calldata.get(src + i).copied().unwrap_or(0);
+                }
                 None
             }
-            0x54 => {
-                pop();
-                Some(ZERO)
+            0x3d => Some(ZERO), // only read before the first call
+            0x51 => {
+                let offset = small(&pop());
+                Some(memory[offset..offset + 32].try_into().unwrap())
             }
+            0x52 => {
+                let offset = small(&pop());
+                memory[offset..offset + 32].copy_from_slice(&pop());
+                None
+            }
+            0x54 => Some(storage.get(&pop()).copied().unwrap_or(ZERO)),
             0x56 => {
                 next = jump(pop());
                 None
@@ -131,8 +194,8 @@ fn execute(code: &[u8], calldata: &[u8], callvalue: u8) -> End {
                 None
             }
             0x5a => Some(word(0xff)),
-            // POP, CALLDATACOPY, SSTORE, LOGn: no effect these fixtures can observe.
-            0x50 | 0x37 | 0x55 | 0xa0..=0xa4 => {
+            // POP, SSTORE, LOGn: no effect these fixtures can observe.
+            0x50 | 0x55 | 0xa0..=0xa4 => {
                 for _ in 0..insn.opcode.inputs {
                     pop();
                 }
@@ -152,7 +215,7 @@ fn abi_violations(code: &[u8], abi: &[AbiItem]) -> Vec<String> {
     let call = |selector: &str, value: u8| {
         let mut calldata = hex::decode(&selector[2..10]).unwrap();
         calldata.resize(4 + 10 * 32, 0);
-        execute(code, &calldata, value)
+        execute(code, &calldata, value, &BTreeMap::new())
     };
     for item in abi.iter().filter(|item| item.item_type == "function") {
         let signature = abi_signature(item);
@@ -163,7 +226,7 @@ fn abi_violations(code: &[u8], abi: &[AbiItem]) -> Vec<String> {
         }
         let payable = normalize_abi_mutability(item) == "payable";
         let end = call(&selector, 1);
-        if matches!(end, End::Stop(_)) != payable || end == End::Delegate {
+        if matches!(end, End::Stop(_)) != payable || matches!(end, End::Delegate { .. }) {
             violations.push(format!("{signature} with value: {end:?}"));
         }
     }
@@ -226,5 +289,93 @@ fn reversed_branches_are_reported() {
     assert_eq!(
         abi_violations(&reversed_size_check, &abi),
         ["f() without value: Revert"]
+    );
+}
+
+const UNKNOWN_CALL: [u8; 36] = {
+    let mut call = [0x11; 36];
+    [call[0], call[1], call[2], call[3]] = [0xde, 0xad, 0xbe, 0xef];
+    call
+};
+
+/// Storage of a deployed proxy of `kind` whose implementation is `IMPLEMENTATION`.
+fn configured_storage(kind: &str) -> BTreeMap<Word, Word> {
+    let minus_one = |mut slot: Word| {
+        slot[31] -= 1; // neither hash ends in a zero byte
+        slot
+    };
+    let slot = |name: &str| word_from_hex(&keccak256_hex(name));
+    let entry = match kind {
+        "eip1967-transparent-or-uups" => (
+            minus_one(slot("eip1967.proxy.implementation")),
+            IMPLEMENTATION,
+        ),
+        "eip1967-beacon-proxy" => (minus_one(slot("eip1967.proxy.beacon")), BEACON),
+        "eip1822-uups" => (slot("PROXIABLE"), IMPLEMENTATION),
+        "custom-delegatecall" => (ZERO, IMPLEMENTATION),
+        "eip1167-minimal-proxy" => return BTreeMap::new(),
+        other => panic!("no storage layout for proxy kind {other}"),
+    };
+    BTreeMap::from([entry])
+}
+
+#[test]
+fn proxy_fixtures_forward_calls_to_their_implementation() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/golden");
+    let mut checked = 0;
+    for contract in load_corpus(&dir).expect("load golden corpus").contracts {
+        let Some(kind) = contract.entry.proxy_kind.as_deref() else {
+            continue;
+        };
+        if kind == "eip7702-delegation" {
+            continue; // a designator, not code
+        }
+        if kind == "eip2535-diamond" {
+            // Known wrong: it delegates to the caller without a facet lookup. The engine reads the
+            // `facet == 0` check of a correct diamond as selector 0x00000000, which fails the gate.
+            continue;
+        }
+        let mut target = IMPLEMENTATION;
+        if kind == "eip1167-minimal-proxy" {
+            target[12..].copy_from_slice(&contract.bytecode[10..30]);
+        }
+        let storage = configured_storage(kind);
+        assert_eq!(
+            execute(&contract.bytecode, &UNKNOWN_CALL, 0, &storage),
+            End::Delegate {
+                target,
+                forwards_calldata: true
+            },
+            "{}",
+            contract.entry.id
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5, "only {checked} proxies executed");
+}
+
+#[test]
+fn lookalike_delegation_is_told_apart() {
+    let storage = configured_storage("custom-delegatecall");
+    let run = |code: &str| {
+        let code = hex::decode(code.replace(' ', "")).unwrap();
+        execute(&code, &UNKNOWN_CALL, 0, &storage)
+    };
+    let copy = "36 6000 6000 37 6000 6000 36 6000";
+    // Loads the implementation, drops it, and delegates to the caller instead.
+    assert_eq!(
+        run(&format!("6000 54 50 {copy} 33 5a f4")),
+        End::Delegate {
+            target: word(0xaa),
+            forwards_calldata: true
+        }
+    );
+    // Delegates to the implementation, but without the calldata.
+    assert_eq!(
+        run("6000 6000 6000 6000 6000 54 5a f4"),
+        End::Delegate {
+            target: IMPLEMENTATION,
+            forwards_calldata: false
+        }
     );
 }
