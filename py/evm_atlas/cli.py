@@ -192,6 +192,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_generate.add_argument("--db", type=Path, required=True)
     p_generate.add_argument("--count", type=int, default=300)
+    p_generate.add_argument(
+        "--rare-settings",
+        action="store_true",
+        help="Also draw solc settings that hardly any contract uses, such as the SSA code generator",
+    )
 
     p_suite = sub.add_parser(
         "generate-suite",
@@ -488,7 +493,14 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "generate-catalog":
         compilers = [load_compiler(path) for path in args.compilers]
-        stats = generate_catalog(args.db, compilers, args.count, seed=args.seed, jobs=args.jobs)
+        stats = generate_catalog(
+            args.db,
+            compilers,
+            args.count,
+            seed=args.seed,
+            jobs=args.jobs,
+            rare=args.rare_settings,
+        )
         print(json.dumps(stats, indent=2))
         return 0
 

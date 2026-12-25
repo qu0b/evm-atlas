@@ -41,6 +41,7 @@ Version = tuple[int, int, int]
 OLDEST_SOLC: Version = (0, 4, 22)
 _SOLC_TIMEOUT_SECONDS = 60
 _MAX_CODE_SIZE = 24_576
+_MAX_REJECTED = 200  # in a row. With rare settings, about half of the programs are rejected.
 _LOOSE_MUTABILITY = "can be restricted to"
 _SOURCE, _CONTRACT = "generated.sol", "Generated"
 # Declares the namespaced structs as plain variables, so that solc prints their layout.
@@ -126,7 +127,7 @@ def load_compiler(path: str) -> Compiler:
 
 
 def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
-    """Draw settings that `version` accepts, with rare ones as likely as common ones."""
+    """Draw settings that `version` accepts, with uncommon ones as likely as common ones."""
     settings: dict[str, Any] = {
         "optimizer": {"enabled": rng.random() < 0.75, "runs": rng.choice([1, 200, 1_000_000])}
     }
@@ -135,6 +136,28 @@ def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
         settings["evmVersion"] = rng.choice(forks[version >= (0, 9, 0) :])  # 0.9 lacks byzantium
     if version >= (0, 8, 13) and rng.random() < 0.5:
         settings["viaIR"] = True
+    return settings
+
+
+def rare_settings(rng: random.Random, version: Version) -> dict[str, Any]:
+    """Like `random_settings`, with options that change the generated code and are hardly ever used."""
+    settings = random_settings(rng, version)
+    if version >= (0, 6, 3) and rng.random() < 0.5:
+        settings["debug"] = {"revertStrings": rng.choice(["debug", "strip"])}
+    if version >= (0, 8, 35) and rng.random() < 0.5:
+        settings |= {"viaIR": True, "viaSSACFG": True, "experimental": True}
+    if version >= (0, 5, 5) and rng.random() < 0.5:
+        # Each step of the optimizer on its own.
+        steps = ["peephole", "jumpdestRemover", "orderLiterals", "deduplicate", "cse"]
+        if version >= (0, 8, 5):
+            steps.append("inliner")
+        details: dict[str, Any] = {step: rng.random() < 0.5 for step in steps}
+        details["constantOptimizer"] = rng.random() < 0.5
+        if version >= (0, 6, 0):
+            details["yul"] = "viaIR" in settings or rng.random() < 0.5
+            if details["yul"]:
+                details["yulDetails"] = {"stackAllocation": rng.random() < 0.7}
+        settings["optimizer"]["details"] = details
     return settings
 
 
@@ -1004,12 +1027,14 @@ def _deploy(contract: dict[str, Any]) -> bytes:
     return bytes(code)
 
 
-def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str:
+def generate_contract(
+    compiler: Compiler, rng: random.Random, *, rare: bool = False
+) -> Generated | str:
     """Generate and compile one contract; return why the compiler rejected it otherwise."""
     if compiler.name == "vyper":
         outcome = generate_vyper(compiler.path, compiler.version, rng)
         return outcome if isinstance(outcome, str) else Generated(compiler, *outcome)
-    settings = random_settings(rng, compiler.version)
+    settings = (rare_settings if rare else random_settings)(rng, compiler.version)
     # Without an EVM version, solc targets the newest fork it knows.
     can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
     create2 = compiler.version >= (0, 6, 2) and settings.get("evmVersion") != "byzantium"
@@ -1066,20 +1091,26 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
 
 
 def generate_contracts(
-    compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
+    compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4, rare: bool = False
 ) -> tuple[list[Generated], dict[str, int]]:
     """Generate `count` contracts, spread evenly over `compilers`, and count the rejected programs.
 
-    The same seed and compilers give the same contracts. A program its compiler rejects is replaced.
+    The same arguments give the same contracts. A program its compiler rejects is replaced, but a
+    compiler that rejects `_MAX_REJECTED` in a row is an error, not a reason to try forever.
     """
     rejected: Counter[str] = Counter()
 
     def generate(index: int) -> Generated:
         rng = random.Random(f"{seed}:{index}")
         compiler = compilers[index % len(compilers)]
-        while isinstance(outcome := generate_contract(compiler, rng), str):
+        for _ in range(_MAX_REJECTED):
+            outcome = generate_contract(compiler, rng, rare=rare)
+            if not isinstance(outcome, str):
+                return outcome
             rejected[outcome] += 1
-        return outcome
+        raise ValueError(
+            f"{compiler.path} rejected {_MAX_REJECTED} programs in a row, the last one: {outcome}"
+        )
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         contracts = list(pool.map(generate, range(count)))
@@ -1087,12 +1118,18 @@ def generate_contracts(
 
 
 def generate_catalog(
-    db_path: Path, compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4
+    db_path: Path,
+    compilers: list[Compiler],
+    count: int,
+    *,
+    seed: int,
+    jobs: int = 4,
+    rare: bool = False,
 ) -> dict[str, Any]:
     """Add `count` contracts of `generate_contracts` to a dev catalog."""
     cli_bin = find_rust_cli()
     mark_split(db_path, "dev")
-    contracts, rejected = generate_contracts(compilers, count, seed=seed, jobs=jobs)
+    contracts, rejected = generate_contracts(compilers, count, seed=seed, jobs=jobs, rare=rare)
     rows, ground_truth = [], {}
     for index, contract in enumerate(contracts):
         # Not a real address: the catalog links code to its ground truth by address.

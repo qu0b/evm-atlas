@@ -12,7 +12,7 @@ import pytest
 
 from evm_atlas import cli, generated
 from evm_atlas.code_truth import own_code
-from evm_atlas.generated import Compiler, load_compiler, random_settings
+from evm_atlas.generated import Compiler, load_compiler, random_settings, rare_settings
 from evm_atlas.split import keccak_hex
 
 VERSIONS = [
@@ -415,8 +415,8 @@ def test_crashing_solc_is_a_rejection(tmp_path):
 def test_generate_catalog_replaces_rejected_programs(tmp_path, monkeypatch, capsys):
     calls = []
 
-    def generate(compiler, rng):
-        calls.append(compiler.path)
+    def generate(compiler, rng, *, rare):
+        calls.append((compiler.path, rare))
         draw = rng.random()
         if draw < 0.5:
             return "stack too deep"
@@ -436,15 +436,39 @@ def test_generate_catalog_replaces_rejected_programs(tmp_path, monkeypatch, caps
     assert cli.main(argv) == 0
     stats = json.loads(capsys.readouterr().out)
     assert stats == {"generated": 6, "rejected": {"stack too deep": len(calls) - 6}}
-    assert set(calls) == set(solcs)
+    assert set(calls) == {(solc, False) for solc in solcs}
     assert ingested["source"] == "generated"
     assert {row["address"] for row in ingested["rows"]} == set(ingested["truth"])
     split = sqlite3.connect(db).execute("SELECT value FROM catalog_meta").fetchone()
     assert split == ("dev",)
 
     first = ingested["rows"]
-    assert cli.main(argv) == 0
+    calls.clear()
+    assert cli.main([*argv, "--rare-settings"]) == 0
     assert ingested["rows"] == first
+    assert {rare for _, rare in calls} == {True}
+
+
+def test_a_compiler_that_rejects_everything_is_an_error(tmp_path):
+    """solc 0.8.4 does so for a setting that it does not know. Drawing again would never end."""
+    output = {"errors": [{"severity": "error", "message": 'Unknown key "inliner"'}]}
+    compiler = load_compiler(write_solc(tmp_path / "solc", output))
+    with pytest.raises(ValueError, match='solc rejected 200 .* Unknown key "inliner"'):
+        generated.generate_contracts([compiler], 1, seed=1)
+
+
+@pytest.mark.parametrize("version", [*VERSIONS, (0, 8, 35)])
+def test_rare_settings_are_those_that_the_version_supports(version):
+    drawn = [rare_settings(random.Random(seed), version) for seed in range(200)]
+    assert any("debug" in s for s in drawn) == (version >= (0, 6, 3))
+    assert any("viaSSACFG" in s for s in drawn) == (version >= (0, 8, 35))
+    assert all({"viaIR", "experimental"} <= s.keys() for s in drawn if "viaSSACFG" in s)
+    details = [s["optimizer"]["details"] for s in drawn if "details" in s["optimizer"]]
+    assert bool(details) == (version >= (0, 5, 5))
+    assert any("yul" in d for d in details) == (version >= (0, 6, 0))
+    assert any("inliner" in d for d in details) == (version >= (0, 8, 5))
+    # via-IR needs the Yul optimizer to make room on the stack.
+    assert all(s["optimizer"].get("details", {}).get("yul", True) for s in drawn if "viaIR" in s)
 
 
 def _installed_solc():
