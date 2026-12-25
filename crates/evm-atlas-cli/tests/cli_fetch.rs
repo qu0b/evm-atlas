@@ -64,6 +64,8 @@ struct MockState {
     storage: HashMap<(String, String), String>,
     call_results: HashMap<(String, String), String>,
     failing_calls: HashSet<(String, String)>,
+    /// Calls made by a traced contract. `DATA` in their input is the calldata it received.
+    traced_calls: HashMap<String, Vec<Value>>,
     method_errors: HashMap<String, String>,
     http_errors: HashMap<String, u16>,
     eth_call_requests: Vec<(String, String)>,
@@ -101,6 +103,12 @@ impl MockState {
     fn with_failing_call(mut self, to: &str, data: &str) -> Self {
         self.failing_calls
             .insert((to.to_ascii_lowercase(), data.to_ascii_lowercase()));
+        self
+    }
+
+    fn with_traced_calls(mut self, addr: &str, calls: &[Value]) -> Self {
+        self.traced_calls
+            .insert(addr.to_ascii_lowercase(), calls.to_vec());
         self
     }
 
@@ -330,6 +338,16 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
                 .cloned()
                 .unwrap_or_else(|| "0x".to_string());
             Ok(json!(result))
+        }
+        "debug_traceCall" if !state.traced_calls.is_empty() => {
+            let field = |key: &str| params[0][key].as_str().unwrap_or("").to_ascii_lowercase();
+            let (to, data) = (field("to"), field("data"));
+            let mut calls = state.traced_calls.get(&to).cloned().unwrap_or_default();
+            for call in &mut calls {
+                let input = call["input"].as_str().unwrap_or("");
+                call["input"] = json!(input.replace("DATA", &data));
+            }
+            Ok(json!({"type": "CALL", "to": to, "input": data, "calls": calls}))
         }
         _ => Err(format!("unsupported method {method}")),
     }
@@ -901,4 +919,160 @@ fn fetch_ignores_admin_slot_as_implementation() {
     assert!(persisted_address(&db, &admin).is_none());
     assert_eq!(mock.requests_for("eth_getCode").len(), 1);
     assert!(mock.requests_for("eth_getStorageAt").is_empty());
+}
+
+/// Forwards every call to the address in slot 9, which starts at the second byte of the word.
+const PACKED_SLOT_PROXY: &str = "0x365f5f375f5f365f60095460081c5af43d5f5f3e3d5ff3";
+
+fn traced(kind: &str, from: &str, to: &str, input: &str) -> Value {
+    json!({"type": kind, "from": from, "to": to, "input": input})
+}
+
+/// Fetch one contract, and return the recorded implementation and what was printed as a warning.
+fn fetch_implementation(mock: &MockRpc, tag: &str, proxy: &str) -> (Option<String>, String) {
+    let dir = TempDir::new(tag);
+    let db = dir.db();
+    let output = run_fetch(mock.url(), &db, &[proxy, "--block", "100"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let row = persisted_address(&db, proxy).expect("proxy row");
+    (row.proxy_impl_addr, stderr(&output))
+}
+
+#[test]
+fn fetch_asks_the_node_where_a_proxy_without_a_known_slot_forwards() {
+    let proxy = pad_address("7ace1");
+    let registry = pad_address("7ace2");
+    let implementation = pad_address("7ace3");
+    for (tag, input) in [
+        ("trace", "DATA"),
+        (
+            "trace-appended",
+            "DATA00000000000000000000000000000000000000ff0014",
+        ),
+    ] {
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&proxy, PACKED_SLOT_PROXY)
+                .with_traced_calls(
+                    &proxy,
+                    &[
+                        traced("STATICCALL", &proxy, &registry, "0xbf40fac1"),
+                        traced("DELEGATECALL", &proxy, &implementation, input),
+                    ],
+                ),
+        );
+        let (found, warnings) = fetch_implementation(&mock, tag, &proxy);
+        assert_eq!(found.as_ref(), Some(&implementation), "{tag}");
+        assert_eq!(warnings, "");
+        let requests = mock.requests_for("debug_traceCall");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0][1], "0x64", "same block as the code");
+        assert_eq!(requests[0][2]["tracer"], "callTracer");
+    }
+}
+
+#[test]
+fn fetch_takes_no_other_call_for_a_forwarded_one() {
+    let proxy = pad_address("7ace4");
+    let other = pad_address("7ace5");
+    let library = pad_address("7ace6");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, PACKED_SLOT_PROXY)
+            .with_traced_calls(
+                &proxy,
+                &[
+                    traced("DELEGATECALL", &proxy, &library, "0x5266c492"),
+                    traced("CALL", &proxy, &other, "DATA"),
+                    traced("STATICCALL", &proxy, &other, "DATA"),
+                    traced("CALLCODE", &proxy, &other, "DATA"),
+                    traced("DELEGATECALL", &other, &library, "DATA"),
+                ],
+            ),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-negative", &proxy);
+    assert_eq!(found, None);
+    assert_eq!(warnings, "", "the node answered, so nothing is unknown");
+}
+
+/// Seen on mainnet: the implementation calls itself until the gas runs out.
+#[test]
+fn fetch_reads_a_trace_of_any_depth() {
+    let proxy = pad_address("7acef");
+    let implementation = pad_address("7acf0");
+    let mut nested = json!([]);
+    for _ in 0..500 {
+        nested = json!([{"type": "CALL", "calls": nested}]);
+    }
+    let mut call = traced("DELEGATECALL", &proxy, &implementation, "DATA");
+    call["calls"] = nested;
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, PACKED_SLOT_PROXY)
+            .with_traced_calls(&proxy, &[call]),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-deep", &proxy);
+    assert_eq!(found, Some(implementation));
+    assert_eq!(warnings, "");
+}
+
+#[test]
+fn fetch_traces_only_when_storage_gives_no_answer() {
+    let plain = pad_address("7ace7");
+    let proxy = pad_address("7ace8");
+    let implementation = pad_address("7ace9");
+    let wrong = traced("DELEGATECALL", &proxy, &pad_address("bad"), "DATA");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&plain, STANDARD_CODE)
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_traced_calls(&proxy, &[wrong]),
+    );
+    assert_eq!(fetch_implementation(&mock, "no-proxy", &plain).0, None);
+    assert_eq!(
+        fetch_implementation(&mock, "known-slot", &proxy).0,
+        Some(implementation)
+    );
+    assert!(mock.requests_for("debug_traceCall").is_empty());
+}
+
+#[test]
+fn fetch_reports_an_implementation_that_it_could_not_find() {
+    let proxy = pad_address("7acea");
+    let mock = MockRpc::start(MockState::new().with_code(&proxy, PACKED_SLOT_PROXY));
+    let (found, warnings) = fetch_implementation(&mock, "trace-unsupported", &proxy);
+    assert_eq!(found, None);
+    assert!(warnings.contains(&proxy), "{warnings}");
+    assert!(warnings.contains("implementation not found"), "{warnings}");
+    assert!(warnings.contains("unsupported method"), "{warnings}");
+}
+
+#[test]
+fn fetch_finds_the_implementation_when_storage_or_beacon_give_none() {
+    let proxy = pad_address("7aceb");
+    let beacon = pad_address("7acec");
+    let implementation = pad_address("7aced");
+    let state = |slot: &str| {
+        MockState::new()
+            .with_code(&proxy, &slot_bytecode(slot))
+            .with_traced_calls(
+                &proxy,
+                &[traced("DELEGATECALL", &proxy, &implementation, "DATA")],
+            )
+    };
+    let mock = MockRpc::start(
+        state(EIP1967_IMPL_SLOT).with_method_error("eth_getStorageAt", "storage unavailable"),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-storage-error", &proxy);
+    assert_eq!(found.as_ref(), Some(&implementation));
+    assert!(warnings.contains("storage unavailable"), "{warnings}");
+
+    let mock = MockRpc::start(
+        state(EIP1967_BEACON_SLOT)
+            .with_storage(&proxy, EIP1967_BEACON_SLOT, &word(&beacon[2..]))
+            .with_failing_call(&beacon, IMPLEMENTATION_SELECTOR),
+    );
+    let (found, _) = fetch_implementation(&mock, "trace-beacon", &proxy);
+    assert_eq!(found, Some(implementation));
 }

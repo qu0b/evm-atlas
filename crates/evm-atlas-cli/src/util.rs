@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
 use evm_re::decode_hex_bytecode;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::io::Read;
 
@@ -21,19 +23,36 @@ pub fn load_bytecode_arg(arg: &str) -> Result<Vec<u8>> {
     decode_hex_bytecode(&raw_hex).context("invalid hex bytecode")
 }
 
+#[derive(Deserialize)]
+struct RpcResponse<T> {
+    error: Option<Value>,
+    result: Option<T>,
+}
+
 pub fn rpc_call(
     client: &reqwest::blocking::Client,
     rpc: &str,
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    rpc_call_as(client, rpc, method, params)
+}
+
+/// Like [`rpc_call`], for results of which only some fields are needed. The others can be nested
+/// to any depth, which [`Value`] refuses.
+pub fn rpc_call_as<T: DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    rpc: &str,
+    method: &str,
+    params: Value,
+) -> Result<T> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params,
     });
-    let resp: Value = client
+    let resp: RpcResponse<T> = client
         .post(rpc)
         .json(&body)
         .send()
@@ -42,12 +61,10 @@ pub fn rpc_call(
         .context("RPC returned HTTP error")?
         .json()
         .context("invalid JSON from RPC")?;
-    if let Some(err) = resp.get("error") {
+    if let Some(err) = resp.error {
         bail!("RPC error for {method}: {err}");
     }
-    resp.get("result")
-        .cloned()
-        .context("missing JSON-RPC result field")
+    resp.result.context("missing JSON-RPC result field")
 }
 
 pub fn parse_block_num(block: &str) -> Option<u64> {
