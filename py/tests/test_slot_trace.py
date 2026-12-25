@@ -78,6 +78,14 @@ def test_mapping_in_a_namespace_and_with_a_string_key():
     assert used(code, [keccak(named)], [named]) == {("mappings", 5)}
 
 
+@pytest.mark.parametrize("length", [45, 64, 96])
+def test_text_that_is_hashed_into_a_position_is_no_mapping(length):
+    text = (b"org.example.contract.storage.position.of.the.owner" * 2)[:length]
+    code = push(5) + b"\xfe" + text + SOLC
+    assert used(code, [keccak(text)], [text]) == set()
+    assert used(code, [keccak(text + word(5))], [text + word(5)]) == {("mappings", 5)}
+
+
 def test_members_of_a_struct_at_a_constant():
     code = push(5, NAMESPACE) + SOLC
     assert used(code, [NAMESPACE + 2, NAMESPACE + 255]) == {

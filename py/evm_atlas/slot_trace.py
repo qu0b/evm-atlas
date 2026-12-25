@@ -123,6 +123,8 @@ class SlotResolver:
 
     def _mapping_slot(self, raw: bytes) -> int | None:
         """The slot word of a mapping hash: solc hashes `key . slot`, Vyper `slot . key`."""
+        if all(0x20 <= byte < 0x7F for byte in raw[-32:]):
+            return None  # the end of a text such as "org.example.storage.position", not a slot
         first, last = int.from_bytes(raw[:32], "big"), int.from_bytes(raw[-32:], "big")
         if len(raw) != 64:
             return last  # solc does not pad `string` and `bytes` keys
