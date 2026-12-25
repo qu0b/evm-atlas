@@ -8,7 +8,7 @@
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
-//! - [`bodies`] and [`follow`]: bodies of functions that only return something
+//! - [`bodies`] and [`follow`]: bodies of functions that only return something or fail
 //! - [`returns`]: return types, read from how the code encodes its results
 //! - [`vyper`]: types of results and storage variables for Vyper, which cleans neither
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
@@ -62,7 +62,8 @@ pub fn emit_solidity_skeleton(
 }
 
 /// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
-/// shows, and with the bodies of functions that only return something. `code` is the runtime that `analysis` describes.
+/// shows, and with the bodies of functions that only return something or fail. `code` is the runtime that
+/// `analysis` describes.
 pub fn emit_solidity_skeleton_with_code(
     code: &[u8],
     analysis: &ContractAnalysis,

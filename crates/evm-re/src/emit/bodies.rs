@@ -1,15 +1,17 @@
 //! Bodies of functions that do nothing but return something.
 //!
-//! [`follow`](super::follow) runs a call with unknown but well-formed arguments. If there is only one
-//! way through the code, the bytes that it returns are all that the function does, and each of them is
-//! known or comes from an argument or a variable. A body is written if those bytes are exactly what
-//! Solidity returns for an expression of the declared variables, so the body does what the code does in
-//! every state of the chain. Everything else keeps an empty body.
+//! [`follow`](super::follow) runs a call with unknown but well-formed arguments. The bytes that it returns
+//! are all that the function does, and each of them is known or comes from an argument or a variable. A
+//! body is written if those bytes are exactly what Solidity returns for an expression of the declared
+//! variables, and if everything that decides which way the call goes is such an expression too. So the
+//! body does what the code does in every state of the chain. Everything else keeps an empty body.
 //!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
 
-use super::follow::{Byte, Bytes, Call, End, Program, Source, Sources, ZERO, known, literal};
+use super::follow::{
+    Byte, Bytes, Call, End, MAX_FORKS, Program, Source, Sources, ZERO, known, literal,
+};
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
 use super::types::{AbiType, TypeBase};
@@ -62,6 +64,26 @@ pub(super) struct Body {
     pub(super) names_results: bool,
 }
 
+/// Statements that a call ends with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ending {
+    /// `return` with this `bool`.
+    Flag(String),
+    /// `revert` with this text, or with nothing.
+    Revert(String),
+    Other(String),
+}
+
+impl Ending {
+    fn text(&self) -> String {
+        match self {
+            Self::Flag(value) => format!("return {value};"),
+            Self::Revert(reason) => format!("revert({reason});"),
+            Self::Other(text) => text.clone(),
+        }
+    }
+}
+
 /// An expression, with its Solidity type.
 type Typed = (String, String);
 
@@ -109,68 +131,22 @@ impl<'a> Bodies<'a> {
         };
         let calldata = speller.calldata(&function.selector)?;
         let is_payable = function.mutability == Mutability::Payable;
-        let end = self.follow(&calldata, is_payable, &[], &mut speller.sources);
-        let is_revert = matches!(end, Some(End::Revert(_)));
+        let is_text = matches!(returns, [ty] if ty.canonical() == "string");
+        let end = self.follow(&calldata, is_payable, &[], &mut speller.sources, MAX_FORKS);
         let slots = speller.params.len() + returns.len();
         let is_too_wide =
             speller.params.len() > MAX_PARAMETERS || slots > MAX_PARAMETERS_AND_RESULTS;
-        if is_too_wide && !is_revert {
+        if is_too_wide && !matches!(end, Some(End::Revert(_))) {
             return None;
         }
-        let mut names_results = false;
-        let text = match end {
-            Some(End::Return(data)) => match returns {
-                [] => return None,
-                [ty] if ty.canonical() == "string" => {
-                    format!("return {};", literal_text(&data)?)
-                }
-                _ => {
-                    let words = data.chunks_exact(32);
-                    if words.len() != returns.len() || !words.remainder().is_empty() {
-                        return None;
-                    }
-                    let values: Option<Vec<String>> = (words.zip(returns))
-                        .map(|(word, ty)| {
-                            let word = std::array::from_fn(|i| word[31 - i]);
-                            speller.spell(&word, elementary(ty)?)
-                        })
-                        .collect();
-                    let values = values?;
-                    names_results = values.len() > MAX_RETURNED_AT_ONCE;
-                    if names_results {
-                        let assigned = (values.iter().enumerate())
-                            .map(|(number, value)| format!("{RESULT}{number} = {value};"));
-                        assigned.collect::<Vec<_>>().join(" ")
-                    } else if values.len() > 1 {
-                        format!("return ({});", values.join(", "))
-                    } else {
-                        format!("return {};", values.join(""))
-                    }
-                }
-            },
-            // Without the signature, this may just be the check of the arguments.
-            Some(End::Revert(data)) => {
-                params?;
-                match data.as_slice() {
-                    [] => "revert();".to_string(),
-                    [selector @ .., _] if selector.len() >= 4 => {
-                        let is_error = (data[..4].iter().zip([0x08, 0xc3, 0x79, 0xa0]))
-                            .all(|(byte, expected)| *byte == Byte::Literal(expected));
-                        if !is_error {
-                            return None;
-                        }
-                        format!("revert({});", literal_text(&data[4..])?)
-                    }
-                    _ => return None,
-                }
+        let ending = end.and_then(|end| speller.ending(&end, params.is_some(), returns));
+        let text = match ending {
+            Some(ending) => ending.text(),
+            None if is_text => {
+                let text = self.text_variable(&calldata, is_payable, &mut speller)?;
+                format!("return {text};")
             }
-            None => match returns {
-                [ty] if ty.canonical() == "string" => {
-                    let text = self.text_variable(&calldata, is_payable, &mut speller)?;
-                    format!("return {text};")
-                }
-                _ => return None,
-            },
+            None => return None,
         };
         if speller.uses_state && function.mutability == Mutability::Pure {
             return None;
@@ -178,7 +154,7 @@ impl<'a> Bodies<'a> {
         Some(Body {
             text,
             names_arguments: speller.uses_arguments,
-            names_results,
+            names_results: returns.len() > MAX_RETURNED_AT_ONCE,
         })
     }
 
@@ -188,6 +164,7 @@ impl<'a> Bodies<'a> {
         is_payable: bool,
         storage: &[(Bytes, Bytes)],
         sources: &mut Sources,
+        forks: usize,
     ) -> Option<End> {
         let program = Program {
             code: self.code,
@@ -209,7 +186,7 @@ impl<'a> Bodies<'a> {
             };
             let limit = self.budget.min(MAX_CALL_WORK);
             let mut left = limit;
-            let found = program.follow(&call, sources, &mut left);
+            let found = program.follow(&call, sources, &mut left, forks);
             self.budget -= limit - left;
             if found.is_none() || end.is_some() && found != end {
                 return None;
@@ -253,7 +230,7 @@ impl<'a> Bodies<'a> {
                 literal(Word::new(2 * len as u128 + 1))
             };
             let storage = [(slot, word)];
-            let end = self.follow(calldata, is_payable, &storage, &mut speller.sources);
+            let end = self.follow(calldata, is_payable, &storage, &mut speller.sources, 0);
             let Some(End::Return(data)) = end else {
                 return None;
             };
@@ -277,7 +254,13 @@ fn elementary(ty: &AbiType) -> Option<&str> {
     }
 }
 
-/// The text that `data` encodes, as a literal. Characters that need more than `\` to be written or read
+/// Statements that revert with `reason` unless `condition` holds, and end with `other`.
+fn required(condition: &str, reason: &str, other: &Ending) -> String {
+    let comma = if reason.is_empty() { "" } else { ", " };
+    format!("require({condition}{comma}{reason}); {}", other.text())
+}
+
+/// The text that `data` encodes as solc does, as a literal. Characters that need more than `\` to be written or read
 /// safely are not supported.
 fn literal_text(data: &[Byte]) -> Option<String> {
     let word = |at: usize| -> Option<usize> {
@@ -287,9 +270,17 @@ fn literal_text(data: &[Byte]) -> Option<String> {
     if word(0)? != 0x20 {
         return None;
     }
-    let len = word(32)?;
+    let len = word(32).filter(|&len| len <= MAX_TEXT)?;
     let mut text = String::from('"');
-    for byte in data.get(64..64 + Some(len).filter(|&len| len <= MAX_TEXT)?)? {
+    let (content, padding) = data.get(64..)?.split_at_checked(len)?;
+    // Assembly can leave the zeros out that solc fills the last word with.
+    if !data.len().is_multiple_of(32)
+        || padding.len() >= 32
+        || padding.iter().any(|byte| *byte != ZERO)
+    {
+        return None;
+    }
+    for byte in content {
         match byte {
             Byte::Literal(byte @ (b'"' | b'\\')) => {
                 text.push('\\');
@@ -415,6 +406,109 @@ impl<'a> Speller<'a> {
         Some(self.sources.word(source, len))
     }
 
+    /// What a call does that ends with `end`. If the signature is not known, a call that fails may just
+    /// lack arguments.
+    fn ending(&mut self, end: &End, has_signature: bool, returns: &[AbiType]) -> Option<Ending> {
+        match end {
+            End::Return(data) => self.returned(data, returns),
+            End::Revert(data) if has_signature => Some(Ending::Revert(match data.as_slice() {
+                [] => String::new(),
+                data => {
+                    let is_error = (data.get(..4)?.iter().zip([0x08, 0xc3, 0x79, 0xa0]))
+                        .all(|(byte, expected)| *byte == Byte::Literal(expected));
+                    literal_text(data.get(4..).filter(|_| is_error)?)?
+                }
+            })),
+            End::Revert(_) => None,
+            End::Either(either) => {
+                let (question, ends) = &**either;
+                let yes = self.ending(&ends[0], has_signature, returns)?;
+                let no = self.ending(&ends[1], has_signature, returns)?;
+                if yes == no {
+                    return Some(yes);
+                }
+                let mut is = |answer| self.answered(question, answer);
+                let all = |condition: String, rest: String| match rest.contains(" || ") {
+                    true => format!("{condition} && ({rest})"),
+                    false => format!("{condition} && {rest}"),
+                };
+                Some(match (yes, no) {
+                    (Ending::Flag(yes), Ending::Flag(no)) => {
+                        let (is_so, is_not) = (is(true)?, is(false)?);
+                        // A flag in storage is still returned as it is where the answer says what it is.
+                        let shown = |value: String, answer: bool| match value == is_not {
+                            true => (!answer).to_string(),
+                            false => value,
+                        };
+                        let (yes, no) = (shown(yes, true), shown(no, false));
+                        match (yes.as_str(), no.as_str()) {
+                            ("true", "true") | ("false", "false") => Ending::Flag(yes),
+                            ("true", "false") => Ending::Flag(is_so),
+                            ("false", "true") => Ending::Flag(is_not),
+                            ("true", _) => Ending::Flag(format!("{is_so} || {no}")),
+                            (_, "true") => Ending::Flag(format!("{is_not} || {yes}")),
+                            ("false", _) => Ending::Flag(all(is_not, no)),
+                            (_, "false") => Ending::Flag(all(is_so, yes)),
+                            _ => Ending::Other(format!(
+                                "if ({is_so}) {{ return {yes}; }} return {no};"
+                            )),
+                        }
+                    }
+                    (Ending::Revert(reason), other) => {
+                        Ending::Other(required(&is(false)?, &reason, &other))
+                    }
+                    (other, Ending::Revert(reason)) => {
+                        Ending::Other(required(&is(true)?, &reason, &other))
+                    }
+                    // Named results are assigned, and that does not leave the function.
+                    (yes, no) if returns.len() > MAX_RETURNED_AT_ONCE => Ending::Other(format!(
+                        "if ({}) {{ {} }} else {{ {} }}",
+                        is(true)?,
+                        yes.text(),
+                        no.text()
+                    )),
+                    (yes, no) => Ending::Other(format!(
+                        "if ({}) {{ {} }} {}",
+                        is(true)?,
+                        yes.text(),
+                        no.text()
+                    )),
+                })
+            }
+        }
+    }
+
+    /// `return` with values of the types `returns` that are encoded as `data`.
+    fn returned(&mut self, data: &[Byte], returns: &[AbiType]) -> Option<Ending> {
+        if let [ty] = returns
+            && ty.canonical() == "string"
+        {
+            return Some(Ending::Other(format!("return {};", literal_text(data)?)));
+        }
+        let words = data.chunks_exact(32);
+        if returns.is_empty() || words.len() != returns.len() || !words.remainder().is_empty() {
+            return None;
+        }
+        let values: Option<Vec<String>> = (words.zip(returns))
+            .map(|(word, ty)| {
+                let word = std::array::from_fn(|i| word[31 - i]);
+                self.spell(&word, elementary(ty)?)
+            })
+            .collect();
+        let mut values = values?;
+        Some(if values.len() > MAX_RETURNED_AT_ONCE {
+            let assigned = (values.iter().enumerate())
+                .map(|(number, value)| format!("{RESULT}{number} = {value};"));
+            Ending::Other(assigned.collect::<Vec<_>>().join(" "))
+        } else if values.len() > 1 {
+            Ending::Other(format!("return ({});", values.join(", ")))
+        } else if returns[0].canonical() == "bool" {
+            Ending::Flag(values.remove(0))
+        } else {
+            Ending::Other(format!("return {};", values.remove(0)))
+        })
+    }
+
     /// An expression of type `ty` that is encoded as `word`.
     fn spell(&mut self, word: &Bytes, ty: &str) -> Option<String> {
         match known(word) {
@@ -455,8 +549,18 @@ impl<'a> Speller<'a> {
                 let narrow = format!("uint{}", 8 * u32::from(run.len));
                 is_number.then(|| (format!("{narrow}({path})"), narrow))
             }
-            Source::IsZero(inner) => Some((self.compared(inner, true)?, "bool".to_string())),
-            Source::IsNotZero(inner) => Some((self.compared(inner, false)?, "bool".to_string())),
+            Source::IsZero(_) | Source::IsNotZero(_) | Source::Compared(..) if run.at != 0 => None,
+            Source::IsZero(inner) => {
+                let inner = self.sources.bytes(inner);
+                Some((self.is_zero(&inner, true)?, "bool".to_string()))
+            }
+            Source::IsNotZero(inner) => {
+                let inner = self.sources.bytes(inner);
+                Some((self.is_zero(&inner, false)?, "bool".to_string()))
+            }
+            Source::Compared(op, a, b) => {
+                Some((self.compared(op, [a, b], true)?, "bool".to_string()))
+            }
             Source::Environment(op) => {
                 let (expression, ty) = match op {
                     0x30 => ("address(this)", "address"),
@@ -474,10 +578,23 @@ impl<'a> Speller<'a> {
         }
     }
 
-    /// Whether `word` is zero, or is not.
-    fn compared(&mut self, word: u32, is_zero: bool) -> Option<String> {
-        let word = self.sources.bytes(word);
-        let (expression, ty) = self.typed(&word)?;
+    /// Whether the word `flag`, which is zero or one, is one if `answer`, and zero otherwise.
+    fn answered(&mut self, flag: &Bytes, answer: bool) -> Option<String> {
+        match self.sources.run(flag)?.source {
+            Source::IsZero(inner) => {
+                let inner = self.sources.bytes(inner);
+                self.is_zero(&inner, answer)
+            }
+            _ => self.is_zero(flag, !answer),
+        }
+    }
+
+    /// Whether `word` is zero if `is_zero`, and whether it is not otherwise.
+    fn is_zero(&mut self, word: &Bytes, is_zero: bool) -> Option<String> {
+        if let Source::Compared(op, a, b) = self.sources.run(word)?.source {
+            return self.compared(op, [a, b], !is_zero);
+        }
+        let (expression, ty) = self.typed(word)?;
         let operator = if is_zero { "==" } else { "!=" };
         Some(match ty.as_str() {
             "bool" if is_zero => format!("!{expression}"),
@@ -485,6 +602,45 @@ impl<'a> Speller<'a> {
             "address" => format!("{expression} {operator} address(0)"),
             _ => format!("{expression} {operator} 0"),
         })
+    }
+
+    /// Whether two words are in the relation `op` if `holds`, and whether they are not otherwise.
+    fn compared(&mut self, op: u8, words: [u32; 2], holds: bool) -> Option<String> {
+        let [a, b] = words.map(|word| self.sources.bytes(word));
+        // A literal comes second, and has the type of the other side.
+        let is_turned = known(&a).is_some();
+        let (a, b) = if is_turned { (b, a) } else { (a, b) };
+        let left = self.typed(&a)?;
+        let (left, right) = match (op, known(&b)) {
+            (0x14, Some(word)) => {
+                let right = literal_value(word, &left.1)?;
+                (left.0, right)
+            }
+            (0x14, None) => {
+                let right = self.typed(&b)?;
+                let (left_type, right_type) = (left.1.clone(), right.1.clone());
+                (converted(left.clone(), &right_type).map(|left| (left, right.0.clone())))
+                    .or_else(|| Some((left.0.clone(), converted(right.clone(), &left_type)?)))
+                    .or_else(|| Some((converted(left, "uint256")?, converted(right, "uint256")?)))?
+            }
+            _ => {
+                let ty = if op == 0x10 { "uint256" } else { "int256" };
+                (converted(left, ty)?, self.spell(&b, ty)?)
+            }
+        };
+        let operator = match (op, is_turned, holds) {
+            (0x14, _, true) => "==",
+            (0x14, _, false) => "!=",
+            (_, false, true) => "<",
+            (_, false, false) => ">=",
+            (_, true, true) => ">",
+            (_, true, false) => "<=",
+        };
+        let operand = |side: String| match side.contains(' ') {
+            true => format!("({side})"),
+            false => side,
+        };
+        Some(format!("{} {operator} {}", operand(left), operand(right)))
     }
 
     /// The variable that starts at `byte` of `slot`.
@@ -630,6 +786,124 @@ mod tests {
         let flag = speller.argument(2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
         assert_eq!(speller.spell(&flag, "uint256"), None);
+    }
+
+    #[test]
+    fn a_condition_says_what_was_compared() {
+        let variables = variables(vec![
+            value("uint256", 32),
+            value("int256", 32),
+            value("bool", 1),
+            value("address", 20),
+        ]);
+        let params = types(&["uint256", "bool", "int256"]);
+        let mut speller = speller(&variables, &params);
+        let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
+        let [count, delta] = [slots[0], slots[1]];
+        let (flag, owner) = (piece(&slots[2], 0, 1, 0), piece(&slots[3], 0, 20, 0));
+        let n = speller.argument(0, "uint256").unwrap();
+        let is = speller.argument(1, "bool").unwrap();
+        let signed = speller.argument(2, "int256").unwrap();
+        const LT: u8 = 0x10;
+        const GT: u8 = 0x11;
+        const SLT: u8 = 0x12;
+        const SGT: u8 = 0x13;
+        const EQ: u8 = 0x14;
+        // The words that are compared, and the expressions for the result and its opposite.
+        let is_zero = {
+            let zero = number(0);
+            speller.sources.binary(EQ, &count, &zero)
+        };
+        let cases = [
+            (LT, count, n, "v0 < arg0", "v0 >= arg0"),
+            // Both words were seen before, in the other order.
+            (LT, n, count, "arg0 < v0", "arg0 >= v0"),
+            (GT, n, count, "v0 < arg0", "v0 >= arg0"),
+            (LT, number(5), n, "arg0 > 5", "arg0 <= 5"),
+            (LT, n, number(5), "arg0 < 5", "arg0 >= 5"),
+            (LT, number(0), n, "arg0 != 0", "arg0 == 0"),
+            (LT, n, number(1), "arg0 == 0", "arg0 != 0"),
+            (SLT, delta, signed, "v1 < arg2", "v1 >= arg2"),
+            (SGT, delta, signed, "arg2 < v1", "arg2 >= v1"),
+            (SLT, number(0), signed, "arg2 > 0", "arg2 <= 0"),
+            (SLT, signed, number(1), "arg2 < 1", "arg2 >= 1"),
+            (EQ, n, count, "v0 == arg0", "v0 != arg0"),
+            (EQ, number(5), n, "arg0 == 5", "arg0 != 5"),
+            (EQ, number(0), owner, "v3 == address(0)", "v3 != address(0)"),
+            (EQ, is_zero, is, "(v0 == 0) == arg1", "(v0 == 0) != arg1"),
+        ];
+        for (op, a, b, expected, opposite) in cases {
+            let word = speller.sources.binary(op, &a, &b);
+            assert_eq!(speller.spell(&word, "bool").as_deref(), Some(expected));
+            let zero = number(0);
+            let word = speller.sources.binary(EQ, &word, &zero);
+            assert_eq!(speller.spell(&word, "bool").as_deref(), Some(opposite));
+            // At another place it is 256, which is no flag.
+            assert_eq!(speller.spell(&piece(&word, 0, 1, 1), "bool"), None);
+        }
+        // Bytes of a flag and an address are not in one order, and a flag is not a number.
+        let word = speller.sources.binary(LT, &flag, &n);
+        assert_eq!(speller.spell(&word, "bool"), None);
+        let word = speller.sources.binary(EQ, &flag, &owner);
+        assert_eq!(speller.spell(&word, "bool"), None);
+    }
+
+    #[test]
+    fn two_ways_become_one_body() {
+        let params = types(&["uint256", "uint256", "bool", "bool"]);
+        let mut speller = speller(&[], &params);
+        let [n, m] = [0, 1].map(|number| speller.argument(number, "uint256").unwrap());
+        let [p, q] = [2, 3].map(|number| speller.argument(number, "bool").unwrap());
+        let equal = speller.sources.binary(0x14, &n, &m);
+        let data = |word: &Bytes| End::Return(word.iter().rev().copied().collect());
+        let either = |flag: &Bytes, yes: End, no: End| End::Either(Box::new((*flag, [yes, no])));
+        let (yes, no) = (data(&number(1)), data(&number(0)));
+        let p_or_q = either(&p, yes.clone(), data(&q));
+        let p_and_q = either(&p, data(&q), no.clone());
+        let nothing = End::Revert(Vec::new());
+        let cases = [
+            (either(&p, yes.clone(), no.clone()), "return arg2;"),
+            (either(&p, no.clone(), yes.clone()), "return !arg2;"),
+            (either(&p, yes.clone(), yes.clone()), "return true;"),
+            (either(&p, data(&q), yes.clone()), "return !arg2 || arg3;"),
+            (either(&p, no.clone(), data(&q)), "return !arg2 && arg3;"),
+            (p_or_q.clone(), "return arg2 || arg3;"),
+            (p_and_q.clone(), "return arg2 && arg3;"),
+            (
+                either(&equal, p_or_q.clone(), no.clone()),
+                "return arg0 == arg1 && (arg2 || arg3);",
+            ),
+            (
+                either(&equal, no.clone(), p_or_q),
+                "return arg0 != arg1 && (arg2 || arg3);",
+            ),
+            (
+                either(&equal, yes.clone(), p_and_q),
+                "return arg0 == arg1 || arg2 && arg3;",
+            ),
+            (
+                either(&equal, data(&p), data(&q)),
+                "if (arg0 == arg1) { return arg2; } return arg3;",
+            ),
+            (
+                either(&equal, nothing.clone(), data(&p)),
+                "require(arg0 != arg1); return arg2;",
+            ),
+            (
+                either(&equal, data(&p), nothing.clone()),
+                "require(arg0 == arg1); return arg2;",
+            ),
+        ];
+        let flag = types(&["bool"]);
+        for (end, expected) in cases {
+            let ending = speller.ending(&end, true, &flag).unwrap();
+            assert_eq!(ending.text(), expected);
+        }
+        // Without the signature, the call that fails may lack arguments.
+        assert_eq!(
+            speller.ending(&either(&p, nothing, yes), false, &flag),
+            None
+        );
     }
 
     #[test]
