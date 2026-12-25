@@ -895,4 +895,123 @@ mod tests {
         assert!(end.is_none());
         assert!(sources.list.iter().all(|(_, depth)| *depth <= MAX_DEPTH));
     }
+
+    /// Follows `source` with up to `forks` jumps on something unknown. `name:` is a `JUMPDEST`, and `@name`
+    /// a `PUSH1` of its address.
+    fn ways(source: &str, forks: usize, budget: &mut usize) -> Option<End> {
+        let mut labels = HashMap::new();
+        let mut pc = 0;
+        for word in source.split_whitespace() {
+            if let Some(name) = word.strip_suffix(':') {
+                labels.insert(name, pc);
+            }
+            pc += match word.as_bytes() {
+                [.., b':'] => 1,
+                [b'@', ..] => 2,
+                hex => hex.len() / 2,
+            };
+        }
+        let words = source.split_whitespace().map(|word| {
+            if word.ends_with(':') {
+                "5b".to_string()
+            } else if let Some(name) = word.strip_prefix('@') {
+                format!("60{:02x}", labels[name])
+            } else {
+                word.to_string()
+            }
+        });
+        let code = hex::decode(words.collect::<String>()).unwrap();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = Program {
+            code: &code,
+            insns: &insns,
+            jumpdests: &cfg.valid_jumpdests,
+        };
+        let call = Call {
+            calldata: &[],
+            is_payable: false,
+            storage: &[],
+        };
+        program.follow(&call, &mut Sources::default(), budget, forks)
+    }
+
+    fn count(end: &End) -> usize {
+        match end {
+            End::Either(_, ends) => count(&ends[0]) + count(&ends[1]),
+            _ => 1,
+        }
+    }
+
+    /// The same question in other words is not asked again.
+    #[test]
+    fn an_answer_holds_until_the_end() {
+        // Reverts if the first answer is zero, and fails if the second one then is.
+        let again = |first: &str, second: &str| {
+            let code =
+                format!("5f 54 {first} @on 57 5f 5f fd on: 5f 54 {second} @end 57 fe end: 00");
+            ways(&code, 2, &mut 1000).as_ref().map(count)
+        };
+        assert_eq!(again("", ""), Some(2));
+        assert_eq!(again("", "15 15"), Some(2));
+        assert_eq!(again("15", "15"), Some(2));
+        assert_eq!(again("15 15", "5f 10"), Some(2)); // 0 < x
+        assert_eq!(again("15", "6001 90 10"), Some(2)); // x < 1
+        // Another question, or the other answer.
+        assert_eq!(again("", "15"), None);
+        assert_eq!(again("15", ""), None);
+        assert_eq!(again("", "6007 14"), None);
+    }
+
+    /// Each side knows the answer, also where it was computed before.
+    #[test]
+    fn what_was_asked_is_known_afterwards() {
+        // Returns `x == 0`, which the jump depends on, or `x != 0`.
+        let returned = |more: &str| {
+            let end = ways(
+                &format!("5f 54 15 80 {more} 90 @on 57 on: 5f 52 6020 5f f3"),
+                1,
+                &mut 1000,
+            );
+            let Some(End::Either(_, ends)) = end else {
+                panic!("{end:?}");
+            };
+            ends.map(|end| match end {
+                End::Return(data) => data[31],
+                _ => panic!("{end:?}"),
+            })
+        };
+        assert_eq!(returned(""), [1, 0].map(Byte::Literal));
+        assert_eq!(returned("15"), [0, 1].map(Byte::Literal));
+    }
+
+    #[test]
+    fn a_call_has_a_limited_number_of_ways() {
+        // Asks whether slot `n` is zero, for each `n`, and stops at the first that is not.
+        let code = |asked: usize| {
+            let asks: Vec<String> = (0..asked)
+                .map(|n| format!("60{n:02x} 54 @end 57"))
+                .collect();
+            format!("{} 00 end: 00", asks.join(" "))
+        };
+        for asked in [1, 5, MAX_FORKS] {
+            let end = ways(&code(asked), MAX_FORKS, &mut 100_000);
+            assert_eq!(end.as_ref().map(count), Some(asked + 1));
+        }
+        let mut budget = 100_000;
+        assert_eq!(ways(&code(MAX_FORKS + 1), MAX_FORKS, &mut budget), None);
+        // A loop that asks something new each time ends at the limit as well.
+        let counting = "5f loop: 6001 01 80 54 @loop 57 00";
+        assert_eq!(ways(counting, MAX_FORKS, &mut budget), None);
+        assert!(budget > 90_000, "{budget}");
+    }
+
+    /// Both ways need the memory, so its copy is paid for.
+    #[test]
+    fn copies_of_the_memory_are_paid_for() {
+        let mut budget = 2_000;
+        // 16 KB of memory, and then a question.
+        assert!(ways("5f 613fe0 52 5f 54 @on 57 00 on: 00", 1, &mut budget).is_some());
+        assert!(budget < 2_000 - 0x4000 / 32, "{budget}");
+    }
 }
