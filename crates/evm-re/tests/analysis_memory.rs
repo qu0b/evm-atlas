@@ -1,0 +1,161 @@
+//! One analysis may only hold a bounded amount of memory, whatever the code contains, because a batch
+//! runs one per core. The limit counts requested bytes, so it holds on a busy machine and in any build.
+
+use evm_re::analyze_bytecode;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// Largest code of a deployed contract (EIP-170).
+const MAX_CODE_LEN: usize = 24_576;
+const MAX_PEAK_BYTES: usize = 256 << 20;
+
+struct TrackingAllocator;
+
+thread_local! {
+    /// Bytes in use and their maximum. Per thread, because the tests of this file run in parallel.
+    static IN_USE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+fn grow(bytes: usize) {
+    // The allocator also runs while a thread shuts down, when the counters are gone.
+    let _ = IN_USE.try_with(|in_use| {
+        in_use.set(in_use.get().wrapping_add(bytes));
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(in_use.get())));
+    });
+}
+
+fn shrink(bytes: usize) {
+    // A thread may free what another one allocated, before it has allocated as much itself.
+    let _ = IN_USE.try_with(|in_use| in_use.set(in_use.get().saturating_sub(bytes)));
+}
+
+// SAFETY: every call is forwarded unchanged to `System`; counting does not allocate.
+unsafe impl GlobalAlloc for TrackingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        grow(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        shrink(layout.size());
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // Old and new block exist at the same time while the contents move.
+        grow(new_size);
+        shrink(layout.size());
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: TrackingAllocator = TrackingAllocator;
+
+/// The most bytes in use at any time during `run`, on top of those in use before.
+fn peak_bytes<T>(run: impl FnOnce() -> T) -> usize {
+    let before = IN_USE.get();
+    PEAK.set(before);
+    drop(run());
+    PEAK.get() - before
+}
+
+fn assert_bounded(code: &[u8]) {
+    assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
+    let peak = peak_bytes(|| analyze_bytecode(code));
+    println!("{} bytes of code: {} KiB", code.len(), peak >> 10);
+    assert!(peak <= MAX_PEAK_BYTES, "held {} MiB", peak >> 20);
+}
+
+/// `snippet(0)`, `snippet(1)`, ... behind `prefix`, as many as a contract has room for.
+fn fill(prefix: &[u8], snippet: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
+    let mut code = prefix.to_vec();
+    for i in 0.. {
+        let next = snippet(i);
+        if code.len() + next.len() > MAX_CODE_LEN {
+            break;
+        }
+        code.extend(next);
+    }
+    code
+}
+
+fn push2(value: usize) -> [u8; 3] {
+    let [high, low] = u16::try_from(value).expect("fits PUSH2").to_be_bytes();
+    [0x61, high, low]
+}
+
+/// A different memory word for every `i` below 512, all of them below `0x4000`.
+fn word_offset(i: u16) -> [u8; 3] {
+    push2(usize::from(i % 512) * 32)
+}
+
+#[test]
+fn peak_counts_what_is_held_at_the_same_time() {
+    let one = peak_bytes(|| vec![1u8; 1 << 20]);
+    assert!((1 << 20..1 << 21).contains(&one), "{one}");
+    let in_turn = peak_bytes(|| (0..8).map(|_| vec![1u8; 1 << 20].len()).sum::<usize>());
+    assert!((1 << 20..1 << 21).contains(&in_turn), "{in_turn}");
+    let together = peak_bytes(|| (0..8).map(|_| vec![1u8; 1 << 20]).collect::<Vec<_>>());
+    assert!((8 << 20..9 << 20).contains(&together), "{together}");
+}
+
+/// Every block adds a constant to memory, so no two states are equal.
+#[test]
+fn blocks_that_store_constants() {
+    assert_bounded(&fill(&[], |i| {
+        [&[0x5b, 0x60, 0x01][..], &word_offset(i), &[0x52]].concat()
+    }));
+}
+
+/// The same with values that are only known by where they come from.
+#[test]
+fn blocks_that_store_loaded_values() {
+    assert_bounded(&fill(&[], |i| {
+        let slot = push2(usize::from(i));
+        [&[0x5b][..], &slot, &[0x54], &word_offset(i), &[0x52]].concat()
+    }));
+}
+
+/// `x + x`, doubled again and again, and a memory word that is loaded, changed, and stored back.
+#[test]
+fn values_that_contain_themselves() {
+    assert_bounded(&fill(&[0x34], |_| vec![0x80, 0x01]));
+    assert_bounded(&fill(&[], |_| {
+        vec![0x5f, 0x51, 0x60, 0x01, 0x01, 0x5f, 0x52]
+    }));
+}
+
+/// A helper of many blocks that is called from many places with a full stack and full memory. Each
+/// call is a context of its own.
+///
+/// It is in the code twice. Only a jump to an unknown target leads to the second one, so an engine that
+/// also reads code it did not reach has to go through as many states again.
+#[test]
+fn helpers_with_many_callers() {
+    let mut code = Vec::new();
+    for _ in 0..2 {
+        code.push(0x5b); // JUMPDEST
+        for i in 0..128 {
+            // PUSH1 1; offset; MSTORE
+            code.extend([&[0x60, 0x01][..], &word_offset(i), &[0x52]].concat());
+        }
+        code.extend([0x34; 100]); // CALLVALUE
+        const CALL_LEN: usize = 8;
+        let callers = 400;
+        let helper = code.len() + callers * CALL_LEN + 3;
+        for _ in 0..callers {
+            let back = code.len() + CALL_LEN - 1;
+            // return address; helper; JUMP; JUMPDEST
+            code.extend([&push2(back)[..], &push2(helper), &[0x56, 0x5b]].concat());
+        }
+        code.extend([0x5f, 0x35, 0x56]); // PUSH0; CALLDATALOAD; JUMP
+        for i in 0..200 {
+            // JUMPDEST; PUSH1 2; offset; MSTORE
+            code.extend([&[0x5b, 0x60, 0x02][..], &word_offset(i % 128), &[0x52]].concat());
+        }
+        code.push(0x56); // JUMP to the return address
+    }
+    assert_bounded(&code);
+}
