@@ -225,10 +225,9 @@ pub(crate) struct ContractFacts {
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
     let (facts, evidence) = facts_in_order(insns, cfg, HashOrder::default());
     // Which order the contract uses is only known after all of it was explored.
-    if evidence.is_slot_first() {
-        facts_in_order(insns, cfg, HashOrder::SlotFirst).0
-    } else {
-        facts
+    match evidence.conclusion() {
+        Some(order) => facts_in_order(insns, cfg, order).0,
+        None => facts,
     }
 }
 

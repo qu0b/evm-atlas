@@ -61,9 +61,6 @@ pub(super) fn summarize_storage(
         base[31] = 0;
         if is_namespace(&base) && (base == access.slot || literals.contains(&base)) {
             namespaces.insert(format_slot(&base));
-            if base != access.slot && !access.is_mapping {
-                record(&base, access);
-            }
         }
     }
     let summary = |((slot, is_mapping), access)| StorageSlotSummary {

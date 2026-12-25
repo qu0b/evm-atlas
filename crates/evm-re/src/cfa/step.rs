@@ -1,6 +1,7 @@
 use super::bounds::Comparison;
 use super::domain::{
-    AbsState, AbsVal, HashOrder, OrderEvidence, ResolvedLogTopic, StorageAccess, is_likely_bitmask,
+    AbsState, AbsVal, HashOrder, Layout, OrderEvidence, ResolvedLogTopic, StorageAccess,
+    is_likely_bitmask,
 };
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
@@ -37,10 +38,12 @@ impl<'a> Program<'a> {
             opcode.chain(insn.immediate.iter().copied())
         });
         let mut code: Vec<u8> = bytes.collect();
-        // The disassembler pads a truncated last `PUSH` with zeros that are not in the code.
+        // The disassembler pads a truncated last `PUSH` with zeros. Data behind the code decodes as one
+        // too, and its last word is often an ERC-7201 base, so one zero may be real. More of them would
+        // claim to know bytes of metadata that was cut off.
         let last_operand = insns.last().map_or(&[][..], |insn| &insn.immediate);
-        let padding = last_operand.iter().rev().take_while(|&&b| b == 0).count();
-        code.truncate(code.len() - padding);
+        let zeros = last_operand.iter().rev().take_while(|&&b| b == 0).count();
+        code.truncate(code.len() - zeros.saturating_sub(1));
         Self {
             jumpdests,
             code,
@@ -153,8 +156,16 @@ pub(super) fn step_insn(
                 {
                     AbsVal::CallValueIsZero
                 }
-                // A struct member or array element stays within its variable.
+                _ if b == 0x01
+                    && let Some(element) = AbsVal::fold_element(a, c) =>
+                {
+                    element
+                }
                 (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
+                (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
+                    AbsVal::Top
+                }
+                // A struct member or array element stays within its variable.
                 (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if b == 0x01 => AbsVal::Region(*r),
                 (AbsVal::Const(x), AbsVal::Const(y)) => {
                     fold_binary(b, x, y).map_or(AbsVal::Top, AbsVal::Const)

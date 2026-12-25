@@ -102,7 +102,6 @@ const READ: [u8; 3] = [SLOAD, POP, STOP];
 fn compiled_contracts_report_exactly_their_layout() {
     let namespaced = [
         "0x0 w".to_string(),
-        format!("{NAMESPACE}00 rw"),
         format!("{NAMESPACE}02 rw"),
         format!("map {NAMESPACE}00 rw"),
         format!("map {NAMESPACE}01 r"),
@@ -276,10 +275,12 @@ fn the_other_mappings_tell_a_slot_from_a_short_constant_key() {
         storage(&concat(&[&ambiguous, &read_pair(&four, &long)])),
         ["map 0x2 r", "map 0x4 r"]
     );
-    // Nothing or a contradiction shows no order, and then it is that of Solidity.
+    // Without any evidence it is the order of Solidity.
     assert_eq!(storage(&ambiguous), ["map 0x1 r"]);
+    // With a contradiction too, because Solidity also hashes constant keys next to unknown slots. Then
+    // 4 is such a key.
     let both = concat(&[&ambiguous, &slot_first, &read_pair(&[CALLER], &[PUSH1, 5])]);
-    assert_eq!(storage(&both), ["map 0x1 r", "map 0x4 r", "map 0x5 r"]);
+    assert_eq!(storage(&both), ["map 0x1 r", "map 0x5 r"]);
 }
 
 #[test]
@@ -418,6 +419,9 @@ fn a_key_of_any_length_is_followed_by_its_slot() {
     let zero = [PUSH1, 0];
     assert!(storage(&program(&zero, &[], &unknown)).is_empty());
     assert_eq!(storage(&program(&zero, &[], &[PUSH1, 0x23])), ["map 0x0 r"]);
+    // The hash of an outer key and slot 0 is no zero, so there is nothing to confuse it with.
+    let nested = hash_pair(&[CALLER], &zero);
+    assert_eq!(storage(&program(&nested, &[], &unknown)), ["map 0x0 r"]);
 }
 
 #[test]

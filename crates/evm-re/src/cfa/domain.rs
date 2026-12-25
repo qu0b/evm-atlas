@@ -1,4 +1,4 @@
-use super::word::Word;
+use super::word::{Word, fold_binary};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -67,13 +67,18 @@ pub(super) enum Layout {
     KeyThenSlot,
     /// Vyper mapping: `keccak256(slot . key)`.
     SlotThenKey,
+    /// Array in place at a slot that is a hash itself, as in an ERC-7201 struct: `slot + index`. `Range`
+    /// does the same for slots that a compiler numbered.
+    InPlace,
 }
 
 /// In which order a compiler hashes the slot of a mapping and the key of an element.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum HashOrder {
-    /// Solidity. Also what is assumed until the contract shows otherwise.
+    /// Each hash is read on its own, as Solidity's if both are possible.
     #[default]
+    Unknown,
+    /// Solidity.
     KeyFirst,
     /// Vyper.
     SlotFirst,
@@ -92,19 +97,28 @@ impl OrderEvidence {
     /// Only addresses count, because contracts hash a constant next to an unknown word for many other
     /// reasons, such as `keccak256(abi.encode(1, x))`.
     pub(super) fn observe(&mut self, address: AbsVal) {
-        match address {
-            AbsVal::Region(r) if r.layout == Layout::Array => {}
-            AbsVal::Region(r) if !r.shows_order => self.ambiguous = true,
-            AbsVal::Region(r) if r.layout == Layout::KeyThenSlot => self.key_first = true,
-            AbsVal::Region(_) => self.slot_first = true,
-            _ => {}
+        let AbsVal::Region(r) = address else {
+            return;
+        };
+        match r.layout {
+            Layout::Array | Layout::InPlace => {}
+            _ if !r.shows_order => self.ambiguous = true,
+            Layout::KeyThenSlot => self.key_first = true,
+            Layout::SlotThenKey => self.slot_first = true,
         }
     }
 
-    /// Whether to analyze the contract again as `SlotFirst`. One compiler produced all of it, so
-    /// anything but unanimity leaves the default.
-    pub(super) fn is_slot_first(self) -> bool {
-        self.ambiguous && self.slot_first && !self.key_first
+    /// The order to analyze the contract in again, if that can change anything. One compiler produced
+    /// all of it.
+    ///
+    /// A constant key next to a slot that is not known looks like Vyper, but nothing in Vyper looks like
+    /// Solidity. So one mapping in Solidity's order settles it, and Vyper's order takes unanimity.
+    pub(super) fn conclusion(self) -> Option<HashOrder> {
+        match (self.key_first, self.slot_first) {
+            (true, true) => Some(HashOrder::KeyFirst),
+            (false, true) if self.ambiguous => Some(HashOrder::SlotFirst),
+            _ => None,
+        }
     }
 }
 
@@ -119,7 +133,10 @@ pub(crate) struct StorageAccess {
 impl StorageAccess {
     pub(super) fn new(address: AbsVal, is_write: bool) -> Option<Self> {
         let (slot, is_mapping) = match address {
-            AbsVal::Region(r) => (r.root, r.layout != Layout::Array),
+            AbsVal::Region(r) => {
+                let is_mapping = matches!(r.layout, Layout::KeyThenSlot | Layout::SlotThenKey);
+                (r.root, is_mapping)
+            }
             // An element of an array in place, which starts at the lowest possible address.
             AbsVal::Range(r) => (word_from(r.low.0), false),
             _ => (address.as_word32()?, false),
@@ -242,6 +259,41 @@ impl AbsVal {
         Some(AbsVal::between(low, high))
     }
 
+    /// Sum of an index, or the offset of a member, and a slot that is a hash.
+    pub(super) fn fold_element(a: Self, b: Self) -> Option<Self> {
+        // `n - 1` is the sum of `n` and a word that starts with ones.
+        let is_hash = |w: &Word| w[..8] != [0; 8] && w[..8] != [0xff; 8];
+        let base = |v: Self, other: Self| match v {
+            AbsVal::Region(r) if r.layout == Layout::InPlace => Some(r.root),
+            _ => v
+                .as_word32()
+                .filter(|w| is_hash(w) && matches!(other, AbsVal::Range(_))),
+        };
+        let (base, offset) = match base(a, b) {
+            Some(slot) => (slot, b),
+            None => (base(b, a)?, a),
+        };
+        let offset = match offset {
+            AbsVal::Range(r) => word_from(r.low.0),
+            _ => offset.as_word32()?,
+        };
+        Some(AbsVal::Region(Region {
+            root: fold_binary(0x01, &base, &offset)?,
+            layout: Layout::InPlace,
+            shows_order: false,
+        }))
+    }
+
+    /// The slot an array in place starts at, if this is the address of one of its elements. An index
+    /// alone, with no slot added to it, may be any number that is hashed next to another one.
+    fn element_base(self) -> Self {
+        match self {
+            AbsVal::Range(r) if r.low.0 > 0 => AbsVal::Const(word_from(r.low.0)),
+            AbsVal::Region(r) if r.layout == Layout::InPlace => AbsVal::Const(r.root),
+            _ => self,
+        }
+    }
+
     /// Truth value of a `JUMPI` condition when it holds for every deployment of this source.
     pub(super) fn as_branch_cond(&self) -> Option<bool> {
         match self {
@@ -317,8 +369,8 @@ pub(super) struct AbsState {
     /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on every
     /// write so context-key construction never has to rescan all `const_mem` entries.
     mem_returns: SlotMap<usize>,
-    /// The word stored last, if it can be a declared slot or a storage address, and nothing else was
-    /// written to memory since.
+    /// The word stored last, if it is a constant or a storage address, and nothing else was written to
+    /// memory since.
     last_store: Option<AbsVal>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
@@ -405,12 +457,17 @@ impl AbsState {
             })
         };
         let nested = |word: Option<AbsVal>| match word {
-            Some(AbsVal::Region(region)) => Some(region),
+            Some(AbsVal::Region(r)) if r.layout != Layout::InPlace => Some(r),
             _ => None,
         };
+        let is_slot =
+            |w: &AbsVal| w.is_declared_slot() || w.as_word32().is_some_and(|w| is_namespaced(&w));
         let first = at(0);
         match len.as_u64() {
-            Some(0x20) => nested(first).or_else(|| root(first, Layout::Array, false)),
+            Some(0x20) => {
+                let slot = first.map(AbsVal::element_base);
+                nested(first).or_else(|| root(slot, Layout::Array, false))
+            }
             Some(0x40) if order == HashOrder::SlotFirst => nested(first).or_else(|| {
                 let slot = first.filter(AbsVal::is_declared_slot);
                 root(slot, Layout::SlotThenKey, true)
@@ -420,22 +477,19 @@ impl AbsState {
                 // Vyper numbers its variables, so a longer constant is a key next to a short one. In
                 // Solidity it may be a slot, but then its namespace is in the code.
                 let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.is_declared_slot());
-                let is_key = |w: &AbsVal| {
-                    is_short(first)
-                        && !w.is_declared_slot()
-                        && !w.as_word32().is_some_and(|w| is_namespaced(&w))
-                };
+                let may_be_vyper = order == HashOrder::Unknown && is_short(first);
+                let is_key = |w: &AbsVal| may_be_vyper && !is_slot(w);
                 // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
                 let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);
                 nested(second)
                     .filter(|r| r.layout != Layout::SlotThenKey)
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
                     .or_else(|| {
-                        let slot = second.filter(|w| !is_key(w));
+                        let slot = second.map(AbsVal::element_base).filter(|w| !is_key(w));
                         root(slot, Layout::KeyThenSlot, !may_be_slot)
                     })
                     .or_else(|| {
-                        let slot = first.filter(|_| is_short(first));
+                        let slot = first.filter(|_| may_be_vyper);
                         root(slot, Layout::SlotThenKey, true)
                     })
             }
@@ -445,9 +499,11 @@ impl AbsState {
             _ if order == HashOrder::SlotFirst => None,
             // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
             // it. A zero may also be what terminates a copied string that is hashed on its own.
-            length => nested(self.last_store)
-                .or_else(|| root(self.last_store, Layout::KeyThenSlot, false))
-                .filter(|r| length.is_some() || r.root != [0; 32]),
+            length => nested(self.last_store).or_else(|| {
+                let slot = self.last_store.map(AbsVal::element_base).filter(is_slot);
+                root(slot, Layout::KeyThenSlot, false)
+                    .filter(|r| length.is_some() || r.root != [0; 32])
+            }),
         }
     }
 
@@ -459,10 +515,8 @@ impl AbsState {
         valid_jumpdests: &BTreeSet<usize>,
     ) {
         self.clobber_memory(offset, AbsVal::from_u64(32));
-        self.last_store = match value {
-            AbsVal::Region(_) => Some(value),
-            _ => value.is_declared_slot().then_some(value),
-        };
+        let is_address = matches!(value, AbsVal::Region(_));
+        self.last_store = (is_address || value.as_word32().is_some()).then_some(value);
         let Some(slot) = offset.as_u64().filter(|&o| o <= MAX_CONST_MEM_OFFSET) else {
             return;
         };
