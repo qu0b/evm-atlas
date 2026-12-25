@@ -404,3 +404,63 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     let linked = collect_segment_files(std::slice::from_ref(&link)).unwrap();
     assert_eq!(linked, [link.join("hidden.ndjson")]);
 }
+
+/// Frame that a zstd decoder skips.
+fn skippable_header(len: u32) -> Vec<u8> {
+    [0x184D_2A50_u32.to_le_bytes(), len.to_le_bytes()].concat()
+}
+
+#[test]
+fn nothing_is_copied_before_the_staged_segment_passed_every_check() {
+    let staging = TempDir::new("sparse_staging");
+    let row = ndjson(1);
+    let packed = zstd(&row);
+    let limit = FREE_OVERHEAD_BYTES as usize;
+    let skipped = [skippable_header(2 * limit as u32), vec![0; 2 * limit]].concat();
+    // The files get a hole of 1 GiB at the end, which needs no space.
+    for (name, start, reason) in [
+        ("zeros.ndjson", Vec::new(), "row is longer"),
+        ("row.ndjson", row.clone(), "row is longer"),
+        ("zeros.ndjson.zst", Vec::new(), "failed to read"),
+        ("row.ndjson.zst", packed.clone(), "failed to read"),
+        ("skipped.ndjson.zst", skipped, "without content"),
+        (
+            "row_skipped.ndjson.zst",
+            [packed.clone(), skippable_header(u32::MAX)].concat(),
+            "without content",
+        ),
+    ] {
+        let staged = staging.file(name, &start);
+        let file = File::options().write(true).open(&staged).unwrap();
+        file.set_len(1 << 30).unwrap();
+        let dest = staging.0.join("dest");
+        let err = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{name}: {err:#}");
+        assert!(!dest.exists(), "{name}");
+        fs::remove_file(staged).unwrap();
+    }
+}
+
+#[test]
+fn unusual_but_honest_compression_is_accepted() {
+    let dir = TempDir::new("frames");
+    // One frame per row costs the most, and tools like `pzstd` write small skippable frames.
+    let mut packed = Vec::new();
+    for i in 0..500 {
+        packed.extend(skippable_header(4));
+        packed.extend([0; 4]);
+        packed.extend(zstd(
+            &(serde_json::to_string(&row(i)).unwrap() + "\n").into_bytes(),
+        ));
+    }
+    assert!(packed.len() < ndjson(500).len());
+    let staged = dir.file("a.ndjson.zst", &packed);
+    let dest = dir.0.join("dest");
+    let entry = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
+    assert_eq!(fs::read(&entry.path).unwrap(), packed);
+}

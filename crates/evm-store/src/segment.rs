@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,6 +32,10 @@ const MAX_ROW_BYTES: usize = 64 * 1024;
 /// reaches 30,000.
 const MAX_EXPANSION: u64 = 200;
 const FREE_EXPANSION_BYTES: u64 = 16 << 20;
+
+/// How much compressed data may be read before its content appears, beyond twice the content so
+/// far. A skippable frame has up to 4 GiB without content, which need no space in a sparse file.
+const FREE_OVERHEAD_BYTES: u64 = 16 << 20;
 
 /// Sourcify's names for a verified contract.
 const SOURCIFY_MATCH_TYPES: &[&str] = &["exact_match", "match"];
@@ -119,16 +123,20 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
     })
 }
 
-/// Hashes what is read through it.
+/// Hashes what is read through it, and fails after `limit` bytes.
 struct HashingReader {
     file: File,
     hash: Sha256,
+    limit: u64,
 }
 
 impl Read for HashingReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
         self.hash.update(&buf[..n]);
+        if self.hash.len() > self.limit {
+            return Err(io::Error::other("too much compressed data without content"));
+        }
         Ok(n)
     }
 }
@@ -175,11 +183,12 @@ fn read_open_segment(
     let mut content = BufReader::with_capacity(
         1 << 16,
         if compressed {
-            let hash = Sha256::new();
-            Content::Zstd(
-                zstd::stream::read::Decoder::new(HashingReader { file, hash })
-                    .context("failed to start zstd")?,
-            )
+            let reader = HashingReader {
+                file,
+                hash: Sha256::new(),
+                limit: FREE_OVERHEAD_BYTES,
+            };
+            Content::Zstd(zstd::stream::read::Decoder::new(reader).context("failed to start zstd")?)
         } else {
             Content::Plain(file)
         },
@@ -207,8 +216,10 @@ fn read_open_segment(
             at()
         );
         hash.update(&line);
-        if let Content::Zstd(decoder) = content.get_ref() {
-            let read = decoder.get_ref().get_ref().hash.len();
+        if let Content::Zstd(decoder) = content.get_mut() {
+            let reader = decoder.get_mut().get_mut();
+            reader.limit = FREE_OVERHEAD_BYTES + 2 * hash.len();
+            let read = reader.hash.len();
             ensure!(
                 hash.len() <= FREE_EXPANSION_BYTES + MAX_EXPANSION.saturating_mul(read),
                 "compressed segment expands more than {MAX_EXPANSION} times at {}",
@@ -327,7 +338,11 @@ pub(crate) fn write_segment<T: Serialize>(
 }
 
 /// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
-/// every check, `confirm` included. The copy is what is checked, so replacing the staged file meanwhile has no effect.
+/// every check, `confirm` included.
+///
+/// It is checked twice. The first check comes before anything is written, because a sparse file of
+/// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
+/// copy, so changing the staged file meanwhile has no effect.
 ///
 /// The inner error is the fault of the segment, the outer one is not.
 pub(crate) fn promote_segment(
@@ -336,10 +351,17 @@ pub(crate) fn promote_segment(
     dest_dir: &Path,
     confirm: impl FnMut(Row) -> Result<()>,
 ) -> Result<Result<SegmentManifestEntry>> {
-    let mut source = match open_staged(staged) {
-        Ok(file) => file,
+    let checked = open_staged(staged).and_then(|file| {
+        let same_file = file.try_clone()?;
+        let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
+        Ok((file, entry.compressed_bytes))
+    });
+    let (mut source, size) = match checked {
+        Ok(checked) => checked,
         Err(err) => return Ok(Err(err)),
     };
+    source.rewind()?;
+    let mut source = source.take(size);
     let (temp, mut file) = TempFile::create(dest_dir)?;
     if is_compressed(staged) {
         io::copy(&mut source, &mut file)
