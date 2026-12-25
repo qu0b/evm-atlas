@@ -165,10 +165,15 @@ def test_forwarded_calldata_may_have_arguments_appended():
     assert (seen[A].forwarded, seen[A].selectors) == (set(), {SEL})
 
 
-def test_creations_and_short_calldata_are_not_calls_to_a_function():
+def test_accepted_calldata_that_names_no_function():
+    assert observe_transaction(frame(data="0x"))[A] == Activity(short={"0x"})
+    assert observe_transaction(frame(data="0x1122"))[A] == Activity(short={"0x1122"})
+    assert not observe_transaction(reverted("0x", data="0x"))[A]
+
+
+def test_creations_are_not_calls_to_a_function():
     assert observe_transaction(frame(kind="CREATE")) == {}
     assert observe_transaction({"type": "CREATE", "from": C}) == {}  # failed creation
-    assert not observe_transaction(frame(data="0x1122"))[A]
 
 
 # --- scoring ----------------------------------------------------------------
@@ -247,9 +252,35 @@ def test_forwarding_is_a_proxy_only_for_selectors_missing_from_the_code():
     declared = score_activity(Activity(forwarded={SEL}), {}, CODE)
     assert declared["counts"]["proxies"] == 0 and declared["errors"] == {}
     unknown = Activity(forwarded={SEL, OTHER})
-    assert score_activity(unknown, {}, CODE)["errors"] == {"proxy": [SEL, OTHER]}
+    errors = score_activity(unknown, {}, CODE)["errors"]
+    assert errors == {"proxy": [SEL, OTHER], "fallback": [OTHER]}
     found = score_activity(unknown, analysis(proxy="custom_delegatecall"), CODE)
     assert found["counts"]["proxies_found"] == 1
+
+
+@pytest.mark.parametrize(
+    ("activity", "accepts"),
+    [
+        (Activity(short={"0x"}), True),
+        (Activity(selectors={OTHER}), True),
+        (Activity(forwarded={OTHER}), True),
+        (Activity(selectors={SEL}), False),  # a function, although this analysis misses it
+        (Activity(selectors={"0x00000001"}), False),  # those bytes could be in any code
+        (Activity(events={TOPIC}), False),
+    ],
+)
+def test_accepting_an_unmatched_call_needs_a_fallback(activity, accepts):
+    missed = score_activity(activity, {}, CODE)
+    assert ("fallback" in missed["errors"]) == accepts
+    assert (missed["counts"]["fallbacks"], missed["counts"]["fallbacks_found"]) == (accepts, 0)
+    found = score_activity(activity, {"dispatch": {"has_fallback_or_receive": True}}, CODE)
+    assert "fallback" not in found["errors"] and found["counts"]["fallbacks_found"] == accepts
+
+
+def test_a_selector_that_the_analysis_found_is_no_unmatched_call():
+    """Not every encoding of a selector can be recognized in the code."""
+    score = score_activity(Activity(selectors={OTHER}), analysis(selector=OTHER), CODE)
+    assert score["counts"]["fallbacks"] == 0
 
 
 @pytest.mark.parametrize(

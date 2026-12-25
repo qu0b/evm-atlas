@@ -4,6 +4,7 @@ The other catalogs hold verified contracts, because scoring those needs an ABI, 
 what was declared. Tracing a block needs no ABI and yields facts about all code that ran in it:
 
 - a call that succeeded with a selector whose bytes occur in the code: that function exists;
+- a call that succeeded although no function matches it: the contract has a fallback;
 - a log: the code that ran the LOG emits that topic;
 - a revert whose data no callee returned: the code itself raises that error;
 - a call that stored, logged, created, self-destructed, or moved value: that function is not `view`;
@@ -82,6 +83,8 @@ class Activity:
     values: set[str] = field(default_factory=set)
     # Selectors of calls whose calldata was delegated onward unchanged.
     forwarded: set[str] = field(default_factory=set)
+    # Accepted calldata that is too short to name a function, usually empty.
+    short: set[str] = field(default_factory=set)
 
     def update(self, other: Activity) -> None:
         for name, values in vars(self).items():
@@ -159,6 +162,7 @@ def observe_transaction(
             if log.get("topics") and _is_signature_hash(log["topics"][0])
         )
         if len(data) < 10:
+            activity.short.add(data.lower())
             continue
         selector = data[:10].lower()
         if any(c["type"] == "DELEGATECALL" and c.get("input", "").startswith(data) for c in calls):
@@ -285,6 +289,10 @@ def embedded_compiler(code: bytes) -> str:
     return "solidity <0.5.9" if b"bzzr0\x58\x20" in code else "no version"
 
 
+def _is_mostly_zero(selector: str) -> bool:
+    return selector[2:6] == "0000" or selector[6:] == "0000"
+
+
 def _selector_in_code(selector: str, code: bytes) -> bool:
     """Whether the code can compare calldata with `selector`.
 
@@ -293,7 +301,7 @@ def _selector_in_code(selector: str, code: bytes) -> bool:
     contract that calls another through the same selector is still credited with it wrongly.
     """
     raw = bytes.fromhex(selector[2:])
-    if raw[:2] == b"\0\0" or raw[2:] == b"\0\0":
+    if _is_mostly_zero(selector):
         return False
     value = int.from_bytes(raw, "big")
     # `msg.sig == s` pushes `s` without trailing zero bits and shifts it into place.
@@ -345,10 +353,20 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
     for name, wrong in contradicted.items():
         counts[name], counts[f"{name}_wrong"] = len(called[name]), len(wrong)
     counts["proxies"], counts["proxies_found"] = int(forwards), int(forwards and proxy)
+    unmatched = activity.short | {
+        s
+        for s in (activity.selectors | activity.forwarded) - set(mutability)
+        if not _is_mostly_zero(s) and not _selector_in_code(s, code)
+    }
+    accepts = dispatch.get("has_fallback_or_receive") is True
+    counts["fallbacks"] = int(bool(unmatched))
+    counts["fallbacks_found"] = int(bool(unmatched) and accepts)
     missed = {kind: sorted(attainable[kind] - found[kind]) for kind in _KINDS}
     missed |= {f"{name}_wrong": sorted(wrong) for name, wrong in contradicted.items()}
     if forwards and not proxy:
         missed["proxy"] = sorted(activity.forwarded)
+    if not accepts:
+        missed["fallback"] = sorted(unmatched)
     return {"counts": counts, "errors": {k: v for k, v in missed.items() if v}}
 
 
@@ -369,8 +387,9 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
     for name, key in _CALLED_AS.items():
         wrong, total = counts[f"{name}_wrong"], counts[name]
         summary[name] = {key: wrong, "total": total, "accuracy": _ratio(total - wrong, total)}
-    found, total = counts["proxies_found"], counts["proxies"]
-    summary["proxies"] = {"found": found, "total": total, "recall": _ratio(found, total)}
+    for name in ("proxies", "fallbacks"):
+        found, total = counts[f"{name}_found"], counts[name]
+        summary[name] = {"found": found, "total": total, "recall": _ratio(found, total)}
     return summary
 
 

@@ -6,6 +6,7 @@ Scores `evm-re` predictions stored in SQLite against verified Sourcify ABIs:
 - 4-byte custom-error selector precision, recall, and F1
 - Attainable recall for events and errors, since ABIs also list ones the bytecode never uses
 - Function state-mutability accuracy and confusion matrix
+- Whether calls that match no function are accepted, by a declared `fallback` or `receive`
 - Storage slots, for contracts whose compiler `storageLayout` is known (see `storage_truth`)
 - Per-contract and per-compiler failure diagnostics to guide the next `evm-re` pass
 """
@@ -137,6 +138,10 @@ class ContractEvalResult:
     # Declared events/errors whose constant occurs in the code; None without bytecode.
     attainable_events: int | None = None
     attainable_errors: int | None = None
+    # 1 if calls that match no function are accepted, else 0.
+    gt_fallback: int = 0
+    pred_fallback: int = 0
+    tp_fallback: int = 0
     mut_checked: int = 0
     mut_exact: int = 0
     # None if the compiler's storage layout is unknown.
@@ -266,6 +271,7 @@ def evaluate_contract(
     gt_fn_map: dict[str, tuple[str, str]] = {}
     gt_ev_map: dict[str, str] = {}
     gt_err_map: dict[str, str] = {}
+    gt_fallback = False
 
     if isinstance(abi, list):
         for item in abi:
@@ -295,6 +301,8 @@ def evaluate_contract(
                     continue
                 sig = abi_signature(item)
                 gt_err_map[keccak256_hex(sig)[:10]] = sig
+            elif kind in ("fallback", "receive"):
+                gt_fallback = True
 
     dispatch: Any = analysis.get("dispatch") if isinstance(analysis, dict) else None
     if not isinstance(dispatch, dict):
@@ -336,6 +344,8 @@ def evaluate_contract(
         if isinstance(entry, str) and entry.strip()
     } - _BUILTIN_ERRORS
 
+    pred_fallback = dispatch.get("has_fallback_or_receive") is True
+
     gt_s_set = set(gt_fn_map)
     pred_s_set = set(pred_fn_map)
     tp_s = gt_s_set & pred_s_set
@@ -376,6 +386,9 @@ def evaluate_contract(
         extra_errors=sorted(pred_err_set - gt_err_set),
         attainable_events=_attainable(gt_e_set, tp_e, code),
         attainable_errors=_attainable(gt_err_set, tp_err, code),
+        gt_fallback=int(gt_fallback),
+        pred_fallback=int(pred_fallback),
+        tp_fallback=int(gt_fallback and pred_fallback),
         mut_checked=len(tp_s),
         mut_exact=mut_exact,
         storage=score_storage(storage_layout, analysis, code),
@@ -383,7 +396,7 @@ def evaluate_contract(
     return result, mut_confusion
 
 
-_COUNTERS = ("selectors", "events", "errors")
+_COUNTERS = ("selectors", "events", "errors", "fallback")
 
 
 def _new_bucket() -> dict[str, Any]:

@@ -54,6 +54,22 @@ def test_exact_skeleton_scores_one_everywhere():
     assert report["events"]["indexed_exact"] == 1
 
 
+def test_fallbacks_match_by_kind_and_mutability():
+    receive = {"type": "receive", "stateMutability": "payable"}
+    fallback = {"type": "fallback", "stateMutability": "payable"}
+    legacy = {"type": "fallback", "payable": True}
+    refusing = {"type": "fallback", "stateMutability": "nonpayable"}
+    for truth, skeleton, expected in [
+        ([receive, refusing], [receive, refusing], (2, 2, 2)),
+        ([legacy], [fallback], (1, 1, 1)),
+        ([receive], [fallback], (0, 1, 1)),
+        ([refusing], [fallback], (0, 1, 1)),
+        ([], [fallback], (0, 1, 0)),
+        ([receive], None, (0, 0, 1)),
+    ]:
+        assert pick(score(truth, skeleton)["fallbacks"], "tp", "pred", "gt") == expected
+
+
 def test_placeholder_is_a_wrong_signature_with_the_right_selector():
     report = score([TRANSFER], [unresolved(TRANSFER, mutability="nonpayable")])
     assert pick(report["functions"], "tp", "pred", "gt") == (0, 1, 1)

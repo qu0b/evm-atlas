@@ -442,8 +442,12 @@ class Generator:
             values = [f"    {name} = {self.literal(kind)}" for kind, name in self.immutables]
             decorator = "@deploy" if modern else "@external"
             self.functions.append("\n".join([decorator, "def __init__():", *values]))
-        if rng.random() < 0.3:
-            self.functions.append("@external\n@payable\ndef __default__():\n    pass")
+        if rng.random() < 0.4:
+            self.level, self.is_split, self.scope = rng.choice(("write", "payable")), False, []
+            body = self.log(rng.choice(self.events)) if rng.random() < 0.5 else ["pass"]
+            self.functions.append(
+                f"@external\n{_DECORATORS[self.level]}def __default__():\n    {body[0]}"
+            )
         return "\n\n".join([*declarations, *self.functions]) + "\n"
 
 

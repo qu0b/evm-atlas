@@ -20,7 +20,7 @@ def source(seed, version=(0, 8, 28)):
 
 
 def body_of(text):
-    """The part that describes `Generated` itself, without the two helper contracts."""
+    """The part that describes `Generated` itself, without the contracts it deploys."""
     return text[text.index("contract Generated {") :]
 
 
@@ -31,7 +31,7 @@ def names(text, pattern):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_every_declared_item_is_used(version):
     for seed in range(30):
-        text = source(seed, version)
+        text = body_of(source(seed, version))
         for variable, visibility in [
             (name, visibility) for visibility, name in names(text, r" (public|internal) (var\d+);$")
         ]:
@@ -54,6 +54,7 @@ def test_only_uses_what_the_version_supports(version):
     assert (" immutable " in text) == (version >= (0, 6, 5))
     assert ("unchecked {" in text) == (version >= (0, 8, 0))
     assert ("receive()" in text) == (version >= (0, 6, 0))
+    assert ("\nfunction() external" in text) == (version < (0, 6, 0))
     drawn = [random_settings(random.Random(seed), version) for seed in range(200)]
     assert any("viaIR" in s for s in drawn) == (version >= (0, 8, 13))
     forks = {s["evmVersion"] for s in drawn if "evmVersion" in s}
@@ -89,9 +90,35 @@ def test_draws_every_construct():
     for construct in (
         *(r"\btarget\(", r" catch \{", r"while \(", r"&& \(", r"\.length; i\+\+"),
         *(r"\.add\(", r"\.remove\(", r"\.rank\(", r"\.move\(", r"\.balances\["),
+        *(r"^receive\(\)", r"^fallback\(\) external \{", r"^fallback\(\) external payable \{"),
         *("sha256", "ripemd160", r"\bdelete var", "Record storage", " locked "),
     ):
-        assert re.search(construct, body_of(text)), construct
+        assert re.search(construct, text, re.M), construct
+
+
+def test_deploys_each_child_with_the_arguments_of_its_constructor():
+    depths = set()
+    for seed in range(40):
+        generator = generated._Generator(random.Random(seed), (0, 8, 28), create2=seed % 2 == 0)
+        text = generator.source()
+        assert ("{salt: " in text) <= generator.create2
+        pending = [(generator, 0)]
+        while pending:
+            parent, depth = pending.pop()
+            depths.add(depth)
+            body = text.split(f"contract {parent.name} {{")[1].split("\ncontract ")[0]
+            declared = re.search(r"^constructor\((.*?)\)", body, re.M)[1]
+            assert [p.split()[0] for p in declared.split(", ") if p] == parent.constructor
+            for child in parent.children:
+                assert re.search(rf"new {child.name}(\{{salt: .*\}})?\(", body)
+                pending.append((child, depth + 1))
+    assert depths == {0, 1, 2}
+
+
+def test_constructors_read_no_immutables():
+    for seed in range(60):
+        for line in re.findall(r"^constructor.*", source(seed), re.M):
+            assert "IMMUTABLE" not in line and "free" not in line
 
 
 def test_locks_are_declared_and_only_transient_on_request():
@@ -164,6 +191,17 @@ def test_rejects_programs_without_tight_ground_truth(tmp_path, severity, message
     assert generated.generate_contract(compiler, random.Random(1)) == expected
 
 
+def test_rejects_code_that_could_not_be_deployed(tmp_path):
+    def outcome(size):
+        contract = {"abi": [], "evm": {"deployedBytecode": {"object": "5b" * size}}}
+        output = {"contracts": {"generated.sol": {"Generated": contract}}}
+        compiler = load_compiler(write_solc(tmp_path / "solc", output))
+        return generated.generate_contract(compiler, random.Random(1))
+
+    assert outcome(24_577) == "larger than EIP-170 allows"
+    assert len(outcome(24_576).code) == 24_576
+
+
 def test_crashing_solc_is_a_rejection(tmp_path):
     path = tmp_path / "solc"
     path.write_text("#!/bin/sh\necho Segfault\n")
@@ -220,7 +258,8 @@ def test_ground_truth_from_a_real_compiler():
     compiler = _installed_solc()
     outcomes = [generated.generate_contract(compiler, random.Random(seed)) for seed in range(6)]
     contracts = [o for o in outcomes if isinstance(o, generated.Generated)]
-    assert {o for o in outcomes if isinstance(o, str)} <= {"stack too deep"}
+    rejected = {o for o in outcomes if isinstance(o, str)}
+    assert rejected <= {"stack too deep", "larger than EIP-170 allows"}
     assert contracts
     for contract in contracts:
         assert contract.code

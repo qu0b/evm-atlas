@@ -872,6 +872,17 @@ def _selector(signature):
     return keccak256_hex(signature)[:10]
 
 
+@pytest.mark.parametrize("declared", ["fallback", "receive", None])
+@pytest.mark.parametrize(("flag", "predicted"), [(True, 1), (False, 0), (None, 0), ("yes", 0)])
+def test_fallback_is_scored_per_contract(declared, flag, predicted):
+    abi = [{"type": "constructor", "inputs": []}]
+    if declared:
+        abi += [{"type": declared, "stateMutability": "payable"}] * 2
+    result, _ = evaluate_contract(abi, {"dispatch": {"has_fallback_or_receive": flag}})
+    expected = (int(bool(declared)), predicted, int(bool(declared) and predicted))
+    assert (result.gt_fallback, result.pred_fallback, result.tp_fallback) == expected
+
+
 def test_custom_errors_scored_without_builtins():
     abi = [_error("Paused"), _error("NotOwner", "address"), {"type": "error", "name": ""}]
     analysis = {

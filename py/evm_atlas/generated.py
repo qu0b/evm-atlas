@@ -30,6 +30,7 @@ Version = tuple[int, int, int]
 
 OLDEST_SOLC: Version = (0, 4, 22)
 _SOLC_TIMEOUT_SECONDS = 60
+_MAX_CODE_SIZE = 24_576
 _LOOSE_MUTABILITY = "can be restricted to"
 _SOURCE, _CONTRACT = "generated.sol", "Generated"
 # Forks that changed code generation, with the first solc that can target them.
@@ -71,6 +72,9 @@ function move(Ledger storage ledger, address to, uint256 amount) internal {
 ledger.balances[msg.sender] -= amount; ledger.balances[to] += amount;
 }
 }"""
+# How many contracts one deploys, by how deeply it is nested in deployed ones itself.
+_CHILDREN = ((0, 0, 1, 1, 2), (0, 0, 1), (0,))
+_BOTH_FALLBACKS = [("receive", " payable"), ("fallback", "")]
 _MODIFIERS = {"write": "", "payable": " payable", "view": " view", "pure": " pure"}
 
 
@@ -138,9 +142,35 @@ class _Generator:
     They all succeed if every parameter is zero and every storage array is long enough.
     """
 
-    def __init__(self, rng: random.Random, version: Version, *, transient: bool = False) -> None:
+    def __init__(
+        self,
+        rng: random.Random,
+        version: Version,
+        *,
+        transient: bool = False,
+        create2: bool = False,
+        name: str = _CONTRACT,
+        depth: int = 0,
+    ) -> None:
         self.rng = rng
         self.version = version
+        self.create2 = create2
+        self.name = name
+        # Contracts that this one deploys, whose creation code it therefore contains.
+        self.children = [
+            _Generator(
+                rng,
+                version,
+                transient=transient,
+                create2=create2,
+                name=f"{name}Child{n}",
+                depth=depth + 1,
+            )
+            for n in range(rng.choice(_CHILDREN[depth]))
+        ]
+        self.constructor = [rng.choice((*_VALUE_TYPES, "string")) for _ in range(rng.randint(0, 3))]
+        size = 1 if depth else 3
+        self.locals = (0, 0, 1, 2) if depth else (0, 0, 1, 2, 8)
         self.lock_type = rng.choice(("uint256", "uint256 transient" if transient else "bool"))
         self.uses_lock = False
         self.scope: list[tuple[str, str]] = []
@@ -148,10 +178,12 @@ class _Generator:
         self.free: list[str] = []
         self.level = "write"
         self.functions: list[str] = []
-        self.variables = [self._variable(f"var{n}") for n in range(rng.randint(3, 12))]
-        self.events = [self._signature(f"Event{n}") for n in range(rng.randint(1, 5))]
+        self.variables = [self._variable(f"var{n}") for n in range(rng.randint(size, 4 * size))]
+        self.events = [self._signature(f"Event{n}") for n in range(rng.randint(1, size + 2))]
         has_errors = version >= (0, 8, 4)
-        self.errors = [self._signature(f"Error{n}") for n in range(rng.randint(1, 5) * has_errors)]
+        self.errors = [
+            self._signature(f"Error{n}") for n in range(rng.randint(1, size + 2) * has_errors)
+        ]
         has_immutables = version >= (0, 6, 5)
         self.immutables = [
             (rng.choice(("address", "uint256")), f"IMMUTABLE{n}")
@@ -329,10 +361,17 @@ class _Generator:
 
     def interact(self) -> str:
         """Call another contract, which also puts a selector in memory without reverting."""
-        if self.rng.random() < 0.3:
-            return "new Child();"
+        if self.children and self.rng.random() < 0.3:
+            return self.deploy(self.rng.choice(self.children))
         target = self.unknown("address")  # as a constant it could be a precompile, which is `pure`
         return f"ICallee({target}).notify{self.rng.randrange(2)}({self.expression('uint256', 1)});"
+
+    def deploy(self, child: _Generator) -> str:
+        salt = f"{{salt: {self.expression('bytes32', 1)}}}" * (
+            self.create2 and self.rng.random() < 0.5
+        )
+        arguments = ", ".join(self.expression(kind, 1) for kind in child.constructor)
+        return f"new {child.name}{salt}({arguments});"
 
     def local(self) -> str:
         kind = self.rng.choice(_VALUE_TYPES)
@@ -374,7 +413,7 @@ class _Generator:
         self.scope = [(kind, f"argument{n}") for n, kind in enumerate(types)]
         self.free = []
         declared = [f"{k}{' memory' * (k == 'string')} {name}" for k, name in self.scope]
-        lines = [self.local() for _ in range(rng.choice((0, 0, 1, 2, 8)))]
+        lines = [self.local() for _ in range(rng.choice(self.locals))]
         lines += [self.check() for _ in range(rng.choice((0, 0, 1, 2)))]
         statement = purpose()
         if result:
@@ -427,6 +466,46 @@ class _Generator:
 
     def source(self) -> str:
         """Return Solidity source in which every declared item is used by some function."""
+        return "\n".join(
+            [
+                "pragma solidity >=0.4.22;",
+                "interface ICallee {",
+                "function notify0(uint256) external; function notify1(uint256) external;",
+                "function peek() external view returns (uint256);",
+                "}",
+                _LIBRARIES,
+                self.contract(),
+            ]
+        )
+
+    def creation(self) -> str:
+        """Return a constructor that logs. Its events belong to this contract, not to its deployer."""
+        self.level = "write"
+        self.scope = [(kind, f"argument{n}") for n, kind in enumerate(self.constructor)]
+        parameters = ", ".join(f"{k}{' memory' * (k == 'string')} {name}" for k, name in self.scope)
+        immutables, self.immutables = self.immutables, []  # not readable before they are set
+        body = f"emit {self.call(self.rng.choice(self.events))};"
+        self.immutables = immutables
+        return f"constructor({parameters}) public {{ {body} }}"
+
+    def fallbacks(self) -> list[str]:
+        """Return functions that accept calls which match no other one, or none."""
+        rng = self.rng
+        kinds = [("function", "")]
+        if self.version >= (0, 6, 0):
+            kinds = rng.choice(([("receive", " payable")], [("fallback", "")], _BOTH_FALLBACKS))
+        declared = []
+        for kind, modifier in kinds if rng.random() < 0.5 else []:
+            if kind != "receive" and rng.random() < 0.5:
+                modifier = " payable"
+            self.level, self.scope = "payable" if modifier else "write", []
+            event = self.rng.choice(self.events)
+            body = f"emit {self.call(event)};" if rng.random() < 0.5 else ""
+            declared.append(f"{kind}() external{modifier} {{ {body} }}")
+        return declared
+
+    def contract(self) -> str:
+        """Return this contract, after the ones it deploys."""
         rng = self.rng
         declarations = [_RECORD, f"using Sets for {_SET}; using Ledgers for {_LEDGER};"]
         for variable in self.variables:
@@ -447,6 +526,8 @@ class _Generator:
                 "view",
                 lambda e=error: f"if ({self.environment('bool')}) revert {self.call(e)};",
             )
+        for child in self.children:
+            self.function("write", lambda c=child: self.deploy(c))
         for _ in range(rng.randint(0, 2)):
             self.function("write", self.interact)
         for _ in range(rng.randint(0, 2)):
@@ -462,23 +543,12 @@ class _Generator:
                 f'modifier locked() {{ require(lock == {free}, "locked"); '
                 f"lock = {taken}; _; lock = {free}; }}"
             )
-        if rng.random() < 0.3:
-            keyword = "receive" if self.version >= (0, 6, 0) else "function"
-            declarations.append(f"{keyword}() external payable {{}}")
+        declarations += [self.creation(), *self.fallbacks()]
         rng.shuffle(self.functions)
         return "\n".join(
             [
-                "pragma solidity >=0.4.22;",
-                "interface ICallee {",
-                "function notify0(uint256) external; function notify1(uint256) external;",
-                "function peek() external view returns (uint256);",
-                "}",
-                _LIBRARIES,
-                "contract Child {",
-                "event Born(address); constructor() public { emit Born(msg.sender); }",
-                "function hatch() public { emit Born(address(this)); }",
-                "}",
-                f"contract {_CONTRACT} {{",
+                *(child.contract() for child in self.children),
+                f"contract {self.name} {{",
                 *declarations,
                 *self.functions,
                 "}",
@@ -520,7 +590,8 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
     settings = random_settings(rng, compiler.version)
     # Without an EVM version, solc targets the newest fork it knows.
     can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
-    source = _Generator(rng, compiler.version, transient=can_tstore).source()
+    create2 = compiler.version >= (0, 6, 2) and settings.get("evmVersion") != "byzantium"
+    source = _Generator(rng, compiler.version, transient=can_tstore, create2=create2).source()
     outputs = ["abi", "evm.deployedBytecode"]
     if compiler.version >= (0, 5, 13):
         outputs.append("storageLayout")
@@ -547,11 +618,14 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         if problem["severity"] == "error" or _LOOSE_MUTABILITY in message:
             return message.splitlines()[0]
     contract = output["contracts"][_SOURCE][_CONTRACT]
+    code = _deploy(contract)
+    if len(code) > _MAX_CODE_SIZE:
+        return "larger than EIP-170 allows"
     return Generated(
         compiler,
         settings,
         source,
-        _deploy(contract),
+        code,
         contract["abi"],
         contract.get("storageLayout"),
     )

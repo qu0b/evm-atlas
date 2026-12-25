@@ -108,6 +108,13 @@ def test_only_uses_what_the_version_supports(version):
     assert any("experimentalCodegen" in s for s in drawn) == (version >= (0, 4, 1))
 
 
+def test_default_functions_accept_everything():
+    text = "\n\n".join(source(seed) for seed in range(40))
+    defaults = re.findall(r"@external\n(@payable\n)?def __default__\(\):\n    (\w+)", text)
+    assert {payable for payable, _ in defaults} == {"", "@payable\n"}
+    assert {statement for _, statement in defaults} == {"pass", "log"}
+
+
 def test_old_compilers_get_functions_in_calling_order():
     for seed in range(20):
         kinds = ["@internal" in d for d, *_ in functions(source(seed, (0, 2, 8)))]

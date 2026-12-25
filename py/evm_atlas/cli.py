@@ -266,6 +266,11 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    f = report["fallback"]
+    lines.append(
+        f"  Fallback  : P={f['precision']:.4f}  R={f['recall']:.4f}  F1={f['f1']:.4f} "
+        f"(tp={f['tp']} pred={f['pred']} gt={f['gt']})"
+    )
     if "storage" in report:
         lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
         for kind in KINDS:

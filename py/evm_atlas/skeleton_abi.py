@@ -25,7 +25,7 @@ from .storage_truth import FIRST_HASHED_SLOT, declared_variables, recovered_slot
 
 # The emitter's name for a function whose selector is in no signature database.
 _PLACEHOLDER = re.compile(r"unresolved_([0-9a-f]{8})(?:_\d+)?")
-_SCORES = ("functions", "events", "errors", "returns", "unnamed_parameters")
+_SCORES = ("functions", "events", "errors", "returns", "unnamed_parameters", "fallbacks")
 
 
 def _declared(abi: Any, kind: str) -> dict[str, dict[str, Any]]:
@@ -34,6 +34,15 @@ def _declared(abi: Any, kind: str) -> dict[str, dict[str, Any]]:
         abi_signature(item): item
         for item in (abi if isinstance(abi, list) else [])
         if isinstance(item, dict) and item.get("type") == kind and not item.get("anonymous")
+    }
+
+
+def _fallbacks(abi: Any) -> set[tuple[str, str]]:
+    """The declared `fallback` and `receive`, each with its mutability."""
+    return {
+        (item["type"], normalize_abi_mutability(item))
+        for item in (abi if isinstance(abi, list) else [])
+        if isinstance(item, dict) and item.get("type") in ("fallback", "receive")
     }
 
 
@@ -59,6 +68,9 @@ def score_interface(truth_abi: Any, skeleton_abi: Any) -> Counter[str]:
     Pass an empty `skeleton_abi` if the skeleton does not compile: it then declares nothing.
     """
     counts: Counter[str] = Counter()
+    accepted, declared = _fallbacks(truth_abi), _fallbacks(skeleton_abi)
+    counts["gt_fallbacks"], counts["pred_fallbacks"] = len(accepted), len(declared)
+    counts["tp_fallbacks"] = len(accepted & declared)
     for kind in ("function", "event", "error"):
         truth, skeleton = _declared(truth_abi, kind), _declared(skeleton_abi, kind)
         matched = truth.keys() & skeleton.keys()

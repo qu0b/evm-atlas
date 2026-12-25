@@ -33,6 +33,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `attainable` counts the declared events or errors that are recovered or whose constant occurs in
   the bytecode. ABIs also list ones the code never uses, so compare `attainable_recall`, not
   `recall`, with 1.0. It is an upper bound: a constant can occur for another reason.
+- `fallback` scores whether the contract accepts calls that match no function: declared `fallback` or
+  `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
+  because a declared fallback may do nothing but revert, which is common in solc 0.4.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
   always an error from solc 0.5 on.
@@ -54,6 +57,7 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `returns` covers every function, `unnamed_parameters` only those without a name. A signature
     database cannot supply either, so these two measure type recovery from bytecode. Two empty type
     lists are not counted as a match.
+  - `fallbacks` compares `fallback` and `receive` by kind and mutability.
   - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
     database that contains the evaluated contracts' own verified signatures makes these scores
     circular. Always state which database was used.
@@ -73,6 +77,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
+  - `fallbacks`: contracts that accepted a call without a selector, or with one that is not in their code,
+    although the analysis says that they accept no such call.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
@@ -149,18 +155,20 @@ or at extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on,
 mode and Venom for any Vyper from 0.2.4 on. Real contracts rarely use most of these. The ground truth is exact: every declared event, error, and variable is used, and
 every mutability is as strict as possible. A miss, an extra event, or a wrong mutability is therefore
 an engine error, not a limit of the ABI, and 1.0 is reachable. It needs no network and takes
-about half a minute for 400 Solidity contracts. Vyper starts slowly: allow 2 CPU seconds per contract.
+about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowly: allow 2 CPU seconds per contract.
 
 - The Solidity programs also cover what makes control flow and storage hard to follow: recursion, calls
   through function pointers, `try`/`catch`, loops with `break` and `continue`, reentrancy locks in
   persistent and transient storage, and libraries that receive storage by reference.
+- About half of the Solidity contracts deploy others, with or without `CREATE2`, and thus contain their
+  creation code. These are generated the same way and can deploy further ones. Nothing in that code
+  belongs to the deploying contract, so every event, error, or slot reported from it lowers precision.
+- Contracts accept unmatched calls through every kind of `fallback`, `receive`, and `__default__`.
 - Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
   is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.
-- Embedded code counts against precision: a generated contract that deploys another one contains
-  that contract's event topics, but never logs them itself.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.
