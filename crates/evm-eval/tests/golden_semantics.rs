@@ -312,6 +312,13 @@ fn configured_storage(kind: &str) -> BTreeMap<Word, Word> {
         ),
         "eip1967-beacon-proxy" => (minus_one(slot("eip1967.proxy.beacon")), BEACON),
         "eip1822-uups" => (slot("PROXIABLE"), IMPLEMENTATION),
+        "eip2535-diamond" => {
+            // mapping(bytes4 => address) at the diamond storage position
+            let mut key = [0; 64];
+            key[..4].copy_from_slice(&UNKNOWN_CALL[..4]);
+            key[32..].copy_from_slice(&slot("diamond.standard.diamond.storage"));
+            (word_from_hex(&keccak256_bytes_hex(&key)), IMPLEMENTATION)
+        }
         "custom-delegatecall" => (ZERO, IMPLEMENTATION),
         "eip1167-minimal-proxy" => return BTreeMap::new(),
         other => panic!("no storage layout for proxy kind {other}"),
@@ -330,11 +337,6 @@ fn proxy_fixtures_forward_calls_to_their_implementation() {
         if kind == "eip7702-delegation" {
             continue; // a designator, not code
         }
-        if kind == "eip2535-diamond" {
-            // Known wrong: it delegates to the caller without a facet lookup. The engine reads the
-            // `facet == 0` check of a correct diamond as selector 0x00000000, which fails the gate.
-            continue;
-        }
         let mut target = IMPLEMENTATION;
         if kind == "eip1167-minimal-proxy" {
             target[12..].copy_from_slice(&contract.bytecode[10..30]);
@@ -351,7 +353,7 @@ fn proxy_fixtures_forward_calls_to_their_implementation() {
         );
         checked += 1;
     }
-    assert!(checked >= 5, "only {checked} proxies executed");
+    assert!(checked >= 6, "only {checked} proxies executed");
 }
 
 #[test]
