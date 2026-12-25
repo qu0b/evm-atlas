@@ -1,7 +1,7 @@
 # 2026-12-25: Waiting for a rare coincidence to show up in a catalog
 
-- Tried: judging the rules that tell code from appended data by the contracts at hand. On 7,500 dev and
-  generated contracts and 4,900 blind ones, two faults of these rules changed 5 reports.
+- Tried: judging the rules that tell code from appended data by the contracts at hand. On 6,800 dev and
+  generated contracts and 4,900 blind ones, fixing two faults of these rules changed 7 reports.
 - Scope: `runnable_cfg` on the merge of all open engine PRs; 220 generated contracts with rare settings.
 - Yield: both faults came from 220 contracts compiled with settings that hardly anybody uses. One is that
   data beginning with the byte 0x5b counted as a jump target. By chance that is 1 constant in 256, so a
