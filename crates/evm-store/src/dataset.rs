@@ -19,10 +19,11 @@ use crate::verify::{
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -99,6 +100,20 @@ fn read_bundle(path: &Path) -> Result<Vec<u8>> {
         bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
     }
     Ok(raw)
+}
+
+/// How often a promotion saves accepted records, checked before each bundle. Every save adds a
+/// segment.
+const SAVE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Write the records to a new segment, and return how many segments that added.
+fn save_records(records: &mut Vec<VerifiedSubmissionRecord>, dest: &Path) -> Result<u64> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    write_segment(dest, SegmentKind::Submissions, records.iter().map(Ok))?;
+    records.clear();
+    Ok(1)
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -236,7 +251,17 @@ fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
+///
+/// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
+/// what was saved.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
+    promote_staging_saving_every(opts, SAVE_INTERVAL)
+}
+
+fn promote_staging_saving_every(
+    opts: &PromoteOptions,
+    save_interval: Duration,
+) -> Result<PromotionSummary> {
     opts.compilers.check()?;
     let store = opts
         .db_path
@@ -289,8 +314,8 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
 
     // Load already-covered codehash tiers from promoted segments so we skip writing redundant
     // submission segments for already-Sourcify-verified or equal/higher-tier codehashes.
-    let existing_tiers =
-        load_existing_best_tiers(&sourcify_dest, &submissions_dest, opts.chain_id)?;
+    let (mut best_tier_seen, mut proven_artifacts) =
+        load_existing_submissions(&sourcify_dest, &submissions_dest, opts.chain_id)?;
 
     // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
     let mut bundle_files = Vec::new();
@@ -304,9 +329,13 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     let mut bundles_rejected = 0u64;
     let mut bundles_skipped_duplicate = 0u64;
     let mut promoted_records = Vec::new();
-    let mut best_tier_seen = existing_tiers;
+    let mut last_save = Instant::now();
 
     for bundle_path in bundle_files {
+        if last_save.elapsed() >= save_interval {
+            segments_promoted += save_records(&mut promoted_records, &submissions_dest)?;
+            last_save = Instant::now();
+        }
         staged_bundles_checked += 1;
         let raw = match read_bundle(&bundle_path) {
             Ok(b) => b,
@@ -317,6 +346,11 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             }
         };
         let artifact_sha256 = sha256_hex(&raw);
+        // The same sources and settings give the same result again.
+        if proven_artifacts.contains(&artifact_sha256) {
+            bundles_skipped_duplicate += 1;
+            continue;
+        }
         let bundle: SubmissionBundle = match serde_json::from_slice(&raw) {
             Ok(b) => b,
             Err(err) => {
@@ -394,6 +428,9 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
                     }
                     best_tier_seen.insert(report.target_codehash.clone(), tier);
                     bundles_accepted += 1;
+                    if is_proven(tier) {
+                        proven_artifacts.insert(artifact_sha256.clone());
+                    }
                     promoted_records.push(VerifiedSubmissionRecord {
                         codehash: report.target_codehash,
                         tier,
@@ -422,14 +459,7 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
         }
     }
 
-    if !promoted_records.is_empty() {
-        write_segment(
-            &submissions_dest,
-            SegmentKind::Submissions,
-            promoted_records.iter().map(Ok),
-        )?;
-        segments_promoted += 1;
-    }
+    segments_promoted += save_records(&mut promoted_records, &submissions_dest)?;
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json
     let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
@@ -472,12 +502,20 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     })
 }
 
-fn load_existing_best_tiers(
+/// Whether a bundle with this tier can be skipped when it is staged again. A T3 candidate cannot: a
+/// later version of the verifier may understand why its bytecode differs.
+fn is_proven(tier: VerificationTier) -> bool {
+    tier.rank() >= VerificationTier::BytecodeExecMatch.rank()
+}
+
+/// The best tier of each promoted codehash, and the digests of the bundles that proved one.
+fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
     chain_id: u64,
-) -> Result<BTreeMap<String, VerificationTier>> {
+) -> Result<(BTreeMap<String, VerificationTier>, BTreeSet<String>)> {
     let mut tiers = BTreeMap::new();
+    let mut proven_artifacts = BTreeSet::new();
     for (dir, kind) in [
         (sourcify_dir, SegmentKind::SourcifyRefs),
         (submissions_dir, SegmentKind::Submissions),
@@ -490,7 +528,12 @@ fn load_existing_best_tiers(
                         codehash,
                         ..
                     } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
-                    Row::Submission { codehash, record } => (codehash, record.tier),
+                    Row::Submission { codehash, record } => {
+                        if is_proven(record.tier) {
+                            proven_artifacts.extend(record.artifact_sha256);
+                        }
+                        (codehash, record.tier)
+                    }
                     _ => return,
                 };
                 let best = tiers
@@ -502,7 +545,7 @@ fn load_existing_best_tiers(
             })?;
         }
     }
-    Ok(tiers)
+    Ok((tiers, proven_artifacts))
 }
 
 #[cfg(test)]
@@ -892,6 +935,137 @@ mod tests {
             assert!(rejected.reason.contains("control characters"));
         }
         assert_eq!(summary.progress.totals.covered_unique_codehashes, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_work_is_saved_during_a_promotion_and_not_repeated() {
+        let root = temp_dir("promote_resume");
+        let db_path = root.join("atlas.db");
+        // PUSH32 <immutable> STOP
+        let immutable = |value: u8, end: u8| [&[0x7f][..], &[value; 32], &[end]].concat();
+        // A dispatcher with one function. `value` is not an immutable.
+        let dispatcher = |value: u8| {
+            let mut code = hex::decode("5f3560e01c63aabbccdd14600f57005b6000").unwrap();
+            code[17] = value;
+            code.push(0x00);
+            code
+        };
+        let targets = [
+            immutable(1, 0x00),
+            immutable(2, 0xfe),
+            dispatcher(3),
+            vec![0x60, 0x0f, 0x00],
+        ];
+        {
+            let mut store = AtlasStore::open(&db_path).unwrap();
+            for (i, code) in targets.iter().enumerate() {
+                let address = format!("0x{}", hex::encode([i as u8 + 1; 20]));
+                store
+                    .upsert_bytecode(code, Some(&address), Some(7), "xatu", None)
+                    .unwrap();
+            }
+            let indexed = root.join("staging/indexed/i.ndjson");
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+        }
+        let output = |runtime: &[u8], immutables: serde_json::Value| {
+            let mut output: serde_json::Value =
+                serde_json::from_str(&solc_output("B", runtime)).unwrap();
+            output["contracts"]["B.sol"]["B"]["evm"]["deployedBytecode"]["immutableReferences"] =
+                immutables;
+            output.to_string()
+        };
+        let bundles = root.join("staging/bundles");
+        fs::create_dir_all(&bundles).unwrap();
+        let stage = |name: &str, target: &[u8], submitter: &str, source: &str| {
+            let bundle = serde_json::json!({
+                "schema_version": 1, "codehash": keccak256_hex(target), "submitter": submitter,
+                "license": "MIT", "language": "solidity", "compiler": "solc",
+                "compiler_version": "0.8.26", "sources": {"B.sol": source},
+            });
+            fs::write(bundles.join(name), bundle.to_string()).unwrap();
+        };
+        let open = serde_json::json!({"1": [{"start": 1, "length": 32}]});
+        let first = output(&immutable(0, 0x00), open.clone());
+        stage("1-t1.json", &targets[0], "alice", &first);
+        stage(
+            "2-t1.json",
+            &targets[1],
+            "alice",
+            &output(&immutable(0, 0xfe), open),
+        );
+        stage(
+            "3-t3.json",
+            &targets[2],
+            "alice",
+            &output(&dispatcher(4), serde_json::json!({})),
+        );
+        stage(
+            "4-t0.json",
+            &targets[3],
+            "alice",
+            &output(&targets[3], serde_json::json!({})),
+        );
+        fs::copy(bundles.join("1-t1.json"), bundles.join("5-copy.json")).unwrap();
+
+        let promote = |segments: &str, solc: PathBuf, save_interval: Duration| {
+            let opts = PromoteOptions {
+                staging_dir: root.join("staging"),
+                segments_dir: root.join(segments),
+                index_dir: root.join("index"),
+                db_path: Some(db_path.clone()),
+                compilers: Compilers {
+                    solc: Some(solc),
+                    vyper: None,
+                },
+                chain_id: 1,
+            };
+            promote_staging_saving_every(&opts, save_interval).unwrap()
+        };
+        let bundle_counts = |s: &PromotionSummary| {
+            (
+                s.bundles_accepted,
+                s.bundles_skipped_duplicate,
+                s.bundles_rejected,
+            )
+        };
+
+        // One segment of submissions at the end, or one for each: the result is the same.
+        let at_the_end = promote("at-the-end", fake_solc(), Duration::MAX);
+        let each = promote("each", fake_solc(), Duration::ZERO);
+        for (summary, segments) in [(&at_the_end, 1), (&each, 4)] {
+            assert_eq!(bundle_counts(summary), (4, 1, 0));
+            assert_eq!(summary.segments_promoted, 1 + segments);
+            let tiers = &summary.progress.tiers;
+            assert_eq!(tiers.bytecode_exact.unique_codehashes, 1);
+            assert_eq!(tiers.bytecode_exec_match.unique_codehashes, 2);
+            assert_eq!(tiers.candidate_compiled.unique_codehashes, 1);
+        }
+        assert_eq!(at_the_end.progress, each.progress);
+
+        // This directory has no compiler, so every bundle that would be compiled is rejected: T3,
+        // which may do better with a later version, and the same contract from somebody else, which
+        // may be an exact match.
+        stage("6-other.json", &targets[0], "bob", &first);
+        let no_compilers = root.join("no-compilers");
+        fs::create_dir_all(&no_compilers).unwrap();
+        for segments in ["at-the-end", "each"] {
+            let again = promote(segments, no_compilers.clone(), SAVE_INTERVAL);
+            assert_eq!(bundle_counts(&again), (0, 4, 2));
+            for (rejected, name) in again
+                .rejected_details
+                .iter()
+                .zip(["3-t3.json", "6-other.json"])
+            {
+                assert!(rejected.path.ends_with(name), "{rejected:?}");
+                assert!(
+                    rejected.reason.contains("no solc 0.8.26 in"),
+                    "{rejected:?}"
+                );
+            }
+            assert_eq!(again.progress, at_the_end.progress);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
