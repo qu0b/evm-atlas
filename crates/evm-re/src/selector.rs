@@ -1,5 +1,5 @@
 use crate::cfa::{CfaResult, run_rc_cfa};
-use crate::cfg::ControlFlowGraph;
+use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -8,6 +8,12 @@ mod dispatcher;
 mod word;
 
 use dispatcher::Entry;
+
+/// CFA states explored per function. A contract's functions share one budget, so a contract with
+/// few functions can afford larger ones, while one with many still gets the minimum for each.
+const MIN_FUNCTION_STATES: usize = 2_048;
+const MAX_FUNCTION_STATES: usize = 16_384;
+const MAX_CONTRACT_STATES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,6 +83,8 @@ pub fn analyze_dispatch_and_events(
         code: &code,
         vyper: compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks),
         library: dispatcher::is_solidity_library(insns, cfg),
+        max_states: (MAX_CONTRACT_STATES / dispatcher.entries.len().max(1))
+            .clamp(MIN_FUNCTION_STATES, MAX_FUNCTION_STATES),
     };
     let mut functions = Vec::with_capacity(dispatcher.entries.len());
     for (sel, entry) in dispatcher.entries {
@@ -125,6 +133,8 @@ struct Traits<'a> {
     code: &'a [u8],
     vyper: bool,
     library: bool,
+    /// CFA states to explore per function.
+    max_states: usize,
 }
 
 /// Infer mutability for a function entrypoint using the call-value check seen while dispatching
@@ -143,7 +153,7 @@ fn infer_function_mutability(
             && (cfa.callvalue_guarded_blocks.contains(&entry_pc)
                 || dispatcher::rejects_value(traits.code, insns, cfg, entry_pc));
     let (reachable, has_unresolved_dynamic_jumps) =
-        CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 2_048);
+        CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, traits.max_states);
     let mut modifies_state = false;
     let mut reads_state = false;
 
@@ -160,7 +170,8 @@ fn infer_function_mutability(
     // A library cannot declare `payable`, so solc emits no call-value check for it.
     let mutability = if !has_nonpayable_guard && !traits.library {
         Mutability::Payable
-    } else if modifies_state {
+    } else if modifies_state || stopped_early(cfg, &reachable) {
+        // Unexplored code may write, so `view` would be a claim without evidence.
         Mutability::Nonpayable
     } else if reads_state || has_unresolved_dynamic_jumps {
         Mutability::View
@@ -174,6 +185,21 @@ fn infer_function_mutability(
         reachable.len(),
         has_unresolved_dynamic_jumps,
     )
+}
+
+/// Whether exploration ran out of states: it entered a block but none of its successors, although
+/// one of them must run next.
+fn stopped_early(cfg: &ControlFlowGraph, reachable: &BTreeSet<usize>) -> bool {
+    reachable
+        .iter()
+        .filter_map(|pc| cfg.blocks.get(pc))
+        .any(|block| {
+            // A `JUMPI` left with only its fallthrough edge jumps to an invalid destination, which
+            // halts. A dynamic jump is reported as unresolved instead.
+            let must_continue = !block.has_dynamic_jump
+                && (block.edges.iter()).any(|e| e.kind != EdgeKind::ConditionalJumpFalse);
+            must_continue && !(block.edges.iter()).any(|e| reachable.contains(&e.target_pc))
+        })
 }
 
 /// Whether a function body reads a value fixed at deployment. solc and Vyper >=0.4 require `view` for

@@ -463,3 +463,51 @@ fn hostile_memory_and_value_checks_are_bounded() {
     assert_eq!(functions(&shared).len(), 900);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+/// The label of a function with this body, padded in front with `padding` empty blocks.
+fn padded_label(padding: usize, body: &[u8]) -> Mutability {
+    let mut code = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c];
+    code.extend([0x63, 0xaa, 0xbb, 0xcc, 0xdd, 0x14, 0x60, 0x13, 0x57]);
+    code.extend([0x5b, 0x5f, 0x5f, 0xfd, 0xfe]);
+    code.extend([0x5b, 0x34, 0x60, 0x0e, 0x57]);
+    code.resize(code.len() + padding, 0x5b);
+    code.extend(body);
+    let found = functions(&code);
+    assert_eq!(found.len(), 1);
+    found[0].mutability
+}
+
+#[test]
+fn a_write_behind_many_blocks_is_never_reported_as_view() {
+    let store = [0x60, 0x01, 0x5f, 0x55, 0x00];
+    // From trivially reachable to beyond any exploration budget.
+    for padding in [0, 2_040, 2_100, 5_000, 16_500, 20_000] {
+        assert_eq!(padded_label(padding, &store), Nonpayable, "{padding}");
+    }
+    // A long function that was explored to its end keeps the label its code deserves.
+    for padding in [0, 2_100, 5_000] {
+        assert_eq!(padded_label(padding, &[0x00]), Pure, "{padding}");
+        let load = [0x5f, 0x54, 0x50, 0x00];
+        assert_eq!(padded_label(padding, &load), View, "{padding}");
+    }
+}
+
+#[test]
+fn branches_that_cannot_be_taken_do_not_look_unexplored() {
+    // Only one side of a constant condition runs: if (1) stop, else store.
+    let constant = [0x60, 0x01, 0x60, 0x20, 0x57, 0x60, 0x01, 0x5f, 0x5b, 0x00];
+    assert_eq!(padded_label(0, &constant), Pure);
+    // `throw` in solc before 0.4.10: a jump to an invalid destination. The CFA reports it as
+    // unresolved, hence `view` instead of `pure`, but nothing was left unexplored.
+    for throw in [
+        [0x60, 0x01, 0x5f, 0x57, 0x00].as_slice(),
+        &[0x5f, 0x35, 0x5f, 0x57, 0x00],
+    ] {
+        assert_ne!(padded_label(0, throw), Nonpayable);
+    }
+    // Ends in an undefined opcode, or runs off the end of the code.
+    assert_eq!(padded_label(0, &[0x0c]), Pure);
+    assert_eq!(padded_label(0, &[0x5b]), Pure);
+    // An endless loop has no exit to miss.
+    assert_eq!(padded_label(0, &[0x5b, 0x60, 0x18, 0x56]), Pure);
+}
