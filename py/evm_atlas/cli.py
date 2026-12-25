@@ -27,6 +27,7 @@ from .sampling import (
 )
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
+from .storage_truth import KINDS
 
 MAX_BLOCK_RANGE = 100_000
 GOLDEN_DIR = Path(__file__).resolve().parents[2] / "corpus" / "golden"
@@ -75,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eval = sub.add_parser(
         "eval",
-        help="Score evm-re recovered selectors, events, and mutability against verified ground truth",
+        help="Score recovered selectors, events, errors, mutability, and storage slots",
     )
     p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_eval.add_argument("--json", action="store_true")
@@ -205,6 +206,19 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    if "storage" in report:
+        lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
+        for kind in KINDS:
+            k = report["storage"][kind]
+            ceiling = (
+                f"  attainable R={k['attainable_recall']:.4f} of {k['attainable']}"
+                if "attainable" in k
+                else ""
+            )
+            lines.append(
+                f"    {kind:<8}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
+                f"(correct={k['correct']}/{k['pred']} found={k['found']}/{k['gt']}){ceiling}"
+            )
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")
     for stratum, b in report.get("by_stratum", {}).items():

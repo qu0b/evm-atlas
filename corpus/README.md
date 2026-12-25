@@ -32,6 +32,11 @@ uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceC
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
   always an error from solc 0.5 on.
+- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on), separately
+  for mappings and for all other variables. A slot of the wrong kind is wrong. Layouts omit slots that
+  inline assembly picks: undeclared hashes, such as EIP-1967 slots, are therefore counted as
+  `unlisted_slots` and not judged, while an undeclared small slot counts as wrong although it can be
+  real. Check it in the bytecode before calling it an engine error.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
   that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
@@ -61,8 +66,12 @@ catalogs and recall from these. Pass every catalog of the other split to `--excl
 
 Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
 order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
-contracts, which is how the holdout is rotated. Totals therefore weight strata by quota, not by
-mainnet frequency; compare strata, or the same catalog across engine versions.
+contracts, which is how the holdout is rotated. Before adding a new draw to the holdout, sample it
+into its own catalog and score it once: a gap between the two draws shows what the old one no longer
+measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and diagnose on dev.
+
+Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
+engine versions.
 
 Distinct codehashes do not make two sets independent, because clones differ only in immutables or
 metadata. A candidate is rejected if it matches the other split, the golden corpus, or an already

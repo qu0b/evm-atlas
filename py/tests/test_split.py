@@ -367,7 +367,9 @@ class FakeChain:
     def details(self, candidates) -> dict[str, sampling.Details]:
         chosen = {c.compilation_id: self.contracts[c.compilation_id] for c in candidates}
         return {
-            a: sampling.Details(c["name"], c["abi"], {"viaIR": c.get("via_ir", False)})
+            a: sampling.Details(
+                c["name"], c["abi"], {"viaIR": c.get("via_ir", False)}, c.get("layout")
+            )
             for a, c in chosen.items()
             if c["abi"] is not None
         }
@@ -429,7 +431,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
             "0x" + "01" * 20: known,
             "0x" + "02" * 20: contract("6007600901", name="ImmutableClone"),
             "0x" + "03" * 20: contract("600160020101", name="Known"),  # same source, rebuilt
-            "0x" + "04" * 20: contract("600160020303", name="Fresh"),
+            "0x" + "04" * 20: contract("600160020303", name="Fresh", layout={"storage": []}),
             "0x" + "05" * 20: contract("600160020404", name="FreshIr", via_ir=True),
             "0x" + "06" * 20: contract("600160020505", "0.6.12", name="Unwanted"),
             "0x" + "07" * 20: {"code": "0x", "version": "0.8.20", "name": "Gone", "abi": []},
@@ -457,11 +459,17 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
     assert lines and "0x" not in published and "Fresh" not in published
     conn = sqlite3.connect(holdout)
     names = {row[0] for row in conn.execute("SELECT contract_name FROM verified_ground_truth")}
-    sources = "".join(r[0] for r in conn.execute("SELECT sources_json FROM verified_ground_truth"))
+    sources = [
+        json.loads(r[0]) for r in conn.execute("SELECT sources_json FROM verified_ground_truth")
+    ]
     assert is_blind(conn)
     conn.close()
     assert names == {"Fresh", "FreshIr"}
-    assert '"files": {}' in sources
+    assert all(s["files"] == {} for s in sources)
+    assert {s["compilerSettings"]["viaIR"]: s["storageLayout"] for s in sources} == {
+        False: {"storage": []},
+        True: None,
+    }
 
     check = sampling.check_split(holdout, [dev], GOLDEN, chain.rpc())
     assert check["disjoint"] is True and check["without_skeleton"] == 0
@@ -553,7 +561,8 @@ def test_export_queries_against_local_parquet(tmp_path):
                   settings AS compiler_settings, artifacts AS compilation_artifacts,
                   TIMESTAMP_NS '2026-01-01 00:00:00.123456789' AS created_at
            FROM (VALUES
-            ('c1', 'One', '{"viaIR": true}', '{"abi": [{"type": "fallback"}]}'),
+            ('c1', 'One', '{"viaIR": true}',
+             '{"abi": [{"type": "fallback"}], "storageLayout": {"storage": [], "types": null}}'),
             ('c2', 'L2', '{}', '{"abi": []}'), ('c3', 'NoMatch', '{}', '{"abi": []}')
         ) t(id, name, settings, artifacts)""",
     )
@@ -565,7 +574,14 @@ def test_export_queries_against_local_parquet(tmp_path):
     assert (candidate.block_number, candidate.exact_match) == (5, False)
     assert candidate.stratum == "solidity 0.8 via-ir"
     details = export.details([candidate])
-    assert details == {"c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True})}
+    layout = {"storage": [], "types": None}
+    assert details == {
+        "c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True}, layout)
+    }
+    no_layout = sampling.Candidate(
+        "c2", "", 1, True, "solc", "", False, candidate.created_at, candidate.file
+    )
+    assert export.details([no_layout])["c2"].storage_layout is None
     assert export.details([]) == {}
 
 

@@ -3,6 +3,8 @@
 import json
 import math
 import sqlite3
+import tomllib
+from pathlib import Path
 
 import pytest
 import zstandard
@@ -15,6 +17,7 @@ from evm_atlas.eval_loop import (
     keccak256_hex,
     normalize_abi_mutability,
 )
+from evm_atlas.split import instructions, parse_code
 
 
 def test_erc20_transfer_selector():
@@ -914,6 +917,21 @@ def test_custom_errors_tolerate_malformed_analysis(analysis):
 def test_attainable_errors_by_encoding(code, attainable):
     result, _ = evaluate_contract([_error("Paused")], {}, code=bytes.fromhex(code))
     assert result.attainable_errors == attainable
+
+
+def test_data_section_idiom_is_attainable_without_a_push():
+    path = "idioms/codegen/solc-data-section-constants.toml"
+    idiom = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "corpus" / path).read_text(encoding="utf-8")
+    )
+    reproduction = idiom["reproduction"]
+    code = parse_code(reproduction["runtime"])
+    [signature] = reproduction["events"]
+    topic = bytes.fromhex(keccak256_hex(signature)[2:])
+    assert topic not in {immediate for _, immediate in instructions(code)}
+    abi = [{"type": "event", "name": "Moved", "inputs": [{"type": "address"}, {"type": "uint256"}]}]
+    result, _ = evaluate_contract(abi, {}, code=code)
+    assert (result.tp_events, result.attainable_events) == (0, 1)
 
 
 def test_attainable_never_falls_below_what_was_found():

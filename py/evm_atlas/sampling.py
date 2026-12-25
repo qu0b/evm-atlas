@@ -74,6 +74,7 @@ class Details:
     name: str
     abi: list[dict[str, Any]]
     settings: dict[str, Any]
+    storage_layout: dict[str, Any] | None = None
 
 
 class ContractSource(Protocol):
@@ -147,13 +148,14 @@ class SourcifyExport:
         return [Candidate(row[0], f"0x{row[1]}", *row[2:]) for row in rows]
 
     def details(self, candidates: list[Candidate]) -> dict[str, Details]:
-        """Read names, ABIs, and compiler settings; unusable rows are omitted."""
+        """Read names, ABIs, settings, and storage layouts; rows without an ABI are omitted."""
         if not candidates:
             return {}
         # The timestamps let DuckDB skip row groups: the artifacts column is ~40 GB overall.
         rows = self._db.execute(
             """
-            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings
+            SELECT id, name, compilation_artifacts->'$.abi', compiler_settings,
+                   compilation_artifacts->'$.storageLayout'
             FROM read_parquet($files)
             WHERE created_at IN (SELECT unnest($created)::TIMESTAMP_NS) AND id IN (SELECT unnest($ids))
             """,
@@ -164,11 +166,11 @@ class SourcifyExport:
             },
         ).fetchall()
         result: dict[str, Details] = {}
-        for compilation_id, name, abi_json, settings_json in rows:
-            abi, settings = json.loads(abi_json or "null"), json.loads(settings_json or "null")
+        for compilation_id, name, *columns in rows:
+            abi, settings, layout = (json.loads(column or "null") for column in columns)
             if isinstance(name, str) and isinstance(abi, list):
                 settings = settings if isinstance(settings, dict) else {}
-                result[compilation_id] = Details(name, abi, settings)
+                result[compilation_id] = Details(name, abi, settings, layout)
         return result
 
 
@@ -288,7 +290,13 @@ def sample_catalog(
                 "compiler": candidate.compiler,
                 "compiler_version": candidate.version,
                 "abi_json": json.dumps(info.abi),
-                "sources_json": json.dumps({"files": {}, "compilerSettings": info.settings}),
+                "sources_json": json.dumps(
+                    {
+                        "files": {},
+                        "storageLayout": info.storage_layout,
+                        "compilerSettings": info.settings,
+                    }
+                ),
                 "match_type": "exact_match" if candidate.exact_match else "match",
             }
             seen.add(code, info.name, info.abi)
