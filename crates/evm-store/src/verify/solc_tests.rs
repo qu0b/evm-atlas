@@ -13,6 +13,7 @@ const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
     include_str!("../../tests/fixtures/solc/legacy-0.6.12.json"),
     include_str!("../../tests/fixtures/solc/legacy-0.8.28.json"),
+    include_str!("../../tests/fixtures/solc/ssa-cfg-0.8.39.json"),
     include_str!("../../tests/fixtures/solc/viair-0.8.28.json"),
 ];
 const FILE: &str = "src/Vault.sol";
@@ -396,12 +397,47 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         .unwrap();
     assert!(!selected.contains(&json!("ir")));
 
-    let err = with(json!({"modelChecker": {"engine": "all"}})).unwrap_err();
-    assert!(err.to_string().contains("modelChecker"));
+    let experimental = json!({"experimental": true, "viaIR": true, "viaSSACFG": true});
+    let input = with(experimental.clone()).unwrap();
+    for (key, value) in experimental.as_object().unwrap() {
+        assert_eq!(&input["settings"][key], value);
+    }
+    // `experimental` also permits other input languages, but a bundle cannot choose one.
+    assert_eq!(input["language"], "Solidity");
+
+    for key in ["modelChecker", "stopAfter", "eofVersion", "viassacfg"] {
+        let err = with(json!({"experimental": true, key: {"engine": "all"}})).unwrap_err();
+        assert!(err.to_string().contains(key), "{err}");
+    }
 
     let mut both = bundle(&fixture, "Vault");
     both.optimizer_runs = Some(200);
     assert!(build_solc_standard_json(&both).is_err());
+}
+
+#[test]
+fn source_paths_stay_in_the_bundle() {
+    let fixture = fixtures().last().unwrap();
+    let with = |path: &str| {
+        let mut b = bundle(&fixture, "Vault");
+        b.sources = BTreeMap::from([(path.to_string(), "contract A {}".to_string())]);
+        build_solc_standard_json(&b)
+    };
+    for path in ["A.sol", "home/alice/A.sol", "@lib/v1..2/A.sol", "./A.sol"] {
+        assert!(with(path).is_ok(), "{path}");
+    }
+    for path in [
+        "",
+        " ",
+        "/home/A.sol",
+        "../A.sol",
+        "src/../../A.sol",
+        "C:\\A.sol",
+        "A\0.sol",
+    ] {
+        let err = with(path).unwrap_err().to_string();
+        assert!(err.contains("use a relative path"), "{path:?}: {err}");
+    }
 }
 
 #[test]
