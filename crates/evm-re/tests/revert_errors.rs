@@ -236,6 +236,33 @@ fn a_pointer_that_was_moved_to_memory_is_known_in_later_blocks() {
 }
 
 #[test]
+fn arguments_of_unknown_length_follow_the_first_allocation() {
+    // mstore(0x40, 0x80), so the free pointer is a known number in the next block, which builds an
+    // error there and stores an argument at ptr + `offset` + calldataload(0).
+    let program = |offset: u8| {
+        let mut code = vec![
+            0x60,
+            0x80,
+            0x60,
+            0x40,
+            MSTORE,
+            CALLDATASIZE,
+            0x60,
+            0,
+            JUMPI,
+            0,
+        ];
+        code[7] = code.len() as u8;
+        code.push(JUMPDEST);
+        let address = [0x5f, CALLDATALOAD, 0x82, ADD, 0x60, offset, ADD];
+        code.extend(build_then(&concat(&[&[0x5f], &address, &[MSTORE]])));
+        code
+    };
+    assert_eq!(errors(&program(4)), [SEL]);
+    assert!(errors(&program(0)).is_empty());
+}
+
+#[test]
 fn forgetting_old_writes_also_forgets_the_memory_before_them() {
     // The first block stores the selector. The second one clears it, or not, and then writes
     // elsewhere until the oldest accesses are forgotten.
