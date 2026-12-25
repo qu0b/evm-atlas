@@ -1,5 +1,6 @@
 use evm_store::sigs::{
-    SigLookup, SigsError, builtin_event_sig, builtin_function_sig, write_signatures,
+    ImportReport, Placement, SigLookup, SigsError, builtin_event_sig, builtin_function_sig,
+    import_signatures, write_signatures,
 };
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 use std::collections::HashSet;
@@ -1035,4 +1036,116 @@ fn databases_with_missing_tables_are_not_an_error() {
     let sigs = SigLookup::open(&empty).unwrap();
     assert_eq!(sigs.counts(), (0, 0));
     assert!(sigs.try_lookup_events(&[topic]).unwrap().is_empty());
+}
+
+fn import(path: &Path, input: &str, placement: Placement) -> ImportReport {
+    import_signatures(path, input.as_bytes(), placement, Duration::ZERO).unwrap()
+}
+
+#[test]
+fn import_computes_every_key_and_finds_functions_and_events() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let input = [FUNCTION_SIGNATURES, EVENT_SIGNATURES]
+        .concat()
+        .join("\r\n");
+    let report = import(&path, &input, Placement::AfterExisting);
+    let total = FUNCTION_SIGNATURES.len() + EVENT_SIGNATURES.len();
+    assert_eq!((report.lines, report.rejected), (total as u64, 0));
+    assert_eq!((report.added, report.selectors), (total as u64, total));
+
+    let sigs = SigLookup::open(&path).unwrap();
+    for sig in FUNCTION_SIGNATURES {
+        let found = sigs.lookup_functions(&[selector_for(sig)]);
+        assert_eq!(found[&selector_for(sig)], [*sig]);
+    }
+    for sig in EVENT_SIGNATURES {
+        let found = sigs.lookup_events(&[topic_for(sig)]);
+        assert_eq!(found[&topic_for(sig)], [*sig]);
+    }
+}
+
+/// These two signatures share the selector 0x42966c68.
+const COLLISION: [&str; 2] = ["burn(uint256)", "collate_propagate_storage(bytes16)"];
+
+#[test]
+fn import_keeps_input_order_and_places_it_around_existing_candidates() {
+    let [burn, junk] = COLLISION;
+    let key = selector_for(burn);
+    assert_eq!(key, selector_for(junk));
+    let old = "existing()";
+    for (placement, input, expected) in [
+        (Placement::AfterExisting, [burn, junk], [old, burn, junk]),
+        (Placement::AfterExisting, [junk, burn], [old, junk, burn]),
+        (Placement::BeforeExisting, [burn, junk], [burn, junk, old]),
+        (Placement::BeforeExisting, [junk, burn], [junk, burn, old]),
+    ] {
+        let dir = TempDir::new();
+        let path = dir.path().join("sigs.redb");
+        // Stored under another spelling of the key, as external databases do.
+        let db = Database::create(&path).unwrap();
+        let transaction = db.begin_write().unwrap();
+        {
+            let mut table = transaction.open_table(FN_TABLE).unwrap();
+            table.insert(key.as_str(), old).unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(db);
+
+        // Lines for other selectors in between must not matter.
+        let input = format!("{}\nname()\n{}\nsymbol()\n{}", input[0], input[1], input[0]);
+        let report = import(&path, &input, placement);
+        assert_eq!((report.lines, report.added, report.selectors), (5, 4, 3));
+        let found = SigLookup::open(&path)
+            .unwrap()
+            .lookup_functions(std::slice::from_ref(&key));
+        assert_eq!(found[&key], expected);
+
+        // Importing the same again changes nothing.
+        let again = import(&path, &input, placement);
+        assert_eq!((again.added, again.selectors), (0, 3));
+        let sigs = SigLookup::open(&path).unwrap();
+        assert_eq!(
+            sigs.lookup_functions(std::slice::from_ref(&key))[&key],
+            expected
+        );
+    }
+}
+
+#[test]
+fn import_waits_for_readers_and_then_reports_them() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    import(&path, "alpha()", Placement::AfterExisting);
+    let run = |wait| import_signatures(&path, &b"beta()"[..], Placement::AfterExisting, wait);
+
+    let reader = SigLookup::open(&path).unwrap();
+    let err = run(Duration::from_millis(60)).unwrap_err();
+    assert!(format!("{err:#}").contains("already open"), "{err:#}");
+    assert_eq!(reader.counts(), (1, 0));
+
+    std::thread::scope(|scope| {
+        let import = scope.spawn(|| run(Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!import.is_finished());
+        drop(reader);
+        assert_eq!(import.join().unwrap().unwrap().selectors, 2);
+    });
+}
+
+/// Another file named by mistake must be refused as it is.
+#[test]
+fn import_into_a_file_that_is_not_a_database_leaves_it_alone() {
+    let dir = TempDir::new();
+    let path = dir.path().join("notes.txt");
+    let content = "not a database\n".repeat(1000);
+    std::fs::write(&path, &content).unwrap();
+    let result = import_signatures(
+        &path,
+        &b"alpha()"[..],
+        Placement::AfterExisting,
+        Duration::ZERO,
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
 }

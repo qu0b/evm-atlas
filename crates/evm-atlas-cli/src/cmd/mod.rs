@@ -3,6 +3,7 @@ pub mod dataset;
 pub mod disasm;
 pub mod emit;
 pub mod fetch;
+pub mod import_signatures;
 pub mod ingest_jsonl;
 pub mod progress;
 pub mod query_selector;

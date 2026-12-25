@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const BLOCK_LEN: usize = 4096;
-const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub(super) const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Open `path` for reading, waiting up to `lock_wait` for a process that is writing to it.
 pub(super) fn open(path: &Path, lock_wait: Duration) -> Result<Database, SigsError> {

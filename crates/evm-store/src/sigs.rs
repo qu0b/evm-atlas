@@ -1,14 +1,17 @@
 use anyhow::{Context, Result, bail};
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
+    Database, DatabaseError, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
     TableDefinition, TableError,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+mod import;
 mod read_only;
+
+pub use import::{ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature};
 
 type SigTable = TableDefinition<'static, &'static str, &'static str>;
 
@@ -224,7 +227,7 @@ fn read_if_present(
     norm: &str,
 ) -> Result<Vec<String>> {
     match table {
-        Some(table) => read_table_values(table, norm),
+        Some(table) => read_table_values(table, &table_key_candidates(norm)),
         None => Ok(Vec::new()),
     }
 }
@@ -269,18 +272,7 @@ pub fn write_signatures(
 ) -> Result<(usize, usize)> {
     validate_entries(functions, FN_KEY_HEX_LEN, "function selector")?;
     validate_entries(events, EV_KEY_HEX_LEN, "event topic0")?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory for signature db {}",
-                path.display()
-            )
-        })?;
-    }
-    let db = Database::create(path)
-        .with_context(|| format!("failed to open signature db {}", path.display()))?;
+    let db = open_for_writing(path, Duration::ZERO)?;
     let write_txn = db
         .begin_write()
         .context("failed to start signature db write transaction")?;
@@ -299,6 +291,32 @@ pub fn write_signatures(
         .context("failed to commit signature db write transaction")?;
     let rtxn = db.begin_read().context("failed to read signature db")?;
     Ok((entry_count(&rtxn, FN_TABLE)?, entry_count(&rtxn, EV_TABLE)?))
+}
+
+/// Open or create the database at `path`, waiting up to `lock_wait` while other processes use it.
+fn open_for_writing(path: &Path, lock_wait: Duration) -> Result<Database> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for signature db {}",
+                path.display()
+            )
+        })?;
+    }
+    let start = Instant::now();
+    loop {
+        match Database::create(path) {
+            Err(DatabaseError::DatabaseAlreadyOpen) if start.elapsed() < lock_wait => {
+                std::thread::sleep(read_only::LOCK_POLL_INTERVAL);
+            }
+            result => {
+                return result
+                    .with_context(|| format!("failed to open signature db {}", path.display()));
+            }
+        }
+    }
 }
 
 /// Canonical 4-byte selector -> signature lookup for standard Ethereum interfaces.
@@ -412,6 +430,7 @@ fn validate_entries(
     Ok(())
 }
 
+/// Every spelling of a key that databases use, the normalized one first.
 fn table_key_candidates(norm: &str) -> Vec<String> {
     let upper = norm.to_ascii_uppercase();
     let mut candidates = Vec::with_capacity(6);
@@ -427,12 +446,12 @@ fn table_key_candidates(norm: &str) -> Vec<String> {
 
 fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
     table: &T,
-    norm: &str,
+    keys: &[String],
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for candidate in table_key_candidates(norm) {
-        if let Some(guard) = table.get(candidate.as_str())? {
+    for key in keys {
+        if let Some(guard) = table.get(key.as_str())? {
             for sig in parse_sig_value(guard.value()) {
                 if seen.insert(sig.clone()) {
                     out.push(sig);
@@ -443,30 +462,73 @@ fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
     Ok(out)
 }
 
+/// Where new signatures go among the ones that a key already has. The first one is the preferred
+/// name; the others are alternatives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    AfterExisting,
+    BeforeExisting,
+}
+
 fn upsert_entries(
     table: &mut redb::Table<'_, &'static str, &'static str>,
     entries: &[(&str, &[&str])],
 ) -> Result<()> {
     for (raw_key, new_sigs) in entries {
-        let norm = normalize_key(raw_key);
-        let mut merged = read_table_values(table, &norm)?;
-        let mut seen: HashSet<String> = merged.iter().cloned().collect();
-        for sig in *new_sigs {
-            let trimmed = sig.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                merged.push(trimmed.to_string());
-            }
-        }
-        for candidate in table_key_candidates(&norm) {
-            let _ = table.remove(candidate.as_str())?;
-        }
-        if !merged.is_empty() {
-            let json = serde_json::to_string(&merged)
-                .context("failed to serialize signature candidates")?;
-            table.insert(norm.as_str(), json.as_str())?;
-        }
+        let keys = table_key_candidates(&normalize_key(raw_key));
+        let new_sigs = new_sigs.iter().copied();
+        merge_entry(table, &keys, new_sigs, Placement::AfterExisting)?;
     }
     Ok(())
+}
+
+/// Whether some key is not normalized, as in databases written by other tools.
+fn has_other_spellings<T: ReadableTable<&'static str, &'static str>>(table: &T) -> Result<bool> {
+    for entry in table.iter()? {
+        let (key, _) = entry?;
+        if normalize_key(key.value()) != key.value() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Merge `new_sigs` into the entry of `keys[0]`, the normalized key, moving the values of its other
+/// spellings there. Returns how many signatures the entry did not have before.
+fn merge_entry<'a>(
+    table: &mut redb::Table<'_, &'static str, &'static str>,
+    keys: &[String],
+    new_sigs: impl Iterator<Item = &'a str>,
+    placement: Placement,
+) -> Result<usize> {
+    let existing = read_table_values(table, keys)?;
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    if placement == Placement::AfterExisting {
+        merged.clone_from(&existing);
+        seen.extend(existing.iter().cloned());
+    }
+    for sig in new_sigs {
+        extend_dedup(&mut merged, &mut seen, sig);
+    }
+    if placement == Placement::BeforeExisting {
+        for sig in &existing {
+            extend_dedup(&mut merged, &mut seen, sig);
+        }
+    }
+    // With several keys, the values may still have to move to the normalized one.
+    if keys.len() == 1 && merged == existing {
+        return Ok(0);
+    }
+    for key in keys {
+        let _ = table.remove(key.as_str())?;
+    }
+    if !merged.is_empty() {
+        let json =
+            serde_json::to_string(&merged).context("failed to serialize signature candidates")?;
+        table.insert(keys[0].as_str(), json.as_str())?;
+    }
+    Ok(merged.len() - existing.len())
 }
 
 fn extend_dedup(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {

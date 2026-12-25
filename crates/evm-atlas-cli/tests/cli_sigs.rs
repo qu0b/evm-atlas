@@ -2,6 +2,7 @@
 
 use evm_store::sigs::{SigLookup, write_signatures};
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,4 +143,78 @@ fn emit_fails_if_the_database_stays_locked() {
     assert!(!output.status.success(), "a locked database must not pass");
     assert!(output.stdout.is_empty(), "no output without names");
     assert!(stderr.contains("locked by a writer"), "{stderr}");
+}
+
+fn run_import(args: &[&str], sigs_db: &Path, stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .arg("import-signatures")
+        .args(args)
+        .env("EVM_ATLAS_SIGS_DB", sigs_db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn evm-atlas");
+    let mut pipe = child.stdin.take().expect("piped stdin");
+    pipe.write_all(stdin.as_bytes()).expect("write stdin");
+    drop(pipe);
+    child.wait_with_output().expect("wait for evm-atlas")
+}
+
+#[test]
+fn imported_signatures_name_functions_and_events() {
+    let dir = TempDir::new("import");
+    let path = dir.0.join("new/sigs.redb");
+    let input = format!("totalSupply()\n{TRANSFER}\nbad(uint)\ntotalSupply()\n");
+    let output = run_import(&["-"], &path, &input);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.starts_with("4 lines, 1 rejected, 2 new signatures"),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("now has 2 selectors\n"), "{stdout}");
+    assert!(stderr.contains("skipped 1 lines"), "{stderr}");
+    assert!(stderr.contains("bad(uint)"), "{stderr}");
+
+    let emitted = spawn_emit(&token_bytecode(), &path)
+        .wait_with_output()
+        .expect("wait for evm-atlas");
+    assert_named(&emitted);
+}
+
+/// `collate_propagate_storage(bytes16)` and `burn(uint256)` share the selector 0x42966c68.
+#[test]
+fn prefer_puts_imported_names_first() {
+    let dir = TempDir::new("prefer");
+    let path = dir.0.join("sigs.redb");
+    let file = dir.0.join("burn.txt");
+    std::fs::write(&file, "burn(uint256)\n").expect("write signatures");
+    let file = file.to_str().expect("UTF-8 path");
+    let candidates = || {
+        let sigs = SigLookup::open(&path).expect("open signature db");
+        sigs.lookup_functions(&["0x42966c68".to_string()])["0x42966c68"].clone()
+    };
+
+    let junk = "collate_propagate_storage(bytes16)";
+    assert!(run_import(&["-"], &path, junk).status.success());
+    assert!(run_import(&[file], &path, "").status.success());
+    assert_eq!(candidates(), [junk, "burn(uint256)"]);
+    assert!(run_import(&[file, "--prefer"], &path, "").status.success());
+    assert_eq!(candidates(), ["burn(uint256)", junk]);
+}
+
+/// A failed download piped into the import must not look like a success or leave a database.
+#[test]
+fn importing_nothing_is_an_error() {
+    let dir = TempDir::new("nothing");
+    let path = dir.0.join("sigs.redb");
+    for input in ["", "\n \n", "<html>404</html>\n"] {
+        let output = run_import(&["-"], &path, input);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{input:?}");
+        assert!(stderr.contains("no signatures to import"), "{stderr}");
+        assert!(!path.exists(), "{input:?}");
+    }
 }
