@@ -28,6 +28,11 @@ const MAX_TEXT: usize = 1024;
 /// hash. With 31 bytes, the length could not be told from the text.
 const TEXT_LENGTHS: [usize; 6] = [0, 5, 30, 32, 33, 70];
 
+/// Sizes of data behind the arguments, which has to change nothing. Callers do append some, and with a
+/// wrong signature the rest of the arguments looks like it: each selector stands for many signatures. If
+/// the one with too few parameters is chosen, the code refuses all calls that seem well-formed.
+const TAILS: [usize; 5] = [0, 20, 32, 64, 4096];
+
 /// What fits on the stack of solc's legacy code generator, whose instructions reach 16 words deep: values
 /// in one `return`, parameters of a function that returns something, and both together if the results
 /// are assigned one by one. Measured with solc 0.8.4 to 0.8.28 and mappings with up to four keys.
@@ -189,15 +194,28 @@ impl<'a> Bodies<'a> {
             insns: &self.insns,
             jumpdests: &self.cfg.valid_jumpdests,
         };
-        let call = Call {
-            calldata,
-            is_payable,
-            storage,
-        };
-        let limit = self.budget.min(MAX_CALL_WORK);
-        let mut left = limit;
-        let end = program.follow(&call, sources, &mut left);
-        self.budget -= limit - left;
+        let mut end = None;
+        for tail in TAILS {
+            let mut calldata = calldata.to_vec();
+            calldata.extend(
+                (0..tail.div_ceil(32))
+                    .flat_map(|_| sources.unknown())
+                    .take(tail),
+            );
+            let call = Call {
+                calldata: &calldata,
+                is_payable,
+                storage,
+            };
+            let limit = self.budget.min(MAX_CALL_WORK);
+            let mut left = limit;
+            let found = program.follow(&call, sources, &mut left);
+            self.budget -= limit - left;
+            if found.is_none() || end.is_some() && found != end {
+                return None;
+            }
+            end = found;
+        }
         end
     }
 

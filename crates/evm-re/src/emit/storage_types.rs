@@ -18,7 +18,7 @@
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
 //! other.
 
-use super::returns::is_solc;
+use super::returns::{MAX_STACK, is_solc};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -42,6 +42,9 @@ const MAX_VARIANTS: usize = 2;
 /// Literals that one word is known to be one of: numbers, and return addresses.
 const MAX_CHOICES: usize = 8;
 const MAX_TARGETS: usize = 64;
+/// Different sets of such literals. None of 1,670 deployed contracts needs more than 240, but merging the
+/// states of a loop that shifts its stack can make 60 new ones for each word on it.
+const MAX_CHOICE_SETS: usize = 4096;
 /// Depth of nested mappings, arrays, and structs, words of one struct, and variables in it.
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_STRUCT_WORDS: u64 = 64;
@@ -427,6 +430,8 @@ struct Terms {
     results: HashMap<(u8, Term, Term), Term>,
     choices: Vec<BTreeSet<u64>>,
     choice_numbers: HashMap<BTreeSet<u64>, u32>,
+    /// Results of [`Self::join`].
+    joined: HashMap<(Term, Term), Term>,
     /// Where jumps can go.
     targets: BTreeSet<u64>,
     evidence: BTreeMap<Location, Evidence>,
@@ -469,6 +474,7 @@ impl Terms {
             results: HashMap::new(),
             choices: Vec::new(),
             choice_numbers: HashMap::new(),
+            joined: HashMap::new(),
             targets,
             evidence: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -1272,6 +1278,15 @@ impl Terms {
         if a == b {
             return a;
         }
+        if let Some(&known) = self.joined.get(&(a, b)) {
+            return known;
+        }
+        let joined = self.join_uncached(a, b);
+        self.joined.insert((a, b), joined);
+        joined
+    }
+
+    fn join_uncached(&mut self, a: Term, b: Term) -> Term {
         let (x, y) = (self.words[a as usize], self.words[b as usize]);
         let is_kind = |bytes: &Bytes, kind: fn(Source) -> bool| matches!(bytes[0], Byte::Of(source, 0) if kind(self.sources[source as usize].source));
         let is_bool = |bytes: &Bytes| {
@@ -1294,6 +1309,9 @@ impl Terms {
                 return self.unknown();
             }
             let next = self.choices.len() as u32;
+            if self.choices.len() == MAX_CHOICE_SETS && !self.choice_numbers.contains_key(&all) {
+                return self.unknown();
+            }
             let choice = *self.choice_numbers.entry(all.clone()).or_insert(next);
             if choice == next {
                 self.choices.push(all);
@@ -1814,7 +1832,12 @@ impl Program<'_> {
             *budget = rest;
             let mut next = vec![block.end_pc];
             for insn in &self.insns[block.insn_start..block.insn_end] {
-                match self.step(terms, &mut machine, insn) {
+                let step = self.step(terms, &mut machine, insn);
+                if machine.stack.len() > MAX_STACK {
+                    next.clear();
+                    break;
+                }
+                match step {
                     Step::Next => {}
                     Step::Halt => {
                         next.clear();
@@ -2288,5 +2311,42 @@ mod tests {
         let mask = Word::apply_unary(0x19, Word::new(0xffff)).unwrap();
         let mask = terms.constant(mask);
         assert_eq!(terms.binary(0x16, mask, word), back);
+    }
+
+    #[test]
+    fn a_path_ends_where_the_stack_overflows() {
+        // One word is below the copies, and the test of the flag takes two more.
+        let most = MAX_STACK - 3;
+        for (copies, is_flag) in [(0, true), (most, true), (most + 1, false), (5_000, false)] {
+            // PUSH0, SLOAD, copies, `if (sload(0) & 0xff == 0) {}`
+            let test = [0x5f, 0x54, 0x60, 0xff, 0x16, 0x15, 0x00];
+            let code = contract(&[&[0x5f, 0x54][..], &vec![0x80; copies], &test].concat());
+            let analysis = analyze_bytecode(&code).0;
+            let found = storage_types(&code, &analysis).values;
+            let flag = StorageType::Value("bool".to_string(), 1);
+            let has_flag = found[&0].iter().any(|field| field.ty == flag);
+            assert_eq!(has_flag, is_flag, "{copies} copies: {found:?}");
+        }
+    }
+
+    /// Every new set of literals is kept until the end, so there is a limit. Those that are known still
+    /// count behind it.
+    #[test]
+    fn sets_of_literals_are_limited() {
+        let mut terms = terms();
+        let numbers = 2 * MAX_CHOICE_SETS as u128;
+        let numbers: Vec<Term> = (0..numbers).map(|n| terms.constant(Word::new(n))).collect();
+        let first = terms.join(numbers[0], numbers[1]);
+        let sets: BTreeSet<Term> = (numbers.windows(2))
+            .map(|pair| terms.join(pair[0], pair[1]))
+            .collect();
+        assert_eq!(terms.choices.len(), MAX_CHOICE_SETS);
+        assert_eq!(
+            sets.len(),
+            MAX_CHOICE_SETS + 1,
+            "the sets, and one unknown word"
+        );
+        assert!(sets.contains(&terms.unknown()));
+        assert_eq!(terms.join(numbers[1], numbers[0]), first);
     }
 }

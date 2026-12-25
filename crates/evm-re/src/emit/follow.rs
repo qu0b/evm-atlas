@@ -155,6 +155,11 @@ impl Sources {
         })
     }
 
+    /// A word that nothing is known about.
+    pub(super) fn unknown(&mut self) -> Bytes {
+        self.other(false)
+    }
+
     fn other(&mut self, is_bool: bool) -> Bytes {
         self.others += 1;
         self.word(

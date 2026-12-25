@@ -24,7 +24,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
-/// Instructions evaluated per function and per contract. Entering a block costs extra for its state.
+/// Instructions evaluated per function and per contract. Entering a block costs extra for its state, and
+/// so does an instruction that looks at the whole stack.
 /// None of 1,693 deployed and generated contracts needs more than 670,000 in total.
 const MAX_FUNCTION_WORK: usize = 40_000;
 const MAX_CONTRACT_WORK: usize = 1_200_000;
@@ -37,6 +38,9 @@ const MAX_RETURNED_WORDS: usize = 32;
 const MAX_OBSERVED: usize = 64;
 /// Memory words tracked per path.
 const MAX_CELLS: usize = 256;
+/// Execution halts if there are more words on the stack than this. The paths here start at PC 0 with an
+/// empty stack, and where some of it is not known, there are fewer words here than in the EVM.
+pub(super) const MAX_STACK: usize = 1024;
 
 /// How the code cut a value down to its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -896,7 +900,7 @@ impl Program<'_> {
         let mut work = vec![(0, Machine::default())];
         let mut left = MAX_FUNCTION_WORK.min(*budget);
         let limit = left;
-        while let Some((pc, mut machine)) = work.pop() {
+        'paths: while let Some((pc, mut machine)) = work.pop() {
             let Some(block) = self.cfg.blocks.get(&pc) else {
                 continue; // Running off the end of the code is an implicit `STOP`.
             };
@@ -934,7 +938,19 @@ impl Program<'_> {
             let insns = &self.insns[block.insn_start..block.insn_end];
             let mut next = vec![block.end_pc];
             for insn in insns {
-                match self.step(selector, &mut machine, insn) {
+                if matches!(insn.opcode.byte, 0x10 | 0x11 | 0x51) {
+                    let Some(rest) = left.checked_sub(machine.stack.len() / 64) else {
+                        left = 0;
+                        break 'paths;
+                    };
+                    left = rest;
+                }
+                let step = self.step(selector, &mut machine, insn);
+                if machine.stack.len() > MAX_STACK {
+                    next.clear();
+                    break;
+                }
+                match step {
                     Step::Next => {}
                     Step::Return(returned) => {
                         if observed.len() < MAX_OBSERVED && !observed.contains(&returned) {
@@ -1228,5 +1244,43 @@ mod tests {
         let spent = MAX_CONTRACT_WORK - budget;
         let limits = MAX_FUNCTION_WORK / 2..=2 * MAX_FUNCTION_WORK;
         assert!(limits.contains(&spent), "{spent}");
+    }
+
+    /// `JUMPDEST`, a word, `copies` more of it, `body`, and [`RETURN_WORD`].
+    fn on_a_deep_stack(copies: usize, body: &[u8]) -> Vec<u8> {
+        contract(1, |_| {
+            [&[0x5b, 0x34][..], &vec![0x80; copies], body, &RETURN_WORD].concat()
+        })
+    }
+
+    #[test]
+    fn a_path_ends_where_the_stack_overflows() {
+        // The selector and the word are below the copies, and returning a word takes three more.
+        let most = MAX_STACK - 5;
+        for (copies, returns) in [(0, 1), (most, 1), (most + 1, 0), (5_000, 0)] {
+            let code = on_a_deep_stack(copies, &[]);
+            let analysis = analyze_bytecode(&code).0;
+            assert_eq!(analysis.dispatch.functions.len(), 1);
+            let found = return_types(&code, &analysis);
+            assert_eq!(found.len(), returns, "{copies} copies");
+        }
+    }
+
+    /// A comparison and a read of the free memory pointer each look at the whole stack.
+    #[test]
+    fn looking_at_a_deep_stack_costs_extra() {
+        // PUSH1 1, DUP2, LT, POP and PUSH1 0x40, MLOAD, POP
+        for look in [&[0x60, 1, 0x81, 0x10, 0x50][..], &[0x60, 0x40, 0x51, 0x50]] {
+            let spent = |copies| {
+                let code = on_a_deep_stack(copies, &look.repeat(1_000));
+                let analysis = analyze_bytecode(&code).0;
+                let mut budget = MAX_CONTRACT_WORK;
+                let found = return_types_within(&code, &analysis, &mut budget);
+                assert!(found.values().eq([&["uint256"]]), "{found:?}");
+                MAX_CONTRACT_WORK - budget
+            };
+            let (shallow, deep) = (spent(10), spent(1_000));
+            assert!(deep > 3 * shallow, "{shallow}, {deep}");
+        }
     }
 }

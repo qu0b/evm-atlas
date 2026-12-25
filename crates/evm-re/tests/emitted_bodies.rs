@@ -167,6 +167,35 @@ fn unknown_signatures_only_get_bodies_without_arguments() {
     }
 }
 
+/// Each selector stands for many signatures. With one that has too few parameters, every call that seems
+/// well-formed fails, although the calls that are made do not.
+#[test]
+fn signatures_with_too_few_parameters_get_no_body() {
+    let wrong = [
+        ("same(uint256,uint64)", "wrong()"),
+        ("same(uint256,uint64)", "wrong(uint256)"),
+        ("balanceOf(address)", "wrong()"),
+        ("allowance(address,address)", "wrong(address)"),
+    ];
+    let mut old = 0;
+    for (compiler, code) in rows("Returners") {
+        let analysis = analyze_bytecode(&code).0;
+        for (signature, chosen) in wrong {
+            let names = BTreeMap::from([(selector(signature), vec![chosen.to_string()])]);
+            let skeleton =
+                emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
+            let (declaration, body) = function(&skeleton, &selector(signature));
+            assert!(declaration.contains("wrong("), "{declaration}");
+            assert_eq!(body, "", "{compiler}: {declaration}");
+        }
+        // What fails for any data still has a body.
+        let names = BTreeMap::from([(selector("never()"), vec!["never()".to_string()])]);
+        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
+        old += usize::from(function(&skeleton, &selector("never()")).1 == "revert();");
+    }
+    assert!(old >= 6, "{old}");
+}
+
 /// A body that reads the state does not compile in a function that is declared `pure`.
 #[test]
 fn pure_functions_do_not_read_the_state() {
