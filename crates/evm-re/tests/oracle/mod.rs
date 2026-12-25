@@ -149,12 +149,21 @@ impl<'a> Machine<'a> {
 
     /// Execute one instruction. `Some` ends the execution.
     pub fn step(&mut self) -> Option<Halt> {
-        self.try_step().unwrap_or(Some(Halt::Exception))
+        let op = self.opcode();
+        self.execute(op).unwrap_or(Some(Halt::Exception))
+    }
+
+    /// Execute `op` with these operands, wherever it comes from. The first one is the top of the stack.
+    pub fn apply(&mut self, op: u8, args: &[U256]) -> Result<Option<U256>, Halt> {
+        self.stack = args.iter().rev().copied().collect();
+        match self.execute(op).unwrap_or(Some(Halt::Exception)) {
+            Some(halt) => Err(halt),
+            None => Ok(self.stack.pop()),
+        }
     }
 
     /// `None` is an exceptional halt.
-    fn try_step(&mut self) -> Option<Option<Halt>> {
-        let op = self.opcode();
+    fn execute(&mut self, op: u8) -> Option<Option<Halt>> {
         let mut next = self.pc + 1;
         match op {
             0x00 => return Some(Some(Halt::Success)),

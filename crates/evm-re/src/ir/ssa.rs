@@ -1,0 +1,918 @@
+//! One external function as a graph of blocks over named values instead of a stack.
+//!
+//! `lift` evaluates the contract from PC 0 for calls with one selector, so that whatever the dispatcher
+//! computes from it is a constant and only this function's code is left. That needs no idea of what a
+//! dispatcher looks like, and guards and memory set up in front of the function are part of it.
+//!
+//! A block that is entered with other return addresses on the stack, or with another stack height, is
+//! another block here. Internal functions are thereby copied to each place that calls them, and every
+//! jump has known targets.
+//!
+//! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
+//! memory, storage, or the outside is an `Effect`, and they keep their number and order.
+
+use crate::cfa::{Word, fold_binary, fold_unary};
+use crate::cfg::ControlFlowGraph;
+use crate::disasm::Instruction;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+/// Copies of blocks in one function.
+const MAX_BLOCKS: usize = 4_096;
+/// Instructions and stack items that are looked at. Hostile code can have long blocks and high stacks.
+const MAX_WORK: usize = 4_000_000;
+/// Calls that wait for each other and return to the same address. More of them mean that a function calls
+/// itself. A few do not, because solc keeps one copy of equal code behind different calls.
+const MAX_SAME_CALLS: usize = 8;
+/// Runs of one block before what is known at its start can only become less.
+const MAX_FREE_VISITS: usize = 16;
+const MAX_STACK: usize = 1_024;
+/// Words in memory whose value is tracked.
+const MAX_WORDS: usize = 256;
+
+/// Where a jump to an invalid target leads.
+const EXCEPTION: usize = usize::MAX;
+const INVALID: u8 = 0xfe;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueId(u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Value {
+    Const([u8; 32]),
+    /// Has the value that the block was last entered with, see `Edge::assign`.
+    Param {
+        block: usize,
+        index: usize,
+    },
+    /// Depends on nothing but its operands during one call. The first one is the top of the stack.
+    Op {
+        op: u8,
+        args: Vec<ValueId>,
+    },
+    /// What the effect at `pc` returned when `block` last ran.
+    Result {
+        block: usize,
+        pc: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effect {
+    pub pc: usize,
+    pub op: u8,
+    pub args: Vec<ValueId>,
+    pub result: Option<ValueId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edge {
+    /// Index into `Function::blocks`.
+    pub target: usize,
+    /// Parameters of the target and their new values. All are read before any is written.
+    pub assign: Vec<(ValueId, ValueId)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Exit {
+    Goto(Edge),
+    /// Takes `then` if `condition` is not zero.
+    Branch {
+        condition: ValueId,
+        then: Edge,
+        otherwise: Edge,
+    },
+    /// `STOP`, `RETURN`, `REVERT`, or `SELFDESTRUCT`. Everything that fails is `INVALID`.
+    Halt {
+        op: u8,
+        args: Vec<ValueId>,
+    },
+}
+
+impl Exit {
+    pub fn edges(&self) -> impl Iterator<Item = &Edge> {
+        let (first, second) = match self {
+            Exit::Goto(edge) => (Some(edge), None),
+            Exit::Branch {
+                then, otherwise, ..
+            } => (Some(then), Some(otherwise)),
+            Exit::Halt { .. } => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+
+    fn edges_mut(&mut self) -> impl Iterator<Item = &mut Edge> {
+        let (first, second) = match self {
+            Exit::Goto(edge) => (Some(edge), None),
+            Exit::Branch {
+                then, otherwise, ..
+            } => (Some(then), Some(otherwise)),
+            Exit::Halt { .. } => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// Several blocks can be copies of the code at one address.
+    pub pc: usize,
+    pub effects: Vec<Effect>,
+    pub exit: Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Function {
+    values: Vec<Value>,
+    /// In reverse postorder, so only edges that close a loop lead back. The first block is the entry.
+    pub blocks: Vec<Block>,
+}
+
+impl Function {
+    pub fn value(&self, id: ValueId) -> &Value {
+        &self.values[id.0 as usize]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftError {
+    /// The target of the jump in the block at this address is not known.
+    UnknownJump(usize),
+    /// A function calls itself and wants to return to this address. Copying it would not end.
+    Recursion(usize),
+    TooLarge,
+}
+
+impl fmt::Display for LiftError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LiftError::UnknownJump(pc) => write!(f, "unknown jump target in block {pc:#x}"),
+            LiftError::Recursion(pc) => write!(f, "recursive call that returns to {pc:#x}"),
+            LiftError::TooLarge => write!(f, "function is too large"),
+        }
+    }
+}
+
+impl std::error::Error for LiftError {}
+
+/// The code that runs for calls whose data starts with `selector`.
+///
+/// `insns` has to contain all code that can run: what follows it counts as `STOP`.
+pub fn lift(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    selector: [u8; 4],
+) -> Result<Function, LiftError> {
+    let mut lifter = Lifter {
+        insns,
+        cfg,
+        values: Values::new(selector),
+        blocks: Vec::new(),
+        ids: HashMap::new(),
+        return_addresses: return_addresses(insns, cfg),
+        waiting: BTreeSet::new(),
+        work: 0,
+    };
+    lifter.explore()?;
+    Ok(lifter.finish())
+}
+
+/// Code addresses that are written down for later: as a literal that no jump uses at once, or as `n + PC`
+/// in Vyper before 0.3. Compilers give all literals of this kind the width that the largest one needs, so
+/// shorter ones are data.
+fn return_addresses(insns: &[Instruction], cfg: &ControlFlowGraph) -> BTreeSet<usize> {
+    let behind = insns.iter().skip(1).map(|insn| insn.opcode.byte);
+    let literals = insns.iter().zip(behind.chain([0]));
+    let width = 1 + usize::from(insns.last().is_some_and(|insn| insn.pc > 0xff));
+    let literals = literals
+        .filter(|(insn, next)| insn.immediate.len() >= width && !matches!(next, 0x56 | 0x57));
+    let literals = literals.filter_map(|(insn, _)| insn.imm_as_word32().as_ref().and_then(number));
+    let relative = insns.windows(3).filter_map(|w| match w {
+        [n, pc, add] if (pc.opcode.byte, add.opcode.byte) == (0x58, 0x01) => {
+            number(&n.imm_as_word32()?)?.checked_add(pc.pc)
+        }
+        _ => None,
+    });
+    let is_target = |pc: &usize| cfg.valid_jumpdests.contains(pc);
+    literals.chain(relative).filter(is_target).collect()
+}
+
+fn number(word: &Word) -> Option<usize> {
+    let (high, low) = word.split_last_chunk::<8>()?;
+    let low = usize::try_from(u64::from_be_bytes(*low)).ok()?;
+    high.iter().all(|&b| b == 0).then_some(low)
+}
+
+fn word(number: usize) -> Word {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&(number as u64).to_be_bytes());
+    word
+}
+
+/// Whether the result depends on nothing but the operands and the call. `op` is a defined opcode.
+fn is_pure(op: u8) -> bool {
+    matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x38 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
+}
+
+/// Equal values have equal numbers, and operands have smaller ones than what uses them.
+struct Values {
+    list: Vec<Value>,
+    ids: HashMap<Value, ValueId>,
+    selector: [u8; 4],
+}
+
+impl Values {
+    fn new(selector: [u8; 4]) -> Self {
+        Self {
+            list: Vec::new(),
+            ids: HashMap::new(),
+            selector,
+        }
+    }
+
+    fn id(&mut self, value: Value) -> ValueId {
+        if let Some(&id) = self.ids.get(&value) {
+            return id;
+        }
+        // `MAX_WORK` keeps this far below 2^32.
+        let id = ValueId(self.list.len() as u32);
+        self.list.push(value.clone());
+        self.ids.insert(value, id);
+        id
+    }
+
+    fn get(&self, id: ValueId) -> &Value {
+        &self.list[id.0 as usize]
+    }
+
+    fn known(&self, value: &Value) -> Option<ValueId> {
+        self.ids.get(value).copied()
+    }
+
+    /// Whether this is `CALLDATALOAD(0)`, which starts with the selector.
+    fn is_first_word(&self, id: ValueId) -> bool {
+        match self.get(id) {
+            Value::Op { op: 0x35, args } => self.as_const(args[0]) == Some(&[0; 32]),
+            _ => false,
+        }
+    }
+
+    fn constant(&mut self, word: Word) -> ValueId {
+        self.id(Value::Const(word))
+    }
+
+    fn as_const(&self, id: ValueId) -> Option<&Word> {
+        match self.get(id) {
+            Value::Const(word) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// The value and the constant that it is compared with, if `id` tells whether it is less.
+    fn limit(&self, id: ValueId) -> Option<(ValueId, usize)> {
+        let (less, limit) = match self.get(id) {
+            Value::Op { op: 0x10, args } => (args[0], args[1]),
+            Value::Op { op: 0x11, args } => (args[1], args[0]),
+            _ => return None,
+        };
+        Some((less, self.as_const(limit).and_then(number)?))
+    }
+
+    /// The smallest and the largest number that `id` can be, where branches found out `is_zero`.
+    fn range(
+        &self,
+        id: ValueId,
+        is_zero: &BTreeMap<ValueId, bool>,
+        depth: usize,
+    ) -> (usize, usize) {
+        const UNKNOWN: (usize, usize) = (0, usize::MAX);
+        // Addresses of elements are short expressions.
+        if depth == 8 {
+            return UNKNOWN;
+        }
+        let of = |id: ValueId| self.range(id, is_zero, depth + 1);
+        let (first, last) = match self.get(id) {
+            Value::Const(word) => number(word).map_or(UNKNOWN, |n| (n, n)),
+            Value::Op { op, args } if args.len() == 2 => {
+                let (a, b) = (of(args[0]), of(args[1]));
+                let of_both =
+                    |f: fn(usize, usize) -> Option<usize>| Some((f(a.0, b.0)?, f(a.1, b.1)?));
+                // Results that do not fit are unknown, as they could also exceed 256 bits.
+                match op {
+                    0x01 => of_both(usize::checked_add).unwrap_or(UNKNOWN),
+                    0x02 => of_both(usize::checked_mul).unwrap_or(UNKNOWN),
+                    0x06 if b.0 > 0 => (0, b.1 - 1),
+                    0x16 => (0, a.1.min(b.1)),
+                    _ => UNKNOWN,
+                }
+            }
+            _ => UNKNOWN,
+        };
+        let facts = is_zero.iter().filter(|(_, is_zero)| !**is_zero);
+        let limits = facts.filter_map(|(&fact, _)| self.limit(fact));
+        let limits = limits.filter(|&(less, limit)| less == id && limit > 0);
+        (
+            first,
+            limits.fold(last, |last, (_, limit)| last.min(limit - 1)),
+        )
+    }
+
+    /// `id` without the `ISZERO` around it, and whether their number is odd.
+    fn tested(&self, mut id: ValueId) -> (ValueId, bool) {
+        let mut is_inverted = false;
+        while let Value::Op { op: 0x15, args } = self.get(id) {
+            id = args[0];
+            is_inverted = !is_inverted;
+        }
+        (id, is_inverted)
+    }
+
+    fn op(&mut self, op: u8, args: Vec<ValueId>) -> ValueId {
+        let constants: Vec<_> = args.iter().map(|&arg| self.as_const(arg)).collect();
+        let folded = match constants[..] {
+            [Some(a)] => fold_unary(op, a),
+            [Some(a), Some(b)] => fold_binary(op, a, b),
+            _ => None,
+        };
+        match folded.or_else(|| self.known_from_selector(op, &args)) {
+            Some(word) => self.constant(word),
+            None => self.id(Value::Op { op, args }),
+        }
+    }
+
+    /// What follows from the first four bytes of the calldata, and from their existence.
+    fn known_from_selector(&self, op: u8, args: &[ValueId]) -> Option<Word> {
+        let is = |id: ValueId, opcode: u8| matches!(self.list[id.0 as usize], Value::Op { op, .. } if op == opcode);
+        let is_first_word = |id: ValueId| self.is_first_word(id);
+        let small = |id: ValueId| self.as_const(id).and_then(number);
+        let flag = |set: bool| word(usize::from(set));
+        let mut first = [0; 32];
+        first[..4].copy_from_slice(&self.selector);
+        let mut unit = [0; 32];
+        unit[3] = 1;
+        let shift = word(224);
+        match (op, args) {
+            (0x15, &[size]) if is(size, 0x36) => Some(flag(false)),
+            (0x10, &[size, n]) | (0x11, &[n, size]) if is(size, 0x36) && small(n)? <= 4 => {
+                Some(flag(false))
+            }
+            (0x11, &[size, n]) | (0x10, &[n, size]) if is(size, 0x36) && small(n)? < 4 => {
+                Some(flag(true))
+            }
+            (0x1c, &[n, first_word])
+                if is_first_word(first_word) && self.as_const(n)? == &shift =>
+            {
+                fold_binary(0x1c, &shift, &first)
+            }
+            (0x04, &[first_word, n]) if is_first_word(first_word) && self.as_const(n)? == &unit => {
+                fold_binary(0x1c, &shift, &first)
+            }
+            (0x16, &[first_word, mask] | &[mask, first_word]) if is_first_word(first_word) => {
+                let mask = self.as_const(mask)?;
+                let only_selector = mask[4..].iter().all(|&b| b == 0);
+                only_selector.then(|| fold_binary(0x16, mask, &first))?
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Address, stack height, and the return addresses on the stack and in memory by position.
+type Context = (usize, usize, Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+/// What is known when a block is entered.
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    /// An item is the block's own parameter if it differs between the edges that lead here.
+    stack: Vec<ValueId>,
+    /// Whether values on the stack are zero, from branches on the way. Legacy solc tests the result of a
+    /// `try` twice, and where the tests seem to disagree, the stack does not fit the code.
+    is_zero: BTreeMap<ValueId, bool>,
+    /// Words in memory by address, if they have the same value on all paths. Vyper keeps its variables
+    /// there, and return addresses as well before 0.4.
+    memory: BTreeMap<usize, ValueId>,
+    /// Memory was never written before this address, so it is zero.
+    clean: usize,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            is_zero: BTreeMap::new(),
+            memory: BTreeMap::new(),
+            clean: usize::MAX,
+        }
+    }
+
+    /// Forget what does not hold in `other` as well.
+    fn restrict_facts(&mut self, other: &Self) {
+        self.is_zero
+            .retain(|id, known| other.is_zero.get(id) == Some(known));
+        self.memory
+            .retain(|at, known| other.memory.get(at) == Some(known));
+        self.clean = self.clean.min(other.clean);
+    }
+
+    fn size(&self) -> usize {
+        1 + self.stack.len() + self.is_zero.len() + self.memory.len()
+    }
+}
+
+/// An edge by the block it starts in, and whether it is where a `JUMPI` goes on if it does not jump.
+type EdgeId = (usize, bool);
+/// Where the call starts, which is an edge like any other if the code jumps back there.
+const START: EdgeId = (usize::MAX, false);
+
+struct Draft {
+    pc: usize,
+    /// What all of `incoming` agree on.
+    entry: State,
+    incoming: BTreeMap<EdgeId, State>,
+    visits: usize,
+    effects: Vec<Effect>,
+    exit: DraftExit,
+}
+
+/// Blocks by number.
+#[derive(Clone)]
+enum DraftExit {
+    Goto(usize, EdgeId),
+    Branch(ValueId, usize, usize),
+    Halt(u8, Vec<ValueId>),
+}
+
+struct Lifter<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    values: Values,
+    blocks: Vec<Draft>,
+    ids: HashMap<Context, usize>,
+    return_addresses: BTreeSet<usize>,
+    waiting: BTreeSet<usize>,
+    work: usize,
+}
+
+impl Lifter<'_> {
+    /// Run blocks until what is known at the start of each one holds on every edge that leads there.
+    fn explore(&mut self) -> Result<(), LiftError> {
+        self.enter(START, 0, State::new())?;
+        loop {
+            while let Some(block) = self.waiting.pop_first() {
+                self.visit(block)?;
+            }
+            self.forget_unreachable()?;
+            if self.waiting.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn visit(&mut self, block: usize) -> Result<(), LiftError> {
+        if self.blocks[block].incoming.is_empty() {
+            // Nothing leads here any more. If that changes, run it again whatever is known then.
+            self.blocks[block].visits = 0;
+            return Ok(());
+        }
+        let before = [false, true].map(|side| self.successor(block, side));
+        let (effects, exit) = self.run(block)?;
+        let draft = &mut self.blocks[block];
+        (draft.effects, draft.exit) = (effects, exit);
+        draft.visits += 1;
+        for (old, side) in before.into_iter().zip([false, true]) {
+            if let Some(old) = old.filter(|_| old != self.successor(block, side)) {
+                self.blocks[old].incoming.remove(&(block, side));
+                self.join(old)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Blocks that were reached only while less was known must not affect the others.
+    fn forget_unreachable(&mut self) -> Result<(), LiftError> {
+        self.spend(self.blocks.len())?;
+        let mut is_reached = vec![false; self.blocks.len()];
+        for block in self.reverse_postorder() {
+            is_reached[block] = true;
+        }
+        for block in (0..self.blocks.len()).filter(|&block| !is_reached[block]) {
+            let successors = [false, true].map(|side| Some((self.successor(block, side)?, side)));
+            self.blocks[block].exit = DraftExit::Halt(INVALID, Vec::new());
+            self.blocks[block].visits = 0;
+            for (next, side) in successors.into_iter().flatten() {
+                self.blocks[next].incoming.remove(&(block, side));
+                if is_reached[next] {
+                    self.join(next)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reachable blocks. Without the edges that close loops, each one comes before what it leads to.
+    fn reverse_postorder(&self) -> Vec<usize> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut order = Vec::new();
+        let successors = |block: usize| [true, false].map(|side| self.successor(block, side));
+        seen[0] = true;
+        let mut path = vec![(0, successors(0).into_iter().flatten())];
+        while let Some((block, left)) = path.last_mut() {
+            match left.next() {
+                Some(next) if !std::mem::replace(&mut seen[next], true) => {
+                    path.push((next, successors(next).into_iter().flatten()));
+                }
+                Some(_) => {}
+                None => {
+                    order.push(*block);
+                    path.pop();
+                }
+            }
+        }
+        order.reverse();
+        order
+    }
+
+    fn successor(&self, block: usize, side: bool) -> Option<usize> {
+        match self.blocks[block].exit {
+            DraftExit::Goto(to, edge) => (edge.1 == side).then_some(to),
+            DraftExit::Branch(_, then, otherwise) => Some(if side { otherwise } else { then }),
+            DraftExit::Halt(..) => None,
+        }
+    }
+
+    fn spend(&mut self, work: usize) -> Result<(), LiftError> {
+        self.work += work;
+        if self.work > MAX_WORK {
+            return Err(LiftError::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// The address that a value certainly is, if the code writes it as one.
+    fn return_address(&self, id: ValueId) -> Option<usize> {
+        let target = self.values.as_const(id).and_then(number)?;
+        self.return_addresses.contains(&target).then_some(target)
+    }
+
+    /// The block for code at `pc` that is entered in `state`.
+    fn block(&mut self, pc: usize, state: &State) -> Result<usize, LiftError> {
+        let on_stack = state.stack.iter().enumerate();
+        let on_stack = on_stack.filter_map(|(at, &id)| Some((at, self.return_address(id)?)));
+        let on_stack: Vec<(usize, usize)> = on_stack.collect();
+        let in_memory = state.memory.iter();
+        let in_memory = in_memory.filter_map(|(&at, &id)| Some((at, self.return_address(id)?)));
+        let context = (pc, state.stack.len(), on_stack, in_memory.collect());
+        if let Some(&block) = self.ids.get(&context) {
+            return Ok(block);
+        }
+        let mut calls: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(_, target) in &context.2 {
+            let count = calls.entry(target).or_default();
+            *count += 1;
+            // Each one is a call that has not returned yet.
+            if *count > MAX_SAME_CALLS {
+                return Err(LiftError::Recursion(target));
+            }
+        }
+        let block = self.blocks.len();
+        if block == MAX_BLOCKS {
+            return Err(LiftError::TooLarge);
+        }
+        self.ids.insert(context, block);
+        self.blocks.push(Draft {
+            pc,
+            entry: State::new(),
+            incoming: BTreeMap::new(),
+            visits: 0,
+            effects: Vec::new(),
+            exit: DraftExit::Halt(INVALID, Vec::new()),
+        });
+        Ok(block)
+    }
+
+    fn enter(&mut self, edge: EdgeId, pc: usize, mut state: State) -> Result<usize, LiftError> {
+        self.spend(state.size())?;
+        // Going back to an address uses it up. Without this, what earlier calls left in memory would tell
+        // blocks apart.
+        let used_up = self.values.known(&Value::Const(word(pc)));
+        state.memory.retain(|_, id| Some(*id) != used_up);
+        if !state.is_zero.is_empty() {
+            let tested = state.stack.iter().map(|&id| self.values.tested(id).0);
+            let tested: BTreeSet<ValueId> = tested.collect();
+            let values = &self.values;
+            // A limit of an index is of use for as long as the index is.
+            let is_limited = |id| values.limit(id).is_some_and(|(id, _)| tested.contains(&id));
+            state
+                .is_zero
+                .retain(|&id, _| tested.contains(&id) || is_limited(id));
+        }
+        let block = self.block(pc, &state)?;
+        let old = self.blocks[block].incoming.get(&edge);
+        if old != Some(&state) {
+            self.blocks[block].incoming.insert(edge, state);
+            self.join(block)?;
+        }
+        Ok(block)
+    }
+
+    /// Find out what holds on all edges that lead to `block`, and run it again if that has changed.
+    fn join(&mut self, block: usize) -> Result<(), LiftError> {
+        let draft = &self.blocks[block];
+        let work = draft.incoming.values().map(State::size).sum();
+        self.spend(work)?;
+        let draft = &self.blocks[block];
+        let mut states = draft.incoming.values();
+        // Without edges, nothing leads here any more.
+        let Some(mut new) = states.next().cloned() else {
+            return Ok(());
+        };
+        // Going through states from better to worse ones ends. Going back and forth might not.
+        let is_final = draft.visits >= MAX_FREE_VISITS;
+        let states: Vec<&State> = states.chain(is_final.then_some(&draft.entry)).collect();
+        for state in &states {
+            new.restrict_facts(state);
+        }
+        for (index, item) in new.stack.iter_mut().enumerate() {
+            let own = Value::Param { block, index };
+            let known = self.values.known(&own);
+            let is_own = |id: ValueId| Some(id) == known;
+            // An edge that passes the parameter on as it is allows any value.
+            let items = states.iter().map(|state| state.stack[index]);
+            let mut items = std::iter::once(*item)
+                .chain(items)
+                .filter(|&id| !is_own(id));
+            let first = items.next();
+            let differs = items.any(|id| Some(id) != first);
+            let was_param = is_final && is_own(draft.entry.stack[index]);
+            *item = match first {
+                Some(id) if !differs && !was_param => id,
+                _ => self.values.id(own),
+            };
+        }
+        if draft.visits == 0 || new != draft.entry {
+            self.blocks[block].entry = new;
+            self.waiting.insert(block);
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, block: usize) -> Result<(Vec<Effect>, DraftExit), LiftError> {
+        let Draft { pc, ref entry, .. } = self.blocks[block];
+        let mut state = entry.clone();
+        let mut stack = std::mem::take(&mut state.stack);
+        let mut effects = Vec::new();
+        let failure = |effects| Ok((effects, DraftExit::Halt(INVALID, Vec::new())));
+        if pc == EXCEPTION {
+            return failure(effects);
+        }
+        let (insns, cfg) = (self.insns, self.cfg);
+        let Some(code) = cfg.blocks.get(&pc) else {
+            return Ok((effects, DraftExit::Halt(0x00, Vec::new())));
+        };
+        let next = code.end_pc;
+        self.work += stack.len() + code.insn_end - code.insn_start;
+        for insn in &insns[code.insn_start..code.insn_end] {
+            let op = insn.opcode.byte;
+            let depth = match op {
+                0x80..=0x8f => usize::from(op - 0x7f),
+                0x90..=0x9f => usize::from(op - 0x8e),
+                _ => usize::from(insn.opcode.inputs),
+            };
+            let Some(bottom) = stack.len().checked_sub(depth) else {
+                return failure(effects);
+            };
+            match op {
+                0x5b => {}
+                0x50 => {
+                    stack.pop();
+                }
+                0x58 => {
+                    stack.push(self.values.constant(word(insn.pc)));
+                }
+                0x5f..=0x7f => {
+                    let word = insn.imm_as_word32().unwrap_or_default();
+                    stack.push(self.values.constant(word));
+                }
+                0x80..=0x8f => stack.push(stack[bottom]),
+                0x90..=0x9f => {
+                    let top = stack.len() - 1;
+                    stack.swap(bottom, top);
+                }
+                _ if insn.opcode.is_unknown() || op == INVALID => {
+                    return failure(effects);
+                }
+                _ => {
+                    let args: Vec<ValueId> = stack.drain(bottom..).rev().collect();
+                    match op {
+                        0x00 | 0xf3 | 0xfd | 0xff => {
+                            return Ok((effects, DraftExit::Halt(op, args)));
+                        }
+                        0x56 | 0x57 => {
+                            state.stack = stack;
+                            let exit = self.jump(block, next, &args, state)?;
+                            return Ok((effects, exit));
+                        }
+                        _ if is_pure(op) => stack.push(self.values.op(op, args)),
+                        _ => {
+                            let pc = insn.pc;
+                            let result = (insn.opcode.outputs > 0)
+                                .then(|| self.values.id(Value::Result { block, pc }));
+                            let loaded = self.use_memory(op, &args, &mut state);
+                            stack.extend(loaded.or(result));
+                            effects.push(Effect {
+                                pc,
+                                op,
+                                args,
+                                result,
+                            });
+                        }
+                    }
+                }
+            }
+            if stack.len() > MAX_STACK {
+                return failure(effects);
+            }
+        }
+        state.stack = stack;
+        let edge = (block, false);
+        Ok((
+            effects,
+            DraftExit::Goto(self.enter(edge, next, state)?, edge),
+        ))
+    }
+
+    /// Keep track of what is in memory. Returns what an `MLOAD` certainly reads.
+    fn use_memory(&mut self, op: u8, args: &[ValueId], state: &mut State) -> Option<ValueId> {
+        let constant = |id: ValueId| self.values.as_const(id).and_then(number);
+        let (at, len) = match op {
+            0x51 => return state.memory.get(&constant(args[0])?).copied(),
+            0x52 => (args[0], Some(32)),
+            0x53 => (args[0], Some(1)),
+            0x37 | 0x39 | 0x3e | 0x5e => (args[0], constant(args[2])),
+            0x3c => (args[1], constant(args[3])),
+            0xf1 | 0xf2 => (args[5], constant(args[6])),
+            0xf4 | 0xfa => (args[4], constant(args[5])),
+            _ => return None,
+        };
+        if len == Some(0) {
+            return None;
+        }
+        // Writing beyond the largest address runs out of gas.
+        let (first, last) = self.values.range(at, &state.is_zero, 0);
+        let end = last.saturating_add(len.unwrap_or(usize::MAX));
+        let is_kept = |word: usize| word >= end || word.saturating_add(32) <= first;
+        state.memory.retain(|&word, _| is_kept(word));
+        let clean = state.clean;
+        state.clean = clean.min(first);
+        if op != 0x52 || first != last {
+            return None;
+        }
+        let at = first;
+        let mut stored = (at, args[1]);
+        // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
+        if let Some(word_at) = at.checked_sub(28)
+            && clean >= at
+            && self.values.is_first_word(args[1])
+        {
+            let mut selector = [0; 32];
+            selector[28..].copy_from_slice(&self.values.selector);
+            stored = (word_at, self.values.constant(selector));
+        }
+        if state.memory.len() < MAX_WORDS {
+            state.memory.insert(stored.0, stored.1);
+        }
+        None
+    }
+
+    fn jump(
+        &mut self,
+        block: usize,
+        next: usize,
+        args: &[ValueId],
+        state: State,
+    ) -> Result<DraftExit, LiftError> {
+        let (jumps, falls) = ((block, false), (block, true));
+        let condition = args.get(1).copied();
+        let taken = condition.map_or(Some(true), |id| {
+            if let Some(word) = self.values.as_const(id) {
+                return Some(*word != [0; 32]);
+            }
+            let (tested, is_inverted) = self.values.tested(id);
+            Some(*state.is_zero.get(&tested)? == is_inverted)
+        });
+        if taken == Some(false) {
+            return Ok(DraftExit::Goto(self.enter(falls, next, state)?, falls));
+        }
+        let target = self.values.as_const(args[0]);
+        let target = target.ok_or(LiftError::UnknownJump(self.blocks[block].pc))?;
+        let target = number(target).filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+        let (mut then, mut otherwise) = (state.clone(), state);
+        if let Some(id) = condition.filter(|_| taken.is_none()) {
+            let (tested, is_inverted) = self.values.tested(id);
+            then.is_zero.insert(tested, is_inverted);
+            otherwise.is_zero.insert(tested, !is_inverted);
+        }
+        let then = match target {
+            Some(target) => self.enter(jumps, target, then)?,
+            None => self.enter(jumps, EXCEPTION, State::new())?,
+        };
+        match condition.filter(|_| taken.is_none()) {
+            Some(condition) => {
+                let otherwise = self.enter(falls, next, otherwise)?;
+                Ok(DraftExit::Branch(condition, then, otherwise))
+            }
+            None => Ok(DraftExit::Goto(then, jumps)),
+        }
+    }
+}
+
+impl Lifter<'_> {
+    /// The reachable blocks, numbered in reverse postorder, in the values as well.
+    fn finish(self) -> Function {
+        let order = self.reverse_postorder();
+        let mut numbers = vec![usize::MAX; self.blocks.len()];
+        for (number, &block) in order.iter().enumerate() {
+            numbers[block] = number;
+        }
+        let edge = |target: usize, id: EdgeId| {
+            let draft = &self.blocks[target];
+            let new = draft.incoming.get(&id).map_or(&[][..], |s| &s.stack);
+            let items = draft.entry.stack.iter().copied().zip(new.iter().copied());
+            let assign = items.enumerate().filter(|&(index, (item, new))| {
+                let own = Value::Param {
+                    block: target,
+                    index,
+                };
+                item != new && *self.values.get(item) == own
+            });
+            Edge {
+                target: numbers[target],
+                assign: assign.map(|(_, pair)| pair).collect(),
+            }
+        };
+        let blocks = order.iter().map(|&block| {
+            let draft = &self.blocks[block];
+            let exit = match &draft.exit {
+                DraftExit::Goto(to, id) => Exit::Goto(edge(*to, *id)),
+                DraftExit::Branch(condition, then, otherwise) => Exit::Branch {
+                    condition: *condition,
+                    then: edge(*then, (block, false)),
+                    otherwise: edge(*otherwise, (block, true)),
+                },
+                DraftExit::Halt(op, args) => Exit::Halt {
+                    op: *op,
+                    args: args.clone(),
+                },
+            };
+            Block {
+                pc: draft.pc,
+                effects: draft.effects.clone(),
+                exit,
+            }
+        });
+        let mut function = Function {
+            blocks: blocks.collect(),
+            values: self.values.list,
+        };
+        for value in &mut function.values {
+            if let Value::Param { block, .. } | Value::Result { block, .. } = value {
+                *block = numbers[*block];
+            }
+        }
+        function.drop_unused_params();
+        function
+    }
+}
+
+impl Function {
+    /// Drop parameters that no effect, condition, or end depends on.
+    fn drop_unused_params(&mut self) {
+        let mut sources: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
+        let mut used = Vec::new();
+        for block in &self.blocks {
+            used.extend(block.effects.iter().flat_map(|effect| &effect.args));
+            match &block.exit {
+                Exit::Halt { args, .. } => used.extend(args),
+                Exit::Branch { condition, .. } => used.push(*condition),
+                Exit::Goto(_) => {}
+            }
+            for &(param, new) in block.exit.edges().flat_map(|edge| &edge.assign) {
+                sources.entry(param).or_default().push(new);
+            }
+        }
+        let mut is_live = vec![false; self.values.len()];
+        while let Some(id) = used.pop() {
+            if std::mem::replace(&mut is_live[id.0 as usize], true) {
+                continue;
+            }
+            match self.value(id) {
+                Value::Op { args, .. } => used.extend(args),
+                Value::Param { .. } => used.extend(sources.get(&id).into_iter().flatten()),
+                Value::Const(_) | Value::Result { .. } => {}
+            }
+        }
+        for edge in self.blocks.iter_mut().flat_map(|b| b.exit.edges_mut()) {
+            edge.assign.retain(|(param, _)| is_live[param.0 as usize]);
+        }
+    }
+}

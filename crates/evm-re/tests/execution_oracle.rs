@@ -5,6 +5,8 @@
 //! `ORACLE_CORPUS=<file> cargo test -p evm-re --release --test execution_oracle -- --ignored
 //! --nocapture` checks other contracts; every line of the file is `<label> <runtime hex>`.
 
+#[path = "oracle/lifted.rs"]
+mod lifted;
 mod oracle;
 
 use evm_re::cfa::{CfaResult, run_rc_cfa};
