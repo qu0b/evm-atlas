@@ -25,6 +25,9 @@ const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
+const SUB: u8 = 0x03;
+const EQ: u8 = 0x14;
+const XOR: u8 = 0x18;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
 const ISZERO: u8 = 0x15;
@@ -141,6 +144,11 @@ fn compiled_contracts_report_exactly_their_layout() {
             ]
             .map(String::from)
             .to_vec(),
+            "SharedTailProbe" => {
+                let used =
+                    |slot: &u8| format!("map {slot:#x} {}", if *slot < 6 { "rw" } else { "w" });
+                [1, 2, 3, 4, 5, 6, 7, 0xa].iter().map(used).collect()
+            }
             "VyperProbe" => ["0x0 rw", "0x1 w", "map 0x2 rw", "map 0x3 rw", "map 0x4 r"]
                 .map(String::from)
                 .to_vec(),
@@ -201,7 +209,7 @@ fn compiled_contracts_report_exactly_their_layout() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 71);
+    assert_eq!(rows, 81);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -422,6 +430,122 @@ fn a_key_of_any_length_is_followed_by_its_slot() {
     // The hash of an outer key and slot 0 is no zero, so there is nothing to confuse it with.
     let nested = hash_pair(&[CALLER], &zero);
     assert_eq!(storage(&program(&nested, &[], &unknown)), ["map 0x0 r"]);
+}
+
+#[test]
+fn a_slot_lies_in_the_range_that_is_hashed() {
+    // mstore(<at>, 7); sload(keccak256(0x80, calldatasize()))
+    let program = |at: &[u8]| {
+        let store = concat(&[&[PUSH1, 7], at, &[MSTORE]]);
+        let hash = [CALLDATASIZE, PUSH1, 0x80, KECCAK256];
+        concat(&[&store, &hash, &READ])
+    };
+    assert_eq!(storage(&program(&[PUSH1, 0xa0])), ["map 0x7 r"]);
+    let unknown = [PUSH1, 0, CALLDATALOAD];
+    assert_eq!(storage(&program(&unknown)), ["map 0x7 r"]);
+    // The pointer to free memory is stored in front of the text that is hashed.
+    assert!(storage(&program(&[PUSH1, 0x40])).is_empty());
+    assert!(storage(&program(&[PUSH1, 0x7f])).is_empty());
+}
+
+/// `count` functions that differ only in the slot, 1 and up, with which they jump to their common end:
+/// `let p := calldataload(4); mstore(p, <slot>); pop(sload(keccak256(p, calldatasize())))`.
+///
+/// The dispatcher compares the selector with literals of `width` bytes by running `test`. A function is what
+/// the jump behind it leads to, or what follows that jump if it `falls_through`.
+fn functions_with_one_end(count: u8, width: u8, test: &[u8], falls_through: bool) -> Vec<u8> {
+    let push2 = |pc: usize| [0x61, (pc >> 8) as u8, pc as u8];
+    let entry = [PUSH1, 0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+    let function_len = 7;
+    let case_len = 2 + 1 + usize::from(width) + test.len() + 4;
+    let step = case_len + if falls_through { function_len } else { 0 };
+    let cases_end = entry.len() + usize::from(count) * step;
+    let functions = cases_end + 2;
+    let end = functions
+        + if falls_through {
+            0
+        } else {
+            usize::from(count) * function_len
+        };
+
+    let function = |i: u8| concat(&[&[JUMPDEST, PUSH1, i + 1], &push2(end), &[JUMP]]);
+    let mut code = entry.to_vec();
+    for i in 0..count {
+        let target = if falls_through {
+            code.len() + step
+        } else {
+            functions + usize::from(i) * function_len
+        };
+        let literal = vec![i.wrapping_add(0xa0); usize::from(width)];
+        code.extend([JUMPDEST, DUP1, 0x5f + width]);
+        code.extend(concat(&[&literal, test, &push2(target), &[JUMPI]]));
+        if falls_through {
+            code.extend(function(i));
+        }
+    }
+    code.extend([JUMPDEST, STOP]);
+    if !falls_through {
+        code.extend((0..count).flat_map(function));
+    }
+    assert_eq!(code.len(), end);
+    let key = [PUSH1, 4, CALLDATALOAD];
+    let store = concat(&[&[JUMPDEST], &key, &[MSTORE]]);
+    concat(&[&code, &store, &[CALLDATASIZE], &key, &[KECCAK256], &READ])
+}
+
+#[test]
+fn functions_that_share_their_end_keep_their_slots() {
+    let expected = |count: u8| sorted((1..=count).map(|slot| format!("map {slot:#x} r")).collect());
+    let tests: [(&[u8], bool); 5] = [
+        (&[EQ], false),
+        (&[EQ, ISZERO], true),
+        (&[SUB], true),
+        (&[XOR], true),
+        (&[XOR, ISZERO], false),
+    ];
+    for (test, falls_through) in tests {
+        for width in [3, 4] {
+            let code = functions_with_one_end(12, width, test, falls_through);
+            assert_eq!(storage(&code), expected(12), "{test:02x?} {width}");
+        }
+        // Cut off anywhere, the code is still read without a panic.
+        let code = functions_with_one_end(4, 4, test, falls_through);
+        for len in 0..code.len() {
+            storage(&code[..len]);
+        }
+    }
+    // Nothing but the comparison with a selector tells the functions apart, and then the joined slots are
+    // unknown. They are left out, not guessed.
+    for (width, test) in [(2, EQ), (5, EQ), (4, LT)] {
+        let found = storage(&functions_with_one_end(12, width, &[test], false));
+        let is_expected = |slot: &String| expected(12).contains(slot);
+        assert!(
+            found.len() < 12 && found.iter().all(is_expected),
+            "{found:?}"
+        );
+    }
+    // More functions than get a context of their own.
+    let many = storage(&functions_with_one_end(200, 4, &[EQ], false));
+    assert!(many.len() >= 128, "{}", many.len());
+}
+
+#[test]
+fn a_loop_in_a_function_is_not_followed_any_longer() {
+    // for (let i := 5; calldatasize(); i := add(i, 1)) { pop(sload(i)) }
+    let body = |at: u8| {
+        let turn = [JUMPDEST, DUP1, SLOAD, POP, PUSH1, 1, ADD];
+        concat(&[
+            &[JUMPDEST, PUSH1, 5],
+            &turn,
+            &[CALLDATASIZE, PUSH1, at + 3, JUMPI, STOP],
+        ])
+    };
+    let selector = [PUSH1, 0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+    let dispatcher = concat(&[&selector, &[0x63, 1, 2, 3, 4, EQ, PUSH1, 16, JUMPI, STOP]]);
+    assert_eq!(dispatcher.len(), 16);
+    let called = concat(&[&dispatcher, &body(16)]);
+    assert!(!storage(&called).is_empty());
+    assert_eq!(storage(&called), storage(&body(0)));
 }
 
 #[test]

@@ -100,6 +100,9 @@ struct Run {
     storage: Vec<Access>,
     /// Input of every hash.
     preimages: BTreeMap<U256, Vec<u8>>,
+    /// Words written to memory that are the sum of a constant and an index from the input, with that
+    /// constant. For a mapping in an array in place, it is the slot of the array.
+    elements: BTreeSet<(U256, U256)>,
     halt: Halt,
 }
 
@@ -119,6 +122,7 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
         logs: Vec::new(),
         storage: Vec::new(),
         preimages: BTreeMap::new(),
+        elements: BTreeSet::new(),
         halt: Halt::StepLimit,
     };
     for _ in 0..max_steps {
@@ -136,6 +140,13 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
                 constant_part: constants.peek(0).unwrap_or_default(),
                 is_write: op == 0x55,
             });
+        }
+        if let (0x52, Some(word), Some(first)) = (op, machine.peek(1), constants.peek(1))
+            && !first.is_zero()
+            && first < word
+            && word.sub(first) < U256::from(1024)
+        {
+            run.elements.insert((word, first));
         }
         if let Some(halt) = constants.step(&mut machine) {
             run.halt = halt;
@@ -293,6 +304,16 @@ fn unlisted_storage(claims: &Claims, input: &Input, run: &Run) -> Vec<(U256, Str
         };
         let is_given = given(&(access.address, false)) || candidates.iter().any(given);
         let checkable = !candidates.is_empty() && !is_given;
+        // An array of mappings in place is declared where its first element is, too.
+        let of_array = |(slot, is_mapping): (U256, bool)| {
+            let elements = run
+                .elements
+                .iter()
+                .filter(move |e| is_mapping && e.0 == slot);
+            elements.map(|&(_, first)| (first, true))
+        };
+        let arrays: Vec<_> = candidates.iter().copied().flat_map(of_array).collect();
+        candidates.extend(arrays);
         if checkable && !candidates.iter().any(listed) {
             let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
             let description = format!("storage: {slots:x?} at {:#x}", access.pc);
