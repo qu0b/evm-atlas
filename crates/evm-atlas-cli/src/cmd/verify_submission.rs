@@ -12,7 +12,8 @@ pub struct Args {
     /// Path to a JSON submission bundle to verify deterministically.
     #[arg(long)]
     pub submission: PathBuf,
-    /// Target runtime bytecode as hex literal or path to a hex file (mutually exclusive with --db).
+    /// Target runtime bytecode: hex (0x...), @path/to/file.hex, or - for stdin (mutually exclusive
+    /// with --db).
     #[arg(long)]
     pub bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
