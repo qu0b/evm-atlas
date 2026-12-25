@@ -143,14 +143,28 @@ def _score_types(counts: Counter[str], name: str, expected: Any, item: Any, key:
         counts[f"same_encoding_{name}"] += encoding(expected[key]) == encoding(item[key])
 
 
+def _functions(abi: Any) -> Iterator[tuple[str, str, dict[str, Any], bool]]:
+    """Yield each function of a skeleton by selector and signature, and whether it has no name."""
+    for sig, item in _declared(abi, "function").items():
+        placeholder = _PLACEHOLDER.fullmatch(item["name"])
+        selector = "0x" + placeholder[1] if placeholder else keccak256_hex(sig)[:10]
+        yield selector, sig, item, placeholder is not None
+
+
 def _pairs(truth_abi: Any, skeleton_abi: Any) -> Iterator[tuple[str, dict[str, Any], bool, Any]]:
     """Yield each function of the skeleton by signature, whether it has no name, and its truth."""
     truth = _declared(truth_abi, "function")
     by_selector = {keccak256_hex(sig)[:10]: item for sig, item in truth.items()}
-    for sig, item in _declared(skeleton_abi, "function").items():
-        placeholder = _PLACEHOLDER.fullmatch(item["name"])
-        selector = "0x" + placeholder[1] if placeholder else keccak256_hex(sig)[:10]
-        yield sig, item, placeholder is not None, by_selector.get(selector)
+    for selector, sig, item, is_unnamed in _functions(skeleton_abi):
+        yield sig, item, is_unnamed, by_selector.get(selector)
+
+
+def declared_types(abi: Any) -> dict[str, list[tuple[str, list[dict[str, Any]]]]]:
+    """Map each selector to its parameters and its results, both also written as text."""
+    return {
+        selector: [(",".join(_types(item, key)), item[key]) for key in ("inputs", "outputs")]
+        for selector, _, item, _ in _functions(abi)
+    }
 
 
 def type_differences(truth_abi: Any, skeleton_abi: Any) -> Counter[str]:

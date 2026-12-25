@@ -6,6 +6,7 @@ import json
 import sqlite3
 import subprocess
 from collections import Counter
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,13 +48,16 @@ def needs_via_ir(source: str) -> bool:
     return any(line.startswith(_NEEDS_VIA_IR) for line in header.splitlines())
 
 
-def compile_skeleton(solc: str, source: str) -> Compiled:
+def compile_skeleton(
+    solc: str,
+    source: str,
+    outputs: Sequence[str] = ("abi", "storageLayout", "evm.bytecode.object"),
+) -> Compiled:
     """Compile through code generation, which "stack too deep" errors need to show up.
 
     A skeleton gets no other setting than the one it asks for.
     """
-    outputs = ["abi", "storageLayout", "evm.bytecode.object"]
-    settings: dict[str, Any] = {"outputSelection": {"*": {"*": outputs}}}
+    settings: dict[str, Any] = {"outputSelection": {"*": {"*": list(outputs)}}}
     if needs_via_ir(source):
         settings["viaIR"] = True
     request = {
@@ -87,7 +91,7 @@ def compile_skeleton(solc: str, source: str) -> Compiled:
     return Compiled(None, contract.get("abi"), contract.get("storageLayout"))
 
 
-def _emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str | None:
+def emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str | None:
     command = [str(cli_bin), "emit", "--codehash", codehash, "--db", str(db_path)]
     if no_sigs:
         command.append("--no-sigs")
@@ -124,7 +128,7 @@ def measure_compile_rate(
         pending = []
         via_ir = 0
         for row in rows:
-            source = _emit(cli_bin, db_path, row[0], no_sigs)
+            source = emit(cli_bin, db_path, row[0], no_sigs)
             via_ir += source is not None and needs_via_ir(source)
             pending.append(None if source is None else pool.submit(compile_skeleton, solc, source))
         skeletons = [Compiled("EmitFailed") if job is None else job.result() for job in pending]

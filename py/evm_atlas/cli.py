@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
+from .call_truth import evaluate_calls, trace_calls
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
 from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
@@ -173,6 +174,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_flow.add_argument("--db", type=Path, required=True)
     p_flow.add_argument("--jobs", type=int, default=4)
+
+    p_trace_calls = sub.add_parser(
+        "trace-calls", help="Add the data of calls to a catalog made by sample-active"
+    )
+    p_trace_calls.add_argument("--db", type=Path, required=True)
+    p_trace_calls.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_calls = sub.add_parser(
+        "call-eval",
+        help="Check the types that skeletons declare against the data stored by trace-calls",
+    )
+    p_calls.add_argument("--db", type=Path, required=True)
+    p_calls.add_argument("--solc", default="solc")
+    p_calls.add_argument("--no-sigs", action="store_true")
+    p_calls.add_argument("--jobs", type=int, default=4)
+    p_calls.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
 
     p_cost = sub.add_parser(
         "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
@@ -555,6 +576,21 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "flow-eval":
         print(json.dumps(evaluate_flow(args.db, find_scorer(), args.jobs), indent=2))
+        return 0
+
+    if args.cmd == "trace-calls":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            stats = trace_calls(
+                args.db, rpc, progress=lambda line: print(line, file=sys.stderr, flush=True)
+            )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "call-eval":
+        report = evaluate_calls(
+            args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs, jobs=args.jobs
+        )
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "cost-eval":
