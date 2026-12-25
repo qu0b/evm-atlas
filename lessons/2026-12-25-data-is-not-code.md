@@ -14,6 +14,9 @@
     states start and length of the data.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
+  - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about
+    1,300 events in 6,475 reports still came from data. They are now dropped by the address of their
+    `LOG`. When input is filtered, look for each pass that also reads the unfiltered one.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md
