@@ -20,9 +20,10 @@
 - Checked by running: an interpreter with storage, arguments, and results of calls drawn from likely
   values ran 4,379 real contracts 4.0 million times. It got to 60 to 66% of their instructions, and
   none of these is hidden. Traces only show what somebody did; this also covers what nobody did yet.
-- Where the rule fails: bytes changed at random. A lost `JUMPDEST` leaves dead bytes in the middle of
-  the code, and a constant that happens to name them looks like the start of data (7 of 36,000
-  programs). Real contracts showed no such case. So tests change where code goes, not where it is.
+- Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,
+  five had dead bytes in the middle of the code, and a constant that happens to name them looked like
+  the start of data. One jumped into the data itself. Real contracts showed neither. So tests change
+  where code goes, not where it is.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md
