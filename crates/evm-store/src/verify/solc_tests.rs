@@ -353,6 +353,27 @@ mod with_fake_compiler {
     }
 
     #[test]
+    fn a_compiler_that_works_in_a_child_process_is_stopped_with_it() {
+        let file = std::env::temp_dir().join(format!("evm-atlas-child-{}", std::process::id()));
+        let content = format!("hang in child:{}", file.display());
+        let input = serde_json::to_vec(&json!({"sources": {"a": {"content": content}}})).unwrap();
+        // On a busy machine the child may not have started after the first limit.
+        let child = [1, 4, 16, 50].into_iter().find_map(|seconds| {
+            let limit = Duration::from_secs(seconds);
+            let err = run_standard_json("solc", &fake_solc(), input.clone(), limit, |_| {});
+            assert!(err.unwrap_err().to_string().contains("did not finish"));
+            let id = fs::read_to_string(&file).ok()?;
+            id.ends_with('\n').then_some(id)
+        });
+        let _ = fs::remove_file(&file);
+        let running = std::process::Command::new("sh")
+            .args(["-c", "kill -0 \"$0\" 2>&1", child.unwrap().trim()])
+            .output()
+            .unwrap();
+        assert!(!running.status.success(), "the child is still running");
+    }
+
+    #[test]
     fn a_submitter_cannot_unlock_bytes_the_source_fixes() {
         let fixture = fixtures().last().unwrap();
         let compiled = compiled(&fixture, "Vault");

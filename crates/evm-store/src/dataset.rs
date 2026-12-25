@@ -445,6 +445,7 @@ fn copy_content_addressed_zst(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
+    opts.compilers.check()?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -966,6 +967,29 @@ mod tests {
             assert!(!seg.path.contains("/tmp/"));
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_compiler_that_cannot_be_started_is_not_the_fault_of_the_bundles() {
+        let root = temp_dir("promote_no_compiler");
+        let missing = Some(root.join("missing"));
+        for (name, solc, vyper) in [
+            ("solc", missing.clone(), None),
+            ("vyper", None, missing.clone()),
+        ] {
+            let err = promote_staging(&PromoteOptions {
+                staging_dir: root.join("staging"),
+                segments_dir: root.join("segments"),
+                index_dir: root.join("index"),
+                db_path: None,
+                compilers: Compilers { solc, vyper },
+                chain_id: 1,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains(&format!("cannot run {name}")));
+            assert!(!root.join("segments").exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

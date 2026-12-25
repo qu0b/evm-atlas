@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::time::Instant;
 
 /// Standard JSON settings a bundle may set.
 const ALLOWED_SETTINGS: &[&str] = &[
@@ -193,11 +194,16 @@ pub fn compile_submission_with_vyper(
         )?;
         read_vyper_output(submission, &output)
     };
+    let started = Instant::now();
     let first = compile(0)?;
     if !UNORDERED_RELEASES.contains(&release(&first.compiler_version)) || is_target(&first) {
         return Ok(first);
     }
     for attempt in 1..ORDER_ATTEMPTS {
+        // The limit is for the submission, not for each of the attempts.
+        if started.elapsed() > COMPILER_TIMEOUT {
+            break;
+        }
         let other = compile(attempt)?;
         if is_target(&other) {
             return Ok(other);

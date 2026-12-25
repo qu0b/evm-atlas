@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -115,6 +115,45 @@ impl Drop for EmptyDir {
     }
 }
 
+/// Fail if `compiler` cannot be started. This is a mistake of whoever chose it, not of a submission.
+/// What is in a directory of compilers is only known when a version is needed.
+pub(super) fn check_compiler(name: &str, compiler: &Path) -> Result<()> {
+    if !compiler.is_dir() {
+        Command::new(compiler)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("cannot run {name} binary {}", compiler.display()))?;
+    }
+    Ok(())
+}
+
+/// Stop a compiler and what it started. The official Vyper binaries unpack themselves and compile
+/// in a child process. They pass SIGTERM on to it, but SIGKILL would leave it running.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The standard library can only send SIGKILL. `kill` is part of every POSIX shell.
+        let asked = Command::new("sh")
+            .args(["-c", "kill -TERM \"$0\"", &child.id().to_string()])
+            .stderr(Stdio::null())
+            .status();
+        if asked.is_ok_and(|status| status.success()) {
+            // The official Vyper binaries need 0.1 seconds, this allows 5.
+            for _ in 0..250 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run `compiler --standard-json` (`name` is for messages). `configure` can change the command, for example its environment.
 pub(super) fn run_standard_json(
     name: &str,
@@ -160,8 +199,7 @@ pub(super) fn run_standard_json(
         let _ = sender.send((read, errors.join().unwrap_or_default()));
     });
     let Ok((stdout, stderr)) = finished.recv_timeout(timeout) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         bail!("{name} did not finish within {} seconds", timeout.as_secs());
     };
     let status = child
