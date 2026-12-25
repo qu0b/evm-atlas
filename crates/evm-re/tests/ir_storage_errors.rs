@@ -1,11 +1,11 @@
 //! Offline integration coverage for `evm_re::ir` storage/error recovery.
 
-use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{
     StorageAccessKind, StorageSlotSummary, SymExpr, SymbolicSummary, analyze_symbolic,
 };
+use evm_re::{analyze_bytecode, runnable_code};
 use std::time::{Duration, Instant};
 
 fn analyze(code: &[u8]) -> SymbolicSummary {
@@ -342,8 +342,9 @@ fn truncated_and_malformed_bytecode_never_panics() {
     for code in malformed_cases {
         let mut sym = None;
         for len in 0..=code.len() {
-            let (analysis, insns, cfg) = analyze_bytecode(&code[..len]);
-            let direct = analyze_symbolic(&insns, &cfg);
+            let (analysis, insns, _) = analyze_bytecode(&code[..len]);
+            let runnable = runnable_code(&insns);
+            let direct = analyze_symbolic(runnable, &ControlFlowGraph::build(runnable));
             assert_eq!(analysis.symbolic, direct);
             sym = Some(direct);
         }
