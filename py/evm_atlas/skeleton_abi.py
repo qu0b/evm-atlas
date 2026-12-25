@@ -83,9 +83,24 @@ def _repeated(runs: list[tuple[str, int]], times: int) -> list[tuple[str, int]]:
     return runs * times
 
 
+def _elementary(param: dict[str, Any]) -> Any:
+    """The type of a parameter, also in a library, whose ABI names contracts, enums, and pointers."""
+    declared, internal = param.get("type"), param.get("internalType")
+    if not isinstance(declared, str):
+        return declared
+    if declared.endswith(" storage"):
+        return "uint256"
+    for kind, name in (("contract", "address"), ("enum", "uint8")):
+        if internal == f"{kind} {declared}":
+            return name + _ARRAY.fullmatch(declared)[2]
+    return declared
+
+
 def _encoded(param: Any) -> tuple[list[tuple[str, int]], bool]:
     """Return what one parameter puts into the sequence it is part of, and whether it is dynamic."""
-    base, dimensions = _ARRAY.fullmatch(canonical_abi_type({**param, "components": []})).groups()
+    base, dimensions = _ARRAY.fullmatch(
+        canonical_abi_type({**param, "type": _elementary(param), "components": []})
+    ).groups()
     if base == "()":
         members = [_encoded(member) for member in param.get("components") or []]
         runs = [run for member, _ in members for run in member]

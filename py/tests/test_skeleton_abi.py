@@ -152,6 +152,29 @@ def test_types_with_different_encodings(one, other):
     assert skeleton_abi.encoding(one) != skeleton_abi.encoding(other)
 
 
+@pytest.mark.parametrize(
+    ("declared", "internal", "encoded"),
+    [
+        ("IOracle", "contract IOracle", "address"),
+        ("IOracle[2][]", "contract IOracle[2][]", "address[2][]"),
+        ("Lib.Mode", "enum Lib.Mode", "uint8"),
+        ("Lib.Set storage", "struct Lib.Set", "uint256"),
+        ("mapping(address => bool) storage", None, "uint256"),
+        # Outside of libraries the ABI has elementary types already, and enums can be larger.
+        ("address", "contract IOracle", "address"),
+        ("uint16", "enum Mode", "uint16"),
+    ],
+)
+def test_library_types_are_encoded_like_elementary_ones(declared, internal, encoded):
+    param = {"type": declared, "internalType": internal}
+    assert skeleton_abi.encoding([param]) == skeleton_abi.encoding(params(encoded))
+
+
+@pytest.mark.parametrize("internal", [None, 1, "enum IOracle2", "contract Other", "struct IOracle"])
+def test_named_types_are_not_guessed(internal):
+    assert skeleton_abi.encoding([{"type": "IOracle", "internalType": internal}]) == "IOracle"
+
+
 def test_encoding_of_unusual_types_stays_small():
     huge = [struct("address", "bool", suffix="[1000000000]")]
     assert skeleton_abi.encoding(huge) == "<address,bool>*1000000000"
