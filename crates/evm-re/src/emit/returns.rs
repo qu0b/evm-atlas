@@ -15,6 +15,7 @@
 //! for enums. Where the code does not show the type at all, for example because the optimizer
 //! folded the cleanup of a constant, nothing is claimed.
 
+use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -771,7 +772,7 @@ struct Compiler {
 }
 
 impl Compiler {
-    /// `None` if this is not solc. Others return words as they are, which says nothing about types.
+    /// `None` if this is not solc. Others return words as they are; see [`vyper`] for what shows there.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
@@ -1133,6 +1134,15 @@ fn return_types_within(
         cfg: &cfg,
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
+        if vyper::is_vyper(&insns, analysis) {
+            let functions = &analysis.dispatch.functions;
+            for (function, found) in vyper::return_types(&insns, &cfg, functions) {
+                let names = found
+                    .into_iter()
+                    .map(|name| name.unwrap_or(UNKNOWN.to_string()));
+                types.insert(functions[function].selector.clone(), names.collect());
+            }
+        }
         return types;
     };
     for function in &analysis.dispatch.functions {

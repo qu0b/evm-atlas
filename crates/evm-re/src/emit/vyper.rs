@@ -1,0 +1,1111 @@
+//! Return types of code from Vyper, read from where values come from and what they are used for.
+//!
+//! Vyper returns words as they are, so the code that encodes a result says nothing about its type.
+//! But each value has one static type, and a narrow value is checked where it enters the contract:
+//! an argument of type `address` is followed by `if x >> 160 != 0: revert`, and an argument without
+//! such a check uses the whole word. Making a value wider takes no code, making it narrower always
+//! does. So a variable has the type of the values that are written to it, and a result the type of
+//! the variable that it is loaded from.
+//!
+//! Each function is run from its entry with an empty stack, following both sides of every branch
+//! that is not decided. A word is described by its [`Origin`]s. What is written to storage and what
+//! is checked is collected for the whole contract, and the types are worked out at the end. A type
+//! that the code does not show, such as that of a constant, is not claimed.
+
+use crate::ContractAnalysis;
+use crate::cfg::ControlFlowGraph;
+use crate::disasm::Instruction;
+use crate::selector::FunctionEntry;
+use crate::selector::word::Word;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Deref;
+use std::rc::Rc;
+
+/// Instructions evaluated per contract and per function. Entering a block costs extra for its state.
+const MAX_CONTRACT_WORK: usize = 300_000;
+const MAX_FUNCTION_WORK: usize = 15_000;
+/// Origins of one word that are told apart.
+const MAX_ORIGINS: usize = 6;
+/// Memory words tracked per path.
+const MAX_CELLS: usize = 256;
+/// Largest number of returned words that are declared one by one.
+const MAX_RETURNED_WORDS: usize = 32;
+/// Return addresses on the stack that keep the states of a block apart.
+const MAX_CONTEXT: usize = 6;
+/// Different states of a block in one context that are kept apart before 0.3.0, whose loops over the
+/// saved variables of an internal function have to be followed round by round.
+const MAX_VARIANTS: usize = 12;
+const MAX_STACK: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Kind {
+    Bool,
+    Address,
+    Uint(u16),
+    Int(u16),
+    /// The number of leading bytes that are used.
+    Bytes(u16),
+    /// All 256 bits: `uint256`, `int256`, or `bytes32`.
+    Full,
+}
+
+impl Kind {
+    fn uint(bits: usize) -> Option<Self> {
+        match bits {
+            1 => Some(Self::Bool),
+            160 => Some(Self::Address),
+            8..=248 if bits.is_multiple_of(8) => Some(Self::Uint(bits as u16)),
+            _ => None,
+        }
+    }
+
+    fn int(bits: usize) -> Option<Self> {
+        let is_type = (8..=248).contains(&bits) && bits.is_multiple_of(8);
+        is_type.then_some(Self::Int(bits as u16))
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Bool => "bool".to_string(),
+            Self::Address => "address".to_string(),
+            Self::Uint(bits) => format!("uint{bits}"),
+            Self::Int(bits) => format!("int{bits}"),
+            Self::Bytes(len) => format!("bytes{len}"),
+            Self::Full => "uint256".to_string(),
+        }
+    }
+
+    /// Whether the literal `word` can be a value of this type.
+    fn has(self, word: Word) -> bool {
+        let is_below = |bits: u16| {
+            Word::apply(0x1c, Word::new(bits.into()), word).is_none_or(|rest| rest == Word::ZERO)
+        };
+        match self {
+            Self::Bool => word <= Word::ONE,
+            Self::Address => is_below(160),
+            Self::Uint(bits) => is_below(bits),
+            Self::Int(_) | Self::Bytes(_) | Self::Full => true,
+        }
+    }
+}
+
+/// Number of a [`Place`].
+type PlaceId = u32;
+
+/// Where a variable is. Elements of one mapping or array share a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Place {
+    Slot(Word),
+    /// `keccak256(slot . key)` or `keccak256(slot)`.
+    Hashed(PlaceId),
+    Element(PlaceId),
+    /// A number of words behind another place.
+    Behind(PlaceId, u64),
+    /// An immutable, which deployment puts behind the code.
+    Code(usize),
+    /// A constant that is as wide as an address. It has the same type wherever it is used.
+    Constant(Word),
+}
+
+/// Where a word comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Origin {
+    Kind(Kind),
+    Literal(Word),
+    Variable(PlaceId),
+    /// The argument of the function with this number, at this offset in the calldata.
+    Argument(usize, usize),
+    /// A word that a call returned, by the PC of the call.
+    Output(usize, usize),
+    /// The result of the arithmetic at this PC.
+    Sum(usize),
+    Unknown,
+}
+
+/// Different origins in order. Nearly always there is one, which needs no allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origins {
+    One([Origin; 1]),
+    More(Rc<[Origin]>),
+}
+
+impl Default for Origins {
+    fn default() -> Self {
+        Self::One([Origin::Unknown])
+    }
+}
+
+impl Deref for Origins {
+    type Target = [Origin];
+
+    fn deref(&self) -> &[Origin] {
+        match self {
+            Self::One(origin) => origin,
+            Self::More(origins) => origins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Value {
+    origins: Origins,
+    word: Option<Word>,
+    /// What this addresses if it is a slot.
+    place: Option<PlaceId>,
+    /// If this is zero, or not zero if the flag is set, the origins are of that type.
+    test: Option<(Origin, Kind, bool)>,
+    /// This says whether the word from there is negative.
+    sign_of: Option<Origin>,
+    rounding: Rounding,
+}
+
+/// Whether this is a length in whole words, as only that of a text has to be computed. The length of
+/// an array is a multiple of the size of its elements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Rounding {
+    #[default]
+    None,
+    /// `x % 32`
+    Remainder,
+    /// `x - y % 32` or `x & ~31`, and a sum with it.
+    Rounded,
+}
+
+impl Value {
+    fn of(origin: Origin) -> Self {
+        Self {
+            origins: Origins::One([origin]),
+            ..Self::default()
+        }
+    }
+
+    fn unknown() -> Self {
+        Self::default()
+    }
+
+    fn literal(word: Word) -> Self {
+        Self {
+            word: Some(word),
+            ..Self::of(Origin::Literal(word))
+        }
+    }
+
+    fn small(&self) -> Option<usize> {
+        self.word?.as_usize().filter(|&n| n < 1 << 31)
+    }
+
+    /// The only origin, if there is just one.
+    fn origin(&self) -> Option<Origin> {
+        match self.origins[..] {
+            [origin] => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an address that the EVM provides.
+    fn is_address(&self) -> bool {
+        self.origin() == Some(Origin::Kind(Kind::Address))
+    }
+
+    /// This word without what is only true for one path. Returns whether that changed anything.
+    fn join(&mut self, other: &Self) -> bool {
+        if self == other {
+            return false;
+        }
+        let before = self.clone();
+        self.origins = united(&self.origins, &other.origins);
+        if self.word != other.word {
+            self.word = None;
+        }
+        if self.place != other.place {
+            self.place = None;
+        }
+        if self.test != other.test {
+            self.test = None;
+        }
+        if self.sign_of != other.sign_of {
+            self.sign_of = None;
+        }
+        if self.rounding != other.rounding {
+            self.rounding = Rounding::None;
+        }
+        *self != before
+    }
+}
+
+fn united(a: &Origins, b: &Origins) -> Origins {
+    if a == b {
+        return a.clone();
+    }
+    let all: BTreeSet<Origin> = a.iter().chain(b.iter()).copied().collect();
+    if all.len() > MAX_ORIGINS {
+        return Origins::default();
+    }
+    Origins::More(all.into_iter().collect())
+}
+
+/// What the code does with a variable, an argument, or a result.
+#[derive(Debug, Default)]
+struct Facts {
+    /// Where the values that are written to it come from.
+    sources: BTreeSet<Origin>,
+    checks: BTreeSet<Kind>,
+    /// Used as an account, or compared with one.
+    is_account: bool,
+    /// Used in signed arithmetic, or checked in a way that is not understood.
+    is_odd: bool,
+    /// Added, subtracted, or multiplied, which has to be followed by a check for narrow types.
+    is_sum: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Machine {
+    stack: Vec<Value>,
+    memory: BTreeMap<usize, Value>,
+}
+
+impl Machine {
+    fn pop(&mut self) -> Value {
+        self.stack.pop().unwrap_or_else(Value::unknown)
+    }
+
+    fn store(&mut self, at: usize, value: Value) {
+        self.clobber(at, 32);
+        if self.memory.len() < MAX_CELLS {
+            self.memory.insert(at, value);
+        }
+    }
+
+    fn clobber(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        let start = at.saturating_sub(31);
+        let cells: Vec<usize> = (self.memory.range(start..end.max(start)))
+            .map(|(&cell, _)| cell)
+            .collect();
+        for cell in cells {
+            self.memory.remove(&cell);
+        }
+    }
+
+    fn load(&self, at: Option<usize>) -> Value {
+        let known = at.and_then(|at| self.memory.get(&at));
+        known.cloned().unwrap_or_else(Value::unknown)
+    }
+
+    /// The word from `origin` must not be negative, which is all that a conversion from a number with a
+    /// sign to `uint256` does. Its copies can have either type from now on.
+    fn widen(&mut self, origin: Origin) {
+        for value in self.stack.iter_mut().chain(self.memory.values_mut()) {
+            if value.origin() == Some(origin) {
+                *value = Value::unknown();
+            }
+        }
+    }
+
+    /// Merge `other` into this state. Returns whether that changed anything.
+    fn join(&mut self, other: &Self) -> bool {
+        let len = self.stack.len().min(other.stack.len());
+        let mut is_changed = len < self.stack.len();
+        self.stack.drain(..self.stack.len() - len);
+        let others = &other.stack[other.stack.len() - len..];
+        for (value, other) in self.stack.iter_mut().zip(others) {
+            is_changed |= value.join(other);
+        }
+        let cells = self.memory.len();
+        self.memory.retain(|at, value| {
+            let other = other.memory.get(at);
+            if let Some(other) = other {
+                is_changed |= value.join(other);
+            }
+            other.is_some()
+        });
+        is_changed || self.memory.len() < cells
+    }
+}
+
+enum Step {
+    Next,
+    Jump(Option<usize>, Option<Box<Value>>),
+    /// What is returned, or `None` if that is not understood.
+    Return(Option<Returned>),
+    Halt,
+}
+
+/// What one function returns.
+enum Shape {
+    /// The origins of each word.
+    Words(Vec<Origins>),
+    Text,
+}
+
+enum Returned {
+    Words(Vec<Value>),
+    Text,
+}
+
+struct Program<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    /// Constants that Vyper before 0.2.5 keeps in memory to check values against.
+    constants: BTreeMap<usize, Word>,
+    /// Since 0.3.0, what a call returns is checked like an argument.
+    checks_outputs: bool,
+    places: HashMap<Place, PlaceId>,
+    facts: BTreeMap<Origin, Facts>,
+    /// The function that is run changes the state, or calls something that may do so.
+    has_effects: bool,
+}
+
+/// The bytes of the instructions that `insns` starts with. `PUSH1` stands for all kinds of `PUSH`.
+fn shape(insns: &[Instruction]) -> Vec<u8> {
+    let byte = |insn: &Instruction| match insn.opcode {
+        op if op.is_push() => 0x60,
+        op => op.byte,
+    };
+    insns.iter().take(24).map(byte).collect()
+}
+
+/// Whether Vyper built the code. Most releases leave no metadata in it, but how they dispatch calls
+/// gives them away.
+pub(super) fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
+    let metadata = analysis.metadata.as_ref();
+    if let Some(name) = metadata.and_then(|m| m.compiler.as_deref()) {
+        return name == "vyper";
+    }
+    let shape = shape(insns);
+    // if msg.value: revert
+    let payable_check = [0x34, 0x15, 0x60, 0x57, 0x60, 0x80, 0xfd, 0x5b];
+    let shape = shape.strip_prefix(&payable_check).unwrap_or(&shape);
+    // if calldatasize < 4: goto fallback, with a second jump instead of a negated condition
+    let tests_size = shape.starts_with(&[0x60, 0x36, 0x10, 0x15, 0x60, 0x57, 0x60, 0x56])
+        || shape.starts_with(&[0x60, 0x36, 0x11, 0x60, 0x57, 0x60, 0x56]);
+    // Since 0.3.10: the selector stays on the stack, and a table behind the code is copied to memory, or
+    // `if selector ^ x: goto next` without one.
+    let has_table = (shape.strip_prefix(&[0x60, 0x35, 0x60, 0x1c])).is_some_and(|rest| {
+        rest.starts_with(&[0x60, 0x81, 0x18, 0x60, 0x57])
+            || (rest.starts_with(&[0x60]) && rest.iter().take(16).any(|&op| op == 0x39))
+    });
+    has_table || tests_size
+}
+
+/// The types that each function returns, with `None` for a word of unknown type. Functions whose
+/// result is not understood are left out.
+pub(super) fn return_types(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    functions: &[FunctionEntry],
+) -> BTreeMap<usize, Vec<Option<String>>> {
+    let constants = (insns.windows(3).take(40))
+        .filter(|w| w[0].opcode.is_push() && w[1].opcode.is_push() && w[2].opcode.byte == 0x52)
+        .filter_map(|w| {
+            let word = |insn: &Instruction| insn.imm_as_word32().map(Word::from_be_bytes);
+            Some((word(&w[1])?.as_usize()?, word(&w[0])?))
+        });
+    // Older releases keep the selector at the end of the first word of memory.
+    let keeps_selector = (insns.windows(3).take(40))
+        .any(|w| w[0].opcode.byte == 0x35 && w[1].immediate == [0x1c] && w[2].opcode.byte == 0x52);
+    let mut program = Program {
+        insns,
+        cfg,
+        constants: constants.collect(),
+        checks_outputs: !keeps_selector,
+        places: HashMap::new(),
+        facts: BTreeMap::new(),
+        has_effects: false,
+    };
+    let mut budget = MAX_CONTRACT_WORK;
+    let mut returned = Vec::new();
+    for (number, function) in functions.iter().enumerate() {
+        program.has_effects = false;
+        let found = program.run(number, function.entry_pc, &mut budget);
+        returned.push((found, program.has_effects));
+    }
+    let known = program.solve();
+    let mut types = BTreeMap::new();
+    for (number, (returned, has_effects)) in returned.into_iter().enumerate() {
+        let names = match returned {
+            // Nothing else than success is left to tell if a function has effects and always returns 1.
+            Some(Shape::Words(words))
+                if has_effects && words == [Origins::One([Origin::Literal(Word::ONE)])] =>
+            {
+                vec![Some(Kind::Bool.name())]
+            }
+            Some(Shape::Words(words)) => {
+                let kinds = words.iter().map(|origins| program.result(origins, &known));
+                kinds.map(|kind| kind.map(Kind::name)).collect()
+            }
+            Some(Shape::Text) => vec![Some("string".to_string())],
+            None => continue,
+        };
+        types.insert(number, names);
+    }
+    types
+}
+
+/// What is known about the type of a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Finding {
+    /// Only literals, or nothing but itself.
+    Nothing,
+    Known(Kind),
+    Unclear,
+}
+
+impl Finding {
+    /// The type of a variable that both are written to.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, other) | (other, Self::Nothing) => other,
+            // Nothing is wider, and everything can be converted to it without a trace.
+            (Self::Known(Kind::Full), _) | (_, Self::Known(Kind::Full)) => Self::Known(Kind::Full),
+            (a, b) if a == b => a,
+            _ => Self::Unclear,
+        }
+    }
+}
+
+impl Program<'_> {
+    /// The type of everything that something is known about.
+    ///
+    /// All types start out as nothing and only get wider, so this ends, whatever the order is and
+    /// however the variables depend on each other.
+    fn solve(&self) -> BTreeMap<Origin, Finding> {
+        let mut found = BTreeMap::new();
+        let mut users: BTreeMap<Origin, Vec<Origin>> = BTreeMap::new();
+        let mut work = Vec::new();
+        for (&origin, facts) in &self.facts {
+            let shown = self.shown(origin, facts);
+            if shown.is_none() {
+                work.push(origin);
+                for &source in facts.sources.iter().filter(|&&source| source != origin) {
+                    users.entry(source).or_default().push(origin);
+                }
+            }
+            found.insert(origin, shown.unwrap_or(Finding::Nothing));
+        }
+        while let Some(origin) = work.pop() {
+            let sources = self.facts[&origin].sources.iter();
+            let kind = self.kind(sources.filter(|&&source| source != origin), &found);
+            if found.insert(origin, kind) != Some(kind) {
+                work.extend(users.get(&origin).into_iter().flatten());
+            }
+        }
+        found
+    }
+
+    /// What the code shows about `origin` itself. `None` if that is up to its sources.
+    fn shown(&self, origin: Origin, facts: &Facts) -> Option<Finding> {
+        if facts.is_account {
+            return Some(Finding::Known(Kind::Address));
+        }
+        let mut checks = facts.checks.iter();
+        match (checks.next(), checks.next()) {
+            (Some(&kind), None) => return Some(Finding::Known(kind)),
+            (Some(_), Some(_)) => return Some(Finding::Unclear),
+            _ if facts.is_odd => return Some(Finding::Unclear),
+            _ => {}
+        }
+        match origin {
+            Origin::Sum(_) if facts.is_sum => Some(Finding::Known(Kind::Full)),
+            Origin::Sum(_) | Origin::Variable(_) => {
+                let is_literal = |source: &Origin| matches!(source, Origin::Literal(_));
+                let mut sources = facts.sources.iter().filter(|&&source| source != origin);
+                sources.all(is_literal).then_some(Finding::Unclear)
+            }
+            _ => Some(self.unchecked(origin)),
+        }
+    }
+
+    /// The type of `origin` if there is no check of it.
+    fn unchecked(&self, origin: Origin) -> Finding {
+        match origin {
+            Origin::Kind(kind) => Finding::Known(kind),
+            Origin::Literal(_) => Finding::Nothing,
+            // Everything narrower is checked before it is used.
+            Origin::Argument(..) => Finding::Known(Kind::Full),
+            Origin::Output(..) if self.checks_outputs => Finding::Known(Kind::Full),
+            _ => Finding::Unclear,
+        }
+    }
+
+    /// The type of what `origins` are written to.
+    fn kind<'o>(
+        &self,
+        origins: impl Iterator<Item = &'o Origin> + Clone,
+        known: &BTreeMap<Origin, Finding>,
+    ) -> Finding {
+        let found = (origins.clone())
+            .map(|origin| (known.get(origin).copied()).unwrap_or_else(|| self.unchecked(*origin)))
+            .fold(Finding::Nothing, Finding::and);
+        let mut origins = origins;
+        match found {
+            Finding::Known(kind)
+                if origins
+                    .any(|origin| matches!(origin, Origin::Literal(word) if !kind.has(*word))) =>
+            {
+                Finding::Unclear
+            }
+            found => found,
+        }
+    }
+
+    /// The type of a result, if it is not one that may have been converted without a trace.
+    fn result(&self, origins: &[Origin], known: &BTreeMap<Origin, Finding>) -> Option<Kind> {
+        let Finding::Known(kind) = self.kind(origins.iter(), known) else {
+            return None;
+        };
+        // Hardly anything returns its argument as it is.
+        let is_argument = |origin: &Origin| matches!(origin, Origin::Argument(..));
+        let is_converted = kind != Kind::Full && origins.iter().any(is_argument);
+        (!is_converted).then_some(kind)
+    }
+
+    fn place(&mut self, place: Place) -> PlaceId {
+        let next = self.places.len() as PlaceId;
+        *self.places.entry(place).or_insert(next)
+    }
+
+    /// What `slot` addresses.
+    fn addressed(&mut self, slot: &Value) -> Option<PlaceId> {
+        match slot.word {
+            Some(word) => Some(self.place(Place::Slot(word))),
+            None => slot.place,
+        }
+    }
+
+    fn facts(&mut self, origin: Origin) -> &mut Facts {
+        self.facts.entry(origin).or_default()
+    }
+
+    /// Change what is known about everything that `value` may come from.
+    fn note(&mut self, value: &Value, change: impl Fn(&mut Facts)) {
+        for &origin in value.origins.iter() {
+            if !matches!(
+                origin,
+                Origin::Kind(_) | Origin::Unknown | Origin::Literal(_)
+            ) {
+                change(self.facts(origin));
+            }
+            if let Origin::Literal(word) = origin
+                && let Some(place) = self.constant(word)
+            {
+                change(self.facts(place));
+            }
+        }
+    }
+
+    /// `word` as a constant with a type of its own, if it is as long as an address.
+    fn constant(&mut self, word: Word) -> Option<Origin> {
+        let bytes = word.to_be_bytes();
+        let is_wide = bytes[..12].iter().all(|&b| b == 0) && bytes[12..16].iter().any(|&b| b != 0);
+        is_wide.then(|| Origin::Variable(self.place(Place::Constant(word))))
+    }
+
+    /// Run the function that starts at `entry`, and find out where the words come from that it returns.
+    ///
+    /// All paths return the same types, so one that is understood is enough, also if the budget does not
+    /// cover the others. `None` if there is none, or if they do not agree on the number of words.
+    fn run(&mut self, function: usize, entry: usize, budget: &mut usize) -> Option<Shape> {
+        // PC, return addresses, and variant.
+        type Context = (usize, Vec<(usize, usize)>, usize);
+        let variants = if self.checks_outputs { 0 } else { MAX_VARIANTS };
+        let mut left = MAX_FUNCTION_WORK.min(*budget);
+        let limit = left;
+        let start = Machine {
+            memory: (self.constants.iter())
+                .map(|(&at, &word)| (at, Value::literal(word)))
+                .collect(),
+            ..Machine::default()
+        };
+        let mut returned: Vec<Vec<Value>> = Vec::new();
+        let mut has_text = false;
+        let mut states: HashMap<Context, Machine> = HashMap::new();
+        let mut work: Vec<Context> = vec![(entry, Vec::new(), 0)];
+        states.insert((entry, Vec::new(), 0), start);
+        let mut waiting: HashSet<Context> = HashSet::new();
+        let (cfg, insns) = (self.cfg, self.insns);
+        while let Some(context) = work.pop() {
+            waiting.remove(&context);
+            let Some(block) = cfg.blocks.get(&context.0) else {
+                continue;
+            };
+            let mut machine = states[&context].clone();
+            let cost = block.insn_end - block.insn_start
+                + (machine.stack.len() + machine.memory.len()) / 2;
+            let Some(rest) = left.checked_sub(cost) else {
+                break;
+            };
+            left = rest;
+            let mut next = vec![block.end_pc];
+            for insn in &insns[block.insn_start..block.insn_end] {
+                match self.step(function, &mut machine, insn) {
+                    Step::Next => {}
+                    Step::Halt => {
+                        next.clear();
+                        break;
+                    }
+                    Step::Return(found) => {
+                        next.clear();
+                        match found {
+                            Some(Returned::Words(words)) => returned.push(words),
+                            Some(Returned::Text) => has_text = true,
+                            None => {}
+                        }
+                        break;
+                    }
+                    Step::Jump(target, condition) => {
+                        let holds = match &condition {
+                            Some(condition) => condition.word.map(|word| word != Word::ZERO),
+                            None => Some(true),
+                        };
+                        if holds == Some(true) {
+                            next.clear();
+                        }
+                        if holds != Some(false) {
+                            next.extend(target.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+                        }
+                        let sign_of = condition.as_ref().and_then(|c| c.sign_of);
+                        if let Some(origin) = sign_of
+                            && next.iter().any(|&pc| fails(cfg, insns, pc))
+                        {
+                            machine.widen(origin);
+                        }
+                        if let Some((origin, kind, is_negated)) = condition.and_then(|c| c.test) {
+                            // One side has to fail, or this is an `if` of the source.
+                            let failure = if is_negated {
+                                next.first()
+                            } else {
+                                next.last()
+                            };
+                            if failure.is_some_and(|&pc| fails(cfg, insns, pc)) {
+                                self.facts(origin).checks.insert(kind);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let addresses: Vec<_> = (machine.stack.iter().rev().enumerate())
+                .filter_map(|(depth, value)| Some((depth, value.small()?)))
+                .filter(|(_, address)| cfg.valid_jumpdests.contains(address))
+                .take(MAX_CONTEXT)
+                .collect();
+            // Before 0.3.0, internal functions keep their return address in memory.
+            let mut addresses = addresses;
+            if !self.checks_outputs {
+                let saved = (machine.memory.iter())
+                    .filter_map(|(&at, value)| Some((MAX_STACK + at, value.small()?)))
+                    .filter(|(_, address)| cfg.valid_jumpdests.contains(address));
+                addresses.extend(saved.take(MAX_CONTEXT));
+            }
+            next.retain(|&pc| !fails(cfg, insns, pc));
+            for pc in next {
+                let mut context = (pc, addresses.clone(), 0);
+                let is_other = |state: &Machine| *state != machine;
+                while context.2 < variants && states.get(&context).is_some_and(is_other) {
+                    context.2 += 1;
+                }
+                match states.get_mut(&context) {
+                    None => {
+                        states.insert(context.clone(), machine.clone());
+                        waiting.insert(context.clone());
+                        work.push(context);
+                    }
+                    Some(state) => {
+                        if state.join(&machine) && waiting.insert(context.clone()) {
+                            work.push(context);
+                        }
+                    }
+                }
+            }
+        }
+        *budget -= limit - left;
+        if has_text {
+            return returned.is_empty().then_some(Shape::Text);
+        }
+        let count = returned.first()?.len();
+        let has_same_size = returned.iter().all(|words| words.len() == count);
+        let origins = |i: usize| {
+            let paths = returned.iter().map(|words| words[i].origins.clone());
+            paths.reduce(|a, b| united(&a, &b)).unwrap_or_default()
+        };
+        has_same_size.then(|| Shape::Words((0..count).map(origins).collect()))
+    }
+
+    fn step(&mut self, function: usize, machine: &mut Machine, insn: &Instruction) -> Step {
+        let op = insn.opcode;
+        if op.is_push() {
+            let word = insn.imm_as_word32().map(Word::from_be_bytes);
+            let value = word.map_or_else(Value::unknown, Value::literal);
+            machine.stack.push(value);
+            return Step::Next;
+        }
+        if let Some(depth) = op.dup_depth() {
+            let at = machine.stack.len().checked_sub(depth.into());
+            let value = at.map_or_else(Value::unknown, |at| machine.stack[at].clone());
+            machine.stack.push(value);
+            return Step::Next;
+        }
+        if let Some(depth) = op.swap_depth() {
+            let depth = usize::from(depth);
+            if machine.stack.len() <= depth {
+                let missing = depth + 1 - machine.stack.len();
+                machine.stack.splice(0..0, vec![Value::unknown(); missing]);
+            }
+            let top = machine.stack.len() - 1;
+            machine.stack.swap(top, top - depth);
+            return Step::Next;
+        }
+        if op.is_unknown() || machine.stack.len() > MAX_STACK {
+            return Step::Halt;
+        }
+        self.has_effects |=
+            matches!(op.byte, 0x55 | 0x5d | 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5);
+        let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
+        let kind = |kind| Value::of(Origin::Kind(kind));
+        let result = match (op.byte, inputs.as_slice()) {
+            (0x00, _) => return Step::Return(Some(Returned::Words(Vec::new()))),
+            (0xf3, [from, len]) => return Step::Return(returned(machine, from, len)),
+            (0xfd..=0xff, _) => return Step::Halt,
+            (0x56, [target]) => return Step::Jump(target.small(), None),
+            (0x57, [target, condition]) => {
+                return Step::Jump(target.small(), Some(Box::new(condition.clone())));
+            }
+            (0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d, [a, b]) => {
+                self.binary(op.byte, a, b, insn.pc)
+            }
+            (0x15, [value]) => match value.word {
+                Some(word) => Value::literal(Word::from_bool(word == Word::ZERO)),
+                None => Value {
+                    test: value.test.map(|(origin, kind, flag)| (origin, kind, !flag)),
+                    sign_of: value.sign_of,
+                    ..kind(Kind::Bool)
+                },
+            },
+            // `~x` is only used to check a number with a sign.
+            (0x19, [value]) => match value.word.and_then(|word| Word::apply_unary(0x19, word)) {
+                Some(word) => Value::literal(word),
+                None => Value {
+                    word: None,
+                    place: None,
+                    test: None,
+                    ..value.clone()
+                },
+            },
+            (0x20, [from, len]) => {
+                let slot = machine.load(from.small());
+                let is_place = matches!(len.small(), Some(0x20 | 0x40));
+                let outer = self.addressed(&slot).filter(|_| is_place);
+                let place = outer.map(|outer| self.place(Place::Hashed(outer)));
+                Value {
+                    place,
+                    ..kind(Kind::Full)
+                }
+            }
+            (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => kind(Kind::Address),
+            (0x31 | 0x3b | 0x3f, [account]) => {
+                self.note(account, |facts| facts.is_account = true);
+                kind(Kind::Full)
+            }
+            (0x34 | 0x3a | 0x42..=0x46 | 0x48, _) => kind(Kind::Full),
+            (0x35, [at]) => match at.small() {
+                Some(at) if at >= 4 => Value::of(Origin::Argument(function, at)),
+                _ => Value::unknown(),
+            },
+            // Before 0.3.0, the return address of an internal function is a number of bytes from here.
+            (0x58, _) => Value::literal(Word::new(insn.pc as u128)),
+            (0x51, [from]) => machine.load(from.small()),
+            (0x52, [to, value]) => {
+                if let Some(to) = to.small() {
+                    machine.store(to, value.clone());
+                }
+                return Step::Next;
+            }
+            (0x53, [to, _]) => {
+                if let Some(to) = to.small() {
+                    machine.clobber(to, 1);
+                }
+                return Step::Next;
+            }
+            (0x37, [to, from, len]) => {
+                if let (Some(to), Some(from), Some(len)) = (to.small(), from.small(), len.small()) {
+                    machine.clobber(to, len);
+                    if from >= 4 {
+                        for i in 0..(len / 32).min(MAX_RETURNED_WORDS) {
+                            let argument = Value::of(Origin::Argument(function, from + 32 * i));
+                            machine.store(to + 32 * i, argument);
+                        }
+                    }
+                }
+                return Step::Next;
+            }
+            (0x39, [to, from, len]) => {
+                if let (Some(to), Some(len)) = (to.small(), len.small()) {
+                    machine.clobber(to, len);
+                    // Immutables are behind the code, and tables for the dispatcher are shorter.
+                    if let (Some(from), 32) = (from.small(), len) {
+                        let place = self.place(Place::Code(from));
+                        machine.store(to, Value::of(Origin::Variable(place)));
+                    }
+                }
+                return Step::Next;
+            }
+            (0x3e | 0x5e, [to, _, len]) | (0x3c, [_, to, _, len]) => {
+                if let (Some(to), Some(len)) = (to.small(), len.small()) {
+                    machine.clobber(to, len);
+                }
+                return Step::Next;
+            }
+            (0x54, [slot]) => match self.addressed(slot) {
+                Some(place) => Value::of(Origin::Variable(place)),
+                None => Value::unknown(),
+            },
+            (0x55, [slot, value]) => {
+                if let Some(place) = self.addressed(slot) {
+                    let facts = self.facts(Origin::Variable(place));
+                    facts.sources.extend(value.origins.iter().copied());
+                }
+                return Step::Next;
+            }
+            (0xf1 | 0xf2 | 0xf4 | 0xfa, [_, account, .., to, len]) => {
+                self.note(account, |facts| facts.is_account = true);
+                if let (Some(to), Some(len)) = (to.small(), len.small()) {
+                    machine.clobber(to, len);
+                    for i in 0..(len / 32).min(MAX_RETURNED_WORDS) {
+                        let output = Origin::Output(insn.pc, i);
+                        // The elements of an array are not checked.
+                        self.facts(output).is_odd |= len > 32;
+                        machine.store(to + 32 * i, Value::of(output));
+                    }
+                }
+                kind(Kind::Bool)
+            }
+            _ => Value::unknown(),
+        };
+        machine
+            .stack
+            .extend(std::iter::repeat_n(result, op.outputs.into()));
+        Step::Next
+    }
+
+    /// `op(a, b)` with `a` on top of the stack.
+    fn binary(&mut self, op: u8, a: &Value, b: &Value, pc: usize) -> Value {
+        if let (Some(x), Some(y)) = (a.word, b.word)
+            && let Some(word) = Word::apply(op, x, y)
+        {
+            return Value::literal(word);
+        }
+        let is_zero = |value: &Value| value.word == Some(Word::ZERO);
+        // What is checked is the only origin of a word, and not a variable.
+        let checked = |value: &Value| {
+            let origin = value.origin()?;
+            let is_input = matches!(
+                origin,
+                Origin::Argument(..) | Origin::Output(..) | Origin::Sum(_)
+            );
+            is_input.then_some(origin)
+        };
+        let truth = Value::of(Origin::Kind(Kind::Bool));
+        match op {
+            0x10 | 0x11 => {
+                // Before 0.2.5: `x < 2**160` and `x < 2`, with the former from memory.
+                let (low, high) = if op == 0x10 { (a, b) } else { (b, a) };
+                let limit = high.word.and_then(power_of_two).and_then(Kind::uint);
+                let below = checked(low)
+                    .zip(limit)
+                    .map(|(from, kind)| (from, kind, true));
+                // The same for `x > 2**127 - 1`, which converts to a number with a sign.
+                let limit = low.word.and_then(sign_limit).and_then(Kind::int);
+                let above = (checked(high).zip(limit)).map(|(from, kind)| (from, kind, false));
+                let is_old = self.constants.contains_key(&0x20);
+                Value {
+                    test: below.or(above).filter(|_| is_old),
+                    ..truth
+                }
+            }
+            0x12 | 0x13 => {
+                let sign_of = match (is_zero(a), is_zero(b)) {
+                    (true, _) => b.origin(),
+                    (_, true) => a.origin(),
+                    _ => None,
+                };
+                for (value, other) in [(a, b), (b, a)] {
+                    if is_zero(other) {
+                        continue;
+                    }
+                    let bits = other.word.and_then(sign_limit);
+                    match (checked(value), bits.and_then(Kind::int)) {
+                        (Some(origin), Some(kind)) => {
+                            self.facts(origin).checks.insert(kind);
+                        }
+                        _ => self.note(value, |facts| facts.is_odd = true),
+                    }
+                }
+                Value { sign_of, ..truth }
+            }
+            0x14 | 0x18 if a.is_address() || b.is_address() => {
+                for value in [a, b] {
+                    self.note(value, |facts| facts.is_account = true);
+                }
+                truth
+            }
+            0x14 => Value {
+                test: match (is_zero(a), is_zero(b)) {
+                    (true, _) => b.test.map(|(origin, kind, flag)| (origin, kind, !flag)),
+                    (_, true) => a.test.map(|(origin, kind, flag)| (origin, kind, !flag)),
+                    _ => None,
+                },
+                ..truth
+            },
+            0x01 if is_zero(a) => b.clone(),
+            0x01 | 0x03 if is_zero(b) => a.clone(),
+            0x01..=0x07 | 0x0a => {
+                let origin = Origin::Sum(pc);
+                let is_signed = matches!(op, 0x05 | 0x07);
+                let sources = united(&a.origins, &b.origins);
+                let place = (op == 0x01).then(|| self.moved(a, b)).flatten();
+                let is = |value: &Value, rounding| value.rounding == rounding;
+                let rounding = match op {
+                    0x06 if b.word == Some(Word::new(32)) => Rounding::Remainder,
+                    0x03 if is(b, Rounding::Remainder) => Rounding::Rounded,
+                    0x01 if is(a, Rounding::Rounded) || is(b, Rounding::Rounded) => {
+                        Rounding::Rounded
+                    }
+                    _ => Rounding::None,
+                };
+                let facts = self.facts(origin);
+                facts.sources.extend(sources.iter());
+                facts.is_odd |= is_signed;
+                facts.is_sum |= matches!(op, 0x01..=0x03);
+                Value {
+                    place,
+                    rounding,
+                    ..Value::of(origin)
+                }
+            }
+            0x0b => {
+                let kind = (a.small()).and_then(|last| Kind::int(8 * (last + 1)));
+                match (checked(b), kind) {
+                    (Some(origin), Some(kind)) => {
+                        self.facts(origin).checks.insert(kind);
+                    }
+                    _ => self.note(b, |facts| facts.is_odd = true),
+                }
+                kind.map_or_else(Value::unknown, |kind| Value::of(Origin::Kind(kind)))
+            }
+            0x1c | 0x1b => {
+                let bits = a.small();
+                let kind = bits.and_then(|bits| match op {
+                    // `x >> 127` checks the size of a number with a sign, without the sign.
+                    0x1c if bits % 8 == 7 => Kind::int(bits + 1),
+                    0x1c => Kind::uint(bits),
+                    _ => (bits % 8 == 0 && (8..256).contains(&bits))
+                        .then_some(Kind::Bytes(bits as u16 / 8)),
+                });
+                Value {
+                    test: (checked(b).zip(kind)).map(|(origin, kind)| (origin, kind, false)),
+                    ..Value::unknown()
+                }
+            }
+            0x1d => {
+                // `x >> 127 == x >> 128`, both with the sign.
+                let kind = a.small().filter(|bits| bits % 8 == 7);
+                match (checked(b), kind.and_then(|bits| Kind::int(bits + 1))) {
+                    (Some(origin), Some(kind)) => {
+                        self.facts(origin).checks.insert(kind);
+                    }
+                    (Some(_), None) if a.small().is_some_and(|bits| bits % 8 == 0) => {}
+                    _ => self.note(b, |facts| facts.is_odd = true),
+                }
+                Value::unknown()
+            }
+            0x16 if [a, b]
+                .iter()
+                .any(|v| v.word == Word::apply_unary(0x19, Word::new(31))) =>
+            {
+                Value {
+                    rounding: Rounding::Rounded,
+                    ..Value::unknown()
+                }
+            }
+            0x16..=0x18 if a.origins == truth.origins && b.origins == truth.origins => truth,
+            _ => Value::unknown(),
+        }
+    }
+
+    /// What `a + b` addresses.
+    fn moved(&mut self, a: &Value, b: &Value) -> Option<PlaceId> {
+        for (start, by) in [(a, b), (b, a)] {
+            if let Some(place) = start.place {
+                let by = by.word.and_then(|word| word.as_u128());
+                return Some(match by.and_then(|by| u64::try_from(by).ok()) {
+                    Some(by) => self.place(Place::Behind(place, by)),
+                    None => self.place(Place::Element(place)),
+                });
+            }
+        }
+        let start = a.word.or(b.word)?;
+        let start = self.place(Place::Slot(start));
+        Some(self.place(Place::Element(start)))
+    }
+}
+
+/// What `RETURN(from, len)` hands to the caller. Results of unknown size start with an offset. Only
+/// texts are told apart from the others.
+fn returned(machine: &Machine, from: &Value, len: &Value) -> Option<Returned> {
+    if len.rounding == Rounding::Rounded {
+        let start = from.small()?;
+        let cell = |i: usize| machine.load(Some(start + 32 * i)).small();
+        // In a struct, the text is behind the other members, and one of them is its offset.
+        let is_struct = (0..MAX_RETURNED_WORDS)
+            .any(|i| cell(i + 1).is_some_and(|n| n >= 0x20 && n % 32 == 0 && n / 32 > i));
+        return (cell(0) == Some(0x20) && !is_struct).then_some(Returned::Text);
+    }
+    let (len, count) = (len.small()?, len.small()? / 32);
+    if len == 0 {
+        return Some(Returned::Words(Vec::new()));
+    }
+    let from = from.small()?;
+    if len % 32 != 0 || count > MAX_RETURNED_WORDS {
+        return None;
+    }
+    let words: Vec<Value> = (0..count)
+        .map(|i| machine.load(Some(from + 32 * i)))
+        .collect();
+    // A text of known size takes whole words. An array of that many elements only does if there is one.
+    if let [offset, size, ..] = words.as_slice()
+        && offset.small() == Some(0x20)
+        && (size.small()).is_some_and(|size| size > 1 && 0x40 + size.next_multiple_of(32) == len)
+    {
+        return Some(Returned::Text);
+    }
+    let is_offset =
+        |value: &Value| (value.small()).is_some_and(|n| n >= 0x20 && n % 32 == 0 && n < len);
+    (!words.iter().any(is_offset)).then_some(Returned::Words(words))
+}
+
+/// Whether the code at `pc` does nothing but revert.
+fn fails(cfg: &ControlFlowGraph, insns: &[Instruction], pc: usize) -> bool {
+    let Some(block) = cfg.blocks.get(&pc) else {
+        return false;
+    };
+    let insns = &insns[block.insn_start..block.insn_end];
+    insns.len() <= 8
+        && matches!(insns.last(), Some(last) if matches!(last.opcode.byte, 0xfd | 0xfe))
+}
+
+/// `2**n` as `n`.
+fn power_of_two(word: Word) -> Option<usize> {
+    let bytes = word.to_be_bytes();
+    let at = bytes.iter().position(|&b| b != 0)?;
+    let is_power = bytes[at].is_power_of_two() && bytes[at + 1..].iter().all(|&b| b == 0);
+    is_power.then(|| 8 * (31 - at) + bytes[at].trailing_zeros() as usize)
+}
+
+/// The size of the numbers with a sign of which `word` is the lowest or highest one.
+fn sign_limit(word: Word) -> Option<usize> {
+    let next = Word::apply(0x01, word, Word::ONE)?;
+    let negative = Word::apply(0x03, Word::ZERO, word)?;
+    let is_limit = |word| power_of_two(word).filter(|bits| bits % 8 == 7);
+    is_limit(next).or(is_limit(negative)).map(|bits| bits + 1)
+}

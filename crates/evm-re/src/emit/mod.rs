@@ -10,6 +10,7 @@
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
 //! - [`bodies`] and [`follow`]: bodies of functions that only return something
 //! - [`returns`]: return types, read from how the code encodes its results
+//! - [`vyper`]: the same for Vyper, which does not clean results
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
 //!
 //! The output is meant to compile. Solidity puts functions, events, errors, structs, and state
@@ -28,6 +29,7 @@ mod storage;
 mod storage_types;
 mod structs;
 mod types;
+mod vyper;
 
 use crate::ContractAnalysis;
 use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};

@@ -136,21 +136,26 @@ fn types_are_the_declared_ones_or_not_claimed() {
     }
 }
 
-/// Vyper returns words as they are, so an `address` looks like a number.
+/// Vyper returns words as they are, and nothing writes the variables of this contract, so an `address`
+/// looks like a number. `vyper_returns.rs` has contracts that show more.
 #[test]
-fn nothing_is_claimed_for_other_compilers() {
+fn variables_of_vyper_that_nothing_writes_have_no_known_type() {
     let rows = rows();
     let mut vyper = rows.iter().filter(|row| row.contract == "Words").peekable();
     assert!(vyper.peek().is_some());
     for row in vyper {
-        assert!(
-            !analyze_bytecode(&row.runtime)
-                .0
-                .dispatch
-                .functions
-                .is_empty()
-        );
-        assert!(found(&row.runtime).is_empty(), "{}", row.compiler);
+        let types = found(&row.runtime);
+        for function in &row.functions {
+            let expected = match function.name.as_str() {
+                "owner" | "active" | "amount" => "?",
+                "is_owner" => "bool",
+                "title" => "string",
+                name => panic!("no expectation for {name}"),
+            };
+            let actual = types.get(&function.selector).map(String::as_str);
+            assert_eq!(actual, Some(expected), "{} {}", row.compiler, function.name);
+        }
+        assert_eq!(types.len(), row.functions.len());
     }
 }
 
