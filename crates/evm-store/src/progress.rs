@@ -658,6 +658,19 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
         non_sourcify_done,
         t.unverified_unique_codehashes,
     );
+    // The lines above count candidates as covered. A source whose functions do nothing gets T3 if it
+    // has the right selectors, so say how much of the coverage is no more than that.
+    let candidates = report.tiers.candidate_compiled.unique_codehashes;
+    if candidates > 0 {
+        let candidates_pct = pct(candidates, t.unique_codehashes);
+        let _ = writeln!(
+            out,
+            "  Of these, T3 only : {} {candidates_pct:6.2}% ({candidates}/{}) same interface, \
+             behavior not compared",
+            ascii_bar(candidates_pct, 24),
+            t.unique_codehashes,
+        );
+    }
 
     if let (Some(min_b), Some(max_b)) = (
         report.indexed_blocks.min_block,
@@ -1193,6 +1206,48 @@ mod tests {
             indexed.reverse();
             assert_eq!(roll_up(&indexed, &refs), expected);
             indexed.reverse();
+        }
+    }
+
+    /// Selectors alone make a T3, so a summary has to tell such coverage from proven code. Reports
+    /// that were published before have the same `tiers`, and need no new field.
+    #[test]
+    fn the_summary_says_how_much_coverage_is_only_t3() {
+        let report = |tiers: &[VerificationTier]| {
+            let mut rollup = Rollup::<Address>::new();
+            for (byte, &tier) in (1u8..).zip(tiers) {
+                let id = rollup.see_codehash([byte; 32]);
+                rollup.see_address([byte; 20], true, None, id, "rpc");
+                rollup.see_submission([byte; 32], tier, None, None);
+            }
+            render_progress_summary(&rollup.finish(1))
+        };
+        use VerificationTier::*;
+        let line = |shown: &str| {
+            let mut lines = shown.lines().filter(|l| l.contains("T3 only"));
+            let line = lines.next().map(str::to_string);
+            assert_eq!(lines.next(), None);
+            line
+        };
+
+        let mixed = report(&[
+            BytecodeExact,
+            CandidateCompiled,
+            CandidateCompiled,
+            Unresolved,
+        ]);
+        assert!(mixed.contains("75.00% (3/4)"), "{mixed}");
+        let shown = line(&mixed).expect("candidates are not mentioned");
+        assert!(shown.contains("50.00% (2/4)"), "{shown}");
+        assert!(shown.contains("behavior not compared"), "{shown}");
+
+        // Nothing to warn about, whatever the other tiers are.
+        for proven in [
+            &[BytecodeExact, BytecodeExecMatch, RevmEquivalent, Unresolved][..],
+            &[Unresolved],
+            &[],
+        ] {
+            assert_eq!(line(&report(proven)), None);
         }
     }
 

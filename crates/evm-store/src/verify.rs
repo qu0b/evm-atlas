@@ -9,7 +9,8 @@
 //!   bytes.
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
-//!   recovered `evm-re` ABI selectors/proxy structure.
+//!   recovered `evm-re` ABI selectors/proxy structure. What the functions do is not compared: a
+//!   source that lists the selectors and does nothing gets this tier.
 //!
 //! Only a recompilation proves that the submitted *sources* belong to the bytecode. Without a
 //! compiler, `compiled_runtime_hex` is the submitter's claim (copying the on-chain code gives an
