@@ -1,17 +1,24 @@
+use super::word::Word;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 pub(super) const MAX_CALL_STRING: usize = 8;
+const MAX_KEY_LITERALS: usize = 2;
 pub(super) const MAX_MEM_RETS: usize = 4;
-/// Bound the per-state constant-memory map so malformed bytecode cannot grow it to all 16 KiB offsets.
-pub(super) const MAX_CONST_MEM_ENTRIES: usize = 512;
+/// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
+/// this, and every selector may explore thousands of states on hostile bytecode.
+const MAX_CONST_MEM_ENTRIES: usize = 128;
+const MAX_CONST_MEM_OFFSET: u64 = 0x4000;
 
 /// Abstract value tracked on the operand stack and constant-offset static memory.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AbsVal {
     /// Exact 256-bit constant (big-endian 32 bytes). Also carries whether it is a valid JUMPDEST.
     Const([u8; 32]),
+    /// Constant derived from a solc `immutable`: exact in this deployment, but a constructor
+    /// parameter at source level. Usable as a jump target, topic, or offset; never prunes a branch.
+    DeployConst([u8; 32]),
     /// Symbolic `CALLVALUE` value (for tracking `CALLVALUE == 0` guards across ops).
     CallValue,
     /// Logical negation `ISZERO(CALLVALUE)` (true iff `msg.value == 0`).
@@ -28,9 +35,7 @@ impl AbsVal {
     }
 
     pub(super) fn as_u64(&self) -> Option<u64> {
-        let AbsVal::Const(b) = self else {
-            return None;
-        };
+        let b = self.as_word32()?;
         if b[..24].iter().any(|&x| x != 0) {
             return None;
         }
@@ -43,15 +48,34 @@ impl AbsVal {
         self.as_u64().and_then(|v| usize::try_from(v).ok())
     }
 
+    /// Least upper bound: the most precise value covering both operands.
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self.as_word32(), other.as_word32()) {
+            (Some(a), Some(b)) if a == b => AbsVal::DeployConst(a),
+            _ => AbsVal::Top,
+        }
+    }
+
+    /// Truth value of a `JUMPI` condition when it holds for every deployment of this source.
+    pub(super) fn as_branch_cond(&self) -> Option<bool> {
+        match self {
+            AbsVal::Const(b) => Some(b.iter().any(|&x| x != 0)),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_word32(&self) -> Option<[u8; 32]> {
         match self {
-            AbsVal::Const(b) => Some(*b),
+            AbsVal::Const(b) | AbsVal::DeployConst(b) => Some(*b),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct CfaContextKey {
     pub(super) block_pc: usize,
     /// Whether every path represented by this state already enforced `CALLVALUE == 0`.
@@ -62,17 +86,55 @@ pub(super) struct CfaContextKey {
     pub(super) call_string: Vec<usize>,
     /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
     pub(super) mem_rets: Vec<(u64, usize)>,
+    /// Distinguished literals on the operand stack (top-most first).
+    literals: Vec<Word>,
+}
+
+/// Memory offsets in ascending order, copy-on-write so cloning a state on a CFG edge is O(1).
+/// A flat vector keeps the unavoidable copies and joins of hostile, diverging maps a linear scan.
+#[derive(Debug, Clone)]
+pub(super) struct SlotMap<T>(Rc<Vec<(u64, T)>>);
+
+impl<T: Copy> SlotMap<T> {
+    fn new() -> Self {
+        Self(Rc::new(Vec::new()))
+    }
+
+    pub(super) fn get(&self, slot: u64) -> Option<T> {
+        let idx = self.0.binary_search_by_key(&slot, |e| e.0).ok()?;
+        Some(self.0[idx].1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, T)> {
+        self.0.iter().copied()
+    }
+
+    fn insert(&mut self, slot: u64, value: T) {
+        let entries = Rc::make_mut(&mut self.0);
+        match entries.binary_search_by_key(&slot, |e| e.0) {
+            Ok(idx) => entries[idx].1 = value,
+            Err(idx) => entries.insert(idx, (slot, value)),
+        }
+    }
+
+    fn remove_range(&mut self, start: u64, end: u64) {
+        let from = self.0.partition_point(|e| e.0 < start);
+        let to = self.0.partition_point(|e| e.0 < end);
+        if from < to {
+            Rc::make_mut(&mut self.0).drain(from..to);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct AbsState {
     pub(super) stack: Vec<AbsVal>,
-    /// Shared constant-memory map; copy-on-write via `Rc::make_mut` so cloning a state
-    /// on a CFG edge is O(1) instead of copying every tracked memory slot.
-    pub(super) const_mem: Rc<HashMap<u64, AbsVal>>,
-    /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on
-    /// `MSTORE` so context-key construction never has to rescan all `const_mem` entries.
-    pub(super) mem_returns: Rc<BTreeMap<u64, usize>>,
+    /// Known 32-byte memory words by offset; an absent offset is unknown (`Top` is never stored).
+    pub(super) const_mem: SlotMap<AbsVal>,
+    /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on every
+    /// write so context-key construction never has to rescan all `const_mem` entries.
+    mem_returns: SlotMap<usize>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
 }
@@ -81,15 +143,167 @@ impl AbsState {
     pub(super) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(32),
-            const_mem: Rc::new(HashMap::new()),
-            mem_returns: Rc::new(BTreeMap::new()),
+            const_mem: SlotMap::new(),
+            mem_returns: SlotMap::new(),
             callvalue_guarded: false,
         }
+    }
+
+    /// Widen `self` to cover `other` as well; returns whether anything was lost. Stacks align at the
+    /// top, and a dropped bottom item reads back as `Top` through stack underflow.
+    fn join_from(&mut self, other: &Self) -> bool {
+        let extra = self.stack.len().saturating_sub(other.stack.len());
+        self.stack.drain(..extra);
+        let mut changed = extra > 0;
+        for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
+            let joined = mine.join(*theirs);
+            changed |= joined != *mine;
+            *mine = joined;
+        }
+        if Rc::ptr_eq(&self.const_mem.0, &other.const_mem.0) {
+            return changed;
+        }
+        let mut theirs = other.const_mem.0.iter().peekable();
+        let mut joined_word = |slot: u64, mine: AbsVal| {
+            while theirs.next_if(|e| e.0 < slot).is_some() {}
+            let word = theirs.next_if(|e| e.0 == slot)?.1.join(mine);
+            (word != AbsVal::Top).then_some((slot, word))
+        };
+        let joined: Vec<_> = self
+            .const_mem
+            .0
+            .iter()
+            .filter_map(|&(slot, mine)| joined_word(slot, mine))
+            .collect();
+        if joined != *self.const_mem.0 {
+            self.const_mem = SlotMap(Rc::new(joined));
+            let returns = self.mem_returns.0.iter().copied();
+            let kept = returns.filter(|e| self.const_mem.get(e.0).is_some());
+            self.mem_returns = SlotMap(Rc::new(kept.collect()));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Forget every tracked word overlapping `[offset, offset + len)`. An unknown length reaches
+    /// to the end of memory; an unknown offset may alias anything.
+    pub(super) fn clobber_memory(&mut self, offset: AbsVal, len: AbsVal) {
+        if len.as_u64() == Some(0) {
+            return;
+        }
+        let (start, end) = match offset.as_word32() {
+            None => (0, u64::MAX),
+            Some(_) => {
+                // A constant offset beyond `u64` cannot alias a tracked slot.
+                let Some(off) = offset.as_u64() else { return };
+                let end = len.as_u64().map_or(u64::MAX, |l| off.saturating_add(l));
+                (off.saturating_sub(31), end)
+            }
+        };
+        self.const_mem.remove_range(start, end);
+        self.mem_returns.remove_range(start, end);
+    }
+
+    /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
+    pub(super) fn store_word(
+        &mut self,
+        offset: AbsVal,
+        value: AbsVal,
+        valid_jumpdests: &BTreeSet<usize>,
+    ) {
+        self.clobber_memory(offset, AbsVal::from_u64(32));
+        let Some(slot) = offset.as_u64().filter(|&o| o <= MAX_CONST_MEM_OFFSET) else {
+            return;
+        };
+        if value == AbsVal::Top || self.const_mem.0.len() >= MAX_CONST_MEM_ENTRIES {
+            return;
+        }
+        if let Some(pc) = mem_return_pc(&value, valid_jumpdests) {
+            self.mem_returns.insert(slot, pc);
+        }
+        self.const_mem.insert(slot, value);
+    }
+}
+
+/// Worklist of abstract states, one context key at a time.
+///
+/// A state already covered by an explored one is skipped. Otherwise the first `precise_visits`
+/// states of a context are explored as they are, and later ones widen into the join of everything
+/// seen there. No state is dropped without being covered, so code after a loop with a constant
+/// bound stays reachable, and the finite lattice height bounds re-exploration.
+///
+/// Joins wait until no precise state is left and then run in PC order, so arrivals from every
+/// predecessor coalesce instead of each one cascading through the rest of the program.
+pub(super) struct Frontier<'a> {
+    precise_visits: usize,
+    valid_jumpdests: &'a BTreeSet<usize>,
+    /// States that hold different ones of these words are never joined.
+    literals: BTreeSet<Word>,
+    precise: VecDeque<(usize, AbsState)>,
+    widened: BTreeSet<CfaContextKey>,
+    seen: HashMap<CfaContextKey, Seen>,
+}
+
+struct Seen {
+    visits: usize,
+    /// Join of every state that reached this context.
+    joined: AbsState,
+    /// Whether `joined` itself (not just the states below it) is explored or queued as precise.
+    explored: bool,
+}
+
+impl<'a> Frontier<'a> {
+    pub(super) fn new(
+        precise_visits: usize,
+        valid_jumpdests: &'a BTreeSet<usize>,
+        literals: BTreeSet<Word>,
+    ) -> Self {
+        Self {
+            precise_visits,
+            valid_jumpdests,
+            literals,
+            precise: VecDeque::new(),
+            widened: BTreeSet::new(),
+            seen: HashMap::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, block_pc: usize, state: AbsState) {
+        let key = build_context_key(block_pc, &state, self.valid_jumpdests, &self.literals);
+        if let Some(seen) = self.seen.get_mut(&key) {
+            seen.explored &= !seen.joined.join_from(&state);
+            if seen.explored {
+                return;
+            }
+            seen.visits += 1;
+            if seen.visits > self.precise_visits {
+                self.widened.insert(key);
+                return;
+            }
+        } else {
+            let first = Seen {
+                visits: 1,
+                joined: state.clone(),
+                explored: true,
+            };
+            self.seen.insert(key, first);
+        }
+        self.precise.push_back((block_pc, state));
+    }
+
+    pub(super) fn pop(&mut self) -> Option<(usize, AbsState)> {
+        if let Some(next) = self.precise.pop_front() {
+            return Some(next);
+        }
+        let key = self.widened.pop_first()?;
+        let seen = self.seen.get_mut(&key)?;
+        seen.explored = true;
+        Some((key.block_pc, seen.joined.clone()))
     }
 }
 
 /// Returns `Some(pc)` when `val` is a `JUMPDEST` constant that can act as a return PC.
-pub(super) fn mem_return_pc(val: &AbsVal, valid_jumpdests: &BTreeSet<usize>) -> Option<usize> {
+fn mem_return_pc(val: &AbsVal, valid_jumpdests: &BTreeSet<usize>) -> Option<usize> {
     let pc = val.as_usize()?;
     if pc > 0x04 && !matches!(pc, 0x20 | 0x40 | 0x60 | 0x80) && valid_jumpdests.contains(&pc) {
         Some(pc)
@@ -119,36 +333,38 @@ pub struct CfaResult {
     pub hit_state_cap: bool,
 }
 
-pub(super) fn build_context_key(
+fn build_context_key(
     block_pc: usize,
     state: &AbsState,
     valid_jumpdests: &BTreeSet<usize>,
+    literals: &BTreeSet<Word>,
 ) -> CfaContextKey {
     let mut call_string = Vec::with_capacity(MAX_CALL_STRING);
     // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
     // constants that are overwhelmingly memory offsets rather than return continuations).
     for val in state.stack.iter().rev() {
         if let Some(pc) = mem_return_pc(val, valid_jumpdests) {
-            // Collapse recursive cycles cleanly
-            if !call_string.contains(&pc) {
-                call_string.push(pc);
-                if call_string.len() >= MAX_CALL_STRING {
-                    break;
-                }
+            // Repeats count: nested calls of one helper must not share a context. The length limit
+            // bounds recursion.
+            call_string.push(pc);
+            if call_string.len() >= MAX_CALL_STRING {
+                break;
             }
         }
     }
 
     let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);
-    for (&slot, &pc) in state.mem_returns.iter().take(MAX_MEM_RETS) {
-        mem_rets.push((slot, pc));
-    }
+    mem_rets.extend(state.mem_returns.0.iter().take(MAX_MEM_RETS));
+
+    let words = state.stack.iter().rev().filter_map(AbsVal::as_word32);
+    let literals = words.filter(|w| w[0] != 0 && literals.contains(w));
 
     CfaContextKey {
         block_pc,
         callvalue_guarded: state.callvalue_guarded,
         call_string,
         mem_rets,
+        literals: literals.take(MAX_KEY_LITERALS).collect(),
     }
 }
 
