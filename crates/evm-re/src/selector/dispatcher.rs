@@ -21,6 +21,7 @@ use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 /// Total instructions evaluated and table indices enumerated per contract. A dispatcher costs
@@ -466,6 +467,53 @@ const ZERO_BYTE: Byte = Byte::Const {
     from_code: false,
 };
 
+/// Memory contents that keep their hash up to date. Every block entry looks up the state of its
+/// path, and most blocks leave the memory alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Contents {
+    bytes: BTreeMap<usize, Byte>,
+    /// XOR of the hashes of all entries.
+    digest: u64,
+}
+
+impl Contents {
+    fn entry_hash(at: usize, byte: &Byte) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (at, byte).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn set(&mut self, at: usize, byte: Option<Byte>) {
+        let old = match byte {
+            Some(byte) => {
+                self.digest ^= Self::entry_hash(at, &byte);
+                self.bytes.insert(at, byte)
+            }
+            None => self.bytes.remove(&at),
+        };
+        if let Some(old) = old {
+            self.digest ^= Self::entry_hash(at, &old);
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(usize, &Byte) -> bool) {
+        let digest = &mut self.digest;
+        self.bytes.retain(|&at, byte| {
+            let kept = keep(at, byte);
+            if !kept {
+                *digest ^= Self::entry_hash(at, byte);
+            }
+            kept
+        });
+    }
+}
+
+impl Hash for Contents {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
 /// Copy-on-write memory, so forking a path is cheap.
 ///
 /// It is sparse because solc's via-IR pipeline moves variables that do not fit the stack, the
@@ -473,7 +521,7 @@ const ZERO_BYTE: Byte = Byte::Const {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Memory {
     /// Bytes that differ from what an unwritten address reads as.
-    bytes: Rc<BTreeMap<usize, Byte>>,
+    contents: Rc<Contents>,
     /// Unwritten addresses read as zero below this and as unknown from here on.
     unknown_from: usize,
 }
@@ -481,14 +529,14 @@ struct Memory {
 impl Memory {
     fn new() -> Self {
         Self {
-            bytes: Rc::default(),
+            contents: Rc::default(),
             unknown_from: usize::MAX,
         }
     }
 
     fn unknown() -> Self {
         Self {
-            bytes: Rc::default(),
+            contents: Rc::default(),
             unknown_from: 0,
         }
     }
@@ -506,7 +554,8 @@ impl Memory {
     }
 
     fn byte(&self, at: usize) -> Byte {
-        self.bytes
+        self.contents
+            .bytes
             .get(&at)
             .cloned()
             .unwrap_or_else(|| self.unwritten(at))
@@ -529,16 +578,13 @@ impl Memory {
         for at in start..tracked {
             let byte = byte_at(at - start);
             let unwritten = self.unwritten(at);
-            let bytes = Rc::make_mut(&mut self.bytes);
             // Store differences only, so equal memories compare equal.
-            if byte == unwritten {
-                bytes.remove(&at);
-            } else {
-                bytes.insert(at, byte);
-            }
+            let differs = byte != unwritten;
+            Rc::make_mut(&mut self.contents).set(at, differs.then_some(byte));
         }
-        if self.bytes.len() > MAX_MEMORY_BYTES
-            && let Some((&at, _)) = self.bytes.iter().nth(MAX_MEMORY_BYTES)
+        let bytes = &self.contents.bytes;
+        if bytes.len() > MAX_MEMORY_BYTES
+            && let Some((&at, _)) = bytes.iter().nth(MAX_MEMORY_BYTES)
         {
             self.forget_from(at, usize::MAX);
         }
@@ -548,8 +594,8 @@ impl Memory {
     fn forget_from(&mut self, start: usize, end: usize) {
         self.unknown_from = self.unknown_from.min(start);
         let limit = self.unknown_from;
-        Rc::make_mut(&mut self.bytes).retain(|at, byte| {
-            !(start..end).contains(at) && (*at < limit || *byte != Byte::Unknown)
+        Rc::make_mut(&mut self.contents).retain(|at, byte| {
+            !(start..end).contains(&at) && (at < limit || *byte != Byte::Unknown)
         });
     }
 
@@ -714,7 +760,7 @@ impl Machine {
 
     /// What comparing this state costs, in instructions.
     fn weight(&self) -> usize {
-        (self.stack.len() + self.memory.bytes.len()) / 16
+        (self.stack.len() + self.memory.contents.bytes.len()) / 16
     }
 
     /// Replace what `insn` just computed from the calldata by its value in `call`.

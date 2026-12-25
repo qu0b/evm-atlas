@@ -433,6 +433,14 @@ fn truncated_and_corrupted_runtimes_never_panic() {
     }
 }
 
+/// Time this thread has been running, where Linux reports it. The analysis runs on the calling
+/// thread, and other processes must not count towards its bound.
+fn cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
 #[test]
 fn hostile_memory_and_value_checks_are_bounded() {
     let selector = [0x5f, 0x35, 0x60, 0xe0, 0x1c];
@@ -459,9 +467,14 @@ fn hostile_memory_and_value_checks_are_bounded() {
     }
 
     let started = Instant::now();
+    let before = cpu_time();
     functions(&forks);
     assert_eq!(functions(&shared).len(), 900);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let spent = match (before, cpu_time()) {
+        (Some(before), Some(after)) => after - before,
+        _ => started.elapsed(),
+    };
+    assert!(spent < Duration::from_secs(5), "{spent:?}");
 }
 
 /// The label of a function with this body, padded in front with `padding` empty blocks.
@@ -490,6 +503,113 @@ fn a_write_behind_many_blocks_is_never_reported_as_view() {
         let load = [0x5f, 0x54, 0x50, 0x00];
         assert_eq!(padded_label(padding, &load), View, "{padding}");
     }
+}
+
+/// The budget can end between the two sides of a branch, and the side that was still entered may be
+/// one that is known anyway, such as a shared revert block. Then nothing about the branch itself
+/// looks unfinished except the side that is missing.
+#[test]
+fn a_write_on_the_side_of_a_branch_that_was_dropped_is_never_reported_as_view() {
+    // if (caller) revert at the shared 0x0e; store
+    let store = [0x33, 0x60, 0x0e, 0x57, 0x60, 0x01, 0x5f, 0x55, 0x00];
+    // The one function of this contract gets 16384 states.
+    for padding in 16_378..16_386 {
+        assert_eq!(padded_label(padding, &store), Nonpayable, "{padding}");
+        // The same length inside a helper, so the budget can end between it and its return.
+        let back = 0x18 + 3 + padding + 1;
+        let mut helper = vec![0x61, (back >> 8) as u8, back as u8];
+        helper.resize(helper.len() + padding, 0x5b);
+        helper.extend([0x56, 0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00]);
+        assert_eq!(padded_label(0, &helper), Nonpayable, "{padding}");
+    }
+}
+
+/// Body for `padded_label(0, ..)`: a call into `depth` helpers that each call the next one twice,
+/// then `rest`. The code is small, but it has `2^depth` call stacks.
+fn behind_nested_calls(depth: usize, rest: &[u8]) -> Vec<u8> {
+    const BODY: usize = 0x18;
+    let push2 = |to: usize| [0x61, (to >> 8) as u8, to as u8];
+    let call = |back: usize, to: usize| [push2(back), push2(to)].concat();
+    let helpers = BODY + 8 + rest.len();
+    let mut code = call(BODY + 7, helpers);
+    code.extend([0x56, 0x5b]);
+    code.extend(rest);
+    for level in 0..depth {
+        // jumpdest; call next; jumpdest; call next; jumpdest; return
+        let at = helpers + level * 18;
+        code.push(0x5b);
+        for back in [at + 8, at + 16] {
+            code.extend(call(back, at + 18));
+            code.extend([0x56, 0x5b]);
+        }
+        code.push(0x56);
+    }
+    code.extend([0x5b, 0x56]);
+    code
+}
+
+/// The budget can also be spent on blocks that are all known already.
+#[test]
+fn a_write_behind_many_call_stacks_is_never_reported_as_view() {
+    for depth in [0, 1, 6] {
+        let store = behind_nested_calls(depth, &[0x60, 0x01, 0x5f, 0x55, 0x00]);
+        assert_eq!(padded_label(0, &store), Nonpayable, "{depth}");
+    }
+    for depth in [0, 1, 6] {
+        let load = behind_nested_calls(depth, &[0x5f, 0x54, 0x50, 0x00]);
+        assert_eq!(padded_label(0, &load), View, "{depth}");
+        let stop = behind_nested_calls(depth, &[0x00]);
+        assert_eq!(padded_label(0, &stop), Pure, "{depth}");
+    }
+}
+
+/// `before`, which ends in a jump to an unknown target, then a jump target with `tail`. The body
+/// starts at 0x18, and `before` contains the address of that target.
+fn behind_unknown_jump(before: &[u8], tail: &[u8]) -> Mutability {
+    padded_label(0, &[before, &[0x5b], tail].concat())
+}
+
+/// The target of an unresolved jump is one that the code wrote down somewhere, so the label depends
+/// on what the function could find there.
+#[test]
+fn an_unknown_jump_may_land_on_every_address_the_function_wrote() {
+    let (store, load) = ([0x60, 0x01, 0x5f, 0x55, 0x00], [0x5f, 0x54, 0x50, 0x00]);
+    for (name, before) in [
+        // jump(0x1e * calldataload(0))
+        ("literal", [0x60, 0x1e, 0x5f, 0x35, 0x02, 0x56].as_slice()),
+        // The same with solc's pair of creation and runtime address: 0x11 << 32 | 0x25.
+        (
+            "function pointer",
+            &[0x67, 0, 0, 0, 0x11, 0, 0, 0, 0x25, 0x5f, 0x35, 0x02, 0x56],
+        ),
+        // 6 + PC, the way Vyper before 0.3 writes return addresses.
+        (
+            "relative",
+            &[0x60, 0x06, 0x58, 0x01, 0x5f, 0x35, 0x02, 0x56],
+        ),
+    ] {
+        assert_eq!(behind_unknown_jump(before, &store), Nonpayable, "{name}");
+        assert_eq!(behind_unknown_jump(before, &load), View, "{name}");
+    }
+    for (name, before) in [
+        // mload(0x1f), sload(0x1f): equal to an address by chance.
+        ("memory", [0x60, 0x1f, 0x51, 0x50, 0x5f, 0x35, 0x56]),
+        ("storage", [0x60, 0x1f, 0x54, 0x50, 0x5f, 0x35, 0x56]),
+        // 0x20 is not a jump target.
+        ("other number", [0x60, 0x20, 0x5f, 0x35, 0x01, 0x56, 0xfe]),
+    ] {
+        assert_eq!(behind_unknown_jump(&before, &store), View, "{name}");
+    }
+    // In code with two-byte addresses, a one-byte literal is data.
+    let mut long = store.to_vec();
+    long.resize(0x100, 0xfe);
+    let one_byte = [0x60, 0x1e, 0x5f, 0x35, 0x02, 0x56];
+    assert_eq!(behind_unknown_jump(&one_byte, &long), View);
+    let two_bytes = [0x61, 0x00, 0x1f, 0x5f, 0x35, 0x02, 0x56];
+    assert_eq!(behind_unknown_jump(&two_bytes, &long), Nonpayable);
+    // Without an unknown jump, a number is just a number: mstore(0, 0x1c); stop.
+    let stored = [0x60, 0x1c, 0x5f, 0x52, 0x00];
+    assert_eq!(behind_unknown_jump(&stored, &store), Pure);
 }
 
 #[test]

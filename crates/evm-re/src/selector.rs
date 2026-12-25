@@ -162,8 +162,9 @@ fn infer_function_mutability(
     let mut modifies_state = false;
     let mut reads_state = false;
 
-    for &pc in &reachable {
-        let Some(blk) = cfg.blocks.get(&pc) else {
+    let unentered = unentered_blocks(insns, cfg, &reachable, has_unresolved_dynamic_jumps);
+    for pc in reachable.iter().chain(&unentered) {
+        let Some(blk) = cfg.blocks.get(pc) else {
             continue;
         };
         let block = &insns[blk.insn_start..blk.insn_end];
@@ -176,6 +177,7 @@ fn infer_function_mutability(
     let mutability = if !has_nonpayable_guard && !traits.library {
         Mutability::Payable
     } else if modifies_state
+        || reachable.len() >= traits.max_states
         || stopped_early(cfg, &reachable)
         || entry.in_source && has_unresolved_dynamic_jumps
     {
@@ -193,6 +195,61 @@ fn infer_function_mutability(
         reachable.len(),
         has_unresolved_dynamic_jumps,
     )
+}
+
+/// Blocks that exploration did not enter although the function may run them: the side of a branch
+/// that was dropped when the states ran out, and everything behind a jump with an unknown target.
+///
+/// Such a jump can only land where some code pointed it. Compilers write a return address in the
+/// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
+/// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
+fn unentered_blocks(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    reachable: &BTreeSet<usize>,
+    has_unresolved_jump: bool,
+) -> BTreeSet<usize> {
+    let address_width = if insns.last().is_some_and(|i| i.pc > 0xff) {
+        2
+    } else {
+        1
+    };
+    let mut unentered = BTreeSet::new();
+    let mut work: Vec<usize> = reachable.iter().copied().collect();
+    while let Some(blk) = work.pop().and_then(|pc| cfg.blocks.get(&pc)) {
+        let mut next: Vec<usize> = blk.edges.iter().map(|e| e.target_pc).collect();
+        if has_unresolved_jump {
+            let block = &insns[blk.insn_start..blk.insn_end];
+            let written = written_addresses(block, address_width);
+            next.extend(written.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+        }
+        next.retain(|pc| !reachable.contains(pc) && unentered.insert(*pc));
+        work.extend(next);
+    }
+    unentered
+}
+
+/// Constants in `block` that can be the target of a later jump.
+fn written_addresses(
+    block: &[Instruction],
+    address_width: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let low_bytes = |i: &Instruction| {
+        let low = &i.immediate[i.immediate.len().saturating_sub(4)..];
+        low.iter().fold(0, |n, b| n << 8 | usize::from(*b))
+    };
+    // The next instruction uses these up, as an address in calldata, memory, or storage.
+    let used_up = |next: &Instruction| matches!(next.opcode.byte, 0x35 | 0x50..=0x55);
+    let literals = (0..block.len())
+        .filter(move |&at| block[at].immediate.len() >= address_width)
+        .filter(move |&at| !block.get(at + 1).is_some_and(used_up))
+        .map(move |at| low_bytes(&block[at]));
+    // PUSH n; PC; ADD
+    let relative = block
+        .windows(3)
+        .filter(|w| w[0].opcode.is_push() && w[1].opcode.byte == 0x58 && w[2].opcode.byte == 0x01)
+        .map(move |w| low_bytes(&w[0]) + w[1].pc);
+    literals.chain(relative)
 }
 
 /// Whether exploration ran out of states: it entered a block but none of its successors, although
