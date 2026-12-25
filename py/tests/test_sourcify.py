@@ -391,6 +391,21 @@ def test_extract_sourcify_record_full_payload() -> None:
     assert gt["match_type"] == "exact_match"
 
 
+@pytest.mark.parametrize(
+    ("compiler", "source_map", "expected"),
+    [("solc", "1:2:0:-:0;;3:4", 3), ("solc", "", None), ("vyper", "1:2:0:-:0;;3:4", None)],
+)
+def test_extract_sourcify_record_counts_own_instructions(compiler, source_map, expected) -> None:
+    payload = {
+        "runtimeBytecode": {"onchainBytecode": "0x6000", "sourceMap": source_map},
+        "abi": [],
+        "compilation": {"compiler": compiler},
+    }
+    _, gt = sourcify.extract_sourcify_record(payload)
+    assert gt is not None
+    assert json.loads(gt["sources_json"]).get("ownInstructions") == expected
+
+
 def test_extract_sourcify_record_recompiled_fallback() -> None:
     payload = {
         "runtimeBytecode": {"recompiledBytecode": "0x6002"},

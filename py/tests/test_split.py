@@ -385,7 +385,11 @@ class FakeChain:
         chosen = {c.compilation_id: self.contracts[c.compilation_id] for c in candidates}
         return {
             a: sampling.Details(
-                c["name"], c["abi"], {"viaIR": c.get("via_ir", False)}, c.get("layout")
+                c["name"],
+                c["abi"],
+                {"viaIR": c.get("via_ir", False)},
+                c.get("layout"),
+                c.get("source_map"),
             )
             for a, c in chosen.items()
             if c["abi"] is not None
@@ -449,7 +453,9 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
             "0x" + "01" * 20: known,
             "0x" + "02" * 20: contract("6007600901", name="ImmutableClone"),
             "0x" + "03" * 20: contract("600160020101", name="Known"),  # same source, rebuilt
-            "0x" + "04" * 20: contract("600160020303", name="Fresh", layout={"storage": []}),
+            "0x" + "04" * 20: contract(
+                "600160020303", name="Fresh", layout={"storage": []}, source_map="1:2;;;"
+            ),
             "0x" + "05" * 20: contract("600160020404", name="FreshIr", via_ir=True),
             "0x" + "06" * 20: contract("600160020505", "0.6.12", name="Unwanted"),
             "0x" + "07" * 20: {"code": "0x", "version": "0.8.20", "name": "Gone", "abi": []},
@@ -485,6 +491,10 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
     assert all(s["files"] == {} for s in sources)
     assert {s["compilerSettings"]["viaIR"]: s["storageLayout"] for s in sources} == {
         False: {"storage": []},
+        True: None,
+    }
+    assert {s["compilerSettings"]["viaIR"]: s["ownInstructions"] for s in sources} == {
+        False: 4,
         True: None,
     }
 
@@ -576,6 +586,7 @@ def test_export_queries_against_local_parquet(tmp_path):
         "0_10",
         """SELECT id, 'solc' AS compiler, '0.8.20+commit.x' AS version, name,
                   settings AS compiler_settings, artifacts AS compilation_artifacts,
+                  '{"sourceMap": "1:2:0:-:0;;"}' AS runtime_code_artifacts,
                   TIMESTAMP_NS '2026-01-01 00:00:00.123456789' AS created_at
            FROM (VALUES
             ('c1', 'One', '{"viaIR": true}',
@@ -593,7 +604,9 @@ def test_export_queries_against_local_parquet(tmp_path):
     details = export.details([candidate])
     layout = {"storage": [], "types": None}
     assert details == {
-        "c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True}, layout)
+        "c1": sampling.Details(
+            "One", [{"type": "fallback"}], {"viaIR": True}, layout, "1:2:0:-:0;;"
+        )
     }
     no_layout = sampling.Candidate(
         "c2", "", 1, True, "solc", "", False, candidate.created_at, candidate.file

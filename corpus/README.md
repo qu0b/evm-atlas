@@ -47,6 +47,13 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
   add two scores: `namespaces` for `erc7201_slots`, and `writes` for the `access` of each recovered
   variable. A variable reported as read-only although some function writes it is a missed write.
+- `code` scores what a contract can do: whether its own code has a `CALL`, `STATICCALL`, `DELEGATECALL`,
+  `CREATE` or `CREATE2`, and `SELFDESTRUCT`, against the counters in `symbolic`. Bytecode also holds
+  constants and the creation code of deployed contracts, whose bytes are no instructions of this contract.
+  solc's source map has one entry per instruction, so its length tells where the contract's own code ends.
+  This covers every solc version, but not Vyper. Both precision and recall can reach 1.0. A contract
+  counts once per operation. `misplaced_functions` and `misplaced_events` were reported at an address
+  in the data, and must be 0.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
   that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
@@ -170,7 +177,8 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   them as ordinary variables, and their slots are moved to the base.
 - About half of the Solidity contracts deploy others, with or without `CREATE2`, and thus contain their
   creation code. These are generated the same way and can deploy further ones. Nothing in that code
-  belongs to the deploying contract, so every event, error, or slot reported from it lowers precision.
+  belongs to the deploying contract, so every event, error, slot, or operation reported from it lowers
+  precision.
 - Contracts accept unmatched calls through every kind of `fallback`, `receive`, and `__default__`.
 - Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
   is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.

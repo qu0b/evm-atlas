@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .code_truth import count_instructions
 from .generated_vyper import OLDEST_VYPER, generate_vyper
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import keccak_hex, mark_split
@@ -673,6 +674,7 @@ class Generated:
     code: bytes
     abi: list[dict[str, Any]]
     storage_layout: Any
+    own_instructions: int | None = None
 
 
 def _deploy(contract: dict[str, Any]) -> bytes:
@@ -737,6 +739,7 @@ def generate_contract(compiler: Compiler, rng: random.Random) -> Generated | str
         code,
         contract["abi"],
         generator.storage_truth(contract.get("storageLayout"), probe.get("storageLayout")),
+        count_instructions(contract["evm"]["deployedBytecode"].get("sourceMap")),
     )
 
 
@@ -776,6 +779,7 @@ def generate_catalog(
                     "files": {_SOURCE: contract.source},
                     "storageLayout": contract.storage_layout,
                     "compilerSettings": contract.settings,
+                    "ownInstructions": contract.own_instructions,
                 }
             ),
             "match_type": "exact_match",

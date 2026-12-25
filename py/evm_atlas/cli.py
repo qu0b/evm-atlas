@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
+from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
 from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .eval_loop import evaluate_store, fresh_catalog
@@ -290,6 +291,20 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             lines.append(
                 f"    writes  : {w['missed']} missed and {w['extra']} extra of {w['checked']}"
             )
+    if c := report.get("code"):
+        lines.append(f"  Operations, {c['contracts']} contracts whose own code is known:")
+        for operation in OPERATIONS:
+            k = c[operation]
+            if not k["gt"] and not k["pred"]:
+                continue
+            lines.append(
+                f"    {operation:<12}: P={k['precision']:.4f}  R={k['recall']:.4f}  "
+                f"F1={k['f1']:.4f} (tp={k['tp']} pred={k['pred']} gt={k['gt']})"
+            )
+        lines.append(
+            f"    placed in data: {c['misplaced_functions']} functions and "
+            f"{c['misplaced_events']} events"
+        )
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")
     for stratum, b in report.get("by_stratum", {}).items():

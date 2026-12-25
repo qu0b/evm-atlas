@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from .code_truth import count_instructions
 from .rpc import ArchiveRpcClient
 
 SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields=all"
@@ -188,6 +189,10 @@ def extract_sourcify_record(
         "storageLayout": data.get("storageLayout"),
         "compilerSettings": comp.get("compilerSettings"),
     }
+    if isinstance(runtime, dict) and comp.get("compiler") == "solc":
+        own_instructions = count_instructions(runtime.get("sourceMap"))
+        if own_instructions is not None:
+            sources_payload["ownInstructions"] = own_instructions
     try:
         abi_json = json.dumps(abi)
         sources_json = json.dumps(sources_payload)

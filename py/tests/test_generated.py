@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from evm_atlas import cli, generated
+from evm_atlas.code_truth import own_code
 from evm_atlas.generated import Compiler, load_compiler, random_settings
 
 VERSIONS = [
@@ -316,6 +317,11 @@ def test_ground_truth_from_a_real_compiler():
     assert contracts
     for contract in contracts:
         assert contract.code
+        own = own_code(contract.code, contract.own_instructions)
+        assert own is not None
+        opcodes, end = own
+        # Metadata always follows, and generated programs contain neither of these.
+        assert end < len(contract.code) and not opcodes[0xF4] and not opcodes[0xFF]
         layout = contract.storage_layout
         for slot in layout["namespaces"]:
             base = int(slot, 16)

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from .code_truth import count_instructions
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .proxy_truth import find_proxies
 from .rpc import ArchiveRpcClient
@@ -75,6 +76,7 @@ class Details:
     abi: list[dict[str, Any]]
     settings: dict[str, Any]
     storage_layout: dict[str, Any] | None = None
+    source_map: str | None = None
 
 
 class ContractSource(Protocol):
@@ -148,14 +150,14 @@ class SourcifyExport:
         return [Candidate(row[0], f"0x{row[1]}", *row[2:]) for row in rows]
 
     def details(self, candidates: list[Candidate]) -> dict[str, Details]:
-        """Read names, ABIs, settings, and storage layouts; rows without an ABI are omitted."""
+        """Read names and what the compiler said; rows without an ABI are omitted."""
         if not candidates:
             return {}
         # The timestamps let DuckDB skip row groups: the artifacts column is ~40 GB overall.
         rows = self._db.execute(
             """
             SELECT id, name, compilation_artifacts->'$.abi', compiler_settings,
-                   compilation_artifacts->'$.storageLayout'
+                   compilation_artifacts->'$.storageLayout', runtime_code_artifacts->'$.sourceMap'
             FROM read_parquet($files)
             WHERE created_at IN (SELECT unnest($created)::TIMESTAMP_NS) AND id IN (SELECT unnest($ids))
             """,
@@ -167,10 +169,10 @@ class SourcifyExport:
         ).fetchall()
         result: dict[str, Details] = {}
         for compilation_id, name, *columns in rows:
-            abi, settings, layout = (json.loads(column or "null") for column in columns)
+            abi, settings, layout, source_map = (json.loads(column or "null") for column in columns)
             if isinstance(name, str) and isinstance(abi, list):
                 settings = settings if isinstance(settings, dict) else {}
-                result[compilation_id] = Details(name, abi, settings, layout)
+                result[compilation_id] = Details(name, abi, settings, layout, source_map)
         return result
 
 
@@ -295,6 +297,9 @@ def sample_catalog(
                         "files": {},
                         "storageLayout": info.storage_layout,
                         "compilerSettings": info.settings,
+                        "ownInstructions": count_instructions(info.source_map)
+                        if candidate.compiler == "solc"
+                        else None,
                     }
                 ),
                 "match_type": "exact_match" if candidate.exact_match else "match",

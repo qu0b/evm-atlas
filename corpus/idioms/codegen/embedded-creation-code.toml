@@ -14,14 +14,15 @@ belong to C. C can contain the creation code of further contracts.
 """
 
 rule = """
-A constant, error, event, or storage access counts for a contract only if a call to that contract can
-execute it. Take blocks that were not reached, which are read when a jump target is unknown, only from
+A constant, error, event, storage access, or operation such as SELFDESTRUCT counts for a contract only if
+a call to that contract can execute it. Take blocks that were not reached, which are read when a jump target is unknown, only from
 before the first address that reached code uses as data.
 """
 
 counterexamples = [
   "Unreached code before that address can be live: `note` below runs only through a function pointer in storage.",
   "Both contracts can declare the same error or use the same slot. Then it does belong to the deployer.",
+  "Constants and metadata hashes are data as well, and their bytes can decode to a SELFDESTRUCT or a CREATE.",
   "Constants of the deployer can equal the address of a JUMPDEST in the creation code by chance.",
 ]
 
