@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
+from .behavior_truth import evaluate_behavior
 from .call_truth import evaluate_calls, trace_calls
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
@@ -190,6 +191,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_calls.add_argument("--no-sigs", action="store_true")
     p_calls.add_argument("--jobs", type=int, default=4)
     p_calls.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
+
+    p_behavior = sub.add_parser(
+        "behavior-eval",
+        help="Run the function bodies in skeletons next to the original code, with real calls",
+    )
+    p_behavior.add_argument("--db", type=Path, required=True, help="Made by sample-active")
+    p_behavior.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
+    p_behavior.add_argument("--solc", default="solc")
+    p_behavior.add_argument("--no-sigs", action="store_true")
+    p_behavior.add_argument("--jobs", type=int, default=4)
+    p_behavior.add_argument(
         "--fresh",
         action="store_true",
         help="Re-analyze a private copy with this checkout's evm-atlas binary first",
@@ -590,6 +606,20 @@ def _dispatch(args: argparse.Namespace) -> int:
         report = evaluate_calls(
             args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs, jobs=args.jobs
         )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "behavior-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            report = evaluate_behavior(
+                args.db,
+                find_rust_cli(),
+                rpc,
+                args.solc,
+                no_sigs=args.no_sigs,
+                jobs=args.jobs,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
         print(json.dumps(report, indent=2))
         return 0
 

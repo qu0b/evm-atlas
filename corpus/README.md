@@ -21,6 +21,7 @@ uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceC
 uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
 uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
 uv run evm-atlas-py call-eval --fresh --no-sigs --db "$ACTIVE"  # needs trace-calls run once
+uv run evm-atlas-py behavior-eval --fresh --db "$ACTIVE"    # needs debug_traceCall with stateOverrides
 uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
@@ -143,6 +144,22 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     types with the same encoding always fit. `compile-rate` is the score for exact types.
   - `coverage` is `fit` over the functions that were seen with any data (`seen`). Always pass `--no-sigs`, or
     the parameters of functions with a known name come from the signature database.
+- `behavior-eval` runs the function bodies that skeletons have. It takes up to 4 calls per function from the
+  traced blocks, and repeats each on the state in front of its block, with the same sender and value: once with
+  the original code and once with the compiled skeleton in its place. This is the only score of what
+  functions do: all others can be perfect for a skeleton with empty functions.
+  - `same`: success, returned data, logs, and all changes of the state are equal. Gas is not compared.
+  - `wrong`: a call differs. On dev, `failures` shows one for each function.
+  - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:
+    the node could not run the calls.
+  - `empty`: the function was called, and the skeleton has no body for it.
+  - `precision` is `same` over `same` and `wrong`. **It has to be 1.0**, because an empty body is the honest
+    answer if the code was not understood. `coverage` is `same` over all functions that were called.
+  - Names come from the signature database, and a wrong one can make a body wrong. Score with and without
+    `--no-sigs`.
+  - Skeletons are compiled for the EVM of the block. Otherwise all of them fail at `PUSH0` in old blocks.
+  - `same` covers the arguments and the state of real calls only. Random calls, as in differential fuzzing,
+    reach other states, but only calls that seem well-formed: use both.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at
@@ -185,7 +202,7 @@ uv run evm-atlas-py sample-active --split holdout --db "$ACTIVE_HOLDOUT" --exclu
 did. It needs `debug_traceBlockByNumber` and no other source. The hash of its opcode skeleton assigns
 each code to one split, so the splits are equally distributed and new draws never overlap. Run
 `trace-flow --db "$ACTIVE"` and `trace-calls --db "$ACTIVE"` after each draw: they trace the same blocks
-again for `flow-eval` and `call-eval`.
+again for `flow-eval` and `call-eval`. `behavior-eval` traces them itself.
 
 Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
 candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`

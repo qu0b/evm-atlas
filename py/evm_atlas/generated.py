@@ -1099,18 +1099,24 @@ def generate_contracts(
     compiler that rejects `_MAX_REJECTED` in a row is an error, not a reason to try forever.
     """
     rejected: Counter[str] = Counter()
+    gave_up: list[ValueError] = []
 
     def generate(index: int) -> Generated:
         rng = random.Random(f"{seed}:{index}")
         compiler = compilers[index % len(compilers)]
         for _ in range(_MAX_REJECTED):
+            if gave_up:
+                raise gave_up[0]
             outcome = generate_contract(compiler, rng, rare=rare)
             if not isinstance(outcome, str):
                 return outcome
             rejected[outcome] += 1
-        raise ValueError(
-            f"{compiler.path} rejected {_MAX_REJECTED} programs in a row, the last one: {outcome}"
+        gave_up.append(
+            ValueError(
+                f"{compiler.path} rejected {_MAX_REJECTED} programs in a row, the last one: {outcome}"
+            )
         )
+        raise gave_up[0]
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         contracts = list(pool.map(generate, range(count)))

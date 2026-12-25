@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -455,6 +456,20 @@ def test_a_compiler_that_rejects_everything_is_an_error(tmp_path):
     compiler = load_compiler(write_solc(tmp_path / "solc", output))
     with pytest.raises(ValueError, match='solc rejected 200 .* Unknown key "inliner"'):
         generated.generate_contracts([compiler], 1, seed=1)
+
+
+def test_all_workers_stop_once_a_compiler_gave_up(monkeypatch):
+    runs = []
+
+    def reject(*_, **__):
+        runs.append(1)
+        time.sleep(0.0001)  # a compiler does not hold the interpreter lock either
+        return "ParserError"
+
+    monkeypatch.setattr(generated, "generate_contract", reject)
+    with pytest.raises(ValueError, match="rejected 200 programs"):
+        generated.generate_contracts([Compiler("solc", "0.8.28")], 300, seed=1, jobs=4)
+    assert len(runs) <= 4 * 200
 
 
 @pytest.mark.parametrize("version", [*VERSIONS, (0, 8, 35)])

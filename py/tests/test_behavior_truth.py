@@ -1,0 +1,307 @@
+"""Offline tests for running emitted bodies next to the original code."""
+
+from __future__ import annotations
+
+import json
+import shutil
+
+import pytest
+from test_flow_truth import SOLC, A, B, catalog, frame
+from test_split import write_exe
+
+from evm_atlas import behavior_truth, cli
+from evm_atlas.behavior_truth import (
+    Execution,
+    Outcome,
+    evaluate_behavior,
+    evm_version,
+    executions_in,
+    functions_in,
+    judge,
+    outcome_of,
+)
+from evm_atlas.compile_rate import Compiled, compile_skeleton
+from evm_atlas.rpc import RpcError
+from evm_atlas.split import instructions, keccak_hex, strip_cbor_metadata
+
+SEL, OTHER = "0x11223344", "0x55667788"
+EOA, C = "0x" + "ee" * 20, "0x" + "cc" * 20
+ONE = "0x" + "1".zfill(64)
+
+
+def test_a_call_keeps_the_storage_sender_and_value_that_the_code_saw():
+    deepest = frame(to=C, data=SEL, kind="DELEGATECALL", **{"from": B})
+    library = frame(to=B, data=SEL, kind="DELEGATECALL", calls=[deepest], **{"from": A})
+    static = frame(to=C, data=SEL, kind="STATICCALL", **{"from": A})
+    old = frame(to=C, data=SEL, kind="CALLCODE", value="0x7", **{"from": A})
+    other = [frame(to=B, data=SEL, kind="CREATE"), frame(to=B, data="0x1122"), frame(to=EOA)]
+    calls = [library, static, old, *other]
+    root = frame(data=SEL, value="0x5", calls=calls, **{"from": EOA.upper().replace("X", "x")})
+    data = bytes.fromhex(SEL[2:])
+    assert list(executions_in(root, {A: "a", B: "b", C: "c"}, 9)) == [
+        ("a", Execution(9, A, EOA, 5, data)),
+        ("b", Execution(9, A, EOA, 5, data)),
+        ("c", Execution(9, A, EOA, 5, data)),
+        ("c", Execution(9, C, A, 0, data)),
+        ("c", Execution(9, A, A, 7, data)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("block", "name"),
+    [
+        (0, "homestead"),
+        (12_964_999, "berlin"),
+        (12_965_000, "london"),
+        (17_034_869, "paris"),
+        (17_034_870, "shanghai"),
+        (30_000_000, "cancun"),
+    ],
+)
+def test_code_is_compiled_for_the_evm_of_its_block(block, name):
+    assert evm_version(block) == name
+
+
+def test_the_compiler_gets_the_evm_version_and_returns_code_and_tree(tmp_path):
+    output = {
+        "contracts": {"emitted.sol": {"C": {"evm": {"deployedBytecode": {"object": "5b00"}}}}},
+        "sources": {"emitted.sol": {"ast": {"nodes": []}}},
+    }
+    solc = write_exe(
+        tmp_path / "solc",
+        f"import sys; open({str(tmp_path / 'in')!r}, 'w').write(sys.stdin.read())\n"
+        f"print({json.dumps(output)!r})",
+    )
+    outputs = ("ast", "evm.deployedBytecode.object")
+    compiled = compile_skeleton(str(solc), "contract C {}", outputs, "paris")
+    assert (compiled.error, compiled.runtime, compiled.ast) == (None, b"\x5b\x00", {"nodes": []})
+    settings = json.loads((tmp_path / "in").read_text())["settings"]
+    assert settings["evmVersion"] == "paris"
+    assert settings["outputSelection"] == {"*": {"*": ["evm.deployedBytecode.object"], "": ["ast"]}}
+
+
+def function(name, selector, statements=0, kind="FunctionDefinition"):
+    body = {"statements": [{}] * statements}
+    return {"nodeType": kind, "name": name, "functionSelector": selector[2:], "body": body}
+
+
+def tree(*functions):
+    return {"nodes": [{"nodeType": "PragmaDirective"}, {"nodes": [*functions, {"name": "x"}]}]}
+
+
+def test_bodies_are_found_by_the_selector_of_the_original():
+    getter = {"nodeType": "VariableDeclaration", "name": "owner", "functionSelector": "00000003"}
+    ast = tree(
+        function("transfer", "0x00000001", 1),
+        function("unresolved_11223344", "0x00000002"),
+        getter,
+    )
+    assert functions_in(ast) == {
+        "0x00000001": ("0x00000001", True),
+        SEL: ("0x00000002", False),
+        "0x00000003": ("0x00000003", True),
+    }
+
+
+@pytest.mark.skipif(not shutil.which("solc"), reason="needs solc")
+def test_a_real_compiler_shows_bodies_with_and_without_code():
+    source = """// SPDX-License-Identifier: UNLICENSED
+pragma solidity >=0.8.0;
+contract C {
+    uint256 public total;
+    function unresolved_11223344() external { /* empty */ }
+    function one() external pure returns (uint256) { return 1; }
+}"""
+    parsed = compile_skeleton("solc", source, ("ast", "abi"), "london")
+    if parsed.error:
+        pytest.skip(f"solc does not take this source: {parsed.error}")
+    functions = functions_in(parsed.ast)
+    assert functions[SEL] == (keccak_hex(b"unresolved_11223344()")[:10], False)
+    assert {name: functions[keccak_hex(name)[:10]][1] for name in (b"total()", b"one()")} == {
+        b"total()": True,
+        b"one()": True,
+    }
+    assert parsed.runtime == b""
+    outputs = ("ast", "evm.deployedBytecode.object")
+    compiled = compile_skeleton("solc", source, outputs, "london")
+    assert compiled.ast == parsed.ast
+    assert 0x5F not in {op for op, _ in instructions(strip_cbor_metadata(compiled.runtime))}
+
+
+def result(output=None, logs=(), pre=None, post=None, **root):
+    """What the node returns for one traced call."""
+    root = {"type": "CALL", "logs": list(logs), **root}
+    if output is not None:
+        root["output"] = output
+    state = {"pre": pre or {}, "post": {EOA: {"nonce": 1}, **(post or {})}}
+    return {"callTracer": root, "prestateTracer": state}
+
+
+def log(index, address=A):
+    return {"index": hex(index), "address": address, "topics": [ONE], "data": "0x"}
+
+
+def test_everything_that_others_can_notice_is_compared():
+    base = outcome_of(result(ONE), EOA)
+    assert base == Outcome(True, ONE, [], {})  # the nonce counts the call itself
+    different = [
+        result(ONE, error="execution reverted"),
+        result("0x" + "2".zfill(64)),
+        result("0x"),
+        result(ONE, [log(0)]),
+        result(ONE, post={A: {"storage": {ONE: ONE}}}),
+        result(ONE, pre={A: {"storage": {ONE: ONE}, "code": "0x00"}}),  # set to zero
+        result(ONE, post={A: {"balance": "0x1"}}),
+        result(ONE, post={EOA: {"nonce": 1, "balance": "0x1"}}),
+    ]
+    assert all(outcome_of(other, EOA) != base for other in different)
+    # The replaced code shows up in the state of changed accounts, and is no change.
+    change = {A: {"balance": "0x1"}}
+    original, skeleton = ({A: {"code": code, "balance": "0x2"}} for code in ("0x01", "0x02"))
+    assert outcome_of(result(ONE, pre=original, post=change), EOA) == outcome_of(
+        result(ONE, pre=skeleton, post=change), EOA
+    )
+
+
+def test_logs_are_compared_in_the_order_they_were_written():
+    inner = {"type": "CALL", "logs": [log(1, B)]}
+    nested = result(ONE, [log(0), log(2)], calls=[inner])
+    assert [entry[0] for entry in outcome_of(nested, EOA).logs] == [A, B, A]
+
+
+def outcome(output="0x", ok=True, logs=(), changes=None):
+    return Outcome(ok, output, list(logs), changes or {})
+
+
+def test_equal_outcomes_only_count_if_an_empty_body_would_differ():
+    zeros = "0x" + "0" * 64
+    idle = [outcome(), outcome(zeros), outcome(ok=False)]
+    busy = [
+        outcome(ONE),
+        outcome(logs=[1]),
+        outcome(changes={A: 1}),
+        outcome("0x08c379a0", ok=False),
+        outcome(zeros, ok=False),
+    ]
+    assert [o.is_idle for o in idle + busy] == [True] * 3 + [False] * 5
+    assert judge([[o, o] for o in idle]) == "idle"
+    assert judge([[idle[0], idle[0]], [busy[0], busy[0]]]) == "same"
+    assert judge([[busy[0], busy[0]], [idle[0], busy[1]]]) == "wrong"
+    assert judge([None, [busy[0], busy[0]]]) == "same"
+    assert judge([None]) == "not_replayed"
+
+
+class Node:
+    """Runs `code -> selector -> result`, and refuses calls to selectors that it does not know."""
+
+    def __init__(self, blocks, results):
+        self.blocks, self.results, self.requests = blocks, results, []
+
+    def call(self, method, params):
+        assert method == "debug_traceBlockByNumber"
+        return [{"result": root} for root in self.blocks[int(params[0], 16)]] + [{"error": "x"}]
+
+    def call_batch(self, calls):
+        self.requests += calls
+        found = []
+        for method, (message, block, options) in calls:
+            assert (method, block) == ("debug_traceCall", "0x4")
+            code = options["stateOverrides"][message["to"]]["code"]
+            if message["data"][:10] not in self.results[code]:
+                raise RpcError(method, "tracer timeout")
+            found.append(self.results[code][message["data"][:10]])
+        return found
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+
+@pytest.mark.parametrize("split", ["dev", "holdout"])
+def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
+    db = tmp_path / "active.db"
+    catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)], split=split)
+    selectors = [SEL, OTHER, "0x00000001", "0x00000002", "0x00000003", "0x00000009"]
+    calls = [frame(data=s + "00" * 32, **{"from": EOA}) for s in selectors]
+    calls.append(frame(to=B, data=SEL, **{"from": A}))
+    original = "0x01" + SOLC.hex()
+    node = Node(
+        {5: calls},
+        {
+            original: {
+                SEL: result(ONE),
+                OTHER: result(ONE, [log(0)]),
+                "0x00000001": result("0x" + "0" * 64),
+            },
+            "0xaa": {
+                "0xabcdef01": result(ONE),
+                OTHER: result(ONE),
+                "0x00000001": result("0x" + "0" * 64),
+            },
+        },
+    )
+    ast = tree(
+        function("unresolved_11223344", "0xabcdef01", 1),
+        *(function(f"f{s}", s, 1) for s in selectors[1:4]),
+        function("empty", "0x00000003"),
+    )
+    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "evm-atlas", "print('source')")))
+    monkeypatch.setattr(cli, "ArchiveRpcClient", lambda url: node)
+    compiled = []
+
+    def compile_one(solc, _, outputs, version):
+        compiled.append((solc, "evm.deployedBytecode.object" in outputs, version))
+        return Compiled(None, runtime=b"\xaa", ast=ast) if len(compiled) < 3 else Compiled("Bad")
+
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", compile_one)
+    command = ["behavior-eval", "--db", str(db), "--solc", "mysolc", "--jobs", "1", "--no-sigs"]
+    assert cli.main(command) == 0
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    # The second contract does not compile, so no code is generated for it.
+    old = evm_version(4)
+    assert compiled == [("mysolc", False, old), ("mysolc", True, old), ("mysolc", False, old)]
+    strata = report.pop("by_stratum")
+    failures = report.pop("failures", [])
+    assert report == {
+        "contracts": 2,
+        "failed": 1,
+        "functions": 5,  # 0x00000009 is not declared
+        "same": 1,
+        "wrong": 1,
+        "idle": 1,
+        "not_replayed": 1,
+        "empty": 1,
+        "precision": 0.5,
+        "coverage": 0.2,
+        **({"blind": True} if split == "holdout" else {}),
+    }
+    assert sum(s["contracts"] for s in strata.values()) == 2
+    if split == "dev":
+        assert [(f["codehash"], f["selector"]) for f in failures] == [
+            (keccak_hex(b"\x01" + SOLC), OTHER)
+        ]
+    else:
+        assert SEL not in out and OTHER not in out and keccak_hex(b"\x01" + SOLC) not in out
+    # Both codes get the same call on the state in front of the block.
+    (_, first), (_, second) = node.requests[:2]
+    assert first[0] == {
+        "from": EOA,
+        "to": A,
+        "value": "0x0",
+        "data": first[0]["data"],
+    }
+    assert first[0]["data"][10:] == second[0]["data"][10:] == "00" * 32
+
+
+def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):
+    call = Execution(5, A, A, 0, bytes.fromhex(SEL[2:]))
+    _, (_, _, options) = behavior_truth._request(call, b"\x01", SEL)
+    assert options["stateOverrides"][A] == {"balance": behavior_truth._BALANCE, "code": "0x01"}
+
+
+def test_a_missing_catalog_is_an_error(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        evaluate_behavior(tmp_path / "none.db", tmp_path / "evm-atlas", Node({}, {}))

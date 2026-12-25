@@ -143,12 +143,17 @@ def _score_types(counts: Counter[str], name: str, expected: Any, item: Any, key:
         counts[f"same_encoding_{name}"] += encoding(expected[key]) == encoding(item[key])
 
 
+def original_selector(name: str) -> str | None:
+    """The selector in a placeholder name, which differs from the one that the name hashes to."""
+    placeholder = _PLACEHOLDER.fullmatch(name)
+    return "0x" + placeholder[1] if placeholder else None
+
+
 def _functions(abi: Any) -> Iterator[tuple[str, str, dict[str, Any], bool]]:
     """Yield each function of a skeleton by selector and signature, and whether it has no name."""
     for sig, item in _declared(abi, "function").items():
-        placeholder = _PLACEHOLDER.fullmatch(item["name"])
-        selector = "0x" + placeholder[1] if placeholder else keccak256_hex(sig)[:10]
-        yield selector, sig, item, placeholder is not None
+        selector = original_selector(item["name"])
+        yield selector or keccak256_hex(sig)[:10], sig, item, selector is not None
 
 
 def _pairs(truth_abi: Any, skeleton_abi: Any) -> Iterator[tuple[str, dict[str, Any], bool, Any]]:

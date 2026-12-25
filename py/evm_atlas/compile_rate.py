@@ -40,6 +40,8 @@ class Compiled:
     error: str | None
     abi: Any = None
     storage_layout: Any = None
+    runtime: bytes = b""
+    ast: Any = None
 
 
 def needs_via_ir(source: str) -> bool:
@@ -52,14 +54,25 @@ def compile_skeleton(
     solc: str,
     source: str,
     outputs: Sequence[str] = ("abi", "storageLayout", "evm.bytecode.object"),
+    evm_version: str | None = None,
 ) -> Compiled:
     """Compile through code generation, which "stack too deep" errors need to show up.
 
-    A skeleton gets no other setting than the one it asks for.
+    A skeleton gets no other setting than the one it asks for, and `evm_version` to run on old blocks.
     """
-    settings: dict[str, Any] = {"outputSelection": {"*": {"*": list(outputs)}}}
+    # The syntax tree belongs to the file, everything else to a contract in it.
+    settings: dict[str, Any] = {
+        "outputSelection": {
+            "*": {
+                "*": [name for name in outputs if name != "ast"],
+                "": [name for name in outputs if name == "ast"],
+            }
+        }
+    }
     if needs_via_ir(source):
         settings["viaIR"] = True
+    if evm_version:
+        settings["evmVersion"] = evm_version
     request = {
         "language": "Solidity",
         "sources": {"emitted.sol": {"content": source}},
@@ -88,7 +101,14 @@ def compile_skeleton(
     if len(contracts) != 1:
         raise ValueError(f"expected a skeleton to be one contract, solc reports {len(contracts)}")
     (contract,) = contracts.values()
-    return Compiled(None, contract.get("abi"), contract.get("storageLayout"))
+    runtime = contract.get("evm", {}).get("deployedBytecode", {}).get("object", "")
+    return Compiled(
+        None,
+        contract.get("abi"),
+        contract.get("storageLayout"),
+        bytes.fromhex(runtime),
+        output.get("sources", {}).get("emitted.sol", {}).get("ast"),
+    )
 
 
 def emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str | None:
