@@ -30,6 +30,10 @@ use std::rc::Rc;
 const MAX_INSTRUCTIONS: usize = 50_000;
 /// Total basic-block visits per contract.
 const MAX_BLOCK_VISITS: usize = 4_096;
+/// Memory bytes of different states that the walk keeps to recognize a state it has seen. Past this,
+/// it goes on without remembering more, so a large contract loses time and not functions. Of 3,572
+/// deployed and generated contracts, none needs more than 368,000, and 99% need less than 2,300.
+const MAX_REMEMBERED_BYTES: usize = 1 << 19;
 /// Largest selector-derived table index that is enumerated.
 const MAX_FANOUT: u128 = 1_024;
 /// Operand stack entries kept per path; deeper entries read as unknown.
@@ -1296,6 +1300,38 @@ impl Behavior {
     }
 }
 
+/// How often each block was entered in each state.
+#[derive(Default)]
+struct Visits {
+    seen: HashMap<(usize, Machine), u8>,
+    /// The memories in `seen`, which states share until one of them writes. They stay allocated as
+    /// long as `seen` holds them, so an address names one memory.
+    memories: HashSet<*const Contents>,
+    remembered_bytes: usize,
+}
+
+impl Visits {
+    /// Count this visit and return the number so far. A state that is not remembered is always new.
+    fn count(&mut self, pc: usize, machine: &Machine) -> u8 {
+        let key = (pc, machine.clone());
+        if let Some(seen) = self.seen.get_mut(&key) {
+            *seen = seen.saturating_add(1);
+            return *seen;
+        }
+        let memory = Rc::as_ptr(&machine.memory.contents);
+        if !self.memories.contains(&memory) {
+            let bytes = machine.memory.contents.bytes.len();
+            if self.remembered_bytes + bytes > MAX_REMEMBERED_BYTES {
+                return 1;
+            }
+            self.remembered_bytes += bytes;
+            self.memories.insert(memory);
+        }
+        self.seen.insert(key, 1);
+        1
+    }
+}
+
 impl Walker<'_> {
     fn enter(&mut self, pc: usize, machine: Machine, history: History) {
         if let Some(block) = self.cfg.blocks.get(&pc) {
@@ -1318,7 +1354,7 @@ impl Walker<'_> {
     }
 
     fn run(&mut self) {
-        let mut visits: HashMap<(usize, Machine), u8> = HashMap::new();
+        let mut visits = Visits::default();
         let mut late_visits: HashMap<usize, usize> = HashMap::new();
         let mut instructions = 0usize;
         let mut late_instructions = 0usize;
@@ -1337,11 +1373,7 @@ impl Walker<'_> {
                 }
                 // Identical states only differ in their assumptions. Explore the first as is and
                 // the second without any, which covers every later one.
-                let seen = visits
-                    .entry((path.block_pc, path.machine.clone()))
-                    .or_insert(0);
-                *seen = seen.saturating_add(1);
-                match *seen {
+                match visits.count(path.block_pc, &path.machine) {
                     1 => {}
                     2 => path.history.facts = Facts::default(),
                     _ => continue,
@@ -1851,4 +1883,54 @@ fn table_index(op: u8, a: &Value, b: &Value) -> Option<Step> {
     (1..=MAX_FANOUT)
         .contains(&bound)
         .then(|| Step::Fork(step, hash.clone(), bound))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state whose first `len` bytes of memory are not zero.
+    fn state(len: usize, byte: u8) -> Machine {
+        let mut machine = Machine::at_call_start();
+        for start in (0..len).step_by(MAX_TRACKED_WRITE) {
+            let at = |n: usize| Value::constant(Word::new(n as u128));
+            let from_code = false;
+            machine
+                .memory
+                .write(&at(start), &at(MAX_TRACKED_WRITE), |_| Byte::Const {
+                    byte,
+                    from_code,
+                });
+        }
+        machine
+    }
+
+    #[test]
+    fn states_share_the_memory_they_did_not_change() {
+        let mut visits = Visits::default();
+        let machine = state(256, 1);
+        for pc in 0..100 {
+            assert_eq!(visits.count(pc, &machine), 1);
+            assert_eq!(visits.count(pc, &machine.clone()), 2);
+        }
+        assert_eq!(visits.remembered_bytes, 256);
+        assert_eq!(visits.count(0, &state(256, 2)), 1);
+        assert_eq!(visits.remembered_bytes, 512);
+    }
+
+    #[test]
+    fn remembered_memory_is_bounded() {
+        let mut visits = Visits::default();
+        let room = MAX_REMEMBERED_BYTES / MAX_MEMORY_BYTES;
+        for pc in 0..room + 10 {
+            assert_eq!(visits.count(pc, &state(MAX_MEMORY_BYTES, 1)), 1);
+        }
+        assert_eq!(visits.remembered_bytes, MAX_REMEMBERED_BYTES);
+        assert_eq!(visits.seen.len(), room);
+        // Known states are still recognized, and so are states that need no more memory.
+        assert_eq!(visits.count(0, &state(MAX_MEMORY_BYTES, 1)), 2);
+        let empty = Machine::at_call_start();
+        assert_eq!(visits.count(0, &empty), 1);
+        assert_eq!(visits.count(0, &empty), 2);
+    }
 }
