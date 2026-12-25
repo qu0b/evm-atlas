@@ -498,3 +498,39 @@ fn measuring_a_revert_string_is_not_a_fallback() {
     assert!(!dispatch(&code([0x5f, 0x5f, 0xfd])).has_fallback_or_receive);
     assert!(dispatch(&code([0x5f, 0x5f, 0xf3])).has_fallback_or_receive);
 }
+
+/// solc's via-IR pipeline moves variables to memory, so a dispatcher can carry a lot of it. What the walk
+/// may remember is limited, but that must not cost functions, whether or not each block writes.
+#[test]
+fn a_dispatcher_with_much_memory_keeps_its_functions() {
+    const FUNCTIONS: u32 = 800;
+    for writes in [false, true] {
+        let mut code = Vec::new();
+        for word in 0..32u16 {
+            // PUSH0, NOT, PUSH2 32 * word, MSTORE
+            code.extend([0x5f, 0x19, 0x61]);
+            code.extend((32 * word).to_be_bytes());
+            code.push(0x52);
+        }
+        code.extend([0x5f, 0x35, 0x60, 0xe0, 0x1c]);
+        let test_len = if writes { 16 } else { 11 };
+        let body = code.len() + FUNCTIONS as usize * test_len + 3;
+        for i in 0..FUNCTIONS {
+            if writes {
+                // PUSH2 i, PUSH0, MSTORE
+                code.push(0x61);
+                code.extend((i as u16).to_be_bytes());
+                code.extend([0x5f, 0x52]);
+            }
+            // DUP1, PUSH4 selector, EQ, PUSH2 body, JUMPI
+            code.extend([0x80, 0x63]);
+            code.extend((0x1000_0000 + i).to_be_bytes());
+            code.extend([0x14, 0x61]);
+            code.extend((body as u16).to_be_bytes());
+            code.push(0x57);
+        }
+        // PUSH0, PUSH0, REVERT, JUMPDEST, STOP
+        code.extend([0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+        assert_eq!(recovered(&code).len(), FUNCTIONS as usize, "{writes}");
+    }
+}
