@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod cfa;
 pub mod cfg;
 pub mod disasm;
@@ -5,33 +6,17 @@ pub mod emit;
 pub mod ir;
 pub mod metadata;
 pub mod opcode;
+pub mod passes;
+pub mod pipeline;
 pub mod proxy;
 pub mod selector;
 
+pub use analysis::ContractAnalysis;
+
 use cfg::ControlFlowGraph;
 use disasm::{Instruction, disassemble};
-use ir::{SymbolicSummary, analyze_symbolic};
-use metadata::{ContractMetadata, strip_metadata};
-use proxy::{ProxyInfo, detect_proxy};
-use selector::{DispatchAnalysis, analyze_dispatch_and_events};
-use serde::{Deserialize, Serialize};
+use metadata::strip_metadata;
 use tiny_keccak::{Hasher, Keccak};
-
-/// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContractAnalysis {
-    pub codehash: String,
-    pub raw_len: usize,
-    pub exec_len: usize,
-    pub instruction_count: usize,
-    pub block_count: usize,
-    pub valid_jumpdest_count: usize,
-    pub dynamic_jump_block_count: usize,
-    pub metadata: Option<ContractMetadata>,
-    pub proxy: ProxyInfo,
-    pub dispatch: DispatchAnalysis,
-    pub symbolic: SymbolicSummary,
-}
 
 /// Compute `0x` + lowercase hex keccak256 hash of `bytes`.
 pub fn keccak256_hex(bytes: &[u8]) -> String {
@@ -60,23 +45,21 @@ pub fn analyze_bytecode(
     let (exec_slice, metadata) = strip_metadata(raw_bytecode);
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
-    let proxy = detect_proxy(raw_bytecode, &insns);
-    let dispatch = analyze_dispatch_and_events(&insns, &cfg);
-    let symbolic = analyze_symbolic(&insns, &cfg);
 
-    let analysis = ContractAnalysis {
+    let analysis = ContractAnalysis::new_base(
         codehash,
-        raw_len: raw_bytecode.len(),
-        exec_len: exec_slice.len(),
-        instruction_count: insns.len(),
-        block_count: cfg.blocks.len(),
-        valid_jumpdest_count: cfg.valid_jumpdests.len(),
-        dynamic_jump_block_count: cfg.dynamic_jump_blocks.len(),
+        raw_bytecode.len(),
+        exec_slice.len(),
+        insns.len(),
+        cfg.blocks.len(),
+        cfg.valid_jumpdests.len(),
+        cfg.dynamic_jump_blocks.len(),
         metadata,
-        proxy,
-        dispatch,
-        symbolic,
-    };
+    );
+
+    let mut cx = pipeline::Cx::new(raw_bytecode, exec_slice, &insns, &cfg, analysis);
+    pipeline::Pipeline::standard().run(&mut cx);
+    let analysis = cx.analysis;
 
     (analysis, insns, cfg)
 }
