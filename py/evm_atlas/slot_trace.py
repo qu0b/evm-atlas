@@ -106,6 +106,10 @@ def _is_named(slot: int, code: bytes) -> bool:
     return any(is_constant(slot - offset, code) for offset in range(1, _NAMESPACE_SIZE))
 
 
+def _is_text(word: bytes) -> bool:
+    return all(0x20 <= byte < 0x7F for byte in word)
+
+
 class SlotResolver:
     """Attributes the slots that one call frame accessed to variables of the code it ran."""
 
@@ -123,19 +127,20 @@ class SlotResolver:
 
     def _mapping_slot(self, raw: bytes) -> int | None:
         """The slot word of a mapping hash: solc hashes `key . slot`, Vyper `slot . key`."""
-        if all(0x20 <= byte < 0x7F for byte in raw[-32:]):
-            return None  # the end of a text such as "org.example.storage.position", not a slot
-        first, last = int.from_bytes(raw[:32], "big"), int.from_bytes(raw[-32:], "big")
+        words = [raw[:32], raw[-32:]]
         if len(raw) != 64:
-            return last  # solc does not pad `string` and `bytes` keys
-        possible = [
-            slot
-            for slot in (first, last)
-            if slot < _MAX_OFFSET or self._origin(slot) or _is_named(slot, self._code)
-        ]
-        if len(possible) == 2 and self._vyper is not None:
-            return first if self._vyper else last
-        return possible[0] if len(possible) == 1 else None
+            words = words[1:]  # solc does not pad `string` and `bytes` keys
+        elif self._vyper is not None:
+            words = words[:1] if self._vyper else words[1:]
+        # A word of text such as "org.example.storage.position" is a key or part of a name, not a slot.
+        slots = [int.from_bytes(word, "big") for word in words if not _is_text(word)]
+        if len(raw) == 64:
+            slots = [
+                slot
+                for slot in slots
+                if slot < _MAX_OFFSET or self._origin(slot) or _is_named(slot, self._code)
+            ]
+        return slots[0] if len(slots) == 1 else None
 
     def resolve(self, slot: int) -> tuple[str, int] | None:
         """Return the kind and slot of the variable, or None if the code does not determine it."""

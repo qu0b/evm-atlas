@@ -123,6 +123,18 @@ def test_word_order_of_a_mapping_depends_on_the_compiler():
     assert used(unknown, [keccak(clear)], [clear]) == {("mappings", 5)}
 
 
+def test_only_the_word_that_the_compiler_puts_there_can_be_the_slot():
+    solc, vyper, unknown = (push(5) + tail for tail in (SOLC, VYPER, b""))
+    text = int.from_bytes(b"a key of thirty-two ASCII bytes.", "big")
+    # Each compiler with its own word order, and a key that looks like the end of a name.
+    for code, raw in ((solc, word(text) + word(5)), (vyper, word(5) + word(text))):
+        assert used(code, [keccak(raw)], [raw]) == {("mappings", 5)}
+        assert used(unknown, [keccak(raw)], [raw]) == {("mappings", 5)}
+    # A slot that nothing explains: the small key next to it is not taken instead.
+    for code, raw in ((solc, word(5) + word(KEY)), (vyper, word(KEY) + word(5))):
+        assert used(code, [keccak(raw)], [raw]) == set()
+
+
 def test_unrelated_hashes_explain_nothing():
     code = push(5) + SOLC
     computed, other = word(KEY) + word(KEY + 1), word(KEY) + word(5)
