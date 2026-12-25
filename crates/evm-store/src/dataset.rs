@@ -147,13 +147,17 @@ pub fn export_indexed_segment(
 
 /// Export zero-source-duplication [`SourcifyRef`] rows from SQLite `verified_ground_truth`. Ground
 /// truth from elsewhere (contracts compiled for a test catalog, for example) is not on Sourcify.
+/// `full_match` and `partial_match` are Sourcify's former names for `exact_match` and `match`.
 pub fn export_sourcify_refs_segment(
     store: &AtlasStore,
     out_path: &Path,
     chain_id: u64,
 ) -> Result<SegmentManifestEntry> {
     let mut stmt = store.conn.prepare(
-        "SELECT COALESCE(a.address, ''), v.codehash, COALESCE(v.match_type, 'match'), \
+        "SELECT COALESCE(a.address, ''), v.codehash, \
+                CASE v.match_type WHEN 'full_match' THEN 'exact_match' \
+                                  WHEN 'partial_match' THEN 'match' \
+                                  ELSE COALESCE(v.match_type, 'match') END, \
                 v.compiler, v.compiler_version \
          FROM verified_ground_truth v \
          LEFT JOIN addresses a ON a.codehash = v.codehash AND a.chain_id = ?1 \
@@ -944,10 +948,14 @@ mod tests {
     fn only_ground_truth_from_sourcify_is_a_sourcify_reference() {
         let root = temp_dir("providers");
         let mut store = AtlasStore::open_in_memory().unwrap();
-        for (i, provider) in ["sourcify", "sourcify_v2", "sourcify_export", "generated"]
-            .iter()
-            .enumerate()
-        {
+        let truth = [
+            ("sourcify", Some("full_match")),
+            ("sourcify_v2", Some("partial_match")),
+            ("sourcify_v2", Some("exact_match")),
+            ("sourcify_export", None),
+            ("generated", Some("exact_match")),
+        ];
+        for (i, (provider, match_type)) in truth.into_iter().enumerate() {
             let address = format!("0x{}", hex::encode([i as u8 + 1; 20]));
             let contract = store
                 .upsert_bytecode(&[0x60, i as u8, 0x00], Some(&address), None, "rpc", None)
@@ -955,16 +963,34 @@ mod tests {
             store
                 .conn
                 .execute(
-                    "INSERT INTO verified_ground_truth (codehash, source_provider, abi_json) VALUES (?1, ?2, '[]')",
-                    [contract.codehash.as_str(), provider],
+                    "INSERT INTO verified_ground_truth (codehash, source_provider, abi_json, match_type) VALUES (?1, ?2, '[]', ?3)",
+                    (contract.codehash.as_str(), provider, match_type),
                 )
                 .unwrap();
         }
-        let refs = export_sourcify_refs_segment(&store, &root.join("refs.ndjson"), 1).unwrap();
-        assert_eq!(refs.row_count, 3);
+        let out = root.join("refs.ndjson");
+        let refs = export_sourcify_refs_segment(&store, &out, 1).unwrap();
+        assert_eq!(refs.row_count, 4);
+        let exported = fs::read_to_string(&out).unwrap();
+        for (name, count) in [("exact_match", 2), ("match", 2)] {
+            let field = format!(r#""match_type":"{name}""#);
+            assert_eq!(exported.matches(&field).count(), count, "{name}");
+        }
         let report = store.progress_report().unwrap();
-        assert_eq!(report.tiers.sourcify_ref.unique_codehashes, 3);
+        assert_eq!(report.tiers.sourcify_ref.unique_codehashes, 4);
         assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
+
+        // Anything else says that the contract is not verified, or is unknown. Do not publish it.
+        store
+            .conn
+            .execute(
+                "UPDATE verified_ground_truth SET match_type = 'mismatch' WHERE match_type = 'full_match'",
+                [],
+            )
+            .unwrap();
+        let err = export_sourcify_refs_segment(&store, &out, 1).unwrap_err();
+        assert!(format!("{err:#}").contains("mismatch"));
+        assert_eq!(fs::read_to_string(&out).unwrap(), exported);
 
         // A typo must not turn into another kind of reference.
         let opts = ExportIndexedOptions {
