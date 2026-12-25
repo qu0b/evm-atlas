@@ -47,6 +47,7 @@ DEFAULT_QUOTAS: dict[str, int] = {
 }
 _LIST_LIMIT = 200
 _INGEST_BATCH = 25
+_PROGRESS_PAGES = 10
 _SOURCIFY_WORKERS = 3
 _SOURCIFY_INTERVAL_SECONDS = 0.25
 _SOURCIFY_RETRIES: dict[str, Any] = {"max_retries": 5, "backoff_base": 2.0}
@@ -112,6 +113,7 @@ def sample_catalog(
     per_page: int = 20,
     chain_id: int = 1,
     sleep_fn: Callable[[float], None] = time.sleep,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     """Fill per-stratum quotas from uniformly random Sourcify cursors.
 
@@ -214,6 +216,9 @@ def sample_catalog(
         with ThreadPoolExecutor(1) as lister, ThreadPoolExecutor(_SOURCIFY_WORKERS) as fetchers:
             next_page = lister.submit(list_page)
             while open_strata() and stats["pages"] < max_pages:
+                if stats["pages"] % _PROGRESS_PAGES == 0:
+                    missing = {s: quotas[s] - counts[s] for s in sorted(open_strata())}
+                    progress(f"{dict(sorted(stats.items()))} still needed: {missing}")
                 stats["pages"] += 1
                 page = next_page.result()
                 next_page = lister.submit(list_page)

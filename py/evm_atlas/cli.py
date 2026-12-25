@@ -345,6 +345,7 @@ def _run(argv: Sequence[str] | None) -> int:
                 rpc=rpc,
                 http=http,
                 max_pages=args.max_pages,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(result, indent=2))
         return 0 if result["complete"] else 1

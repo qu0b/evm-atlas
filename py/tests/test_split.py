@@ -394,7 +394,14 @@ def contract(body: str, version: str = "0.8.20", name: str = "C", **extra) -> di
     } | extra
 
 
-def sample(db: Path, chain: FakeChain, exclude: list[Path], quotas: dict, split="holdout") -> dict:
+def sample(
+    db: Path,
+    chain: FakeChain,
+    exclude: list[Path],
+    quotas: dict,
+    split: str = "holdout",
+    progress=lambda _: None,
+) -> dict:
     return sampling.sample_catalog(
         db,
         split,
@@ -406,6 +413,7 @@ def sample(db: Path, chain: FakeChain, exclude: list[Path], quotas: dict, split=
         seed=1,
         max_pages=2,
         sleep_fn=lambda _: None,
+        progress=progress,
     )
 
 
@@ -428,11 +436,13 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
     )
     chain.rate_limited = 2
     quotas = {"solidity 0.8": 5, "solidity 0.8 via-ir": 5}
-    result = sample(holdout, chain, [dev], quotas)
+    lines: list[str] = []
+    result = sample(holdout, chain, [dev], quotas, progress=lines.append)
 
     assert result["strata"] == {"solidity 0.8": 1, "solidity 0.8 via-ir": 1}
     assert result["complete"] is False
-    assert "0x" not in json.dumps(result)
+    published = json.dumps(result) + "".join(lines)
+    assert lines and "0x" not in published and "Fresh" not in published
     conn = sqlite3.connect(holdout)
     names = {row[0] for row in conn.execute("SELECT contract_name FROM verified_ground_truth")}
     sources = "".join(r[0] for r in conn.execute("SELECT sources_json FROM verified_ground_truth"))
@@ -445,6 +455,39 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, monkeypatch):
     assert check["disjoint"] is True and check["without_skeleton"] == 0
     # Negative: a catalog is never disjoint from itself.
     assert sampling.check_split(dev, [dev], GOLDEN, None)["disjoint"] is False
+
+
+def test_sampler_keeps_accepted_contracts_when_interrupted(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
+    db = tmp_path / "dev.db"
+    chain = FakeChain({"0x" + "04" * 20: contract("600160020303", name="Fresh")})
+    real_fetch, calls = sampling.fetch_codes, []
+
+    def fail_on_second_page(*args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RpcError("eth_getCode", "gone")
+        return real_fetch(*args)
+
+    monkeypatch.setattr(sampling, "fetch_codes", fail_on_second_page)
+    with pytest.raises(RpcError):
+        sample(db, chain, [], {"solidity 0.8": 5}, split="dev")
+    assert sampling.stratum_counts(db) == {"solidity 0.8": 1}
+
+
+def test_sampler_skips_pages_sourcify_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST_STUB)))
+    real_list = sampling.list_verified_contracts
+
+    def refuse_pages(http, chain_id, **kwargs):
+        if kwargs.get("sort") == "desc":
+            return real_list(http, chain_id, **kwargs)
+        raise httpx.ConnectError("429")
+
+    monkeypatch.setattr(sampling, "list_verified_contracts", refuse_pages)
+    result = sample(tmp_path / "dev.db", FakeChain({"0x" + "04" * 20: {}}), [], {"x": 1}, "dev")
+    assert result["complete"] is False
+    assert result["stats"] == {"pages": 2, "pages_failed": 2, "without_skeleton": 0}
 
 
 def test_check_split_cli_exit_code(tmp_path, capsys):
