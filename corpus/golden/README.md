@@ -10,6 +10,9 @@ This directory holds the deterministic, network-free golden ABI corpus scored by
 - No verified contract source text, verified source file, or mainnet address is included.
 - Each manifest entry records a permissive SPDX license (`MIT`) and `provenance = "synthetic"`
   under the in-git bytecode policy in `ARCHITECTURE.md`.
+- Hand-assembled bytecode must also *behave* as its ABI declares: every function succeeds on
+  zeroed arguments, and only `payable` ones accept value. `tests/golden_semantics.rs` in
+  `crates/evm-eval` executes each fixture to check this, because the scorer cannot notice it.
 - `evm-eval` rejects any manifest entry with a non-permissive license, a path escaping this
   directory, or a bytecode `codehash` that does not match the manifest.
 
