@@ -148,6 +148,21 @@ pub struct GateOutcome {
     pub passed: bool,
 }
 
+/// Raise the recorded scores and thresholds in `baseline_path` to the current scores.
+///
+/// Returns the regressions and leaves the file alone if any score is below its threshold, so
+/// recording can never lower one. The contract count may change, because new fixtures need it.
+pub fn record_baseline(corpus_dir: &Path, baseline_path: &Path) -> Result<Vec<Regression>> {
+    let scores = evaluate_corpus(&load_corpus(corpus_dir)?).scores;
+    let regressions = check_regressions(&scores, &Baseline::load(baseline_path)?);
+    if regressions.is_empty() {
+        let text = serde_json::to_string_pretty(&Baseline::from_scores(&scores))?;
+        fs::write(baseline_path, text + "\n")
+            .with_context(|| format!("write baseline {}", baseline_path.display()))?;
+    }
+    Ok(regressions)
+}
+
 /// Load the golden corpus and baseline, evaluate every contract, and enforce thresholds.
 pub fn run_gate(corpus_dir: &Path, baseline_path: &Path) -> Result<GateOutcome> {
     let corpus = load_corpus(corpus_dir)?;

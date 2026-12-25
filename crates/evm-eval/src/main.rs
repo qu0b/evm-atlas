@@ -1,5 +1,5 @@
 use clap::Parser;
-use evm_eval::gate::{GateOutcome, render_markdown_summary, run_gate};
+use evm_eval::gate::{GateOutcome, Regression, record_baseline, render_markdown_summary, run_gate};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -23,6 +23,9 @@ struct Cli {
     /// Print per-contract missed/extra selectors, events, and custom errors.
     #[arg(long)]
     verbose: bool,
+    /// Raise the baseline file to the current scores first. Fails if a score is below its threshold.
+    #[arg(long)]
+    record: bool,
 }
 
 fn print_report(outcome: &GateOutcome, verbose: bool) {
@@ -75,17 +78,18 @@ fn print_report(outcome: &GateOutcome, verbose: bool) {
     if outcome.passed {
         println!("eval-gate: PASS");
     } else {
-        for regression in &outcome.regressions {
-            println!(
-                "regression: {} actual={:.4} < threshold={:.4}",
-                regression.metric, regression.actual, regression.threshold
-            );
-        }
+        print_regressions(&outcome.regressions);
+    }
+}
+
+fn print_regressions(regressions: &[Regression]) {
+    for regression in regressions {
         println!(
-            "eval-gate: FAIL ({} regression(s))",
-            outcome.regressions.len()
+            "regression: {} actual={:.4} < threshold={:.4}",
+            regression.metric, regression.actual, regression.threshold
         );
     }
+    println!("eval-gate: FAIL ({} regression(s))", regressions.len());
 }
 
 fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result<(), String> {
@@ -110,6 +114,20 @@ fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.record {
+        match record_baseline(&cli.corpus, &cli.baseline) {
+            Ok(regressions) if regressions.is_empty() => {}
+            Ok(regressions) => {
+                print_regressions(&regressions);
+                eprintln!("eval-gate: baseline not recorded");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("eval-gate: error: {err:#}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     match run_gate(&cli.corpus, &cli.baseline) {
         Ok(outcome) => {
             print_report(&outcome, cli.verbose);

@@ -26,6 +26,9 @@ This directory holds the deterministic, network-free golden ABI corpus scored by
 - `baseline.json`: recorded current metric scores and enforced minimum thresholds. The gate exits
   non-zero if any current score falls below its threshold; raising a threshold above the current
   score therefore fails the gate by design.
+  A test also fails if a score is better than the recorded one. Then run
+  `cargo run --release -p evm-eval -- --record` and commit the file. It raises every number to the
+  current score, and refuses to if any score is below its threshold.
 
 ## Coverage
 
