@@ -457,6 +457,11 @@ impl<'a> Walker<'a> {
                 let len = Word::new(self.code.len() as u128);
                 state.stack.push(self.arena.word(len));
             }
+            // Known at every location. Clones use it at address 0 as a one-byte zero.
+            0x58 => {
+                let pc = Word::new(insn.pc as u128);
+                state.stack.push(self.arena.word(pc));
+            }
             0x3c => {
                 state.pop()?;
                 let (to, _, len) = (state.pop()?, state.pop()?, state.pop()?);

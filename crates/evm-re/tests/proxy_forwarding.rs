@@ -186,3 +186,18 @@ fn unbounded_loops_and_forks_stay_within_budget() {
     let code = ops("5b 5a 5a5a52 5a 5f 57 f4");
     assert_eq!(detect(&code).kind, ProxyKind::None);
 }
+
+/// `PC` at address 0 is a one-byte zero in some hand-written clones. Elsewhere it is not zero.
+#[test]
+fn pc_is_a_known_constant() {
+    let implementation = "11".repeat(20);
+    // calldatacopy(pc, pc, calldatasize); delegatecall(gas, impl, pc, calldatasize, pc, pc)
+    let clone = format!("58 36 81 80 37 80 80 36 82 73{implementation} 5a f4 00");
+    let info = detect(&ops(&clone));
+    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+    assert_eq!(info.static_target, Some(format!("0x{implementation}")));
+
+    // One byte further, the copy skips the first calldata byte, so the callee sees another call.
+    let shifted = detect(&ops(&format!("5b {clone}")));
+    assert_eq!(shifted.kind, ProxyKind::None);
+}
