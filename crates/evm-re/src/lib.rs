@@ -248,24 +248,27 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         let ends: BTreeMap<usize, usize> = stated.into_iter().collect(); // The largest of each start.
         let sources = sources_within_blocks(insns, cfg, &mentioned);
         let mut sources = sources.into_iter().peekable();
-        let mut data = usize::MAX..0;
+        let (mut data_start, mut data_end) = (usize::MAX, 0);
         for &pc in cfg.blocks.keys() {
             if mentioned[pc] {
-                data = usize::MAX..pc;
+                (data_start, data_end) = (usize::MAX, pc);
             } else if starts.contains(&pc) {
-                let start = if pc < data.end { data.start } else { pc };
+                if pc >= data_end {
+                    data_start = pc;
+                }
                 let end = ends.get(&pc).copied().unwrap_or(usize::MAX);
-                data = start.min(pc)..end.max(data.end);
+                data_start = data_start.min(pc);
+                data_end = data_end.max(end);
             }
             // More data can follow directly.
-            while data.end < usize::MAX
-                && let Some((start, end)) = sources.next_if(|&(start, _)| start <= data.end)
+            while data_end < usize::MAX
+                && let Some((start, end)) = sources.next_if(|&(start, _)| start <= data_end)
             {
-                if data.start <= start && (end.is_some() || start == data.end) {
-                    data.end = data.end.max(end.unwrap_or(usize::MAX));
+                if data_start <= start && (end.is_some() || start == data_end) {
+                    data_end = data_end.max(end.unwrap_or(usize::MAX));
                 }
             }
-            if jumpdests[pc] && pc >= data.end {
+            if jumpdests[pc] && pc >= data_end {
                 entries.push(pc);
             }
         }
@@ -507,6 +510,26 @@ fn stated_ranges(
         let later = &ends[ends.partition_point(|&end| end <= start)..];
         let end = later.iter().rfind(|&&end| is_stated[end - start]);
         ranges.extend(end.map(|&end| (start, end)));
+    }
+    // Data that follows directly, if a copy states its length.
+    let sources = sources_within_blocks(insns, cfg, mentioned);
+    let sources = sources
+        .into_iter()
+        .filter_map(|(start, end)| Some((start, end?, true)));
+    let mut parts: Vec<_> = (ranges.iter().map(|&(start, end)| (start, end, false)))
+        .chain(sources)
+        .collect();
+    parts.sort_unstable();
+    let (mut data_start, mut data_end) = (usize::MAX, 0);
+    for (start, end, is_source) in parts {
+        if !is_source && start > data_end {
+            data_start = start;
+        } else if is_source && !(data_start..=data_end).contains(&start) {
+            continue;
+        }
+        data_start = data_start.min(start);
+        data_end = data_end.max(end);
+        ranges.insert((start, end));
     }
     ranges
 }

@@ -20,6 +20,11 @@
     too, and with hundreds of them some number always fits as a length, so live code was hidden. An end
     is now an address where no block starts. Catalogs did not show this either: both rules gave the same
     10,491 mainnet reports. Two programs of 11 and 18 bytes did, written after reading the rule.
+  - Letting data go on up to the next address that a `PUSH` holds, although a copy states its length. The
+    address of the code behind it can come from a table or a calculation, and then that code was hidden,
+    in 6 to 18% of small generated programs with such jumps. No real contract had it. Ending data at the
+    stated length alone brought false events back in 137 of 1,921 compiled contracts: data that follows
+    directly may not start a block, because the data in front of it can end in what reads as a `PUSH`.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
   - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about

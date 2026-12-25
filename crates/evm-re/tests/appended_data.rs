@@ -477,6 +477,33 @@ fn code_behind_data_of_a_stated_length_is_kept() {
     assert!(!writes(&longer("5f3556")));
 }
 
+/// Data can end in what reads as a `PUSH` and reaches into the data behind it, so no block starts there.
+#[test]
+fn data_that_follows_other_data_is_data() {
+    // Two copies, of 0x20 bytes at 0x20 and of `length` bytes at `start`, and a jump to an argument.
+    let contract = |length: u8, start: u8, number: u8| {
+        let mut code = vec![0x60, 0x20, 0x60, 0x20, 0x5f, 0x39];
+        code.extend([0x60, length, 0x60, start, 0x5f, 0x39, 0x60, number, 0x50]);
+        code.extend(COMPUTED_JUMP);
+        code.resize(0x20, 0xfe);
+        code.extend([0x00; 0x1f]);
+        code.push(0x61); // PUSH2, at 0x3f
+        code.extend([0x00; 4]);
+        code.extend([0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00]); // 0x44: SSTORE(0, 1)
+        code
+    };
+    let writes = |code: &[u8]| {
+        let (analysis, _, _) = analyze_bytecode(code);
+        !analysis.symbolic.storage_slots.is_empty()
+    };
+    assert!(!writes(&contract(0x0a, 0x40, 0)));
+    // A number that names the `JUMPDEST` in it is there by chance.
+    assert!(!writes(&contract(0x0a, 0x40, 0x44)));
+    // The second copy ends in front of the code, or starts in the middle of it.
+    assert!(writes(&contract(0x04, 0x40, 0)));
+    assert!(writes(&contract(0x0a, 0x46, 0)));
+}
+
 /// Every block is entered once, however many blocks mention it.
 #[test]
 fn hostile_code_of_maximum_size_is_fast() {
