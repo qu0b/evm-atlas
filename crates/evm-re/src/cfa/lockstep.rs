@@ -105,6 +105,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
                 &test,
                 exit.compared.as_ref(),
                 taken,
+                || true,
                 &mut values,
             );
         }

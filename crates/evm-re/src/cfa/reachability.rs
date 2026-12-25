@@ -1,4 +1,4 @@
-use super::bounds::assume;
+use super::bounds::{always_reverts, assume};
 use super::domain::{
     AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence, StorageAccess,
     is_likely_bitmask,
@@ -173,17 +173,20 @@ fn explore_function(
                 }
                 let test = program.block_test(blk.insn_start, blk.insn_end);
                 let compared = exit.compared.as_ref();
+                let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
                 {
                     let mut state = state.clone();
-                    assume(&mut state, &test, compared, true, &mut frontier.values);
+                    let (is_required, values) = (|| reverts(false_pc), &mut frontier.values);
+                    assume(&mut state, &test, compared, true, is_required, values);
                     frontier.push(block_pc, tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
-                    assume(&mut state, &test, compared, false, &mut frontier.values);
+                    let (is_required, values) = (|| reverts(true_pc), &mut frontier.values);
+                    assume(&mut state, &test, compared, false, is_required, values);
                     frontier.push(block_pc, fpc, state);
                 }
             }
@@ -472,8 +475,18 @@ fn explore(
 
                     let test = program.block_test(blk.insn_start, blk.insn_end);
                     let (compared, values) = (exit.compared.as_ref(), &mut frontier.values);
-                    assume(&mut true_state, &test, compared, true, values);
-                    assume(&mut false_state, &test, compared, false, values);
+                    let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
+                    let is_required = || reverts(false_pc);
+                    assume(&mut true_state, &test, compared, true, is_required, values);
+                    let is_required = || reverts(true_pc);
+                    assume(
+                        &mut false_state,
+                        &test,
+                        compared,
+                        false,
+                        is_required,
+                        values,
+                    );
                     let function_side = test.function_side().filter(|_| tell_functions_apart);
                     match (function_side, true_pc, false_pc) {
                         (Some(true), Some(pc), _) => true_state.enter_function(pc),

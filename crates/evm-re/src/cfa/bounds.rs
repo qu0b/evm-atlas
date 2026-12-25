@@ -6,6 +6,7 @@
 
 use super::domain::{AbsState, AbsVal, MAX_STACK};
 use super::values::Values;
+use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use std::collections::HashMap;
 
@@ -195,13 +196,35 @@ impl BlockTest {
     }
 }
 
+/// Blocks followed to a `REVERT`. solc jumps to a shared helper for a panic, and the helper may start with
+/// a block of its own.
+const MAX_BLOCKS_TO_REVERT: usize = 4;
+
+/// Whether nothing but a `REVERT` or `INVALID` can come after the start of the block at `pc`, as far as its
+/// jumps are literal.
+pub(super) fn always_reverts(cfg: &ControlFlowGraph, mut pc: usize) -> bool {
+    for _ in 0..MAX_BLOCKS_TO_REVERT {
+        let Some(block) = cfg.blocks.get(&pc) else {
+            return false;
+        };
+        match &block.edges[..] {
+            [] => return block.ends_with_revert,
+            [only] if !block.has_dynamic_jump => pc = only.target_pc,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Narrow every copy of a value that a block tested against zero or found to be below a bound. `state` is
-/// the one after the jump, which was `taken` or not, and `compared` the last comparison.
+/// the one after the jump, which was `taken` or not, and `compared` the last comparison. `is_required` tells
+/// whether the other side of the jump only reverts.
 pub(super) fn assume(
     state: &mut AbsState,
     test: &BlockTest,
     compared: Option<&Comparison>,
     taken: bool,
+    is_required: impl Fn() -> bool,
     values: &mut Values,
 ) {
     let height = state.stack.len();
@@ -243,10 +266,14 @@ pub(super) fn assume(
         None if written_by == Some(SLOAD) => MAX_STORED_BOUND,
         None => return,
     };
-    // The length of an array is part of the check. An end that comes from elsewhere may be that of a
-    // loop over slots, such as solc's helper that clears a range of them, and then a number about which
-    // nothing is known is no index that starts at zero.
-    if !matches!(written_by, Some(SLOAD | PUSH0..=PUSH32)) {
+    // The length of an array is usually part of the check. An end that comes from elsewhere may be that of
+    // a loop over slots, such as solc's helper that clears a range of them, and then a number about which
+    // nothing is known is no index that starts at zero. But a loop goes on behind its end, and only an
+    // index that is out of bounds makes the call fail.
+    let is_shared_constant =
+        written_by.is_none() && compared.operands[greater].as_word32().is_some();
+    let is_length = matches!(written_by, Some(SLOAD | PUSH0..=PUSH32));
+    if !is_length && !(is_shared_constant && is_required()) {
         return;
     }
     let Some(high) = limit.checked_sub(u128::from(holds)) else {
