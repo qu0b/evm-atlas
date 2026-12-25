@@ -683,7 +683,9 @@ impl Machine {
             .chain(beyond.iter().copied())
             .fold(Evidence::NONE, Evidence::join);
         // Only a text has a terminator right behind its last byte, which is not where a word starts.
-        let is_terminated = cells.clone().any(|((_, at), _)| (at - data) % 32 != 0);
+        let is_terminated = cells
+            .clone()
+            .any(|((_, at), _)| !(at - data).is_multiple_of(32));
         // The unused end of its last word may have been cleared.
         let is_empty = beyond.is_empty() && cells.clone().next().is_none();
         let could_be_text = matches!(element.cleanup, None | Some(Cleanup::Bytes(_)));
