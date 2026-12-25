@@ -164,6 +164,10 @@ uv run --with duckdb evm-atlas-py sample-catalog --split dev --db "$DEV" --exclu
 uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
 ```
 
+Draw the splits one after the other. Two runs at the same time cannot exclude what the other one takes: this
+once put 2 of 244 contracts into both. Remove such contracts from the holdout, not from dev, where they may
+have been looked at.
+
 Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
 API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
