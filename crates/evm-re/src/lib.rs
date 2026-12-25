@@ -60,9 +60,12 @@ pub fn analyze_bytecode(
     let (exec_slice, metadata) = strip_metadata(raw_bytecode);
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
-    let proxy = detect_proxy(raw_bytecode, &insns);
-    let dispatch = analyze_dispatch_and_events(&insns, &cfg);
-    let symbolic = analyze_symbolic(&insns, &cfg);
+    let code = runnable_code(&insns);
+    let entry_cfg = (code.len() < insns.len()).then(|| ControlFlowGraph::build(code));
+    let code_cfg = entry_cfg.as_ref().unwrap_or(&cfg);
+    let proxy = detect_proxy(raw_bytecode, code);
+    let dispatch = analyze_dispatch_and_events(code, code_cfg);
+    let symbolic = analyze_symbolic(code, code_cfg);
 
     let analysis = ContractAnalysis {
         codehash,
@@ -79,4 +82,16 @@ pub fn analyze_bytecode(
     };
 
     (analysis, insns, cfg)
+}
+
+/// The part of a contract's instructions that the findings of a report come from.
+///
+/// Contracts that store data (SSTORE2, ERC-5202 blueprints) start with an instruction that halts.
+/// Execution starts there too, so nothing behind it can run. [`analyze_bytecode`] still returns the
+/// instructions and the CFG of all bytes, so that a listing can show the data.
+pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
+    match insns {
+        [first, ..] if first.opcode.is_halting() => &insns[..1],
+        _ => insns,
+    }
 }
