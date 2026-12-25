@@ -3,6 +3,7 @@ use super::word::{Word, fold_binary, keccak};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::num::NonZeroU32;
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -10,6 +11,8 @@ pub(super) const MAX_CALL_STRING: usize = 12;
 const MAX_COARSE_CALL_STRING: usize = 8;
 /// A loop that pushes a word per turn enters its blocks in a new context every time.
 const MAX_FINE_CONTEXTS_PER_BLOCK: usize = 128;
+/// Contracts can have hundreds of functions, which share the blocks that encode their results.
+const MAX_FUNCTION_CONTEXTS_PER_BLOCK: usize = 128;
 const MAX_KEY_LITERALS: usize = 2;
 pub(super) const MAX_MEM_RETS: usize = 4;
 /// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
@@ -350,8 +353,11 @@ impl AbsVal {
 }
 
 /// How much of the stack tells the contexts of a block apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Precision {
+    /// `Fine`, and which external function was called. solc merges equal ends of functions, and then
+    /// nothing else tells them apart: `a[key] = 1` and `b[key] = 1` differ in the slot on the stack.
+    Function,
     /// Up to `MAX_CALL_STRING` return PCs, their depths, and the depth of the stack.
     Fine,
     /// Up to `MAX_COARSE_CALL_STRING` return PCs. Recursive functions combine a few return PCs and
@@ -360,7 +366,8 @@ enum Precision {
 }
 
 /// What tells the contexts of a block apart, as one list of numbers because every state looks up its
-/// own: the block, and then three lists that end with 0 each or, for the last one, with the key.
+/// own: the block, the external function or 0, and then three lists that end with 0 each or, for the last
+/// one, with the key.
 ///
 /// 1. The block PC, and whether every path here already enforced `CALLVALUE == 0`. Guarded and
 ///    unguarded paths are never merged, which would let a guarded path mask an unguarded one.
@@ -431,11 +438,16 @@ pub(super) struct AbsState {
     /// Slots in `const_mem` whose value is a valid return-PC `JUMPDEST`, kept in sync on every
     /// write so context-key construction never has to rescan all `const_mem` entries.
     mem_returns: SlotMap<u32>,
-    /// The word stored last, if it is a constant or a storage address, and nothing else was written to
-    /// memory since.
+    /// The word stored last, if it is a constant or a storage address, also of an element of an array in
+    /// place, and nothing else was written to memory since.
     last_store: Option<ValueId>,
+    /// Where that is, if known.
+    last_store_at: Option<u64>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
+    /// PC where the external function that was called starts. None before the dispatcher has found it, and
+    /// where functions were joined.
+    function: Option<NonZeroU32>,
 }
 
 impl AbsState {
@@ -445,8 +457,17 @@ impl AbsState {
             const_mem: SlotMap::new(),
             mem_returns: SlotMap::new(),
             last_store: None,
+            last_store_at: None,
             callvalue_guarded: false,
+            function: None,
         }
+    }
+
+    /// The dispatcher has found the function that was called. Code that compares selectors later on
+    /// looks at other calls.
+    pub(super) fn enter_function(&mut self, pc: usize) {
+        let entry = || u32::try_from(pc).ok().and_then(NonZeroU32::new);
+        self.function = self.function.or_else(entry);
     }
 
     /// Removes the top of the stack. What is below the known stack is unknown.
@@ -460,6 +481,14 @@ impl AbsState {
         let mut changed = join_stack(&mut self.stack, &other.stack, ranges, values);
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
+            changed = true;
+        }
+        if self.last_store_at.is_some() && self.last_store_at != other.last_store_at {
+            self.last_store_at = None;
+            changed = true;
+        }
+        if self.function.is_some() && self.function != other.function {
+            self.function = None;
             changed = true;
         }
         if self.const_mem.0 == other.const_mem.0 {
@@ -523,6 +552,7 @@ impl AbsState {
             return;
         }
         self.last_store = None;
+        self.last_store_at = None;
         let (start, end) = match offset.range() {
             Some((low, high)) => {
                 // An offset beyond `u64` cannot alias a tracked slot.
@@ -652,6 +682,12 @@ impl AbsState {
                 if end.is_some_and(|end| end < 0x20) {
                     return None;
                 }
+                // The address of a slot behind a key is no better known than that of the key. The word
+                // stored last may be the pointer to free memory as well, which lies in front of it.
+                let is_behind = |at| offset.as_u64().is_some_and(|start| start <= at);
+                if !self.last_store_at.is_none_or(is_behind) {
+                    return None;
+                }
                 let may_be_zero = length.is_some() || end == Some(0x20);
                 nested(last_store).or_else(|| {
                     let slot = last_store.map(AbsVal::element_base).filter(is_slot);
@@ -670,7 +706,9 @@ impl AbsState {
         self.overwrite(offset, AbsVal::from_u64(32), word);
         let stored = values.get(value);
         let is_address = matches!(stored, AbsVal::Region(_));
-        self.last_store = (is_address || stored.as_word32().is_some()).then_some(value);
+        let is_slot = stored.element_base().as_word32().is_some();
+        self.last_store = (is_address || is_slot).then_some(value);
+        self.last_store_at = offset.as_u64();
     }
 }
 
@@ -712,8 +750,10 @@ pub(super) struct Frontier {
     key: Vec<u64>,
     /// States that may still be explored before new contexts become `Coarse`.
     fine_budget: usize,
-    /// Number of `Fine` contexts by block PC.
-    fine_contexts: HashMap<usize, usize>,
+    /// Whether contexts may be of `Precision::Function`.
+    tells_functions_apart: bool,
+    /// Number of contexts by block PC and precision.
+    contexts: HashMap<(usize, Precision), usize>,
 }
 
 /// What holds whenever a block is entered.
@@ -754,21 +794,38 @@ impl Frontier {
             seen: HashMap::new(),
             key: Vec::new(),
             fine_budget: max_states / 3,
-            fine_contexts: HashMap::new(),
+            tells_functions_apart: false,
+            contexts: HashMap::new(),
         }
+    }
+
+    /// Give external functions contexts of their own, and never spare states. For an exploration that is
+    /// done again in another way if it does not finish.
+    pub(super) fn tell_functions_apart(&mut self) {
+        self.fine_budget = usize::MAX;
+        self.tells_functions_apart = true;
     }
 
     /// Write the key of the context of `state` to `self.key`. Returns its precision if it is new.
     ///
-    /// Fine contexts that exist keep their states, so every state is covered by the join of its own.
+    /// Precise contexts that exist keep their states, so every state is covered by the join of its own.
     fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Option<Precision> {
-        self.write_key(block_pc, state, Precision::Fine);
-        if self.seen.contains_key(self.key.as_slice()) {
-            return None;
-        }
-        let count = self.fine_contexts.get(&block_pc);
-        if self.fine_budget > 0 && count.is_none_or(|&n| n < MAX_FINE_CONTEXTS_PER_BLOCK) {
-            return Some(Precision::Fine);
+        let by_function = self.tells_functions_apart && state.function.is_some();
+        for (precision, limit) in [
+            (Precision::Function, MAX_FUNCTION_CONTEXTS_PER_BLOCK),
+            (Precision::Fine, MAX_FINE_CONTEXTS_PER_BLOCK),
+        ] {
+            if precision == Precision::Function && !by_function {
+                continue;
+            }
+            self.write_key(block_pc, state, precision);
+            if self.seen.contains_key(self.key.as_slice()) {
+                return None;
+            }
+            let count = self.contexts.get(&(block_pc, precision));
+            if self.fine_budget > 0 && count.is_none_or(|&n| n < limit) {
+                return Some(precision);
+            }
         }
         self.write_key(block_pc, state, Precision::Coarse);
         let is_new = !self.seen.contains_key(self.key.as_slice());
@@ -779,11 +836,13 @@ impl Frontier {
         let (key, values) = (&mut self.key, &self.values);
         key.clear();
         key.push((block_pc as u64) << 1 | u64::from(state.callvalue_guarded));
+        let function = state.function.filter(|_| precision == Precision::Function);
+        key.push(function.map_or(0, |pc| pc.get().into()));
 
         // One more than the parts say, so that no entry is the 0 that ends a list.
         let entry = |upper: u64, pc: u32| ((upper << 32) | u64::from(pc)) + 1;
         let (limit, is_fine) = match precision {
-            Precision::Fine => (MAX_CALL_STRING, true),
+            Precision::Function | Precision::Fine => (MAX_CALL_STRING, true),
             Precision::Coarse => (MAX_COARSE_CALL_STRING, false),
         };
         // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion.
@@ -796,8 +855,9 @@ impl Frontier {
             };
             Some(entry(depth, values.return_pc(v)?))
         });
+        let start = key.len();
         key.extend(returns.take(limit));
-        if is_fine && key.len() <= limit {
+        if is_fine && key.len() - start < limit {
             key.push(entry(state.stack.len() as u64, 0));
         }
         key.push(0);
@@ -826,9 +886,7 @@ impl Frontier {
                 explored: true,
             };
             self.seen.insert(self.key.as_slice().into(), first);
-            if precision == Precision::Fine {
-                *self.fine_contexts.entry(block_pc).or_default() += 1;
-            }
+            *self.contexts.entry((block_pc, precision)).or_default() += 1;
         } else if let Some(seen) = self.seen.get_mut(self.key.as_slice()) {
             // A loop could extend a range on every turn. Each one has a jump that does not go forward,
             // so it is enough to give up there.

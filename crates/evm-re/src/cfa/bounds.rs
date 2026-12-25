@@ -9,13 +9,18 @@ use super::values::Values;
 use crate::disasm::Instruction;
 use std::collections::HashMap;
 
+const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
+const XOR: u8 = 0x18;
 const SLOAD: u8 = 0x54;
 const JUMPI: u8 = 0x57;
 const PUSH0: u8 = 0x5f;
+/// Compilers write a number with as few bytes as it needs, and one of 256 selectors starts with a zero.
+const PUSH3: u8 = 0x62;
+const PUSH4: u8 = 0x63;
 const PUSH32: u8 = 0x7f;
 
 /// Assumed limit of a stored number that another number has to stay below, such as the length of an
@@ -102,6 +107,8 @@ pub(super) struct BlockTest {
     comparison: Option<Compared>,
     /// Whether an odd number of `ISZERO` lies between that condition and the first one.
     is_negated: bool,
+    /// Whether the jump is taken if two numbers are equal of which one is as long as a selector.
+    is_taken_for_selector: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -166,7 +173,25 @@ impl BlockTest {
                 written_by: operands[condition].map(opcode),
             });
         }
+        let tests_equality = match opcode(condition) {
+            Some(EQ) => Some(true),
+            // Not zero if the operands differ.
+            Some(SUB | XOR) => Some(false),
+            _ => None,
+        };
+        test.is_taken_for_selector = tests_equality
+            .filter(|_| {
+                let is_selector = |name| matches!(opcode(name), Some(PUSH3 | PUSH4));
+                operands[condition].into_iter().any(is_selector)
+            })
+            .map(|is_equality| is_equality != test.is_negated);
         test
+    }
+
+    /// Which side of the jump starts a function, if this is how a dispatcher tests for one: true for the
+    /// side that is jumped to.
+    pub(super) fn function_side(&self) -> Option<bool> {
+        self.is_taken_for_selector
     }
 }
 

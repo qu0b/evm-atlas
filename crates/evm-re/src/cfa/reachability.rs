@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_STATES_TOTAL: usize = 24_000;
 /// Storage accesses and custom errors come from one exploration per contract, so it may be longer.
 const MAX_STATES_FOR_FACTS: usize = 4 * MAX_STATES_TOTAL;
+/// For the first try, which tells external functions apart.
+const MAX_STATES_BY_FUNCTION: usize = MAX_STATES_FOR_FACTS / 4;
 /// Blocks of compiled contracts have about ten instructions. Hostile ones have thousands, so a limit on
 /// states alone would allow seconds.
 const MAX_STEPS_PER_STATE: usize = 64;
@@ -248,7 +250,7 @@ pub fn run_rc_cfa(
     extra_roots: &[usize],
 ) -> CfaResult {
     let program = Program::new(insns, HashOrder::default());
-    explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL).result
+    explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL, false).result
 }
 
 /// What is known about a contract over every path from PC 0.
@@ -275,13 +277,20 @@ fn facts_in_order(
     order: HashOrder,
 ) -> (ContractFacts, OrderEvidence) {
     let program = Program::new(insns, order);
+    // Telling functions apart takes more states. Where they do not suffice, it is better to join
+    // functions than to miss some of them.
+    let mut exploration = explore(insns, cfg, &program, &[], MAX_STATES_BY_FUNCTION, true);
+    if exploration.result.hit_state_cap {
+        drop(exploration);
+        exploration = explore(insns, cfg, &program, &[], MAX_STATES_FOR_FACTS, false);
+    }
     let Exploration {
         result,
         frontier,
         mut facts,
         mut explored,
         unresolved_jump,
-    } = explore(insns, cfg, &program, &[], MAX_STATES_FOR_FACTS);
+    } = exploration;
     // Before the states below, so that only one set of them is in memory.
     let entry_constants = if result.hit_state_cap {
         drop(frontier);
@@ -328,6 +337,7 @@ fn explore(
     program: &Program<'_>,
     extra_roots: &[usize],
     max_states: usize,
+    tell_functions_apart: bool,
 ) -> Exploration {
     let mut result = CfaResult::default();
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
@@ -344,6 +354,9 @@ fn explore(
         program.return_pcs(&cfg.valid_jumpdests),
         topics,
     );
+    if tell_functions_apart {
+        frontier.tell_functions_apart();
+    }
     let mut effort = Effort::default();
     let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
@@ -461,6 +474,12 @@ fn explore(
                     let (compared, values) = (exit.compared.as_ref(), &mut frontier.values);
                     assume(&mut true_state, &test, compared, true, values);
                     assume(&mut false_state, &test, compared, false, values);
+                    let function_side = test.function_side().filter(|_| tell_functions_apart);
+                    match (function_side, true_pc, false_pc) {
+                        (Some(true), Some(pc), _) => true_state.enter_function(pc),
+                        (Some(false), _, Some(pc)) => false_state.enter_function(pc),
+                        _ => {}
+                    }
                     match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
