@@ -71,6 +71,16 @@
   there is one of the constants that the code stores. And after a legacy `try`, some static paths cannot run
   and have another stack height, so one constant is enough to know a target. Without the second exception,
   89 of 1,921 generated contracts got false findings.
+- Vyper since 0.3.10 jumps to `table[selector % n]`, and that counted as a target that is not known. It is
+  known: the table is in the code, and the bound of the index says where it ends. Reading the entries took back
+  the 4 operations. It holds only if the word that the jump takes ends exactly where the last write to memory in
+  the block did, and if an entry has as many bytes as an address in this contract. 180,000 random programs with
+  such jumps, run by an interpreter: 0 hidden; 286 of 60,000 if `MSTORE8` is not taken for a write. Not read:
+  the table of `--optimize codesize`, whose entries are found through a second table, and jumps to
+  `BYTE(31, GAS) << 6`. One dev contract each, with no false finding.
+- One of 1,921 generated contracts still reports its embedded contracts. The number of results of a call is a
+  guess, and a wrong one goes down the stack without end: 3,000,000 steps are not enough either. More steps are
+  no answer. It needs the number of results of each function, as #352 has it.
 - Still open, because of the second exception: a jump that takes a constant on one path and calldata on
   another, and a target from calldata below an argument that is a constant. Also a word that the caller stored.
 - Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,

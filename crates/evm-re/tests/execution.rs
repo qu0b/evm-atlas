@@ -525,7 +525,7 @@ fn table_jump(parts: [&str; 5], table: Table) -> (bool, bool) {
             caller: Word::MAX,
             pool: &pool,
         };
-        (0..8).any(|seed| run(&call, &mut Rng::new(seed), 200).contains(&(to + 2)))
+        (0..8).any(|seed| run(&call, &mut Rng::new(seed), 1_000).contains(&(to + 2)))
     });
     let report = analyze_bytecode(&code).0;
     (selfdestructs, report.symbolic.selfdestruct_count == 1)
@@ -539,6 +539,8 @@ fn a_jump_through_a_table_is_reported_as_it_runs() {
     let load = "5f51"; // MLOAD(0)
     let ok: Table = |ok, _| [ok; 4];
     let last: Table = |ok, to| [ok, ok, ok, to];
+    // So many instructions that no address behind them fits in a byte.
+    let long = "5f50".repeat(128);
     for (name, parts, table) in [
         ("as in Vyper", ["", two, "1e", "", load], ok),
         ("masked", ["", two, "1e", "", "5f5161ffff16"], ok),
@@ -549,6 +551,7 @@ fn a_jump_through_a_table_is_reported_as_it_runs() {
         ),
         // MSTORE8(31, argument), which the entry overwrites
         ("before", ["5f35601f53", two, "1e", "", load], ok),
+        ("longer code", ["", two, "1e", &long, load], ok),
         // MLOAD(0), then MSTORE(0, argument)
         ("after", ["", two, "1e", "", "5f515f355f52"], ok),
     ] {
@@ -558,6 +561,13 @@ fn a_jump_through_a_table_is_reported_as_it_runs() {
     let argument = "5f35608052"; // MSTORE(128, argument)
     for (name, parts, table) in [
         ("the last entry", ["", bits, "1e", "", load], last),
+        ("longer code", ["", bits, "1e", &long, load], last),
+        // CODECOPY(128, 1 + (argument & 1), 2)
+        (
+            "another table before",
+            ["600260015f3516600101608039", bits, "1e", "", load],
+            last,
+        ),
         ("no bound", ["", "5f3560011b", "1e", "", load], last),
         // The index is not multiplied, so an entry can begin in the middle of another one.
         (
