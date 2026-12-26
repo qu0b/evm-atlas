@@ -131,17 +131,16 @@ impl Evidence {
     /// `None` if the evidence does not decide the type.
     fn type_name(self, compiler: Compiler) -> Option<String> {
         let encoder_cleans = compiler.encoder_cleans;
-        let early = self.early && !compiler.cleans_early;
-        let is_cleaned = self.cleanup.is_some() && !early;
+        let is_cleaned = self.cleanup.is_some() && !self.early;
         let is_uncleaned_element = self.copied && !compiler.cleans_elements;
         if self.mixed || (!is_cleaned && (self.checked || is_uncleaned_element)) {
             return None;
         }
         let full = || Some("uint256".to_string());
         let cleanup = match self.cleanup {
-            Some(_) if early && encoder_cleans => return full(),
+            Some(_) if self.early && encoder_cleans => return full(),
             // Solidity does not convert a `bool` to anything else.
-            Some(cleanup) if !early || cleanup == Cleanup::Bool => cleanup,
+            Some(cleanup) if !self.early || cleanup == Cleanup::Bool => cleanup,
             None if !self.narrow && (self.full || encoder_cleans) => return full(),
             _ => return None,
         };
@@ -805,8 +804,6 @@ struct Compiler {
     /// solc 0.8.2 got an inliner, which can move a value into the block that encodes it, and then the
     /// optimizer drops a cleanup that changes nothing. So does the via-IR pipeline.
     encoder_cleans: bool,
-    /// Values are cleaned where they are loaded, so that this may be far from the code that encodes them.
-    cleans_early: bool,
     /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
     /// v1 copies them as they are.
     cleans_elements: bool,
@@ -823,7 +820,6 @@ impl Compiler {
             Some("solar") => {
                 return Some(Self {
                     encoder_cleans: false,
-                    cleans_early: true,
                     cleans_elements: true,
                 });
             }
@@ -840,7 +836,6 @@ impl Compiler {
             m.keys.iter().all(is_old).then_some(([0, 0, 0], true))
         });
         Some(Self {
-            cleans_early: false,
             encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
             cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
         })
@@ -1287,6 +1282,19 @@ mod tests {
             assert_eq!(of(certain.join(certain)).as_deref(), Some(name));
             assert_eq!(of(certain.join(doubt)), None, "{certain:?} {doubt:?}");
             assert_eq!(of(doubt.join(certain)), None, "{doubt:?} {certain:?}");
+        }
+    }
+
+    /// Shifting back is a mask only if every path shifted by as much before.
+    #[test]
+    fn paths_with_different_shifts_show_no_mask() {
+        let shift = |op, bytes: usize, value| binary(op, Value::number(8 * bytes), value, 0, 0);
+        let left = |bytes| shift(0x1b, bytes, Value::FULL).evidence();
+        let back = |evidence| shift(0x1c, 12, Value::Unknown(evidence)).evidence().cleanup;
+        assert_eq!(back(left(12).join(left(12))), Some(Cleanup::Uint(160)));
+        for other in [left(11), left(0), Evidence::NARROW] {
+            assert_eq!(back(left(12).join(other)), None);
+            assert_eq!(back(other.join(left(12))), None);
         }
     }
 

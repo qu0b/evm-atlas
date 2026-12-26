@@ -279,7 +279,7 @@ fn solar_cleans_where_it_loads() {
     wrong.sort();
     wrong.dedup();
     assert_eq!(wrong, ["maskedWord", "widened", "widenedOwner"]);
-    assert!(right >= 75, "{right}");
+    assert!(right >= 82, "{right}");
 }
 
 /// `x << n >> n` is a mask, and with an arithmetic shift a sign extension.
