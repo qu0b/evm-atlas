@@ -129,7 +129,7 @@ fn emit(
     errors::write_errors(&mut body, &errors, &mut structs);
     let mut slots = String::new();
     let variables = storage::write_storage(&mut slots, analysis, storage, &taken);
-    let bodies = code.map(|code| Bodies::new(code, analysis, &variables));
+    let bodies = code.map(|code| Bodies::new(code, analysis, &variables, error_sigs.clone()));
     functions::write_functions(&mut body, &functions, returns, coder, &mut structs, bodies);
     functions::write_fallbacks(&mut body, analysis, unmatched);
 

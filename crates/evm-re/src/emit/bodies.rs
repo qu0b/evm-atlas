@@ -6,11 +6,15 @@
 //! variables, and if everything that decides which way the call goes is such an expression too. So the
 //! body does what the code does in every state of the chain. Everything else keeps an empty body.
 //!
+//! The optimizer often removes what shows the type of a result, above all of constants. The word is known
+//! nevertheless, so the body returns it in `assembly`, and no type is claimed.
+//!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
 
+use super::ParsedSig;
 use super::follow::{
-    Byte, Bytes, Call, End, MAX_FORKS, Program, Source, Sources, ZERO, known, literal,
+    Byte, Bytes, Call, End, MAX_FORKS, Program, Source, Sources, ZERO, keccak, known, literal,
 };
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
@@ -20,6 +24,7 @@ use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
 use crate::selector::{FunctionEntry, Mutability};
+use std::collections::BTreeMap;
 
 /// Instructions followed per contract and per call.
 const MAX_CONTRACT_WORK: usize = 400_000;
@@ -52,6 +57,8 @@ pub(super) struct Bodies<'a> {
     insns: Vec<Instruction>,
     cfg: ControlFlowGraph,
     variables: &'a [Variable],
+    /// The declared custom errors, by selector.
+    errors: BTreeMap<[u8; 4], &'a ParsedSig>,
     /// solc hashes the key of a mapping before the slot, and others may not.
     is_solc: bool,
     budget: usize,
@@ -62,6 +69,8 @@ pub(super) struct Body {
     pub(super) text: String,
     pub(super) names_arguments: bool,
     pub(super) names_results: bool,
+    /// The types of the results, if they were not known and the body shows them.
+    pub(super) returns: Option<Vec<AbiType>>,
 }
 
 /// Statements that a call ends with.
@@ -71,6 +80,8 @@ enum Ending {
     Flag(String),
     /// `revert` with this text, or with nothing.
     Revert(String),
+    /// `revert` with this custom error.
+    Error(String),
     Other(String),
 }
 
@@ -79,6 +90,7 @@ impl Ending {
         match self {
             Self::Flag(value) => format!("return {value};"),
             Self::Revert(reason) => format!("revert({reason});"),
+            Self::Error(error) => format!("revert {error};"),
             Self::Other(text) => text.clone(),
         }
     }
@@ -87,8 +99,24 @@ impl Ending {
 /// An expression, with its Solidity type.
 type Typed = (String, String);
 
+/// What a function returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Results {
+    Types(Vec<AbiType>),
+    /// One word of a type that nothing shows.
+    Word,
+}
+
+impl Results {
+    /// Whether the results have names, because there are too many for one `return`.
+    fn are_named(&self) -> bool {
+        matches!(self, Self::Types(types) if types.len() > MAX_RETURNED_AT_ONCE)
+    }
+}
+
 struct Speller<'a> {
     variables: &'a [Variable],
+    errors: &'a BTreeMap<[u8; 4], &'a ParsedSig>,
     params: &'a [AbiType],
     is_solc: bool,
     sources: Sources,
@@ -101,6 +129,7 @@ impl<'a> Bodies<'a> {
         code: &'a [u8],
         analysis: &ContractAnalysis,
         variables: &'a [Variable],
+        errors: impl Iterator<Item = &'a ParsedSig>,
     ) -> Self {
         let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
         Self {
@@ -108,21 +137,36 @@ impl<'a> Bodies<'a> {
             cfg: ControlFlowGraph::build(&insns),
             insns,
             variables,
+            errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
             is_solc: super::returns::is_solc(code, analysis),
             budget: MAX_CONTRACT_WORK,
         }
     }
 
     /// The body of `function`, if it is understood. `params` are its parameters if its signature is
-    /// known, and `returns` the types that it is declared to return.
+    /// known, and `returns` the types of its results, as far as they are known.
     pub(super) fn body(
         &mut self,
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
-        returns: &[AbiType],
+        returns: Option<&[Option<AbiType>]>,
+    ) -> Option<Body> {
+        let errors = std::mem::take(&mut self.errors);
+        let body = self.body_with(&errors, function, params, returns);
+        self.errors = errors;
+        body
+    }
+
+    fn body_with(
+        &mut self,
+        errors: &BTreeMap<[u8; 4], &ParsedSig>,
+        function: &FunctionEntry,
+        params: Option<&[AbiType]>,
+        returns: Option<&[Option<AbiType>]>,
     ) -> Option<Body> {
         let mut speller = Speller {
             variables: self.variables,
+            errors,
             params: params.unwrap_or_default(),
             is_solc: self.is_solc,
             sources: Sources::default(),
@@ -131,15 +175,39 @@ impl<'a> Bodies<'a> {
         };
         let calldata = speller.calldata(&function.selector)?;
         let is_payable = function.mutability == Mutability::Payable;
-        let is_text = matches!(returns, [ty] if ty.canonical() == "string");
         let end = self.follow(&calldata, is_payable, &[], &mut speller.sources, MAX_FORKS);
+        let given: Option<Vec<AbiType>> = returns.and_then(|types| types.iter().cloned().collect());
+        let (results, found) = match given {
+            Some(types) => (Results::Types(types), None),
+            None => {
+                let mut returned = Vec::new();
+                returned_data(end.as_ref()?, &mut returned);
+                match returned.is_empty() {
+                    // The call always fails, which says nothing about the results.
+                    true => (Results::Types(Vec::new()), None),
+                    false => {
+                        let results = speller.results(&returned, returns)?;
+                        let found = match &results {
+                            Results::Types(types) => Some(types.clone()),
+                            Results::Word => None,
+                        };
+                        (results, found)
+                    }
+                }
+            }
+        };
+        let returns = match &results {
+            Results::Types(types) => &types[..],
+            Results::Word => &[],
+        };
+        let is_text = matches!(returns, [ty] if ty.canonical() == "string");
         let slots = speller.params.len() + returns.len();
         let is_too_wide =
             speller.params.len() > MAX_PARAMETERS || slots > MAX_PARAMETERS_AND_RESULTS;
         if is_too_wide && !matches!(end, Some(End::Revert(_))) {
             return None;
         }
-        let ending = end.and_then(|end| speller.ending(&end, params.is_some(), returns));
+        let ending = end.and_then(|end| speller.ending(&end, params.is_some(), &results));
         let text = match ending {
             Some(ending) => ending.text(),
             None if is_text => {
@@ -155,6 +223,7 @@ impl<'a> Bodies<'a> {
             text,
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
+            returns: found,
         })
     }
 
@@ -252,6 +321,26 @@ fn elementary(ty: &AbiType) -> Option<&str> {
         TypeBase::Elementary(name) if !ty.is_reference() => Some(name),
         _ => None,
     }
+}
+
+fn selector(signature: &str) -> [u8; 4] {
+    let hash = keccak(signature.as_bytes()).to_be_bytes();
+    std::array::from_fn(|i| hash[i])
+}
+
+/// The data of each `RETURN` that a call may end with.
+fn returned_data<'a>(end: &'a End, found: &mut Vec<&'a [Byte]>) {
+    match end {
+        End::Return(data) => found.push(data),
+        End::Revert(_) => {}
+        End::Either(either) => either.1.iter().for_each(|end| returned_data(end, found)),
+    }
+}
+
+/// The word that starts at byte `at` of `data`.
+fn word_at(data: &[Byte], at: usize) -> Option<Bytes> {
+    let word = data.get(at..at + 32)?;
+    Some(std::array::from_fn(|i| word[31 - i]))
 }
 
 /// Statements that revert with `reason` unless `condition` holds, and end with `other`.
@@ -408,17 +497,10 @@ impl<'a> Speller<'a> {
 
     /// What a call does that ends with `end`. If the signature is not known, a call that fails may just
     /// lack arguments.
-    fn ending(&mut self, end: &End, has_signature: bool, returns: &[AbiType]) -> Option<Ending> {
+    fn ending(&mut self, end: &End, has_signature: bool, returns: &Results) -> Option<Ending> {
         match end {
             End::Return(data) => self.returned(data, returns),
-            End::Revert(data) if has_signature => Some(Ending::Revert(match data.as_slice() {
-                [] => String::new(),
-                data => {
-                    let is_error = (data.get(..4)?.iter().zip([0x08, 0xc3, 0x79, 0xa0]))
-                        .all(|(byte, expected)| *byte == Byte::Literal(expected));
-                    literal_text(data.get(4..).filter(|_| is_error)?)?
-                }
-            })),
+            End::Revert(data) if has_signature => self.reverted(data),
             End::Revert(_) => None,
             End::Either(either) => {
                 let (question, ends) = &**either;
@@ -460,8 +542,18 @@ impl<'a> Speller<'a> {
                     (other, Ending::Revert(reason)) => {
                         Ending::Other(required(&is(true)?, &reason, &other))
                     }
+                    (Ending::Error(error), other) => Ending::Other(format!(
+                        "if ({}) {{ revert {error}; }} {}",
+                        is(true)?,
+                        other.text()
+                    )),
+                    (other, Ending::Error(error)) => Ending::Other(format!(
+                        "if ({}) {{ revert {error}; }} {}",
+                        is(false)?,
+                        other.text()
+                    )),
                     // Named results are assigned, and that does not leave the function.
-                    (yes, no) if returns.len() > MAX_RETURNED_AT_ONCE => Ending::Other(format!(
+                    (yes, no) if returns.are_named() => Ending::Other(format!(
                         "if ({}) {{ {} }} else {{ {} }}",
                         is(true)?,
                         yes.text(),
@@ -478,24 +570,108 @@ impl<'a> Speller<'a> {
         }
     }
 
+    /// `revert` with an error that is encoded as `data`.
+    fn reverted(&mut self, data: &[Byte]) -> Option<Ending> {
+        if data.is_empty() {
+            return Some(Ending::Revert(String::new()));
+        }
+        let (start, values) = data.split_at_checked(4)?;
+        let mut selector = [0; 4];
+        for (byte, out) in start.iter().zip(&mut selector) {
+            let Byte::Literal(byte) = byte else {
+                return None;
+            };
+            *out = *byte;
+        }
+        if selector == [0x08, 0xc3, 0x79, 0xa0] {
+            return Some(Ending::Revert(literal_text(values)?));
+        }
+        let error = *self.errors.get(&selector)?;
+        let values = self.values(values, &error.params)?;
+        Some(Ending::Error(format!(
+            "{}({})",
+            error.name,
+            values.join(", ")
+        )))
+    }
+
+    /// The results of a function that may return each of `returned`, if only `known_types` is known about
+    /// them. A word that is some variable, argument, or condition as a whole has its type.
+    fn results(
+        &mut self,
+        returned: &[&[Byte]],
+        known_types: Option<&[Option<AbiType>]>,
+    ) -> Option<Results> {
+        let len = returned.first()?.len();
+        let one = [None];
+        let known_types = match (known_types, len) {
+            (Some(types), _) => types,
+            (None, 0) => &[],
+            // More words than one may be the encoding of something that has no fixed size.
+            (None, _) => &one,
+        };
+        if len != 32 * known_types.len() || returned.iter().any(|data| data.len() != len) {
+            return None;
+        }
+        let types = (known_types.iter().enumerate()).map(|(number, ty)| match ty {
+            Some(ty) => Some(ty.clone()),
+            None => {
+                let words = (returned.iter()).filter_map(|data| word_at(data, 32 * number));
+                self.type_of(&words.collect::<Vec<_>>())
+            }
+        });
+        match types.collect() {
+            Some(types) => Some(Results::Types(types)),
+            None => (len == 32).then_some(Results::Word),
+        }
+    }
+
+    /// The type that `words` have as expressions, if it is one and not all of them are constants. Numbers do
+    /// not count: a `uint64` becomes a `uint256` without a trace, and nothing but its size shows that a slot
+    /// is a `uint256`. solc cleans a flag from storage before it returns it, so without that it is none.
+    fn type_of(&mut self, words: &[Bytes]) -> Option<AbiType> {
+        let mut found: Option<String> = None;
+        for word in words.iter().filter(|word| known(word).is_none()) {
+            let (_, ty) = self.typed(word)?;
+            let source = self.sources.run(word)?.source;
+            if ty == "bool" && matches!(source, Source::Load(_)) {
+                return None;
+            }
+            if found.as_ref().is_some_and(|found| *found != ty) {
+                return None;
+            }
+            found = Some(ty);
+        }
+        let found = found.filter(|ty| !ty.starts_with("uint") && !ty.starts_with("int"))?;
+        (words.iter().filter_map(known))
+            .all(|word| literal_value(word, &found).is_some())
+            .then(|| AbiType::from_return(&found))
+    }
+
     /// `return` with values of the types `returns` that are encoded as `data`.
-    fn returned(&mut self, data: &[Byte], returns: &[AbiType]) -> Option<Ending> {
+    fn returned(&mut self, data: &[Byte], returns: &Results) -> Option<Ending> {
+        let returns = match returns {
+            Results::Types(types) => &types[..],
+            Results::Word => {
+                let word = word_at(data, 0)?;
+                let value = self.spell(&word, "uint256")?;
+                return Some(Ending::Other(match known(&word) {
+                    Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
+                    None => format!(
+                        "uint256 word = {value}; assembly {{ mstore(0, word) return(0, 32) }}"
+                    ),
+                }));
+            }
+        };
+        if returns.is_empty() && data.is_empty() {
+            return Some(Ending::Other("return;".to_string()));
+        }
         if let [ty] = returns
             && ty.canonical() == "string"
         {
             return Some(Ending::Other(format!("return {};", literal_text(data)?)));
         }
-        let words = data.chunks_exact(32);
-        if returns.is_empty() || words.len() != returns.len() || !words.remainder().is_empty() {
-            return None;
-        }
-        let values: Option<Vec<String>> = (words.zip(returns))
-            .map(|(word, ty)| {
-                let word = std::array::from_fn(|i| word[31 - i]);
-                self.spell(&word, elementary(ty)?)
-            })
-            .collect();
-        let mut values = values?;
+        let mut values = self.values(data, returns).filter(|_| !returns.is_empty())?;
         Some(if values.len() > MAX_RETURNED_AT_ONCE {
             let assigned = (values.iter().enumerate())
                 .map(|(number, value)| format!("{RESULT}{number} = {value};"));
@@ -507,6 +683,16 @@ impl<'a> Speller<'a> {
         } else {
             Ending::Other(format!("return {};", values.remove(0)))
         })
+    }
+
+    /// Expressions of the types `types` that are encoded as `data`.
+    fn values(&mut self, data: &[Byte], types: &[AbiType]) -> Option<Vec<String>> {
+        if data.len() != 32 * types.len() {
+            return None;
+        }
+        (types.iter().enumerate())
+            .map(|(number, ty)| self.spell(&word_at(data, 32 * number)?, elementary(ty)?))
+            .collect()
     }
 
     /// An expression of type `ty` that is encoded as `word`.
@@ -574,7 +760,8 @@ impl<'a> Speller<'a> {
                 (run.at == 0 && run.from == 0 && run.len == if ty == "address" { 20 } else { 32 })
                     .then(|| (expression.to_string(), ty.to_string()))
             }
-            Source::Hash(..) | Source::Data(_) | Source::Behind(..) | Source::Other(..) => None,
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) => None,
+            Source::Difference(..) | Source::Other(..) => None,
         }
     }
 
@@ -716,8 +903,10 @@ mod tests {
     }
 
     fn speller<'a>(variables: &'a [Variable], params: &'a [AbiType]) -> Speller<'a> {
+        static NO_ERRORS: BTreeMap<[u8; 4], &ParsedSig> = BTreeMap::new();
         Speller {
             variables,
+            errors: &NO_ERRORS,
             params,
             is_solc: true,
             sources: Sources::default(),
@@ -894,7 +1083,7 @@ mod tests {
                 "require(arg0 == arg1); return arg2;",
             ),
         ];
-        let flag = types(&["bool"]);
+        let flag = Results::Types(types(&["bool"]));
         for (end, expected) in cases {
             let ending = speller.ending(&end, true, &flag).unwrap();
             assert_eq!(ending.text(), expected);
@@ -904,6 +1093,79 @@ mod tests {
             speller.ending(&either(&p, nothing, yes), false, &flag),
             None
         );
+    }
+
+    #[test]
+    fn results_only_have_a_type_that_the_words_show() {
+        let variables = variables(vec![
+            value("address", 20),
+            value("bool", 1),
+            value("uint64", 8),
+            value("bytes4", 4),
+        ]);
+        let params = types(&["address", "bool", "uint256"]);
+        let mut speller = speller(&variables, &params);
+        let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
+        let owner = piece(&slots[0], 0, 20, 0);
+        let (stored, count) = (piece(&slots[1], 0, 1, 0), piece(&slots[2], 0, 8, 0));
+        let tag = piece(&slots[3], 0, 4, 28);
+        let [who, flag, n] = [(0, "address"), (1, "bool"), (2, "uint256")]
+            .map(|(number, ty)| speller.argument(number, ty).unwrap());
+        let question = speller.sources.binary(0x14, &owner, &who);
+        let sum = speller.sources.unknown();
+        let word = |bytes: &Bytes| bytes.iter().rev().copied().collect::<Vec<Byte>>();
+        let mut found = |ways: &[&[Bytes]], known: Option<&[Option<&str>]>| {
+            let data: Vec<Vec<Byte>> = (ways.iter())
+                .map(|words| words.iter().flat_map(word).collect())
+                .collect();
+            let data: Vec<&[Byte]> = data.iter().map(Vec::as_slice).collect();
+            let known: Option<Vec<Option<AbiType>>> = known.map(|known| {
+                (known.iter())
+                    .map(|name| name.map(AbiType::from_return))
+                    .collect()
+            });
+            Some(match speller.results(&data, known.as_deref())? {
+                Results::Word => "a word".to_string(),
+                Results::Types(types) => super::super::types::canonical_list(&types),
+            })
+        };
+        let (zero, large) = (number(0), literal(Word::from_be_bytes([0xff; 32])));
+        let some = |text: &str| Some(text.to_string());
+        for (word, expected) in [
+            (owner, "address"),
+            (who, "address"),
+            (flag, "bool"),
+            (question, "bool"),
+            (tag, "bytes4"),
+            // A number may have been a narrower one, and a flag from storage would have been cleaned.
+            (count, "a word"),
+            (n, "a word"),
+            (stored, "a word"),
+            (zero, "a word"),
+            (sum, "a word"),
+        ] {
+            assert_eq!(found(&[&[word]], None), some(expected));
+            assert_eq!(found(&[&[word]], Some(&[None])), some(expected));
+        }
+        // All ways have to agree, and a constant has to be a value of the type.
+        assert_eq!(found(&[&[owner], &[zero]], None), some("address"));
+        assert_eq!(found(&[&[owner], &[who]], None), some("address"));
+        assert_eq!(found(&[&[owner], &[large]], None), some("a word"));
+        assert_eq!(found(&[&[owner], &[flag]], None), some("a word"));
+        assert_eq!(found(&[&[owner], &[]], None), None);
+        assert_eq!(found(&[&[], &[]], None), some(""));
+        // Several words may be the encoding of one array, unless their number is known.
+        assert_eq!(found(&[&[owner, flag]], None), None);
+        let two = |first, second| Some([first, second]);
+        let mut both = |known: Option<[Option<&str>; 2]>, words: [Bytes; 2]| {
+            found(&[&words], known.as_ref().map(|known| &known[..]))
+        };
+        assert_eq!(both(two(None, None), [owner, flag]), some("address,bool"));
+        let given = two(Some("uint8"), None);
+        assert_eq!(both(given, [zero, owner]), some("uint8,address"));
+        assert_eq!(both(given, [owner, zero]), None);
+        let one: &[Option<&str>] = &[None];
+        assert_eq!(found(&[&[owner, flag]], Some(one)), None);
     }
 
     #[test]
@@ -1017,8 +1279,9 @@ mod tests {
             has_nonpayable_guard: false,
         };
         let params = params.map(types);
-        let mut bodies = Bodies::new(&code, &analysis, &[]);
-        let body = bodies.body(&function, params.as_deref(), &types(returns))?;
+        let mut bodies = Bodies::new(&code, &analysis, &[], std::iter::empty());
+        let returns: Vec<_> = types(returns).into_iter().map(Some).collect();
+        let body = bodies.body(&function, params.as_deref(), Some(&returns))?;
         Some(body.text)
     }
 
@@ -1028,6 +1291,14 @@ mod tests {
         let body = |mutability| body(returned, mutability, Some(&[]), &["uint256"]);
         assert_eq!(body(Mutability::View).as_deref(), Some("return 0;"));
         assert_eq!(body(Mutability::Payable), None);
+    }
+
+    #[test]
+    fn results_that_are_not_declared_are_not_dropped() {
+        let body = |code, returns: &[&str]| body(code, Mutability::View, Some(&[]), returns);
+        assert_eq!(body("602a 5f 52 6020 5f f3", &[]), None);
+        assert_eq!(body("5f 5f f3", &[]).as_deref(), Some("return;"));
+        assert_eq!(body("5f 5f f3", &["uint256"]), None);
     }
 
     #[test]

@@ -153,7 +153,7 @@ pub(crate) fn write_functions(
         let _ = writeln!(
             out,
             "    // A body is only written if it does what the code does for all arguments and in every state. An
-    // empty one was not recovered."
+    // empty one was not recovered. `assembly` returns a word whose type the code does not show."
         );
     }
     for row in rows {
@@ -167,9 +167,29 @@ pub(crate) fn write_functions(
         });
         let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
         let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
-        let (declared, note) = declared_returns(sig_params, returned, coder);
+        let (mut declared, note) = declared_returns(sig_params, returned, coder);
         let known_params = row.sig.as_ref().map(|sig| sig.params.as_slice());
-        let body = (bodies.as_mut()).and_then(|bodies| bodies.body(func, known_params, &declared));
+        // Without a type, the body may show what it is.
+        let is_unknown = |name: &String| name.contains(UNKNOWN);
+        let wanted: Option<Vec<Option<AbiType>>> = if returned.is_empty() {
+            None
+        } else if returned.iter().any(is_unknown) {
+            let known = |name: &String| (name != UNKNOWN).then(|| AbiType::from_return(name));
+            Some(returned.iter().map(known).collect())
+        } else {
+            Some(declared.iter().cloned().map(Some).collect())
+        };
+        let body = (bodies.as_mut())
+            .and_then(|bodies| bodies.body(func, known_params, wanted.as_deref()))
+            .filter(|body| match &body.returns {
+                Some(types) => {
+                    coder.declarable_returns(sig_params, types.clone()).as_ref() == Some(types)
+                }
+                None => true,
+            });
+        let found = body.as_ref().and_then(|body| body.returns.clone());
+        let note = if found.is_some() { String::new() } else { note };
+        declared = found.unwrap_or(declared);
         let names_results = body.as_ref().is_some_and(|body| body.names_results);
         let results = render_returns(&declared, names_results, structs);
         if body.as_ref().is_some_and(|body| body.names_arguments) {
@@ -278,5 +298,51 @@ mod tests {
         assert_eq!(declared(Some(refused), true), "");
         assert!(declared(None, true).contains("fallback() external payable"));
         assert_eq!(declared(None, false), "");
+    }
+
+    /// solc has no stack for too many results, whether their types are known or only the body shows them.
+    #[test]
+    fn results_that_cannot_be_declared_are_not_returned() {
+        // Returns `count` times the caller, which is an address.
+        let returned = |count: usize, types: &[&str], coder| {
+            let words = (0..count).map(|number| format!("3361{:04x}52", 32 * number));
+            let start = "5f3560e01c63123456781461001057005b";
+            let end = format!("61{:04x}5ff3", 32 * count);
+            let code = hex::decode(start.to_string() + &words.collect::<String>() + &end).unwrap();
+            let mut analysis = crate::analyze_bytecode(&code).0;
+            analysis.dispatch.functions = vec![FunctionEntry {
+                selector: "0x12345678".to_string(),
+                entry_pc: 0x10,
+                mutability: Mutability::View,
+                reachable_blocks: 1,
+                has_dynamic_jumps: false,
+                has_nonpayable_guard: false,
+            }];
+            let types = types.iter().map(ToString::to_string).collect();
+            let returns = BTreeMap::from([("0x12345678".to_string(), types)]);
+            let rows = plan(&analysis, &BTreeMap::new(), "Contract");
+            let bodies = Bodies::new(&code, &analysis, &[], std::iter::empty());
+            let taken = BTreeSet::new();
+            let mut structs = StructRegistry::new(&taken);
+            let mut out = String::new();
+            write_functions(&mut out, &rows, &returns, coder, &mut structs, Some(bodies));
+            let line = out.lines().find(|line| line.contains("function")).unwrap();
+            let is_declared = line.contains(") external view returns (address");
+            assert_eq!(is_declared, line.contains("msg.sender"), "{line}");
+            assert_eq!(
+                is_declared,
+                !line.contains(" returns=") && !line.contains("Struct"),
+                "{line}"
+            );
+            is_declared
+        };
+        assert!(returned(1, &["?"], AbiCoder::V2));
+        assert!(returned(12, &["?"; 12], AbiCoder::V2));
+        assert!(!returned(13, &["?"; 13], AbiCoder::V2));
+        assert!(!returned(13, &["address"; 13], AbiCoder::V2));
+        assert!(returned(7, &["?"; 7], AbiCoder::V1));
+        assert!(returned(7, &["address"; 7], AbiCoder::V1));
+        assert!(!returned(8, &["?"; 8], AbiCoder::V1));
+        assert!(!returned(8, &["address"; 8], AbiCoder::V1));
     }
 }

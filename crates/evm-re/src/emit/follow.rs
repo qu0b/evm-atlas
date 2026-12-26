@@ -41,6 +41,8 @@ pub(super) enum Source {
     IsNotZero(Term),
     /// Whether two words are in this relation: `LT`, `SLT`, or `EQ`.
     Compared(u8, Term, Term),
+    /// `SUB` or `XOR` of two words, which is zero if they are equal. solc jumps on it instead of `EQ ISZERO`.
+    Difference(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
     /// Anything else, with a number of its own, and whether it is zero or one.
@@ -89,7 +91,7 @@ fn small(bytes: &Bytes) -> Option<usize> {
     known(bytes)?.as_usize().filter(|&n| n < 1 << 31)
 }
 
-fn keccak(bytes: &[u8]) -> Word {
+pub(super) fn keccak(bytes: &[u8]) -> Word {
     let mut hash = [0; 32];
     let mut hasher = Keccak::v256();
     hasher.update(bytes);
@@ -140,7 +142,9 @@ impl Sources {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
             Source::IsZero(a) | Source::IsNotZero(a) => 1 + self.depth(a),
-            Source::Hash(a, b) | Source::Compared(_, a, b) => 1 + self.depth(a).max(self.depth(b)),
+            Source::Hash(a, b) | Source::Compared(_, a, b) | Source::Difference(_, a, b) => {
+                1 + self.depth(a).max(self.depth(b))
+            }
             _ => 0,
         };
         if depth > MAX_DEPTH {
@@ -238,6 +242,12 @@ impl Sources {
         }
         if known(bytes).is_some() {
             return literal(Word::ONE);
+        }
+        if let Some(run) = self.run(bytes)
+            && let Source::Difference(_, a, b) = run.source
+            && run.len == 32
+        {
+            return self.binary(0x14, &self.bytes(a), &self.bytes(b));
         }
         if self.is_bool(bytes)
             && let Some(run) = self.run(bytes)
@@ -360,6 +370,10 @@ impl Sources {
         };
         match op {
             0x10..=0x14 => found.unwrap_or_else(|| self.compared(op, a, b)),
+            0x03 | 0x18 => found.unwrap_or_else(|| {
+                let (a, b) = (self.term(a), self.term(b));
+                self.word(Source::Difference(op, a, b), 32)
+            }),
             _ => found.unwrap_or_else(|| self.other(false)),
         }
     }
@@ -832,6 +846,17 @@ mod tests {
         assert!(matches!(source("15 15 15"), Some(Source::IsZero(_))));
         assert!(matches!(source("15 15 15 15"), Some(Source::IsNotZero(_))));
         assert!(matches!(source("5f 14"), Some(Source::IsZero(_))));
+        // Two words are equal if their difference is zero, and only then.
+        for difference in ["03 15", "18 15", "90 03 15"] {
+            let source = source(difference);
+            assert!(matches!(source, Some(Source::Compared(0x14, ..))));
+        }
+        assert!(matches!(source("03 15 15"), Some(Source::IsZero(_))));
+        assert!(matches!(source("03 60ff 16 15"), Some(Source::IsZero(_))));
+        assert!(matches!(source("01 15"), Some(Source::IsZero(_))));
+        let known_result = |body: &str| known(&word(body)?.0);
+        assert_eq!(known_result("60ff 17 5f 03 15"), Some(Word::ZERO));
+        assert_eq!(known_result("60ff 16 610100 18 15"), Some(Word::ZERO));
     }
 
     #[test]
