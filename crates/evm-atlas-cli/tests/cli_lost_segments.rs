@@ -301,6 +301,43 @@ fn the_first_commands_that_write_an_index_take_turns() {
     }
 }
 
+/// Waiting for others is not enough: they have to wait as well, until the report is written.
+#[test]
+fn a_rollup_keeps_the_lock_until_its_report_is_written() {
+    let bucket = Bucket::new("kept");
+    // Enough rows that reading them takes much longer than the pause below.
+    let staged = bucket.0.join("staging/indexed/a.ndjson");
+    let row = fs::read_to_string(&staged).unwrap();
+    let rows = (0..50_000).map(|n| row.replacen(&"11".repeat(20), &format!("{n:040x}"), 1));
+    fs::write(&staged, rows.collect::<String>()).unwrap();
+    let report = bucket.0.join("index/progress.json");
+    fs::create_dir(bucket.0.join("index")).unwrap();
+    let lock = fs::File::create(bucket.0.join("index/.promote.lock")).unwrap();
+
+    let command = "progress rollup --indexed staging/indexed/ --out index/progress.json";
+    // On a busy machine, a whole rollup can pass between two looks at the lock.
+    let seen = (0..20).any(|_| {
+        let _ = fs::remove_file(&report);
+        let mut rollup = bucket.command(command);
+        let mut rollup = rollup.stdout(Stdio::null()).spawn().unwrap();
+        let mut is_locked = false;
+        while !is_locked && rollup.try_wait().unwrap().is_none() {
+            sleep(Duration::from_millis(1));
+            is_locked = lock.try_lock().is_err();
+            lock.unlock().unwrap();
+        }
+        if is_locked {
+            lock.lock().unwrap();
+            let is_written = report.exists();
+            lock.unlock().unwrap();
+            assert!(is_written, "the lock was released too early");
+        }
+        assert!(ends(rollup));
+        is_locked
+    });
+    assert!(seen, "the rollup never had the lock");
+}
+
 #[test]
 fn what_the_commands_print_is_the_same_as_text_and_as_json() {
     let bucket = Bucket::new("printed");
