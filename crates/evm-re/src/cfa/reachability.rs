@@ -3,11 +3,12 @@ use super::domain::{
     AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence,
     ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
-use super::step::{Exit, Facts, Program, step_insn};
+use super::step::{Exit, Facts, Program, private_memory, step_insn};
 use super::word::Word;
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 
 const MAX_STATES_TOTAL: usize = 24_000;
 /// Storage accesses and custom errors come from one exploration per contract, so it may be longer.
@@ -296,10 +297,18 @@ pub fn run_rc_cfa(
     explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL, false).result
 }
 
+/// What is known at the start of each block.
+pub(crate) struct Constants {
+    /// Empty when the exploration was cut short, because a missed path could disagree.
+    pub(crate) at_entry: EntryConstants,
+    /// Memory that was assumed to be out of reach of computed addresses, see [`private_memory`].
+    pub(crate) private_memory: Range<u64>,
+}
+
 /// What is known about a contract over every path from PC 0.
 pub(crate) struct ContractFacts {
-    /// Empty when the exploration was cut short, because a missed path could disagree.
-    pub(crate) entry_constants: EntryConstants,
+    /// Those that hold for any code, and for a contract with private memory those that rest on it.
+    pub(crate) constants: Vec<Constants>,
     pub(crate) storage: BTreeSet<StorageAccess>,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
@@ -312,11 +321,35 @@ pub(crate) struct ContractFacts {
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
-    let (facts, evidence) = facts_in_order(insns, cfg, HashOrder::default());
+    let explore = |order, private| facts_in_order(insns, cfg, order, private);
+    let (mut facts, evidence) = explore(HashOrder::default(), 0..0);
     // Which order the contract uses is only known after all of it was explored.
-    match evidence.conclusion() {
-        Some(order) => facts_in_order(insns, cfg, order).0,
-        None => facts,
+    let order = evidence.conclusion();
+    if let Some(order) = order {
+        facts = explore(order, 0..0).0;
+    }
+    let private = private_memory(insns);
+    // Without constants, the budget was used up, and hostile code should not get another one.
+    if !private.is_empty() && facts.constants.iter().any(|c| !c.at_entry.is_empty()) {
+        facts.extend(explore(order.unwrap_or_default(), private).0);
+    }
+    facts
+}
+
+impl ContractFacts {
+    /// Add findings that rest on an assumption. Where jumps lead does not.
+    fn extend(&mut self, assumed: Self) {
+        self.constants.extend(assumed.constants);
+        self.storage.extend(assumed.storage);
+        self.data_words.extend(assumed.data_words);
+        self.calldata_offsets.extend(assumed.calldata_offsets);
+        for log in assumed.log_topics {
+            let is_same =
+                |l: &ResolvedLogTopic| (&l.topic0, l.log_arity) == (&log.topic0, log.log_arity);
+            if !self.log_topics.iter().any(is_same) {
+                self.log_topics.push(log);
+            }
+        }
     }
 }
 
@@ -324,8 +357,9 @@ fn facts_in_order(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     order: HashOrder,
+    private_memory: Range<u64>,
 ) -> (ContractFacts, OrderEvidence) {
-    let program = Program::new(insns, order);
+    let program = Program::new(insns, order).assuming_private(private_memory.clone());
     // Telling functions apart takes more states. Where they do not suffice, it is better to join
     // functions than to miss some of them.
     let mut exploration = explore(insns, cfg, &program, &[], MAX_STATES_BY_FUNCTION, true);
@@ -341,7 +375,7 @@ fn facts_in_order(
         unresolved_jump,
     } = exploration;
     // Before the states below, so that only one set of them is in memory.
-    let entry_constants = if result.hit_state_cap {
+    let at_entry = if result.hit_state_cap {
         drop(frontier);
         EntryConstants::new()
     } else {
@@ -367,7 +401,10 @@ fn facts_in_order(
     let mut log_topics = result.resolved_log_topics;
     log_topics.append(&mut facts.log_topics);
     let known = ContractFacts {
-        entry_constants,
+        constants: vec![Constants {
+            at_entry,
+            private_memory,
+        }],
         storage: facts.storage,
         data_words: facts.data_words,
         log_topics,

@@ -14,7 +14,7 @@ use evm_re::ir::{StorageAccessKind, StorageSlotSummary};
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{analyze_bytecode, keccak256_hex};
 use oracle::constants::Constants;
-use oracle::generate::{Rng, interesting_words, program};
+use oracle::generate::{Rng, interesting_words, program, program_behind};
 use oracle::{Halt, Input, Machine, U256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -444,20 +444,24 @@ fn compiled_contracts_do_what_the_analysis_says() {
     });
 }
 
-#[test]
-fn generated_programs_stay_within_the_reachable_set() {
-    let pool = interesting_words();
-    let seeds: Vec<u64> = (0..3_000).collect();
+/// Runs programs of `generate` with words from `pool` as input, and returns how many had a known reachable
+/// set and how often they jumped.
+fn check_generated(
+    seeds: u64,
+    pool: &[U256],
+    generate: impl Fn(&mut Rng) -> Vec<u8> + Sync,
+) -> (usize, usize) {
+    let seeds: Vec<u64> = (0..seeds).collect();
     let checked = in_parallel(&seeds, |&seed| {
         let mut rng = Rng(seed);
-        let code = program(&mut rng);
+        let code = generate(&mut rng);
         let claims = Claims::new(&code);
         if claims.from_start.1 {
             return None;
         }
         let mut jumps = 0;
         for _ in 0..8 {
-            let input = Input::random(&mut rng, &[], &pool);
+            let input = Input::random(&mut rng, &[], pool);
             let run = execute(&code, &input, GENERATED_STEPS);
             jumps += run.path.iter().filter(|(_, op)| *op == 0x56).count();
             let found = violations(&claims, &input, &run);
@@ -472,9 +476,31 @@ fn generated_programs_stay_within_the_reachable_set() {
         }
         Some(jumps)
     });
-    let complete = checked.iter().flatten().count();
-    let jumps: usize = checked.iter().flatten().sum();
+    (
+        checked.iter().flatten().count(),
+        checked.iter().flatten().sum(),
+    )
+}
+
+#[test]
+fn generated_programs_stay_within_the_reachable_set() {
+    let (complete, jumps) = check_generated(3_000, &interesting_words(), program);
     assert!(complete > 800 && jumps > 8_000, "{complete}, {jumps}");
+}
+
+/// Behind `mstore(0x40, 0xe0)` and the question for a selector, solc keeps variables between `0x80` and `0xe0`
+/// and reaches them by literals only. These programs also write there with addresses from the call data.
+#[test]
+fn generated_programs_may_write_to_memory_that_looks_private() {
+    let prologue = [
+        0x60, 0xe0, 0x60, 0x40, 0x52, 0x60, 4, 0x36, 0x10, 0x60, 12, 0x57, 0x5b,
+    ];
+    let offsets = [0x80, 0x80, 0xa0, 0x20, 0x60];
+    let generate = |rng: &mut Rng| program_behind(rng, &prologue, &offsets);
+    let mut pool = interesting_words();
+    pool.extend([0x80, 0xa0].repeat(10).into_iter().map(U256::from));
+    let (complete, jumps) = check_generated(1_500, &pool, generate);
+    assert!(complete > 200 && jumps > 1_000, "{complete}, {jumps}");
 }
 
 #[test]

@@ -18,9 +18,7 @@
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use crate::cfa::{
-    ContractFacts, EntryState, Word, fold_binary, fold_unary, private_memory, returns_data,
-};
+use crate::cfa::{ContractFacts, EntryState, Word, fold_binary, fold_unary, returns_data};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
@@ -125,7 +123,7 @@ pub(super) fn recover_revert_selectors(
         symbols: Vec::new(),
         choices: Vec::new(),
         tests: 0,
-        private_memory: private_memory(insns),
+        private_memory: 0..0,
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
         entry_memory: &BTreeMap::new(),
@@ -133,8 +131,12 @@ pub(super) fn recover_revert_selectors(
         only_mention: only_mentions(insns, cfg),
     };
     let unknown = EntryState::default();
-    for &pc in cfg.blocks.keys() {
-        tracer.trace(pc, facts.entry_constants.get(&pc).unwrap_or(&unknown));
+    for constants in &facts.constants {
+        tracer.private_memory = constants.private_memory.clone();
+        tracer.budget = MAX_TRACE_INSNS;
+        for &pc in cfg.blocks.keys() {
+            tracer.trace(pc, constants.at_entry.get(&pc).unwrap_or(&unknown));
+        }
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     tracer.selectors.iter().map(hex_selector).collect()
@@ -147,7 +149,7 @@ struct Tracer<'a> {
     choices: Vec<Choice>,
     /// Number of comparisons seen.
     tests: usize,
-    /// Memory that no address reaches unless it is a literal.
+    /// Memory that is assumed to be out of reach of addresses that are no literals.
     private_memory: Range<u64>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,

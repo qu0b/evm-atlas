@@ -38,7 +38,7 @@ pub(super) struct Program<'a> {
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
     return_pcs: OnceCell<Rc<[u64]>>,
-    /// Memory that only literal addresses reach.
+    /// Memory that is assumed to be reached by literal addresses only.
     private_memory: Range<u64>,
 }
 
@@ -52,7 +52,15 @@ impl<'a> Program<'a> {
             tests: RefCell::new(HashMap::new()),
             hash_order,
             return_pcs: OnceCell::new(),
-            private_memory: private_memory(insns),
+            private_memory: 0..0,
+        }
+    }
+
+    /// The same contract, if no write to a computed address reaches this memory.
+    pub(super) fn assuming_private(self, private_memory: Range<u64>) -> Self {
+        Self {
+            private_memory,
+            ..self
         }
     }
 
@@ -133,6 +141,9 @@ const FIRST_VARIABLE: u16 = 0x80;
 /// solc only moves variables there if it knows that inline assembly keeps to memory it allocated
 /// (`memoryguard`), and it addresses them by literals. So no write to an address that was computed
 /// reaches them. The heap begins behind them.
+///
+/// Other code can begin like this and write anywhere. So what follows from it may only add findings, and
+/// must not decide which code runs.
 pub(crate) fn private_memory(insns: &[Instruction]) -> Range<u64> {
     let start = heap_start(insns).unwrap_or(FIRST_VARIABLE);
     FIRST_VARIABLE.into()..start.max(FIRST_VARIABLE).into()
