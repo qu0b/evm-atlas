@@ -10,6 +10,9 @@ hash them. The first entry follows a sentinel, 1. Nothing is stored behind it, s
 **What holds.** solc computes the length of a key with its slot as `end - start`. Assembly that writes a few words has a
 literal length. So a literal number of three or more whole words says nothing about the last one.
 
+**Tried and left out.** A literal length of one word is exact if the range starts where the last word was stored, also at
+an address that nobody knows. Counting it changes not one byte in the reports of 4,246 dev and 4,508 blind contracts.
+
 **For the next one.** 18 small programs, 13 lookalikes, and whole reports of 4,868 active contracts did not contain this
 case. The scores of the full set of verified contracts did, as one more "wrong" mapping. Read each of them, also if a
 rounded precision does not move much.
