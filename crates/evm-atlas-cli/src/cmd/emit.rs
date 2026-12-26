@@ -81,7 +81,7 @@ fn resolve_names(analysis: &ContractAnalysis, sigs_db: Option<&Path>) -> Result<
 ///
 /// An unusable database only costs the names, so it is a warning. A locked one is an error: the
 /// same command would name everything a moment later, and its output must not depend on timing.
-/// Names that do not hash to their selector or topic are left out, with a warning.
+/// Names that are not the signature of their selector or topic are left out, with a warning.
 fn names_in_db(
     selectors: &[String],
     topics: &[String],
@@ -101,7 +101,7 @@ fn names_in_db(
                 // The text can be of any length and contain control characters.
                 let start: String = text.chars().take(80).collect();
                 eprintln!(
-                    "warning: ignored {} names in signature db {} that do not hash to their key, \
+                    "warning: ignored {} names in signature db {} that are not the signature of their key, \
                      for example {start:?} for {key}",
                     removed.len(),
                     sigs_db.display()

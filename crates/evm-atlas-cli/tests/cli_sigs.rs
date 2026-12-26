@@ -303,6 +303,37 @@ fn emit_leaves_out_names_that_do_not_hash_to_their_key() {
     assert!(stderr.len() < 1_000, "{} bytes", stderr.len());
 }
 
+/// The parser of the emitter skips parameter names and spaces. A contract can choose its selectors so
+/// that a text with them hashes to one, and would then be shown as the harmless function in it.
+#[test]
+fn emit_does_not_read_another_signature_out_of_a_name() {
+    let dir = TempDir::new("disguised-names");
+    let path = dir.0.join("sigs.redb");
+    let function = "transfer(address to,uint256 amount)";
+    let event = "Transfer(address from,address to,uint256 amount)";
+    let (selector, topic) = (
+        &evm_re::keccak256_hex(function.as_bytes())[..10],
+        evm_re::keccak256_hex(event.as_bytes()),
+    );
+    write_signatures(&path, &[(selector, &[function])], &[(&topic, &[event])])
+        .expect("write signature db");
+    let transfer = evm_re::keccak256_hex(TRANSFER.as_bytes());
+    let bytecode = token_bytecode()
+        .replace("18160ddd", &selector[2..])
+        .replace(&transfer[2..], &topic[2..]);
+    let output = spawn_emit(&bytecode, &path)
+        .wait_with_output()
+        .expect("wait for evm-atlas");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+    let unresolved = format!("function unresolved_{}", &selector[2..]);
+    assert!(stdout.contains(&unresolved), "{stdout}");
+    assert!(stdout.contains("UnknownEvent_"), "{stdout}");
+    assert!(!stdout.to_lowercase().contains("transfer("), "{stdout}");
+    assert!(stderr.contains("ignored 2 names"), "{stderr}");
+}
+
 /// `many_msg_babbage(bytes1)` was made to have the selector of `transfer`, and is in public lists.
 /// It must not name the function of every token, whatever the order in the database.
 #[test]

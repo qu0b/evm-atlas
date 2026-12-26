@@ -419,17 +419,22 @@ fn validate_entries(
     Ok(())
 }
 
-/// Remove every signature whose text does not hash to its key and return them with that key.
+/// Remove everything that is not the signature of its key and return it with that key.
 ///
-/// [`import_signatures`] never stores one, but [`SigLookup`] returns what the file says, and other
-/// tools can have written that: by mistake, or to give a function a harmless name. Texts with
-/// parameter names, spaces, or aliases such as `uint` hash to something else and are removed too.
+/// [`import_signatures`] never stores such a text, but [`SigLookup`] returns what the file says, and
+/// other tools can have written that: by mistake, or to give a function a harmless name.
+///
+/// The hash alone does not show it. Whoever writes a contract chooses its selectors, so
+/// `transfer(address to,uint256 amount)` can be the text behind one of them. The emitter skips the
+/// parameter names and would declare `transfer(address,uint256)`, which has another selector.
 pub fn remove_false_names(names: &mut SigMap) -> Vec<(String, String)> {
     let mut removed = Vec::new();
     names.retain(|key, sigs| {
         let norm = normalize_key(key);
         for sig in std::mem::take(sigs) {
-            if normalize_key(&evm_re::keccak256_hex(sig.as_bytes())).starts_with(&norm) {
+            if is_canonical_signature(&sig)
+                && normalize_key(&evm_re::keccak256_hex(sig.as_bytes())).starts_with(&norm)
+            {
                 sigs.push(sig);
             } else {
                 removed.push((key.clone(), sig));

@@ -1215,6 +1215,39 @@ fn only_texts_that_hash_to_their_key_are_kept() {
     assert!(remove_false_names(&mut names).is_empty());
 }
 
+/// Whoever writes a contract chooses its selectors, so any text has one that it hashes to. The
+/// emitter reads a signature out of these texts, and that one belongs to another selector.
+#[test]
+fn a_text_that_hashes_to_its_key_must_still_be_a_signature() {
+    for text in [
+        "transfer(address to,uint256 amount)",
+        "transfer(address, uint256)",
+        "transfer(address,uint)",
+        "transfer(address calldata,uint256)",
+        "function transfer(address,uint256)",
+        "transfer(address,uint256) ",
+        "transfer(tuple(address,uint256))",
+        "transfer",
+        "\u{1b}[2J()",
+        "",
+    ] {
+        for key in [selector_for(text), topic_for(text)] {
+            let mut names: SigMap = [(key.clone(), vec_of(&[text]))].into();
+            let removed = remove_false_names(&mut names);
+            assert_eq!(removed, [(key, text.to_string())]);
+            assert!(names.is_empty(), "{text:?}");
+        }
+    }
+    for text in ["a()", "$b_1((address,uint256[2])[],bytes)"] {
+        for key in [selector_for(text), topic_for(text)] {
+            let mut names: SigMap = [(key, vec_of(&[text]))].into();
+            let before = names.clone();
+            assert!(remove_false_names(&mut names).is_empty());
+            assert_eq!(names, before);
+        }
+    }
+}
+
 /// Two texts with the same selector are both true: 4 bytes cannot tell them apart.
 #[test]
 fn colliding_names_are_both_kept_in_order() {
