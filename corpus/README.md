@@ -369,7 +369,8 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 - Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
   is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
 - `--rare-settings` also draws revert strings (`debug` or `strip`), single optimizer steps, pipelines for the
-  Yul optimizer (`optimizerSteps`, from solc 0.6.7 on: `u`, none, or steps in any order), and from solc 0.8.35
+  Yul optimizer (`optimizerSteps`, from solc 0.6.7 on: `u`, none, or steps in any order), metadata without a
+  hash or with one of Swarm (from solc 0.6.0 on) or no metadata at all (from 0.8.18 on), and from solc 0.8.35
   on the experimental SSA code generator. Few contracts use these, but they lay out code and data in ways that
   ordinary settings do not. Some contracts also keep two error selectors in one constant and
   choose one by where they store it, as Solady does. With via-IR, half of them have functions with more variables

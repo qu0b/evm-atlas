@@ -705,6 +705,14 @@ def test_rare_settings_are_those_that_the_version_supports(version):
     assert any("inliner" in d for d in details) == (version >= (0, 8, 5))
     pipelines = [d["yulDetails"].get("optimizerSteps") for d in details if d.get("yul")]
     assert any(p is not None for p in pipelines) == (version >= (0, 6, 7))
+    metadata = [s["metadata"] for s in drawn if "metadata" in s]
+    assert {m["bytecodeHash"] for m in metadata} == (
+        {"none", "bzzr1"} if version >= (0, 6, 0) else set()
+    )
+    # solc refuses a hash in metadata that it does not append.
+    without = [m for m in metadata if not m.get("appendCBOR", True)]
+    assert bool(without) == (version >= (0, 8, 18))
+    assert all(m["bytecodeHash"] == "none" for m in without)
     # via-IR needs the Yul optimizer to make room on the stack.
     assert all(s["optimizer"].get("details", {}).get("yul", True) for s in drawn if "viaIR" in s)
 

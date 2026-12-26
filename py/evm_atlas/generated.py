@@ -195,6 +195,11 @@ def rare_settings(rng: random.Random, version: Version) -> dict[str, Any]:
                 if version >= (0, 6, 7) and rng.random() < 0.5:
                     details["yulDetails"]["optimizerSteps"] = random_yul_steps(rng, version)
         settings["optimizer"]["details"] = details
+    if version >= (0, 6, 0) and rng.random() < 0.5:
+        # solc writes it behind the code. Without it, the code or its constants come last.
+        settings["metadata"] = {"bytecodeHash": rng.choice(["none", "bzzr1"])}
+        if version >= (0, 8, 18) and rng.random() < 0.5:
+            settings["metadata"] = {"bytecodeHash": "none", "appendCBOR": False}
     return settings
 
 
