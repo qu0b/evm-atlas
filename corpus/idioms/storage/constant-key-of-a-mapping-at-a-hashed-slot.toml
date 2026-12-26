@@ -18,6 +18,10 @@ rule = """
 Keep what was hashed next to the result. If the last word of the input is the slot of a mapping by the rules
 for keys that are not constant, the result is an element of that mapping. Without the input, try the long
 constants in the code as slots, too.
+
+A slot at any number can be told from text: it is a word of its own that is stored last and ends exactly where
+the hashed range ends, and its bytes are not all printable. The end of a text is only part of a word, unless
+the text consists of whole words.
 """
 
 counterexamples = [

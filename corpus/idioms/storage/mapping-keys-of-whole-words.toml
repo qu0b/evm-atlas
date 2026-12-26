@@ -15,11 +15,17 @@ unaligned address. So a rule for value keys and one for unaligned keys leave out
 
 rule = """
 The hash input ends with a word stored at `p`, and the hashed region ends at `p + 32`. If that word is a
-constant and the hash is used as a storage address, it is the slot of a mapping, whatever the length.
+constant, the hash is used as a storage address, and nothing is stored between that word and the hash, it is
+the slot of a mapping, whatever the length.
+
+The last condition tells most hashes of `abi.encode(a, b, 3)` apart. solc stores the arguments, then the length
+of the encoded data, and then the pointer to free memory. For a key, the slot is stored last.
 """
 
 counterexamples = [
-  "`sstore(keccak256(abi.encode(a, b, uint256(3))), x)` hashes the same bytes, and nothing in the code tells whether 3 is a declared slot. A rule that leaves out three and more words avoids this at the price of the real mappings.",
+  "`sstore(keccak256(abi.encode(a, b, uint256(3))), x)` hashes the same bytes, but stores a length and a pointer afterwards. So do `abi.encodePacked` and encoded structs and arrays.",
+  "Assembly can write `a`, `b`, and 3 in this order and hash them. That is the address that a mapping at slot 3 would use, and nothing tells whether 3 is declared.",
+  "A constant text of whole words, `keccak256(\"..\")` before solc 0.6.12, may end like this as well. Its last word is text, which no slot is.",
   "With a constant in another place, `keccak256(abi.encode(uint256(3), a, b))`, the last word is a key.",
   "`keccak256(abi.encode(typeHash, a, 3))` in a permit is not used as a storage address.",
 ]
