@@ -2,6 +2,7 @@ use super::*;
 use crate::progress::{BytecodeRef, rollup_segments};
 use crate::sha256::{sha256_bytes, sha256_hex};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 struct TempDir(PathBuf);
 
@@ -475,8 +476,34 @@ fn rows_and_expansion_are_limited() {
         .repeat(2 * FREE_EXPANSION_BYTES as usize / 10_000);
     let packed = zstd(&blank);
     assert!(packed.len() < 10_000);
-    let err = verify(&dir.file("c.ndjson.zst", &packed)).unwrap_err();
-    assert!(err.to_string().contains("expands more than"), "{err}");
+    // Neither padding nor leaving out the compression pays for it.
+    let padding = [skippable_header(40_000), vec![0; 40_000]].concat();
+    let padded = [&padding[..], &packed].concat();
+    let blocks = empty_blocks(&blank);
+    assert!(padded.len().min(blocks.len()) as u64 * MAX_EXPANSION > blank.len() as u64);
+    for (name, bytes) in [
+        ("c.ndjson.zst", &packed),
+        ("c_padded.ndjson.zst", &padded),
+        ("c_blocks.ndjson.zst", &blocks),
+        ("c.ndjson", &blank),
+    ] {
+        let err = format!("{:#}", verify(&dir.file(name, bytes)).unwrap_err());
+        assert!(err.contains("expands more than"), "{name}: {err}");
+    }
+    // A rollup refuses it as well, and nobody reads all of a longer one first.
+    let err = read_segment(&dir.0.join("c.ndjson.zst"), SegmentKind::Indexed, |_| {});
+    let err = format!("{:#}", err.unwrap_err());
+    assert!(err.contains("expands more than"), "{err}");
+    let long = dir.file("long.ndjson", &blank.repeat(4));
+    let err = format!("{:#}", verify(&long).unwrap_err());
+    assert!(
+        err.contains("rows up to") && err.contains("expands"),
+        "{err}"
+    );
+    // Up to the free size nothing is refused, however the file was written.
+    let few = &blank[..FREE_EXPANSION_BYTES as usize / 10_000 * 10_000];
+    verify(&dir.file("d.ndjson", few)).unwrap();
+    verify(&dir.file("d.ndjson.zst", &zstd(few))).unwrap();
 
     // Real rows are far from the limit, even if they only differ in the address.
     let mut rows = Vec::new();
@@ -558,22 +585,22 @@ fn rows_without_an_address_of_their_own_are_refused() {
         assert!(padded.len() as u64 >= MIN_ROW_BYTES * 5_000);
         let padded = dir.file(&format!("{name}_padded.ndjson.zst"), &padded);
         let blocks = dir.file(&format!("{name}_blocks.ndjson.zst"), &empty_blocks(rows));
-        for file in [&packed, &padded, &blocks] {
+        // A plain file is as large as its rows, but it would be published compressed.
+        let plain = dir.file(&format!("{name}.ndjson"), rows);
+        for file in [&packed, &padded, &blocks, &plain] {
             let err = format!("{:#}", verify(file).unwrap_err());
             assert!(err.contains("take less than 8 compressed bytes"), "{err}");
         }
-        // A plain file is as large as its rows, but it would be published compressed.
-        let plain = dir.file(&format!("{name}.ndjson"), rows);
-        verify(&plain).unwrap();
         let dest = dir.0.join("dest");
         for staged in [packed, padded, blocks, plain] {
             promote_segment(&dir.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()))
                 .unwrap()
                 .unwrap_err();
-            // Only the plain file has to be copied before this shows.
-            assert_eq!(dest.exists(), !is_compressed(&staged));
+            assert!(!dest.exists(), "refused before anything is copied");
         }
-        fs::remove_dir(&dest).expect("no file is left");
+        // A plain file that is trusted, such as an own export, is not measured.
+        let plain = dir.0.join(format!("{name}.ndjson"));
+        read_segment(&plain, SegmentKind::Indexed, |_| {}).unwrap();
     }
 
     // It is refused as soon as this shows, not after all rows were collected.
@@ -585,7 +612,55 @@ fn rows_without_an_address_of_their_own_are_refused() {
     };
     let bare = seen("counting.ndjson.zst", Origin::Trusted);
     let padded = seen("counting_padded.ndjson.zst", Origin::Unverified);
-    assert!(bare.max(padded) < 5_000 / 2, "{bare} {padded}");
+    let plain = seen("counting.ndjson", Origin::Unverified);
+    assert!(
+        bare.max(padded).max(plain) < 5_000 / 2,
+        "{bare} {padded} {plain}"
+    );
+}
+
+/// Whoever checks a segment before staging it gets the answer of `promote`, near the limits as well.
+#[test]
+fn verification_and_promotion_agree_on_every_form_of_a_file() {
+    let dir = TempDir::new("agree");
+    let dest = dir.0.join("dest");
+    let mut contents = Vec::new();
+    for count in [1, 30, 900, 1_300] {
+        for random in [1, 4, 5, 6, 7, 20] {
+            contents.push(same_code(count, random));
+        }
+    }
+    let rows = same_code(10, 20);
+    // What a file may have beyond the free size depends on what its rows take.
+    let limit = FREE_EXPANSION_BYTES as usize + MAX_EXPANSION as usize * zstd(&rows).len();
+    for blank in [limit - limit / 20, limit + limit / 20] {
+        contents.push([&vec![b'\n'; blank - rows.len()][..], &rows].concat());
+    }
+    let padding = [skippable_header(60_000), vec![0; 60_000]].concat();
+    let mut outcomes = [0; 2];
+    for (i, content) in contents.iter().enumerate() {
+        let packed = zstd(content);
+        let mut accepted = BTreeSet::new();
+        for (name, bytes) in [
+            ("a.ndjson", content),
+            ("a.ndjson.zst", &packed),
+            ("front.ndjson.zst", &[&padding[..], &packed].concat()),
+            ("end.ndjson.zst", &[&packed[..], &padding].concat()),
+            ("blocks.ndjson.zst", &empty_blocks(content)),
+        ] {
+            let path = dir.file(name, bytes);
+            let promoted =
+                promote_segment(&dir.0, &path, SegmentKind::Indexed, &dest, |_| Ok(())).unwrap();
+            accepted.extend([verify(&path).is_ok(), promoted.is_ok()]);
+        }
+        let row_count = content.split(|&b| b == b'\n').filter(|row| !row.is_empty());
+        let compressed = packed.len() as u64;
+        let expected = MIN_ROW_BYTES * row_count.count() as u64 <= compressed
+            && content.len() as u64 <= FREE_EXPANSION_BYTES + MAX_EXPANSION * compressed;
+        outcomes[usize::from(expected)] += 1;
+        assert_eq!(accepted, BTreeSet::from([expected]), "content {i}");
+    }
+    assert!(outcomes.iter().all(|&n| n >= 5), "{outcomes:?}");
 }
 
 #[test]
@@ -596,8 +671,10 @@ fn honest_rows_are_far_from_the_fewest_bytes() {
         // The highest level, because contributors may use it.
         let packed = zstd::stream::encode_all(&rows[..], 19).unwrap();
         assert!(packed.len() as u64 > 2 * MIN_ROW_BYTES * u64::from(count));
-        let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
-        assert_eq!(entry.row_count, u64::from(count));
+        for (name, bytes) in [("a.ndjson.zst", &packed), ("a.ndjson", &rows)] {
+            let entry = verify(&dir.file(name, bytes)).unwrap();
+            assert_eq!(entry.row_count, u64::from(count));
+        }
     }
     // The shortest rows there are, in more than one block of zstd: most of them are read before the
     // encoder returns the bytes that they take.
@@ -611,8 +688,10 @@ fn honest_rows_are_far_from_the_fewest_bytes() {
         .unwrap();
     }
     assert!(rows.len() / 2_000 >= 160 && rows.len() > 2 << 17);
-    let entry = verify(&dir.file("short.ndjson.zst", &zstd(&rows))).unwrap();
-    assert_eq!(entry.row_count, 2_000);
+    for (name, bytes) in [("short.ndjson.zst", &zstd(&rows)), ("short.ndjson", &rows)] {
+        let entry = verify(&dir.file(name, bytes)).unwrap();
+        assert_eq!(entry.row_count, 2_000);
+    }
 }
 
 #[test]
