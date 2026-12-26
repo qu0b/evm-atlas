@@ -3,7 +3,7 @@
 - Tried: random functions that compute words in any way, encode them like solc, and return them. An interpreter runs
   each one on 24 inputs, and every result must be a value of the type that `emit/returns.rs` declared.
 - Scope: `crates/evm-re/tests/return_execution.rs`, `crates/evm-re/src/emit/returns.rs`.
-- Yield: 323 of 6,000 programs contradicted their type before the fix, 0 of 120,000 after it. Comparing 15,470 mainnet
+- Yield: 323 of 6,000 programs contradicted their type before the fix, 0 of 200,000 after it. Comparing 15,470 mainnet
   contracts with their ABI had shown none of the causes.
 - Retry of: no
 - Killed by: does not apply.
@@ -18,6 +18,9 @@
    text. The rounded length has to be a part of the returned size, and only sums keep it: the length of an array is
    multiplied.
 3. **`return (32, x, y)` was an array.** An array of unknown length is seen with several sizes, never with only one.
+4. **A path that was hard to read was dropped.** `(x, 64, 0, y)` could hold the offset of a text, so it counted as "not
+   understood", and another path alone decided that the second word is a `bool`. Dropping evidence is safe only if it
+   cannot contradict the rest. This took 380,000 programs to find twice.
 
 ## What to do with such tests
 
