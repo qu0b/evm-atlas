@@ -786,6 +786,37 @@ pub fn verify_submission_bundle(
     ))
 }
 
+/// The compiler knows where its immutables are. Declared ranges are only documentation, and must not
+/// claim freedom for bytes that the source fixes.
+///
+/// A bundle has room for 700,000 of them, and a contract for thousands of references, so looking up
+/// each range must not depend on the number of references.
+fn check_declared_ranges(
+    declared: &[ImmutableRange],
+    compiled: &CompiledRuntime,
+    target_len: usize,
+) -> Result<()> {
+    let mut free = compiler_mask(&compiled.open_ranges, compiled.runtime.len())?;
+    if compiled.unknown_tail {
+        // Bytes behind the compiled code are not fixed by the source either.
+        free.resize(free.len().max(target_len), true);
+    }
+    for r in declared {
+        let end = r.offset.checked_add(r.len);
+        let bytes = end.and_then(|end| free.get(r.offset..end));
+        if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
+            || !bytes.is_some_and(|bytes| bytes.iter().all(|&free| free))
+        {
+            bail!(
+                "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",
+                r.offset,
+                r.len
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Validate a [`SubmissionBundle`] and verify it by recompiling its sources, or, if no compiler is
 /// given at all, via its embedded `compiled_runtime_hex`.
 pub fn verify_submission_with_compiler(
@@ -804,37 +835,14 @@ pub fn verify_submission_with_compiler(
                 && matches_bytecode(target_runtime, compiled)
         })?
     } else {
-        compile_submission_with_solc(submission, compiler, |compiled| {
-            matches_bytecode(target_runtime, compiled)
-        })?
+        compile_submission_with_solc(submission, compiler, target_runtime)?
     };
 
-    // The compiler knows where its immutables are. Declared ranges are only documentation, and
-    // must not claim freedom for bytes that the source fixes.
-    for r in &submission.immutable_ranges {
-        let covered = |i| {
-            compiled
-                .open_ranges
-                .iter()
-                .any(|c| (c.offset..c.offset + c.len).contains(&i))
-        };
-        // Bytes behind the compiled code are not fixed by the source either.
-        let in_unknown_tail = |end| {
-            compiled.unknown_tail
-                && r.offset >= compiled.runtime.len()
-                && end <= target_runtime.len()
-        };
-        let end = r.offset.checked_add(r.len);
-        if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
-            || !end.is_some_and(|end| in_unknown_tail(end) || (r.offset..end).all(covered))
-        {
-            bail!(
-                "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",
-                r.offset,
-                r.len
-            );
-        }
-    }
+    check_declared_ranges(
+        &submission.immutable_ranges,
+        &compiled,
+        target_runtime.len(),
+    )?;
     Ok(verify_recompiled(target_runtime, &compiled))
 }
 

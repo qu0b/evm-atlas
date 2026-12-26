@@ -186,7 +186,7 @@ mod with_fake_compiler {
     fn is_rejected(submission: &SubmissionBundle, compilers: &Path) -> (bool, String) {
         let compile = match submission.language.as_str() {
             "vyper" => compile_submission_with_vyper(submission, compilers, |_| true),
-            _ => compile_submission_with_solc(submission, compilers, |_| true),
+            _ => compile_submission_with_solc(submission, compilers, &[]),
         };
         let err = compile.unwrap_err();
         (!err.is::<HostFault>(), format!("{err:#}"))
@@ -280,7 +280,7 @@ mod with_fake_compiler {
             let submission = submission("solidity", version, &compiled(version));
             let compilers = directory(&root, "solc-0.8.39", None);
             fs::rename(compilers.join("solc-0.8.39"), compilers.join(file)).unwrap();
-            let result = compile_submission_with_solc(&submission, &compilers, |_| true).unwrap();
+            let result = compile_submission_with_solc(&submission, &compilers, &[]).unwrap();
             assert_eq!(result.compiler_version, version);
             // The other one is not used instead.
             fs::rename(compilers.join(file), compilers.join(other)).unwrap();

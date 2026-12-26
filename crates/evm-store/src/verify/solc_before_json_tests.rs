@@ -280,10 +280,10 @@ fn a_submission_is_compiled_from_stdin() {
         assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
         b.sources.insert("Other.sol".into(), String::new());
-        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
         assert!(err.to_string().contains("exactly one"), "{err}");
         b.sources = BTreeMap::from([("../Vault.sol".into(), String::new())]);
-        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
         assert!(err.to_string().contains("invalid source path"), "{err}");
     }
 }
