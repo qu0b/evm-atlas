@@ -216,6 +216,14 @@ impl Write for Length {
     }
 }
 
+fn check_expansion(content: u64, compressed: u64) -> Result<()> {
+    ensure!(
+        content <= FREE_EXPANSION_BYTES + MAX_EXPANSION.saturating_mul(compressed),
+        "compressed segment expands more than {MAX_EXPANSION} times"
+    );
+    Ok(())
+}
+
 fn check_row_bytes(row_count: u64, compressed: u64) -> Result<()> {
     ensure!(
         MIN_ROW_BYTES * row_count <= compressed,
@@ -225,13 +233,16 @@ fn check_row_bytes(row_count: u64, compressed: u64) -> Result<()> {
     Ok(())
 }
 
-/// Who compressed a segment, which decides how its rows are measured against [`MIN_ROW_BYTES`].
+/// Who wrote a segment, which decides how its compressed size is measured for [`MIN_ROW_BYTES`] and
+/// [`MAX_EXPANSION`].
 #[derive(Clone, Copy, PartialEq)]
 enum Origin {
-    /// Anyone. The file can be padded with skippable frames or empty blocks, which cost nothing as
-    /// holes in a sparse file. So its content is compressed again, which takes as long as the rest.
+    /// Anyone. A compressed file can be padded with skippable frames or empty blocks, which cost
+    /// nothing as holes in a sparse file, and a plain one would be published compressed. So the
+    /// content is compressed as [`promote_segment`] does it, which takes as long as the rest.
     Unverified,
-    /// We did, or the operator vouches for it. All of its bytes hold content.
+    /// We did, or the operator vouches for it. All bytes of a compressed file hold content, and a
+    /// plain one is not measured.
     Trusted,
 }
 
@@ -329,7 +340,7 @@ fn read_open_segment(
         },
     );
 
-    let mut compressed_again = (compressed && origin == Origin::Unverified)
+    let mut compressed_again = (origin == Origin::Unverified)
         .then(|| zstd::stream::write::Encoder::new(Length(0), LEVEL))
         .transpose()?;
 
@@ -355,19 +366,19 @@ fn read_open_segment(
             at()
         );
         hash.update(&line);
-        let mut read = None;
+        let mut so_far = None;
         if let Content::Zstd(decoder) = content.get_mut() {
             let reader = decoder.get_mut().get_mut();
             reader.limit = FREE_OVERHEAD_BYTES + 2 * hash.len();
-            let read = *read.insert(reader.hash.len());
-            ensure!(
-                hash.len() <= FREE_EXPANSION_BYTES + MAX_EXPANSION.saturating_mul(read),
-                "compressed segment expands more than {MAX_EXPANSION} times at {}",
-                at()
-            );
+            so_far = Some(reader.hash.len());
         }
         if let Some(encoder) = &mut compressed_again {
             encoder.write_all(&line)?;
+            so_far = Some(encoder.get_ref().0 + HELD_BACK_BYTES);
+        }
+        if let Some(so_far) = so_far {
+            check_expansion(hash.len(), so_far)
+                .with_context(|| format!("refused rows up to {}", at()))?;
         }
         let text = line.trim_ascii();
         if text.is_empty() {
@@ -387,10 +398,6 @@ fn read_open_segment(
             max_block = Some(max_block.map_or(b, |m| m.max(b)));
         }
         row_count += 1;
-        let so_far = match &compressed_again {
-            Some(encoder) => Some(encoder.get_ref().0 + HELD_BACK_BYTES),
-            None => read,
-        };
         if let Some(so_far) = so_far {
             check_row_bytes(row_count, so_far)
                 .with_context(|| format!("refused rows up to {}", at()))?;
@@ -399,7 +406,9 @@ fn read_open_segment(
     }
 
     if let Some(encoder) = compressed_again {
-        check_row_bytes(row_count, encoder.finish()?.0)
+        let compressed = encoder.finish()?.0;
+        check_expansion(hash.len(), compressed)
+            .and_then(|()| check_row_bytes(row_count, compressed))
             .with_context(|| format!("refused rows of {}", shown.display()))?;
     }
 
