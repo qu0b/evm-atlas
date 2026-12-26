@@ -15,10 +15,11 @@
     `SLOAD`, so a zero is replaced where the code took it from.
   - Two checks that share their code, such as `isAdmin(msg.sender)` and `isAdmin(newAdmin)`. Each program counter was
     steered once, so the second check was never met. Now each time in a call counts, up to four.
-- What stays unseen, 3 of 111 on dev: a function that wants another contract to answer with its own address, one
-  behind four conditions, for which 8 rounds are too few, and one that writes only in some blocks.
-- A wrong turn: that last one had been seen writing in the first run. I took it for a loss caused by the new search.
-  It writes if `block.number % 88 < 40`, and each run takes a recent block. Repeat a run with `--block` before
+- Yield on 120 dev contracts at the same block: 5 of 111 writing bodies were `unseen` before the search was changed,
+  2 after, and none was lost. The two are a function that wants another contract to answer with its own address, and
+  one behind four conditions, for which 8 rounds are too few.
+- A wrong turn: in between, a function that had been seen writing was `unseen`. I took it for a loss caused by the new
+  search. It writes if `block.number % 88 < 40`, and each run takes a recent block. Repeat a run with `--block` before
   comparing two versions of the score.
 - Trap: a control that emits skeletons without names shows no writing body at all, because functions without a known
   signature declare no parameters. It agreed everywhere and showed nothing.
