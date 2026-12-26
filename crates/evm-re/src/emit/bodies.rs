@@ -16,6 +16,7 @@ use super::ParsedSig;
 use super::follow::{
     Byte, Bytes, Call, End, MAX_FORKS, Program, Source, Sources, ZERO, keccak, known, literal,
 };
+use super::returns::Compiler;
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
 use super::types::{AbiType, TypeBase};
@@ -149,7 +150,7 @@ impl<'a> Bodies<'a> {
             insns,
             variables,
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
-            is_solc: super::returns::is_solc(code, analysis),
+            is_solc: Compiler::of(code, analysis).is_some_and(|compiler| !compiler.is_solar),
             budget: MAX_CONTRACT_WORK,
         }
     }
