@@ -47,7 +47,12 @@ fn bundle(fixture: &Value, contract: &str) -> SubmissionBundle {
 }
 
 fn compiled(fixture: &Value, contract: &str) -> CompiledRuntime {
-    read_solc_output(&bundle(fixture, contract), &fixture["output"]).unwrap()
+    read_solc_output(
+        &bundle(fixture, contract),
+        &fixture["output"],
+        Part::Runtime,
+    )
+    .unwrap()
 }
 
 fn runtime(hex: &Value) -> Vec<u8> {
@@ -60,7 +65,8 @@ fn confirm(compiled: CompiledRuntime, changed: &[u8]) -> CompiledRuntime {
         runtime: changed.to_vec(),
         ..compiled.clone()
     };
-    with_digests(compiled, &changed)
+    let candidates = digest_candidates(&compiled, changed.runtime.len());
+    with_digests(compiled, &changed, candidates)
 }
 
 /// `code` with other bytes in the `ranges`.
@@ -461,7 +467,7 @@ fn without_metadata_the_whole_code_must_match() {
     ] {
         let settings = b.compiler_settings.as_mut().unwrap();
         settings.insert("metadata".into(), metadata);
-        let compiled = read_solc_output(&b, &fixture["output"]).unwrap();
+        let compiled = read_solc_output(&b, &fixture["output"], Part::Runtime).unwrap();
         assert_eq!(compiled.without_digest, without_digest);
 
         // Without metadata, what looks like it is the end of the contract's data.
@@ -664,7 +670,7 @@ fn a_long_library_name_is_not_copied_for_each_reference() {
         let references = std::mem::take(by_name).into_iter().next().unwrap().1;
         assert!(!references.as_array().unwrap().is_empty());
         by_name.insert("L".repeat(len), references);
-        read_solc_output(&bundle(&fixture, "Vault"), &output)
+        read_solc_output(&bundle(&fixture, "Vault"), &output, Part::Runtime)
     };
     let ranges = read(MAX_NAME_LEN).unwrap().open_ranges;
     let label = format!("library_{FILE}:{}", "L".repeat(MAX_NAME_LEN));
@@ -728,7 +734,7 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
     let read = |change: &dyn Fn(&mut SubmissionBundle, &mut Value)| {
         let (mut b, mut output) = (bundle(&fixture, "Vault"), fixture["output"].clone());
         change(&mut b, &mut output);
-        read_solc_output(&b, &output).map_err(|e| e.to_string())
+        read_solc_output(&b, &output, Part::Runtime).map_err(|e| e.to_string())
     };
     assert!(read(&|_, _| {}).is_ok());
     assert!(read(&|b, _| b.contract_name = Some(format!("{FILE}:Vault"))).is_ok());
@@ -783,7 +789,11 @@ fn a_contract_is_found_in_a_file_with_a_colon_in_its_name() {
             .iter()
             .map(|(name, artifact)| (format!("{prefix}{name}"), artifact.clone()))
             .collect::<serde_json::Map<_, _>>();
-        read_solc_output(&submission, &json!({ "contracts": { outer: by_name } }))
+        read_solc_output(
+            &submission,
+            &json!({ "contracts": { outer: by_name } }),
+            Part::Runtime,
+        )
     };
     let expected = compiled(&fixture, "Vault").runtime;
     // As solc 0.4.23 and later write it, and as 0.4.18 does.
@@ -802,7 +812,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
     let fixture = fixtures().last().unwrap();
     let b = bundle(&fixture, "Vault");
     for output in [json!(null), json!([]), json!({"contracts": 1})] {
-        assert!(read_solc_output(&b, &output).is_err());
+        assert!(read_solc_output(&b, &output, Part::Runtime).is_err());
     }
     let junk = [
         json!(null),
@@ -816,7 +826,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
         for value in &junk {
             let mut output = fixture["output"].clone();
             output["contracts"][FILE]["Vault"]["evm"]["deployedBytecode"][field] = value.clone();
-            if let Ok(compiled) = read_solc_output(&b, &output) {
+            if let Ok(compiled) = read_solc_output(&b, &output, Part::Runtime) {
                 let _ = verify_recompiled(&[0x60, 0x80, 0x00], &compiled);
                 let _ = verify_recompiled(&compiled.runtime.clone(), &compiled);
             }

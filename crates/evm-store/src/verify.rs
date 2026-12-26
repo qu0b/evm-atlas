@@ -19,7 +19,8 @@
 //!
 //! No tier says anything about the constructor. The target is the code that it returned, and one
 //! `codehash` can be the result of many: two tokens that share it can have given everything to two
-//! different owners. [`VerificationReport::not_checked`] says so in each report.
+//! different owners. [`VerificationReport::not_checked`] says so in each report. Whoever has the code
+//! that created a contract can check it with [`verify_submission_with_creation`].
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
 use anyhow::{Context, Result, bail};
@@ -30,6 +31,7 @@ use std::path::{Path, PathBuf};
 use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
+mod creation;
 mod json_values;
 mod solc;
 mod solc_before_json;
@@ -37,6 +39,7 @@ mod vyper;
 
 pub use compiler::CompiledRuntime;
 pub(crate) use compiler::{HostFault, shorten};
+pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
@@ -312,6 +315,9 @@ pub struct VerificationReport {
     /// What the tier says nothing about. Empty if the submission is rejected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_checked: Vec<NotChecked>,
+    /// About the constructor, if the code that created the contract was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<CreationReport>,
 }
 
 /// Compute lowercase `0x`-prefixed Keccak-256 hex digest.
@@ -632,6 +638,7 @@ fn compare_runtime(
         immutable_values: BTreeMap::new(),
         source_digests: BTreeMap::new(),
         not_checked: Vec::new(),
+        creation: None,
     };
     let not_checked = |tier| NotChecked::by(tier, recompiled.is_some());
 
@@ -915,6 +922,16 @@ pub fn verify_submission_with_compiler(
     if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
     }
+    let compiled = recompile(submission, target_runtime, compilers)?;
+    Ok(verify_recompiled(target_runtime, &compiled))
+}
+
+/// The runtime code of the sources, if nothing else is wrong with the submission.
+fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
     validate_envelope(submission, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let compiled = if is_vyper(submission) {
@@ -927,7 +944,7 @@ pub fn verify_submission_with_compiler(
     };
 
     check_declared_ranges(&submission.immutable_ranges, &compiled)?;
-    Ok(verify_recompiled(target_runtime, &compiled))
+    Ok(compiled)
 }
 
 #[cfg(test)]

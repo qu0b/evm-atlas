@@ -4,7 +4,8 @@ use evm_store::AtlasStore;
 use evm_store::dataset::read_bundle_json;
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{
-    Compilers, SubmissionBundle, VerificationReport, sha256_hex, verify_submission_with_compiler,
+    Compilers, NotChecked, SubmissionBundle, VerificationReport, sha256_hex,
+    verify_submission_with_compiler, verify_submission_with_creation,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,6 +20,12 @@ pub struct Args {
     /// with --db).
     #[arg(long)]
     pub bytecode: Option<String>,
+    /// Also check the constructor, which runtime bytecode does not show: the code that created the
+    /// contract with the arguments behind it, as hex (0x...) or @path/to/file.hex. This is the
+    /// `input` of the transaction, or what a factory gave to CREATE or CREATE2. If it does not match,
+    /// the submission is rejected.
+    #[arg(long)]
+    pub creation_bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
     #[arg(long)]
     pub db: Option<PathBuf>,
@@ -78,8 +85,33 @@ fn left_out(report: &VerificationReport) -> String {
     for (offset, digest) in &report.source_digests {
         lines += &format!("not_compared: digest of the source at offset {offset} = {digest}\n");
     }
+    if let Some(creation) = report.creation.as_ref().filter(|c| c.matches) {
+        for (label, value) in &creation.library_values {
+            if !report.immutable_values.contains_key(label) {
+                lines += &printable(&format!("not_compared: {label} = {value}\n"));
+            }
+        }
+        for (offset, digest) in &creation.source_digests {
+            lines += &format!(
+                "not_compared: digest of the source at offset {offset} of the creation code = {digest}\n"
+            );
+        }
+        let arguments = creation.constructor_arguments.as_str();
+        lines += &format!(
+            "constructor_arguments: {}\n",
+            if arguments.is_empty() {
+                "none"
+            } else {
+                arguments
+            }
+        );
+    }
     for part in &report.not_checked {
-        lines += &format!("not_checked: {}\n", part.explain());
+        let how = match part {
+            NotChecked::Constructor => " (--creation-bytecode compares it)",
+            NotChecked::Sources | NotChecked::Functions => "",
+        };
+        lines += &format!("not_checked: {}{how}\n", part.explain());
     }
     lines
 }
@@ -131,7 +163,22 @@ pub fn run(args: Args) -> Result<()> {
         solc: args.solc,
         vyper: args.vyper,
     };
-    let report = verify_submission_with_compiler(&submission, &target_runtime, &compilers)?;
+    let report = match &args.creation_bytecode {
+        None => verify_submission_with_compiler(&submission, &target_runtime, &compilers)?,
+        Some(raw) => {
+            ensure!(
+                compilers.solc.is_some() || compilers.vyper.is_some(),
+                "--creation-bytecode needs --solc or --vyper: only the sources have a constructor"
+            );
+            let creation_code = load_bytecode_arg(raw).context("in --creation-bytecode")?;
+            verify_submission_with_creation(
+                &submission,
+                &target_runtime,
+                &creation_code,
+                &compilers,
+            )?
+        }
+    };
 
     if report.accepted && report.recompiled_with.is_none() {
         eprintln!(

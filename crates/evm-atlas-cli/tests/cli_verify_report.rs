@@ -23,6 +23,13 @@ fn code(immutable: u8, digest: u8) -> Vec<u8> {
     .concat()
 }
 
+/// `PUSH1 01 POP`, instead of a constructor that returns what follows.
+const CONSTRUCTOR_CODE: [u8; 3] = [0x60, 0x01, 0x50];
+
+fn creation_code(digest: u8) -> Vec<u8> {
+    [&CONSTRUCTOR_CODE[..], &code(0, digest)].concat()
+}
+
 struct Bench {
     dir: PathBuf,
     solc: PathBuf,
@@ -39,7 +46,8 @@ impl Bench {
             "deployedBytecode": {
                 "object": hex::encode(code(0, digest)),
                 "immutableReferences": {"42": [{"start": 1, "length": 20}]},
-            }
+            },
+            "bytecode": {"object": hex::encode(creation_code(digest))},
         }}}}});
         fs::write(dir.join("output.json"), output.to_string()).unwrap();
         let solc = dir.join("solc");
@@ -51,6 +59,21 @@ impl Bench {
     }
 
     fn verify(&self, target: &[u8], compiled: Option<&[u8]>, json: bool) -> (bool, String) {
+        let mut options = vec![];
+        if json {
+            options.push("--json");
+        }
+        let (accepted, stdout, _) = self.run(target, compiled, &options);
+        (accepted, stdout)
+    }
+
+    /// Whether it was accepted, and both outputs.
+    fn run(
+        &self,
+        target: &[u8],
+        compiled: Option<&[u8]>,
+        options: &[&str],
+    ) -> (bool, String, String) {
         let bundle = json!({
             "schema_version": 1, "codehash": keccak256_hex(target), "submitter": "alice",
             "license": "MIT", "language": "solidity", "compiler": "solc",
@@ -68,12 +91,13 @@ impl Bench {
         if compiled.is_none() {
             command.arg("--solc").arg(&self.solc);
         }
-        if json {
-            command.arg("--json");
-        }
-        let output = command.output().unwrap();
-        let text = String::from_utf8(output.stdout).unwrap();
-        (output.status.success(), text)
+        let output = command.args(options).output().unwrap();
+        let text = |raw| String::from_utf8(raw).unwrap();
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
     }
 
     /// The lines of the text report about what was left out.
@@ -84,8 +108,8 @@ impl Bench {
     }
 }
 
-const CONSTRUCTOR: &str =
-    "not_checked: the constructor, because the runtime code does not show what it did";
+const CONSTRUCTOR: &str = "not_checked: the constructor, because the runtime code does not show \
+                           what it did (--creation-bytecode compares it)";
 
 #[test]
 fn a_report_lists_what_was_not_compared() {
@@ -128,5 +152,90 @@ fn without_a_compiler_the_sources_are_not_checked() {
     other[22] = 0x01;
     assert_eq!(bench.left_out(&other, Some(&target)), (false, vec![]));
     assert_eq!(bench.left_out(&other, None), (false, vec![]));
+    fs::remove_dir_all(&bench.dir).unwrap();
+}
+
+/// Whoever has the code that created the contract can have the constructor checked, too.
+#[test]
+fn the_constructor_is_compared_with_the_code_that_created_the_contract() {
+    let bench = Bench::new(0xce);
+    let target = code(0xaa, 0xbb);
+    let (creation, argument) = (creation_code(0xbb), [0x07; 32]);
+    let file = bench.dir.join("creation.hex");
+    let check = |ran: &[u8], json: &[&str]| {
+        fs::write(&file, format!("0x{}\n", hex::encode(ran))).unwrap();
+        let given = format!("@{}", file.display());
+        let options = [&["--creation-bytecode", &given], json].concat();
+        bench.run(&target, None, &options)
+    };
+
+    let (accepted, text, _) = check(&[&creation[..], &argument].concat(), &[]);
+    assert!(accepted, "{text}");
+    let lines: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("reason"))
+        .collect();
+    let word = |byte: &str, len| format!("0x{}", byte.repeat(len));
+    let expected = [
+        "reason: bytecode match except for the source digest in the metadata, 20 masked immutable \
+         bytes (T1); the constructor matches the creation code"
+            .to_string(),
+        format!("not_compared: immutable_42 = {}", word("aa", 20)),
+        format!(
+            "not_compared: digest of the source at offset 33 = {}",
+            word("bb", 32)
+        ),
+        format!("constructor_arguments: {}", word("07", 32)),
+    ];
+    assert_eq!(lines, expected);
+
+    let (_, text, _) = check(&creation, &[]);
+    assert!(text.ends_with("\nconstructor_arguments: none\n"), "{text}");
+    let (_, report, _) = check(&creation, &["--json"]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        report["creation"],
+        json!({"matches": true, "first_mismatch_offset": null})
+    );
+    assert_eq!(report.get("not_checked"), None);
+
+    // `PUSH1 02`: this constructor does something else.
+    let mut other = creation.clone();
+    other[1] = 0x02;
+    let (accepted, text, stderr) = check(&other, &[]);
+    let reason = "the code that created the contract is another one, from offset 1 on";
+    assert!(!accepted && stderr.trim_end().ends_with(reason), "{stderr}");
+    assert!(text.starts_with("verify-submission: REJECTED\ntier: None\n"));
+    assert!(!text.contains("not_") && !text.contains("constructor_arguments"));
+    fs::remove_dir_all(&bench.dir).unwrap();
+}
+
+#[test]
+fn creation_code_is_only_compared_with_sources() {
+    let bench = Bench::new(0xcf);
+    let target = code(0xaa, 0xcf);
+    for (options, compiled, expected) in [
+        // Nothing is compiled, so there is no constructor to compare.
+        (
+            ["--creation-bytecode", "0x00"],
+            Some(&target[..]),
+            "needs --solc or --vyper",
+        ),
+        (
+            ["--creation-bytecode", "0x0"],
+            None,
+            "in --creation-bytecode",
+        ),
+        (
+            ["--creation-bytecode", "0x"],
+            None,
+            "the creation code is empty",
+        ),
+        (["--creation-bytecode", "@"], None, "in --creation-bytecode"),
+    ] {
+        let (accepted, stdout, stderr) = bench.run(&target, compiled, &options);
+        assert_eq!((accepted, stdout.as_str()), (false, ""), "{options:?}");
+        assert!(stderr.contains(expected), "{options:?}: {stderr}");
+    }
     fs::remove_dir_all(&bench.dir).unwrap();
 }
