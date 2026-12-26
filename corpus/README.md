@@ -419,6 +419,8 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
   of the two builds shows is due to the settings.
 - Read each difference before calling it a fault. Constants that the optimizer moves into a function can make an error
   unreachable, `roles[ROLE]` may be hashed in advance, and immutables have made-up values.
+- `--no-metadata` leaves out what names the compiler and changes nothing else. **Score both.** 30 of 32 real contracts of
+  Solar have no metadata, and an analysis that asks it for the compiler finds almost no types there.
 - Sources come from Sourcify, about 240 contracts a minute. A blind holdout is refused.
 
 ### Known errors

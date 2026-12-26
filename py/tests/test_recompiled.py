@@ -103,6 +103,29 @@ def test_only_what_the_sources_need_is_kept_of_the_settings(requests):
     assert len(drawn) == 4
 
 
+@pytest.mark.parametrize("rare", [False, True])
+def test_code_without_metadata_has_the_same_other_settings(requests, rare):
+    for seed in range(20):
+        for metadata in (True, False):
+            rng = random.Random(seed)
+            recompile(ADDRESS, given(), compilers("0.8.20"), rng, rare=rare, metadata=metadata)
+        with_metadata, without = (request["settings"] for _, request in requests[-2:])
+        assert without.pop("metadata") == {"bytecodeHash": "none", "appendCBOR": False}
+        with_metadata.pop("metadata", None)
+        assert without == with_metadata
+
+
+def test_old_releases_cannot_leave_the_metadata_out(requests):
+    old = given(version="0.8.17+commit.8df45f5f")
+    rng = random.Random(1)
+    assert recompile(ADDRESS, old, compilers("0.8.17"), rng, metadata=False) == "no_compiler"
+    assert requests == []
+    for seed in range(9):
+        both = compilers("0.8.17", "0.8.18")
+        done = recompile(ADDRESS, old, both, random.Random(seed), metadata=False)
+        assert done.compiler.version == (0, 8, 18)
+
+
 def test_old_releases_are_not_asked_for_a_layout(requests):
     old = given(version="0.5.12+commit.7709ece9")
     assert recompile(ADDRESS, old, compilers("0.5.12"), random.Random(1)).name == "Main"
@@ -328,14 +351,14 @@ def test_cli(tmp_path, monkeypatch, capsys):
         return {"chosen": 3}
 
     monkeypatch.setattr(cli, "recompile_catalog", run)
-    options = ["--count", "3", "--seed", "4", "--rare-settings", "--jobs", "2"]
+    options = ["--count", "3", "--seed", "4", "--rare-settings", "--jobs", "2", "--no-metadata"]
     code = cli.main(
         ["recompile-catalog", "--db", "n.db", "--origin", "o.db", "--solc", str(solc), *options]
     )
     assert code == 0 and json.loads(capsys.readouterr().out) == {"chosen": 3}
     [((from_db, to_db, [compiler], count), options)] = calls
     assert (from_db.name, to_db.name, compiler.version, count) == ("o.db", "n.db", (0, 8, 28), 3)
-    assert options == {"seed": 4, "jobs": 2, "rare": True}
+    assert options == {"seed": 4, "jobs": 2, "rare": True, "metadata": False}
 
 
 @pytest.mark.skipif(shutil.which("solc") is None, reason="needs solc")
@@ -346,5 +369,7 @@ def test_with_a_real_compiler():
     assert {item["name"] for item in done.output["abi"]} == {"Changed", "set", "who"}
     assert done.output["storageLayout"]["storage"][0]["label"] == "stored"
     assert bytes.fromhex(keccak_hex(ADDRESS.encode())[2:42]) in done.code
+    bare = recompile(ADDRESS, payload, [compiler], random.Random(3), metadata=False)
+    assert b"solc" in done.code and b"solc" not in bare.code
     other = given("Other", compiler.full_version)
     assert recompile(ADDRESS, other, [compiler], random.Random(3)) == "no_code"

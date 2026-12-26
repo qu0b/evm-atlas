@@ -297,6 +297,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_recompile.add_argument("--origin", type=Path, required=True, help="Dev catalog to draw from")
     p_recompile.add_argument("--count", type=int, default=300)
     p_recompile.add_argument("--rare-settings", action="store_true", help="As in generate-catalog")
+    p_recompile.add_argument(
+        "--no-metadata",
+        action="store_true",
+        help="Leave out what names the compiler (solc 0.8.18, Solar), with the same other settings",
+    )
 
     p_suite = sub.add_parser(
         "generate-suite",
@@ -619,6 +624,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             seed=args.seed,
             jobs=args.jobs,
             rare=args.rare_settings,
+            metadata=not args.no_metadata,
         )
         print(json.dumps(stats, indent=2))
         return 0

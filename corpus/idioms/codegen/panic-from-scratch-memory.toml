@@ -1,0 +1,45 @@
+# Solar raises a panic from scratch memory. With no free memory pointer, that names the compiler when the metadata is missing.
+id = "panic-from-scratch-memory"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+`Panic(uint256)` is a selector and one word. solc shifts the selector to the high end and reverts from address 0:
+
+    mstore(0, shl(224, 0x4e487b71))   mstore(4, code)   revert(0, 0x24)
+
+Solar stores the selector at the low end of the first word, and reverts from byte 28:
+
+    mstore(0x20, code)   mstore(0, 0x4e487b71)   revert(0x1c, 0x24)
+
+Solar also does not set the free memory pointer (`mstore(0x40, 0x80)`) at the start as solc does.
+Most contracts of Solar on mainnet are deployed without metadata (30 of 32 in two random samples), so an analysis that
+asks the metadata for the compiler treats them as unknown code.
+"""
+
+rule = """
+Code that raises a panic like this, and that does not set the free memory pointer at the start, was built by Solar.
+Both are needed. It finds 19 of 32 real contracts, and none of 8,247 of solc, Vyper, and Fe.
+"""
+
+counterexamples = [
+  "Libraries for solc write errors in the same way in inline assembly. solc sets the free memory pointer first.",
+  "Vyper and Fe do not set a free memory pointer either. A missing one alone proves nothing.",
+  "A small contract without checked arithmetic, arrays, or division has no panic. The absence proves nothing.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+selectors = { f = "0x26121ff0" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract A {
+    uint256 x;
+    function f() external { x++; }
+}
+"""
+runtime = "0x346020575f3560e01c806326121ff0036020575f5460010180156024575f55005b5f5ffd5b6011602052634e487b715f526024601cfd"

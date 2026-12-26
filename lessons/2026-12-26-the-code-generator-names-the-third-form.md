@@ -14,6 +14,10 @@
 - A fact of the whole program has to be asked for the paths that matter. `RETURNDATASIZE` is zero until something is
   called, and for functions behind a jump table my first version asked "was anything called anywhere?". The right question
   is whether a call was made in front of the jump that could not be followed.
+- **The recompiled contracts all had metadata, and 30 of 32 real ones of Solar have none.** Every rule for Solar asked the
+  metadata for the compiler, so on mainnet hardly any of them ran. With the compiler known, right return types go from 13
+  to 74 of 145 on dev and from 0 to 68 of 122 on the holdout. `recompile-catalog --no-metadata` shows this now. After any
+  gain on compiled code, score the few real contracts of the same compiler too.
 - **Two comparisons were worthless, and both looked like results.** One command did not pass the code to the emitter, so
   every engine gave no return types at all. Then the compiler's name came from stored analyses of an older engine, which
   switched all rules for Solar off. What gave them away: equal numbers for engines that must differ, and a number far
@@ -21,4 +25,5 @@
 - Retry of: 2026-12-26-wrong-answers-that-share-a-contract
 - Killed by: -
 - Worth retrying: yes, the same count after each new version of a compiler
-- Evidence: `corpus/idioms/storage/text-length-masked-by-the-lowest-bit.toml`
+- Evidence: `corpus/idioms/storage/text-length-masked-by-the-lowest-bit.toml`,
+  `corpus/idioms/codegen/panic-from-scratch-memory.toml`

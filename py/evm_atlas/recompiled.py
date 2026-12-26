@@ -42,6 +42,7 @@ from .split import is_blind, keccak_hex, mark_split
 _ATTEMPTS = 4  # per contract, with other settings each time
 _BATCH = 50  # contracts that are lost if a run is stopped
 _WITH_LAYOUT: Version = (0, 5, 13)
+_WITHOUT_METADATA: Version = (0, 8, 18)  # the first that can leave it out
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # What the sources need to compile at all. The rest is drawn.
 _KEPT_SETTINGS = ("remappings", "libraries")
@@ -94,8 +95,13 @@ def recompile(
     rng: random.Random,
     *,
     rare: bool = False,
+    metadata: bool = True,
 ) -> Recompiled | str:
-    """Compile the sources that Sourcify has for `address` with drawn settings, or tell why not."""
+    """Compile the sources that Sourcify has for `address` with drawn settings, or tell why not.
+
+    Without `metadata` the code does not name its compiler. Nothing else changes, so both builds can be
+    compared.
+    """
     given = given if isinstance(given, dict) else {}
     compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
     file, _, name = str(compilation.get("fullyQualifiedName") or "").rpartition(":")
@@ -104,6 +110,8 @@ def recompile(
         return "no_sources"
     if request.get("language", "Solidity") != "Solidity":
         return "not_solidity"
+    if not metadata:
+        compilers = [c for c in compilers if c.version >= _WITHOUT_METADATA]
     kept = {k: v for k in _KEPT_SETTINGS if (v := (request.get("settings") or {}).get(k))}
     outcome = ""
     for attempt in range(_ATTEMPTS):
@@ -112,6 +120,8 @@ def recompile(
         if compiler is None:
             return "no_compiler"
         settings = kept | (rare_settings if rare else random_settings)(rng, compiler.version)
+        if not metadata:
+            settings["metadata"] = {"bytecodeHash": "none", "appendCBOR": False}
         outputs = ["abi", "evm.deployedBytecode"]
         if compiler.version >= _WITH_LAYOUT:
             outputs.append("storageLayout")
@@ -182,6 +192,7 @@ def recompile_catalog(
     fetch: Callable[[str], Any] | None = None,
     jobs: int = 4,
     rare: bool = False,
+    metadata: bool = True,
 ) -> dict[str, Any]:
     """Fill the dev catalog `db_path` from `count` random contracts of the dev catalog `origin`.
 
@@ -226,7 +237,7 @@ def recompile_catalog(
             except httpx.HTTPError:
                 return "not_fetched"
             rng = random.Random(f"{seed}:{address}")
-            return recompile(address, given, compilers, rng, rare=rare)
+            return recompile(address, given, compilers, rng, rare=rare, metadata=metadata)
 
         outcomes: Counter[str] = Counter()
         recompiled = 0
