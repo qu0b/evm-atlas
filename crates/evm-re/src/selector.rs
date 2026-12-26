@@ -8,7 +8,7 @@ pub(crate) mod dispatcher;
 mod events;
 pub(crate) mod word;
 
-use dispatcher::{Body, Dispatcher, Entry, Unfollowed};
+use dispatcher::{Body, Dispatcher, Entry, Jumpdests, Unfollowed};
 
 /// CFA states explored per function whose paths could not all be followed. These functions share the
 /// budget of the contract evenly, so the work stays bounded however many there are.
@@ -175,10 +175,12 @@ fn describe_functions(
     let mut bodies: Vec<Result<Explored, Unfollowed>> = (0..dispatcher.entries.len())
         .map(|_| Err(Unfollowed::OutOfWork))
         .collect();
+    let jumpdests = Jumpdests::new(insns, cfg);
     for max_work in dispatcher::BODY_WORK_LIMITS {
         for (entry, body) in dispatcher.entries.values().zip(&mut bodies) {
             if matches!(body, Err(Unfollowed::OutOfWork)) {
-                *body = dispatcher::follow_all_paths(insns, cfg, entry.pc, max_work, &mut limits)
+                let (pc, limits) = (entry.pc, &mut limits);
+                *body = dispatcher::follow_all_paths(insns, cfg, &jumpdests, pc, max_work, limits)
                     .map(explored);
             }
         }
@@ -194,12 +196,12 @@ fn describe_functions(
 
     (dispatcher.entries.iter().zip(guards).zip(bodies))
         .map(|(((selector, entry), has_nonpayable_guard), body)| {
-            let body = body.unwrap_or_else(|_| explore(insns, cfg, entry, max_states, &behind));
-            let mut effects = body.effects.or(entry.before);
-            // solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
-            if library {
-                effects.reads = body.effects.reads;
-            }
+            let body = body.unwrap_or_else(|unfollowed| {
+                let mut body = explore(insns, cfg, entry, max_states, &behind);
+                body.effects.writes |= unfollowed == Unfollowed::StoredJump;
+                body
+            });
+            let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
             let mutability = if !has_nonpayable_guard && !library {
                 Mutability::Payable
@@ -276,7 +278,7 @@ fn explore(
 ///
 /// A computed jump can only land where some code pointed it. Compilers write a return address in the
 /// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
-/// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
+/// or as `n + PC` in Vyper before 0.3. The caller has to handle a pointer that was read from storage.
 fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
