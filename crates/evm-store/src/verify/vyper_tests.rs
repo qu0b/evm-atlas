@@ -200,6 +200,7 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         compiler_version: "0.4.3".into(),
         without_digest: true,
         maybe_unused: vec![],
+        names_used_files: false,
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -551,7 +552,8 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 mod with_fake_compiler {
     use super::*;
     use crate::verify::{
-        Compilers, HostFault, NotChecked, keccak256_hex, verify_submission_with_compiler,
+        Compilers, HostFault, MAX_FILES_TRIED, NotChecked, keccak256_hex, leave_out_unused_files,
+        recompile, verify_submission_with_compiler,
     };
     use std::path::PathBuf;
     use std::time::Duration;
@@ -644,6 +646,70 @@ mod with_fake_compiler {
             // Vyper writes no digest of the source, so a comment in the one that is left can be false.
             let unknown = [NotChecked::Constructor, NotChecked::NamesAndComments];
             assert_eq!(report.not_checked, unknown);
+        }
+    }
+
+    /// A false file must not hide behind one that the contract imports.
+    #[test]
+    fn each_file_that_the_contract_does_not_import_is_found() {
+        let imports = ["interfaces/A.vy", "interfaces/B.vy", "interfaces/C.vy"];
+        for fixture in fixtures_with_immutables() {
+            let mut output = fixture["output"].clone();
+            output["imports"] = json!(imports);
+            let (mut b, target) = printing(&fixture, &output);
+            let add = |b: &mut SubmissionBundle, names: &[&str]| {
+                let files = names.iter().map(|name| (name.to_string(), String::new()));
+                b.sources.extend(files);
+            };
+            let unknown = [NotChecked::Constructor, NotChecked::NamesAndComments];
+            add(&mut b, &imports);
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            // All of them are needed, so nobody has to doubt one.
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked, unknown);
+
+            let decoys = ["Vault.vy", "interfaces/B2.vy", "z/Vault.vy"];
+            add(&mut b, &decoys);
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, decoys);
+            assert_eq!(report.not_checked, unknown);
+
+            // It ends if that takes too long, and then the report has the doubt.
+            let compile = |b: &SubmissionBundle| recompile(b, &target, &with_vyper());
+            let compiled = compile(&b).unwrap();
+            let all = (compiled.clone(), verify_recompiled(&target, &compiled));
+            let none = Duration::ZERO;
+            let result = leave_out_unused_files(&b, &target, all.clone(), compile, none);
+            let (_, report) = result.unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked.last(), Some(&NotChecked::Files));
+
+            // That the machine cannot compile it does not mean that the contract needs a file.
+            let killed = |_: &SubmissionBundle| Err(anyhow::anyhow!("killed").context(HostFault));
+            let result = leave_out_unused_files(&b, &target, all, killed, Duration::MAX);
+            assert!(result.unwrap_err().is::<HostFault>());
+        }
+    }
+
+    #[test]
+    fn only_so_many_files_are_left_out_one_at_a_time() {
+        let fixture = fixtures().last().unwrap();
+        let mut output = fixture["output"].clone();
+        output["imports"] = json!(["lib.vy"]);
+        for (files, is_known) in [(MAX_FILES_TRIED, true), (MAX_FILES_TRIED + 1, false)] {
+            let (mut b, target) = printing(&fixture, &output);
+            let unused = Vec::from_iter((1..files).map(|i| format!("z/{i:02}.vy")));
+            let names = unused.iter().cloned().chain(["lib.vy".to_string()]);
+            b.sources.extend(names.map(|name| (name, String::new())));
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            let found = if is_known { unused } else { Vec::new() };
+            assert_eq!(report.unused_files, found, "{files}");
+            let doubt = report.not_checked.contains(&NotChecked::Files);
+            assert_eq!(doubt, !is_known, "{files}");
         }
     }
 

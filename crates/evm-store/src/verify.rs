@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
@@ -119,6 +120,13 @@ pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 /// earlier bundles, and a bundle has room for 16 MiB of names. All files of the largest dev contract
 /// have 20 KB.
 const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
+
+/// Most files that are left out one at a time to see whether the contract needs them. Each one takes a
+/// compilation. Vyper contracts of the dev set have up to 22.
+const MAX_FILES_TRIED: usize = 32;
+
+/// When to stop that, for submissions that take long to compile.
+const TIME_FOR_FILES: Duration = Duration::from_secs(600);
 
 /// Longest text in a published row, in bytes.
 pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
@@ -277,7 +285,8 @@ pub enum NotChecked {
     /// those of the original if the digest that its compiler wrote into the code is the same. Vyper and
     /// solc up to 0.4.6 write none, and solc can be told not to.
     NamesAndComments,
-    /// Whether all files belong to the contract. Some may not, but the code is another one without them.
+    /// Whether all files belong to the contract. The compiler says that it does not use some, but the
+    /// code is another one without them. Or there are too many to try each one.
     Files,
 }
 
@@ -364,6 +373,14 @@ impl VerificationReport {
         let mut parts: Vec<_> = confirmed.chain(&self.not_checked).copied().collect();
         parts.sort();
         parts
+    }
+}
+
+impl VerificationReport {
+    /// How much the sources are worth, to compare results for the same target.
+    fn proves(&self) -> (Option<VerificationTier>, bool) {
+        let text = !self.not_checked.contains(&NotChecked::NamesAndComments);
+        (self.tier, text)
     }
 }
 
@@ -994,38 +1011,79 @@ fn compile_and_compare(
     compilers: &Compilers,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
     let compiled = recompile(submission, target_runtime, compilers)?;
-    let mut report = verify_recompiled(target_runtime, &compiled);
+    let report = verify_recompiled(target_runtime, &compiled);
     let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
     if !is_match || compiled.maybe_unused.is_empty() {
         return Ok((compiled, report));
     }
-    let smaller = submission.without(&compiled.maybe_unused);
-    // Fails if the contract imports one of them. The code can also depend on a file that nothing
-    // imports, because `viaIR` names functions after numbers that count all declarations.
-    match recompile(&smaller, target_runtime, compilers) {
-        Ok(alone) => {
-            let without = verify_recompiled(target_runtime, &alone);
-            // It can be better: until solc 0.4.13, the digest covers all files.
-            if without.tier >= report.tier {
-                let unused_files = compiled.maybe_unused;
-                if unused_files.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
-                    bail!(
-                        "the contract does not use {} files of the submission; leave them out",
-                        unused_files.len()
-                    );
+    let recompile = |submission: &_| recompile(submission, target_runtime, compilers);
+    let all = (compiled, report);
+    leave_out_unused_files(submission, target_runtime, all, recompile, TIME_FOR_FILES)
+}
+
+/// `all` is the result with all files, and `time` ends the search for those that are not needed.
+fn leave_out_unused_files(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    all: (CompiledRuntime, VerificationReport),
+    recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
+    time: Duration,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let started = Instant::now();
+    let files = all.0.maybe_unused.clone();
+    let names_used_files = all.0.names_used_files;
+    // The result without them, if it is as good as the `best` one. It can be better: until solc 0.4.13,
+    // the digest covers all files. So the text can also lose its proof without one that nothing uses.
+    let without =
+        |files: &[String], best: &VerificationReport| match recompile(&submission.without(files)) {
+            Ok(compiled) => {
+                let report = verify_recompiled(target_runtime, &compiled);
+                Ok((report.proves() >= best.proves()).then_some((compiled, report)))
+            }
+            Err(err) if err.is::<HostFault>() => Err(err),
+            // The contract imports one of them.
+            Err(_) => Ok(None),
+        };
+
+    let (mut result, mut unused, mut is_known) = (all, files.clone(), true);
+    if let Some(smaller) = without(&files, &result.1)? {
+        result = smaller;
+    } else {
+        unused.clear();
+        // A compiler that names the files it used has named all others, so one of these has another
+        // effect: `viaIR` calls functions after numbers that count all declarations. Another file with as
+        // many would do as well, so it does not help to know that one is needed.
+        is_known = !names_used_files && files.len() <= MAX_FILES_TRIED;
+        // One at a time, and again if that found some: they can have been all that needed another one.
+        let mut found = is_known && files.len() > 1;
+        while std::mem::take(&mut found) {
+            for file in &files {
+                if unused.contains(file) {
+                    continue;
                 }
-                let report = VerificationReport {
-                    unused_files,
-                    ..without
-                };
-                return Ok((alone, report));
+                if started.elapsed() >= time {
+                    is_known = false;
+                    break;
+                }
+                let more = [&unused[..], std::slice::from_ref(file)].concat();
+                if let Some(smaller) = without(&more, &result.1)? {
+                    (result, unused, found) = (smaller, more, true);
+                }
             }
         }
-        Err(err) if err.is::<HostFault>() => return Err(err),
-        Err(_) => {}
     }
-    report.not_checked.push(NotChecked::Files);
-    Ok((compiled, report))
+    if unused.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
+        bail!(
+            "the contract does not use {} files of the submission; leave them out",
+            unused.len()
+        );
+    }
+    unused.sort();
+    result.1.unused_files = unused;
+    if !is_known {
+        result.1.not_checked.push(NotChecked::Files);
+    }
+    Ok(result)
 }
 
 /// The runtime code of the sources, if nothing else is wrong with the submission.

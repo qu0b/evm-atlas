@@ -3,6 +3,7 @@
 
 If the content is a list, prints one element of it, chosen by the size of the environment. That is
 how the order of functions varies in Vyper 0.3.4 to 0.3.7. The element "hang" never finishes.
+"imports" are files that it needs, and it fails without one of them.
 
 "<digest>" in the content becomes the SHA-256 of the content, as Vyper 0.4.1 and later do with the source.
 """
@@ -33,5 +34,9 @@ if isinstance(output, list):
     output = output[min(len(added), len(output) - 1)]
 if output == "hang":
     time.sleep(600)
+given = {**request["sources"], **request.get("interfaces", {})}
+missing = [name for name in output.get("imports", []) if name not in given]
+if missing:
+    sys.exit(f"cannot import {missing}")
 digest = hashlib.sha256(content.encode()).hexdigest()
 print(json.dumps(output).replace("<digest>", digest))

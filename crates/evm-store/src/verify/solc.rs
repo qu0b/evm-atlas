@@ -417,6 +417,7 @@ pub(super) fn read_solc_output(
         runtime,
         open_ranges,
         maybe_unused: maybe_unused.cloned().collect(),
+        names_used_files: used.is_some(),
         compiler_version: compiler_version.to_string(),
         embedded_digests: Vec::new(),
         // What looks like metadata at the end of the code is then a constant.

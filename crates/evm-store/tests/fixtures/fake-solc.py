@@ -11,6 +11,8 @@ A JSON object as content can have two more keys, for tests that compile several 
 names a file that gets another line, and "wait for" one that has to exist before the output is printed.
 "signal" is a pair of a signal and a file: it ends itself with that signal while the file exists.
 
+It fails if a file "import <name>" is given without the one that it names.
+
 With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
 """
 
@@ -40,7 +42,12 @@ def with_digest(content):
 if sys.argv[1] == "--combined-json":
     print(with_digest(sys.stdin.read()))
     sys.exit()
-content = next(iter(json.load(sys.stdin)["sources"].values()))["content"]
+sources = json.load(sys.stdin)["sources"]
+content = next(iter(sources.values()))["content"]
+for source in sources.values():
+    # solc compiles every file, also one that no other imports.
+    if source["content"].startswith("import ") and source["content"][7:] not in sources:
+        sys.exit(f"cannot {source['content']}")
 if content == "hang":
     time.sleep(60)
 while content == "compute without end":
