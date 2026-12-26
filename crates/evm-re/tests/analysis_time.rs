@@ -188,6 +188,25 @@ fn stacks_of_long_words_next_to_many_topics() {
     assert_fast("long words", &code, 10);
 }
 
+/// Functions that hash two literals of which one could be the place of a struct (ERC-7201). Whether it is one
+/// shows in the code, so a pass may look through all of it, but not once per function.
+///
+/// The bytes behind them look like the end of such a place at every second offset. The target of the last
+/// jump is unknown, so no pass can rule out that they run.
+#[test]
+fn many_functions_that_hash_a_word_that_may_be_in_the_code() {
+    let mut code = dispatcher(1_000);
+    code.extend([JUMPDEST, PUSH1, 5, PUSH0, MSTORE, PUSH32]);
+    // Different bytes, as in a hash: a pass can tell at once that a repeated byte is no such place.
+    code.extend((0xa1..=0xc0).chain([PUSH1, 0x20, MSTORE]));
+    code.extend([PUSH1, 0x40, PUSH0, 0x20, CALLDATALOAD, JUMP]); // KECCAK256
+    code.extend((code.len()..MAX_CODE_LEN).map(|at| match at % 2 {
+        0 => 0,
+        _ => 0x81 + (at / 2 * 37 % 119) as u8,
+    }));
+    assert_fast("hashes of literals", &code, 20);
+}
+
 /// Cheap instructions, each of which a pass may answer with a walk through the whole stack: other copies
 /// of a value that is compared or cleaned change with it, and so do addresses once memory is allocated.
 ///
