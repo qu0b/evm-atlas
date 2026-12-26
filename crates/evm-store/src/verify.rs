@@ -75,8 +75,14 @@ pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 
-/// Longest text that goes into the published record of a submission, in bytes.
-const MAX_RECORD_TEXT_LEN: usize = 256;
+/// Longest text in a published row, in bytes.
+pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
+
+/// Whether a text can be published. A segment takes no row above a certain size, and a terminal
+/// would obey control characters.
+pub(crate) fn is_record_text(text: &str) -> bool {
+    text.len() <= MAX_RECORD_TEXT_LEN && !text.contains(char::is_control)
+}
 
 /// Largest code whose ABI is recovered to compare it with a target of ordinary size, in bytes.
 /// Contracts on chain have at most 24,576 (EIP-170), but compilers do not enforce that, and the
@@ -598,8 +604,6 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
     if submission.submitter.trim().is_empty() {
         bail!("submission submitter must not be empty");
     }
-    // These are published. A segment takes no row above a certain size, and a terminal would obey
-    // control characters.
     for (name, text) in [
         ("submitter", Some(&submission.submitter)),
         ("license", Some(&submission.license)),
@@ -608,8 +612,7 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
         ("pass_name", submission.pass_name.as_ref()),
         ("model", submission.model.as_ref()),
     ] {
-        let text = text.map_or("", String::as_str);
-        if text.len() > MAX_RECORD_TEXT_LEN || text.contains(char::is_control) {
+        if text.is_some_and(|text| !is_record_text(text)) {
             bail!(
                 "submission {name} has control characters or more than {MAX_RECORD_TEXT_LEN} bytes"
             );

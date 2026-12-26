@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 /// External canonical pointer for a runtime bytecode blob (avoids duplicating Xatu/Sourcify data).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BytecodeRef {
     Xatu {
         network: String,
@@ -63,10 +63,49 @@ impl BytecodeRef {
             Self::Blob { .. } => "blob",
         }
     }
+
+    /// Every text with its name.
+    pub(crate) fn texts(&self) -> [(&'static str, Option<&String>); 4] {
+        const NONE: (&str, Option<&String>) = ("", None);
+        match self {
+            Self::Xatu {
+                network,
+                table,
+                partition,
+                url,
+            } => [
+                ("network", Some(network)),
+                ("table", Some(table)),
+                ("partition", partition.as_ref()),
+                ("url", url.as_ref()),
+            ],
+            Self::Sourcify {
+                chain_id: _,
+                address,
+                match_type,
+            } => [
+                ("address", Some(address)),
+                ("match_type", match_type.as_ref()),
+                NONE,
+                NONE,
+            ],
+            Self::Rpc {
+                block_number: _,
+                tx_hash,
+            } => [("tx_hash", tx_hash.as_ref()), NONE, NONE, NONE],
+            Self::Blob { sha256, url, cid } => [
+                ("sha256", Some(sha256)),
+                ("url", url.as_ref()),
+                ("cid", cid.as_ref()),
+                NONE,
+            ],
+        }
+    }
 }
 
 /// One row of an indexed-contract segment (`segments/indexed/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexedContractRef {
     #[serde(default = "default_chain_id")]
     pub chain_id: u64,
@@ -79,6 +118,7 @@ pub struct IndexedContractRef {
 
 /// One row of an upstream Sourcify reference segment (`segments/sourcify-refs/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourcifyRef {
     #[serde(default = "default_chain_id")]
     pub chain_id: u64,
@@ -95,6 +135,7 @@ pub struct SourcifyRef {
 
 /// One row of a promoted verified-submission segment (`segments/submissions/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedSubmissionRecord {
     pub codehash: String,
     pub tier: VerificationTier,

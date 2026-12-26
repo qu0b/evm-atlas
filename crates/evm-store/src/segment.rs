@@ -7,7 +7,9 @@ use crate::progress::{
     IndexedContractRef, SegmentKind, SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord,
 };
 use crate::sha256::Sha256;
-use crate::verify::{VerificationTier, is_allowed_submission_license};
+use crate::verify::{
+    MAX_RECORD_TEXT_LEN, VerificationTier, is_allowed_submission_license, is_record_text,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +17,6 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) type Codehash = [u8; 32];
 pub(crate) type Address = [u8; 20];
@@ -83,10 +84,23 @@ fn parse_json<T: DeserializeOwned>(name: &str, line: &[u8]) -> Result<T> {
     serde_json::from_slice(line).with_context(|| format!("invalid {name}"))
 }
 
+/// References must not carry copies of what they refer to, such as verified source code, whose
+/// license may forbid that. Unknown fields are errors already.
+fn check_texts<'a>(texts: impl IntoIterator<Item = (&'a str, Option<&'a String>)>) -> Result<()> {
+    for (name, text) in texts {
+        ensure!(
+            text.is_none_or(|text| is_record_text(text)),
+            "{name} has control characters or more than {MAX_RECORD_TEXT_LEN} bytes"
+        );
+    }
+    Ok(())
+}
+
 fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
     Ok(match kind {
         SegmentKind::Indexed => {
             let row: IndexedContractRef = parse_json("IndexedContractRef", line)?;
+            check_texts(row.bytecode_ref.texts())?;
             Row::Indexed {
                 chain_id: row.chain_id,
                 address: parse_address(&row.address)?,
@@ -102,6 +116,11 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
                 "invalid match_type {:?} (expected one of {SOURCIFY_MATCH_TYPES:?})",
                 row.match_type
             );
+            check_texts([
+                ("compiler", row.compiler.as_ref()),
+                ("compiler_version", row.compiler_version.as_ref()),
+                ("metadata_cid", row.metadata_cid.as_ref()),
+            ])?;
             Row::Sourcify {
                 chain_id: row.chain_id,
                 address: parse_address(&row.address)?,
@@ -285,24 +304,39 @@ pub(crate) struct TempFile(PathBuf);
 
 impl TempFile {
     pub(crate) fn create(dir: &Path) -> Result<(Self, File)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".segment-{}-{n}.tmp", std::process::id()));
-        let file =
-            File::create(&path).with_context(|| format!("failed to write {}", path.display()))?;
-        Ok((Self(path), file))
+        let mut n = 0u64;
+        loop {
+            // Processes in different containers or on different hosts can have the same id, so only
+            // a file that did not exist is ours.
+            let path = dir.join(format!(".segment-{}-{n}.tmp", std::process::id()));
+            match File::create_new(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to write {}", path.display()));
+                }
+            }
+        }
     }
 
-    pub(crate) fn rename(self, to: &Path) -> Result<()> {
-        fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))
+    pub(crate) fn rename(mut self, to: &Path) -> Result<()> {
+        // Otherwise a power failure can leave the new name with an empty file.
+        File::open(&self.0)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("failed to write {}", self.0.display()))?;
+        fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))?;
+        // Another process may already use the old name again, so `drop` must not remove it.
+        self.0.clear();
+        Ok(())
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        // Fails after `rename`, when there is nothing left to remove.
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
