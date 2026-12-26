@@ -18,7 +18,7 @@ SOURCES = Sources(
     [
         """
         // "not a text" event Commented(uint a);
-        /* error Blocked(); */
+        /* error Blocked(); */ bytes1 constant ODD = 0x_;
         interface IERC20 { function burn(uint amount, address to) external; }
         type Id is uint128;
         uint256 constant MANY = 3;
@@ -192,6 +192,13 @@ def test_declared_items_of_embedded_contracts_are_wrong(tmp_path):
     assert {wrong["codehash"] for wrong in report["wrong"]} == {keccak_hex(factory)}
     # The analysis found the event at 1, which is behind the code of the factory only.
     assert (report["events"]["declared"], report["events"]["embedded"]) == (1, 1)
+
+
+def test_the_selector_of_a_function_is_a_wrong_error(tmp_path):
+    called = payload("event Extra(); error Known(); interface I { function Wrong() external; }")
+    report = evaluate_sources(verified(tmp_path), lambda _: called)
+    assert (report["errors"]["function"], report["errors"]["precision"]) == (2, 0.5)
+    assert report["wrong"][0]["errors"] == {selector("Wrong()"): "function"}
 
 
 def test_items_pass_if_the_end_of_the_code_is_unknown(tmp_path):

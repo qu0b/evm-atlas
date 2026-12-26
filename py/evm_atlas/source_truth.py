@@ -45,6 +45,7 @@ PLACES = ("declared", "text", "constant", "function", "embedded", "absent")
 _WRONG = ("function", "embedded", "absent")
 _HASH_LEN = {"events": 66, "errors": 10}  # characters, with 0x
 _MAX_READINGS = 4096
+_MIN_CONSTANT = 6  # hex digits: with fewer, some other number would match by chance
 _MAX_ADDRESSES = 3
 
 # Texts come first in a comment and comments in a text, so both are matched in one pass.
@@ -77,7 +78,12 @@ class Sources:
         code = "\n".join(_COMMENT_OR_TEXT.sub(self._without_text, file) for file in files)
         bytes_texts = [m[1] for file in files for m in _BYTES_TEXT.finditer(file)]
         numbers = [m[1] for m in _CONSTANT.finditer(code)] + bytes_texts
-        self.constants = {n.replace("_", "").lower() for n in numbers}
+        # Zeros at the end do not count, because assembly stores a selector at the start of a word.
+        self.constants = {
+            strip_trailing_zero_bits(int(digits, 16))
+            for digits in (number.replace("_", "") for number in numbers)
+            if len(digits) >= _MIN_CONSTANT
+        }
         self.numbers = {m[1]: m[2] for m in _NAMED_NUMBER.finditer(code)}
         self.types: dict[str, set[str]] = {}
         self.structs: dict[str, set[str]] = {}
@@ -141,17 +147,8 @@ class Sources:
             return "function"
         if item in self.hashes[kind]:
             return "text"
-        return "constant" if self._has_constant(item[2:]) else "absent"
-
-    def _has_constant(self, digits: str) -> bool:
-        """Also finds a 4-byte selector at the start of a word, as assembly stores it."""
-        value = strip_trailing_zero_bits(int(digits, 16))
-        return any(
-            constant.startswith(digits)
-            or (constant and strip_trailing_zero_bits(int(constant, 16)) == value)
-            for constant in self.constants
-            if len(constant) >= min(len(digits), 6)
-        )
+        value = strip_trailing_zero_bits(int(item, 16))
+        return "constant" if value in self.constants else "absent"
 
 
 def _hash(signature: str) -> str:
