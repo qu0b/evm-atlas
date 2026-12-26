@@ -329,13 +329,9 @@ fn accepted_with_a_flipped_bit(path: &Path, content: &[u8]) -> usize {
 #[test]
 fn a_file_named_after_its_hash_is_only_read_with_that_content() {
     let dir = TempDir::new("named");
-    let plain = ndjson(3);
+    let plain = ndjson(1);
     let packed = zstd(&plain);
-    for (content, extension) in [
-        (&plain, "ndjson"),
-        (&plain, "jsonl"),
-        (&packed, "ndjson.zst"),
-    ] {
+    for (content, extension) in [(&plain, "ndjson"), (&packed, "ndjson.zst")] {
         // Rows and frames have no checksum, so only the name shows the damage.
         let other_name = dir.0.join(format!("batch.{extension}"));
         assert!(accepted_with_a_flipped_bit(&other_name, content) > content.len());
@@ -346,8 +342,8 @@ fn a_file_named_after_its_hash_is_only_read_with_that_content() {
     }
 
     // All rows are valid, but one is missing, or somebody added one.
-    for rows in [2, 4] {
-        let name = format!("{}.ndjson", sha256_hex(&plain));
+    for (rows, extension) in [(2, "ndjson"), (4, "jsonl")] {
+        let name = format!("{}.{extension}", sha256_hex(&ndjson(3)));
         let err = verify(&dir.file(&name, &ndjson(rows))).unwrap_err();
         let err = err.to_string();
         assert!(err.contains("is damaged") && err.contains(&name), "{err}");
