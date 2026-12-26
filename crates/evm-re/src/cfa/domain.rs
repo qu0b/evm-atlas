@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::ops::Range as MemoryRange;
+use std::ops::{Range as MemoryRange, RangeInclusive};
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -50,6 +50,9 @@ pub(super) enum AbsVal {
     /// Unknown / widened value.
     Top,
 }
+
+/// Length in bytes of the longest table of jumps that is followed. Solar's has five per entry.
+const MAX_JUMP_TABLE: u128 = 4096;
 
 /// Unaligned, so that `AbsVal` is hardly larger than a word and its tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -334,6 +337,53 @@ impl AbsVal {
         Some(AbsVal::between(low, high, origin))
     }
 
+    /// The remainder of a division by a known number.
+    pub(super) fn remainder(self, divisor: Self) -> Option<Self> {
+        let last = divisor.as_word32().and(divisor.range())?.1.checked_sub(1)?;
+        let (high, origin) = match self {
+            AbsVal::Top => (last, Origin::Masked),
+            AbsVal::Varying => (last, Origin::Varying),
+            AbsVal::Range(r) => (last.min(r.high.0), r.origin.max(Origin::Masked)),
+            _ => return None,
+        };
+        Some(AbsVal::between(0, high, origin))
+    }
+
+    /// `BYTE(index, self)`: one of the bytes of a known word, which compilers use as a small table.
+    pub(super) fn byte_at(self, index: Self) -> Option<Self> {
+        let word = self.as_word32()?;
+        let (AbsVal::Range(r), Some((first, last))) = (index, index.range()) else {
+            return None;
+        };
+        let selected = word
+            .iter()
+            .zip(0..)
+            .filter(|(_, at)| (first..=last).contains(at));
+        // Behind the word are zeros.
+        let zero = (last > 31).then_some(0);
+        let bytes = || {
+            selected
+                .clone()
+                .map(|(&byte, _)| u128::from(byte))
+                .chain(zero)
+        };
+        let origin = r.origin.max(Origin::Masked);
+        Some(AbsVal::between(bytes().min()?, bytes().max()?, origin))
+    }
+
+    /// The addresses in a table of jumps that this number was computed to choose from. Return addresses
+    /// that were joined also form a range, but do not lead to what lies between them.
+    pub(super) fn jump_table(&self) -> Option<RangeInclusive<usize>> {
+        let AbsVal::Range(r) = self else {
+            return None;
+        };
+        let (low, high) = (r.low.0, r.high.0);
+        if r.origin == Origin::Varying || high - low > MAX_JUMP_TABLE {
+            return None;
+        }
+        Some(usize::try_from(low).ok()?..=usize::try_from(high).ok()?)
+    }
+
     /// A number of which `mask` clears some bits.
     pub(super) fn masked(self, mask: Self) -> Option<Self> {
         let limit = mask.as_word32().and(mask.range())?.1;
@@ -491,12 +541,15 @@ pub(super) struct AbsState {
     last_store_at: Option<u64>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
+    /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
+    pub(super) nothing_returned: bool,
     /// PC where the external function that was called starts. None before the dispatcher has found it, and
     /// where functions were joined.
     function: Option<NonZeroU32>,
 }
 
 impl AbsState {
+    /// Nothing is known, also not whether anything was called before.
     pub(super) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(32),
@@ -505,7 +558,16 @@ impl AbsState {
             last_store: None,
             last_store_at: None,
             callvalue_guarded: false,
+            nothing_returned: false,
             function: None,
+        }
+    }
+
+    /// The state in which the contract starts to run.
+    pub(super) fn at_start() -> Self {
+        Self {
+            nothing_returned: true,
+            ..Self::new()
         }
     }
 
@@ -549,6 +611,10 @@ impl AbsState {
             self.function = None;
             changed = true;
         }
+        if self.nothing_returned && !other.nothing_returned {
+            self.nothing_returned = false;
+            changed = true;
+        }
         if self.const_mem.0 == other.const_mem.0 {
             return changed;
         }
@@ -578,6 +644,7 @@ impl AbsState {
             let word = values.word(a);
             word.is_some() && (a == b || word == values.word(b))
         };
+        self.nothing_returned &= other.nothing_returned;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -843,6 +910,8 @@ pub(crate) struct EntryState {
     pub(crate) stack: Vec<Option<Word>>,
     /// Constant 32-byte memory words by offset.
     pub(crate) memory: BTreeMap<u64, Word>,
+    /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
+    pub(crate) nothing_returned: bool,
 }
 
 /// `EntryState` by block PC.
@@ -1032,6 +1101,7 @@ impl Frontier {
                     .filter_map(|(at, v)| Some((u64::from(at), values.word(v)?)))
                     .collect()
             },
+            nothing_returned: state.nothing_returned,
         };
         let blocks = states.into_iter();
         blocks.map(|(pc, state)| (pc, constants(state))).collect()
@@ -1071,6 +1141,30 @@ mod tests {
 
     fn entries(map: &SlotMap<u32>) -> Vec<(u16, u32)> {
         map.iter().collect()
+    }
+
+    #[test]
+    fn a_block_is_entered_with_no_return_data_only_if_every_context_says_so() {
+        let known = |called: &[bool]| {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for (i, called) in called.iter().enumerate() {
+                let mut state = AbsState::at_start();
+                state.nothing_returned = !called;
+                // Two contexts.
+                state.callvalue_guarded = i % 2 == 1;
+                frontier.push(0, 1, state);
+            }
+            frontier.entry_constants()[&1].nothing_returned
+        };
+        assert!(known(&[false, false, false]));
+        for called in [
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+        ] {
+            assert!(!known(&called), "{called:?}");
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub use domain::{CfaResult, ResolvedLogTopic};
 pub(crate) use domain::{EntryConstants, EntryState, StorageAccess};
 pub use reachability::run_rc_cfa;
 pub(crate) use reachability::{ContractFacts, contract_facts};
-pub(crate) use step::private_memory;
+pub(crate) use step::{private_memory, returns_data};
 pub(crate) use word::{Word, fold_binary, fold_unary, is_namespace, keccak};
 
 #[cfg(test)]

@@ -36,6 +36,11 @@ impl Effort {
         self.steps += instructions;
     }
 
+    /// Entering a block that is known already takes about as long as this many instructions.
+    fn add_successor(&mut self) {
+        self.steps += 16;
+    }
+
     /// In states. One with more instructions than allowed counts as several.
     fn total(self) -> usize {
         self.states.max(self.steps / MAX_STEPS_PER_STATE)
@@ -143,7 +148,14 @@ fn explore_function(
                 {
                     frontier.push(block_pc, target_pc, state);
                 } else if blk.has_dynamic_jump {
+                    // Also behind a table, because the bound of a number may rest on the assumed
+                    // length of an array.
                     out.unresolved_jump = true;
+                    let table = exit.target.and_then(|t| t.jump_table());
+                    for &target_pc in table.into_iter().flat_map(|t| cfg.valid_jumpdests.range(t)) {
+                        out.effort.add_successor();
+                        frontier.push(block_pc, target_pc, state.fork());
+                    }
                 } else {
                     for e in &blk.edges {
                         frontier.push(block_pc, e.target_pc, state.fork());
@@ -372,7 +384,7 @@ fn explore(
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0, 0, AbsState::new());
+    frontier.push(0, 0, AbsState::at_start());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -436,6 +448,12 @@ fn explore(
                                 .insert(target_pc);
                         }
                         frontier.push(block_pc, target_pc, state);
+                    } else if let Some(table) = exit.target.and_then(|t| t.jump_table()) {
+                        // Still an unknown target, see `explore_function`.
+                        for &target_pc in cfg.valid_jumpdests.range(table) {
+                            effort.add_successor();
+                            frontier.push(block_pc, target_pc, state.fork());
+                        }
                     } else {
                         for e in &blk.edges {
                             frontier.push(block_pc, e.target_pc, state.fork());

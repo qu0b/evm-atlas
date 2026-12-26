@@ -183,6 +183,12 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
     None
 }
 
+/// Whether `RETURNDATASIZE` may change: at calls, and at creations, which return the data of a constructor
+/// that reverted.
+pub(crate) fn returns_data(op: u8) -> bool {
+    matches!(op, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa)
+}
+
 /// What a block computed to leave it.
 #[derive(Default)]
 pub(super) struct Exit {
@@ -236,6 +242,8 @@ pub(super) fn step_insn(
             state.pop();
         }
         0x34 => state.stack.push(ValueId::CALL_VALUE),
+        // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
+        0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {
             let result = match values.get(state.pop()) {
                 AbsVal::CallValue if b == 0x15 => AbsVal::CallValueIsZero,
@@ -248,7 +256,7 @@ pub(super) fn step_insn(
             };
             state.stack.push(values.id(result));
         }
-        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
+        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
             let a = values.get(state.pop());
             let c = values.get(state.pop());
             if matches!(b, 0x10 | 0x11) {
@@ -359,6 +367,7 @@ pub(super) fn step_insn(
                     None => state.clobber_memory(offset, len, &program.private_memory),
                 }
             }
+            state.nothing_returned &= !returns_data(b);
             for _ in 0..insn.opcode.inputs {
                 state.pop();
             }
@@ -404,6 +413,16 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         }
         _ if op == 0x16
             && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
+        {
+            number
+        }
+        _ if op == 0x1a
+            && let Some(byte) = c.byte_at(a) =>
+        {
+            byte
+        }
+        _ if op == 0x06
+            && let Some(number) = a.remainder(c) =>
         {
             number
         }
@@ -453,6 +472,48 @@ mod tests {
             }
             assert_eq!(state.stack.len(), MAX_STACK, "{push}");
         }
+    }
+
+    /// `fold` for a dividend or index `n & mask` or `first + (n & mask)` must cover each result.
+    #[test]
+    fn remainders_and_bytes_of_words_are_bounded_by_every_result() {
+        let masked = |mask: u8| fold(0x16, AbsVal::Top, AbsVal::from_u64(mask.into()));
+        let covers = |claim: AbsVal, results: &[u64]| {
+            let (low, high) = claim.range().expect("a bounded number");
+            let (min, max) = (results.iter().min(), results.iter().max());
+            assert!(low <= u128::from(*min.unwrap()) && u128::from(*max.unwrap()) <= high);
+            high
+        };
+        for divisor in 1..40u64 {
+            let by = AbsVal::from_u64(divisor);
+            let unknown = covers(fold(0x06, AbsVal::Top, by), &[0, divisor - 1]);
+            assert_eq!(unknown, u128::from(divisor - 1));
+            for mask in [0, 1, 3, 7, 31, 255] {
+                let results: Vec<u64> = (0..=u64::from(mask)).map(|n| n % divisor).collect();
+                covers(fold(0x06, masked(mask), by), &results);
+            }
+            // The other way round, the result may be the known number or anything below it.
+            assert!(fold(0x06, by, AbsVal::Top).is_unknown());
+        }
+        assert!(fold(0x06, AbsVal::Top, AbsVal::from_u64(0)).is_unknown());
+
+        let bytes: Word = std::array::from_fn(|i| (i as u8).wrapping_mul(73) ^ 0x5a);
+        for first in 0..40u64 {
+            for mask in [0, 1, 3, 7] {
+                let index = fold(0x01, AbsVal::from_u64(first), masked(mask));
+                let byte = |n: u64| bytes.get(n as usize).map_or(0, |&b| u64::from(b));
+                let results: Vec<u64> = (first..=first + u64::from(mask)).map(byte).collect();
+                let claim = fold(0x1a, index, AbsVal::Const(bytes));
+                covers(claim, &results);
+                let exact = (
+                    *results.iter().min().unwrap(),
+                    *results.iter().max().unwrap(),
+                );
+                assert_eq!(claim.range(), Some((exact.0.into(), exact.1.into())));
+            }
+        }
+        assert!(fold(0x1a, AbsVal::Top, AbsVal::Const(bytes)).is_unknown());
+        assert!(fold(0x1a, masked(1), AbsVal::Top).is_unknown());
     }
 
     #[test]
