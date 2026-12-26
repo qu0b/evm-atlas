@@ -257,6 +257,44 @@ fn no_thread_takes_a_bundle_after_a_failure() {
     assert_eq!(worker.take(), None);
 }
 
+/// A result waits while an earlier bundle compiles, next to thousands of others.
+#[test]
+fn a_refused_bundle_leaves_nothing_large_behind() {
+    let setup = Setup::new("large_texts", &[dispatcher(1)]);
+    setup.stage("a", &dispatcher(1), &dispatcher(1), json!({}));
+    let mut bundle: Value = serde_json::from_slice(&fs::read(setup.bundle("a")).unwrap()).unwrap();
+    let files = [setup.bundle("a")];
+    let compilers = Compilers {
+        solc: Some("unused".into()),
+        vyper: None,
+    };
+    let mut worker = worker(&files, &compilers, Path::new("unused"));
+    let store = AtlasStore::open_existing(&setup.root.join("atlas.db")).unwrap();
+    worker.store = Some(Mutex::new(store));
+    let codehash = keccak256_hex(&dispatcher(2));
+    for (codehash, kept) in [
+        (codehash.clone(), Some(codehash)),
+        ("f".repeat(1 << 20), None),
+    ] {
+        bundle["codehash"] = json!(codehash);
+        fs::write(&files[0], bundle.to_string()).unwrap();
+        let checked = worker.check(&files[0]);
+        assert_eq!(checked.codehash, kept);
+        let Err(Refusal::Rejected(reason)) = checked.record else {
+            panic!("not rejected");
+        };
+        assert!(reason.starts_with("target codehash") && reason.len() < 5000);
+    }
+    let long = "x".repeat(1 << 20);
+    for refusal in [
+        anyhow!(long.clone()).into(),
+        anyhow!(long).context(HostFault).into(),
+    ] {
+        let (Refusal::Rejected(reason) | Refusal::NotChecked(reason)) = refusal;
+        assert!(reason.len() < 5000);
+    }
+}
+
 /// With as many jobs as bundles, all of them are taken before the first one is done.
 #[test]
 fn a_result_is_saved_while_the_last_bundles_compile() {
