@@ -4,7 +4,7 @@
 //! states with dozens of them each. States therefore hold a number per value: copying one is cheap, and
 //! equal values have equal numbers.
 
-use super::domain::AbsVal;
+use super::domain::{AbsVal, Position, Region};
 use super::hash::Seeded;
 use super::word::Word;
 use std::collections::{BTreeSet, HashMap};
@@ -144,6 +144,17 @@ impl Values {
         match id.as_inline() {
             Some(n) => AbsVal::from_u64(u64::from(n)),
             None => self.stored[id.0 as usize],
+        }
+    }
+
+    /// The value to compute with: a hash of constants is one itself, whatever is stored there.
+    pub(super) fn number(&self, id: ValueId) -> AbsVal {
+        match self.get(id) {
+            AbsVal::Region(Region {
+                position: Position::Start(hash),
+                ..
+            }) if !hash.is_unknown() => self.get(hash),
+            value => value,
         }
     }
 

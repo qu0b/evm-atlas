@@ -154,8 +154,8 @@ fn resolve_precomputed(
     resolved
 }
 
-/// The same access to the variable whose hash, by `hashes`, is at its slot or shortly before it, or right
-/// behind it: the last element of an array is at `(hash - 1) + length`, where a compiler folds the difference.
+/// The same access to the variable whose hash, by `hashes`, is at its slot or shortly before it, or for an array right
+/// behind it: its last element is at `(hash - 1) + length`, where a compiler folds the difference.
 fn resolve(access: &StorageAccess, hashes: &BTreeMap<Word, (Word, bool)>) -> Option<StorageAccess> {
     let mut found = None;
     let mut access = *access;
@@ -166,7 +166,8 @@ fn resolve(access: &StorageAccess, hashes: &BTreeMap<Word, (Word, bool)>) -> Opt
         let Some((base, &(slot, is_mapping))) = hashes.range(..=end).next_back() else {
             break;
         };
-        if !fold_binary(0x03, &end, base).is_some_and(|offset| is_u64(&offset)) {
+        let is_in_front = is_mapping && *base == end;
+        if is_in_front || !fold_binary(0x03, &end, base).is_some_and(|offset| is_u64(&offset)) {
             break;
         }
         // The slot may be an element of another mapping.

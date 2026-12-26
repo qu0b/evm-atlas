@@ -105,6 +105,17 @@ pub(super) struct Region {
     /// Whether the slot could not have been the key instead, because the other word was unknown or
     /// too long for a slot.
     pub(super) shows_order: bool,
+    pub(super) position: Position,
+}
+
+/// Where in its variable a hashed storage address is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Position {
+    /// This is the hash itself, and its value if only constants were hashed. The formulas of ERC-7201 and
+    /// ERC-1967 go on to compute with it, and then it was no address of an element.
+    Start(ValueId),
+    /// Something may have been added.
+    Anywhere,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,9 +271,16 @@ impl AbsVal {
         if let (AbsVal::Region(a), AbsVal::Region(b)) = (self, other)
             && (a.root, a.layout) == (b.root, b.layout)
         {
-            // They differ in this only.
-            let shows_order = false;
-            return AbsVal::Region(Region { shows_order, ..a });
+            let position = match (a.position, b.position) {
+                (a, b) if a == b => a,
+                (Position::Start(_), Position::Start(_)) => Position::Start(ValueId::TOP),
+                _ => Position::Anywhere,
+            };
+            return AbsVal::Region(Region {
+                shows_order: a.shows_order && b.shows_order,
+                position,
+                ..a
+            });
         }
         if range && let (Some(a), Some(b)) = (self.bounds(), other.bounds()) {
             let origin = |v: Self| match v {
@@ -492,6 +510,7 @@ impl AbsVal {
             root: fold_binary(0x01, &base, &offset)?,
             layout: Layout::InPlace,
             shows_order: false,
+            position: Position::Anywhere,
         }))
     }
 
@@ -792,17 +811,16 @@ impl AbsState {
         self.mem_returns.replace(forgotten, u64::MAX, None, limit);
     }
 
-    /// The hash of a constant string. Before 0.6.12, solc computes slots like `keccak256("..")`, which
-    /// proxies choose by hand, every time they are used.
-    ///
-    /// Whole words are left to `hash_region`, because they are slots and keys.
-    pub(super) fn hash_of_string(
+    /// The hash of constants. Before 0.6.12, solc computes slots like `keccak256("..")`, which proxies choose by
+    /// hand, every time they are used. It never folds the hash of an `abi.encode`, as in ERC-7201.
+    pub(super) fn hash_of_constants(
         &self,
         hashed: &HashedRange<'_>,
         values: &Values,
     ) -> Option<AbsVal> {
+        // Nobody names a variable by the hash of nothing.
         let len = hashed.len.as_u64();
-        let len = len.filter(|len| len % 0x20 != 0 && *len <= MAX_CONST_STRING)?;
+        let len = len.filter(|len| (1..=MAX_CONST_STRING).contains(len))?;
         let word_at = |by: u64| {
             let offset = hashed.offset.as_u64()?.checked_add(by)?;
             self.const_mem.get(offset)
@@ -811,13 +829,13 @@ impl AbsState {
         // start.
         let last_word = || {
             let end = HashEnd::Behind(len.cast_signed());
-            let word = self.last_store.filter(|_| len < 0x20);
+            let word = self.last_store.filter(|_| len <= 0x20);
             word.filter(|_| hashed.end == Some(end))
         };
         let mut bytes = [0; MAX_CONST_STRING as usize];
         let mut is_deploy_const = false;
         for (chunk, by) in bytes.chunks_mut(0x20).zip((0..len).step_by(0x20)) {
-            let value = values.get(word_at(by).or_else(last_word)?);
+            let value = values.number(word_at(by).or_else(last_word)?);
             is_deploy_const |= matches!(value, AbsVal::DeployConst(_));
             chunk.copy_from_slice(&value.as_word32()?);
         }
@@ -852,10 +870,14 @@ impl AbsState {
                 root: word?.as_word32()?,
                 layout,
                 shows_order,
+                position: Position::Start(ValueId::TOP),
             })
         };
         let nested = |word: Option<AbsVal>| match word {
-            Some(AbsVal::Region(r)) if r.layout != Layout::InPlace => Some(r),
+            Some(AbsVal::Region(r)) if r.layout != Layout::InPlace => Some(Region {
+                position: Position::Start(ValueId::TOP),
+                ..r
+            }),
             _ => None,
         };
         let is_slot =
@@ -1290,6 +1312,7 @@ mod tests {
                 root,
                 layout,
                 shows_order,
+                position: Position::Start(ValueId::TOP),
             })
         };
         let (map, list) = (Layout::KeyThenSlot, Layout::Array);
@@ -1347,6 +1370,32 @@ mod tests {
             for (a, b) in [(a, b), (b, a)] {
                 assert_eq!(a.join(b, true), ranged, "{a:?} {b:?}");
                 assert_eq!(a.join(b, false), plain, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_joined_address_is_the_hash_only_if_both_are() {
+        let [one, two] = [1, 2].map(|n| Values::of_short_push(&[n]).expect("a small number"));
+        let start = Position::Start;
+        let unknown = start(ValueId::TOP);
+        for (a, b, both) in [
+            (start(one), start(one), start(one)),
+            (start(one), start(two), unknown),
+            (start(one), unknown, unknown),
+            (start(one), Position::Anywhere, Position::Anywhere),
+            (unknown, Position::Anywhere, Position::Anywhere),
+        ] {
+            let region = |position| {
+                AbsVal::Region(Region {
+                    root: [7; 32],
+                    layout: Layout::KeyThenSlot,
+                    shows_order: true,
+                    position,
+                })
+            };
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(region(a).join(region(b), true), region(both), "{a:?} {b:?}");
             }
         }
     }
