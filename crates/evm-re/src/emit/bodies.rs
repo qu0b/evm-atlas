@@ -322,7 +322,8 @@ impl<'a> Bodies<'a> {
                 (speller.uses_loader, speller.uses_panic) = (false, false);
                 (speller.reach, speller.waiting) = (0, 0);
                 (speller.is_checked, speller.can_wrap) = (is_checked, false);
-                (speller.pending.clear(), speller.in_range.clear());
+                speller.pending.clear();
+                speller.in_range.clear();
                 speller.ending(&end, params.is_some(), &results)
             })
         });
@@ -715,6 +716,8 @@ impl<'a> Speller<'a> {
                         };
                         let (yes, no) = (shown(yes, true), shown(no, false));
                         match (yes.as_str(), no.as_str()) {
+                            // Nothing would compute what the checks before the question are about.
+                            ("true", "true") | ("false", "false") if were_checked => return None,
                             ("true", "true") | ("false", "false") => Ending::Flag(yes),
                             ("true", "false") => Ending::Flag(is_so),
                             ("false", "true") => Ending::Flag(is_not),
