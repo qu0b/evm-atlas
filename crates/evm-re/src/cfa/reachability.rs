@@ -305,6 +305,8 @@ pub(crate) struct ContractFacts {
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
     pub(crate) log_topics: Vec<ResolvedLogTopic>,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(crate) calldata_offsets: BTreeSet<u64>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
@@ -364,6 +366,7 @@ fn facts_in_order(
         storage: facts.storage,
         data_words: facts.data_words,
         log_topics: result.resolved_log_topics,
+        calldata_offsets: facts.calldata_offsets,
     };
     (known, facts.hash_order)
 }

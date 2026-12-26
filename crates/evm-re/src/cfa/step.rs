@@ -9,7 +9,7 @@ use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -21,7 +21,12 @@ pub(super) struct Facts {
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(super) calldata_offsets: BTreeSet<u64>,
 }
+
+/// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
+const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
 
 /// A contract, and what is worked out about its code once because many states need it.
 pub(super) struct Program<'a> {
@@ -278,6 +283,14 @@ pub(super) fn step_insn(
                 });
             }
             state.stack.push(values.id(fold(b, a, c)));
+        }
+        0x35 => {
+            let at = values.get(state.pop()).as_u64();
+            if let Some(facts) = facts {
+                let argument = at.filter(|at| CALLDATA_ARGUMENTS.contains(at));
+                facts.calldata_offsets.extend(argument);
+            }
+            state.stack.push(ValueId::TOP);
         }
         0x58 => state
             .stack
