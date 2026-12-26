@@ -18,7 +18,7 @@
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
 //! other.
 
-use super::returns::{MAX_STACK, is_solar, is_solc};
+use super::returns::{MAX_STACK, is_solar, is_solc, may_return_data};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -1734,6 +1734,8 @@ struct Machine {
     checked: Vec<(Term, u64)>,
     /// Words of the calldata whose high bytes were found to be zero, and what is left of them.
     narrowed: BTreeMap<Term, Term>,
+    /// Another contract was called or created. Until then, `RETURNDATASIZE` is zero.
+    called: bool,
 }
 
 impl Machine {
@@ -1798,9 +1800,12 @@ impl Machine {
         });
         let checks = self.checked.len();
         (self.checked).retain(|check| other.checked.contains(check));
+        let is_new_call = other.called && !self.called;
+        self.called |= other.called;
         let narrowed = self.narrowed.len();
         (self.narrowed).retain(|raw, clean| other.narrowed.get(raw) == Some(clean));
         is_changed
+            || is_new_call
             || self.memory.len() < cells
             || self.checked.len() < checks
             || self.narrowed.len() < narrowed
@@ -1928,7 +1933,12 @@ impl Program<'_> {
                 let Some(&pc) = entries.find(|pc| !reached.contains(*pc)) else {
                     return;
                 };
-                states.insert((pc, Vec::new(), 0), (Machine::default(), 0));
+                // Calls before the jump table are not known here.
+                let machine = Machine {
+                    called: true,
+                    ..Machine::default()
+                };
+                states.insert((pc, Vec::new(), 0), (machine, 0));
                 work.insert((0, (pc, Vec::new(), 0)));
                 continue;
             };
@@ -2071,6 +2081,7 @@ impl Program<'_> {
         let inputs: Vec<Term> = (0..op.inputs)
             .map(|_| machine.stack.pop().unwrap_or_else(|| terms.unknown()))
             .collect();
+        machine.called |= may_return_data(op.byte);
         let result = match (op.byte, inputs.as_slice()) {
             (0x00 | 0xf3 | 0xfd | 0xfe | 0xff, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, None),
@@ -2120,6 +2131,8 @@ impl Program<'_> {
                 let word = terms.source(Source::Input(at), 32);
                 machine.narrowed.get(&word).copied().unwrap_or(word)
             }
+            // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
+            (0x3d, _) if !machine.called => terms.constant(Word::ZERO),
             (0x51, &[from]) => {
                 let known = terms.small(from).and_then(|at| machine.memory.get(&at));
                 known.copied().unwrap_or_else(|| terms.unknown())
@@ -2520,6 +2533,21 @@ mod tests {
             let flag = StorageType::Value("bool".to_string(), 1);
             let has_flag = found[&0].iter().any(|field| field.ty == flag);
             assert_eq!(has_flag, is_flag, "{copies} copies: {found:?}");
+        }
+    }
+
+    /// If one path called another contract, the merged state did, and it has to be visited again.
+    #[test]
+    fn a_call_on_one_path_counts_for_the_merged_state() {
+        let mut terms = terms();
+        for (one, other) in [(false, true), (true, false), (true, true), (false, false)] {
+            let path = |called| Machine {
+                called,
+                ..Machine::default()
+            };
+            let mut merged = path(one);
+            assert_eq!(merged.join(&path(other), &mut terms), other && !one);
+            assert_eq!(merged.called, one || other);
         }
     }
 

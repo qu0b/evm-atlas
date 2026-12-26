@@ -693,6 +693,46 @@ fn functions_behind_a_jump_table_are_looked_at() {
     assert_eq!(declared(code), ALONE);
 }
 
+/// `RETURNDATASIZE` is zero as long as no other contract was called.
+#[test]
+fn the_size_of_returned_data_can_be_a_slot() {
+    let read = format!("3d 54 {ADDRESS} 16 {USE}");
+    let found = storage(&format!("5f54 50 {read}"));
+    assert_eq!(found, "address internal slot_0;");
+    for call in ["f1", "f4", "fa", "f0", "f5"] {
+        let found = storage(&format!("5f54 50 5f 5f 5f 5f 5f 33 5a {call} 50 {read}"));
+        assert_eq!(found, "uint256 internal slot_0;", "{call}");
+        // One of two ways has no call, and there it is the slot.
+        let found = storage(&format!(
+            "5f54 50 34 @k 57 5f 5f 5f 5f 5f 33 5a {call} 50 k: {read}"
+        ));
+        assert_eq!(found, "address internal slot_0;", "{call}");
+    }
+}
+
+/// A function that is only known from the report can have a call before it.
+#[test]
+fn what_ran_before_a_jump_table_is_not_known() {
+    let found = |zero: &str| {
+        let code = |test: &str| {
+            asm(&format!(
+                "6080 6040 52 5f54 50 5f35 60e0 1c 63aabbccdd {test} 5f5ffd f: {zero} 54 {ADDRESS} 16 {USE} 00"
+            ))
+        };
+        let analysis = analyze_bytecode(&code("14 @f 57")).0;
+        assert_eq!(analysis.dispatch.functions.len(), 1);
+        // The same function, but behind a jump that cannot be followed.
+        let code = code("50 56 000000");
+        let none = BTreeMap::new();
+        declarations(&emit_solidity_skeleton_with_code(
+            &code, &analysis, &none, &none,
+        ))
+        .join(" ")
+    };
+    assert_eq!(found("5f"), "address internal slot_0;");
+    assert_eq!(found("3d"), "uint256 internal slot_0;");
+}
+
 /// `lt(0, x)` is how Solar loads a `bool`. For solc it compares a number. `byte(11, w)` is byte 20 from the
 /// low end for both.
 #[test]
