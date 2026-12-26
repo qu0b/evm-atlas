@@ -17,6 +17,7 @@
 //! by running the call: it is a function if the call can succeed in a way that a call with an
 //! unmatched selector cannot.
 
+use super::Effects;
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
@@ -87,6 +88,8 @@ pub(super) struct Entry {
     /// The selector was tested by source code or behind a state change, so `pc` may be in the
     /// middle of a function and return to code that is not reachable from `pc` alone.
     pub(super) in_source: bool,
+    /// What a call of the function can do with chain state on its way to `pc`.
+    pub(super) before: Effects,
 }
 
 #[derive(Debug, Default)]
@@ -743,6 +746,8 @@ struct Machine {
     value_rejected: bool,
     /// Selector already proven on this path, while its table record is still being read.
     matched: Option<[u8; 4]>,
+    /// What the path has done with chain state.
+    effects: Effects,
 }
 
 impl Machine {
@@ -753,6 +758,7 @@ impl Machine {
             memory: Memory::new(),
             value_rejected: false,
             matched: None,
+            effects: Effects::default(),
         }
     }
 
@@ -769,7 +775,16 @@ impl Machine {
         Self {
             value_rejected: self.value_rejected,
             matched: self.matched,
+            effects: self.effects,
             ..Self::anywhere()
+        }
+    }
+
+    /// Note what the first of `insns`, which is about to run, does with chain state.
+    fn note_effects(&mut self, insns: &[Instruction]) {
+        if !is_gas_argument(insns) && !calls_builtin(self, &insns[0]) {
+            self.effects.writes |= insns[0].opcode.is_state_modifying;
+            self.effects.reads |= insns[0].opcode.is_state_reading;
         }
     }
 
@@ -1018,18 +1033,19 @@ pub(super) fn state_access(block: &[Instruction], builtin_calls: &BTreeSet<usize
     let mut machine = Machine::anywhere();
     let (mut writes, mut reads) = (false, false);
     for (i, insn) in block.iter().enumerate() {
-        // `GAS` right before a call is its gas argument, so the call decides.
-        let is_gas_argument = insn.opcode.byte == 0x5a
-            && block
-                .get(i + 1)
-                .is_some_and(|next| matches!(next.opcode.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa));
-        let stateless =
-            is_gas_argument || builtin_calls.contains(&insn.pc) || calls_builtin(&machine, insn);
+        let stateless = is_gas_argument(&block[i..])
+            || builtin_calls.contains(&insn.pc)
+            || calls_builtin(&machine, insn);
         writes |= insn.opcode.is_state_modifying && !stateless;
         reads |= insn.opcode.is_state_reading && !stateless;
         execute_in_body(&mut machine, insn);
     }
     (writes, reads)
+}
+
+/// Whether the first of `insns` is the `GAS` argument of a call. The call then decides what it means.
+fn is_gas_argument(insns: &[Instruction]) -> bool {
+    matches!(insns, [gas, call, ..] if gas.opcode.byte == 0x5a && call.opcode.is_call())
 }
 
 /// Whether `insn`, about to run on `machine`, calls a builtin precompile without sending value.
@@ -1452,7 +1468,10 @@ impl Walker<'_> {
                 if *spent > limit {
                     return;
                 }
-                step = execute(self.code, &mut path.machine, &self.insns[path.insn]);
+                let insn = &self.insns[path.insn];
+                path.machine
+                    .note_effects(&self.insns[path.insn..block.insn_end]);
+                step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
                     self.candidates.extend(condition.predicate.selector());
@@ -1544,11 +1563,14 @@ impl Walker<'_> {
                     value_rejected: path.machine.value_rejected,
                     from_table: false,
                     in_source: true,
+                    before: path.machine.effects,
                 });
             }
             let mut next = vec![(block.end_pc, path.machine.value_rejected)];
-            for insn in &self.insns[block.insn_start..block.insn_end] {
+            for at in block.insn_start..block.insn_end {
+                let insn = &self.insns[at];
                 *budget = budget.checked_sub(1)?;
+                path.machine.note_effects(&self.insns[at..block.insn_end]);
                 let step = execute(self.code, &mut path.machine, insn);
                 path.machine.assume(call, insn);
                 let (target, condition) = match step {
@@ -1694,6 +1716,7 @@ impl Walker<'_> {
                     value_rejected: machine.value_rejected,
                     from_table: true,
                     in_source: history.late,
+                    before: machine.effects,
                 };
                 self.record(selector, entry);
                 return;
@@ -1785,6 +1808,7 @@ impl Walker<'_> {
                         value_rejected: machine.value_rejected,
                         from_table: false,
                         in_source: history.late,
+                        before: machine.effects,
                     };
                     self.record(selector, entry);
                 }
@@ -1816,11 +1840,13 @@ impl Walker<'_> {
             .entries
             .entry(selector)
             .and_modify(|entry| {
+                let before = entry.before.or(found.before);
                 if found.from_table && !entry.from_table {
                     *entry = found;
                 } else if entry.from_table == found.from_table {
                     entry.value_rejected &= found.value_rejected;
                 }
+                entry.before = before;
             })
             .or_insert(found);
     }

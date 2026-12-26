@@ -195,12 +195,17 @@ fn describe_functions(
     (dispatcher.entries.iter().zip(guards).zip(bodies))
         .map(|(((selector, entry), has_nonpayable_guard), body)| {
             let body = body.unwrap_or_else(|_| explore(insns, cfg, entry, max_states, &behind));
+            let mut effects = body.effects.or(entry.before);
+            // solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
+            if library {
+                effects.reads = body.effects.reads;
+            }
             // A library cannot declare `payable`, so solc emits no call-value check for it.
             let mutability = if !has_nonpayable_guard && !library {
                 Mutability::Payable
-            } else if body.effects.writes {
+            } else if effects.writes {
                 Mutability::Nonpayable
-            } else if body.effects.reads {
+            } else if effects.reads {
                 Mutability::View
             } else {
                 Mutability::Pure
@@ -218,7 +223,7 @@ fn describe_functions(
 }
 
 /// What some code does with chain state. Reading an immutable counts, because it requires `view`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 struct Effects {
     writes: bool,
     reads: bool,
