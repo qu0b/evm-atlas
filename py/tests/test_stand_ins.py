@@ -5,12 +5,12 @@ from __future__ import annotations
 import shutil
 
 import pytest
-from test_abi_calls import OWNER, A, run_driver, together
-from test_behavior_truth import EOA, SEL, log, outcome, result
+from test_abi_calls import OWNER, A, run_driver, together, verified_catalog
+from test_behavior_truth import EOA, SEL, function, log, outcome, result, tree
 from test_steering import run_tracer, word
 
 from evm_atlas import behavior_truth
-from evm_atlas.abi_calls import driver
+from evm_atlas.abi_calls import call_back, driver, forwarder
 from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
@@ -19,9 +19,12 @@ from evm_atlas.behavior_truth import (
     judge,
     judge_writes,
     outcome_of,
+    replay_called_back,
     replay_steered,
+    rewrites_shown,
 )
 from evm_atlas.call_truth import shape
+from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.split import instructions
 from evm_atlas.stand_ins import (
@@ -621,3 +624,299 @@ def test_logs_of_stand_ins_are_not_needed_to_notice_a_call():
         for data in (ASK, SEND)
     )
     assert first.logs == second.logs and first != second
+
+
+def execute(
+    codes, account, data=b"", *, caller=int(TOKEN, 16), gas=1 << 24, static=False, seen=None
+):
+    """Run the code of an account, with calls to the others, and return `(succeeded, output, storage)`.
+
+    `seen` collects `(account, data, gas)` of the calls. Only what a stand-in, a driver, and the code
+    in front of a skeleton need, and a limit on gas that only counts what calls and writes cost.
+    """
+    places, pc = {}, 0
+    for op, immediate in instructions(codes[account]):
+        places[pc] = op, immediate
+        pc += 1 + len(immediate)
+    stack, memory, storage, pc = [], bytearray(1 << 14), {}, 0
+    binary = {
+        0x02: lambda a, b: a * b % (1 << 256),
+        0x04: lambda a, b: a // b,
+        0x0A: lambda a, b: pow(a, b, 1 << 256),
+        0x10: lambda a, b: int(a < b),
+        0x11: lambda a, b: int(a > b),
+        0x14: lambda a, b: int(a == b),
+        0x16: lambda a, b: a & b,
+        0x18: lambda a, b: a ^ b,
+    }
+    answer = b""
+    while True:
+        op, immediate = places[pc]
+        pc += 1 + len(immediate)
+        if 0x60 <= op <= 0x7F:
+            stack.append(int.from_bytes(immediate, "big"))
+        elif op in binary:
+            stack.append(binary[op](stack.pop(), stack.pop()))
+        elif op == 0x15:
+            stack.append(int(not stack.pop()))
+        elif op in (0x32, 0x33, 0x36, 0x3D, 0x5A):
+            known = {0x32: 1, 0x33: caller, 0x36: len(data), 0x3D: len(answer), 0x5A: gas}
+            stack.append(known[op])
+        elif op == 0x35:
+            at = stack.pop()
+            stack.append(int.from_bytes(data[at : at + 32].ljust(32, b"\0"), "big"))
+        elif op in (0x37, 0x3E):
+            to, at, size = stack.pop(), stack.pop(), stack.pop()
+            memory[to : to + size] = (data if op == 0x37 else answer)[at : at + size]
+        elif op in (0x80, 0x84):
+            stack.append(stack[0x7F - op])
+        elif op == 0x50:
+            stack.pop()
+        elif op == 0x51:
+            at = stack.pop()
+            stack.append(int.from_bytes(memory[at : at + 32], "big"))
+        elif op == 0x52:
+            at = stack.pop()
+            memory[at : at + 32] = stack.pop().to_bytes(32, "big")
+        elif op == 0x55:
+            gas -= 22_100
+            if static or gas < 0:
+                return False, b"", {}
+            slot = stack.pop()
+            storage[slot] = stack.pop()
+        elif op in (0xF1, 0xF4):
+            given, to = stack.pop(), f"0x{stack.pop():040x}"
+            value = stack.pop() if op == 0xF1 else 0
+            at, size, out_at, out_size = (stack.pop() for _ in range(4))
+            sent = bytes(memory[at : at + size])
+            assert (value, out_at, out_size) == (0, 0, 0) and given <= gas
+            if seen is not None:
+                seen.append((to, sent, given))
+            done, answer = False, b""
+            if to in codes:
+                more = {"caller": int(account, 16), "gas": given, "static": static, "seen": seen}
+                done, answer, _ = execute(codes, to, sent, **more)
+            stack.append(int(done))
+        elif op in (0x56, 0x57):
+            to = stack.pop()
+            if op == 0x56 or stack.pop():
+                assert places[to][0] == 0x5B
+                pc = to
+        elif op == 0x00:
+            return True, b"", storage
+        elif op in (0xF3, 0xFD):
+            at, size = stack.pop(), stack.pop()
+            return op == 0xF3, bytes(memory[at : at + size]), storage
+        else:
+            assert op == 0x5B, hex(op)
+
+
+NEW = tuple((word(slot), word(1000 + slot)) for slot in (4, 1 << 255, 5))
+WRITTEN = {int(slot, 16): int(value, 16) for slot, value in NEW}
+FRONT = forwarder(SEL, SEND, OTHER, OTHER, NEW)
+
+
+def test_a_stand_in_calls_back_before_it_answers():
+    for data in (bytes.fromhex(ASK[2:]), b""):
+        for answers in ({ASK: (7, 8), PLAIN: (9,)}, {ASK: None, PLAIN: None}, {}):
+            seen = []
+            codes = {TOKEN: stand_in(answers, A, len(NEW)), A: FRONT}
+            alone = execute({TOKEN: stand_in(answers)}, TOKEN, data)
+            assert execute(codes, TOKEN, data, seen=seen) == alone  # and it needs no answer
+            ((to, message, gas),) = seen
+            assert to == A and gas >= 22_100 * len(NEW) + 5_000
+            # This is what the code in front of both versions understands.
+            assert execute(codes, A, message, gas=gas) == (True, b"", WRITTEN)
+            # Nothing is written in a static call, and the answer is the same.
+            assert execute(codes, A, message, gas=gas, static=True)[0] is False
+            assert execute(codes, TOKEN, data, static=True) == alone
+    assert stand_in({PRESENT: None}, A, 3) == b""
+    assert stand_in({ASK: (7,)}, A, 0) == stand_in({ASK: (7,)})
+
+
+def test_nobody_calls_back_without_the_gas_for_it():
+    codes, needed = {TOKEN: stand_in({}, A, 1), A: FRONT}, 4 * (5_000 + 23_000)
+    for gas, calls in ((2_300, 0), (needed, 0), (needed + 1, 1)):
+        seen = []
+        assert execute(codes, TOKEN, gas=gas, seen=seen)[:2] == (True, encoded(ACCEPT))
+        assert len(seen) == calls
+
+
+def test_the_caller_calls_back_unless_it_refuses():
+    calls = [(0, b"\x01" * 4)]
+    for refuses, count in ((False, 1), (True, 0)):
+        seen, code = [], driver(A, calls, refuses, len(NEW))
+        done, _, _ = execute({OWNER: code, A: FRONT}, OWNER, caller=int(A, 16), seen=seen)
+        assert (done, len(seen)) == (not refuses, count)
+        # If it starts the transaction, it makes its calls and nothing else.
+        assert run_driver(code, 1, 1) == run_driver(driver(A, calls), 1, 1)
+    # The code in front stops after this message, and never asks for a function with it.
+    ((_, message, _),) = _calls_back(OWNER)
+    assert execute({A: FRONT}, A, message) == (True, b"", WRITTEN)
+
+
+def _calls_back(account):
+    seen = []
+    execute({account: call_back(A, len(NEW), 0) + b"\0"}, account, seen=seen)
+    return seen
+
+
+def test_only_a_call_back_rewrites_slots():
+    ((_, message, _),) = _calls_back(TOKEN)
+    others = [b"", message[:4], message[:31], message + b"\0", bytes(32), message[:31] + b"\x08"]
+    for data in others:
+        seen = []
+        done, _, storage = execute({A: FRONT, OTHER: b"\0"}, A, data, seen=seen)
+        assert done and storage == {}
+        assert [to for to, *_ in seen] == [OTHER]  # the code behind it gets the call
+    assert call_back(A, 0, 6) == b""
+    assert forwarder(SEL, SEND, OTHER, TOKEN, ()) == forwarder(SEL, SEND, OTHER, TOKEN)
+
+
+class Reentered:
+    """A contract that pays, and what its slot holds before and after the payment.
+
+    `versions` map the code to a function of both words that returns `(output, calls)`.
+    """
+
+    def __init__(self, original, skeleton, slots=(SLOT,), *, shows=True):
+        self.versions, self.slots = {"0x01": original, "0x02": skeleton}, slots
+        self.shows, self.rewritten = shows, []
+
+    def call_batch(self, requests):
+        return [self.run(*params) for _, params in requests]
+
+    def run(self, message, _, options):
+        overrides = options["stateOverrides"]
+        if options["tracer"] == "prestateTracer":
+            return {A: {"storage": dict.fromkeys(self.slots, word(3))}}
+        named = overrides[A]["code"], (overrides.get(behavior_truth._SKELETON) or {}).get("code")
+        found = {}
+        for rewritten in self.expected():
+            for code in ("0x01", "0x02"):
+                front = behavior_truth.place(bytes.fromhex(code[2:]), A, rewritten)
+                found[front[A]["code"], code] = code, rewritten
+        version, rewritten = found[named]
+        self.rewritten.append(rewritten)
+        # Everybody who could be called got the same number of slots to rewrite.
+        assert overrides[TOKEN]["code"][2:] == stand_in({SEND: ACCEPT}, A, len(rewritten)).hex()
+        start = bytes.fromhex(overrides[OWNER]["code"][2:])
+        assert start == driver(A, [(0, bytes.fromhex(SEL[2:]))], False, len(rewritten))
+        value = self.versions[version](3, *(int(new, 16) for _, new in rewritten))
+        if value is None:
+            return together(BAD)
+        changes = {A: {"storage": dict(rewritten)}} if self.shows else {}
+        return together((word(value), {"to": A, "calls": [call(TOKEN, SEND)]}), **changes)
+
+    def expected(self):
+        turned = [(slot, "0x" + "01" * 31 + "00") for slot in self.slots]
+        return [tuple(turned[: behavior_truth._MAX_REWRITTEN]), *((slot,) for slot in turned)]
+
+
+def before(old, *_):
+    return old
+
+
+def behind_the_call(_, new, *rest):
+    return new
+
+
+def strict(old, *new):
+    return old if len(new) == 1 else None  # not if all slots change
+
+
+def strict_wrong(old, *new):
+    return new[0] if len(new) == 1 else None
+
+
+MANY = tuple(word(slot) for slot in range(9))
+
+
+@pytest.mark.parametrize(
+    ("original", "skeleton", "slots", "verdict", "runs"),
+    [
+        (before, before, (SLOT,), "same", 1),
+        (before, behind_the_call, (SLOT,), "wrong", 1),
+        (behind_the_call, before, (SLOT,), "wrong", 1),
+        (before, behind_the_call, MANY, "wrong", 1),
+        (strict, strict, MANY[:3], "same", 4),
+        (strict, strict_wrong, MANY[:3], "wrong", 4),
+        (strict, strict, MANY, "same", 7),
+        (lambda *_: None, before, (SLOT,), "wrong", 1),
+        (before, before, (), "not_replayed", 0),
+    ],
+)
+def test_reads_on_the_wrong_side_of_a_call_are_noticed(original, skeleton, slots, verdict, runs):
+    said = (Answer(TOKEN, SEND, ACCEPT),)
+    one = Execution(26_000_000, A, OWNER, 0, bytes.fromhex(SEL[2:]), (), said)
+    done = outcome("0x01")._replace(calls=(("CALL", TOKEN, 0, SEND),))
+    chain = Reentered(original, skeleton, slots)
+    other = b"\x02"
+    pairs = replay_called_back(chain, [(one, [done, done])], b"\x01", other)
+    assert judge(pair for _, pair in pairs) == verdict
+    assert len(pairs) == runs and all(call.rewritten for call, _ in pairs)
+    assert {call._replace(rewritten=()) for call, _ in pairs} <= {one}
+    if verdict == "same":
+        assert any(rewrites_shown(call, pair[0]) for call, pair in pairs)
+
+
+PAYS = {"right()": "0x12345678", "wrong()": "0x23456789", "mute()": "0x3456789a"}
+
+
+class Payer:
+    """Answers each function of `PAYS` with a word and a call. The storage only changes if told so."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def block_number(self):
+        return 26_000_256
+
+    def call_batch(self, requests):
+        return [self.run(*params) for _, params in requests]
+
+    def run(self, message, _, options):
+        overrides = options["stateOverrides"]
+        if options["tracer"] == "prestateTracer":
+            return {A: {"storage": {SLOT: word(3)}}}
+        if options["tracer"].startswith("{"):
+            return {"compared": [], "asked": []}
+        front = bytes.fromhex(overrides[A]["code"][2:])
+        is_skeleton = (overrides.get(behavior_truth._SKELETON) or {}).get("code") == "0xaa"
+        new = bytes.fromhex("01" * 31 + "00")
+        found, changes = [], {}
+        for _, _, data in run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1):
+            name = {selector: name for name, selector in PAYS.items()}["0x" + data[:4].hex()]
+            told = new in front and name != "mute()"  # which only gives its callee a little gas
+            changes = {A: {"storage": {SLOT: "0x" + new.hex()}}} if told else {}
+            value = 4 if told and is_skeleton and name == "wrong()" else 3
+            found.append((word(value), {"to": A, "calls": [call(TOKEN, SEND)]}))
+        return together(*found, **changes)
+
+
+@pytest.mark.parametrize("split", ["dev", "holdout"])
+def test_the_report_says_whether_somebody_called_back(tmp_path, monkeypatch, split):
+    abi = [{"type": "function", "name": name[:-2], "inputs": []} for name in PAYS]
+    db = verified_catalog(tmp_path / "verified.db", [(b"\x01\x02", abi, "0.8.28")], split)
+    monkeypatch.setattr(
+        behavior_truth, "declared_types", lambda _: dict.fromkeys(PAYS.values(), NONE)
+    )
+    bodies = [function(name[:-2], selector, 1) for name, selector in PAYS.items()]
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", Payer())
+    assert (report["same"], report["wrong"]) == (2, 1)
+    assert report["called_back"] == {"same": 1, "wrong": 1, "unseen": 1}
+    if split == "dev":
+        (failure,) = report["failures"]
+        assert failure["selector"] == PAYS["wrong()"]
+        assert failure["rewritten"] == {SLOT: "0x" + "01" * 31 + "00"}
+    else:
+        assert "failures" not in report
+
+
+NONE = (("", ()), ("", ()))

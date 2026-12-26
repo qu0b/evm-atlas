@@ -146,18 +146,43 @@ def _push(value: int) -> bytes:
     return bytes([0x5F + len(data)]) + data
 
 
-def driver(account: str, calls: Sequence[tuple[int, bytes]], refuses: bool = False) -> bytes:
+# What no caller of any contract would send, unlike a selector.
+_REWRITE = bytes.fromhex("5ad0ca11") + bytes(27) + b"\x07"
+
+
+def call_back(account: str, slots: int, at: int) -> bytes:
+    """Return code for the offset `at` that lets a `forwarder` at the account rewrite its `slots`.
+
+    It does nothing without the gas for it, such as behind a `transfer`. A static call cannot
+    write, and goes on as well. The first word of the memory is used up.
+    """
+    if not slots:
+        return b""
+    gas = 5_000 + 23_000 * slots
+    act = b"\x7f" + _REWRITE + bytes.fromhex("600052" + "6000600060206000600073" + account[2:])
+    act += _push(gas) + b"\xf1\x50"
+    enough = _push(4 * gas) + bytes.fromhex("5a1115")  # iszero(gt(gas(), 4 * gas))
+    end = at + len(enough) + 4 + len(act)
+    return enough + b"\x61" + end.to_bytes(2, "big") + b"\x57" + act + b"\x5b"
+
+
+def driver(
+    account: str, calls: Sequence[tuple[int, bytes]], refuses: bool = False, rewrites: int = 0
+) -> bytes:
     """Return code that makes the calls to the account one after the other, whatever they do.
 
     Only the sender of the transaction can start it. If the called code calls back, it stops at once
-    like an account without code, or reverts if it `refuses`.
+    like an account without code, or reverts if it `refuses`. Before it stops, it makes a `call_back`
+    for as many slots as it `rewrites`.
     """
     if len(calls) > MAX_TOGETHER:
         raise ValueError(f"at most {MAX_TOGETHER} calls fit into one transaction")
 
     def code(at: int) -> bytes:
         # `if (msg.sender != tx.origin) return;`
-        found = bytes.fromhex("333214600b57" + ("60006000fd" if refuses else "0000000000") + "5b")
+        back = b"" if refuses else call_back(account, rewrites, 6)
+        found = bytes.fromhex(f"33321460{11 + len(back):02x}57") + back
+        found += bytes.fromhex(("60006000fd" if refuses else "0000000000") + "5b")
         for value, data in calls:
             found += _push(len(data)) + b"\x61" + at.to_bytes(2, "big") + b"\x60\x00\x39"
             found += b"\x60\x00\x60\x00" + _push(len(data)) + b"\x60\x00" + _push(value)
@@ -168,11 +193,30 @@ def driver(account: str, calls: Sequence[tuple[int, bytes]], refuses: bool = Fal
     return code(len(code(0))) + b"".join(data for _, data in calls)
 
 
-def forwarder(called: str, own: str, code_of: str, others: str) -> bytes:
+def _rewriter(rewritten: Sequence[tuple[str, str]]) -> bytes:
+    """Return code that writes the words into their slots and stops, if a `call_back` asks for it."""
+    if not rewritten:
+        return b""
+    writes = b""
+    for slot, word in rewritten:  # sstore(slot, word)
+        writes += b"\x7f" + int(word, 16).to_bytes(32, "big")
+        writes += b"\x7f" + int(slot, 16).to_bytes(32, "big") + b"\x55"
+    # if (calldatasize() == 32 && calldataload(0) == _REWRITE)
+    asked = bytes.fromhex("36602014" + "600035" + "7f" + _REWRITE.hex() + "141615")
+    end = len(asked) + 4 + len(writes) + 1
+    return asked + b"\x61" + end.to_bytes(2, "big") + b"\x57" + writes + b"\x00\x5b"
+
+
+def forwarder(
+    called: str, own: str, code_of: str, others: str, rewritten: Sequence[tuple[str, str]] = ()
+) -> bytes:
     """Return code that runs calls of the function `called` with the code of the account `code_of`.
 
     There the function has the selector `own`. Any other call gets the code of `others`. Everything
     else about the call stays the same, and so does what comes back.
+
+    On a `call_back` it puts the `rewritten` words into their slots. That is what any function which
+    another contract calls back could do, without the need to know one.
     """
     change = int(called, 16) ^ int(own, 16)
     swap = int(code_of, 16) ^ int(others, 16)
@@ -185,5 +229,5 @@ def forwarder(called: str, own: str, code_of: str, others: str) -> bytes:
         "60006000366000845af4",  # delegatecall(gas(), account, 0, calldatasize(), 0, 0)
         "3d600060003e",  # returndatacopy(0, 0, returndatasize())
     ]
-    code = bytes.fromhex("".join(parts))
+    code = _rewriter(rewritten) + bytes.fromhex("".join(parts))
     return code + bytes.fromhex(f"61{len(code) + 8:04x}573d6000fd5b3d6000f3")

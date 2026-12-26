@@ -67,6 +67,8 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
+_MAX_CALLED_BACK = 2  # states in which those who are called change the storage
+_MAX_REWRITTEN = 6  # slots
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
 # What a skeleton does with malformed arguments, compared with the original code.
 _DECODING = ("same", "refuses", "accepts", "differs")
@@ -124,7 +126,8 @@ class Execution(NamedTuple):
     """A call as the called code saw it. `account` is whose storage it used.
 
     `stored` slots of it hold other words than on the chain, and what `answers` lists is said by
-    stand-ins, not by the contracts that are there.
+    stand-ins, not by the contracts that are there. The `rewritten` slots get new words as soon as one
+    of them, or the sender, is called.
     """
 
     block: int
@@ -134,6 +137,7 @@ class Execution(NamedTuple):
     data: bytes
     stored: tuple[tuple[str, str], ...] = ()
     answers: tuple[Answer, ...] = ()
+    rewritten: tuple[tuple[str, str], ...] = ()
 
 
 class Skeleton(NamedTuple):
@@ -153,11 +157,15 @@ Code = bytes | Skeleton
 """What runs at the account of a call: the original code, or that with one function replaced."""
 
 
-def place(code: Code, account: str) -> dict[str, dict[str, Any]]:
+def place(
+    code: Code, account: str, rewritten: Sequence[tuple[str, str]] = ()
+) -> dict[str, dict[str, Any]]:
     """Return the state overrides that let the account run this code."""
     if isinstance(code, bytes):
-        return {account: {"code": "0x" + code.hex()}}
-    front = forwarder(code.called, code.own, _SKELETON, _ORIGINAL)
+        if not rewritten:
+            return {account: {"code": "0x" + code.hex()}}
+        code = Skeleton(code, "0x00000000", "0x00000000", code)  # one like the other
+    front = forwarder(code.called, code.own, _SKELETON, _ORIGINAL, rewritten)
     return {
         account: {"code": "0x" + front.hex()},
         _SKELETON: {"code": "0x" + code.runtime.hex()},
@@ -415,12 +423,14 @@ def _trace_together(
     refuses = None in answers.pop(first.sender, {}).values()
     answers.pop(first.account, None)  # which looked at its own ether
     made = [(call.value, call.data) for call in calls]
-    start = "0x" + driver(first.account, made, refuses).hex()
+    rewrites = len(first.rewritten)
+    start = "0x" + driver(first.account, made, refuses, rewrites).hex()
     requests = []
     for code in codes:
-        accounts = place(code, first.account)
+        accounts = place(code, first.account, first.rewritten)
         for address, answered in answers.items():
-            accounts[address] = {"code": "0x" + stand_in(answered).hex()}
+            answering = stand_in(answered, first.account, rewrites)
+            accounts[address] = {"code": "0x" + answering.hex()}
         accounts[first.account]["stateDiff"] = dict(first.stored)
         if first.answers:
             accounts[first.account]["balance"] = _OWN_BALANCE
@@ -621,6 +631,46 @@ def replay_malformed(
     return made
 
 
+def _turned(word: str) -> str:
+    """Return another word, whose bytes are all valid for a `bool`, and zero where they were not."""
+    return "0x" + bytes(int(not byte) for byte in int(word, 16).to_bytes(32, "big")).hex()
+
+
+def rewrites_shown(call: Execution, outcome: Outcome) -> bool:
+    """Whether the call went on after somebody had written to the `rewritten` slots."""
+    before, after = outcome.changes.get(call.account, ({}, {}))
+    changed = before.keys() | after.get("storage", {}).keys()
+    return outcome.succeeded and any(slot in changed for slot, _ in call.rewritten)
+
+
+def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that called others, who now change the storage before they answer.
+
+    Whether a body reads a slot in front of a call or behind it makes no difference as long as nobody
+    calls back. All slots change at once, and one after the other if the original code refuses that.
+    """
+    calling = [call for call, pair in pairs if pair and pair[0].succeeded and pair[0].calls]
+    # Those that call the most lead the furthest. Another one may be answered in another way.
+    made = {call: len(pair[0].calls) for call, pair in pairs if pair}
+    calling = list(dict.fromkeys(sorted(calling, key=lambda call: -made[call])))
+    found: Pairs = []
+    for call in calling[:_MAX_CALLED_BACK]:
+        traces = _trace_together(rpc, [call], [code], {"tracer": "prestateTracer"})
+        if not traces:
+            found.append((call, traces))
+            continue
+        storage = traces[0].get(call.account, {}).get("storage", {})
+        slots = [(slot, _turned(word)) for slot, word in sorted(storage.items())][:_MAX_REWRITTEN]
+        if not slots:
+            continue
+        together = _compare(rpc, [call._replace(rewritten=tuple(slots))], code, other)
+        found += together
+        if len(slots) > 1 and any(pair and not pair[0].succeeded for _, pair in together):
+            for slot in slots:
+                found += _compare(rpc, [call._replace(rewritten=(slot,))], code, other)
+    return found
+
+
 def compare_decoding(original: Outcome, skeleton: Outcome) -> str:
     """Return what the skeleton does with malformed arguments, seen from the original code."""
     if original == skeleton:
@@ -772,6 +822,11 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "writing": {name: counts[f"writing_{name}"] for name in _WRITING},
         # Those that were seen calling other contracts in a way that could change something.
         "calling": {name: counts[f"calling_{name}"] for name in ("same", "wrong")},
+        # Of those that are the `same`, how many still are if whoever is called changes the storage. No
+        # call went on after that if they are `unseen`.
+        "called_back": {
+            name: counts[f"called_back_{name}"] for name in ("same", "wrong", "unseen")
+        },
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -792,6 +847,7 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
         "value": call.value,
         "stored": dict(call.stored),
         "answers": [list(answer) for answer in call.answers],
+        "rewritten": dict(call.rewritten),
         "data": "0x" + call.data.hex()[:_MAX_SHOWN],
         "original": original,
         "skeleton": skeleton,
@@ -903,12 +959,12 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs]]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}
+            return [(call, replay(rpc, call, code, other)) for call in seen], {}, []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -920,12 +976,13 @@ def evaluate_behavior(
         if body.has_condition or body.writes:
             pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}
-        return pairs, replay_malformed(rpc, pairs, members, code, other)
+            return pairs, {}, []
+        malformed = replay_malformed(rpc, pairs, members, code, other)
+        return pairs, malformed, replay_called_back(rpc, pairs, code, other)
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
-    if results and not any(pair for _, (pairs, _) in results for _, pair in pairs):
+    if results and not any(pair for _, (pairs, *_) in results for _, pair in pairs):
         raise ValueError(
             "the node could not replay any call; it needs debug_traceCall with "
             "muxTracer and stateOverrides"
@@ -933,9 +990,17 @@ def evaluate_behavior(
     judged: dict[tuple[str, str], Pairs] = {}
     replayed, refused = 0, Counter[str]()
     misread = []
-    for (codehash, selector, *_), (pairs, malformed) in results:
+    for (codehash, selector, *_), (pairs, malformed, called_back) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        for _, pair in chain(pairs, *malformed.values()):
+        if called_back:
+            verdict = judge(pair for _, pair in called_back)
+            if verdict == "wrong":
+                # Otherwise they are left out, as the storage always changes in them.
+                judged[codehash, selector] += called_back
+            elif not any(pair and rewrites_shown(call, pair[0]) for call, pair in called_back):
+                verdict = "unseen"
+            count(codehash, **{f"called_back_{verdict}": 1})
+        for _, pair in chain(pairs, called_back, *malformed.values()):
             if isinstance(pair, Refusal):
                 refused[pair.reason] += 1
             else:

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, NamedTuple
 
+from .abi_calls import call_back
 from .steering import MAX_CHANGES, other_values, with_value
 
 _WORDS = 8  # more than hardly any function returns; what is too much is ignored
@@ -55,18 +56,24 @@ def _answer(words: Sequence[int] | None) -> bytes:
     return code + b"\x61" + (32 * len(words)).to_bytes(2, "big") + bytes.fromhex("6000f3")
 
 
-def stand_in(answers: Mapping[str, Sequence[int] | None]) -> bytes:
-    """Return code that answers by selector, and accepts all calls that are not listed."""
+def stand_in(
+    answers: Mapping[str, Sequence[int] | None], account: str = "", rewrites: int = 0
+) -> bytes:
+    """Return code that answers by selector, and accepts all calls that are not listed.
+
+    Before it answers, it makes a `call_back` to the account for as many slots as it `rewrites`.
+    """
     if answers.get(PRESENT, ACCEPT) is None:
         return b""
+    back = call_back(account, rewrites, 0)
     named = [(selector, words) for selector, words in answers.items() if len(selector) == 10]
     blocks = [answers.get(PLAIN, ACCEPT), ACCEPT, *(words for _, words in named)]
-    size = 1 + 5 + 11 + 11 * len(named) + 4
+    size = len(back) + 1 + 5 + 11 + 11 * len(named) + 4
     starts = []
     for words in blocks:
         starts.append(size)
         size += 1 + len(_answer(words))
-    code = bytes.fromhex(f"6004361061{starts[0]:04x}57")  # `if (msg.data.length < 4)`
+    code = back + bytes.fromhex(f"6004361061{starts[0]:04x}57")  # `if (msg.data.length < 4)`
     code += bytes.fromhex("60e060020a60003504")  # the selector
     for start, (selector, _) in zip(starts[2:], named, strict=True):
         code += bytes.fromhex(f"8063{selector[2:]}1461{start:04x}57")

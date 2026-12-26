@@ -207,8 +207,14 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     answers are steered like storage. There are up to 6 more rounds. The caller accepts or refuses ether, and the
     contract gets some to send. An argument that names address zero or the contract itself names somebody else
     then. `answers` in `failures` lists all this as address, selector, and words.
-  - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached. They also never
-    call back, so nobody notices a slot that is read behind a call instead of in front of it.
+  - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached.
+  - Nobody notices a slot that is read behind a call instead of in front of it, unless the storage changes during
+    the call. So functions that are the `same` run again in up to 2 states, and now everybody who is called first
+    changes the slots that the original code uses. The code in front of both versions does that when it gets a
+    message that no caller sends, so no function that writes to these slots is needed. `rewritten` in `failures`
+    lists them. If the original code refuses that, the slots change one at a time.
+  - `called_back` counts these functions. `wrong` ones are also in the total. They are `unseen` if the call never
+    went on after such a change, for example because `transfer` leaves no gas for it.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
