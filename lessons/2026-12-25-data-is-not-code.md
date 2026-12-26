@@ -102,9 +102,10 @@
   run code that is hidden. The tests now change any byte, and storage can hold any address.
 - Solar computes jump targets from a bounded index: `row + 5 * (selector & 15)`, or a byte of a constant. These
   counted as not known, so its factories were reported with the findings of what they deploy. All values that
-  such an index can lead to are looked at now. Keeping a list of values for each instruction worked, but costs
-  2 KB for 3 bytes of code. `plus + times * index` says the same and has one size. 240,000 random programs, of
-  which 195,553 run the copied code: 0 hidden; 5,512 if a remainder is taken to be one lower than it can be.
+  such an index can lead to are looked at now. Keeping a list of values for each instruction worked, but costs 2
+  KB for 3 bytes of code. `plus + times * index` says the same and has one size. 240,000 random programs, of
+  which 195,553 run the copied code: 0 hidden; 5,512 with two planted mistakes (a remainder is taken to be one
+  lower than it can be, and no factor is above 4).
 - A limit has to count work when it is queued. The walk counted a state when its turn came, so a table with
   4,000 entries that is reached with 1,200 stacks queued 4.8 million states first: 3.4 s and 346 MB for 22 KB of
   code. Jumps to states that were seen before were free as well, 6.3 s. The first two versions of that program
