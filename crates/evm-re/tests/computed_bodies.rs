@@ -77,7 +77,8 @@ const CHECKED: &[(&str, &[&str], usize)] = &[
     ("mixed(uint256)", &["return slot_0 ^ arg0;"], 7),
 ];
 
-/// What `x + y` or `x / y` would not do. `S` stands for the sum of the arguments in either order.
+/// What `x + y` or `x / y` would not do. `S` stands for the sum of the arguments in either order, and
+/// ` OR ` is between two bodies that are both right.
 const LOOKALIKES: &[(&str, &str)] = &[
     (
         "otherNumber(uint256,uint256)",
@@ -109,6 +110,15 @@ const LOOKALIKES: &[(&str, &str)] = &[
         "unchecked { if ((S) < arg0) { _panic(0x11); } return slot_0; }",
     ),
     ("sameWays(uint256)", "return slot_0;"),
+    (
+        "secondUse(uint256,uint256)",
+        "unchecked { if ((S) < arg0) { _panic(0x11); } return slot_0 == 0 || (S) > 5; } \
+         OR return (S) > 5 || slot_0 == 0;",
+    ),
+    ("bothFlags(uint256)", "return arg0 < slot_0 && arg0 > 9;"),
+    ("notBoth(uint256)", "return arg0 >= slot_0 || arg0 <= 9;"),
+    ("narrow(uint8)", "unchecked { return uint256(arg0) * 200; }"),
+    ("otherFactor(uint256,uint256)", ""),
     // Solidity cannot divide by zero, and nothing says that these do not.
     ("zeroOrQuotient(uint256,uint256)", ""),
     ("strictProduct(uint256,uint256)", ""),
@@ -194,8 +204,10 @@ fn checks_that_solc_would_make_in_another_way_are_written_out() {
         let skeleton = skeleton(&code, LOOKALIKES.iter().map(|row| row.0));
         for (signature, expected) in LOOKALIKES {
             let body = body(&skeleton, signature);
-            let forms = ["arg0 + arg1", "arg1 + arg0"].map(|sum| expected.replace('S', sum));
-            assert!(forms.contains(&body), "{compiler} {signature}: {body}");
+            let is_right = (expected.split(" OR "))
+                .flat_map(|form| ["arg0 + arg1", "arg1 + arg0"].map(|sum| form.replace('S', sum)))
+                .any(|form| form == body);
+            assert!(is_right, "{compiler} {signature}: {body}");
         }
         assert_eq!(skeleton.matches("function _panic(uint256 code)").count(), 1);
     }

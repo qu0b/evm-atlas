@@ -50,6 +50,23 @@ contract Lookalikes {
     function sameWays(uint256 x) external view returns (uint256 z) {
         assembly { z := sload(0) if gt(shl(8, x), 5) { mstore(0, z) return(0, 32) } }
     }
+    /// Uses the sum in the second of two conditions, which Solidity only computes if the first is false.
+    function secondUse(uint256 x, uint256 y) external view returns (bool z) {
+        assembly {
+            let s := add(x, y)
+            if lt(s, x) { mstore(0, shl(224, 0x4e487b71)) mstore(4, 0x11) revert(0, 36) }
+            z := or(iszero(sload(0)), gt(s, 5))
+        }
+    }
+    /// Looks for zero in the factor that it does not divide by.
+    function otherFactor(uint256 x, uint256 y) external pure returns (uint256 z) {
+        assembly { z := mul(x, y) if iszero(or(iszero(y), eq(div(z, x), y))) { mstore(0, shl(224, 0x4e487b71)) mstore(4, 0x11) revert(0, 36) } }
+    }
+    /// No check at all, but both conditions are computed.
+    function bothFlags(uint256 x) external view returns (bool z) { assembly { z := and(lt(x, sload(0)), gt(x, 9)) } }
+    function notBoth(uint256 x) external view returns (bool z) { assembly { z := iszero(and(lt(x, sload(0)), gt(x, 9))) } }
+    /// Would be computed with 8 bits if the operand kept its type.
+    function narrow(uint8 x) external pure returns (uint256 z) { unchecked { z = uint256(x) * 200; } }
     /// Zero if `y` is zero, where Solidity fails.
     function zeroOrQuotient(uint256 x, uint256 y) external pure returns (uint256 z) {
         assembly { z := div(x, y) }
