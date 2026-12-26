@@ -36,7 +36,9 @@ pub(super) fn read_bundle(path: &Path) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// What the promoted segments already contain.
+/// What the promoted segments already contain. A record whose bundle is not there does not count: it
+/// comes from a version that checked less and kept no bundles, so its bundle is checked like a new
+/// one if somebody stages it again.
 pub(super) struct Promoted {
     /// The best tier of each codehash.
     pub tiers: BTreeMap<String, VerificationTier>,
@@ -169,6 +171,7 @@ impl BundleQueue<'_> {
             state: Mutex::new(State::new(load_existing_submissions(
                 self.sourcify_dir,
                 self.submissions_dir,
+                self.bundles_dir,
                 self.chain_id,
             )?)),
         };
@@ -184,6 +187,11 @@ impl BundleQueue<'_> {
         state.outcome.segments += save_records(&mut state.records, self.submissions_dir)?;
         Ok(state.outcome)
     }
+}
+
+/// Where the bundle with this digest is published.
+pub(super) fn kept_path(bundles_dir: &Path, artifact_sha256: &str) -> PathBuf {
+    bundles_dir.join(format!("{artifact_sha256}.json"))
 }
 
 /// What the threads share.
@@ -232,15 +240,6 @@ impl Worker<'_> {
                 checked.artifact_sha256.as_deref(),
                 checked.codehash.as_deref(),
             ) {
-                // An earlier version kept only the record of what it accepted.
-                if let Some(artifact) = &checked.artifact_sha256
-                    && state.promoted.proven_artifacts.contains(artifact)
-                    && !self.kept_path(artifact).exists()
-                    && let Err(err) = self.keep(path, artifact)
-                {
-                    state.failed = Some(err);
-                    return;
-                }
                 state.outcome.skipped_duplicate += 1;
                 continue;
             }
@@ -297,17 +296,16 @@ impl Worker<'_> {
         }
     }
 
-    fn kept_path(&self, artifact_sha256: &str) -> PathBuf {
-        self.bundles_dir.join(format!("{artifact_sha256}.json"))
-    }
-
-    /// Copy a staged bundle to where it stays, or return `false` if it is no longer the one with this
-    /// digest. It is read again because all bundles that wait for an earlier one could together be
-    /// larger than the memory.
+    /// Publish a staged bundle, or return `false` if it is no longer the one with this digest. It is
+    /// read again because all bundles that wait for an earlier one could together be larger than the
+    /// memory.
     fn keep(&self, staged: &Path, artifact_sha256: &str) -> Result<bool> {
-        match read_bundle(staged) {
-            Ok(raw) if sha256_hex(&raw) == artifact_sha256 => {
-                write_atomic(&self.kept_path(artifact_sha256), &raw).map(|()| true)
+        let published = read_bundle(staged)
+            .and_then(|raw| Ok(serde_json::from_slice::<SubmissionBundle>(&raw)?))
+            .and_then(|bundle| bundle.published());
+        match published {
+            Ok(json) if sha256_hex(&json) == artifact_sha256 => {
+                write_atomic(&kept_path(self.bundles_dir, artifact_sha256), &json).map(|()| true)
             }
             _ => Ok(false),
         }
@@ -343,16 +341,15 @@ impl Worker<'_> {
             }
             Ok(())
         };
-        let artifact_sha256 = sha256_hex(raw);
-        checked.artifact_sha256 = Some(artifact_sha256.clone());
-        covered(checked)?;
         let bundle: SubmissionBundle = serde_json::from_slice(raw)
             .map_err(|err| format!("invalid SubmissionBundle JSON: {err}"))?;
+        let artifact_sha256 = sha256_hex(&bundle.published()?);
+        checked.artifact_sha256 = Some(artifact_sha256.clone());
+        checked.codehash = Some(normalize_hex_lower(&bundle.codehash));
+        covered(checked)?;
         let store = self.store.as_ref().ok_or_else(|| {
             not_configured("no --db store configured to resolve target runtime bytecode")
         })?;
-        checked.codehash = Some(normalize_hex_lower(&bundle.codehash));
-        covered(checked)?;
         self.compilers.select(&bundle).map_err(|option| {
             not_configured(&format!(
                 "no {option} configured to recompile the submitted sources"

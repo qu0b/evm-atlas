@@ -55,6 +55,13 @@ impl Setup {
         self.root.join(format!("staging/bundles/{name}.json"))
     }
 
+    /// What will be published of a staged bundle.
+    fn published(&self, name: &str) -> Vec<u8> {
+        let staged = fs::read(self.bundle(name)).unwrap();
+        let bundle: SubmissionBundle = serde_json::from_slice(&staged).unwrap();
+        bundle.published().unwrap()
+    }
+
     fn promote(&self, out: &str, jobs: usize, save_interval: Duration) -> Result<PromotionSummary> {
         let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
         let opts = PromoteOptions {
@@ -239,9 +246,12 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
     let segments = setup.segments("out");
     fs::create_dir_all(&segments).unwrap();
     let files = ["0", "1"].map(|name| setup.bundle(name));
-    for (value, file) in files.iter().enumerate() {
-        fs::write(file, [value as u8]).unwrap();
-    }
+    let digests: Vec<String> = ["0", "1"]
+        .map(|name| {
+            setup.stage(name, &[], &[], json!({}));
+            sha256_hex(&setup.published(name))
+        })
+        .into();
     let compilers = Compilers::default();
     let worker = worker(&files, &compilers, &segments);
     assert_eq!((worker.take(), worker.take()), (Some(0), Some(1)));
@@ -249,7 +259,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
     let checked = |value: u8| {
         let codehash = keccak256_hex(&dispatcher(value));
         Checked {
-            artifact_sha256: Some(sha256_hex(&[value])),
+            artifact_sha256: Some(digests[value as usize].clone()),
             codehash: Some(codehash.clone()),
             record: Ok(VerifiedSubmissionRecord {
                 codehash,
@@ -261,7 +271,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
                 pass_name: None,
                 model: None,
                 selector_f1: None,
-                artifact_sha256: Some(sha256_hex(&[value])),
+                artifact_sha256: Some(digests[value as usize].clone()),
             }),
         }
     };
@@ -477,9 +487,14 @@ fn accepted_bundles_are_kept_with_their_sources() {
     setup.stage("2-t0-again", &targets[0], &targets[0], json!({}));
     setup.stage("3-t0", &targets[1], &targets[1], json!({}));
     setup.stage("4-empty", &targets[2], &[], json!({}));
-    let staged = |name: &str| fs::read(setup.bundle(name)).unwrap();
+    let published = |name: &str| setup.published(name);
     let expected: BTreeMap<String, Vec<u8>> = ["0-t3", "1-t0", "3-t0"]
-        .map(|name| (format!("{}.json", sha256_hex(&staged(name))), staged(name)))
+        .map(|name| {
+            (
+                format!("{}.json", sha256_hex(&published(name))),
+                published(name),
+            )
+        })
         .into();
 
     for jobs in [1, 5] {
@@ -491,20 +506,15 @@ fn accepted_bundles_are_kept_with_their_sources() {
         assert_eq!(BTreeSet::from_iter(kept.into_keys()), named);
     }
 
-    // Segments of an earlier version have the records only. Staging a proven bundle again adds it,
-    // but not another one for the same contract, which no record names.
+    // Segments of an earlier version have the records only. Staging the bundles again adds them.
     let bundles = setup.segments("1").join("bundles");
     fs::remove_dir_all(&bundles).unwrap();
     let summary = setup.promote("1", 1, Duration::MAX).unwrap();
     assert_eq!(
         (summary.bundles_accepted, summary.bundles_skipped_duplicate),
-        (0, 4)
+        (3, 1)
     );
-    let proven = ["1-t0", "3-t0"].map(|name| format!("{}.json", sha256_hex(&staged(name))));
-    assert_eq!(
-        BTreeSet::from_iter(setup.kept("1").0.into_keys()),
-        BTreeSet::from(proven)
-    );
+    assert_eq!(setup.kept("1").0, expected);
 }
 
 #[test]
@@ -527,7 +537,7 @@ fn a_bundle_that_changes_while_it_is_checked_is_not_accepted() {
     assert_eq!(named.len(), 1);
 }
 
-/// A record without its bundle would be there for good, because proven bundles are skipped.
+/// Nobody could check a record without its bundle.
 #[test]
 fn no_record_is_written_for_a_bundle_that_cannot_be_kept() {
     let x = dispatcher(1);
@@ -586,5 +596,88 @@ fn bundles_are_found_in_the_directory_of_a_contributor() {
             // Its name tells what it should have been.
             ("bob/bundles", "read error"),
         ]
+    );
+}
+
+/// The checks see what the JSON parser returns, and the license check only the sources. Whatever else
+/// a file holds would be published unseen.
+#[test]
+fn only_what_was_checked_is_published() {
+    let x = dispatcher(1);
+    let setup = Setup::new("hidden", std::slice::from_ref(&x));
+    setup.stage("0", &x, &x, json!({}));
+    let plain = fs::read_to_string(setup.bundle("0")).unwrap();
+    let published = |out: &str, text: &str| {
+        fs::write(setup.bundle("0"), text).unwrap();
+        let summary = setup.promote(out, 1, Duration::MAX).unwrap();
+        assert_eq!(summary.bundles_accepted, 1, "{out}: {summary:?}");
+        let (kept, named) = setup.kept(out);
+        for (name, bytes) in &kept {
+            assert_eq!(*name, format!("{}.json", sha256_hex(bytes)), "{out}");
+        }
+        assert_eq!(BTreeSet::from_iter(kept.keys().cloned()), named, "{out}");
+        kept
+    };
+    let expected = published("plain", &plain);
+
+    let secret = "SPDX-License-Identifier: BUSL-1.1";
+    let first = |field: &str| plain.replacen('{', &format!("{{{field},"), 1);
+    let hidden = [
+        ("unknown field", first(&format!(r#""notes":"{secret}""#))),
+        (
+            "same source twice",
+            plain.replacen(
+                r#""sources":{"#,
+                &format!(r#""sources":{{"B.sol":"{secret}","#),
+                1,
+            ),
+        ),
+        (
+            "claimed bytecode",
+            first(&format!(r#""compiled_runtime_hex":"{secret}""#)),
+        ),
+        ("blank space", format!("{plain}{}", " \n".repeat(1000))),
+    ];
+    for (case, text) in hidden {
+        assert_ne!(text, plain, "{case}");
+        assert_eq!(published(case, &text), expected, "{case}");
+    }
+}
+
+/// Such records come from versions that checked less than this one, the licenses of the sources for
+/// example. So their bundles are checked like new ones before they are published.
+#[test]
+fn the_bundle_of_an_old_record_is_checked_before_it_is_published() {
+    let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
+    let setup = Setup::new("old-records", &targets);
+    setup.stage("0-good", &targets[0], &targets[0], json!({}));
+    let license = json!({"note": "SPDX-License-Identifier: BUSL-1.1"});
+    setup.stage("1-license", &targets[1], &targets[1], license);
+    let records: Vec<_> = ["0-good", "1-license"]
+        .iter()
+        .zip(&targets)
+        .map(|(name, code)| {
+            json!({
+                "codehash": keccak256_hex(code), "tier": "bytecode_exact", "submitter": name,
+                "license": "MIT",
+                "artifact_sha256": sha256_hex(&fs::read(setup.bundle(name)).unwrap()),
+            })
+            .to_string()
+        })
+        .collect();
+    let submissions = setup.segments("out").join("submissions");
+    fs::create_dir_all(&submissions).unwrap();
+    fs::write(submissions.join("old.ndjson"), records.join("\n")).unwrap();
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_rejected, 1);
+    let reason = &summary.rejected_details[0].reason;
+    assert!(reason.contains("BUSL-1.1"), "{reason}");
+    let (kept, _) = setup.kept("out");
+    assert_eq!(kept.len(), 1);
+    let again = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (again.bundles_accepted, again.bundles_skipped_duplicate),
+        (0, 1)
     );
 }

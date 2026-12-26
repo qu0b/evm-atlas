@@ -41,7 +41,6 @@ pub struct Args {
 pub fn run(args: Args) -> Result<()> {
     let raw_submission = fs::read(&args.submission)
         .with_context(|| format!("failed to read submission {}", args.submission.display()))?;
-    let artifact_sha256 = sha256_hex(&raw_submission);
     let submission: SubmissionBundle =
         serde_json::from_slice(&raw_submission).with_context(|| {
             format!(
@@ -105,7 +104,7 @@ pub fn run(args: Args) -> Result<()> {
             pass_name: submission.pass_name.clone(),
             model: submission.model.clone(),
             selector_f1: Some(report.selector_f1),
-            artifact_sha256: Some(artifact_sha256),
+            artifact_sha256: Some(sha256_hex(&submission.published()?)),
         };
         let line = format!("{}\n", serde_json::to_string(&rec)?);
         let mut f = fs::OpenOptions::new()

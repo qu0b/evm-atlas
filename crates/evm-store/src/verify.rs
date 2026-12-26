@@ -189,6 +189,22 @@ pub struct SubmissionBundle {
     pub model: Option<String>,
 }
 
+impl SubmissionBundle {
+    /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
+    ///
+    /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
+    /// one with the same name replaces, a `compiled_runtime_hex` that is not even hex. The same
+    /// submission also gets the same digest, however its JSON was written.
+    pub fn published(&self) -> Result<Vec<u8>> {
+        let used = Self {
+            immutable_ranges: Vec::new(),
+            compiled_runtime_hex: String::new(),
+            ..self.clone()
+        };
+        Ok(serde_json::to_vec(&used)?)
+    }
+}
+
 /// Detailed deterministic verification report for a submission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationReport {

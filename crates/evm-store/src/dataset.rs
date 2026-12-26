@@ -16,7 +16,7 @@ use crate::segment::{
 use crate::verify::{Compilers, VerificationTier, shorten, verify_submission_with_compiler};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
-use bundles::{BundleQueue, Promoted};
+use bundles::{BundleQueue, Promoted, kept_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -261,7 +261,8 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 ///    Their form is checked, and with `confirm_refs` also whether `--db` agrees with every row.
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`, and the bundles
-///    themselves, sources included, into `segments/bundles/<artifact_sha256>.json`.
+///    themselves, sources included, into `segments/bundles/<artifact_sha256>.json`,
+///    see [`SubmissionBundle::published`](crate::verify::SubmissionBundle::published).
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 ///
 /// A staged file can be in `staging/<kind>/` or `staging/<contributor>/<kind>/`.
@@ -408,6 +409,7 @@ fn is_proven(tier: VerificationTier) -> bool {
 fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
+    bundles_dir: &Path,
     chain_id: u64,
 ) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
@@ -425,8 +427,14 @@ fn load_existing_submissions(
                         ..
                     } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
                     Row::Submission { codehash, record } => {
+                        let Some(artifact) = record.artifact_sha256 else {
+                            return;
+                        };
+                        if !kept_path(bundles_dir, &artifact).is_file() {
+                            return;
+                        }
                         if is_proven(record.tier) {
-                            proven_artifacts.extend(record.artifact_sha256);
+                            proven_artifacts.insert(artifact);
                         }
                         (codehash, record.tier)
                     }
