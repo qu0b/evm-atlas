@@ -13,7 +13,7 @@ use crate::segment::{
     Address, Codehash, NO_ADDRESS, Row, collect_segment_files, parse_codehash, read_segment,
 };
 use crate::verify::VerificationTier;
-use crate::{AtlasStore, MAINNET, chain_of_addresses, normalize_address};
+use crate::{AtlasStore, MAINNET, chain_of_addresses};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
@@ -331,6 +331,7 @@ struct CodehashState {
     tier: VerificationTier,
     submitter: Option<String>,
     model: Option<String>,
+    addresses: u64,
 }
 
 /// How much a row says about which code an address has now, in rising order.
@@ -354,8 +355,8 @@ impl Evidence {
 /// have 40 bytes: codehash and source are positions in the tables of [`Rollup`], and the block is
 /// split into halves, high one first, which orders like the number and needs no padding.
 #[derive(Debug, Clone)]
-struct Sighting<A> {
-    address: A,
+struct Sighting {
+    address: Address,
     block: [u32; 2],
     codehash: u32,
     source: u32,
@@ -366,20 +367,21 @@ struct Sighting<A> {
 /// tests, so that they cover it.
 const FIRST_COMPACTION: usize = if cfg!(test) { 64 } else { 1 << 20 };
 
-/// Everything known so far, by address (`A`) and codehash.
-struct Rollup<A> {
+/// Everything known so far, by address and codehash.
+struct Rollup {
     codehash_ids: HashMap<Codehash, u32>,
     codehashes: Vec<CodehashState>,
-    sources: Vec<String>,
+    /// Each source with the number of its addresses.
+    sources: Vec<(String, u64)>,
     /// Can have several rows for one address until [`Rollup::compact`]. A hash table would need
     /// about three times the memory: part of it is empty, and it exists twice while it grows.
-    sightings: Vec<Sighting<A>>,
+    sightings: Vec<Sighting>,
     compact_at: usize,
     blocks: BTreeSet<u64>,
     dedup_stats: DedupStats,
 }
 
-impl<A: Ord> Rollup<A> {
+impl Rollup {
     fn new() -> Self {
         Self {
             codehash_ids: HashMap::new(),
@@ -399,27 +401,37 @@ impl<A: Ord> Rollup<A> {
                 tier: VerificationTier::Unresolved,
                 submitter: None,
                 model: None,
+                addresses: 0,
             });
             (self.codehashes.len() - 1) as u32
         })
     }
 
+    fn see_source(&mut self, source: &str) -> u32 {
+        let known = self.sources.iter().position(|(name, _)| name == source);
+        known.unwrap_or_else(|| {
+            self.sources.push((source.to_string(), 0));
+            self.sources.len() - 1
+        }) as u32
+    }
+
+    /// One more address. Unlike [`Rollup::see_address`], this keeps no row, so the caller has to
+    /// know that the address did not count yet.
+    fn count_address(&mut self, codehash: u32, source: u32) {
+        self.codehashes[codehash as usize].addresses += 1;
+        self.sources[source as usize].1 += 1;
+    }
+
     fn see_address(
         &mut self,
-        address: A,
+        address: Address,
         evidence: Evidence,
         block: Option<u64>,
         codehash: u32,
         source: &str,
     ) {
         self.blocks.extend(block);
-        let source = match self.sources.iter().position(|s| s == source) {
-            Some(at) => at,
-            None => {
-                self.sources.push(source.to_string());
-                self.sources.len() - 1
-            }
-        } as u32;
+        let source = self.see_source(source);
         let block = block.unwrap_or(0);
         self.sightings.push(Sighting {
             address,
@@ -441,9 +453,9 @@ impl<A: Ord> Rollup<A> {
     /// are ordered by content, so the result does not depend on the order of the files.
     fn compact(&mut self) {
         let (codehashes, sources) = (&self.codehashes, &self.sources);
-        let by_content = |a: &Sighting<A>, b: &Sighting<A>| -> Ordering {
-            let codehash = |s: &Sighting<A>| &codehashes[s.codehash as usize].codehash;
-            let source = |s: &Sighting<A>| &sources[s.source as usize];
+        let by_content = |a: &Sighting, b: &Sighting| -> Ordering {
+            let codehash = |s: &Sighting| &codehashes[s.codehash as usize].codehash;
+            let source = |s: &Sighting| &sources[s.source as usize].0;
             codehash(a)
                 .cmp(codehash(b))
                 .then_with(|| source(a).cmp(source(b)))
@@ -484,17 +496,14 @@ impl<A: Ord> Rollup<A> {
 
     fn finish(mut self, chain_id: u64) -> ProgressReport {
         self.compact();
-        let mut address_counts = vec![0u64; self.codehashes.len()];
-        let mut source_counts = vec![0u64; self.sources.len()];
-        for sighting in &self.sightings {
-            address_counts[sighting.codehash as usize] += 1;
-            source_counts[sighting.source as usize] += 1;
+        for sighting in std::mem::take(&mut self.sightings) {
+            self.count_address(sighting.codehash, sighting.source);
         }
 
         let mut tiers = TierBreakdown::default();
         let mut contributors: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut models: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        for (state, &addresses) in self.codehashes.iter().zip(&address_counts) {
+        for state in &self.codehashes {
             let bucket = match state.tier {
                 VerificationTier::SourcifyRef => &mut tiers.sourcify_ref,
                 VerificationTier::BytecodeExact => &mut tiers.bytecode_exact,
@@ -504,7 +513,7 @@ impl<A: Ord> Rollup<A> {
                 VerificationTier::Unresolved => &mut tiers.unresolved,
             };
             bucket.unique_codehashes += 1;
-            bucket.addresses += addresses;
+            bucket.addresses += state.addresses;
             for (name, totals) in [
                 (&state.submitter, &mut contributors),
                 (&state.model, &mut models),
@@ -512,13 +521,13 @@ impl<A: Ord> Rollup<A> {
                 if let Some(name) = name {
                     let total = totals.entry(name.clone()).or_default();
                     total.0 += 1;
-                    total.1 += addresses;
+                    total.1 += state.addresses;
                 }
             }
         }
 
         let unique_codehashes = self.codehashes.len() as u64;
-        let total_addresses = self.sightings.len() as u64;
+        let total_addresses = self.sources.iter().map(|(_, count)| count).sum();
         let covered_unique_codehashes = unique_codehashes - tiers.unresolved.unique_codehashes;
         let covered_addresses = total_addresses - tiers.unresolved.addresses;
         let unverified_unique_codehashes = unique_codehashes - tiers.sourcify_ref.unique_codehashes;
@@ -545,7 +554,6 @@ impl<A: Ord> Rollup<A> {
             by_bytecode_source: self
                 .sources
                 .into_iter()
-                .zip(source_counts)
                 .filter(|(_, count)| *count > 0)
                 .collect(),
             contributors: attribution(contributors),
@@ -583,7 +591,7 @@ pub fn rollup_segments(
     submission_inputs: &[PathBuf],
     chain_id: u64,
 ) -> Result<(ProgressReport, SegmentManifest)> {
-    let mut rollup = Rollup::<Address>::new();
+    let mut rollup = Rollup::new();
     let mut segments = Vec::new();
     // Submissions come last: they only count for codehashes that are known by then.
     for (inputs, kind) in [
@@ -643,8 +651,7 @@ impl AtlasStore {
     pub fn progress_report(&self) -> Result<ProgressReport> {
         // One snapshot for all tables, because another process may be adding contracts.
         let _snapshot = self.conn.unchecked_transaction()?;
-        // Addresses stay text: `ingest-jsonl` stores whatever the input calls an address.
-        let mut rollup = Rollup::<String>::new();
+        let mut rollup = Rollup::new();
 
         let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
         let mut rows = stmt.query([])?;
@@ -652,23 +659,19 @@ impl AtlasStore {
             rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
         }
 
+        // The address is the key of this table, so each row is another one, and none has to be kept.
         let mut stmt = self
             .conn
-            .prepare("SELECT address, codehash, block_number, source FROM addresses")?;
+            .prepare("SELECT codehash, block_number, source FROM addresses")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let address = normalize_address(row.get_ref(0)?.as_str()?);
-            let codehash = rollup.see_codehash(parse_codehash(row.get_ref(1)?.as_str()?)?);
-            let block = row
-                .get::<_, Option<i64>>(2)?
-                .and_then(|b| u64::try_from(b).ok());
-            rollup.see_address(
-                address,
-                Evidence::indexed(block),
-                block,
-                codehash,
-                row.get_ref(3)?.as_str()?,
-            );
+            let codehash = rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
+            let block = row.get::<_, Option<i64>>(1)?;
+            rollup
+                .blocks
+                .extend(block.and_then(|b| u64::try_from(b).ok()));
+            let source = rollup.see_source(row.get_ref(2)?.as_str()?);
+            rollup.count_address(codehash, source);
         }
 
         let mut stmt = self.conn.prepare(
@@ -978,7 +981,7 @@ mod tests {
 
     #[test]
     fn summary_counts_omitted_gaps() {
-        let mut rollup = Rollup::<u64>::new();
+        let mut rollup = Rollup::new();
         rollup.blocks = blocks_with_gaps(5_000);
         let mut report = rollup.finish(1);
         let summary = render_progress_summary(&report);
@@ -1241,7 +1244,7 @@ mod tests {
         }
         let roll_up = |chain| rollup_segments(&inputs[0], &inputs[1], &[], chain).unwrap();
         let (report, manifest) = roll_up(1);
-        assert_eq!(report, Rollup::<Address>::new().finish(1));
+        assert_eq!(report, Rollup::new().finish(1));
         assert_eq!(manifest.segments.len(), 2);
         assert!(manifest.segments.iter().all(|s| s.row_count == 1));
         assert_eq!(roll_up(10).0.totals.covered_addresses, 1);
@@ -1251,11 +1254,11 @@ mod tests {
     #[test]
     fn a_contract_is_credited_to_the_first_submission_of_its_best_tier() {
         use VerificationTier::{BytecodeExact, BytecodeExecMatch, CandidateCompiled};
-        let mut rollup = Rollup::<u8>::new();
+        let mut rollup = Rollup::new();
         // Two addresses have the last contract.
         for (address, code) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 5)] {
             let id = rollup.see_codehash([code; 32]);
-            rollup.see_address(address, Evidence::Indexed, None, id, "rpc");
+            rollup.see_address([address; 20], Evidence::Indexed, None, id, "rpc");
         }
         for (code, tier, name) in [
             (1, CandidateCompiled, "zoe"),
@@ -1293,7 +1296,7 @@ mod tests {
 
     #[test]
     fn the_summary_leaves_out_what_is_empty() {
-        let shown = render_progress_summary(&Rollup::<Address>::new().finish(1));
+        let shown = render_progress_summary(&Rollup::new().finish(1));
         for heading in ["sources", "contributors", "Models", "Deduplication"] {
             assert!(!shown.contains(heading), "{shown}");
         }
@@ -1551,7 +1554,7 @@ mod tests {
         // In another order than their names have.
         let sources = ["xatu", "rpc", "sourcify", "blob"];
 
-        let mut rollup = Rollup::<Address>::new();
+        let mut rollup = Rollup::new();
         let mut best = HashMap::new();
         for _ in 0..20_000 {
             let n = random(ADDRESSES);
@@ -1590,7 +1593,7 @@ mod tests {
                     s.evidence != Evidence::Reference,
                     (s.evidence == Evidence::IndexedInBlock).then_some(block),
                     rollup.codehashes[s.codehash as usize].codehash,
-                    rollup.sources[s.source as usize].as_str(),
+                    rollup.sources[s.source as usize].0.as_str(),
                 );
                 (s.address, row)
             })
@@ -1603,7 +1606,7 @@ mod tests {
     /// Mainnet has about 70 million addresses, so every 8 bytes here are half a gigabyte.
     #[test]
     fn a_sighting_has_40_bytes() {
-        assert_eq!(size_of::<Sighting<Address>>(), 40);
+        assert_eq!(size_of::<Sighting>(), 40);
     }
 
     /// Selectors alone make a T3, so a summary has to tell such coverage from proven code. Reports
@@ -1611,7 +1614,7 @@ mod tests {
     #[test]
     fn the_summary_says_how_much_coverage_is_only_t3() {
         let report = |tiers: &[VerificationTier]| {
-            let mut rollup = Rollup::<Address>::new();
+            let mut rollup = Rollup::new();
             for (byte, &tier) in (1u8..).zip(tiers) {
                 let id = rollup.see_codehash([byte; 32]);
                 rollup.see_address([byte; 20], Evidence::Indexed, None, id, "rpc");
@@ -1656,7 +1659,7 @@ mod tests {
             unique_codehashes: 1,
             addresses: 1,
         };
-        let mut report = Rollup::<Address>::new().finish(1);
+        let mut report = Rollup::new().finish(1);
         report.contributors = vec![entry.clone()];
         report.models = vec![entry];
         report.by_bytecode_source = BTreeMap::from([(name.into(), 1)]);
