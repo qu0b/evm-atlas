@@ -446,9 +446,11 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
             label: Some(format!("immutable_{}", offset - code_len)),
         })
         .collect();
+    let others = submission.sources.keys().filter(|name| *name != file);
     Ok(CompiledRuntime {
         runtime,
         open_ranges,
+        maybe_unused: others.cloned().collect(),
         embedded_digests: Vec::new(),
         compiler_version: compiler_version.to_string(),
         without_digest: true,
