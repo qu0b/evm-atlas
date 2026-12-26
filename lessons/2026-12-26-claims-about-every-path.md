@@ -13,8 +13,8 @@ programs that reach the limit, so it could not notice.
 
 # Call data offsets need the callers of the decoder
 
-**Symptom.** `calldata_offsets` was empty for all legacy code of solc 0.5 and later, and unoptimized via-IR. Some of what it
-did list was never read.
+**Symptom.** `calldata_offsets` was empty for 990 of 997 verified contracts of solc 0.5 to 0.7, and for more than half of
+those of solc 0.8. Some of what it did list was never read.
 
 **Cause.** It came from a second, older interpreter that looked at one block at a time. ABI decoders are functions that
 add an offset to a start they are given, so the place is only known with the caller. That interpreter also ignored

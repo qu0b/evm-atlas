@@ -365,3 +365,68 @@ fn a_guard_is_only_claimed_if_no_waiting_path_avoids_it() {
     };
     assert!(is_guarded(&guarded, true));
 }
+
+#[test]
+fn a_conditional_jump_to_nowhere_known_is_unresolved_if_it_may_be_taken() {
+    let unresolved = |code: &str| is_unresolved(&hex::decode(code).unwrap(), 100);
+    // if (<condition>) goto calldataload(0)
+    assert!(unresolved("60015f355700"));
+    assert!(unresolved("425f355700"));
+    assert!(!unresolved("60005f355700"));
+    // if (<condition>) goto 6
+    assert!(!unresolved("6001600657005b00"));
+    assert!(!unresolved("42600557005b00"));
+}
+
+/// The blocks that are listed when the budget ends in the first long one.
+fn blocks_at_the_end(code: &[u8], max_states: usize) -> Vec<usize> {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let (blocks, _) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, max_states);
+    blocks.into_iter().collect()
+}
+
+#[test]
+fn a_return_address_is_as_wide_as_the_code_is_long() {
+    const PUSH0_POP: [u8; 2] = [0x5f, POP];
+    // Up to 256 bytes, one is enough: `f(); stop`.
+    let mut code = PUSH0_POP.repeat(96);
+    code.extend([0x60, 199, 0x60, 197, JUMP, JUMPDEST, JUMP, JUMPDEST, STOP]);
+    assert_eq!(blocks_at_the_end(&code, 3), [0, 197, 199]);
+
+    // In longer code it takes two, and one byte is a number, also if it looks like the address of dead code.
+    let mut code = Code::default();
+    code.push_label("main")
+        .ops(&[JUMP])
+        .label("dead")
+        .ops(&[STOP]);
+    code.label("main").push(4).ops(&[POP]);
+    code.ops(&PUSH0_POP.repeat(160));
+    code.push_label("end").push_label("f").ops(&[JUMP]);
+    code.label("f").ops(&[JUMP]).label("end").ops(&[STOP]);
+    let at = ["dead", "main", "f", "end"].map(|name| code.labels[name]);
+    assert_eq!(at[0], 4);
+    assert_eq!(
+        blocks_at_the_end(&code.finish(), 5),
+        [0, at[1], at[2], at[3]]
+    );
+}
+
+#[test]
+fn blocks_that_no_address_leads_to_are_listed_behind_waiting_ones() {
+    let mut code = Code::default();
+    code.ops(&[0x5f, POP].repeat(160))
+        .push_label("f")
+        .ops(&[JUMP]);
+    code.label("f")
+        .ops(&[TIMESTAMP])
+        .push_label("end")
+        .ops(&[JUMPI]);
+    let behind = code.bytes.len();
+    code.ops(&[CALLER, POP, STOP]).label("end").ops(&[STOP]);
+    let (f, end) = (code.labels["f"], code.labels["end"]);
+    let code = code.finish();
+    assert_eq!(blocks_at_the_end(&code, 5), [0, f, behind, end]);
+    // Never more than the budget allows.
+    assert_eq!(blocks_at_the_end(&code, 2).len(), 2);
+}
