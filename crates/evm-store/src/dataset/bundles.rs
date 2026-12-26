@@ -132,6 +132,8 @@ struct Checked {
     artifact_sha256: Option<String>,
     /// Absent if it is too long to be one.
     codehash: Option<String>,
+    /// Files that are not published.
+    unused_files: Vec<String>,
     record: Result<VerifiedSubmissionRecord, Refusal>,
 }
 
@@ -295,7 +297,7 @@ impl Worker<'_> {
             }
             // Before the record, so that no record names a bundle that nobody has.
             let artifact = record.artifact_sha256.clone().unwrap_or_default();
-            match self.keep(path, &artifact) {
+            match self.keep(path, &checked.unused_files, &artifact) {
                 Ok(true) => {}
                 Ok(false) => {
                     let reason = "the file was changed or removed while it was checked";
@@ -329,10 +331,10 @@ impl Worker<'_> {
     /// Publish a staged bundle, or return `false` if it is no longer the one with this digest. It is
     /// read again because all bundles that wait for an earlier one could together be larger than the
     /// memory.
-    fn keep(&self, staged: &Path, artifact_sha256: &str) -> Result<bool> {
+    fn keep(&self, staged: &Path, unused_files: &[String], artifact_sha256: &str) -> Result<bool> {
         let published = read_bundle(self.staging, staged)
             .and_then(|raw| Ok(serde_json::from_slice::<SubmissionBundle>(&raw)?))
-            .and_then(|bundle| bundle.published());
+            .and_then(|bundle| bundle.without(unused_files).published());
         match published {
             Ok(json) if sha256_hex(&json) == artifact_sha256 => {
                 write_atomic(&kept_path(self.bundles_dir, artifact_sha256), &json).map(|()| true)
@@ -345,6 +347,7 @@ impl Worker<'_> {
         let mut checked = Checked {
             artifact_sha256: None,
             codehash: None,
+            unused_files: Vec::new(),
             record: Err("".into()),
         };
         checked.record = match read_bundle(self.staging, path) {
@@ -373,8 +376,7 @@ impl Worker<'_> {
         };
         let bundle: SubmissionBundle = serde_json::from_slice(raw)
             .map_err(|err| format!("invalid SubmissionBundle JSON: {err}"))?;
-        let artifact_sha256 = sha256_hex(&bundle.published()?);
-        checked.artifact_sha256 = Some(artifact_sha256.clone());
+        checked.artifact_sha256 = Some(sha256_hex(&bundle.published()?));
         checked.codehash =
             Some(normalize_hex_lower(&bundle.codehash)).filter(|c| c.len() <= CODEHASH_LEN);
         covered(checked)?;
@@ -397,6 +399,8 @@ impl Worker<'_> {
         if !report.accepted {
             return Err(report.reason.into());
         }
+        let published = bundle.without(&report.unused_files).published()?;
+        checked.unused_files = report.unused_files;
         Ok(VerifiedSubmissionRecord {
             codehash: report.target_codehash,
             tier: report.tier.ok_or("verification produced no tier")?,
@@ -407,7 +411,7 @@ impl Worker<'_> {
             pass_name: bundle.pass_name,
             model: bundle.model,
             selector_f1: Some(report.selector_f1),
-            artifact_sha256: Some(artifact_sha256),
+            artifact_sha256: Some(sha256_hex(&published)),
         })
     }
 }
