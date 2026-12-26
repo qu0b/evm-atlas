@@ -683,6 +683,38 @@ fn an_offset_among_the_results_leads_to_a_text() {
     }
 }
 
+/// `(true, text)` with ten bytes. Whoever writes them has to leave zeros behind them.
+#[test]
+fn zeros_behind_a_text_survive_what_is_written_around_them() {
+    let eleven_bytes = format!("7f{}{}", "61".repeat(11), "00".repeat(21));
+    let cleaned = "5f54 6001 6001 60b0 1b 03 19 16";
+    let head = "6040 51 6001 81 52 6040 81 6020 01 52 600a 81 6040 01 52";
+    let end = "6080 90 f3";
+    let behind = |write: &str| returned(&format!("{head} {write} {end}"));
+    let copied = "600a 5f 82 6060 01 37";
+    for (write, expected) in [
+        // solc copies the bytes and stores a zero behind them. Solar copies them over one.
+        (format!("{copied} 5f 81 606a 01 52"), Some("?,string")),
+        (format!("5f 81 6060 01 52 {copied}"), Some("?,string")),
+        (
+            format!("{cleaned} 81 6060 01 52 {copied}"),
+            Some("?,string"),
+        ),
+        // What was there before may be longer, or is not known.
+        (format!("{eleven_bytes} 81 6060 01 52 {copied}"), None),
+        (format!("5f54 81 6060 01 52 {copied}"), None),
+        // Not behind them, no zero, or nothing.
+        (format!("{copied} 5f 81 606b 01 52"), None),
+        (format!("{copied} 5f54 81 606a 01 52"), None),
+        (copied.to_string(), None),
+        // One byte of a stored word is replaced, or all of it.
+        ("5f54 81 6060 01 52 6001 81 6062 01 53".to_string(), None),
+        ("6020 5f 82 6060 01 37".to_string(), None),
+    ] {
+        assert_eq!(behind(&write).as_deref(), expected, "{write}");
+    }
+}
+
 /// An element that the encoder loads from memory may not have been cleaned, and a value that it compares
 /// with a small number may be an enum. Before the encoder starts, neither says anything.
 #[test]

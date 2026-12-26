@@ -274,7 +274,9 @@ impl Value {
             Self::Unknown(evidence) => match evidence.cleanup {
                 Some(Cleanup::Bytes(len)) if !evidence.mixed && !evidence.full => {
                     let all = Word::apply_unary(0x19, Word::ZERO)?;
-                    Word::apply(0x1b, Word::new(256 - 8 * u128::from(len)), all)
+                    let kept = Word::apply(0x1b, Word::new(256 - 8 * u128::from(len)), all)?;
+                    // On another path, there can be a value that was not cleaned.
+                    Word::apply(0x17, kept, evidence.uncleaned)
                 }
                 _ => evidence.largest(),
             },
@@ -580,16 +582,29 @@ struct Memory {
     /// Where offsets of dynamic elements were stored on some path. They tell a list of texts from a
     /// list of numbers, so vague stores and merged paths do not remove them.
     offsets: BTreeSet<(Region, usize)>,
+    /// The bytes from here to the end of the word are zero, although nothing is known of those before. solc ends
+    /// a text with a zero right behind it, and Solar copies the text over one.
+    ends: BTreeSet<(Region, usize)>,
 }
 
 impl Memory {
     /// How much there is to copy and compare.
     fn tracked(&self) -> usize {
-        self.cells.len() + self.beyond.len() + self.offsets.len()
+        self.cells.len() + self.beyond.len() + self.offsets.len() + self.ends.len()
+    }
+
+    /// Whether the bytes from `at` to the end of the word are zero.
+    fn is_end(&self, region: Region, at: usize) -> bool {
+        let word = (region, at & !31);
+        let bits = (self.cells.get(&word)).and_then(|value| value.possible_bits());
+        let behind = |bits| Word::apply(0x1b, Word::new(8 * (at as u128 % 32)), bits);
+        bits.and_then(behind) == Some(Word::ZERO)
+            || self.ends.range(word..=(region, at)).next().is_some()
     }
 
     /// Make the bytes from `start` to `end` unknown.
     fn forget(&mut self, region: Region, start: usize, end: usize) {
+        let keeps_end = !end.is_multiple_of(32) && self.is_end(region, end);
         let first = (region, start.saturating_sub(31));
         let overlapping: Vec<_> = (self.cells.range(first..))
             .map(|(key, _)| *key)
@@ -597,6 +612,15 @@ impl Memory {
             .collect();
         for key in overlapping {
             self.cells.remove(&key);
+        }
+        let first = (region, start & !31);
+        while let Some(&met) =
+            (self.ends.range(first..).next()).filter(|&&(r, at)| r == region && at < end)
+        {
+            self.ends.remove(&met);
+        }
+        if keeps_end {
+            self.ends.insert((region, end));
         }
     }
 
@@ -622,6 +646,7 @@ impl Memory {
                 self.cells
                     .retain(|&(region, at), _| region == Region::Fixed && at < 0x80);
                 self.beyond.clear();
+                self.ends.clear();
             }
         }
     }
@@ -631,6 +656,9 @@ impl Memory {
         match to.address() {
             Some((region, at, true)) if self.cells.len() < MAX_CELLS => {
                 self.cells.insert((region, at), value);
+                if value.word() == Some(Word::ZERO) && !at.is_multiple_of(32) {
+                    self.ends.insert((region, at));
+                }
             }
             Some((region, at, false)) if self.beyond.len() < MAX_CELLS => {
                 let known = self.beyond.entry((region, at)).or_insert(Evidence::NONE);
@@ -667,12 +695,14 @@ impl Memory {
             *known = known.join(*evidence);
         }
         self.offsets.extend(&other.offsets);
+        self.ends.retain(|end| other.ends.contains(end));
     }
 
     fn forget_allocation(&mut self, region: Region) {
         self.cells.retain(|(r, _), _| *r != region);
         self.beyond.retain(|(r, _), _| *r != region);
         self.offsets.retain(|(r, _)| *r != region);
+        self.ends.retain(|(r, _)| *r != region);
     }
 }
 
@@ -804,7 +834,8 @@ impl Machine {
                 _ => returned,
             };
         }
-        words.map_or(Returned::Unclear, |words| returned_words(&words))
+        let is_end = |at| start.is_multiple_of(32) && self.memory.is_end(region, start + at);
+        words.map_or(Returned::Unclear, |words| returned_words(&words, is_end))
     }
 
     /// `is_rounded` if the size of the result was rounded to whole words.
@@ -876,7 +907,9 @@ fn evidence_of(word: Option<Value>) -> Evidence {
 
 /// The results in `words`, which may have texts of a known size among them. Those are encoded as the
 /// offset of their length and bytes, which follow behind all results.
-fn returned_words(words: &[Option<Value>]) -> Returned {
+///
+/// `is_end` tells whether the word at this distance from the first of them is zero from there on.
+fn returned_words(words: &[Option<Value>], is_end: impl Fn(usize) -> bool) -> Returned {
     let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
     // The first offset is the size of all results.
     let results = (0..words.len()).find_map(|i| {
@@ -888,14 +921,18 @@ fn returned_words(words: &[Option<Value>]) -> Returned {
     let Some(results) = results else {
         return Returned::Words(types);
     };
-    match with_texts(words, types[..results].to_vec()) {
+    match with_texts(words, is_end, types[..results].to_vec()) {
         Some(types) => Returned::Words(types),
         None => Returned::Ambiguous(types),
     }
 }
 
 /// `types` of the results at the start of `words`, where the other words are the texts among them.
-fn with_texts(words: &[Option<Value>], mut types: Vec<Evidence>) -> Option<Vec<Evidence>> {
+fn with_texts(
+    words: &[Option<Value>],
+    is_end: impl Fn(usize) -> bool,
+    mut types: Vec<Evidence>,
+) -> Option<Vec<Evidence>> {
     let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
     let results = types.len();
     let mut next = results;
@@ -916,7 +953,8 @@ fn with_texts(words: &[Option<Value>], mut types: Vec<Evidence>) -> Option<Vec<E
             Some(bits) => Word::apply(0x1b, Word::new(256 - unused), bits) != Some(Word::ZERO),
             None => !last.evidence().copied,
         };
-        if unused > 0 && words[end - 1].is_some_and(is_longer) {
+        let is_longer = words[end - 1].map_or(!is_end(32 * (next + 1) + len), is_longer);
+        if unused > 0 && is_longer {
             return None;
         }
         *result = Evidence::cleaned(Cleanup::Text);
@@ -1481,6 +1519,65 @@ mod tests {
             assert_eq!(merged.may_be_rounded, one || other);
             assert_eq!(merged.selected, one && other);
             assert_eq!(merged.called, one || other);
+        }
+    }
+
+    /// `(true, text)` with ten bytes: what any path leaves behind them counts.
+    #[test]
+    fn a_text_ends_in_zeros_on_both_paths() {
+        let letters = |n: usize| {
+            let bytes = std::array::from_fn(|i| if i < n { b'a' } else { 0 });
+            Value::Const(Word::from_be_bytes(bytes), None)
+        };
+        let cleaned = Value::cleaned(Cleanup::Bytes(10));
+        let is_text = |last: Option<Value>, is_end: bool| {
+            let head = [
+                Value::cleaned(Cleanup::Bool),
+                Value::number(0x40),
+                Value::number(10),
+            ];
+            let words: Vec<_> = head.into_iter().map(Some).chain([last]).collect();
+            let found = returned_words(&words, |at| is_end && at == 0x6a);
+            matches!(found, Returned::Words(types) if types[1].cleanup == Some(Cleanup::Text))
+        };
+        for (first, second, expected) in [
+            (letters(10), cleaned, true),
+            (letters(11), cleaned, false),
+            (letters(10), Value::cleaned(Cleanup::Bytes(11)), false),
+            (letters(10), Value::FULL, false),
+        ] {
+            assert_eq!(is_text(Some(first.join(second)), false), expected);
+            assert_eq!(is_text(Some(second.join(first)), false), expected);
+        }
+        // Nothing is known of the last word, but there may be a zero in it.
+        assert!(is_text(None, true));
+        assert!(!is_text(None, false));
+
+        let region = Region::Allocated(0);
+        let at = |at| Value::Pointer {
+            region,
+            at,
+            exact: true,
+            rounded: false,
+        };
+        let mut terminated = Memory::default();
+        terminated.clobber(at(0x60), Value::number(10));
+        assert!(!terminated.is_end(region, 0x6a));
+        terminated.store(at(0x6a), Value::number(0));
+        // The next text overwrites what is behind the word.
+        terminated.store(at(0x80), Value::FULL);
+        assert!(terminated.is_end(region, 0x6a) && terminated.is_end(region, 0x7f));
+        assert!(!terminated.is_end(region, 0x69));
+        let mut joined = terminated.clone();
+        joined.join(&Memory::default());
+        assert!(!joined.is_end(region, 0x6a));
+        joined = terminated.clone();
+        joined.join(&terminated);
+        assert!(joined.is_end(region, 0x6a));
+        for (to, len) in [(at(0x7f), 1), (at(0x40), 0x40), (Value::FULL, 1)] {
+            let mut memory = terminated.clone();
+            memory.clobber(to, Value::number(len));
+            assert!(!memory.is_end(region, 0x6a), "{to:?}");
         }
     }
 
