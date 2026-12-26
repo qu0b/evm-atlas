@@ -81,6 +81,8 @@ struct MockState {
     http_errors: HashMap<String, u16>,
     /// The first requests of each method fail.
     fault: Option<(Fault, usize)>,
+    /// The only method with that fault, if set.
+    fault_only_in: Option<&'static str>,
     /// Addresses whose code cannot be read.
     broken: HashSet<String>,
     /// Requests of each method, with those that failed.
@@ -179,6 +181,11 @@ impl MockState {
 
     fn with_fault(mut self, fault: Fault, times: usize) -> Self {
         self.fault = Some((fault, times));
+        self
+    }
+
+    fn only_in(mut self, method: &'static str) -> Self {
+        self.fault_only_in = Some(method);
         self
     }
 
@@ -323,7 +330,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> st
         let attempts = guard.attempts.entry(method.to_string()).or_default();
         *attempts += 1;
         let attempts = *attempts;
-        let fault = guard.fault.filter(|(_, times)| attempts <= *times);
+        let applies = guard.fault_only_in.is_none_or(|only| only == method);
+        let fault = guard
+            .fault
+            .filter(|(_, times)| applies && attempts <= *times);
         (guard.http_errors.get(method).copied(), fault)
     };
     if let Some((fault, _)) = fault {
@@ -1546,7 +1556,12 @@ fn a_request_that_fails_for_a_moment_is_sent_again() {
                     Some(implementation),
                     "{fault:?}"
                 );
-                for method in ["eth_blockNumber", "eth_getCode", "eth_getStorageAt"] {
+                for method in [
+                    "eth_chainId",
+                    "eth_blockNumber",
+                    "eth_getCode",
+                    "eth_getStorageAt",
+                ] {
                     assert_eq!(mock.attempts(method), 2, "{fault:?} {method}");
                 }
             });
@@ -1565,16 +1580,23 @@ fn a_request_is_not_sent_again_without_a_reason_or_without_end() {
         (Fault::RpcCode(-32000), 1),
         (Fault::RpcCode(-32602), 1),
     ] {
-        let mock = MockRpc::start(
-            MockState::new()
-                .with_code(&contract, STANDARD_CODE)
-                .with_fault(fault, usize::MAX),
-        );
-        let dir = TempDir::new(&format!("no-retry-{fault:?}"));
-        let output = run_fetch(mock.url(), &dir.db(), &["--block", "7", &contract]);
-        assert!(!output.status.success(), "{fault:?}");
-        assert_eq!(mock.attempts("eth_getCode"), attempts, "{fault:?}");
-        assert_eq!(address_count(&dir.db()), 0, "{fault:?}");
+        for method in ["eth_chainId", "eth_getCode"] {
+            let mock = MockRpc::start(
+                MockState::new()
+                    .with_code(&contract, STANDARD_CODE)
+                    .with_fault(fault, usize::MAX)
+                    .only_in(method),
+            );
+            let dir = TempDir::new(&format!("no-retry-{fault:?}-{method}"));
+            let output = run_fetch(mock.url(), &dir.db(), &["--block", "7", &contract]);
+            assert!(!output.status.success(), "{fault:?} {method}");
+            assert_eq!(mock.attempts(method), attempts, "{fault:?} {method}");
+            // Without the chain, no catalog is created either.
+            assert_eq!(dir.db().exists(), method == "eth_getCode", "{fault:?}");
+            if dir.db().exists() {
+                assert_eq!(address_count(&dir.db()), 0, "{fault:?}");
+            }
+        }
     }
 }
 
@@ -1652,14 +1674,17 @@ fn an_implementation_that_fails_is_named_and_does_not_end_the_list() {
 fn messages_do_not_show_the_url() {
     let contract = pad_address("f77");
     for fault in [Fault::Http(401), Fault::Http(503)] {
-        let mock = MockRpc::start(MockState::new().with_fault(fault, usize::MAX));
-        let dir = TempDir::new(&format!("secret-{fault:?}"));
-        let url = format!("{}/v3/SECRET", mock.url());
-        let output = run_fetch(&url, &dir.db(), &[&contract]);
-        let err = stderr(&output);
-        assert!(!output.status.success());
-        assert!(err.contains("RPC returned HTTP error"), "got: {err}");
-        assert!(!err.contains("SECRET"), "got: {err}");
+        for method in ["eth_chainId", "eth_getCode"] {
+            let state = MockState::new().with_fault(fault, usize::MAX);
+            let mock = MockRpc::start(state.only_in(method));
+            let dir = TempDir::new(&format!("secret-{fault:?}-{method}"));
+            let url = format!("{}/v3/SECRET", mock.url());
+            let output = run_fetch(&url, &dir.db(), &[&contract]);
+            let err = stderr(&output);
+            assert!(!output.status.success());
+            assert!(err.contains("RPC returned HTTP error"), "got: {err}");
+            assert!(!err.contains("SECRET"), "got: {err}");
+        }
     }
     let dir = TempDir::new("secret-scheme");
     let output = run_fetch("nohttp://SECRET", &dir.db(), &[&contract]);
