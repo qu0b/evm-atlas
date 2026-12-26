@@ -113,6 +113,11 @@ pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 
+/// Most bytes that the names of unused files can have together. A result waits in memory for those of
+/// earlier bundles, and a bundle has room for 16 MiB of names. All files of the largest dev contract
+/// have 20 KB.
+const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
+
 /// Longest text in a published row, in bytes.
 pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
 
@@ -969,6 +974,12 @@ fn compile_and_compare(
             // It can be better: until solc 0.4.13, the digest covers all files.
             if without.tier >= report.tier {
                 let unused_files = compiled.maybe_unused;
+                if unused_files.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
+                    bail!(
+                        "the contract does not use {} files of the submission; leave them out",
+                        unused_files.len()
+                    );
+                }
                 let report = VerificationReport {
                     unused_files,
                     ..without

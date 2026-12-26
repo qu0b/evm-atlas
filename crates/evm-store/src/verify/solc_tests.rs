@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::verify::{
-    HostFault, NotChecked, VerificationTier, check_declared_ranges, verify_recompiled,
+    HostFault, MAX_UNUSED_NAMES_LEN, NotChecked, VerificationTier, check_declared_ranges,
+    verify_recompiled,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -1176,6 +1177,39 @@ mod with_fake_compiler {
         let report = verify_submission_with_compiler(&b, &exact, &with_solc()).unwrap();
         assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
         assert_eq!(report.unused_files, [decoy]);
+
+        // Without another file, the digest at the end can be the right one. The report is about what is
+        // published.
+        let digest = digest_at_end(&compiled(&fixture, "Vault")).unwrap();
+        let digest = hex::encode(&exact[digest]);
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        assert_ne!(other_digest, output);
+        b.sources = BTreeMap::from([
+            ("src/A.sol".into(), other_digest),
+            (FILE.into(), output.clone()),
+        ]);
+        let report = verify_submission_with_compiler(&b, &exact, &with_solc()).unwrap();
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+        assert_eq!(
+            (report.unused_files, report.source_digests.len()),
+            (vec!["src/A.sol".into()], 0)
+        );
+
+        // A result with their names waits for those of earlier bundles.
+        for (files, accepted) in [
+            (MAX_UNUSED_NAMES_LEN / 1000, true),
+            (MAX_UNUSED_NAMES_LEN / 1000 + 1, false),
+        ] {
+            let names = (0..files).map(|i| (format!("src/Z{i:0>995}"), String::new()));
+            b.sources = names.chain([(FILE.to_string(), output.clone())]).collect();
+            let result = verify_submission_with_compiler(&b, &exact, &with_solc());
+            let result = result.map(|report| report.unused_files.len());
+            let refused = format!(
+                "the contract does not use {files} files of the submission; leave them out"
+            );
+            let expected = if accepted { Ok(files) } else { Err(refused) };
+            assert_eq!(result.map_err(|err| err.to_string()), expected);
+        }
 
         // Without this file, the compiler prints nothing or other code: it stays, and the report says
         // so.
