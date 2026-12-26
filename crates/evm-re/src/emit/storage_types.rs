@@ -1313,12 +1313,12 @@ impl Terms {
                 (Some(Source::Load(location)), Some(Word::ONE)) => {
                     self.evidence(location).low_bit = true;
                 }
-                // Since 0.8: `(word >> 1) & 0x7f`.
-                (Some(Source::Operation(op, x, y)), Some(mask)) if mask == Word::new(0x7f) => {
+                // Since 0.8: `(word >> 1) & 0x7f`. Solar: `(word >> 1) & (0x7f | -(word & 1))`.
+                (Some(Source::Operation(op, x, y)), known) if self.halves(op, x, y) => {
                     let word = if op == 0x04 { x } else { y };
-                    if self.halves(op, x, y)
-                        && let Some(Source::Load(location)) = self.whole(word)
-                    {
+                    let is_mask = known
+                        .map_or_else(|| self.is_solar_mask(mask, word), |m| m == Word::new(0x7f));
+                    if is_mask && let Some(Source::Load(location)) = self.whole(word) {
                         self.evidence(location).short_length = true;
                     }
                 }
@@ -1329,6 +1329,28 @@ impl Terms {
                 _ => {}
             }
         }
+    }
+
+    /// `0x7f | (0 - (word & 1))`: all bits for a long text, and those of the length for a short one.
+    fn is_solar_mask(&self, mask: Term, word: Term) -> bool {
+        let operands = |term, wanted| match self.whole(term) {
+            Some(Source::Operation(op, x, y)) if op == wanted => Some((x, y)),
+            _ => None,
+        };
+        // The other operand of an operation whose order does not matter.
+        let beside = |term, op, literal| {
+            let (x, y) = operands(term, op)?;
+            let is_literal = |term| self.word(term) == Some(Word::new(literal));
+            [(x, y), (y, x)]
+                .into_iter()
+                .find(|&(x, _)| is_literal(x))
+                .map(|(_, y)| y)
+        };
+        beside(mask, 0x17, 0x7f)
+            .and_then(|negated| operands(negated, 0x03))
+            .filter(|&(zero, _)| self.word(zero) == Some(Word::ZERO))
+            .and_then(|(_, flag)| beside(flag, 0x16, 1))
+            == Some(word)
     }
 
     fn is_length_mask(&self, mask: Term) -> bool {

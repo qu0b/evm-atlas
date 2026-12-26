@@ -755,6 +755,70 @@ fn a_flag_can_be_tested_and_cut_out_in_other_ways() {
     assert_eq!(storage(&nothing), "address internal slot_0;");
 }
 
+/// Solar masks the halved word with `0x7f | (0 - (word & 1))`, which is all of it for a long text.
+#[test]
+fn texts_of_solar_are_told_from_arrays() {
+    let expected = [
+        "string internal slot_0;",
+        "string internal slot_1;",
+        "mapping(uint256 => string) internal mapping_slot_2;",
+        "uint256[] internal slot_3;",
+        "string internal slot_4;",
+        "string[] internal slot_5;",
+    ];
+    let rows = parse(include_str!("fixtures/storage_types/texts.txt"));
+    assert_eq!(rows.len(), 9);
+    for (_, compiler, code) in rows {
+        // Which slots are found is not the question here, but what is said about them. The hash of slot 3
+        // is a constant for the optimizer.
+        let mut found = declared(&code);
+        found.retain(|line| !line.contains(" private __gap_") && !line.contains(" constant "));
+        assert!(found.len() >= 3, "{compiler} {found:?}");
+        for line in &found {
+            assert!(expected.contains(&line.as_str()), "{compiler} {found:?}");
+        }
+    }
+}
+
+/// Each step has to be there, and all of them for one word.
+#[test]
+fn the_length_of_a_text_is_taken_with_a_mask_from_the_same_word() {
+    let with = |flag: &str, negated: &str, mask: &str, half: &str| {
+        format!("5f54 5f54 {flag} {negated} {mask} 90 {half} 16 6040 52")
+    };
+    let (flag, negated, mask, half) = ("6001 16", "5f 03", "607f 17", "6001 1c");
+    let is_text = |body: &str| {
+        let found = [storage(body), storage_of_solar(body)];
+        assert_eq!(found[0], found[1], "{body}");
+        // The other slot is declared as well, if there is one.
+        found[0].contains("string internal")
+    };
+    let halved = |mask: &str| format!("5f54 80 6001 16 60a0 52 6001 1c {mask} 16 6080 52");
+    assert!(is_text(&halved("607f")));
+    assert!(is_text(&with(flag, negated, mask, half)));
+    assert!(is_text(&with(flag, negated, mask, "6002 90 04")));
+    for other in [
+        with("6002 16", negated, mask, half),
+        with("6001 17", negated, mask, half),
+        with(flag, "6001 03", mask, half),
+        with(flag, "5f 90 03", mask, half),
+        with(flag, "5f 01", mask, half),
+        with(flag, negated, "60ff 17", half),
+        with(flag, negated, "607f 18", half),
+        with(flag, negated, mask, "6002 1c"),
+        with(flag, negated, mask, "6001 1b"),
+        // The lowest bit of another slot, although that of this one is looked at too.
+        with("50 5f54 6001 16 50 6001 54 6001 16", negated, mask, half),
+        // The other way around: half of the other slot.
+        with(flag, negated, mask, "50 6001 54 6001 1c"),
+        // A literal mask, which is that of the length only if it has 7 bits.
+        halved("603f"),
+        halved("60ff"),
+    ] {
+        assert!(!is_text(&other), "{other}");
+    }
+}
+
 /// Only solc is known to clean values like this, and without code there is nothing to read.
 #[test]
 fn nothing_is_claimed_without_solc_or_code() {
