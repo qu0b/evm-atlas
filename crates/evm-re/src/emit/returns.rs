@@ -40,6 +40,8 @@ const MAX_CELLS: usize = 256;
 /// Execution halts if there are more words on the stack than this. The paths here start at PC 0 with an
 /// empty stack, and where some of it is not known, there are fewer words here than in the EVM.
 pub(super) const MAX_STACK: usize = 1024;
+/// Instructions of a block looked at to find out where the operands of an `AND` come from.
+const MAX_LOOK_BACK: usize = 32;
 
 /// How the code cut a value down to its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1040,6 +1042,13 @@ impl Program<'_> {
                 if op.byte == 0x16 && is_rounding(a, b) {
                     machine.rounded = true;
                 }
+                let is_mask = |value: Value| value.word().and_then(mask_cleanup).is_some();
+                let (a, b) =
+                    if op.byte == 0x16 && is_mask(a) && is_mask(b) && self.lower_is_newer(insn) {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
                 binary(op.byte, a, b, selector, insn.pc)
             }
             (0x15, &[value]) => match value.is_nonzero() {
@@ -1094,6 +1103,43 @@ impl Program<'_> {
             .stack
             .extend(std::iter::repeat_n(result, op.outputs.into()));
         Step::Next
+    }
+
+    /// Whether the second operand of `insn` was made after the first one.
+    ///
+    /// A literal such as 255 looks like a mask itself. The code that cleans a value brings its own mask, so
+    /// that is the newer one, wherever `DUP` and `SWAP` put it.
+    fn lower_is_newer(&self, insn: &Instruction) -> bool {
+        let end = self.insns.partition_point(|other| other.pc < insn.pc);
+        // Depth on the stack behind the instruction looked at, and the PC of the one that made it.
+        let mut operands = [(0, None), (1, None)];
+        for other in self.insns[..end].iter().rev().take(MAX_LOOK_BACK) {
+            let op = other.opcode;
+            // Other blocks run earlier, but which ones is not known here.
+            if matches!(op.byte, 0x56 | 0x57 | 0x5b) {
+                break;
+            }
+            for (depth, made) in operands.iter_mut().filter(|(_, made)| made.is_none()) {
+                if let Some(copied) = op.dup_depth() {
+                    *depth = if *depth == 0 {
+                        usize::from(copied) - 1
+                    } else {
+                        *depth - 1
+                    };
+                } else if let Some(swapped) = op.swap_depth() {
+                    if *depth == 0 {
+                        *depth = swapped.into();
+                    } else if *depth == usize::from(swapped) {
+                        *depth = 0;
+                    }
+                } else if *depth < usize::from(op.outputs) {
+                    *made = Some(other.pc);
+                } else {
+                    *depth = *depth - usize::from(op.outputs) + usize::from(op.inputs);
+                }
+            }
+        }
+        operands[1].1 > operands[0].1
     }
 
     /// One word that `CODECOPY` reads. solc keeps constants that are used often behind the code.

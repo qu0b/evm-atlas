@@ -81,6 +81,23 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
         if compiler > "solc 0.8.2" {
             names.push("twoNumbers"); // The optimizer may have dropped a cleanup.
         }
+    } else if row.contract == "Constants" {
+        // Without a cleanup, a constant that is a mask itself shows nothing.
+        if compiler > "solc 0.8.2" {
+            names.push("wholeWord");
+            if compiler.contains("optimized") {
+                names.extend([
+                    "highBytes",
+                    "largestAddress",
+                    "lowByte",
+                    "ownMask",
+                    "several",
+                ]);
+                if is_ir {
+                    names.extend(["largest", "lowBytes"]);
+                }
+            }
+        }
     } else {
         names.push("never"); // It always reverts.
         if compiler < "solc 0.8" {
@@ -217,6 +234,35 @@ fn the_cleanup_is_the_type() {
             "{value}"
         );
     }
+}
+
+/// A constant can look like a mask too. The mask of the cleanup is the one that was written later, whatever
+/// `DUP` and `SWAP` do to the order of the two.
+#[test]
+fn a_constant_that_looks_like_a_mask_is_not_the_cleanup() {
+    let (byte, mask) = ("60ff", "67ffffffffffffffff");
+    let all_ones = format!("7f{}", "ff".repeat(32));
+    for (value, expected) in [
+        // The mask on top, and below a copy of the value.
+        (format!("{byte} {mask} 16"), "uint64"),
+        (format!("{byte} {mask} 81 16 90 50"), "uint64"),
+        (format!("{byte} {mask} 90 16"), "uint64"),
+        (format!("{byte} 5f {mask} 90 91 16 90 50"), "uint64"),
+        // The mask is computed, or narrower than the value.
+        (format!("{byte} 6001 6001 6040 1b 03 81 16 90 50"), "uint64"),
+        (format!("{all_ones} {mask} 81 16 90 50"), "uint64"),
+        (format!("{mask} {byte} 81 16 90 50"), "uint8"),
+        // Other instructions between the literals and the `AND`.
+        (format!("{byte} {mask} 5f 54 15 50 90 16"), "uint64"),
+        // A copy of the mask is no newer than the mask.
+        (format!("{mask} 5f 54 81 16 90 50"), "uint64"),
+    ] {
+        let found = returned(&encode(&value));
+        assert_eq!(found.as_deref(), Some(expected), "{value}");
+    }
+    // The value comes from another block, and the encoder swaps it to the top.
+    let encoder = format!("{byte} @g 56 g: 6040 51 {mask} 90 91 16 81 52 6020 90 f3");
+    assert_eq!(returned(&encoder).as_deref(), Some("uint64"));
 }
 
 /// What happened before the code that encodes the result may belong to a conversion.
