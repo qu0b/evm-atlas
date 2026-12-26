@@ -116,6 +116,11 @@ fn what_a_library_reads_besides_its_check_counts() {
             assert_eq!(mutability(&code), [Mutability::View; 2], "{code}");
         }
     }
+    // `address(this) & constant` in both orders compares nothing, so it is no check.
+    for code in [check, checked_first] {
+        let masked = code.replace("145f52", "165f52");
+        assert_eq!(mutability(&masked), [Mutability::View; 2], "{masked}");
+    }
     for code in [check, checked_first] {
         let found = mutability(code);
         assert_eq!(found, [Mutability::View, Mutability::Pure], "{code}");
