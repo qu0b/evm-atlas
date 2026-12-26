@@ -12,6 +12,8 @@ const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/vyper/0.3.1.json"),
     include_str!("../../tests/fixtures/vyper/0.3.7.json"),
     include_str!("../../tests/fixtures/vyper/0.3.10.json"),
+    // A beta with the settings and the code generator that are new in 0.5.
+    include_str!("../../tests/fixtures/vyper/0.5.0b3.json"),
     include_str!("../../tests/fixtures/vyper/0.4.3.json"),
 ];
 const FILE: &str = "src/Vault.vy";
@@ -373,6 +375,41 @@ fn the_size_of_the_immutables_is_read_from_the_deploy_node_only() {
         json!({"deploy": [0, {}, 1.5]}),
     ] {
         assert_eq!(len(other.clone()), None, "{other}");
+    }
+}
+
+#[test]
+fn the_size_of_the_immutables_is_the_end_of_the_code_layout() {
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.5.0b3");
+    let fixture = fixture.unwrap();
+    let len = |layout: Value| {
+        let mut output = fixture["output"].clone();
+        let code = compiled(&fixture).runtime.len() - IMMUTABLES_LEN;
+        output["contracts"][FILE]["Vault"]["layout"] = layout;
+        read(&bundle(&fixture), &output).map(|c| c.runtime.len() - code)
+    };
+    let at = |offset: u64, length: u64| json!({"offset": offset, "length": length, "type": "x"});
+    for (layout, expected) in [
+        // Modules are nested, and any of them can have the last one. Names do not matter.
+        (json!({"a": at(32, 96), "b": at(0, 32)}), 128),
+        (json!({"a": at(0, 32), "m": {"n": {"b": at(32, 64)}}}), 96),
+        (json!({"offset": at(0, 32), "length": at(32, 32)}), 64),
+        (json!({"m": {}}), 0),
+        (json!({}), 0),
+    ] {
+        let layout = json!({"code_layout": layout, "storage_layout": {"a": {"slot": 1u64 << 40}}});
+        assert_eq!(len(layout.clone()).unwrap(), expected, "{layout}");
+    }
+    // Without immutables there is no such key.
+    assert_eq!(len(json!({"storage_layout": {}})).unwrap(), 0);
+
+    for layout in [
+        json!({"a": at(0, MAX_IMMUTABLES_LEN + 1)}),
+        json!({"a": at(u64::MAX, 32)}),
+        json!({"a": {"offset": 0, "length": -1}}),
+        json!([]),
+    ] {
+        assert!(len(json!({"code_layout": layout})).is_err(), "{layout}");
     }
 }
 
