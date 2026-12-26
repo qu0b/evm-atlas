@@ -131,6 +131,24 @@ fn expected(contract: &str) -> &'static [&'static str] {
     }
 }
 
+/// Contracts with random variables and random uses of them. These are the ones that notice broken rules
+/// which the contracts written by hand do not.
+#[test]
+fn random_contracts_are_declared_as_solc_lays_them_out() {
+    let rows = include_str!("fixtures/storage_types/generated.txt").lines();
+    let mut count = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let fields: Vec<&str> = row.split('|').collect();
+        let [compiler, source, expected, runtime] = fields[..] else {
+            panic!("malformed row: {row:.80}");
+        };
+        let code = hex::decode(runtime).expect("hex runtime");
+        assert_eq!(declared(&code).join(" "), expected, "{compiler}: {source}");
+        count += 1;
+    }
+    assert!(count > 0);
+}
+
 /// The declarations if the analysis finds exactly the slots in `expected`, whose names tell them. How
 /// many it finds in fact is not the subject here.
 fn declared_for(code: &[u8], expected: &[&str]) -> Vec<String> {
