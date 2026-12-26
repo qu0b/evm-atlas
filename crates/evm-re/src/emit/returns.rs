@@ -16,6 +16,7 @@
 //! for enums. Where the code does not show the type at all, for example because the optimizer
 //! folded the cleanup of a constant, nothing is claimed.
 
+use super::solar;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -605,6 +606,9 @@ struct Machine {
     /// A length was rounded to whole words since the last offset of a dynamic result was stored.
     /// Only `bytes` and `string` need that.
     rounded: bool,
+    /// Solar rounds the length of a text before it stores the offset, and none of an array. So a
+    /// rounding from before may belong to the result, or to something else.
+    may_be_rounded: bool,
     /// The selector was read, so all branches that depend on it are decided. Without that, a path may
     /// belong to any other function.
     selected: bool,
@@ -684,6 +688,7 @@ impl Machine {
         }
         self.memory.join(&other.memory);
         self.rounded |= other.rounded;
+        self.may_be_rounded |= other.may_be_rounded;
         self.selected &= other.selected;
         self.called |= other.called;
     }
@@ -766,7 +771,7 @@ impl Machine {
             return Returned::Text;
         }
         // Elements of several words are stored at several distances from the loop's pointer.
-        if self.rounded || is_empty || beyond.len() > 1 {
+        if self.rounded || self.may_be_rounded || is_empty || beyond.len() > 1 {
             return Returned::Unclear;
         }
         Returned::Array { element, words }
@@ -823,6 +828,7 @@ struct Compiler {
     /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
     /// v1 copies them as they are.
     cleans_elements: bool,
+    is_solar: bool,
 }
 
 impl Compiler {
@@ -831,17 +837,24 @@ impl Compiler {
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
-        match name {
-            // It cleans a value where it is loaded, elements too, and its encoder relies on that.
-            Some("solar") => {
-                return Some(Self {
-                    encoder_cleans: false,
-                    cleans_elements: true,
-                });
+        let sets_free_pointer = program.sets_free_pointer();
+        let is_solar = match name {
+            Some(name) => name == "solar",
+            // Most contracts of Solar on mainnet have no metadata.
+            None => {
+                metadata.is_none() && !sets_free_pointer && solar::built(program.insns, program.cfg)
             }
-            Some("solc") => {}
-            None if program.sets_free_pointer() => {}
-            _ => return None,
+        };
+        if is_solar {
+            // It cleans a value where it is loaded, elements too, and its encoder relies on that.
+            return Some(Self {
+                encoder_cleans: false,
+                cleans_elements: true,
+                is_solar,
+            });
+        }
+        if name != Some("solc") && !(name.is_none() && sets_free_pointer) {
+            return None;
         }
         let version = metadata.and_then(|m| {
             if m.keys.iter().any(|key| key == "solc") {
@@ -854,6 +867,7 @@ impl Compiler {
         Some(Self {
             encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
             cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
+            is_solar,
         })
     }
 }
@@ -922,6 +936,7 @@ struct Program<'a> {
     code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
+    is_solar: bool,
 }
 
 /// States seen at one block and set of return addresses.
@@ -1114,7 +1129,7 @@ impl Program<'_> {
                 None => Value::FULL,
             },
             // Addresses need no cleanup, and the optimizer knows.
-            (0x30 | 0x32 | 0x33 | 0x41, _) => Value::cleaned(Cleanup::Uint(160)),
+            (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => Value::cleaned(Cleanup::Uint(160)),
             (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
             (0x36, _) => Value::CalldataSize,
             // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
@@ -1128,6 +1143,7 @@ impl Program<'_> {
             }
             (0x52, &[to, value]) => {
                 if value == Value::number(32) {
+                    machine.may_be_rounded |= self.is_solar && machine.rounded;
                     machine.rounded = false;
                 }
                 machine.memory.store(to, value);
@@ -1250,14 +1266,16 @@ fn return_types_within(
     let mut types = BTreeMap::new();
     let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
     let cfg = ControlFlowGraph::build(&insns);
-    let program = Program {
+    let mut program = Program {
         code,
         insns: &insns,
         cfg: &cfg,
+        is_solar: false,
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return types;
     };
+    program.is_solar = compiler.is_solar;
     for function in &analysis.dispatch.functions {
         let digits = function.selector.trim_start_matches("0x");
         let Ok(selector) = u32::from_str_radix(digits, 16) else {
@@ -1282,6 +1300,7 @@ mod tests {
     const NOTHING_KNOWN: Compiler = Compiler {
         encoder_cleans: false,
         cleans_elements: false,
+        is_solar: false,
     };
     const OLD: Compiler = Compiler {
         encoder_cleans: true,
@@ -1326,12 +1345,14 @@ mod tests {
     fn merged_paths_keep_what_makes_them_uncertain() {
         for (one, other) in [(false, true), (true, false), (true, true), (false, false)] {
             let path = |fact| Machine {
+                may_be_rounded: fact,
                 selected: fact,
                 called: fact,
                 ..Machine::default()
             };
             let mut merged = path(one);
             merged.join(&path(other));
+            assert_eq!(merged.may_be_rounded, one || other);
             assert_eq!(merged.selected, one && other);
             assert_eq!(merged.called, one || other);
         }

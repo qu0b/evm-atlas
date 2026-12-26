@@ -414,15 +414,104 @@ fn nothing_is_claimed_for_other_compilers() {
     }
 }
 
-/// Assemble hex, `@name` (pushes the address of a label), and `name:` (a `JUMPDEST`).
+/// Most contracts of Solar on mainnet have no metadata. Its code shows the compiler too.
+#[test]
+fn solar_is_recognized_without_metadata() {
+    let mut functions = 0;
+    for row in parse(include_str!("fixtures/return_types/solar.txt")) {
+        let (report, ..) = analyze_bytecode(&row.runtime);
+        assert_eq!(report.metadata.unwrap().compiler.as_deref(), Some("solar"));
+        let types = found(&row.runtime);
+        functions += types.len();
+        let without = found(&row.runtime[..report.exec_len]);
+        assert_eq!(without, types, "{} {}", row.contract, row.compiler);
+    }
+    assert!(functions >= 100, "{functions}");
+}
+
+/// One habit of Solar proves nothing, others have it too: Fe shortens labels, Vyper stores numbers at the
+/// address of solc's free memory pointer, and code written by hand reverts from scratch memory.
+#[test]
+fn it_takes_two_habits_to_recognize_solar() {
+    let address = "5f54 6001 60a0 1b 6001 90 03 16";
+    // Whether the first jump has a short label, a panic, and a free pointer that is set in the function.
+    let program = |start: &str, short: bool, panic: &str, pointer: &str| {
+        let label = if short { "%" } else { "@" };
+        asm(&format!(
+            "{start} 34 {label}bad 57 5f35 60e0 1c 80 63aabbccdd 14 @f 57 5f5ffd \
+             bad: {panic} f: {pointer} {address} 5f 52 6020 5f f3"
+        ))
+    };
+    let types = |code: &[u8]| found(code).remove(SELECTOR);
+    const PANIC: &str = "634e487b71 5f 52 6011 6020 52 6024 601c fd";
+    const POINTER: &str = "6080 6040 52";
+    for (short, panic, pointer) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+        let code = program(
+            "",
+            short,
+            if panic { PANIC } else { "5f5ffd" },
+            if pointer { POINTER } else { "" },
+        );
+        let is_solar = [short, panic, pointer].iter().filter(|&&b| b).count() >= 2;
+        let expected = is_solar.then_some("address");
+        assert_eq!(
+            types(&code).as_deref(),
+            expected,
+            "{short} {panic} {pointer}"
+        );
+        // Metadata without the name of a compiler was written by an old solc, or by something else.
+        let unnamed = hex::decode("a16c6578706572696d656e74616cf5000f").unwrap();
+        assert_eq!(types(&[code, unnamed].concat()), None);
+    }
+    for (panic, pointer) in [
+        // Shifted to the front of the word, as solc does, or another error.
+        ("634e487b71 60e0 1b 5f 52 6011 6004 52 6024 5f fd", ""),
+        ("6308c379a0 5f 52 6011 6020 52 6024 601c fd", ""),
+        ("634e487b71 5f 52 6004 601c fd", ""),
+        // Below the memory that Solidity reserves, another address, and a number that was computed.
+        ("5f5ffd", "6020 6040 52"),
+        ("5f5ffd", "6080 6060 52"),
+        ("5f5ffd", "6080 30 6040 52 50"),
+    ] {
+        let code = program("", true, panic, pointer);
+        assert_eq!(types(&code), None, "{panic} | {pointer}");
+    }
+    // Numbers that look like labels, but nothing is there to jump to.
+    let code = program("", false, PANIC, "6001 5f 57");
+    assert_eq!(types(&code), None);
+}
+
+/// solc sets the free memory pointer first, whatever else the code looks like. What Solar does to the
+/// elements of an array counts for Solar only.
+#[test]
+fn code_that_sets_the_free_pointer_first_is_not_of_solar() {
+    let body = |start: &str, pointer: &str| {
+        asm(&format!(
+            "{start} 34 %bad 57 5f35 60e0 1c 80 63aabbccdd 14 @f 57 5f5ffd \
+             bad: 634e487b71 5f 52 6011 6020 52 6024 601c fd f: {pointer} {}",
+            dynamic("", "")
+        ))
+    };
+    let types = |code: &[u8]| found(code).remove(SELECTOR);
+    let pointer = "6080 6040 52";
+    assert_eq!(types(&body("", pointer)).as_deref(), Some("uint256[]"));
+    assert_eq!(types(&body(pointer, "")).as_deref(), Some("?[]"));
+    assert_eq!(types(&body(pointer, pointer)).as_deref(), Some("?[]"));
+}
+
+/// Assemble hex, `@name` (pushes the address of a label), `%name` (with one byte), and `name:` (a
+/// `JUMPDEST`).
 fn asm(source: &str) -> Vec<u8> {
     let mut code = Vec::new();
     let mut labels = BTreeMap::new();
     let mut uses = Vec::new();
     for token in source.split_whitespace() {
         if let Some(name) = token.strip_prefix('@') {
-            uses.push((code.len() + 1, name));
+            uses.push((code.len() + 1, 2, name));
             code.extend([0x61, 0, 0]);
+        } else if let Some(name) = token.strip_prefix('%') {
+            uses.push((code.len() + 1, 1, name));
+            code.extend([0x60, 0]);
         } else if let Some(name) = token.strip_suffix(':') {
             labels.insert(name, code.len() as u16);
             code.push(0x5b);
@@ -430,8 +519,10 @@ fn asm(source: &str) -> Vec<u8> {
             code.extend(hex::decode(token).expect("hex token"));
         }
     }
-    for (at, name) in uses {
-        code[at..at + 2].copy_from_slice(&labels[name].to_be_bytes());
+    for (at, len, name) in uses {
+        let address = labels[name].to_be_bytes();
+        assert!(address[..2 - len].iter().all(|&b| b == 0), "{name}");
+        code[at..at + len].copy_from_slice(&address[2 - len..]);
     }
     code
 }
@@ -463,6 +554,11 @@ fn the_cleanup_is_the_type() {
         ("5f54 6002 0b", "int24"),
         ("5f54 6001 6001 60e0 1b 03 19 16", "bytes4"),
         ("5f54", "uint256"),
+        // What the EVM gives as an address: the caller, and a new contract. A balance is none.
+        ("33", "address"),
+        ("5f 5f 5f f0", "address"),
+        ("5f 5f 5f 5f f5", "address"),
+        ("33 31", "uint256"),
         // Not masks of a type.
         ("5f54 600f 16", "?"),
         ("5f54 61ff00 16", "?"),
@@ -630,6 +726,38 @@ fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
         format!("a2{ipfs}64736f6c634300081c"),
     ] {
         assert_eq!(types(&other).as_deref(), Some("?"), "{other}");
+    }
+}
+
+/// Returns an array or a text of unknown length from storage. `ROUND` is where solc rounds the length of a
+/// text, and `before` runs ahead of the offset.
+fn dynamic(before: &str, after: &str) -> String {
+    format!(
+        "5f54 {before} 6040 51 6020 81 52 81 6020 82 01 52 {after} \
+         6001 54 6040 82 01 83 01 52 81 6040 01 90 f3"
+    )
+}
+
+/// solc rounds the length of a text behind the offset, Solar in front of it. In front of an array, solc
+/// rounds what it allocates, and Solar nothing.
+#[test]
+fn where_the_length_is_rounded_depends_on_the_compiler() {
+    let round = "80 601f 01 601f 19 16 50";
+    let hash = "11".repeat(32);
+    let solc = format!("fea2646970667358221220{hash}64736f6c634300081c0033");
+    let solar = format!("fea2646970667358221220{hash}65736f6c6172430003010034");
+    for (metadata, before, after, expected) in [
+        (&solc, "", "", Some("uint256[]")),
+        (&solc, round, "", Some("uint256[]")),
+        (&solc, "", round, Some("string")),
+        (&solar, "", "", Some("uint256[]")),
+        (&solar, round, "", None),
+        (&solar, "", round, Some("string")),
+    ] {
+        let code = contract(&dynamic(before, after));
+        let code = [code, hex::decode(metadata).unwrap()].concat();
+        let actual = found(&code).remove(SELECTOR);
+        assert_eq!(actual.as_deref(), expected, "{metadata} {before}|{after}");
     }
 }
 

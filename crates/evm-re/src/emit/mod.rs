@@ -20,6 +20,7 @@ mod events;
 mod functions;
 mod header;
 mod returns;
+mod solar;
 mod storage;
 mod structs;
 mod types;
