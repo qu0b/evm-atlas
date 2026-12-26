@@ -26,6 +26,7 @@
 //!
 //! Compilers that do not compare the size of the calldata, such as Vyper before 0.3.4, leave no trace of
 //! parameters at the end that the function never reads. They are missing from the list.
+//! Before 0.3.0 it checks neither the members of a struct nor a `decimal`, which look like a `uint256` then.
 
 use crate::ContractAnalysis;
 use crate::cfa::word::{Word, fold_binary, fold_unary, keccak};
