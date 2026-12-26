@@ -25,7 +25,11 @@ struct Row {
 }
 
 fn rows() -> Vec<Row> {
-    (MATRIX.lines().filter(|line| !line.starts_with('#')))
+    parse(MATRIX)
+}
+
+fn parse(matrix: &str) -> Vec<Row> {
+    (matrix.lines().filter(|line| !line.starts_with('#')))
         .map(|line| {
             let fields: Vec<&str> = line.split('|').collect();
             let [contract, compiler, functions, runtime] = fields[..] else {
@@ -245,6 +249,153 @@ fn a_build_before_the_new_coder_proves_no_element_types() {
     }
 }
 
+/// The sources of the matrix, compiled by Solar. Like old versions of solc it writes no version of solc into
+/// the metadata, but its encoder does not clean the words that it gets. Before Shanghai it pushes a zero with
+/// `RETURNDATASIZE`, also to read the selector.
+#[test]
+fn solar_cleans_where_it_loads() {
+    let (mut right, mut wrong) = (0, Vec::new());
+    for row in parse(include_str!("fixtures/return_types/solar.txt")) {
+        let found = found(&row.runtime);
+        for function in &row.functions {
+            let Some(types) = found.get(&function.selector) else {
+                continue;
+            };
+            let (types, returns) = (types.split(','), function.returns.split(','));
+            // The source has an array of structs here, and the code shows only that it is an array.
+            if function.name == "allPositions" {
+                assert_eq!(types.collect::<Vec<_>>(), ["?[]"]);
+                continue;
+            }
+            assert_eq!(types.clone().count(), returns.clone().count());
+            for (found, returned) in types.zip(returns) {
+                right += usize::from(found == returned);
+                if found != returned && found != "?" {
+                    wrong.push(function.name.clone());
+                }
+            }
+        }
+    }
+    // The code of a narrow value that is converted to `uint256` is the same as without the conversion.
+    wrong.sort();
+    wrong.dedup();
+    assert_eq!(wrong, ["maskedWord", "widened", "widenedOwner"]);
+    assert!(right >= 114, "{right}");
+}
+
+/// The first function returns an address and the second a flag. If the selector is not recognized, the walk
+/// goes through both, and nothing is known about either.
+#[test]
+fn a_path_that_did_not_read_the_selector_proves_nothing() {
+    let functions = |start: &str, head: &str| {
+        let code = |head: &str| {
+            asm(&format!(
+                "6080 6040 52 {start} {head} 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+                 a: {} b: {}",
+                encode("33"),
+                encode("5f54 15 15"),
+            ))
+        };
+        // The report lists both functions, whether or not the dispatcher is understood.
+        let report = analyze_bytecode(&code("5f 35")).0;
+        assert_eq!(report.dispatch.functions.len(), 2);
+        let types = return_types(&code(head), &report);
+        ["0xaabbccdd", "0xaabbccee"]
+            .map(|selector| types.get(selector).map(|types| types.join(",")))
+    };
+    let both = [Some("address".to_string()), Some("bool".to_string())];
+    // `RETURNDATASIZE` is zero as long as no other contract was called.
+    assert_eq!(functions("", "5f 35"), both);
+    assert_eq!(functions("", "3d 35"), both);
+    for call in ["f0", "f1", "f2", "f4", "f5", "fa"] {
+        let start = format!("5f 5f 5f 5f 5f 33 5a {call} 50");
+        assert_eq!(functions(&start, "5f 35"), both, "{call}");
+        assert_eq!(functions(&start, "3d 35"), [None, None], "{call}");
+    }
+}
+
+/// Which function runs depends on a stored word here, so the selector decides nothing.
+#[test]
+fn a_comparison_with_an_unknown_word_does_not_read_the_selector() {
+    let functions = |word: &str| {
+        let code = asm(&format!(
+            "6080 6040 52 {word} 5f 35 14 @a 57 5f35 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+             a: {} b: {}",
+            encode("33"),
+            encode("5f54 15 15"),
+        ));
+        let found = found(&code);
+        ["0xaabbccdd", "0xaabbccee"].map(|selector| found.get(selector).cloned())
+    };
+    let address = Some("address".to_string());
+    let flag = Some("bool".to_string());
+    assert_eq!(functions("5f54"), [address.clone(), flag.clone()]);
+    let other = format!("7f 11223344 {}", "00".repeat(28));
+    assert_eq!(functions(&other), [address, flag]);
+}
+
+/// The proxy of Safe answers `masterCopy()` if the first word is the selector and nothing else.
+#[test]
+fn the_selector_can_be_compared_as_a_whole_word() {
+    let word = |selector: &str| format!("7f {selector} {} 5f 35 14", "00".repeat(28));
+    let code = asm(&format!(
+        "6080 6040 52 {} @a 57 {} @b 57 5f35 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+         a: {} b: {}",
+        word("aabbccdd"),
+        word("aabbccee"),
+        encode("33"),
+        encode("5f54 15 15"),
+    ));
+    let report = analyze_bytecode(&code).0;
+    let types = |code: &[u8]| {
+        let types = return_types(code, &report);
+        ["0xaabbccdd", "0xaabbccee"]
+            .map(|selector| types.get(selector).map(|types| types.join(",")))
+    };
+    let both = [Some("address".to_string()), Some("bool".to_string())];
+    assert_eq!(types(&code), both);
+    // Nothing else reads the selector here: all other calls end.
+    let only_words = asm(&format!(
+        "6080 6040 52 {} @a 57 {} @b 57 5f5ffd a: {} b: {}",
+        word("aabbccdd"),
+        word("aabbccee"),
+        encode("33"),
+        encode("5f54 15 15"),
+    ));
+    assert_eq!(types(&only_words), both);
+}
+
+/// `x << n >> n` is a mask, and with an arithmetic shift a sign extension.
+#[test]
+fn a_word_that_is_shifted_and_shifted_back_is_cleaned() {
+    for (shifts, expected) in [
+        ("6060 1b 6060 1c", "address"),
+        ("60f8 1b 60f8 1c", "uint8"),
+        ("60e8 1b 60e8 1d", "int24"),
+        // Shifted back by less, or by more.
+        ("6060 1b 6058 1c", "?"),
+        ("6058 1b 6060 1c", "?"),
+        // Not whole bytes, nothing at all, and in the other order.
+        ("605f 1b 605f 1c", "?"),
+        ("5f 1b 5f 1c", "uint256"),
+        ("6060 1c 6060 1b", "?"),
+        // Something else happened in between.
+        ("6060 1b 5f54 01 6060 1c", "?"),
+        ("6060 1b 6001 17 6060 1c", "?"),
+        ("6060 1b 19 6060 1c", "?"),
+        // Another word was shifted left, and this one was not.
+        ("6060 1b 5f54 6060 1c 90 50", "?"),
+        ("6060 1b 5f54 6060 1d 90 50", "uint256"),
+        ("5f54 6060 1b 90 6060 1c 90 50", "?"),
+        ("80 6060 1b 50 6060 1c", "?"),
+        // The word that was shifted left, although another one lies on top of it at first.
+        ("6060 1b 5f54 90 6060 1c 90 50", "address"),
+    ] {
+        let found = returned(&encode(&format!("5f54 {shifts}")));
+        assert_eq!(found.as_deref(), Some(expected), "{shifts}");
+    }
+}
+
 /// Vyper returns words as they are, so an `address` looks like a number.
 #[test]
 fn nothing_is_claimed_for_other_compilers() {
@@ -263,15 +414,105 @@ fn nothing_is_claimed_for_other_compilers() {
     }
 }
 
-/// Assemble hex, `@name` (pushes the address of a label), and `name:` (a `JUMPDEST`).
+/// Most contracts of Solar on mainnet have no metadata. Its code shows the compiler too.
+#[test]
+fn solar_is_recognized_without_metadata() {
+    let mut functions = 0;
+    for row in parse(include_str!("fixtures/return_types/solar.txt")) {
+        let (report, ..) = analyze_bytecode(&row.runtime);
+        assert_eq!(report.metadata.unwrap().compiler.as_deref(), Some("solar"));
+        let types = found(&row.runtime);
+        functions += types.len();
+        let without = found(&row.runtime[..report.exec_len]);
+        assert_eq!(without, types, "{} {}", row.contract, row.compiler);
+    }
+    assert!(functions >= 100, "{functions}");
+}
+
+/// One habit of Solar proves nothing, others have it too: Fe shortens labels, Vyper stores numbers at the
+/// address of solc's free memory pointer, and code written by hand reverts from scratch memory.
+#[test]
+fn it_takes_two_habits_to_recognize_solar() {
+    let address = "5f54 6001 60a0 1b 6001 90 03 16";
+    // Whether the first jump has a short label, a panic, and a free pointer that is set in the function.
+    let program = |start: &str, short: bool, panic: &str, pointer: &str| {
+        let label = if short { "%" } else { "@" };
+        asm(&format!(
+            "{start} 34 {label}bad 57 5f35 60e0 1c 80 63aabbccdd 14 @f 57 5f5ffd \
+             bad: {panic} f: {pointer} {address} 5f 52 6020 5f f3"
+        ))
+    };
+    let types = |code: &[u8]| found(code).remove(SELECTOR);
+    const PANIC: &str = "634e487b71 5f 52 6011 6020 52 6024 601c fd";
+    const POINTER: &str = "6080 6040 52";
+    for (short, panic, pointer) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+        let code = program(
+            "",
+            short,
+            if panic { PANIC } else { "5f5ffd" },
+            if pointer { POINTER } else { "" },
+        );
+        let is_solar = [short, panic, pointer].iter().filter(|&&b| b).count() >= 2;
+        let expected = is_solar.then_some("address");
+        assert_eq!(
+            types(&code).as_deref(),
+            expected,
+            "{short} {panic} {pointer}"
+        );
+        // Metadata without the name of a compiler was written by an old solc, or by something else.
+        let unnamed = hex::decode("a16c6578706572696d656e74616cf5000f").unwrap();
+        assert_eq!(types(&[code, unnamed].concat()), None);
+    }
+    for (panic, pointer) in [
+        // Shifted to the front of the word, as solc does, or another error.
+        ("634e487b71 60e0 1b 5f 52 6011 6004 52 6024 5f fd", ""),
+        ("6308c379a0 5f 52 6011 6020 52 6024 601c fd", ""),
+        ("634e487b71 5f 52 6004 601c fd", ""),
+        // Below the memory that Solidity reserves, another address, and a number that was computed.
+        ("5f5ffd", "6020 6040 52"),
+        ("5f5ffd", "6080 6060 52"),
+        ("5f5ffd", "6080 30 6040 52 50"),
+        ("5f5ffd", "6080 6040 50 50"),
+    ] {
+        let code = program("", true, panic, pointer);
+        assert_eq!(types(&code), None, "{panic} | {pointer}");
+    }
+    // Numbers that look like labels, but nothing is there to jump to.
+    let code = program("", false, PANIC, "5f 6001 57");
+    assert_eq!(types(&code), None);
+}
+
+/// solc sets the free memory pointer first, whatever else the code looks like. What Solar does to the
+/// elements of an array counts for Solar only.
+#[test]
+fn code_that_sets_the_free_pointer_first_is_not_of_solar() {
+    let body = |start: &str, pointer: &str| {
+        asm(&format!(
+            "{start} 34 %bad 57 5f35 60e0 1c 80 63aabbccdd 14 @f 57 5f5ffd \
+             bad: 634e487b71 5f 52 6011 6020 52 6024 601c fd f: {pointer} {}",
+            dynamic("", "", "6005 1b")
+        ))
+    };
+    let types = |code: &[u8]| found(code).remove(SELECTOR);
+    let pointer = "6080 6040 52";
+    assert_eq!(types(&body("", pointer)).as_deref(), Some("uint256[]"));
+    assert_eq!(types(&body(pointer, "")).as_deref(), Some("?[]"));
+    assert_eq!(types(&body(pointer, pointer)).as_deref(), Some("?[]"));
+}
+
+/// Assemble hex, `@name` (pushes the address of a label), `%name` (with one byte), and `name:` (a
+/// `JUMPDEST`).
 fn asm(source: &str) -> Vec<u8> {
     let mut code = Vec::new();
     let mut labels = BTreeMap::new();
     let mut uses = Vec::new();
     for token in source.split_whitespace() {
         if let Some(name) = token.strip_prefix('@') {
-            uses.push((code.len() + 1, name));
+            uses.push((code.len() + 1, 2, name));
             code.extend([0x61, 0, 0]);
+        } else if let Some(name) = token.strip_prefix('%') {
+            uses.push((code.len() + 1, 1, name));
+            code.extend([0x60, 0]);
         } else if let Some(name) = token.strip_suffix(':') {
             labels.insert(name, code.len() as u16);
             code.push(0x5b);
@@ -279,8 +520,10 @@ fn asm(source: &str) -> Vec<u8> {
             code.extend(hex::decode(token).expect("hex token"));
         }
     }
-    for (at, name) in uses {
-        code[at..at + 2].copy_from_slice(&labels[name].to_be_bytes());
+    for (at, len, name) in uses {
+        let address = labels[name].to_be_bytes();
+        assert!(address[..2 - len].iter().all(|&b| b == 0), "{name}");
+        code[at..at + len].copy_from_slice(&address[2 - len..]);
     }
     code
 }
@@ -312,6 +555,11 @@ fn the_cleanup_is_the_type() {
         ("5f54 6002 0b", "int24"),
         ("5f54 6001 6001 60e0 1b 03 19 16", "bytes4"),
         ("5f54", "uint256"),
+        // What the EVM gives as an address: the caller, and a new contract. A balance is none.
+        ("33", "address"),
+        ("5f 5f 5f f0", "address"),
+        ("5f 5f 5f 5f f5", "address"),
+        ("33 31", "uint256"),
         // Not masks of a type.
         ("5f54 600f 16", "?"),
         ("5f54 61ff00 16", "?"),
@@ -406,6 +654,23 @@ fn an_offset_among_the_results_leads_to_a_text() {
         // Two bytes or an array of two words, and one byte or an array of one word.
         (&[flag, "6040", "6002", word, word], None),
         (&[flag, "6040", "6001", word], None),
+        // What lies behind the ten bytes is zero in a text. Nobody knows that of a stored word, but a
+        // cleanup shows it.
+        (&[flag, "6040", "600a", word], None),
+        (
+            &[flag, "6040", "600a", "5f54 6001 6001 60b0 1b 03 19 16"],
+            Some("bool,string"),
+        ),
+        (
+            &[flag, "6040", "600a", "5f54 6001 6001 60a8 1b 03 19 16"],
+            None,
+        ),
+        (&[flag, "6040", "600a", "5f54 60ff 16"], None),
+        (&["6040", word, "600a", word], None),
+        // The last word of a text that is copied.
+        (&[flag, "6040", "600a", "6060 51"], Some("bool,string")),
+        // All 32 bytes are used.
+        (&[flag, "6040", "6020", word], Some("bool,string")),
         // Nothing at the offset: no length, a length that does not fit, or an offset that is none.
         (&["6040", word], Some("?,uint256")),
         (&[flag, "6040", word, word], Some("bool,?,uint256,uint256")),
@@ -436,6 +701,122 @@ fn what_the_encoder_does_to_a_value_counts() {
         ),
     ] {
         assert_eq!(returned(body).as_deref(), Some(expected), "{body}");
+    }
+}
+
+/// The encoder of old versions of solc cleans each result, so that a result without a mask is a whole word.
+/// Those versions wrote no number into the metadata, but Solar or something unknown may be behind it too.
+#[test]
+fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
+    let types = |keys: &str| {
+        let len = keys.len() as u16 / 2;
+        let metadata = format!("fe{keys}{len:04x}");
+        let code = [
+            contract(&encode("6001")),
+            hex::decode(metadata).expect("hex"),
+        ]
+        .concat();
+        assert_eq!(
+            analyze_bytecode(&code).0.metadata.map(|m| m.tail_len),
+            Some(keys.len() / 2 + 2),
+            "{keys}"
+        );
+        found(&code).remove(SELECTOR)
+    };
+    let digest = "11".repeat(32);
+    let bzzr0 = format!("65627a7a72305820{digest}");
+    let bzzr1 = format!("65627a7a72315820{digest}");
+    let ipfs = format!("646970667358221220{digest}");
+    let experimental = "6c6578706572696d656e74616cf5";
+    for old in [
+        format!("a1{bzzr0}"),
+        format!("a2{bzzr0}{experimental}"),
+        format!("a2{bzzr1}64736f6c6343000511"),
+    ] {
+        assert_eq!(types(&old).as_deref(), Some("uint256"), "{old}");
+    }
+    for other in [
+        format!("a2{ipfs}65736f6c617243000301"),
+        format!("a2{ipfs}65736f6c617269302e332e302d646576"),
+        format!("a2{ipfs}647a6b736343010500"),
+        format!("a1{ipfs}"),
+        format!("a2{bzzr0}647a6b736301"),
+        format!("a2{ipfs}64736f6c634300081c"),
+    ] {
+        assert_eq!(types(&other).as_deref(), Some("?"), "{other}");
+    }
+}
+
+/// Returns an array or a text of unknown length from storage. `before` and `after` run ahead of the offset and
+/// behind it, and `size` makes the size of the data from the length.
+fn dynamic(before: &str, after: &str, size: &str) -> String {
+    format!(
+        "5f54 {before} 6040 51 6020 81 52 81 6020 82 01 52 {after} \
+         6001 54 6040 82 01 83 01 52 81 {size} 6040 01 90 f3"
+    )
+}
+
+/// The size of a text has its rounded length in it, that of an array has not. Whatever else was rounded, such as an
+/// allocation, says nothing. Solar may round a length early, so an array is not certain there.
+#[test]
+fn a_text_has_its_rounded_length_in_the_size_of_the_result() {
+    let round = "601f 01 601f 19 16";
+    let unused = format!("80 {round} 50");
+    let words = "6005 1b";
+    let rounded_words = format!("{round} {words}");
+    let hash = "11".repeat(32);
+    let solc = format!("fea2646970667358221220{hash}64736f6c634300081c0033");
+    let solar = format!("fea2646970667358221220{hash}65736f6c6172430003010034");
+    let array = Some("uint256[]");
+    let text = Some("string");
+    for (before, after, size, for_solc, for_solar) in [
+        ("", "", words, array, array),
+        ("", "", round, text, text),
+        (&unused, "", words, array, None),
+        (&unused, "", round, text, text),
+        ("", &unused, words, None, None),
+        ("", &unused, round, text, text),
+        // `new uint256[](n & ~31)`
+        ("", "", &rounded_words, None, None),
+        (round, "", words, array, None),
+        // Solar: the rounded length waits on the stack.
+        (round, "", "", text, text),
+    ] {
+        for (metadata, expected) in [(&solc, for_solc), (&solar, for_solar)] {
+            let code = contract(&dynamic(before, after, size));
+            let code = [code, hex::decode(metadata).unwrap()].concat();
+            let actual = found(&code).remove(SELECTOR);
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "{metadata} {before}|{after}|{size}"
+            );
+        }
+    }
+}
+
+/// `uint48(x)` after `require(x <= type(uint48).max)` changes nothing, so Solar leaves it out. The encoder of
+/// solc cleans the value in any case.
+#[test]
+fn a_value_below_the_limit_of_a_type_may_have_that_type_for_solar() {
+    let hash = "11".repeat(32);
+    let solc = format!("fea2646970667358221220{hash}64736f6c634300081c0033");
+    let solar = format!("fea2646970667358221220{hash}65736f6c6172430003010034");
+    for (check, for_solar) in [
+        // The limit is less than the value, or the value is greater.
+        ("80 65ffffffffffff 10 @bad 57", "?"),
+        ("65ffffffffffff 81 11 @bad 57", "?"),
+        // Not the largest number of a type, or a value that is known to be another one.
+        ("80 6503e8ffffffff 10 @bad 57", "uint256"),
+        ("6001 54 60ff 16 65ffffffffffff 10 @bad 57", "uint256"),
+        ("", "uint256"),
+    ] {
+        for (metadata, expected) in [(&solar, for_solar), (&solc, "uint256")] {
+            let code = contract(&format!("{} bad: 5f5ffd", encode(&format!("5f54 {check}"))));
+            let code = [code, hex::decode(metadata).unwrap()].concat();
+            let actual = found(&code).remove(SELECTOR);
+            assert_eq!(actual.as_deref(), Some(expected), "{metadata} {check}");
+        }
     }
 }
 
@@ -523,5 +904,85 @@ fn extreme_operands_never_panic() {
         "l: 80 @l 56".to_string(),
     ] {
         returned(&body);
+    }
+}
+
+/// A path without a cleanup only confirms the type of the other one if its value cannot have more bits.
+#[test]
+fn a_narrow_value_of_another_width_has_another_type() {
+    let results = |cleanup: &str, other: &str| {
+        let code = contract(&format!(
+            "6040 51 5f54 42 @other 57 {cleanup} @end 56 other: {other} end: 81 52 6020 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let not_known = Some("?");
+    for (cleanup, other, expected) in [
+        // The first byte, or a part of the word at either end.
+        ("60ff 16", "5f 1a", Some("uint8")),
+        ("60ff 16", "60f8 1c", Some("uint8")),
+        ("60ff 16", "60f0 1c", not_known),
+        ("60ff 16", "6008 1b", not_known),
+        ("15 15", "5f 1a", not_known),
+        ("61ffff 16", "5f 1a", Some("uint16")),
+        // The same before Constantinople: `x / 2**248`, `x / 2**240`, `x * 2**240`.
+        ("60ff 16", "6001 60f8 1b 90 04", Some("uint8")),
+        ("60ff 16", "6001 60f0 1b 90 04", not_known),
+        ("60ff 16", "6001 60f0 1b 02", not_known),
+        // `bytes2`
+        ("61ffff 60f0 1b 16", "60f0 1b", Some("bytes2")),
+        ("61ffff 60f0 1b 16", "60e8 1b", not_known),
+        ("61ffff 60f0 1b 16", "6001 60f0 1b 02", Some("bytes2")),
+    ] {
+        assert_eq!(
+            results(cleanup, other).as_deref(),
+            expected,
+            "{cleanup} | {other}"
+        );
+    }
+}
+
+/// `return (32, x, y)` begins like an array, but an array of unknown length has no fixed size.
+#[test]
+fn a_first_result_of_32_does_not_make_an_array() {
+    let words = "6040 51 6020 81 52 5f54 81 6020 01 52 6001 54 81 6040 01 52 6060 90 f3";
+    assert_eq!(found(&contract(words)).remove(SELECTOR), None);
+    let array = found(&contract(&dynamic("", "", "6005 1b"))).remove(SELECTOR);
+    assert_eq!(array.as_deref(), Some("?[]"));
+}
+
+/// A path whose words look like an offset and something that does not fit it returns values like any other path.
+#[test]
+fn a_result_that_looks_like_an_offset_is_still_a_result() {
+    // Two paths that store some of the results, and one end.
+    let results = |one: &str, other: &str, end: &str| {
+        let code = contract(&format!(
+            "6040 51 42 @other 57 {one} @end 56 other: {other} end: {end} 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let flag = "5f54 15 15 81 6020 01 52";
+    let zeros = "6001 54 81 52 5f 81 6040 01 52 5f 81 6060 01 52 6080";
+    for (second, expected) in [
+        // 64 and then 0: the offset and the length of an empty text.
+        ("6040", "uint256,?,?,?"),
+        ("5f", "uint256,bool,?,?"),
+        ("6001", "uint256,bool,?,?"),
+        ("6002 54 15", "uint256,bool,?,?"),
+    ] {
+        let other = format!("{second} 81 6020 01 52");
+        let types = results(flag, &other, zeros);
+        assert_eq!(types.as_deref(), Some(expected), "{second}");
+    }
+    let flag = "5f54 15 15 81 52 6001 54 81 6020 01 52";
+    let word = "6002 54 81 6040 01 52 6060";
+    for (first, expected) in [
+        // 32 and then 35: a text of 35 bytes, which needs more space.
+        ("6020", "?,uint256,uint256"),
+        ("6001", "bool,uint256,uint256"),
+    ] {
+        let other = format!("{first} 81 52 6023 81 6020 01 52");
+        let types = results(flag, &other, word);
+        assert_eq!(types.as_deref(), Some(expected), "{first}");
     }
 }
