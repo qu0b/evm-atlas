@@ -337,19 +337,13 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
 }
 
 impl ContractFacts {
-    /// Add findings that rest on an assumption. Where jumps lead does not.
+    /// Add findings that rest on an assumption. Where jumps lead does not, and data is copied from literal
+    /// addresses, which both explorations know.
     fn extend(&mut self, assumed: Self) {
         self.constants.extend(assumed.constants);
         self.storage.extend(assumed.storage);
-        self.data_words.extend(assumed.data_words);
         self.calldata_offsets.extend(assumed.calldata_offsets);
-        for log in assumed.log_topics {
-            let is_same =
-                |l: &ResolvedLogTopic| (&l.topic0, l.log_arity) == (&log.topic0, log.log_arity);
-            if !self.log_topics.iter().any(is_same) {
-                self.log_topics.push(log);
-            }
-        }
+        self.log_topics.extend(assumed.log_topics);
     }
 }
 
