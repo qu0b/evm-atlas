@@ -291,11 +291,7 @@ impl Evidence {
     }
 
     fn unit(&self) -> Option<u32> {
-        // solc asks for the room that a struct takes. A limit is then one that the source sets for a member.
-        let by_limit = || match (
-            self.capacity?,
-            self.max_length.filter(|_| self.room.is_none())?,
-        ) {
+        let by_limit = || match (self.capacity?, self.max_length?) {
             // One byte, or one word.
             (_, 1) => None,
             (capacity, limit) if capacity.div_ceil(32) == limit.div_ceil(32) => Some(1),
@@ -1707,7 +1703,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     let is_solc = compiler.map_or(runner.sets_free_pointer, |name| name == "solc");
     // The source can check a value as well, and convert one that the decoder has checked.
     let checked = if is_solc {
-        count(|e| e.checked.is_some() && !e.is_shift_check)
+        count(|e| e.checked.is_some() && !e.is_shift_check && !e.is_late_check)
     } else {
         count(|e| e.checked.is_some())
     };

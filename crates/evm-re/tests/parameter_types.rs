@@ -82,6 +82,19 @@ const SOLC_ARRAYS: &[(&str, &str)] = &[
     ("passedOn(address[])", "address[]"),
     ("counted(address[])", "address[]"),
 ];
+const SOLC_MEMBERS: &[(&str, &str)] = &[
+    ("choose(uint8,address)", "uint8 address"),
+    ("chooseAll(uint8[])", "uint8[]"),
+    ("convert(uint256,address)", "uint256 address"),
+    ("below(uint256,address)", "uint256 address"),
+    ("order((uint8,bytes))", "(uint8,bytes)"),
+    ("limit((uint256,address[]))", "(uint256,address[])"),
+    (
+        "loops(uint256[],bytes16[2],bytes)",
+        "uint256[] bytes16 bytes16 bytes",
+    ),
+    ("narrow(uint256,address)", "uint256 address"),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -113,13 +126,15 @@ fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String])
 }
 
 /// What the code does not show in some builds, where the test expects `?` and not another type.
-fn known_gap(signature: &str, contract: &str, compiler: &str) -> Option<&'static str> {
+fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Option<&'static str> {
     let minor: u32 = compiler.split('.').nth(1)?.parse().ok()?;
     match (signature, contract) {
         // ABI coder v1 copies the elements to memory without a look at them, and so does the function.
         ("passedOn(address[])" | "counted(address[])", _) if minor < 8 => Some("?[]"),
         // Only the difference is cleaned, which can also be a conversion.
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
+        // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
+        ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
         // An index into two elements, checked like an enum with two members.
         ("index(uint256)", "VyperProbe") if minor >= 3 && compiler != "0.3.1" => Some("?"),
         _ => None,
@@ -139,6 +154,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "ValueProbe" => SOLC_VALUES,
             "StructProbe" => SOLC_STRUCTS,
             "ArrayProbe" => SOLC_ARRAYS,
+            "MemberProbe" => SOLC_MEMBERS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -146,7 +162,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             .collect();
         let found = types_of(&hex::decode(runtime).expect("hex"), &selectors);
         for ((signature, expected), found) in functions.iter().zip(found) {
-            let expected = known_gap(signature, contract, compiler).unwrap_or(expected);
+            let expected = known_gap(signature, contract, compiler, mode).unwrap_or(expected);
             if found != expected {
                 wrong.push(format!(
                     "{contract} {compiler} {mode} {signature}: {found}, not {expected}"
@@ -154,7 +170,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 58);
+    assert_eq!(rows, 70);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -569,6 +585,61 @@ fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
 }
 
 #[test]
+fn a_number_that_is_checked_like_an_enum_and_calculated_with_can_be_either() {
+    let mut body = member_check(5, 2, true, &[INVALID]);
+    body.extend([&first_parameter()[..], &[PUSH1, 1, ADD], &KEEP].concat());
+    assert_eq!(types(&solc(&body)), "?");
+}
+
+#[test]
+fn what_a_run_did_not_reach_is_not_known() {
+    // if (calldatasize < 100) revert; if (x > 2) jump to an error of the source at the end; storage[0] = x
+    let program = |filler: usize| {
+        let size = [PUSH1, 100, CALLDATASIZE, LT, ISZERO, PUSH1, 30, JUMPI];
+        let mut body = [&size[..], &[STOP, JUMPDEST]].concat();
+        body.extend(checked_address(5 + body.len() as u8));
+        let end = 5 + 15 + 1 + body.len() + 12 + filler;
+        body.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 2, DUP1 + 1, GT]);
+        body.extend([PUSH2, (end >> 8) as u8, end as u8, JUMPI]);
+        body.extend(vec![JUMPDEST; filler]);
+        body.extend([STOP, JUMPDEST]);
+        body.extend(panic_with([0xaa; 4], 1));
+        types(&solc(&body))
+    };
+    // No decoder rejects the first value, and the last one is not read.
+    assert_eq!(program(10), "uint256 address uint256");
+    // The steps end before either is known.
+    assert_eq!(program(21_000), "? address ?");
+}
+
+#[test]
+fn a_block_that_ran_too_often_shows_nothing_new() {
+    // Each parameter is compared, and all of them share one place that reverts, as a decoder can.
+    const COUNT: u8 = 14;
+    let mut body = Vec::new();
+    let len = COUNT * 12 + 32;
+    let reject = 5 + 16 + len;
+    for i in 0..COUNT {
+        let [high, low] = (4 + 32 * u16::from(i)).to_be_bytes();
+        body.extend([PUSH2, high, low, CALLDATALOAD, PUSH1, 2, DUP1 + 1, GT]);
+        body.extend([PUSH1, reject, JUMPI, POP]);
+    }
+    let [push, mask @ ..] = &address_mask()[..] else {
+        panic!("a push");
+    };
+    // The parameter behind them is an address.
+    let [high, low] = (4 + 32 * u16::from(COUNT)).to_be_bytes();
+    body.extend([PUSH2, high, low, CALLDATALOAD, DUP1]);
+    body.push(*push);
+    body.extend(mask);
+    body.extend([AND, SUB, PUSH1, reject, JUMPI, STOP]);
+    assert_eq!(body.len(), usize::from(len));
+    body.extend([JUMPDEST, PUSH0, DUP1, REVERT]);
+    let expected = ["?"; COUNT as usize].join(" ") + " address";
+    assert_eq!(types(&solc(&body)), expected);
+}
+
+#[test]
 fn a_check_after_the_value_was_used_is_not_the_decoders() {
     // storage[0] = x and `if (x != address(x)) revert`, in both orders.
     let check = |start: u8| {
@@ -585,6 +656,37 @@ fn a_check_after_the_value_was_used_is_not_the_decoders() {
     assert_eq!(types(&solc(&first)), "address address");
     let late = [&second[..], &store, &check(at + store.len() as u8)].concat();
     assert_eq!(types(&solc(&late)), "uint256 address");
+    // One such check does not show that the decoder checks parameters. Else, the second one, which is not read,
+    // would use all bits. if (calldatasize < 68) revert
+    let size = [
+        PUSH1,
+        68,
+        CALLDATASIZE,
+        LT,
+        ISZERO,
+        PUSH1,
+        30,
+        JUMPI,
+        STOP,
+        JUMPDEST,
+    ];
+    let head = [&size[..], &store].concat();
+    let source = [&head[..], &check(5 + head.len() as u8)].concat();
+    assert_eq!(types(&solc(&source)), "uint256 ?");
+    // An element that is used first, next to one that is only used.
+    let element = [PUSH1, 4, CALLDATALOAD, PUSH1, 68, ADD, CALLDATALOAD, DUP1];
+    let mut list = [
+        &second[..],
+        &scaled_length(32, true),
+        &element,
+        &KEEP,
+        &[DUP1],
+    ]
+    .concat();
+    list.extend([&address_mask()[..], &[AND, SUB]].concat());
+    let end = 5 + 16 + list.len() as u8 + 6;
+    list.extend([PUSH1, end, JUMPI, STOP, JUMPDEST, STOP]);
+    assert_eq!(types(&solc(&list)), "uint256[] address");
 }
 
 #[test]
