@@ -927,10 +927,24 @@ impl AbsState {
                     // hashed range, and it is not the end of a text of whole words.
                     let is_text = |w: &AbsVal| {
                         let printable = |b: &u8| matches!(b, 0x20..0x7f);
-                        w.as_word32().is_none_or(|w| w.iter().all(printable))
+                        // The last word of a text ends with zeros.
+                        let is_text = |w: Word| {
+                            let end = w.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+                            w[..end].iter().all(printable)
+                        };
+                        w.as_word32().is_none_or(is_text)
                     };
                     let slot = last_store.map(AbsVal::element_base);
-                    let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
+                    // If the end is not certain, a number between those that compilers count and hashes says
+                    // too little. Eight zeros in a row are of a selector, an address, or a short text.
+                    let is_hash = |w: &AbsVal| {
+                        w.as_word32().is_some_and(|w| {
+                            let (parts, _) = w.as_chunks::<8>();
+                            parts.iter().all(|part| ![[0; 8], [0xff; 8]].contains(part))
+                        })
+                    };
+                    let is_placed = |w: &AbsVal| (ends_there || is_hash(w)) && !is_text(w);
+                    let slot = slot.filter(|w| is_slot(w) || is_placed(w));
                     root(slot, Layout::KeyThenSlot, false)
                         .filter(|r| may_be_zero || r.root != [0; 32])
                 })
