@@ -697,11 +697,11 @@ fn only_segment_files_are_collected() {
     let files = collect_segment_files(&[dir.0.clone(), dir.0.join("b.ndjson")]).unwrap();
     let names: Vec<_> = files
         .iter()
-        .map(|f| f.strip_prefix(&dir.0).unwrap().to_str().unwrap())
+        .map(|f| f.strip_prefix(&dir.0).unwrap())
         .collect();
     assert_eq!(
         names,
-        ["a.jsonl.zst", "b.ndjson", "sub/c.ndjson.zst", "sub/d.jsonl"]
+        ["a.jsonl.zst", "b.ndjson", "sub/c.ndjson.zst", "sub/d.jsonl"].map(Path::new)
     );
     assert!(collect_segment_files(&[dir.0.join("missing")]).is_err());
 }

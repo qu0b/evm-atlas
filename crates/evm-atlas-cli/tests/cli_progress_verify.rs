@@ -1,12 +1,10 @@
 use evm_store::AtlasStore;
 use evm_store::dataset::PromotionSummary;
 use evm_store::progress::{
-    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SegmentManifestEntry,
-    SourcifyRef,
+    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SourcifyRef,
 };
 use evm_store::verify::{
     ImmutableRange, SubmissionBundle, VerificationReport, VerificationTier, keccak256_hex,
-    sha256_hex,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -422,6 +420,7 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
 #[cfg(unix)]
 #[test]
 fn verify_submission_with_mock_solc_and_dataset_promote_end_to_end() {
+    use evm_store::progress::SegmentManifestEntry;
     use std::os::unix::fs::PermissionsExt;
 
     let root = temp_dir("mock_solc_promote");
@@ -1043,7 +1042,10 @@ fn a_promoted_bundle_can_be_verified_again_without_staging() {
     let kept_json = fs::read_to_string(&kept[0]).unwrap();
     assert_eq!(read(&kept_json), read(&bundle(source)));
     // The digest is that of the published file, so everybody can check it.
-    let name = format!("{}.json", sha256_hex(kept_json.as_bytes()));
+    let name = format!(
+        "{}.json",
+        evm_store::verify::sha256_hex(kept_json.as_bytes())
+    );
     assert_eq!(kept[0].file_name().unwrap().to_str(), Some(&name[..]));
     let out = Command::new(cli_bin())
         .args(["verify-submission", "--json", "--submission"])

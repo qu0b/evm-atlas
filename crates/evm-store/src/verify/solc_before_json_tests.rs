@@ -4,10 +4,7 @@
 
 use super::*;
 use crate::verify::solc::with_digests;
-use crate::verify::{
-    ImmutableRange, VerificationReport, VerificationTier, compile_submission_with_solc,
-    keccak256_hex, verify_recompiled,
-};
+use crate::verify::{ImmutableRange, VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/combined-0.4.4.json"),
@@ -262,7 +259,9 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_submission_is_compiled_from_stdin() {
-    use crate::verify::{Compilers, verify_submission_with_compiler};
+    use crate::verify::{
+        Compilers, compile_submission_with_solc, keccak256_hex, verify_submission_with_compiler,
+    };
 
     let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
     for fixture in fixtures() {

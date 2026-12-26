@@ -2,10 +2,7 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, HostFault, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
-    verify_submission_with_compiler,
-};
+use crate::verify::{VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/vyper/0.2.16.json"),
@@ -465,6 +462,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use crate::verify::{Compilers, HostFault, keccak256_hex, verify_submission_with_compiler};
     use std::path::PathBuf;
     use std::time::Duration;
 

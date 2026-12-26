@@ -2,13 +2,9 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, HostFault, VerificationTier, check_declared_ranges, keccak256_hex,
-    verify_recompiled, verify_submission_with_compiler,
-};
+use crate::verify::{HostFault, VerificationTier, check_declared_ranges, verify_recompiled};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
@@ -709,6 +705,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 fn a_directory_provides_the_compiler_for_each_version() {
     let root = std::env::temp_dir().join(format!("evm_atlas_solc_dir_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    let of_vvm = format!("vyper-0.3.7{}", std::env::consts::EXE_SUFFIX);
     for file in [
         "solc-0.8.1/solc-0.8.1",
         "0.8.2/solc-0.8.2",
@@ -716,6 +713,7 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "solc-..",
         "solc-0.5.3-nightly.2018.12.20",
         "v0.4.1b4/vyper",
+        &of_vvm,
     ] {
         fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
         fs::write(root.join(file), "").unwrap();
@@ -737,6 +735,10 @@ fn a_directory_provides_the_compiler_for_each_version() {
     assert_eq!(
         resolve_compiler(&root, "vyper", "0.4.1b4+commit.4507d2a6").unwrap(),
         root.join("v0.4.1b4/vyper")
+    );
+    assert_eq!(
+        resolve_compiler(&root, "vyper", "0.3.7+commit.6020b8bb").unwrap(),
+        root.join(&of_vvm)
     );
     let error = |version| {
         let err = resolve_compiler(&root, "solc", version).unwrap_err();
@@ -787,6 +789,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
 mod with_fake_compiler {
     use super::*;
     use crate::verify::compiler::Limits;
+    use crate::verify::{Compilers, keccak256_hex, verify_submission_with_compiler};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn fake_solc() -> PathBuf {

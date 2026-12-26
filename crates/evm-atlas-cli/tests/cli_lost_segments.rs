@@ -312,7 +312,8 @@ fn a_rollup_keeps_the_lock_until_its_report_is_written() {
     fs::write(&staged, rows.collect::<String>()).unwrap();
     let report = bucket.0.join("index/progress.json");
     fs::create_dir(bucket.0.join("index")).unwrap();
-    let lock = fs::File::create(bucket.0.join("index/.promote.lock")).unwrap();
+    // Closing the file gives up its lock.
+    let lock = || fs::File::create(bucket.0.join("index/.promote.lock")).unwrap();
 
     let command = "progress rollup --indexed staging/indexed/ --out index/progress.json";
     // On a busy machine, a whole rollup can pass between two looks at the lock.
@@ -323,14 +324,12 @@ fn a_rollup_keeps_the_lock_until_its_report_is_written() {
         let mut is_locked = false;
         while !is_locked && rollup.try_wait().unwrap().is_none() {
             sleep(Duration::from_millis(1));
-            is_locked = lock.try_lock().is_err();
-            lock.unlock().unwrap();
+            is_locked = lock().try_lock().is_err();
         }
         if is_locked {
+            let lock = lock();
             lock.lock().unwrap();
-            let is_written = report.exists();
-            lock.unlock().unwrap();
-            assert!(is_written, "the lock was released too early");
+            assert!(report.exists(), "the lock was released too early");
         }
         assert!(ends(rollup));
         is_locked

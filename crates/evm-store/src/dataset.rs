@@ -570,11 +570,13 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn fake_solc() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")
     }
 
     /// Source for [`fake_solc`] that "compiles" to `runtime`.
+    #[cfg(unix)]
     fn solc_output(name: &str, runtime: &[u8]) -> String {
         let metadata = r#"{"compiler":{"version":"0.8.26+commit.8a97fa7a"}}"#;
         serde_json::json!({"contracts": {"B.sol": {name: {
