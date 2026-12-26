@@ -11,11 +11,11 @@
   100 functions on dev, and missing types for 1,700.
 - Killed: taking the type of the returned variable. It was right for 372 of 478 functions on dev. Solidity
   widens numbers silently, so a `uint64` variable says nothing about the result, and `uint256` is also what
-  a slot is called if nothing is known. Kept for `address`, `bytesN`, and conditions: 160 of 160 on dev, 110
-  of 115 on the holdout.
-- A flag from storage that is returned without `ISZERO ISZERO` is no flag but an enum with two known
-  members. The comparison of executions found that, in two functions.
-- solc jumps on `SUB` instead of `EQ ISZERO` since about 0.8.17. Without that rule, `if (a == b) revert`
+  a slot is called if nothing is known. Kept for `address`, `bytesN`, and conditions: 162 of 162 on dev, 111
+  of 116 on the holdout.
+- A flag from storage that is returned without `ISZERO ISZERO` is no flag, whatever was
+  written to it. The comparison of executions found that, in two functions.
+- solc jumps on `SUB` instead of `EQ ISZERO` in the builds from 0.8.17 on, and not in 0.8.4. Without that rule, `if (a == b) revert`
   had no body in new builds. A fixture compiled with several versions showed it; the total did not.
 - Limit: errors are only named if the analysis finds their selectors, which needs #335.
 - Worth retrying: no
