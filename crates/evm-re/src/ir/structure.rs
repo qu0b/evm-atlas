@@ -15,7 +15,8 @@ const MAX_ELSE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
-    /// The effects of this block of the function, and what it returns or reverts with, if it ends there.
+    /// The effects of this block of the function, the call that follows them, and what it returns or reverts
+    /// with, if it ends there.
     Run(usize),
     /// Set the first of each pair to the second. All are read before any is written.
     Assign(Vec<(ValueId, ValueId)>),
@@ -147,7 +148,7 @@ impl Graph {
                 Exit::Halt {
                     op: 0xfd | 0xfe,
                     ..
-                }
+                } | Exit::Call { next: None, .. }
             );
             is_behind[block] = edges > 1 || (left.is_some() && !fails);
             match left {
@@ -275,8 +276,11 @@ impl Writer<'_> {
     ) -> Result<Option<usize>, StructureError> {
         let function = self.function;
         match &function.blocks[block].exit {
-            Exit::Halt { .. } => Ok(None),
-            Exit::Goto(edge) => Ok(self.edge(block, edge, out)),
+            Exit::Halt { .. } | Exit::Return(_) | Exit::Call { next: None, .. } => Ok(None),
+            Exit::Goto(edge)
+            | Exit::Call {
+                next: Some(edge), ..
+            } => Ok(self.edge(block, edge, out)),
             Exit::Branch {
                 condition,
                 then,

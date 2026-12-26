@@ -26,7 +26,7 @@
     blocks multiply. Compilers write all code addresses with the same width;
   - the same return address twice on the stack as proof of recursion. solc shares equal code behind
     different calls, and four levels of `supportsInterface` return to one address.
-- Still open: recursive functions (35 on dev; they need calls instead of copies), functions of more than
+- Still open: recursive functions (35 on dev; see `2026-12-26-calls-instead-of-copies.md`), functions of more than
   4,096 blocks, Vyper code that pushes a number of items that depends on the input.
 - Watch out: agreement in every run is not soundness. A jump back to PC 0 was joined without the state
   that the call starts with. 300,000 runs of mainnet code and 130,000 of random programs agreed all the

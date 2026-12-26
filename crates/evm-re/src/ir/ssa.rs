@@ -8,13 +8,18 @@
 //! another block here. Internal functions are thereby copied to each place that calls them, and every
 //! jump has known targets.
 //!
+//! `lift_with_calls` keeps internal functions apart instead, each with its arguments and results. A jump is
+//! a call if the address right behind it is on the stack. That alone proves nothing, so what is called is
+//! lifted without knowing anything about its caller, and it only stays a function if it never touches
+//! more than its arguments and always returns the same number of items. Everything else is copied.
+//!
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
 
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
 
 /// Copies of blocks in one function.
@@ -32,6 +37,8 @@ const MAX_WORDS: usize = 256;
 
 /// Where a jump to an invalid target leads.
 const EXCEPTION: usize = usize::MAX;
+/// Stands for the address that an internal function returns to.
+const CALLER: usize = usize::MAX - 1;
 const INVALID: u8 = 0xfe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,6 +62,15 @@ pub enum Value {
         block: usize,
         pc: usize,
     },
+    /// What this internal function was called with. The last one was on top of the stack.
+    Argument(usize),
+    /// What the call at the end of `block` returned when it last ran. The last one was on top of the stack.
+    Returned {
+        block: usize,
+        index: usize,
+    },
+    /// Where this internal function returns to. No effect, condition, or call uses it.
+    ReturnAddress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +103,15 @@ pub enum Exit {
         op: u8,
         args: Vec<ValueId>,
     },
+    /// Runs another function, and then goes on at `next`. Without `next`, it never returns.
+    Call {
+        /// Index into `Program::functions`.
+        function: usize,
+        args: Vec<ValueId>,
+        next: Option<Edge>,
+    },
+    /// Goes back to the caller of this internal function.
+    Return(Vec<ValueId>),
 }
 
 impl Exit {
@@ -96,7 +121,8 @@ impl Exit {
             Exit::Branch {
                 then, otherwise, ..
             } => (Some(then), Some(otherwise)),
-            Exit::Halt { .. } => (None, None),
+            Exit::Call { next, .. } => (next.as_ref(), None),
+            Exit::Halt { .. } | Exit::Return(_) => (None, None),
         };
         first.into_iter().chain(second)
     }
@@ -107,7 +133,8 @@ impl Exit {
             Exit::Branch {
                 then, otherwise, ..
             } => (Some(then), Some(otherwise)),
-            Exit::Halt { .. } => (None, None),
+            Exit::Call { next, .. } => (next.as_mut(), None),
+            Exit::Halt { .. } | Exit::Return(_) => (None, None),
         };
         first.into_iter().chain(second)
     }
@@ -126,6 +153,20 @@ pub struct Function {
     values: Vec<Value>,
     /// In reverse postorder, so only edges that close a loop lead back. The first block is the entry.
     pub blocks: Vec<Block>,
+    /// How many items its callers pass. 0 for an external function.
+    pub arguments: usize,
+    /// How many items it returns, or `None` if it never goes back to a caller.
+    pub results: Option<usize>,
+}
+
+/// An external function and the internal ones that it calls, directly or not.
+///
+/// The number of items on the stack of all callers together is not known here, so where the bytecode fails
+/// because there are more than 1,024 of them, a program goes on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// The first one is the external function. No two others have both the same address and number of arguments.
+    pub functions: Vec<Function>,
 }
 
 impl Function {
@@ -140,6 +181,9 @@ pub enum LiftError {
     UnknownJump(usize),
     /// A function calls itself and wants to return to this address. Copying it would not end.
     Recursion(usize),
+    /// What was taken for an internal function uses more in the block at this address than its arguments, or
+    /// does not always return as many items. `lift_with_calls` copies such code and does not fail with this.
+    NoFunction(usize),
     TooLarge,
 }
 
@@ -148,6 +192,7 @@ impl fmt::Display for LiftError {
         match self {
             LiftError::UnknownJump(pc) => write!(f, "unknown jump target in block {pc:#x}"),
             LiftError::Recursion(pc) => write!(f, "recursive call that returns to {pc:#x}"),
+            LiftError::NoFunction(pc) => write!(f, "block {pc:#x} depends on what calls it"),
             LiftError::TooLarge => write!(f, "function is too large"),
         }
     }
@@ -163,18 +208,112 @@ pub fn lift(
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
-    let mut lifter = Lifter {
-        insns,
-        cfg,
-        values: Values::new(selector),
-        blocks: Vec::new(),
-        ids: HashMap::new(),
-        return_addresses: return_addresses(insns, cfg),
-        waiting: BTreeSet::new(),
-        work: 0,
-    };
+    let addresses = return_addresses(insns, cfg);
+    let mut lifter = Lifter::new(insns, cfg, &addresses, selector, None, false);
     lifter.explore()?;
-    Ok(lifter.finish())
+    Ok(lifter.finish(&BTreeMap::new()))
+}
+
+/// The same with internal functions of their own instead of copies, which also covers recursion.
+///
+/// Within an internal function nothing is known about its arguments and about memory. Where the target of a
+/// jump depends on that, the function is copied to its calls, and if that is not enough, all of them are.
+pub fn lift_with_calls(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    selector: [u8; 4],
+) -> Result<Program, LiftError> {
+    find_calls(insns, cfg, selector).or_else(|_| {
+        let function = lift(insns, cfg, selector)?;
+        Ok(Program {
+            functions: vec![function],
+        })
+    })
+}
+
+/// Lift every function that is called, and go on behind a call once it is known what comes back.
+///
+/// A function counts as one that never returns until a way back is found. What is known about it only
+/// changes from there to a number of results and to code that has to be copied, so this ends.
+fn find_calls(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    selector: [u8; 4],
+) -> Result<Program, LiftError> {
+    let addresses = return_addresses(insns, cfg);
+    let new = |entry| Lifter::new(insns, cfg, &addresses, selector, entry, true);
+    let mut lifters = BTreeMap::from([(None, new(None))]);
+    let mut callees: BTreeMap<Entry, Callee> = BTreeMap::new();
+    let mut callers: BTreeMap<Entry, BTreeSet<Option<Entry>>> = BTreeMap::new();
+    let mut waiting = vec![None];
+    let mut work = 0;
+    while let Some(entry) = waiting.pop() {
+        let Some(lifter) = lifters.get_mut(&entry) else {
+            continue;
+        };
+        lifter.work = work;
+        let result = lifter.explore().and_then(|()| lifter.outcome());
+        work = lifter.work;
+        let mut found = Vec::new();
+        for callee in std::mem::take(&mut lifter.new_callees) {
+            callers.entry(callee).or_default().insert(entry);
+            match callees.entry(callee) {
+                btree_map::Entry::Occupied(known) => lifter.learn(callee, *known.get()),
+                btree_map::Entry::Vacant(unknown) => {
+                    unknown.insert(Callee::NeverReturns);
+                    found.push(callee);
+                }
+            }
+        }
+        if !lifter.waiting.is_empty() {
+            waiting.push(entry);
+        }
+        for callee in found {
+            lifters.insert(Some(callee), new(Some(callee)));
+            waiting.push(Some(callee));
+        }
+        let (callee, outcome) = match (entry, result) {
+            (_, Err(LiftError::TooLarge)) => return Err(LiftError::TooLarge),
+            (Some(callee), result) => (callee, result.unwrap_or(Callee::Copied)),
+            (None, result) => {
+                result?;
+                continue;
+            }
+        };
+        let old = callees[&callee];
+        let new = old.join(outcome);
+        callees.insert(callee, new);
+        if new == Callee::Copied {
+            lifters.remove(&entry);
+        }
+        if new != old {
+            for caller in callers.get(&callee).into_iter().flatten() {
+                if let Some(lifter) = lifters.get_mut(caller) {
+                    lifter.learn(callee, new);
+                    waiting.push(*caller);
+                }
+            }
+        }
+    }
+
+    let mut order = vec![None];
+    let mut numbers = BTreeMap::new();
+    let mut at = 0;
+    while let Some(entry) = order.get(at) {
+        let called = lifters.get(entry).map(Lifter::called).unwrap_or_default();
+        for callee in called {
+            if let btree_map::Entry::Vacant(number) = numbers.entry(callee) {
+                number.insert(order.len());
+                order.push(Some(callee));
+            }
+        }
+        at += 1;
+    }
+    let functions = order.iter().filter_map(|entry| lifters.remove(entry));
+    let functions = functions.map(|lifter| lifter.finish(&numbers));
+    Ok(Program {
+        functions: functions.collect(),
+    })
 }
 
 /// Code addresses that are written down for later: as a literal that no jump uses at once, or as `n + PC`
@@ -414,6 +553,13 @@ impl State {
         self.clean = self.clean.min(other.clean);
     }
 
+    /// Forget what is in memory at `first` and behind.
+    fn write_from(&mut self, first: usize) {
+        self.memory
+            .retain(|&word, _| word.saturating_add(32) <= first);
+        self.clean = self.clean.min(first);
+    }
+
     fn size(&self) -> usize {
         1 + self.stack.len() + self.is_zero.len() + self.memory.len()
     }
@@ -434,12 +580,61 @@ struct Draft {
     exit: DraftExit,
 }
 
+/// Address and number of arguments of an internal function.
+type Entry = (usize, usize);
+
+/// What a caller has to know about an internal function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Callee {
+    NeverReturns,
+    Returns {
+        count: usize,
+        /// Memory before this address stays as it is.
+        written_from: usize,
+        /// Where the return address still is among the results, not counted in `count`. Getters of legacy
+        /// solc go back with `DUP2 JUMP`.
+        address_at: Option<usize>,
+    },
+    /// Not a function of its own.
+    Copied,
+}
+
+impl Callee {
+    /// What holds whichever of the two happens.
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Callee::NeverReturns, known) | (known, Callee::NeverReturns) => known,
+            (
+                Callee::Returns {
+                    count,
+                    written_from: a,
+                    address_at,
+                },
+                Callee::Returns {
+                    count: same,
+                    written_from: b,
+                    address_at: same_place,
+                },
+            ) if (count, address_at) == (same, same_place) => Callee::Returns {
+                count,
+                written_from: a.min(b),
+                address_at,
+            },
+            _ => Callee::Copied,
+        }
+    }
+}
+
 /// Blocks by number.
 #[derive(Clone)]
 enum DraftExit {
     Goto(usize, EdgeId),
     Branch(ValueId, usize, usize),
     Halt(u8, Vec<ValueId>),
+    /// Goes on along the edge that a jump would take.
+    Call(Entry, Vec<ValueId>, Option<usize>),
+    /// The results, and what else the caller has to know.
+    Return(Vec<ValueId>, Callee),
 }
 
 struct Lifter<'a> {
@@ -448,15 +643,100 @@ struct Lifter<'a> {
     values: Values,
     blocks: Vec<Draft>,
     ids: HashMap<Context, usize>,
-    return_addresses: BTreeSet<usize>,
+    return_addresses: &'a BTreeSet<usize>,
     waiting: BTreeSet<usize>,
     work: usize,
+    /// The internal function that is lifted, if it is one.
+    entry: Option<Entry>,
+    finds_calls: bool,
+    /// What is known about the functions that are called here.
+    callees: BTreeMap<Entry, Callee>,
+    /// The blocks that call each of them. Some may do something else by now.
+    calls: BTreeMap<Entry, BTreeSet<usize>>,
+    /// Those that were not called here before.
+    new_callees: Vec<Entry>,
+    /// Addresses that were returned to and are still on the stack. Nothing returns there again.
+    used_up: BTreeSet<usize>,
+}
+
+impl<'a> Lifter<'a> {
+    fn new(
+        insns: &'a [Instruction],
+        cfg: &'a ControlFlowGraph,
+        return_addresses: &'a BTreeSet<usize>,
+        selector: [u8; 4],
+        entry: Option<Entry>,
+        finds_calls: bool,
+    ) -> Self {
+        Self {
+            insns,
+            cfg,
+            values: Values::new(selector),
+            blocks: Vec::new(),
+            ids: HashMap::new(),
+            return_addresses,
+            waiting: BTreeSet::new(),
+            work: 0,
+            entry,
+            finds_calls,
+            callees: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            new_callees: Vec::new(),
+            used_up: BTreeSet::new(),
+        }
+    }
 }
 
 impl Lifter<'_> {
+    fn start(&mut self) -> Result<(), LiftError> {
+        let mut state = State::new();
+        if let Some((_, arguments)) = self.entry {
+            state.stack.push(self.values.id(Value::ReturnAddress));
+            let arguments = (0..arguments).map(|n| self.values.id(Value::Argument(n)));
+            state.stack.extend(arguments);
+        }
+        self.enter(START, self.entry.map_or(0, |(pc, _)| pc), state)?;
+        Ok(())
+    }
+
+    /// Take into account what was found out about a function that is called here.
+    fn learn(&mut self, callee: Entry, known: Callee) {
+        if self.callees.insert(callee, known) != Some(known) {
+            self.waiting
+                .extend(self.calls.get(&callee).into_iter().flatten());
+        }
+    }
+
+    /// What callers have to know about this function, as far as it was explored.
+    fn outcome(&self) -> Result<Callee, LiftError> {
+        let mut outcome = Callee::NeverReturns;
+        for draft in &self.blocks {
+            if let DraftExit::Return(_, returns) = draft.exit {
+                outcome = outcome.join(returns);
+                if outcome == Callee::Copied {
+                    return Err(LiftError::NoFunction(draft.pc));
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The functions that are called, in the order of the blocks.
+    fn called(&self) -> Vec<Entry> {
+        let exits = self.reverse_postorder().into_iter();
+        let exits = exits.map(|block| &self.blocks[block].exit);
+        let called = exits.filter_map(|exit| match exit {
+            DraftExit::Call(callee, ..) => Some(*callee),
+            _ => None,
+        });
+        called.collect()
+    }
+
     /// Run blocks until what is known at the start of each one holds on every edge that leads there.
     fn explore(&mut self) -> Result<(), LiftError> {
-        self.enter(START, 0, State::new())?;
+        if self.blocks.is_empty() {
+            self.start()?;
+        }
         loop {
             while let Some(block) = self.waiting.pop_first() {
                 self.visit(block)?;
@@ -536,7 +816,8 @@ impl Lifter<'_> {
         match self.blocks[block].exit {
             DraftExit::Goto(to, edge) => (edge.1 == side).then_some(to),
             DraftExit::Branch(_, then, otherwise) => Some(if side { otherwise } else { then }),
-            DraftExit::Halt(..) => None,
+            DraftExit::Call(_, _, next) => next.filter(|_| !side),
+            DraftExit::Halt(..) | DraftExit::Return(..) => None,
         }
     }
 
@@ -548,8 +829,15 @@ impl Lifter<'_> {
         Ok(())
     }
 
+    fn is_return_address(&self, id: ValueId) -> bool {
+        matches!(self.values.get(id), Value::ReturnAddress)
+    }
+
     /// The address that a value certainly is, if the code writes it as one.
     fn return_address(&self, id: ValueId) -> Option<usize> {
+        if self.is_return_address(id) {
+            return Some(CALLER);
+        }
         let target = self.values.as_const(id).and_then(number)?;
         self.return_addresses.contains(&target).then_some(target)
     }
@@ -566,7 +854,7 @@ impl Lifter<'_> {
             return Ok(block);
         }
         let mut calls: BTreeMap<usize, usize> = BTreeMap::new();
-        for &(_, target) in &context.2 {
+        for &(_, target) in context.2.iter().filter(|(_, target)| *target != CALLER) {
             let count = calls.entry(target).or_default();
             *count += 1;
             // Each one is a call that has not returned yet.
@@ -679,6 +967,9 @@ impl Lifter<'_> {
                 _ => usize::from(insn.opcode.inputs),
             };
             let Some(bottom) = stack.len().checked_sub(depth) else {
+                if self.entry.is_some() {
+                    return Err(LiftError::NoFunction(pc));
+                }
                 return failure(effects);
             };
             match op {
@@ -703,6 +994,11 @@ impl Lifter<'_> {
                 }
                 _ => {
                     let args: Vec<ValueId> = stack.drain(bottom..).rev().collect();
+                    let is_jump = matches!(op, 0x56 | 0x57);
+                    let mut used = args.iter().skip(usize::from(is_jump));
+                    if used.any(|&id| self.is_return_address(id)) {
+                        return Err(LiftError::NoFunction(pc));
+                    }
                     match op {
                         0x00 | 0xf3 | 0xfd | 0xff => {
                             return Ok((effects, DraftExit::Halt(op, args)));
@@ -772,6 +1068,7 @@ impl Lifter<'_> {
         // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
         if let Some(word_at) = at.checked_sub(28)
             && clean >= at
+            && self.entry.is_none()
             && self.values.is_first_word(args[1])
         {
             let mut selector = [0; 32];
@@ -784,12 +1081,62 @@ impl Lifter<'_> {
         None
     }
 
+    /// Where on the stack the address may be that a call at the end of `block` returns to, the likeliest place
+    /// first. Empty if it is no call. It is one if `next` is there, the address right behind the jump, or if
+    /// another address is there that this block pushed, or that any block pushed if no code runs into
+    /// `target` from above. Otherwise it is likely where the two arms of a branch meet, as in `f(a ? b : c)`.
+    ///
+    /// solc shares equal code behind different calls, so they do not always return to `next`. Then the
+    /// address that is pushed last can also be one of shared code that goes on at `next`. An argument that
+    /// looks like an address is why there can be several places.
+    fn return_places(
+        &mut self,
+        block: usize,
+        next: usize,
+        target: usize,
+        stack: &[ValueId],
+    ) -> Vec<usize> {
+        let back = self.values.known(&Value::Const(word(next)));
+        let back = back.filter(|_| self.cfg.valid_jumpdests.contains(&next));
+        let mut places = Vec::new();
+        for at in (0..stack.len()).rev() {
+            // What the caller itself returns to is no argument.
+            if self.is_return_address(stack[at]) {
+                break;
+            }
+            if back == Some(stack[at]) && next != target {
+                places.push(at);
+                return places;
+            }
+            let address = self.return_address(stack[at]);
+            if address == Some(target) {
+                // This is a variable for the function that is called, if there is an address to return to
+                // above it. Otherwise it is the way back from a call that was copied.
+                if places.is_empty() {
+                    self.used_up.insert(target);
+                    return Vec::new();
+                }
+                continue;
+            }
+            if address.is_some_and(|address| !self.used_up.contains(&address)) {
+                places.push(at);
+            }
+        }
+        let above = self.cfg.blocks.get(&target);
+        let above = above.and_then(|code| self.insns.get(code.insn_start.checked_sub(1)?));
+        if above.is_none_or(|insn| !matches!(insn.opcode.byte, 0x00 | 0x56 | 0xf3 | 0xfd..=0xff)) {
+            let before = &self.blocks[block].entry.stack;
+            places.retain(|&at| !before.contains(&stack[at]));
+        }
+        places
+    }
+
     fn jump(
         &mut self,
         block: usize,
         next: usize,
         args: &[ValueId],
-        state: State,
+        mut state: State,
     ) -> Result<DraftExit, LiftError> {
         let (jumps, falls) = ((block, false), (block, true));
         let condition = args.get(1).copied();
@@ -803,9 +1150,63 @@ impl Lifter<'_> {
         if taken == Some(false) {
             return Ok(DraftExit::Goto(self.enter(falls, next, state)?, falls));
         }
+        let pc = self.blocks[block].pc;
+        if self.is_return_address(args[0]) {
+            let mut results = state.stack;
+            let address_at = results.iter().position(|&id| self.is_return_address(id));
+            if let Some(at) = address_at {
+                results.remove(at);
+            }
+            if taken.is_none() || results.iter().any(|&id| self.is_return_address(id)) {
+                return Err(LiftError::NoFunction(pc));
+            }
+            let returns = Callee::Returns {
+                count: results.len(),
+                written_from: state.clean,
+                address_at,
+            };
+            return Ok(DraftExit::Return(results, returns));
+        }
         let target = self.values.as_const(args[0]);
-        let target = target.ok_or(LiftError::UnknownJump(self.blocks[block].pc))?;
+        let target = target.ok_or(LiftError::UnknownJump(pc))?;
         let target = number(target).filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+        if let Some(target) = target.filter(|_| self.finds_calls && condition.is_none()) {
+            self.work += state.stack.len();
+            for at in self.return_places(block, next, target, &state.stack) {
+                let callee = (target, state.stack.len() - at - 1);
+                self.calls.entry(callee).or_default().insert(block);
+                let known = *self.callees.entry(callee).or_insert_with(|| {
+                    self.new_callees.push(callee);
+                    Callee::NeverReturns
+                });
+                let (count, written_from, address_at) = match known {
+                    Callee::Copied => continue,
+                    Callee::NeverReturns => {
+                        let args = state.stack.split_off(at + 1);
+                        return Ok(DraftExit::Call(callee, args, None));
+                    }
+                    Callee::Returns {
+                        count,
+                        written_from,
+                        address_at,
+                    } => (count, written_from, address_at),
+                };
+                let back = self.values.as_const(state.stack[at]).and_then(number);
+                let back = back.ok_or(LiftError::UnknownJump(pc))?;
+                let args = state.stack.split_off(at + 1);
+                let address = state.stack.pop();
+                let results = (0..count).map(|index| Value::Returned { block, index });
+                let results = results.map(|value| self.values.id(value));
+                state.stack.extend(results);
+                if let Some((among_results, address)) = address_at.zip(address) {
+                    state.stack.insert(at + among_results, address);
+                    self.used_up.insert(back);
+                }
+                state.write_from(written_from);
+                let next = self.enter(jumps, back, state)?;
+                return Ok(DraftExit::Call(callee, args, Some(next)));
+            }
+        }
         let (mut then, mut otherwise) = (state.clone(), state);
         if let Some(id) = condition.filter(|_| taken.is_none()) {
             let (tested, is_inverted) = self.values.tested(id);
@@ -827,12 +1228,19 @@ impl Lifter<'_> {
 }
 
 impl Lifter<'_> {
-    /// The reachable blocks, numbered in reverse postorder, in the values as well.
-    fn finish(self) -> Function {
+    /// The reachable blocks, numbered in reverse postorder, in the values as well. `functions` has the
+    /// numbers of all functions that are called.
+    fn finish(self, functions: &BTreeMap<Entry, usize>) -> Function {
         let order = self.reverse_postorder();
+        // An internal function can start with a loop, whose parameters are the arguments at first.
+        let start = &self.blocks[0];
+        let starts_with_params = start.incoming.get(&START).is_some_and(|state| {
+            let mut items = start.entry.stack.iter().zip(&state.stack);
+            items.any(|(item, argument)| item != argument)
+        });
         let mut numbers = vec![usize::MAX; self.blocks.len()];
         for (number, &block) in order.iter().enumerate() {
-            numbers[block] = number;
+            numbers[block] = number + usize::from(starts_with_params);
         }
         let edge = |target: usize, id: EdgeId| {
             let draft = &self.blocks[target];
@@ -850,6 +1258,11 @@ impl Lifter<'_> {
                 assign: assign.map(|(_, pair)| pair).collect(),
             }
         };
+        let first = starts_with_params.then(|| Block {
+            pc: start.pc,
+            effects: Vec::new(),
+            exit: Exit::Goto(edge(0, START)),
+        });
         let blocks = order.iter().map(|&block| {
             let draft = &self.blocks[block];
             let exit = match &draft.exit {
@@ -863,6 +1276,12 @@ impl Lifter<'_> {
                     op: *op,
                     args: args.clone(),
                 },
+                DraftExit::Call(callee, args, next) => Exit::Call {
+                    function: functions[callee],
+                    args: args.clone(),
+                    next: next.map(|to| edge(to, (block, false))),
+                },
+                DraftExit::Return(items, _) => Exit::Return(items.clone()),
             };
             Block {
                 pc: draft.pc,
@@ -870,12 +1289,21 @@ impl Lifter<'_> {
                 exit,
             }
         });
+        let results = self.blocks.iter().find_map(|draft| match &draft.exit {
+            DraftExit::Return(items, _) => Some(items.len()),
+            _ => None,
+        });
         let mut function = Function {
-            blocks: blocks.collect(),
+            blocks: first.into_iter().chain(blocks).collect(),
+            arguments: self.entry.map_or(0, |(_, arguments)| arguments),
+            results,
             values: self.values.list,
         };
         for value in &mut function.values {
-            if let Value::Param { block, .. } | Value::Result { block, .. } = value {
+            if let Value::Param { block, .. }
+            | Value::Result { block, .. }
+            | Value::Returned { block, .. } = value
+            {
                 *block = numbers[*block];
             }
         }
@@ -892,7 +1320,9 @@ impl Function {
         for block in &self.blocks {
             used.extend(block.effects.iter().flat_map(|effect| &effect.args));
             match &block.exit {
-                Exit::Halt { args, .. } => used.extend(args),
+                Exit::Halt { args, .. } | Exit::Call { args, .. } | Exit::Return(args) => {
+                    used.extend(args);
+                }
                 Exit::Branch { condition, .. } => used.push(*condition),
                 Exit::Goto(_) => {}
             }
@@ -908,7 +1338,11 @@ impl Function {
             match self.value(id) {
                 Value::Op { args, .. } => used.extend(args),
                 Value::Param { .. } => used.extend(sources.get(&id).into_iter().flatten()),
-                Value::Const(_) | Value::Result { .. } => {}
+                Value::Const(_)
+                | Value::Result { .. }
+                | Value::Argument(_)
+                | Value::Returned { .. }
+                | Value::ReturnAddress => {}
             }
         }
         for edge in self.blocks.iter_mut().flat_map(|b| b.exit.edges_mut()) {

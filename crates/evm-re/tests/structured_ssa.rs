@@ -3,7 +3,7 @@
 
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
-use evm_re::ir::ssa::{Exit, Function, LiftError, Value, ValueId, lift};
+use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
 use evm_re::ir::structure::{Statement, StructureError, structure};
 
 const SELECTOR: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
@@ -27,6 +27,7 @@ const STOP: u8 = 0x00;
 const INVALID: u8 = 0xfe;
 
 /// Part of a program.
+#[derive(Clone)]
 enum Part {
     Op(u8),
     /// `PUSH1`
@@ -485,4 +486,372 @@ fn a_jump_back_to_the_start_does_not_hide_how_the_call_starts() {
     ]))
     .unwrap();
     assert_eq!(stores(&function), [(Some(1), None)], "0 at first, then 7");
+}
+
+fn with_calls(parts: &[Part]) -> Program {
+    let insns = disassemble(&assemble(parts));
+    let cfg = ControlFlowGraph::build(&insns);
+    lift_with_calls(&insns, &cfg, SELECTOR).expect("lifts")
+}
+
+/// Arguments and results of each internal function.
+fn signatures(program: &Program) -> Vec<(usize, Option<usize>)> {
+    let functions = program.functions.iter().skip(1);
+    functions.map(|f| (f.arguments, f.results)).collect()
+}
+
+/// The numbers that a function calls others with, if they are constants.
+fn calls(function: &Function) -> Vec<Vec<Option<u8>>> {
+    let calls = function.blocks.iter().filter_map(|b| match &b.exit {
+        Exit::Call { args, .. } => Some(args.iter().map(|&id| number(function, id)).collect()),
+        _ => None,
+    });
+    calls.collect()
+}
+
+/// Calls `label` with these arguments and goes on behind it.
+fn call(label: &'static str, back: &'static str, args: &[u8]) -> Vec<Part> {
+    let mut parts = vec![To(back)];
+    parts.extend(args.iter().map(|&arg| Number(arg)));
+    parts.extend([To(label), Op(JUMP), At(back)]);
+    parts
+}
+
+const SWAP1: u8 = 0x90;
+const DUP1: u8 = 0x80;
+const DUP2: u8 = 0x81;
+const SUB: u8 = 0x03;
+
+/// `function(a, b) returns (a - b)`, with `b` on top.
+fn subtract() -> Vec<Part> {
+    vec![At("subtract"), Op(SWAP1), Op(SUB), Op(SWAP1), Op(JUMP)]
+}
+
+#[test]
+fn internal_functions_are_kept_apart_with_arguments_and_results() {
+    let program = with_calls(&program([
+        call("subtract", "first", &[9, 4]),
+        vec![Number(1), Op(SSTORE)],
+        call("subtract", "second", &[7, 2]),
+        vec![Number(2), Op(SSTORE), Op(STOP)],
+        subtract(),
+    ]));
+    assert_eq!(signatures(&program), [(2, Some(1))]);
+    let [outer, inner] = &program.functions[..] else {
+        panic!("{program:?}");
+    };
+    let numbers = |list: &[u8]| list.iter().map(|&n| Some(n)).collect::<Vec<_>>();
+    assert_eq!(calls(outer), [numbers(&[9, 4]), numbers(&[7, 2])]);
+    let effects: Vec<_> = outer.blocks.iter().flat_map(|b| &b.effects).collect();
+    for (block, store) in [(0, effects[0]), (1, effects[1])] {
+        let returned = Value::Returned { block, index: 0 };
+        assert_eq!(outer.value(store.args[1]), &returned);
+    }
+    let Exit::Return(results) = &inner.blocks[0].exit else {
+        panic!("{inner:?}");
+    };
+    let Value::Op { op: SUB, args } = inner.value(results[0]) else {
+        panic!("{inner:?}");
+    };
+    let args: Vec<_> = args.iter().map(|&id| inner.value(id)).collect();
+    assert_eq!(args, [&Value::Argument(0), &Value::Argument(1)]);
+}
+
+#[test]
+fn a_recursive_function_calls_itself() {
+    // f(n): if (n != 0) f(n - 1);
+    let program = with_calls(&program([
+        vec![To("out"), Number(4), Op(CALLDATALOAD), To("f"), Op(JUMP)],
+        vec![At("out")],
+        store(1, 1).into(),
+        vec![Op(STOP), At("f"), Op(DUP1), To("more"), Op(JUMPI)],
+        vec![Op(POP), Op(JUMP), At("more")],
+        vec![
+            To("back"),
+            Number(1),
+            Op(DUP1 + 2),
+            Op(SUB),
+            To("f"),
+            Op(JUMP),
+        ],
+        vec![At("back"), Op(POP), Op(JUMP)],
+    ]));
+    assert_eq!(signatures(&program), [(1, Some(0))]);
+    let is_recursive = |b: &evm_re::ir::ssa::Block| {
+        matches!(
+            b.exit,
+            Exit::Call {
+                function: 1,
+                next: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(program.functions[1].blocks.iter().any(is_recursive));
+}
+
+#[test]
+fn a_function_that_starts_with_a_loop_gets_its_arguments() {
+    // f(n): do { n = n - 1 } while (n != 0);
+    let program = with_calls(&program([
+        vec![To("out"), Number(4), Op(CALLDATALOAD), To("f"), Op(JUMP)],
+        vec![At("out"), Op(STOP), At("f"), Number(1), Op(SWAP1), Op(SUB)],
+        vec![Op(DUP1), To("f"), Op(JUMPI), Op(POP), Op(JUMP)],
+    ]));
+    let function = &program.functions[1];
+    let Exit::Goto(edge) = &function.blocks[0].exit else {
+        panic!("{function:?}");
+    };
+    let [(param, argument)] = edge.assign[..] else {
+        panic!("{edge:?}");
+    };
+    assert!(matches!(
+        function.value(param),
+        Value::Param { block: 1, .. }
+    ));
+    assert_eq!(function.value(argument), &Value::Argument(0));
+}
+
+/// What looks like a call but is not one is copied, with all it does.
+#[test]
+fn code_that_depends_on_its_caller_is_no_function() {
+    let copied = |body: Vec<Part>| {
+        let code = program([
+            vec![Number(5)],
+            call("f", "back", &[]),
+            store(1, 1).into(),
+            vec![Op(STOP), At("f")],
+            body,
+        ]);
+        let program = with_calls(&code);
+        assert_eq!(program.functions.len(), 1, "{program:?}");
+        assert_eq!(program.functions[0], lifted(&code).expect("lifts"));
+    };
+    // Takes the 5 from below the return address.
+    copied(vec![Op(SWAP1), Number(2), Op(SSTORE), Op(JUMP)]);
+    // Stores the return address, or computes with it.
+    copied(vec![Op(DUP1), Number(2), Op(SSTORE), Op(JUMP)]);
+    copied(vec![
+        Op(DUP1),
+        Number(1),
+        Op(ADD),
+        Number(2),
+        Op(SSTORE),
+        Op(JUMP),
+    ]);
+    // Returns one item or none.
+    copied(program([
+        branch(4, "one").into(),
+        vec![Op(JUMP), At("one"), Number(1), Op(SWAP1), Op(JUMP)],
+    ]));
+}
+
+#[test]
+fn a_call_that_returns_to_an_invalid_target_fails() {
+    // The code behind the jump does not start with a JUMPDEST.
+    let code = program([
+        vec![Number(6), To("f"), Op(JUMP)],
+        store(1, 1).into(),
+        vec![Op(STOP), At("f"), Op(JUMP)],
+    ]);
+    assert_eq!(assemble(&code)[5], JUMP);
+    let program = with_calls(&code);
+    let blocks = || program.functions.iter().flat_map(|f| &f.blocks);
+    let fails = |exit: &Exit| matches!(exit, Exit::Halt { op: INVALID, .. });
+    assert!(blocks().any(|b| fails(&b.exit)), "{program:?}");
+    assert!(blocks().all(|b| b.effects.is_empty()), "{program:?}");
+}
+
+#[test]
+fn a_getter_can_leave_its_return_address_on_the_stack() {
+    let program = with_calls(&program([
+        call("getter", "back", &[]),
+        vec![
+            Number(1),
+            Op(SSTORE),
+            To("end"),
+            Op(SWAP1),
+            Op(POP),
+            Op(JUMP),
+            At("end"),
+            Op(STOP),
+        ],
+        vec![At("getter"), Number(0), Op(SLOAD), Op(DUP2), Op(JUMP)],
+    ]));
+    assert_eq!(signatures(&program), [(0, Some(1))]);
+    let blocks = &program.functions[0].blocks;
+    assert!(matches!(
+        &blocks.last().unwrap().exit,
+        Exit::Halt { op: STOP, .. }
+    ));
+}
+
+/// The address that the getter leaves behind is still there when the code goes on somewhere else.
+#[test]
+fn an_address_that_was_returned_to_is_not_returned_to_again() {
+    let shared = [
+        vec![To("shared"), Op(JUMP), Op(STOP)],
+        vec![At("shared"), Number(1), Op(SSTORE), Op(STOP)],
+    ];
+    let getter = vec![Number(0), Op(SLOAD), Op(DUP2), Op(JUMP)];
+    let [go_on, end] = shared;
+    // Called, and written in place, where the code goes on right behind the jump.
+    let called = [
+        call("getter", "back", &[]),
+        go_on.clone(),
+        end.clone(),
+        vec![At("getter")],
+        getter.clone(),
+    ];
+    let in_place = [vec![To("back")], getter, vec![At("back")], go_on, end];
+    assert_eq!(signatures(&with_calls(&program(called))), [(0, Some(1))]);
+    assert_eq!(signatures(&with_calls(&program(in_place))), []);
+}
+
+/// A pointer to an internal function is a variable, which is still on the stack when it is called.
+#[test]
+fn a_function_can_be_called_through_a_variable() {
+    const DUP4: u8 = 0x83;
+    let args = [To("subtract"), To("back"), Number(9), Number(4)];
+    let end = [Number(1), Op(SSTORE), Op(POP), Op(STOP)];
+    // It returns right behind the jump, or somewhere else.
+    for between in [vec![], vec![Op(STOP)]] {
+        let program = with_calls(&program([
+            args.to_vec(),
+            vec![Op(DUP4), Op(JUMP)],
+            between,
+            vec![At("back")],
+            end.to_vec(),
+            subtract(),
+        ]));
+        assert_eq!(signatures(&program), [(2, Some(1))]);
+    }
+}
+
+/// `f(a ? b : c)`: the arms meet with the return address on the stack, but that is no call.
+#[test]
+fn a_choice_between_arguments_is_no_function() {
+    let program = with_calls(&program([
+        vec![To("back"), Number(3)],
+        branch(4, "other").into(),
+        vec![Number(1), To("meet"), Op(JUMP), At("other"), Number(2)],
+        vec![
+            At("meet"),
+            To("subtract"),
+            Op(JUMP),
+            At("back"),
+            Op(POP),
+            Op(STOP),
+        ],
+        subtract(),
+    ]));
+    assert_eq!(signatures(&program), [(2, Some(1))]);
+}
+
+/// solc merges equal code behind calls, which then return to neither of the places right behind them.
+#[test]
+fn a_call_can_return_to_shared_code() {
+    let program = with_calls(&program([
+        branch(4, "other").into(),
+        vec![To("shared"), Number(9), Number(4), To("subtract"), Op(JUMP)],
+        vec![
+            At("other"),
+            To("shared"),
+            Number(7),
+            Number(2),
+            To("subtract"),
+            Op(JUMP),
+        ],
+        subtract(),
+        vec![At("shared"), Number(1), Op(SSTORE), Op(STOP)],
+    ]));
+    assert_eq!(signatures(&program), [(2, Some(1))]);
+    assert_eq!(calls(&program.functions[0]).len(), 2);
+    assert_eq!(stores(&program.functions[0]).len(), 1);
+}
+
+/// Memory keeps what is known about it across a call only if the function leaves it alone.
+#[test]
+fn functions_that_write_memory_change_what_is_known() {
+    let stored = |writes_to: Option<u8>| {
+        let write = writes_to.map(|at| vec![Number(8), Number(at), Op(MSTORE)]);
+        let program = with_calls(&program([
+            vec![Number(7), Number(0x40), Op(MSTORE)],
+            call("outer", "back", &[]),
+            vec![Number(0x40), Op(MLOAD), Number(1), Op(SSTORE), Op(STOP)],
+            // The write is one call further down.
+            vec![At("outer")],
+            call("inner", "between", &[]),
+            vec![Op(JUMP), At("inner")],
+            write.unwrap_or_default(),
+            vec![Op(JUMP)],
+        ]));
+        assert_eq!(signatures(&program), [(0, Some(0)); 2]);
+        stores(&program.functions[0])[0].1
+    };
+    assert_eq!(stored(None), Some(7));
+    assert_eq!(stored(Some(0x60)), Some(7));
+    assert_eq!(stored(Some(0x21)), None);
+    assert_eq!(stored(Some(0x40)), None);
+    assert_eq!(
+        stored(Some(0)),
+        None,
+        "nothing in front of a write is lost, but all behind it"
+    );
+}
+
+#[test]
+fn code_behind_a_call_that_never_returns_is_not_there() {
+    let code = program([
+        branch(4, "fine").into(),
+        call("fail", "back", &[1]),
+        store(1, 1).into(),
+        vec![Op(STOP), At("fine")],
+        store(2, 2).into(),
+        vec![Op(STOP), At("fail"), Number(0), Op(MSTORE)],
+        vec![Number(32), Number(0), Op(0xfd)],
+    ]);
+    let program = with_calls(&code);
+    assert_eq!(signatures(&program), [(1, None)]);
+    assert_eq!(stores(&program.functions[0]), [(Some(2), Some(2))]);
+    let body = structure(&program.functions[0]).expect("has a structure");
+    assert!(!outline(&body).contains("leave"), "{body:?}");
+}
+
+/// Programs that make many functions, or many attempts at one, out of little code.
+#[test]
+fn hostile_calls_do_not_take_long() {
+    // Each address on the stack could be the one to return to, and the target takes more than any call has.
+    let count: u16 = 1_000;
+    let target = 3 * count + 4;
+    let mut attempts = Vec::new();
+    for n in 1..=count {
+        attempts.push(0x61);
+        attempts.extend((target + 1_010 + n).to_be_bytes());
+    }
+    attempts.push(0x61);
+    attempts.extend(target.to_be_bytes());
+    attempts.extend([JUMP, JUMPDEST]);
+    attempts.extend([POP; 1_010]);
+    attempts.extend([JUMPDEST; 1_001]);
+    // Functions that call each other in a circle, so that each one's results depend on all others.
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    const BACKS: [&str; 8] = ["a1", "b1", "c1", "d1", "e1", "f1", "g1", "h1"];
+    const STAYS: [&str; 8] = ["a2", "b2", "c2", "d2", "e2", "f2", "g2", "h2"];
+    let mut circle: Vec<Part> = vec![To("end"), To("a"), Op(JUMP), At("end"), Op(STOP)];
+    for n in 0..8 {
+        circle.push(At(NAMES[n]));
+        circle.extend([Number(1), Number(0xf0 - 16 * n as u8), Op(MSTORE)]);
+        circle.extend(branch(4, STAYS[n]));
+        circle.extend([To(BACKS[n]), To(NAMES[(n + 1) % 8]), Op(JUMP), At(BACKS[n])]);
+        circle.extend([At(STAYS[n]), Op(JUMP)]);
+    }
+    for (code, functions) in [(attempts, 1), (assemble(&circle), 9)] {
+        let start = std::time::Instant::now();
+        let insns = disassemble(&code);
+        let program = lift_with_calls(&insns, &ControlFlowGraph::build(&insns), SELECTOR);
+        let took = start.elapsed();
+        assert_eq!(program.expect("lifts").functions.len(), functions);
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
 }

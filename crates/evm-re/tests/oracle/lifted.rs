@@ -6,10 +6,10 @@ use crate::oracle::{Halt, Input, Machine, U256};
 use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, parse};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
-use evm_re::ir::ssa::{Exit, Function, LiftError, Value, ValueId, lift};
+use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
 use evm_re::ir::structure::{Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 type Trace = Vec<(u8, Vec<U256>)>;
@@ -19,7 +19,8 @@ fn is_effect(op: u8) -> bool {
     matches!(op, 0x00 | 0x20 | 0x31 | 0x37 | 0x39 | 0x3b..=0x3f | 0x47 | 0x51..=0x55 | 0x59 | 0x5a | 0x5c..=0x5e | 0xa0..=0xff)
 }
 
-fn run_bytecode(code: &[u8], input: &Input, max_steps: usize) -> (Trace, Halt) {
+/// Also tells whether it failed because the stack was full.
+fn run_bytecode(code: &[u8], input: &Input, max_steps: usize) -> (Trace, Halt, bool) {
     let mut machine = Machine::new(code, input);
     let mut trace = Trace::new();
     for _ in 0..max_steps {
@@ -35,27 +36,49 @@ fn run_bytecode(code: &[u8], input: &Input, max_steps: usize) -> (Trace, Halt) {
         {
             trace.push((op, args));
         }
+        let is_full = info.outputs > info.inputs && machine.peek(1_023).is_some();
         if let Some(halt) = machine.step() {
-            return (trace, halt);
+            let is_full = is_full && halt == Halt::Exception;
+            return (trace, halt, is_full);
         }
     }
-    (trace, Halt::StepLimit)
+    (trace, Halt::StepLimit, false)
 }
+
+/// Functions with their statements. The first one is the external function.
+#[derive(Clone)]
+struct Lifted {
+    functions: Vec<(Function, Vec<Statement>)>,
+}
+
+/// Calls that wait for each other. Each takes some of the stack that this test runs on.
+const MAX_CALLS: usize = 200;
 
 /// Where control goes after a statement.
 enum Flow {
     Next,
+    Return(Vec<U256>),
     Leave(usize),
     Continue(usize),
 }
 
-struct Runner<'a> {
+/// One activation of a function.
+struct Frame<'a> {
     function: &'a Function,
-    machine: Machine<'a>,
+    arguments: Vec<U256>,
+    /// What the call at the end of a block returned.
+    returned: HashMap<usize, Vec<U256>>,
     /// Parameters and results of effects.
     variables: HashMap<ValueId, U256>,
     /// What follows from them. Emptied whenever one changes.
     computed: HashMap<ValueId, U256>,
+}
+
+struct Runner<'a> {
+    lifted: &'a Lifted,
+    frame: Frame<'a>,
+    calls: usize,
+    machine: Machine<'a>,
     trace: Trace,
     /// What a function must not do whatever the bytecode does.
     defect: Option<String>,
@@ -63,21 +86,43 @@ struct Runner<'a> {
     steps: usize,
 }
 
+impl<'a> Frame<'a> {
+    fn new(function: &'a Function, arguments: Vec<U256>) -> Self {
+        Self {
+            function,
+            arguments,
+            returned: HashMap::new(),
+            variables: HashMap::new(),
+            computed: HashMap::new(),
+        }
+    }
+
+    /// What was assigned to a value that is not computed.
+    fn variable(&self, id: ValueId) -> Option<U256> {
+        match self.function.value(id) {
+            Value::Argument(n) => self.arguments.get(*n).copied(),
+            Value::Returned { block, index } => self.returned.get(block)?.get(*index).copied(),
+            _ => self.variables.get(&id).copied(),
+        }
+    }
+}
+
 impl Runner<'_> {
     fn value(&mut self, id: ValueId) -> U256 {
-        match self.function.value(id) {
+        let function = self.frame.function;
+        match function.value(id) {
             Value::Const(word) => U256::from_be(word),
             Value::Op { op, args } => {
-                if let Some(&known) = self.computed.get(&id) {
+                if let Some(&known) = self.frame.computed.get(&id) {
                     return known;
                 }
                 let args: Vec<U256> = args.iter().map(|&arg| self.value(arg)).collect();
                 let result = self.machine.apply(*op, &args);
                 let result = result.ok().flatten().expect("pure operations succeed");
-                self.computed.insert(id, result);
+                self.frame.computed.insert(id, result);
                 result
             }
-            value => self.variables.get(&id).copied().unwrap_or_else(|| {
+            value => self.frame.variable(id).unwrap_or_else(|| {
                 self.defect = Some(format!("{value:?} is read before it is set"));
                 U256::ZERO
             }),
@@ -85,8 +130,33 @@ impl Runner<'_> {
     }
 
     fn set(&mut self, id: ValueId, value: U256) {
-        self.variables.insert(id, value);
-        self.computed.clear();
+        self.frame.variables.insert(id, value);
+        self.frame.computed.clear();
+    }
+
+    /// Run another function with its own values.
+    fn call(&mut self, block: usize, callee: usize, args: &[ValueId]) -> Result<(), Halt> {
+        if self.calls == MAX_CALLS {
+            return Err(Halt::StepLimit);
+        }
+        let args: Vec<U256> = args.iter().map(|&arg| self.value(arg)).collect();
+        let (function, body) = &self.lifted.functions[callee];
+        if args.len() != function.arguments {
+            self.defect = Some(format!("{} arguments", args.len()));
+        }
+        let caller = std::mem::replace(&mut self.frame, Frame::new(function, args));
+        self.calls += 1;
+        let flow = self.statements(body)?;
+        self.calls -= 1;
+        self.frame = caller;
+        match flow {
+            Flow::Return(items) if Some(items.len()) == function.results => {
+                self.frame.returned.insert(block, items);
+                self.frame.computed.clear();
+            }
+            _ => self.defect = Some(format!("function {callee} does not return its results")),
+        }
+        Ok(())
     }
 
     fn effect(&mut self, op: u8, args: &[ValueId]) -> Result<Option<U256>, Halt> {
@@ -99,8 +169,9 @@ impl Runner<'_> {
         result
     }
 
-    fn block(&mut self, block: usize) -> Result<(), Halt> {
-        let block = &self.function.blocks[block];
+    fn block(&mut self, number: usize) -> Result<Flow, Halt> {
+        let function = self.frame.function;
+        let block = &function.blocks[number];
         for effect in &block.effects {
             let result = self.effect(effect.op, &effect.args)?;
             if let Some(id) = effect.result {
@@ -108,19 +179,33 @@ impl Runner<'_> {
             }
         }
         match &block.exit {
-            Exit::Halt { op, args } => self.effect(*op, args).map(|_| ()),
-            _ => Ok(()),
+            Exit::Halt { op, args } => {
+                self.effect(*op, args)?;
+            }
+            Exit::Call {
+                function,
+                args,
+                next,
+            } => {
+                self.call(number, *function, args)?;
+                if next.is_none() {
+                    self.defect = Some(format!("function {function} returns"));
+                }
+            }
+            Exit::Return(items) => {
+                let items = items.iter().map(|&item| self.value(item));
+                return Ok(Flow::Return(items.collect()));
+            }
+            Exit::Goto(_) | Exit::Branch { .. } => {}
         }
+        Ok(Flow::Next)
     }
 
     fn statements(&mut self, statements: &[Statement]) -> Result<Flow, Halt> {
         for statement in statements {
             self.steps = self.steps.checked_sub(1).ok_or(Halt::StepLimit)?;
             let flow = match statement {
-                Statement::Run(block) => {
-                    self.block(*block)?;
-                    Flow::Next
-                }
+                Statement::Run(block) => self.block(*block)?,
                 Statement::Assign(pairs) => {
                     let new: Vec<U256> = pairs.iter().map(|&(_, id)| self.value(id)).collect();
                     for (&(param, _), new) in pairs.iter().zip(new) {
@@ -162,15 +247,15 @@ impl Runner<'_> {
 fn run_lifted(
     code: &[u8],
     input: &Input,
-    function: &Function,
-    body: &[Statement],
+    lifted: &Lifted,
     steps: usize,
 ) -> Result<(Trace, Halt), String> {
+    let (function, body) = &lifted.functions[0];
     let mut runner = Runner {
-        function,
+        lifted,
+        frame: Frame::new(function, Vec::new()),
+        calls: 0,
         machine: Machine::new(code, input),
-        variables: HashMap::new(),
-        computed: HashMap::new(),
         trace: Trace::new(),
         defect: None,
         steps,
@@ -187,12 +272,15 @@ fn run_lifted(
 fn difference(
     code: &[u8],
     input: &Input,
-    function: &Function,
-    body: &[Statement],
+    lifted: &Lifted,
     max_steps: usize,
 ) -> Result<usize, String> {
-    let (expected, end) = run_bytecode(code, input, max_steps);
-    let (mut found, mut found_end) = run_lifted(code, input, function, body, 4 * max_steps)?;
+    let (expected, mut end, is_full) = run_bytecode(code, input, max_steps);
+    // Only copies know how many items all callers have on the stack.
+    if is_full && lifted.functions.len() > 1 {
+        end = Halt::StepLimit;
+    }
+    let (mut found, mut found_end) = run_lifted(code, input, lifted, 4 * max_steps)?;
     // Steps are counted differently, so if one of them was cut off, only what both did can be compared.
     let is_cut_off = end == Halt::StepLimit || found_end == Halt::StepLimit;
     let common = found.len().min(expected.len());
@@ -233,6 +321,9 @@ struct Tally {
     loops: usize,
     /// Branches with two arms.
     alternatives: usize,
+    /// Internal functions, counted for each external one that calls them.
+    helpers: usize,
+    calls: usize,
     blocks: usize,
     params: usize,
     /// Functions that were not lifted, and why.
@@ -256,6 +347,8 @@ impl Tally {
         self.labels += other.labels;
         self.loops += other.loops;
         self.alternatives += other.alternatives;
+        self.helpers += other.helpers;
+        self.calls += other.calls;
         self.blocks += other.blocks;
         self.params += other.params;
         self.failures.extend(other.failures);
@@ -271,16 +364,9 @@ impl Tally {
     }
 
     /// Run both on `input`.
-    fn compare(
-        &mut self,
-        code: &[u8],
-        input: &Input,
-        function: &Function,
-        body: &[Statement],
-        max_steps: usize,
-    ) {
+    fn compare(&mut self, code: &[u8], input: &Input, lifted: &Lifted, max_steps: usize) {
         self.runs += 1;
-        match difference(code, input, function, body, max_steps) {
+        match difference(code, input, lifted, max_steps) {
             Ok(effects) => self.effects += effects,
             Err(found) => {
                 let selector = hex::encode(&input.calldata[..4]);
@@ -312,70 +398,97 @@ impl Tally {
         }
     }
 
-    fn lift(&mut self, code: &[u8], selector: [u8; 4]) -> Option<(Function, Vec<Statement>)> {
+    fn lift(&mut self, code: &[u8], selector: [u8; 4], mode: Mode) -> Option<Lifted> {
         let insns = disassemble(code);
         let cfg = ControlFlowGraph::build(&insns);
         self.functions += 1;
         let name = hex::encode(selector);
-        let mut fail = |reason: String| self.failures.push(format!("{name}: {reason}"));
         let start = Instant::now();
-        let lifted = lift(&insns, &cfg, selector);
-        let lifted = lifted.inspect_err(|reason| fail(reason.to_string()));
-        let function = match lifted {
-            Ok(function) => function,
-            Err(LiftError::UnknownJump(_)) => {
-                self.unknown_jumps += 1;
-                return None;
+        let program = match mode {
+            Mode::Copies => lift(&insns, &cfg, selector).map(|function| Program {
+                functions: vec![function],
+            }),
+            Mode::Calls => lift_with_calls(&insns, &cfg, selector),
+        };
+        let bodies = program.map(|program| {
+            let functions = program.functions.into_iter();
+            let functions = functions.map(|function| {
+                let body = structure(&function)?;
+                Ok((function, body))
+            });
+            functions.collect::<Result<Vec<_>, StructureError>>()
+        });
+        self.slowest = self.slowest.max(start.elapsed());
+        self.time += start.elapsed();
+        let (count, reason) = match bodies {
+            Ok(Ok(functions)) => {
+                self.helpers += functions.len() - 1;
+                for (function, body) in &functions {
+                    self.count_function(function);
+                    self.count(body);
+                }
+                return Some(Lifted { functions });
             }
-            Err(LiftError::Recursion(_)) => {
-                self.recursive += 1;
-                return None;
+            Ok(Err(reason)) => {
+                let count = match reason {
+                    StructureError::SeveralEntries(_) => &mut self.several_entries,
+                    StructureError::TooDeep => &mut self.too_deep,
+                };
+                (count, reason.to_string())
             }
-            Err(LiftError::TooLarge) => {
-                self.too_large += 1;
-                return None;
+            Err(reason) => {
+                let count = match reason {
+                    LiftError::UnknownJump(_) => &mut self.unknown_jumps,
+                    LiftError::Recursion(_) => &mut self.recursive,
+                    LiftError::TooLarge => &mut self.too_large,
+                    LiftError::NoFunction(_) => panic!("{name}: {reason}"),
+                };
+                (count, reason.to_string())
             }
         };
+        *count += 1;
+        self.failures.push(format!("{name}: {reason}"));
+        None
+    }
+
+    fn count_function(&mut self, function: &Function) {
         self.blocks += function.blocks.len();
         let edges = function.blocks.iter().flat_map(|b| b.exit.edges());
         let params: BTreeMap<_, _> = edges.flat_map(|e| e.assign.iter().copied()).collect();
         self.params += params.len();
-        let body = structure(&function);
-        self.slowest = start.elapsed();
-        self.time += self.slowest;
-        if let Err(reason) = &body {
-            self.failures.push(format!("{name}: {reason}"));
-        }
-        match body {
-            Ok(body) => {
-                self.count(&body);
-                Some((function, body))
-            }
-            Err(StructureError::SeveralEntries(_)) => {
-                self.several_entries += 1;
-                None
-            }
-            Err(StructureError::TooDeep) => {
-                self.too_deep += 1;
-                None
-            }
-        }
+        let calls = function.blocks.iter();
+        let calls = calls.filter(|b| matches!(b.exit, Exit::Call { .. }));
+        self.calls += calls.count();
     }
 }
 
-/// Every function that the dispatcher analysis finds, each on `runs` inputs.
-fn check(code: &[u8], runs: usize) -> Tally {
-    let claims = Claims::new(code);
-    let pool = &claims.pool();
+/// What becomes of internal functions.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Copies,
+    Calls,
+}
+
+const MODES: [Mode; 2] = [Mode::Copies, Mode::Calls];
+
+/// Every function that the dispatcher analysis finds.
+fn selectors(claims: &Claims) -> Vec<[u8; 4]> {
     let selectors = claims.functions.iter().filter_map(|(function, ..)| {
         let mut out = [0; 4];
         hex::decode_to_slice(function.selector.strip_prefix("0x")?, &mut out).ok()?;
         Some(out)
     });
+    selectors.collect()
+}
+
+/// Each of them on `runs` inputs.
+fn check(code: &[u8], runs: usize, mode: Mode) -> Tally {
+    let claims = Claims::new(code);
+    let pool = &claims.pool();
     let mut tally = Tally::default();
     let mut rng = Rng(code.len() as u64);
-    for selector in selectors {
-        let Some((function, body)) = tally.lift(code, selector) else {
+    for selector in selectors(&claims) {
+        let Some(lifted) = tally.lift(code, selector, mode) else {
             continue;
         };
         for n in 0..runs {
@@ -383,7 +496,7 @@ fn check(code: &[u8], runs: usize) -> Tally {
             for _ in 0..n % 3 {
                 input.mutate(&mut rng);
             }
-            tally.compare(code, &input, &function, &body, CONTRACT_STEPS);
+            tally.compare(code, &input, &lifted, CONTRACT_STEPS);
         }
     }
     tally
@@ -392,14 +505,24 @@ fn check(code: &[u8], runs: usize) -> Tally {
 #[test]
 fn lifted_functions_do_what_the_bytecode_does() {
     let contracts = compiled();
-    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 12)));
-    for (label, tally) in &results {
-        assert_eq!(tally.failures, [""; 0], "{label}");
-        assert_eq!(tally.differences, [""; 0], "{label}");
-    }
-    let total = Tally::sum(results.into_iter().map(|(_, tally)| tally));
-    assert!(total.functions > 800 && total.effects > 80_000, "{total:?}");
-    assert!(total.loops > 300 && total.alternatives > 300, "{total:?}");
+    let total = MODES.map(|mode| {
+        let results = in_parallel(&contracts, |(label, code)| (label, check(code, 12, mode)));
+        for (label, tally) in &results {
+            // Copies of a function that calls itself would not end.
+            let is_expected = matches!(mode, Mode::Copies) && label.starts_with("CallsProbe");
+            let mut failures = tally.failures.iter();
+            let is_expected = |f: &&String| is_expected && f.contains("recursive call");
+            assert_eq!(failures.find(|f| !is_expected(f)), None, "{mode:?} {label}");
+            assert_eq!(tally.differences, [""; 0], "{mode:?} {label}");
+        }
+        let total = Tally::sum(results.into_iter().map(|(_, tally)| tally));
+        assert!(total.functions > 800 && total.effects > 80_000, "{total:?}");
+        assert!(total.loops > 300 && total.alternatives > 300, "{total:?}");
+        total
+    });
+    let [copies, calls] = total;
+    assert!(copies.recursive > 20 && calls.recursive == 0, "{copies:?}");
+    assert!(calls.helpers > 4_000, "{calls:?}");
 }
 
 /// Programs with random jumps, whose first block can be a loop.
@@ -411,10 +534,13 @@ fn lifted_programs_do_what_the_bytecode_does() {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let mut tally = Tally::default();
-        if let Some((function, body)) = tally.lift(&code, [0; 4]) {
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
             for _ in 0..8 {
                 let input = Input::random(&mut rng, &[], &pool);
-                tally.compare(&code, &input, &function, &body, GENERATED_STEPS);
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
             }
         }
         tally
@@ -452,10 +578,13 @@ fn lifted_mutants_do_what_the_bytecode_does() {
         } else {
             rng.pick(&selectors)
         };
-        if let Some((function, body)) = tally.lift(&code, selector) {
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, selector, mode) else {
+                continue;
+            };
             for _ in 0..20 {
                 let input = Input::random(&mut rng, &[selector], &interesting_words());
-                tally.compare(&code, &input, &function, &body, CONTRACT_STEPS);
+                tally.compare(&code, &input, &lifted, CONTRACT_STEPS);
             }
         }
         tally
@@ -468,48 +597,73 @@ fn lifted_mutants_do_what_the_bytecode_does() {
 /// Each way to damage a lifted function has to be noticed, or the tests above would show nothing.
 #[test]
 fn wrong_functions_are_noticed() {
-    let mut noticed: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut noticed: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (_, code) in compiled().iter().step_by(7) {
         let claims = Claims::new(code);
         for (entry, ..) in &claims.functions {
             let mut selector = [0; 4];
             let digits = entry.selector.trim_start_matches("0x");
             hex::decode_to_slice(digits, &mut selector).expect("selector");
-            let Some((function, body)) = Tally::default().lift(code, selector) else {
-                continue;
-            };
             let mut rng = Rng(7);
             let pool = claims.pool();
             let inputs = (0..60).map(|_| Input::random(&mut rng, &[selector], &pool));
             let inputs: Vec<Input> = inputs.collect();
-            for (kind, function, body) in damaged(&function, &body) {
-                let differs = |input| difference(code, input, &function, &body, 5_000).is_err();
-                let count = noticed.entry(kind).or_default();
-                count.0 += usize::from(inputs.iter().any(differs));
-                count.1 += 1;
+            for mode in MODES {
+                let Some(lifted) = Tally::default().lift(code, selector, mode) else {
+                    continue;
+                };
+                for (kind, lifted) in damaged(&lifted) {
+                    let differs = |input| difference(code, input, &lifted, 5_000).is_err();
+                    let count = noticed.entry(format!("{kind}, {mode:?}")).or_default();
+                    count.0 += usize::from(inputs.iter().any(differs));
+                    count.1 += 1;
+                }
             }
         }
     }
     println!("{noticed:?}");
-    assert_eq!(noticed.len(), 5);
+    assert_eq!(noticed.len(), 5 + 7);
     for (kind, (noticed, all)) in noticed {
         // It takes an input that reaches the damage, and for loops one with a second turn.
         assert!(noticed * 3 > all, "{kind}: {noticed} of {all}");
     }
 }
 
-/// `function` with one thing changed, for every kind of change that applies to it.
-fn damaged(
-    function: &Function,
-    body: &[Statement],
-) -> Vec<(&'static str, Function, Vec<Statement>)> {
+/// `lifted` with one thing changed, for every kind of change that applies to one of its functions.
+fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
     let mut out = Vec::new();
     let mut change = |kind, edit: &dyn Fn(&mut Function, &mut Vec<Statement>) -> bool| {
-        let (mut function, mut body) = (function.clone(), body.to_vec());
-        if edit(&mut function, &mut body) {
-            out.push((kind, function, body));
+        let mut lifted = lifted.clone();
+        if lifted.functions.iter_mut().any(|(f, body)| edit(f, body)) {
+            out.push((kind, lifted));
         }
     };
+    // The first item that differs from the one before it, and that one.
+    let swap = |items: &mut Vec<ValueId>| {
+        let at = items.windows(2).position(|pair| pair[0] != pair[1]);
+        at.is_some_and(|at| {
+            items.swap(at, at + 1);
+            true
+        })
+    };
+    change("swapped arguments", &|function, _| {
+        function
+            .blocks
+            .iter_mut()
+            .any(|block| match &mut block.exit {
+                Exit::Call { args, .. } => swap(args),
+                _ => false,
+            })
+    });
+    change("swapped results", &|function, _| {
+        function
+            .blocks
+            .iter_mut()
+            .any(|block| match &mut block.exit {
+                Exit::Return(items) => swap(items),
+                _ => false,
+            })
+    });
     change("missing effect", &|function, _| {
         let mut blocks = function.blocks.iter_mut();
         let block = blocks.find(|b| b.effects.iter().any(|e| e.result.is_none()));
@@ -583,7 +737,11 @@ fn lifted_corpus() {
     let text = std::fs::read_to_string(path).expect("corpus file");
     let totals_only = std::env::var_os("ORACLE_TOTALS_ONLY").is_some();
     let contracts = parse(text.lines());
-    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 10)));
+    let mode = match std::env::var_os("LIFT_COPIES") {
+        Some(_) => Mode::Copies,
+        None => Mode::Calls,
+    };
+    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 10, mode)));
     let mut total = Tally::default();
     for (label, tally) in results {
         if !totals_only {
@@ -597,4 +755,73 @@ fn lifted_corpus() {
         "{} contracts, {differences} functions differ, {total:?}",
         contracts.len()
     );
+}
+
+/// solc says where its internal functions are and how many items they take and return.
+#[test]
+fn internal_functions_are_the_ones_that_the_compiler_made() {
+    let rows = include_str!("../fixtures/internal_functions/matrix.txt").lines();
+    let contracts = parse(rows.filter(|row| !row.starts_with('#')));
+    let mut count = 0;
+    for (label, code) in &contracts {
+        let (label, truth) = label.rsplit_once(' ').expect("functions");
+        let mut found = internal_functions(code);
+        for function in truth.split(',') {
+            let fields: Vec<&str> = function.split(':').collect();
+            let [name, address, arguments, results] = fields[..] else {
+                panic!("{function}");
+            };
+            let [address, mut arguments, mut results] =
+                [address, arguments, results].map(|n| n.parse::<usize>().expect("a number"));
+            // solc has no numbers for the getters of legacy code and says 0.
+            let getters = [("@total_", 0), ("@balances_", 1), ("@grid_", 2)];
+            if let Some((_, keys)) = getters.iter().find(|(getter, _)| name.starts_with(getter)) {
+                (arguments, results) = (*keys, 1);
+            }
+            let here: Vec<_> = found.iter().filter(|f| f.0 == address).copied().collect();
+            // Code from Yul jumps to these without an address to return to.
+            let can_be_missed = ["external_fun_", "revert_error_", "panic_error_"]
+                .iter()
+                .any(|kind| name.starts_with(kind));
+            assert!(!here.is_empty() || can_be_missed, "{label} {function}");
+            for f in here {
+                let is_same = f.1 == arguments && f.2.is_none_or(|n| n == results);
+                assert!(is_same, "{label} {function}: {f:?}");
+                found.remove(&f);
+                count += 1;
+            }
+        }
+        assert!(found.is_empty(), "{label}: no functions of solc: {found:?}");
+    }
+    assert!(count > 500, "{count}");
+}
+
+/// Prints the internal functions of each contract: address, arguments, and results (`-` if it never returns).
+#[test]
+#[ignore = "needs ORACLE_CORPUS"]
+fn internal_functions_corpus() {
+    let path = std::env::var("ORACLE_CORPUS").expect("ORACLE_CORPUS");
+    let text = std::fs::read_to_string(path).expect("corpus file");
+    let contracts = parse(text.lines());
+    let results = in_parallel(&contracts, |(label, code)| {
+        let functions = internal_functions(code)
+            .into_iter()
+            .map(|(pc, args, results)| {
+                let results = results.map_or("-".into(), |n| n.to_string());
+                format!(" {pc}:{args}:{results}")
+            });
+        format!("{label}{}", functions.collect::<String>())
+    });
+    results.iter().for_each(|line| println!("{line}"));
+}
+
+/// Address, arguments, and results, if it returns.
+fn internal_functions(code: &[u8]) -> BTreeSet<(usize, usize, Option<usize>)> {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let programs = Claims::new(code).selectors().into_iter();
+    let programs = programs.filter_map(|s| lift_with_calls(&insns, &cfg, s).ok());
+    let functions = programs.flat_map(|p| p.functions.into_iter().skip(1));
+    let functions = functions.map(|f| (f.blocks[0].pc, f.arguments, f.results));
+    functions.collect()
 }
