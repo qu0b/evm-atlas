@@ -4,7 +4,8 @@
 //! not copied. An index without it looks like any other, only with less progress in it.
 
 use crate::progress::{SegmentManifest, SegmentManifestEntry};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -22,7 +23,27 @@ pub fn check_replaces(path: &Path, new: &SegmentManifest, withdrawn: &[String]) 
     })
 }
 
-/// The same before the hours that a promotion can take. This only looks for the files, and leaves
+/// Refuse to replace the report at `path` by one of another chain. The commands assume mainnet, so
+/// this is what happens if somebody forgets the option. A file that is no report is not one of
+/// another chain, and can be written again from the segments.
+pub fn check_chain(path: &Path, chain_id: u64) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Report {
+        chain_id: u64,
+    }
+    let previous = fs::read(path).ok();
+    let previous = previous.and_then(|json| serde_json::from_slice::<Report>(&json).ok());
+    let known = previous.map_or(chain_id, |report| report.chain_id);
+    ensure!(
+        known == chain_id,
+        "{} is the report of chain {known}, not of chain {chain_id}; \
+         give --chain-id {known}, or write to another place",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The same as [`check_replaces`] before the hours that a promotion can take. This only looks for the files, and leaves
 /// out those that are not listed by their path in the bucket, as `progress rollup` may do.
 pub(super) fn check_files(path: &Path, segments_dir: &Path, withdrawn: &[String]) -> Result<()> {
     check_previous(path, withdrawn, |segment| {

@@ -641,6 +641,8 @@ impl AtlasStore {
     /// Compute an overarching [`ProgressReport`] directly from the local SQLite store
     /// (`bytecodes`, `addresses`, `verified_ground_truth`, and `decompilations`).
     pub fn progress_report(&self) -> Result<ProgressReport> {
+        // One snapshot for all tables, because another process may be adding contracts.
+        let _snapshot = self.conn.unchecked_transaction()?;
         // Addresses stay text: `ingest-jsonl` stores whatever the input calls an address.
         let mut rollup = Rollup::<String>::new();
 

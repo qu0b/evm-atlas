@@ -32,7 +32,7 @@ mod confirm;
 mod previous;
 mod staging;
 
-pub use previous::check_replaces;
+pub use previous::{check_chain, check_replaces};
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -148,6 +148,39 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     file.write_all(content)
         .with_context(|| format!("failed to write {}", path.display()))?;
     temp.rename(path)
+}
+
+/// The path of a segment in the bucket that `segments_dir` is a part of, such as
+/// `segments/indexed/<file>`. `None` if the segment is not in that directory.
+fn path_in_bucket(segment: &Path, segments_dir: &Path) -> Option<String> {
+    let mut path = String::from("segments");
+    for name in segment.strip_prefix(segments_dir).ok()? {
+        path.push('/');
+        path.push_str(&name.to_string_lossy());
+    }
+    Some(path)
+}
+
+/// List the segments that are in `segments/` next to the directory of `manifest_path` by their path
+/// in the bucket, however the caller named them. A published manifest shows nothing of the machine
+/// that wrote it, and `promote` finds the files again. Creates the directory, because only one that
+/// exists has a place next to it.
+pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) -> Result<()> {
+    let index_dir = parent_dir(manifest_path);
+    let index_dir = fs::create_dir_all(index_dir)
+        .and_then(|()| index_dir.canonicalize())
+        .with_context(|| format!("failed to create {}", index_dir.display()))?;
+    let Some(bucket) = index_dir.parent() else {
+        return Ok(());
+    };
+    let segments_dir = bucket.join("segments");
+    for entry in &mut manifest.segments {
+        let segment = Path::new(&entry.path).canonicalize().ok();
+        if let Some(path) = segment.and_then(|path| path_in_bucket(&path, &segments_dir)) {
+            entry.path = path;
+        }
+    }
+    Ok(())
 }
 
 /// Every promotion locks this file in its index directory.
@@ -334,7 +367,9 @@ fn promote_staging_saving_every(
         store => store.as_ref(),
     };
     let manifest_path = opts.index_dir.join("manifest.json");
+    let progress_path = opts.index_dir.join("progress.json");
     previous::check_files(&manifest_path, &opts.segments_dir, &opts.withdrawn)?;
+    check_chain(&progress_path, opts.chain_id)?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -418,22 +453,16 @@ fn promote_staging_saving_every(
         opts.chain_id,
     )?;
     check_replaces(&manifest_path, &manifest, &opts.withdrawn)?;
+    check_chain(&progress_path, opts.chain_id)?;
 
     // Normalize manifest segment paths to portable bucket-relative keys (`segments/<kind>/<file>`)
     // so published index/manifest.json never leaks local runner filesystem paths.
     for entry in &mut manifest.segments {
-        let p = Path::new(&entry.path);
-        if let Ok(rel) = p.strip_prefix(&opts.segments_dir) {
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            entry.path = format!("segments/{rel_posix}");
+        if let Some(path) = path_in_bucket(Path::new(&entry.path), &opts.segments_dir) {
+            entry.path = path;
         }
     }
 
-    let progress_path = opts.index_dir.join("progress.json");
     write_json_atomic(&manifest_path, &manifest)?;
     write_json_atomic(&progress_path, &progress)?;
 
