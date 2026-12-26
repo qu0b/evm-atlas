@@ -9,17 +9,20 @@ mod hostile;
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
+use evm_re::opcode::{OpcodeInfo, decode_opcode};
 use hostile::{MAX_CODE_LEN, push2, shifting_stacks, tables_behind_a_table};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const STOP: u8 = 0x00;
+const DIV: u8 = 0x04;
 const EXP: u8 = 0x0a;
 const LT: u8 = 0x10;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const NOT: u8 = 0x19;
+const SHL: u8 = 0x1b;
 const CALLVALUE: u8 = 0x34;
 const CALLDATALOAD: u8 = 0x35;
 const POP: u8 = 0x50;
@@ -33,6 +36,7 @@ const PUSH1: u8 = 0x60;
 const PUSH4: u8 = 0x63;
 const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
+const REVERT: u8 = 0xfd;
 
 /// CPU time of this thread, which other processes do not change. Elsewhere than on Linux, wall time.
 fn cpu_time(start: Instant) -> Duration {
@@ -41,16 +45,21 @@ fn cpu_time(start: Instant) -> Duration {
     nanos.map_or_else(|| start.elapsed(), Duration::from_nanos)
 }
 
-/// `limit` is in seconds, for a build without optimizations. Those take about ten times as long as
-/// release builds.
-fn assert_fast(name: &str, code: &[u8], limit: u64) {
+/// CPU time for the report on `code` and for its skeleton.
+fn time_of(code: &[u8]) -> Duration {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
     let start = Instant::now();
     let before = cpu_time(start);
     let names = BTreeMap::new();
     let analysis = analyze_bytecode(code).0;
     drop(emit_solidity_skeleton(&analysis, &names, &names));
-    let taken = cpu_time(start).saturating_sub(before);
+    cpu_time(start).saturating_sub(before)
+}
+
+/// `limit` is in seconds, for a build without optimizations. Those take about ten times as long as
+/// release builds.
+fn assert_fast(name: &str, code: &[u8], limit: u64) {
+    let taken = time_of(code);
     println!("{name}, {} bytes: {taken:?}", code.len());
     assert!(
         taken <= Duration::from_secs(limit),
@@ -97,22 +106,105 @@ fn functions_that_branch_on_a_value_negated_many_times() {
     assert_fast("negations", &code, 10);
 }
 
-/// `x ** x` on constants, in a loop that enters its blocks with one more return address on the stack
-/// on every turn. An exponent has up to 256 bits, so one instruction can take hundreds of
-/// multiplications.
+/// `piece` behind `code`, as often as it fits into `len` bytes, in a loop that enters its blocks with one more return
+/// address on the stack on every turn.
+fn deepening_loop(mut code: Vec<u8>, piece: &[u8], len: usize) -> Vec<u8> {
+    let body = code.len();
+    code.push(JUMPDEST);
+    code.extend(repeat_to(len - body - 10, piece));
+    code.extend(push2(body));
+    code.extend([DUP1, JUMP]);
+    code
+}
+
+/// The largest word, raised to its own power again and again. An exponent has up to 256 bits, so one
+/// instruction can take hundreds of multiplications.
+fn powers() -> Vec<u8> {
+    [&[PUSH0, NOT][..], &[DUP1, EXP].repeat(28), &[POP]].concat()
+}
+
 #[test]
 fn powers_with_large_exponents() {
-    // The largest word, raised to its own power again and again.
-    let powers = [&[JUMPDEST, PUSH0, NOT][..], &[DUP1, EXP].repeat(28), &[POP]].concat();
+    let piece = [&[JUMPDEST][..], &powers()].concat();
     // On its own, and as the body of many functions.
-    for (mut code, limit) in [(Vec::new(), 5), (dispatcher(300), 25)] {
-        let body = code.len();
-        code.push(JUMPDEST);
-        code.extend(repeat_to(MAX_CODE_LEN - body - 10, &powers));
-        code.extend(push2(body));
-        code.extend([DUP1, JUMP]);
+    for (prefix, limit) in [(Vec::new(), 5), (dispatcher(300), 25)] {
+        let code = deepening_loop(prefix, &piece, MAX_CODE_LEN);
         assert_fast("powers", &code, limit);
     }
+}
+
+/// The same behind the selector of an error, where a pass may look for the `REVERT` that returns it.
+#[test]
+fn powers_on_the_way_to_a_revert() {
+    // JUMPDEST; mstore(0, 0x12345678 << 224)
+    let stores_error = [
+        &[JUMPDEST, PUSH4, 0x12, 0x34, 0x56, 0x78][..],
+        &[PUSH1, 0xe0, SHL, PUSH0, MSTORE],
+    ];
+    // The jump may land on each of them.
+    let mut code = vec![PUSH1, 0x80, PUSH1, 0x40, MSTORE, PUSH0, CALLDATALOAD, JUMP];
+    let piece = [&stores_error.concat()[..], &powers()].concat();
+    code.extend(repeat_to(MAX_CODE_LEN - code.len() - 4, &piece));
+    code.extend([PUSH1, 4, PUSH0, REVERT]);
+    assert_fast("powers before a revert", &code, 3);
+}
+
+/// The largest word, divided by 1 again and again. The quotient has 256 bits, so one instruction takes
+/// hundreds of rounds if it is divided bit by bit.
+#[test]
+fn quotients_of_large_words() {
+    let ones = [&[JUMPDEST, PUSH1, 1][..], &[DUP1; 27]].concat();
+    let piece = [&ones[..], &[PUSH0, NOT], &[DIV; 28], &[POP]].concat();
+    let code = deepening_loop(Vec::new(), &piece, MAX_CODE_LEN);
+    assert_fast("quotients", &code, 5);
+}
+
+/// A loop of blocks that are full of `op`, each time with the same operands: a copy of the last of the 17 `words`, and
+/// on top of it copies of the one below.
+fn loop_with(op: OpcodeInfo, words: &[u8]) -> Vec<u8> {
+    let copies = (0..op.inputs).map(|taken| if taken == 0 { DUP1 } else { DUP1 + taken + 1 });
+    let once = copies.chain([op.byte, POP]).collect::<Vec<_>>();
+    let piece = [&[JUMPDEST][..], words, &repeat_to(110, &once), &[POP; 17]].concat();
+    deepening_loop(vec![PUSH1, 0x80, PUSH1, 0x40, MSTORE], &piece, 6_000)
+}
+
+/// Limits count instructions, so none may hide a long computation. `EXP` did, and once it was left out, `DIV` was
+/// added next to it and did the same. This tries all that compute one word from others.
+#[test]
+fn no_arithmetic_on_constants_takes_much_longer_than_the_rest() {
+    let words = |below: &[u8], top: &[u8]| [below, &[DUP1; 15], top].concat();
+    let operands = [
+        words(&[PUSH0, NOT], &[PUSH1, 1]), // the largest word and 1, for long quotients
+        words(&[PUSH0, NOT], &[DUP1]),     // only the largest word, for long powers
+        words(&[PUSH1, 0x40], &[DUP1]),
+    ];
+    let ops = (0x01..0x20)
+        .map(decode_opcode)
+        .filter(|op| !op.is_unknown());
+    let programs = ops.flat_map(|op| {
+        operands
+            .each_ref()
+            .map(|words| (op.name, loop_with(op, words)))
+    });
+    let timed: Vec<_> = programs
+        .map(|(name, code)| (time_of(&code), name, code))
+        .collect();
+    let mut times: Vec<_> = timed.iter().map(|(time, name, _)| (*time, name)).collect();
+    times.sort_unstable();
+    // The clock may tick only every 4 ms.
+    let limit = (times[times.len() / 2].0 * 4).max(Duration::from_millis(50));
+    println!(
+        "{} programs, limit {limit:?}, slowest {:?}",
+        times.len(),
+        &times[times.len() - 4..]
+    );
+    // Again, because a busy machine makes a program look slow now and then.
+    let is_slow = |code: &[u8]| (0..3).all(|_| time_of(code) > limit);
+    let slow = timed
+        .iter()
+        .filter(|(time, _, code)| *time > limit && is_slow(code));
+    let slow: Vec<_> = slow.map(|(time, name, _)| (name, time)).collect();
+    assert!(slow.is_empty(), "limit {limit:?}, but {slow:?}");
 }
 
 /// Behind a jump to an unknown target, every block may be entered on its own. What the whole contract
