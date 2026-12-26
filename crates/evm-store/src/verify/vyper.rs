@@ -10,7 +10,7 @@ use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
     run_and_read, run_standard_json, validate_source_path,
 };
-use super::{ImmutableRange, SubmissionBundle};
+use super::{ImmutableRange, SubmissionBundle, used_settings};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -49,7 +49,7 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     if submission.optimizer_runs.is_some() || submission.via_ir {
         bail!("optimizer_runs and via_ir do not apply to Vyper; use compiler_settings");
     }
-    let Some(given) = &submission.compiler_settings else {
+    let Some(settings) = used_settings(submission) else {
         let mut settings = Map::new();
         if let Some(evm_version) = &submission.evm_version {
             settings.insert("evmVersion".into(), json!(evm_version));
@@ -58,12 +58,6 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     };
     if submission.evm_version.is_some() {
         bail!("compiler_settings replaces evm_version; set one or the other");
-    }
-    let mut settings = given.clone();
-    // Present in settings copied from a compiler input, without effect on code. Vyper has no
-    // libraries to link.
-    for key in ["outputSelection", "compilationTarget", "libraries"] {
-        settings.remove(key);
     }
     if let Some(key) = settings
         .keys()

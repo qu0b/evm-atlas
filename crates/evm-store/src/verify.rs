@@ -69,6 +69,27 @@ fn is_vyper(submission: &SubmissionBundle) -> bool {
     submission.language.eq_ignore_ascii_case("vyper")
 }
 
+/// Settings that are in copies of a compiler input or metadata file and have no effect on the code.
+/// They are neither given to the compiler nor published. Vyper has no libraries to link.
+fn unused_settings(submission: &SubmissionBundle) -> &'static [&'static str] {
+    if is_vyper(submission) {
+        &["outputSelection", "compilationTarget", "libraries"]
+    } else {
+        &["outputSelection", "compilationTarget"]
+    }
+}
+
+/// The `compiler_settings` without [`unused_settings`].
+fn used_settings(
+    submission: &SubmissionBundle,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut settings = submission.compiler_settings.clone()?;
+    for key in unused_settings(submission) {
+        settings.remove(*key);
+    }
+    Some(settings)
+}
+
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
 pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 
@@ -193,12 +214,16 @@ impl SubmissionBundle {
     /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
     ///
     /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
-    /// one with the same name replaces, a `compiled_runtime_hex` that is not even hex. The same
-    /// submission also gets the same digest, however its JSON was written.
+    /// one with the same name replaces, an `outputSelection`, a `compiled_runtime_hex` that is not even
+    /// hex. The same submission also gets the same digest, however its JSON was written.
+    ///
+    /// What remains can still have text without effect: comments, and nested settings that a compiler
+    /// ignores. solc refuses unknown ones, but 0.5.0 and older versions do not.
     pub fn published(&self) -> Result<Vec<u8>> {
         let used = Self {
             immutable_ranges: Vec::new(),
             compiled_runtime_hex: String::new(),
+            compiler_settings: used_settings(self),
             ..self.clone()
         };
         Ok(serde_json::to_vec(&used)?)
@@ -838,6 +863,47 @@ mod tests {
         assert!(r1_imm.accepted);
         assert_eq!(r1_imm.tier, Some(VerificationTier::BytecodeExecMatch));
         assert_eq!(r1_imm.masked_bytes, 20);
+    }
+
+    /// Settings that the compiler does not get could hold anything, and nobody would have seen it.
+    #[test]
+    fn a_published_bundle_has_the_settings_that_the_compiler_gets() {
+        let check = |language: &str, file: &str, settings: serde_json::Value, kept: &[&str]| {
+            let bundle: SubmissionBundle = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
+                "language": language, "compiler": language, "compiler_version": "0.4.0",
+                "sources": {file: ""}, "compiler_settings": settings,
+            }))
+            .unwrap();
+            let published: SubmissionBundle =
+                serde_json::from_slice(&bundle.published().unwrap()).unwrap();
+            let left = published.compiler_settings.clone().unwrap();
+            assert_eq!(left.keys().collect::<Vec<_>>(), kept, "{language}");
+            let input = |bundle: &SubmissionBundle| {
+                if is_vyper(bundle) {
+                    build_vyper_standard_json(bundle).unwrap()
+                } else {
+                    build_solc_standard_json(bundle).unwrap()
+                }
+            };
+            assert_eq!(input(&published), input(&bundle), "{language}");
+            assert_eq!(published.published().unwrap(), bundle.published().unwrap());
+        };
+        let copied = |more: serde_json::Value| {
+            let mut settings = serde_json::json!({
+                "outputSelection": {"*": {"*": ["*"]}}, "compilationTarget": {"A": "A"},
+                "libraries": {"A.sol": {"L": "0x1111111111111111111111111111111111111111"}},
+            });
+            let more = more.as_object().unwrap().clone();
+            settings.as_object_mut().unwrap().extend(more);
+            settings
+        };
+        // Libraries change the code of a Solidity contract.
+        let solc = copied(serde_json::json!({"viaIR": true}));
+        check("Solidity", "A.sol", solc, &["libraries", "viaIR"]);
+        let vyper = copied(serde_json::json!({"optimize": "gas"}));
+        check("Vyper", "A.vy", vyper, &["optimize"]);
+        check("solidity", "A.sol", serde_json::json!({}), &[]);
     }
 
     #[test]
