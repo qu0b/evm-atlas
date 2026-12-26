@@ -1,4 +1,4 @@
-use crate::util::{parse_block_num, rpc_call};
+use crate::util::{http_client, parse_block_num, printable, rpc_call};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyInfo;
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
@@ -6,7 +6,6 @@ use evm_store::AtlasStore;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
@@ -19,11 +18,18 @@ const MAX_PROXY_FOLLOW_DEPTH: usize = 4;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// One or more Ethereum addresses (0x...)
+    /// One or more addresses (0x...) on the chain of the node. A database holds one chain
     #[arg(required = true)]
     pub addresses: Vec<String>,
-    #[arg(long, env = "ETH_RPC_URL", default_value = "http://127.0.0.1:8545")]
+    // `--help` would print the value of the variable, which can have an API key in it.
+    #[arg(
+        long,
+        env = "ETH_RPC_URL",
+        hide_env_values = true,
+        default_value = "http://127.0.0.1:8545"
+    )]
     pub rpc: String,
+    /// Block number, or `latest`, `safe`, `finalized` or `earliest`
     #[arg(long, default_value = "latest")]
     pub block: String,
     #[arg(long, default_value = "data/atlas.db")]
@@ -126,17 +132,60 @@ fn resolve_beacon_impl(
         .unwrap_or_else(|| beacon_addr.to_string())
 }
 
+/// The number of the block that `tag` stands for now. `None` if it has none that lasts: `pending`
+/// is a block that can still change.
+fn block_of_tag(client: &reqwest::blocking::Client, rpc: &str, tag: &str) -> Result<Option<u64>> {
+    let number = match tag {
+        "latest" => rpc_call(client, rpc, "eth_blockNumber", json!([]))?,
+        "safe" | "finalized" | "earliest" => {
+            rpc_call(client, rpc, "eth_getBlockByNumber", json!([tag, false]))?
+                .get("number")
+                .cloned()
+                .unwrap_or_default()
+        }
+        _ => return Ok(None),
+    };
+    let number = number.as_str().and_then(parse_block_num);
+    number.map(Some).context("the node sent no block number")
+}
+
+/// The chain that the node is on. Without it, the code of any network would be stored as mainnet's.
+fn chain_of_node(client: &reqwest::blocking::Client, rpc: &str) -> Result<u64> {
+    rpc_call(client, rpc, "eth_chainId", json!([]))?
+        .as_str()
+        .and_then(parse_block_num)
+        .context("the node sent no chain ID")
+}
+
 struct Fetcher<'a> {
     client: &'a reqwest::blocking::Client,
     rpc: &'a str,
     store: &'a mut AtlasStore,
-    block_tag: &'a str,
+    /// The block to read, as the node takes it. A number if it is known, because a tag can stand for
+    /// another block in the next request.
+    block_tag: String,
     block_num: Option<u64>,
     json: bool,
     follow_proxy: bool,
 }
 
 impl Fetcher<'_> {
+    /// Read `block` from now on, a number or a tag.
+    fn set_block(&mut self, block: &str) {
+        self.block_num = match parse_block_num(block) {
+            Some(number) => Some(number),
+            None => block_of_tag(self.client, self.rpc, block).unwrap_or_else(|err| {
+                let err = printable(&format!("{err:#}"));
+                eprintln!("warning: failed to look up block {block:?}: {err}");
+                None
+            }),
+        };
+        self.block_tag = match self.block_num {
+            Some(number) => format!("0x{number:x}"),
+            None => block.to_string(),
+        };
+    }
+
     fn resolve_proxy_impl(&self, addr: &str, proxy: &ProxyInfo) -> Option<String> {
         if let Some(static_target) = &proxy.static_target {
             let normalized = static_target.to_ascii_lowercase();
@@ -170,7 +219,7 @@ impl Fetcher<'_> {
                     self.client,
                     self.rpc,
                     &probed,
-                    self.block_tag,
+                    &self.block_tag,
                 ));
             }
             return Some(probed);
@@ -207,12 +256,27 @@ impl Fetcher<'_> {
             "rpc",
             proxy_impl.as_deref(),
         )?;
+        if self.block_num.is_none() {
+            eprintln!(
+                "warning: {addr}: stored without a block number, so it replaces any other code, \
+                 even newer code"
+            );
+        }
+        if let Some((kept, Some(block))) = self.store.code_at(addr)?
+            && kept != analysis.codehash
+        {
+            eprintln!(
+                "{addr}: the catalog keeps the code of block {block}, which is newer; \
+                 use --codehash {} for the code fetched now",
+                analysis.codehash
+            );
+        }
 
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&analysis)?);
+            crate::util::print(&format!("{}\n", serde_json::to_string_pretty(&analysis)?))?;
         } else {
-            println!(
-                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}",
+            crate::util::print(&format!(
+                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}\n",
                 addr,
                 &analysis.codehash[..14],
                 analysis.raw_len,
@@ -225,7 +289,7 @@ impl Fetcher<'_> {
                     .as_deref()
                     .map(|p| format!(" impl={p}"))
                     .unwrap_or_default()
-            );
+            ))?;
         }
         Ok(proxy_impl)
     }
@@ -252,29 +316,16 @@ impl Fetcher<'_> {
 
 pub fn run(args: Args) -> Result<()> {
     let addresses = normalize_address_args(&args.addresses)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
-    let mut store = AtlasStore::open(&args.db)?;
-    let block_tag = if let Some(n) = parse_block_num(&args.block) {
-        format!("0x{n:x}")
-    } else {
-        args.block.clone()
-    };
-    let block_num_opt = if block_tag == "latest" {
-        rpc_call(&client, &args.rpc, "eth_blockNumber", json!([]))
-            .ok()
-            .and_then(|v| v.as_str().and_then(parse_block_num))
-    } else {
-        parse_block_num(&block_tag)
-    };
-
+    let client = http_client()?;
+    let chain_id =
+        chain_of_node(&client, &args.rpc).context("failed to look up the chain of the node")?;
+    let mut store = AtlasStore::open(&args.db)?.on_chain(chain_id)?;
     let mut fetcher = Fetcher {
         client: &client,
         rpc: &args.rpc,
         store: &mut store,
-        block_tag: &block_tag,
-        block_num: block_num_opt,
+        block_tag: String::new(),
+        block_num: None,
         json: args.json,
         follow_proxy: args.follow_proxy,
     };
@@ -283,6 +334,8 @@ pub fn run(args: Args) -> Result<()> {
         if !visited.insert(addr.clone()) {
             continue;
         }
+        // Again for each address: a long list takes hours, and nodes forget the state of old blocks.
+        fetcher.set_block(&args.block);
         let impl_addr = fetcher.fetch_one(&addr)?;
         fetcher.follow_proxy(impl_addr, &mut visited, 0)?;
     }
@@ -373,5 +426,6 @@ mod tests {
         assert_eq!(parse_abi_address(&format!("0x{:0>64}", "")), None);
         assert_eq!(parse_abi_address(&format!("0x{:0>62}", "abcd")), None);
         assert_eq!(parse_abi_address("0x123"), None);
+        assert_eq!(parse_abi_address(&format!("0x{:0>64}", "xyz")), None);
     }
 }

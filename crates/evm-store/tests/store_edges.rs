@@ -1,8 +1,10 @@
 use evm_re::ContractAnalysis;
 use evm_re::proxy::ProxyKind;
 use evm_re::selector::{EventTopic, FunctionEntry, Mutability};
-use evm_store::{AtlasStore, StoreStats, normalize_address, normalize_hex_lower};
-use std::path::PathBuf;
+use evm_store::dataset::{ExportIndexedOptions, export_indexed_segment};
+use evm_store::{AtlasStore, MAX_BYTECODE_LEN, StoreStats, normalize_address, normalize_hex_lower};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -457,6 +459,43 @@ fn persists_proxy_implementation_updates_idempotently() {
     assert_eq!(stats.total_addresses, 1);
 }
 
+/// Clones share one codehash, so a list of contracts must not depend on how many there are.
+#[test]
+fn a_selector_lists_contracts_in_order_with_their_first_address() {
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let address = |n: u32| format!("0x{n:040x}");
+    let mut expected = Vec::new();
+    for n in 0..6u32 {
+        let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, [0xaa, 0xbb, 0xcc, n as u8]], None);
+        // The first one is on no address, and later addresses of the others sort before the first.
+        let addresses = [100 + n, 50 + n, 200 + n, n];
+        let known = if n == 0 { &[][..] } else { &addresses[..] };
+        for (block, &at) in known.iter().enumerate() {
+            let block = Some(block as u64);
+            store
+                .upsert_bytecode(&code, Some(&address(at)), block, "test", None)
+                .unwrap();
+        }
+        let codehash = store
+            .upsert_bytecode(&code, None, None, "test", None)
+            .unwrap()
+            .codehash;
+        expected.push((
+            codehash,
+            known.first().map(|&at| address(at)).unwrap_or_default(),
+        ));
+    }
+    expected.sort();
+    for limit in 0..8 {
+        let found = store.find_by_selector("0x18160ddd", limit).unwrap();
+        assert_eq!(found, expected[..limit.min(6)], "limit {limit}");
+    }
+    assert_eq!(
+        store.find_by_selector("0x18160ddd", usize::MAX).unwrap(),
+        expected
+    );
+}
+
 #[test]
 fn indexes_shared_and_unique_selectors_with_limits() {
     let mut store = AtlasStore::open_in_memory().unwrap();
@@ -900,6 +939,287 @@ fn updates_block_number_proxy_impl_and_codehash_on_reupsert() {
     assert_eq!(old.raw_bytecode, code_a);
 }
 
+type Link = (String, Option<i64>, String, Option<String>);
+
+/// Codehash, block, source, and implementation of the only address in a catalog.
+fn only_link(db_path: &Path) -> Link {
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .query_row(
+            "SELECT codehash, block_number, source, proxy_impl_addr FROM addresses",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn the_newest_block_decides_in_every_order() {
+    let address = "0x00000000000000000000000000000000000000d1";
+    // The first code comes back at the end, as after a delegation that was withdrawn.
+    let rows: [(u8, u64); 4] = [(1, 10), (2, 20), (3, 30), (1, 40)];
+    let mut orders = 0;
+    for order in 0..4usize.pow(4) {
+        let picks: Vec<usize> = (0..4).map(|i| order / 4usize.pow(i) % 4).collect();
+        if (0..4).any(|i| !picks.contains(&i)) {
+            continue;
+        }
+        orders += 1;
+        let tmp = TempStoreDir::new("block-order");
+        let mut store = AtlasStore::open(&tmp.db_path()).unwrap();
+        let mut newest = 0;
+        for i in picks {
+            let (code, block) = rows[i];
+            store
+                .upsert_bytecode(
+                    &[0x60, code, 0x00],
+                    Some(address),
+                    Some(block),
+                    "test",
+                    None,
+                )
+                .unwrap();
+            // It holds after every row, not only at the end.
+            newest = newest.max(i);
+            let (code, block) = rows[newest];
+            let expected = evm_re::keccak256_hex(&[0x60, code, 0x00]);
+            assert_eq!(
+                store.code_at(address).unwrap(),
+                Some((expected, Some(block)))
+            );
+        }
+        // Superseded code stays available by its hash.
+        assert_eq!(store.stats().unwrap().unique_bytecodes, 3);
+    }
+    assert_eq!(orders, 24);
+}
+
+#[test]
+fn source_and_implementation_belong_to_the_stored_code() {
+    let tmp = TempStoreDir::new("link-facts");
+    let db_path = tmp.db_path();
+    let mut store = AtlasStore::open(&db_path).unwrap();
+    let address = "0x00000000000000000000000000000000000000d2";
+    let (one, two) = (
+        "0x00000000000000000000000000000000000000a1".to_string(),
+        "0x00000000000000000000000000000000000000a2".to_string(),
+    );
+    let hash = |code: u8| evm_re::keccak256_hex(&[0x60, code, 0x00]);
+    let mut link = |code: u8, block, source, implementation: Option<&String>| {
+        let implementation = implementation.map(String::as_str);
+        store
+            .upsert_bytecode(
+                &[0x60, code, 0x00],
+                Some(address),
+                block,
+                source,
+                implementation,
+            )
+            .unwrap();
+        only_link(&db_path)
+    };
+
+    let first = (hash(1), Some(20), "xatu".to_string(), Some(one.clone()));
+    assert_eq!(link(1, Some(20), "xatu", Some(&one)), first);
+    // An older row changes nothing, not even the implementation.
+    assert_eq!(link(2, Some(19), "rpc", Some(&two)), first);
+    assert_eq!(link(1, Some(19), "rpc", Some(&two)), first);
+    // The same code later: the implementation stays until another one is known.
+    let later = (hash(1), Some(30), "xatu".to_string(), Some(one.clone()));
+    assert_eq!(link(1, Some(30), "rpc", None), later);
+    // Other code in a later block has its own source, and no implementation if none is given.
+    let other = (hash(2), Some(31), "rpc".to_string(), None);
+    assert_eq!(link(2, Some(31), "rpc", None), other);
+    // In the same block, the last row counts.
+    let same = (hash(1), Some(31), "xatu".to_string(), Some(two.clone()));
+    assert_eq!(link(1, Some(31), "xatu", Some(&two)), same);
+    // Without a block, a row cannot be older. It replaces the code and its source.
+    let (codehash, _, source, _) = link(2, None, "sourcify", None);
+    assert_eq!((codehash, source), (hash(2), "sourcify".to_string()));
+}
+
+#[test]
+fn rows_that_no_export_could_hold_are_refused_as_a_whole() {
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let good = "0x00000000000000000000000000000000000000d3";
+    let code = [0x60, 0x01, 0x00];
+    let short = &good[..41];
+    let long = format!("{good}0");
+    for (address, block, implementation) in [
+        ("hello", Some(1), None),
+        ("", Some(1), None),
+        (short, Some(1), None),
+        (long.as_str(), Some(1), None),
+        (good, Some(1), Some("hello")),
+        (good, Some(1), Some("")),
+        (good, Some(1 << 63), None),
+        (good, Some(u64::MAX), None),
+    ] {
+        store
+            .upsert_bytecode(&code, Some(address), block, "test", implementation)
+            .unwrap_err();
+        let stats = store.stats().unwrap();
+        assert_eq!((stats.unique_bytecodes, stats.total_addresses), (0, 0));
+    }
+
+    // Every form that worked before still does.
+    let mixed = " 0X00000000000000000000000000000000000000D3\n";
+    for address in [good, &good[2..], mixed] {
+        let block = Some(i64::MAX as u64);
+        store
+            .upsert_bytecode(&code, Some(address), block, "test", Some(mixed))
+            .unwrap();
+        assert_eq!(store.code_at(good).unwrap().unwrap().1, block);
+    }
+    assert_eq!(store.stats().unwrap().total_addresses, 1);
+}
+
+#[test]
+fn a_catalog_holds_the_addresses_of_one_chain() {
+    let (one, two) = (
+        "0x00000000000000000000000000000000000000e1",
+        "0x00000000000000000000000000000000000000e2",
+    );
+    let dir = TempStoreDir::new("one-chain");
+    let path = dir.db_path();
+    let open = || AtlasStore::open(&path).unwrap();
+    let add = |store: &mut AtlasStore, code: u8, address: Option<&str>| {
+        store.upsert_bytecode(&[0x60, code, 0x00], address, Some(7), "rpc", None)
+    };
+    for invalid in [0, 1 << 63, u64::MAX] {
+        assert!(open().on_chain(invalid).is_err(), "{invalid}");
+    }
+
+    // Bytecode alone is on no chain, so the catalog is still open to all of them.
+    let mut mainnet = open().on_chain(1).unwrap();
+    add(&mut mainnet, 1, None).unwrap();
+    assert_eq!(mainnet.progress_report().unwrap().chain_id, 1);
+    let mut other = open().on_chain(10).unwrap();
+    add(&mut other, 2, Some(one)).unwrap();
+    add(&mut other, 2, Some(two)).unwrap();
+
+    // This connection was opened before the first address came. Nothing of the row is stored.
+    let err = add(&mut mainnet, 3, Some(one)).unwrap_err().to_string();
+    assert!(err.contains("chain 10, not of chain 1"), "{err}");
+    let err = add(&mut open(), 3, Some(one)).unwrap_err().to_string();
+    assert!(err.contains("chain 10, not of chain 1"), "{err}");
+    assert!(open().on_chain(1).is_err());
+    let stats = open().stats().unwrap();
+    assert_eq!((stats.unique_bytecodes, stats.total_addresses), (2, 2));
+
+    // What the catalog says about its addresses names their chain.
+    let reader = AtlasStore::open_existing(&path).unwrap();
+    assert_eq!(reader.progress_report().unwrap().chain_id, 10);
+    for (chain_id, rows) in [(10, 2), (1, 0)] {
+        let options = ExportIndexedOptions {
+            chain_id,
+            ..Default::default()
+        };
+        let out = dir.path.join(format!("{chain_id}.ndjson"));
+        let entry = export_indexed_segment(&reader, &out, &options).unwrap();
+        assert_eq!(entry.row_count, rows, "chain {chain_id}");
+    }
+}
+
+/// Neither SQLite nor the compressed code has a checksum.
+#[test]
+fn damaged_code_is_an_error_until_the_contract_is_added_again() {
+    let dir = TempStoreDir::new("damaged");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER], None);
+    let address = "0x00000000000000000000000000000000000000d4";
+    let add = |store: &mut AtlasStore| {
+        let added = store.upsert_bytecode(&code, Some(address), Some(1), "rpc", None);
+        added.unwrap().codehash
+    };
+    let codehash = add(&mut store);
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let blob: Vec<u8> = conn
+        .query_row("SELECT bytecode_zstd FROM bytecodes", [], |r| r.get(0))
+        .unwrap();
+    let set = |blob: &[u8]| {
+        let changed = conn.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ?1, raw_len = 7",
+            [blob],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    };
+
+    let mut silent = 0;
+    for bit in 0..blob.len() * 8 {
+        let mut damaged = blob.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        // Some bits of a frame are unused.
+        let decoded = zstd::stream::decode_all(damaged.as_slice()).ok();
+        let harmless = decoded.as_ref() == Some(&code);
+        silent += u32::from(decoded.is_some() && !harmless);
+        set(&damaged);
+        let read = [
+            store.bytecode_by_codehash(&codehash),
+            store.bytecode_by_address(address),
+            store
+                .get_by_codehash(&codehash)
+                .map(|stored| stored.map(|s| s.raw_bytecode)),
+        ];
+        for read in read {
+            match read {
+                Ok(stored) => assert!(harmless && stored.as_ref() == Some(&code), "bit {bit}"),
+                Err(err) => {
+                    assert!(!harmless, "bit {bit}");
+                    let err = format!("{err:#}");
+                    assert!(
+                        err.contains(&codehash) && err.contains("is damaged"),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(silent > 100, "only {silent} changes give other code");
+
+    set(&blob[..5]);
+    assert!(store.bytecode_by_codehash(&codehash).is_err());
+    assert_eq!(add(&mut store), codehash);
+    assert_eq!(
+        store.bytecode_by_codehash(&codehash).unwrap(),
+        Some(code.clone())
+    );
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.raw_bytecode_bytes, code.len() as u64);
+}
+
+/// A few kB in a catalog can stand for any number of GB, and the hash is known only at the end.
+#[test]
+fn stored_code_is_not_decompressed_beyond_the_largest_size() {
+    let dir = TempStoreDir::new("expands");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let mut analysis = store
+        .upsert_bytecode(&[0x60, 0x80], None, None, "rpc", None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let zeros = std::io::repeat(0).take(8 * MAX_BYTECODE_LEN as u64);
+    let mut blob = zstd::stream::encode_all(zeros, 3).unwrap();
+    assert!(blob.len() < 16_384);
+    // Without its end, reading everything would be another error.
+    blob.truncate(blob.len() - 1);
+    conn.execute("UPDATE bytecodes SET bytecode_zstd = ?1", [&blob])
+        .unwrap();
+    let err = store.bytecode_by_codehash(&analysis.codehash).unwrap_err();
+    assert!(format!("{err:#}").contains("it has more than"), "{err:#}");
+
+    // What could not be read again is not stored.
+    let blob = zstd::stream::encode_all([0x60, 0x80].as_slice(), 3).unwrap();
+    analysis.raw_len = MAX_BYTECODE_LEN;
+    store
+        .upsert_preanalyzed(&analysis, &blob, None, None, "rpc", None)
+        .unwrap();
+    analysis.raw_len += 1;
+    let err = store
+        .upsert_preanalyzed(&analysis, &blob, None, None, "rpc", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("a catalog takes at most"), "{err}");
+}
+
 #[test]
 fn handles_addressless_bytecodes() {
     let mut store = AtlasStore::open_in_memory().unwrap();
@@ -1013,6 +1333,99 @@ fn preanalyzed_reupsert_refreshes_analysis_and_index_rows() {
     let stored = store.get_by_codehash(&analysis.codehash).unwrap().unwrap();
     assert_eq!(stored.raw_bytecode, raw);
     assert_analysis_eq(&stored.analysis, &updated);
+}
+
+/// All rows of a table except its times, in a fixed order.
+fn rows_of(db_path: &Path, table: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+    let names: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
+    let mut rows: Vec<String> = stmt
+        .query_map([], |row| {
+            let mut text = String::new();
+            for (i, name) in names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| !n.ends_with("_at"))
+            {
+                text += &format!("{name}={:?} ", row.get_ref(i)?);
+            }
+            Ok(text)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn analyzing_again_leaves_the_rows_of_a_new_catalog() {
+    let mut code = build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+    code.push(0xfe);
+    code.extend([0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 8, 28, 0, 10]);
+    // Another contract with the same selector and event. Nothing may happen to it.
+    let mut other = code.clone();
+    let at = other.len() - 3;
+    other[at] = 27;
+    let pack = |code: &[u8]| zstd::stream::encode_all(code, 3).unwrap();
+    let right = evm_re::analyze_bytecode(&code).0;
+    assert!(right.metadata.as_ref().unwrap().compiler_version.is_some());
+
+    let new = TempStoreDir::new("analyzed-once");
+    let mut store = AtlasStore::open(&new.db_path()).unwrap();
+    for code in [&other, &code] {
+        store.upsert_bytecode(code, None, None, "", None).unwrap();
+    }
+
+    // What is stored for the first contract is wrong in every column.
+    let mut wrong = evm_re::analyze_bytecode(&minimal_proxy_bytecode([7; 20])).0;
+    wrong.codehash = right.codehash.clone();
+    wrong.dispatch = evm_re::analyze_bytecode(&build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_APPROVE, SELECTOR_UNKNOWN],
+        None,
+    ))
+    .0
+    .dispatch;
+    let again = TempStoreDir::new("analyzed-again");
+    let mut store = AtlasStore::open(&again.db_path()).unwrap();
+    store.upsert_bytecode(&other, None, None, "", None).unwrap();
+    store
+        .upsert_preanalyzed(&wrong, &pack(&[0x00]), None, None, "", None)
+        .unwrap();
+    for table in ["bytecodes", "selectors", "events"] {
+        assert_ne!(
+            rows_of(&again.db_path(), table),
+            rows_of(&new.db_path(), table)
+        );
+    }
+    let conn = rusqlite::Connection::open(again.db_path()).unwrap();
+    conn.execute(
+        "UPDATE bytecodes SET analyzed_at = '2000-01-01 00:00:00'",
+        [],
+    )
+    .unwrap();
+
+    store
+        .upsert_preanalyzed(&right, &pack(&code), None, None, "", None)
+        .unwrap();
+    for table in ["bytecodes", "selectors", "events"] {
+        assert_eq!(
+            rows_of(&again.db_path(), table),
+            rows_of(&new.db_path(), table)
+        );
+    }
+    let analyzed_now: Vec<String> = conn
+        .prepare("SELECT codehash FROM bytecodes WHERE analyzed_at > '2001'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(analyzed_now, [right.codehash]);
 }
 
 #[test]

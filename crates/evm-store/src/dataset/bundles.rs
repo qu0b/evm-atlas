@@ -5,42 +5,67 @@
 
 use super::{
     MAX_BUNDLE_BYTES, RejectedBundle, is_proven, load_existing_submissions, rejected, save_records,
+    write_atomic,
 };
 use crate::progress::VerifiedSubmissionRecord;
 use crate::segment::open_staged;
 use crate::verify::{
-    Compilers, SubmissionBundle, VerificationTier, sha256_hex, verify_submission_with_compiler,
+    Compilers, HostFault, MAX_JSON_VALUES, SubmissionBundle, VerificationReport, VerificationTier,
+    charge_json_values, sha256_hex, shorten,
 };
 use crate::{AtlasStore, normalize_hex_lower};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) fn read_bundle(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
+    read_bundle_json(open_staged(staging, path)?)
+}
+
+/// The JSON of a bundle, unless it is larger or has more values than
+/// [`promote_staging`](super::promote_staging) takes.
+pub fn read_bundle_json(bundle: impl Read) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    open_staged(path)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut raw)?;
+    bundle.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_BUNDLE_BYTES {
         bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
     }
+    charge_json_values(&raw, &mut { MAX_JSON_VALUES })?;
     Ok(raw)
 }
 
-/// What the promoted segments already contain.
+/// What the promoted segments already contain. A record whose bundle is not there does not count: it
+/// comes from a version that checked less and kept no bundles, so its bundle is checked like a new
+/// one if somebody stages it again.
 pub(super) struct Promoted {
     /// The best tier of each codehash.
     pub tiers: BTreeMap<String, VerificationTier>,
+    /// The best tier that a record without its bundle gives each codehash.
+    pub without_bundle: BTreeMap<String, VerificationTier>,
     /// Digests of the bundles that proved one.
     pub proven_artifacts: BTreeSet<String>,
 }
 
 impl Promoted {
+    /// The contracts that would have a lower tier if only records with a bundle counted.
+    fn unpublished(self) -> Vec<String> {
+        let Self {
+            tiers,
+            mut without_bundle,
+            ..
+        } = self;
+        without_bundle
+            .retain(|codehash, tier| tiers.get(codehash).is_none_or(|t| t.rank() < tier.rank()));
+        without_bundle.into_keys().collect()
+    }
+
     /// Whether a bundle can be skipped. Once this is true it stays true.
     fn covers(&self, artifact_sha256: Option<&str>, codehash: Option<&str>) -> bool {
         // The same sources and settings give the same result again.
@@ -57,15 +82,57 @@ pub(super) struct Outcome {
     pub accepted: u64,
     pub skipped_duplicate: u64,
     pub rejected: Vec<RejectedBundle>,
+    pub not_checked: Vec<RejectedBundle>,
     pub segments: u64,
+    pub without_bundle: Vec<String>,
 }
+
+/// Why a bundle was not accepted. The reasons are cut before they wait for an earlier file: they can
+/// quote a bundle, and while one bundle compiles, another thread can refuse thousands.
+enum Refusal {
+    Rejected(String),
+    /// The submission may be good. The rest of the run goes on, because a bundle can bring this about
+    /// itself, for example by needing more memory than the machine has.
+    NotChecked(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Rejected(shorten(&reason))
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::Rejected(reason.to_string())
+    }
+}
+
+impl From<anyhow::Error> for Refusal {
+    fn from(err: anyhow::Error) -> Self {
+        let reason = shorten(&format!("{err:#}"));
+        if err.is::<HostFault>() {
+            Self::NotChecked(reason)
+        } else {
+            Self::Rejected(reason)
+        }
+    }
+}
+
+/// This run was started without something that it needs to check the bundle.
+fn not_configured(missing: &str) -> Refusal {
+    anyhow!("{missing}").context(HostFault).into()
+}
+
+/// `0x` and 64 digits.
+const CODEHASH_LEN: usize = 66;
 
 /// The result for one file, before it is compared with those of the files before it.
 struct Checked {
     artifact_sha256: Option<String>,
+    /// Absent if it is too long to be one.
     codehash: Option<String>,
-    /// The error is the reason for a rejection.
-    record: Result<VerifiedSubmissionRecord, String>,
+    record: Result<VerifiedSubmissionRecord, Refusal>,
 }
 
 struct State {
@@ -98,12 +165,21 @@ impl State {
     }
 }
 
+/// How a bundle is compared with its target, see [`crate::verify::verify_submission_with_compiler`].
+pub(super) type Verify =
+    fn(&SubmissionBundle, target_runtime: &[u8], &Compilers) -> Result<VerificationReport>;
+
 pub(super) struct BundleQueue<'a> {
+    /// The directory that the files were found in.
+    pub staging: &'a Path,
     pub files: &'a [PathBuf],
     pub store: Option<AtlasStore>,
     pub compilers: &'a Compilers,
+    pub verify: Verify,
     pub sourcify_dir: &'a Path,
     pub submissions_dir: &'a Path,
+    /// Where accepted bundles are kept, each named after its digest.
+    pub bundles_dir: &'a Path,
     pub chain_id: u64,
     pub save_interval: Duration,
 }
@@ -112,14 +188,18 @@ impl BundleQueue<'_> {
     /// Compile all bundles with `jobs` threads, and write the accepted ones to `submissions_dir`.
     pub(super) fn run(self, jobs: NonZeroUsize) -> Result<Outcome> {
         let worker = Worker {
+            staging: self.staging,
             files: self.files,
             store: self.store.map(Mutex::new),
             compilers: self.compilers,
+            verify: self.verify,
             submissions_dir: self.submissions_dir,
+            bundles_dir: self.bundles_dir,
             save_interval: self.save_interval,
             state: Mutex::new(State::new(load_existing_submissions(
                 self.sourcify_dir,
                 self.submissions_dir,
+                self.bundles_dir,
                 self.chain_id,
             )?)),
         };
@@ -133,17 +213,26 @@ impl BundleQueue<'_> {
             return Err(err);
         }
         state.outcome.segments += save_records(&mut state.records, self.submissions_dir)?;
+        state.outcome.without_bundle = state.promoted.unpublished();
         Ok(state.outcome)
     }
 }
 
+/// Where the bundle with this digest is published.
+pub(super) fn kept_path(bundles_dir: &Path, artifact_sha256: &str) -> PathBuf {
+    bundles_dir.join(format!("{artifact_sha256}.json"))
+}
+
 /// What the threads share.
 struct Worker<'a> {
+    staging: &'a Path,
     files: &'a [PathBuf],
     /// SQLite connections cannot be used by two threads at once.
     store: Option<Mutex<AtlasStore>>,
     compilers: &'a Compilers,
+    verify: Verify,
     submissions_dir: &'a Path,
+    bundles_dir: &'a Path,
     save_interval: Duration,
     state: Mutex<State>,
 }
@@ -186,8 +275,12 @@ impl Worker<'_> {
             }
             let record = match checked.record {
                 Ok(record) => record,
-                Err(reason) => {
+                Err(Refusal::Rejected(reason)) => {
                     state.outcome.rejected.push(rejected(path, reason));
+                    continue;
+                }
+                Err(Refusal::NotChecked(reason)) => {
+                    state.outcome.not_checked.push(rejected(path, reason));
                     continue;
                 }
             };
@@ -200,10 +293,23 @@ impl Worker<'_> {
                 state.outcome.skipped_duplicate += 1;
                 continue;
             }
+            // Before the record, so that no record names a bundle that nobody has.
+            let artifact = record.artifact_sha256.clone().unwrap_or_default();
+            match self.keep(path, &artifact) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let reason = "the file was changed or removed while it was checked";
+                    state.outcome.not_checked.push(rejected(path, reason));
+                    continue;
+                }
+                Err(err) => {
+                    state.failed = Some(err);
+                    return;
+                }
+            }
             *best = record.tier;
             if is_proven(record.tier) {
-                let artifact = record.artifact_sha256.clone();
-                state.promoted.proven_artifacts.extend(artifact);
+                state.promoted.proven_artifacts.insert(artifact);
             }
             state.outcome.accepted += 1;
             state.records.push(record);
@@ -220,15 +326,30 @@ impl Worker<'_> {
         }
     }
 
+    /// Publish a staged bundle, or return `false` if it is no longer the one with this digest. It is
+    /// read again because all bundles that wait for an earlier one could together be larger than the
+    /// memory.
+    fn keep(&self, staged: &Path, artifact_sha256: &str) -> Result<bool> {
+        let published = read_bundle(self.staging, staged)
+            .and_then(|raw| Ok(serde_json::from_slice::<SubmissionBundle>(&raw)?))
+            .and_then(|bundle| bundle.published());
+        match published {
+            Ok(json) if sha256_hex(&json) == artifact_sha256 => {
+                write_atomic(&kept_path(self.bundles_dir, artifact_sha256), &json).map(|()| true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn check(&self, path: &Path) -> Checked {
         let mut checked = Checked {
             artifact_sha256: None,
             codehash: None,
-            record: Err(String::new()),
+            record: Err("".into()),
         };
-        checked.record = match read_bundle(path) {
+        checked.record = match read_bundle(self.staging, path) {
             Ok(raw) => self.verify(&raw, &mut checked),
-            Err(err) => Err(format!("read error: {err:#}")),
+            Err(err) => Err(format!("read error: {err:#}").into()),
         };
         checked
     }
@@ -237,7 +358,7 @@ impl Worker<'_> {
         &self,
         raw: &[u8],
         checked: &mut Checked,
-    ) -> Result<VerifiedSubmissionRecord, String> {
+    ) -> Result<VerifiedSubmissionRecord, Refusal> {
         let covered = |checked: &Checked| {
             let (artifact, codehash) = (&checked.artifact_sha256, &checked.codehash);
             if self
@@ -250,30 +371,31 @@ impl Worker<'_> {
             }
             Ok(())
         };
-        let artifact_sha256 = sha256_hex(raw);
-        checked.artifact_sha256 = Some(artifact_sha256.clone());
-        covered(checked)?;
         let bundle: SubmissionBundle = serde_json::from_slice(raw)
             .map_err(|err| format!("invalid SubmissionBundle JSON: {err}"))?;
-        let store = self
-            .store
-            .as_ref()
-            .ok_or("no --db store configured to resolve target runtime bytecode")?;
-        checked.codehash = Some(normalize_hex_lower(&bundle.codehash));
+        let artifact_sha256 = sha256_hex(&bundle.published()?);
+        checked.artifact_sha256 = Some(artifact_sha256.clone());
+        checked.codehash =
+            Some(normalize_hex_lower(&bundle.codehash)).filter(|c| c.len() <= CODEHASH_LEN);
         covered(checked)?;
-        self.compilers.select(&bundle).map_err(|option| {
-            format!("no {option} configured to recompile the submitted sources")
+        let store = self.store.as_ref().ok_or_else(|| {
+            not_configured("no --db store configured to resolve target runtime bytecode")
         })?;
+        self.compilers.select(&bundle)?;
         let target = store
             .lock()
             .unwrap()
-            .get_by_codehash(&bundle.codehash)
-            .map_err(|err| format!("store lookup failed: {err}"))?
+            .bytecode_by_codehash(&bundle.codehash)
+            .context(HostFault)?
             .ok_or_else(|| format!("target codehash {} not found in store", bundle.codehash))?;
-        let report = verify_submission_with_compiler(&bundle, &target.raw_bytecode, self.compilers)
-            .map_err(|err| err.to_string())?;
+        // Without this, a bug that one bundle triggers would end the promotion of all, on every run.
+        // Nothing that the threads share is locked or changed in here.
+        let report = catch_unwind(AssertUnwindSafe(|| {
+            (self.verify)(&bundle, &target, self.compilers)
+        }))
+        .map_err(|panic| format!("bug in the verifier: {}", panic_message(panic.as_ref())))??;
         if !report.accepted {
-            return Err(report.reason);
+            return Err(report.reason.into());
         }
         Ok(VerifiedSubmissionRecord {
             codehash: report.target_codehash,
@@ -288,6 +410,13 @@ impl Worker<'_> {
             artifact_sha256: Some(artifact_sha256),
         })
     }
+}
+
+/// The message of a panic. It may quote the input, so it is cut like those of compilers.
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    shorten(text.unwrap_or("panic without a message"))
 }
 
 #[cfg(all(test, unix))]

@@ -7,10 +7,10 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_standard_json, validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, release, resolve_compiler,
+    run_and_read, run_standard_json, validate_source_path, wanted_contract,
 };
-use super::{ImmutableRange, SubmissionBundle};
+use super::{ImmutableRange, MAX_JSON_VALUES, SubmissionBundle, charge_json_values, used_settings};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -19,15 +19,18 @@ use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
-/// Standard JSON settings a bundle may set.
+/// Standard JSON settings a bundle may set: all that decide about the code, up to 0.5.
 const ALLOWED_SETTINGS: &[&str] = &[
     "bytecodeMetadata",
     "debug",
+    "disableStaticExceptions",
     "enable_decimals",
     "evmVersion",
     "experimentalCodegen",
+    "optLevel",
     "optimize",
     "search_paths",
+    "venom",
     "venomExperimental",
 ];
 
@@ -39,9 +42,6 @@ const UNORDERED_RELEASES: &[&str] = &["0.3.4", "0.3.5", "0.3.6", "0.3.7"];
 /// Each try moves the objects by one place, and the order of a small set repeats after 8.
 const ORDER_ATTEMPTS: usize = 16;
 
-/// The first version with immutables. Its IR is text, which does not tell their size.
-const UNSIZED_IMMUTABLES_RELEASE: &str = "0.3.1";
-
 /// Largest section of immutables to allocate. Deployed code is far smaller.
 const MAX_IMMUTABLES_LEN: u64 = 1 << 20;
 
@@ -49,7 +49,7 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     if submission.optimizer_runs.is_some() || submission.via_ir {
         bail!("optimizer_runs and via_ir do not apply to Vyper; use compiler_settings");
     }
-    let Some(given) = &submission.compiler_settings else {
+    let Some(settings) = used_settings(submission) else {
         let mut settings = Map::new();
         if let Some(evm_version) = &submission.evm_version {
             settings.insert("evmVersion".into(), json!(evm_version));
@@ -58,12 +58,6 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     };
     if submission.evm_version.is_some() {
         bail!("compiler_settings replaces evm_version; set one or the other");
-    }
-    let mut settings = given.clone();
-    // Present in settings copied from a compiler input, without effect on code. Vyper has no
-    // libraries to link.
-    for key in ["outputSelection", "compilationTarget", "libraries"] {
-        settings.remove(key);
     }
     if let Some(key) = settings
         .keys()
@@ -74,15 +68,15 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     Ok(settings)
 }
 
+/// Whether a version is older than 0.`minor`.
+fn is_before(version: &str, minor: u32) -> bool {
+    let mut parts = release(version).split('.').map(str::parse::<u32>);
+    matches!((parts.next(), parts.next()), (Some(Ok(0)), Some(Ok(m))) if m < minor)
+}
+
 /// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
 fn target_file(submission: &SubmissionBundle) -> Result<&str> {
-    let (want_file, want_name) = match submission.contract_name.as_deref() {
-        Some(name) => match name.rsplit_once(':') {
-            Some((file, name)) => (Some(file), Some(name)),
-            None => (None, Some(name)),
-        },
-        None => (None, None),
-    };
+    let (want_file, want_name) = wanted_contract(submission);
     let files: Vec<&str> = submission
         .sources
         .keys()
@@ -110,7 +104,10 @@ fn target_file(submission: &SubmissionBundle) -> Result<&str> {
 /// The ABI in a JSON file: the file itself, or the `abi` of a build artifact.
 ///
 /// Since 0.4 Vyper reads such files like any other. Before, it wants the ABI and not the file.
-fn read_abi(file: &str, content: &str) -> Result<Value> {
+///
+/// In the bundle the file is one text, so its values are counted here. All files share what is `left`.
+fn read_abi(file: &str, content: &str, left: &mut usize) -> Result<Value> {
+    charge_json_values(content.as_bytes(), left)?;
     let mut json: Value = serde_json::from_str(content)
         .with_context(|| format!("interface {file:?} is not valid JSON"))?;
     if let Some(abi) = json.get_mut("abi") {
@@ -127,19 +124,27 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let target = target_file(submission)?;
     let mut sources = Map::new();
     let mut interfaces = Map::new();
+    let mut left = MAX_JSON_VALUES;
     // Before 0.4 there are no modules: another file can only be an interface, and listing it as a
     // source would compile it as a contract.
-    let mut version = release(&submission.compiler_version).split('.');
-    let has_modules = !matches!(
-        (version.next(), version.next()),
-        (Some("0"), Some("1" | "2" | "3"))
-    );
+    let has_modules = !is_before(&submission.compiler_version, 4);
+    // Where the size of the immutables is. Older versions have no `layout` here. Since 0.5 the IR
+    // comes from the old code generator, also if the new one makes the code, and the old one refuses
+    // types without a bound.
+    let immutables = if is_before(&submission.compiler_version, 5) {
+        "ir"
+    } else {
+        "layout"
+    };
     for (file, content) in &submission.sources {
         validate_source_path(file)?;
         if has_modules || file == target {
             sources.insert(file.clone(), json!({ "content": content }));
         } else if file.ends_with(".json") {
-            interfaces.insert(file.clone(), json!({ "abi": read_abi(file, content)? }));
+            interfaces.insert(
+                file.clone(),
+                json!({ "abi": read_abi(file, content, &mut left)? }),
+            );
         } else {
             interfaces.insert(file.clone(), json!({ "content": content }));
         }
@@ -147,7 +152,7 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let mut settings = vyper_settings(submission)?;
     settings.insert(
         "outputSelection".into(),
-        json!({ target: ["evm.deployedBytecode.object", "ir"] }),
+        json!({ target: ["evm.deployedBytecode.object", immutables] }),
     );
     let mut input = json!({
         "language": "Vyper",
@@ -190,7 +195,8 @@ pub fn compile_submission_with_vyper(
     compile_within(COMPILER_LIMITS, submission, vyper, is_target)
 }
 
-/// `limits.time` is for the submission, not for each of the attempts.
+/// The limits of time are for the submission, not for each of the attempts. Attempts after the first
+/// are optional, so they do not get the extra time that a busy machine needs.
 fn compile_within(
     limits: Limits,
     submission: &SubmissionBundle,
@@ -200,38 +206,52 @@ fn compile_within(
     let started = Instant::now();
     let input = ascii_json(&build_vyper_standard_json(submission)?);
     let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
+    let time_for_all = limits.time.min(limits.cpu);
     let compile = |attempt: usize| {
+        let time = if attempt == 0 {
+            limits.time
+        } else {
+            time_for_all
+        };
         let limits = Limits {
-            time: limits.time.saturating_sub(started.elapsed()),
+            time: time.saturating_sub(started.elapsed()),
             ..limits
         };
-        let output = run_standard_json("vyper", &vyper, input.clone(), limits, |command| {
-            // The caller's environment would move the compiler's objects in memory, so it is
-            // not passed on. Each name added here puts one more small object before them. A
-            // name of more than 15 bytes is stored elsewhere and has no effect.
-            command.env_clear();
-            for key in ["PATH", "TMPDIR"] {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
+        let run = || {
+            run_standard_json("vyper", &vyper, input.clone(), limits, |command| {
+                // The caller's environment would move the compiler's objects in memory, so it is
+                // not passed on. Each name added here puts one more small object before them. A
+                // name of more than 15 bytes is stored elsewhere and has no effect.
+                command.env_clear();
+                for key in ["PATH", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
                 }
-            }
-            command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
-        })?;
-        read_vyper_output(submission, &output)
+                command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
+            })
+        };
+        run_and_read(
+            "vyper",
+            &vyper,
+            &submission.compiler_version,
+            run,
+            |output| read_vyper_output(submission, output),
+        )
     };
     let first = compile(0)?;
     if !UNORDERED_RELEASES.contains(&release(&first.compiler_version)) || is_target(&first) {
         return Ok(first);
     }
     for attempt in 1..ORDER_ATTEMPTS {
-        if started.elapsed() >= limits.time {
+        if started.elapsed() >= time_for_all {
             break;
         }
         match compile(attempt) {
             Ok(other) if is_target(&other) => return Ok(other),
             Ok(_) => {}
             // Stopped because the time is used up. The first result still counts.
-            Err(_) if started.elapsed() >= limits.time => break,
+            Err(_) if started.elapsed() >= time_for_all => break,
             Err(err) => return Err(err),
         }
     }
@@ -253,6 +273,31 @@ struct Artifact {
     evm: Value,
     #[serde(default)]
     ir: IrNode<true>,
+    #[serde(default)]
+    layout: Layout,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Layout {
+    #[serde(default)]
+    code_layout: Option<CodeLayout>,
+}
+
+/// Where the immutables are in their section. Those of a module are below its name.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CodeLayout {
+    Immutable { offset: u64, length: u64 },
+    Module(BTreeMap<String, CodeLayout>),
+}
+
+impl CodeLayout {
+    fn end(&self) -> u64 {
+        match self {
+            Self::Immutable { offset, length } => offset.saturating_add(*length),
+            Self::Module(members) => members.values().map(Self::end).max().unwrap_or(0),
+        }
+    }
 }
 
 /// The parts of Vyper's IR that tell the size of the section of immutables: the last operand of
@@ -270,6 +315,19 @@ impl<'de, const ROOT: bool> Deserialize<'de> for IrNode<ROOT> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(IrVisitor::<ROOT>)
     }
+}
+
+/// The size of the immutables in the IR of 0.3.1, the first version that has them.
+///
+/// The last statement of such a contract returns its code, of `_lllsz` bytes, and the immutables:
+/// `[return, 384, [add, 160, _lllsz]]`, inside the root and two more nodes. Names and lines of the
+/// source are in the text as well, but none can be its end: they are followed by `>` or `*/`.
+fn immutables_in_text(ir: &str) -> Option<u64> {
+    let ir = ir.strip_suffix(", _lllsz]]]]]")?;
+    let (ir, len) = ir.rsplit_once(", [add, ")?;
+    let (_, code_start) = ir.rsplit_once("[return, ")?;
+    code_start.parse::<u64>().ok()?;
+    len.parse().ok()
 }
 
 struct IrVisitor<const ROOT: bool>;
@@ -301,8 +359,11 @@ impl<'de, const ROOT: bool> Visitor<'de> for IrVisitor<ROOT> {
     }
 
     /// An instruction without operands. Up to 0.3.1 also the whole IR, as text.
-    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(IrNode::default())
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(IrNode {
+            number: None,
+            immutables_len: if ROOT { immutables_in_text(text) } else { None },
+        })
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -343,7 +404,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         .compiler
         .strip_prefix("vyper-")
         .context("vyper output has no compiler version")?;
-    if release(&submission.compiler_version) != release(compiler_version) {
+    if !is_release(compiler_version, &submission.compiler_version) {
         bail!(
             "submission compiler_version {:?} does not match vyper {compiler_version}",
             submission.compiler_version
@@ -370,7 +431,8 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
     }
 
     // Without the size, the target is longer than the result, which is no match.
-    let immutables_len = artifact.ir.immutables_len.unwrap_or(0);
+    let by_layout = artifact.layout.code_layout.as_ref().map(CodeLayout::end);
+    let immutables_len = by_layout.or(artifact.ir.immutables_len).unwrap_or(0);
     if immutables_len > MAX_IMMUTABLES_LEN {
         bail!("vyper reports {immutables_len} bytes of immutables");
     }
@@ -388,7 +450,6 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         runtime,
         open_ranges,
         embedded_digests: Vec::new(),
-        unknown_tail: release(compiler_version) == UNSIZED_IMMUTABLES_RELEASE,
         compiler_version: compiler_version.to_string(),
         without_digest: true,
     })

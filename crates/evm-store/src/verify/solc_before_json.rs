@@ -5,7 +5,9 @@
 //! rules of the solc runner apply to it.
 
 use super::SubmissionBundle;
-use super::compiler::{CompiledRuntime, Limits, release, run_compiler, validate_source_path};
+use super::compiler::{
+    CompiledRuntime, Limits, release, run_and_read, run_compiler, validate_source_path,
+};
 use super::solc::{read_solc_output, solc_settings};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -16,6 +18,10 @@ use std::path::Path;
 const FIRST_WITH_JSON: [u64; 3] = [0, 4, 11];
 /// The first version that puts a digest of the source at the end of the code.
 const FIRST_WITH_DIGEST: [u64; 3] = [0, 4, 7];
+/// The first version that can compile single contracts, by their name in any file. Before 0.5.9, asking
+/// for one gives no output at all. Up to 0.8.3, solc fails with "Compiled contract not found" if the
+/// contract creates another one in a function of a library, or outside of all contracts.
+const FIRST_WITH_SELECTION: [u64; 3] = [0, 8, 4];
 
 /// How these versions name the source they read from stdin.
 const STDIN: &str = "<stdin>";
@@ -31,6 +37,11 @@ fn is_before(version: &str, first: [u64; 3]) -> bool {
 
 pub(super) fn lacks_standard_json(version: &str) -> bool {
     is_before(version, FIRST_WITH_JSON)
+}
+
+/// Not for prereleases, because one of 0.8.4 may be older than the change.
+pub(super) fn compiles_selected(version: &str) -> bool {
+    !is_before(version, FIRST_WITH_SELECTION) && !release(version).contains('-')
 }
 
 /// The options for the settings of the bundle. A setting without an option is refused unless it is
@@ -56,7 +67,13 @@ fn options(submission: &SubmissionBundle) -> Result<Vec<String>> {
         let Some(optimizer) = optimizer else {
             bail!("compiler_settings key {key:?} is not supported for solc before 0.4.11");
         };
-        if optimizer.get("enabled").is_some_and(|on| on == true) {
+        let enabled = match optimizer.get("enabled") {
+            None | Some(Value::Null) => false,
+            Some(enabled) => enabled
+                .as_bool()
+                .context("optimizer enabled is neither true nor false")?,
+        };
+        if enabled {
             options.push("--optimize".into());
             if let Some(runs) = optimizer.get("runs") {
                 let runs = runs.as_u64().context("optimizer runs is not a number")?;
@@ -144,13 +161,21 @@ pub(super) fn compile(
 ) -> Result<CompiledRuntime> {
     let mut sources = submission.sources.iter();
     let (Some((file, content)), None) = (sources.next(), sources.next()) else {
-        bail!("solc before 0.4.11 can only verify a submission with exactly one source file");
+        bail!(
+            "solc before 0.4.11 can only verify a submission with exactly one source file: \
+             join those that the contract needs, each after the ones it imports, without `import`"
+        );
     };
     validate_source_path(file)?;
     let options = options(submission)?;
     let input = content.clone().into_bytes();
-    let output = run_compiler("solc", solc, &options, input, limits, |_| {})?;
-    read_output(submission, &output)
+    run_and_read(
+        "solc",
+        solc,
+        &submission.compiler_version,
+        || run_compiler("solc", solc, &options, input, limits, |_| {}),
+        |output| read_output(submission, output),
+    )
 }
 
 #[cfg(test)]

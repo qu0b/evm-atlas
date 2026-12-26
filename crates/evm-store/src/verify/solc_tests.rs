@@ -2,12 +2,9 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
-};
+use crate::verify::{HostFault, VerificationTier, check_declared_ranges, verify_recompiled};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
@@ -127,7 +124,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         let compiled = compiled(&fixture, "Vault");
         let (target, _) = deploy(&compiled);
         let digest = digest_at_end(&compiled).unwrap();
-        assert!(digest.start > parse_metadata(&target).unwrap().offset);
+        let metadata = parse_metadata(&target).unwrap().offset;
+        assert!(digest.start > metadata);
         let open = |i: usize| {
             digest.contains(&i)
                 || compiled
@@ -138,7 +136,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         for i in (0..target.len()).filter(|i| !open(*i)) {
             let mut other = target.clone();
             other[i] ^= 1;
-            let tier = verify_recompiled(&other, &compiled).tier;
+            let report = verify_recompiled(&other, &compiled);
+            let tier = report.tier;
             assert!(
                 !matches!(
                     tier,
@@ -146,6 +145,9 @@ fn every_byte_the_compiler_fixes_must_match() {
                 ),
                 "byte {i}: {tier:?}"
             );
+            // The report only blames the compiler if the code itself is the same.
+            let says_code_matches = report.reason.contains("matches up to its metadata");
+            assert_eq!(says_code_matches, i >= metadata, "byte {i}");
         }
     }
 }
@@ -210,7 +212,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
 fn a_constant_that_looks_like_metadata_must_match() {
     let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
     let compiled = compiled(&fixture, "Vault");
-    let candidates = digest_candidates(&compiled);
+    let candidates = digest_candidates(&compiled, compiled.runtime.len());
     assert_eq!(candidates.len(), 2, "the child and the constant");
 
     let compiled = confirm(compiled, &runtime(&fixture["with_newline"]));
@@ -238,7 +240,7 @@ fn a_constant_that_looks_like_metadata_must_match() {
 fn a_digest_is_confirmed_by_most_of_its_bytes() {
     let fixture = fixtures().last().unwrap();
     let compiled = compiled(&fixture, "Factory");
-    let digest = digest_candidates(&compiled).remove(0);
+    let digest = digest_candidates(&compiled, compiled.runtime.len()).remove(0);
     let confirmed = |changed: Range<usize>| {
         let changed = invert(&compiled.runtime, &[changed]);
         confirm(compiled.clone(), &changed).embedded_digests
@@ -357,22 +359,83 @@ fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
     let compiled = compiled(&fixture.unwrap(), "Child");
     let end = parse_metadata(&compiled.runtime).unwrap().offset;
     for (version, named) in [
-        (vec![0x43, 0, 8, 30], Some("(the target names solc 0.8.30)")),
+        (vec![0x43, 0, 8, 30], Some("solc 0.8.30")),
         // The same version with other settings, and text that is not a version number.
         (vec![0x43, 0, 8, 28], None),
         (text("0.8.30-\u{1b}[31m a terminal obeys this"), None),
+        (b"\x680.8\x1b[31m".to_vec(), None),
         (text("0.8.30000000000000000000000000"), None),
     ] {
         let tail = metadata(&[("bzzr1", &digest), ("solc", &version)]);
-        let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &compiled);
-        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-        assert_eq!(
-            report
-                .reason
-                .split_once("settings ")
-                .map(|(_, named)| named),
-            named
-        );
+        let reason = |code: &[u8]| {
+            let report = verify_recompiled(&[code, &tail].concat(), &compiled);
+            assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+            report.reason
+        };
+        // Another version can also change the code, or only its length.
+        let mut changed = compiled.runtime[..end].to_vec();
+        changed[1] ^= 0x40;
+        let longer = [&compiled.runtime[..end], &[0x5b; 40]].concat();
+        for (code, same_code) in [
+            (&compiled.runtime[..end], true),
+            (&changed, false),
+            (&longer, false),
+        ] {
+            let reason = reason(code);
+            assert_eq!(reason.contains("matches up to its metadata"), same_code);
+            assert_eq!(
+                reason.split_once("the target names ").map(|(_, name)| name),
+                named,
+                "{reason}"
+            );
+        }
+    }
+
+    // A prerelease of solc writes its whole version, so this is the release.
+    let nightly = CompiledRuntime {
+        compiler_version: "0.8.30-nightly.2025.4.9+commit.0c3888ab".into(),
+        ..compiled.clone()
+    };
+    let tail = metadata(&[("ipfs", &digest), ("solc", &[0x43, 0, 8, 30])]);
+    let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &nightly);
+    assert!(report.reason.ends_with("; the target names solc 0.8.30"));
+}
+
+#[test]
+fn other_code_with_the_same_metadata_may_lack_an_unused_file() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Child");
+        let hint = |target: &[u8], compiled: &CompiledRuntime| {
+            let report = verify_recompiled(target, compiled);
+            assert!(report.tier < Some(VerificationTier::BytecodeExecMatch));
+            report.reason.contains("a file that no other one imports")
+        };
+        let end = parse_metadata(&compiled.runtime).unwrap().offset;
+        let (code, tail) = compiled.runtime.split_at(end);
+        let longer = [code, &[0x5b; 801]].concat();
+        let mut changed = code.to_vec();
+        changed[0] ^= 1;
+        for other in [&longer, &changed, &code[..end - 1].to_vec()] {
+            assert!(hint(&[other, tail].concat(), &compiled));
+        }
+
+        // Each byte of the metadata says that the source, a setting, or the compiler is another one.
+        for i in 0..tail.len() {
+            let mut tail = tail.to_vec();
+            tail[i] ^= 1;
+            assert!(!hint(&[&longer, &tail[..]].concat(), &compiled), "byte {i}");
+        }
+        assert!(!hint(&longer, &compiled));
+        assert!(!hint(&[&longer, tail, &[0]].concat(), &compiled));
+
+        // Metadata without a digest is the same for all sources.
+        let mut plain = compiled.clone();
+        plain.runtime = [code, &metadata(&[("solc", &[0x43, 0, 8, 28])])].concat();
+        let target = [&longer, &plain.runtime[end..]].concat();
+        assert!(!hint(&target, &plain));
+        plain = compiled.clone();
+        plain.without_digest = true;
+        assert!(!hint(&[&longer, tail].concat(), &plain));
     }
 }
 
@@ -421,7 +484,7 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
     .unwrap();
     assert_eq!(input["settings"]["remappings"][0], "@lib/=lib/");
     assert!(input["settings"].get("compilationTarget").is_none());
-    let selected = input["settings"]["outputSelection"]["*"]["*"]
+    let selected = input["settings"]["outputSelection"]["*"]["Vault"]
         .as_array()
         .unwrap();
     assert!(!selected.contains(&json!("ir")));
@@ -439,9 +502,113 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         assert!(err.to_string().contains(key), "{err}");
     }
 
-    let mut both = bundle(&fixture, "Vault");
-    both.optimizer_runs = Some(200);
-    assert!(build_solc_standard_json(&both).is_err());
+    let mut other = bundle(&fixture, "Vault");
+    other.language = "Yul".into();
+    let err = build_solc_standard_json(&other).unwrap_err().to_string();
+    assert!(err.contains("only supports language"), "{err}");
+    let mut empty = bundle(&fixture, "Vault");
+    empty.sources.clear();
+    let err = build_solc_standard_json(&empty).unwrap_err().to_string();
+    assert!(err.contains("empty `sources`"), "{err}");
+
+    let both = |change: &dyn Fn(&mut SubmissionBundle)| {
+        let mut b = bundle(&fixture, "Vault");
+        change(&mut b);
+        build_solc_standard_json(&b).unwrap_err().to_string()
+    };
+    for err in [
+        both(&|b| b.optimizer_runs = Some(200)),
+        both(&|b| b.evm_version = Some("paris".into())),
+        both(&|b| b.via_ir = true),
+    ] {
+        assert!(err.contains("set one or the other"), "{err}");
+    }
+
+    // A bundle without `compiler_settings` has a field for each of the usual ones.
+    let mut short = bundle(&fixture, "Vault");
+    short.compiler_settings = None;
+    let settings = |b: &SubmissionBundle| Value::Object(solc_settings(b).unwrap());
+    assert_eq!(settings(&short), json!({"optimizer": {"enabled": false}}));
+    short.via_ir = true;
+    short.optimizer_runs = Some(1);
+    short.evm_version = Some("paris".into());
+    let expected = json!({
+        "viaIR": true, "optimizer": {"enabled": true, "runs": 1}, "evmVersion": "paris",
+    });
+    assert_eq!(settings(&short), expected);
+}
+
+/// The others only cost time, and can fail where the submitted one compiles.
+#[test]
+fn only_the_submitted_contract_is_compiled() {
+    let fixture = fixtures().last().unwrap();
+    let selected = |version: &str, contract: Option<&str>| {
+        let mut b = bundle(&fixture, "");
+        b.compiler_version = version.into();
+        b.contract_name = contract.map(Into::into);
+        let input = build_solc_standard_json(&b).unwrap();
+        let files = input["settings"]["outputSelection"].as_object().unwrap();
+        // Any file, or a second contract of this name would not be noticed.
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["*"]);
+        let contracts: Vec<String> = files["*"].as_object().unwrap().keys().cloned().collect();
+        contracts.join(",")
+    };
+    for version in [
+        "0.8.4",
+        "v0.8.28+commit.7893614a",
+        "0.8.38+commit.a2b44354.solar.0.3.0-dev",
+        "0.10.0",
+        "1.0.0",
+    ] {
+        for contract in [
+            "Vault",
+            ":Vault",
+            "src/Vault.sol:Vault",
+            "https://a/b.sol:Vault",
+        ] {
+            assert_eq!(selected(version, Some(contract)), "Vault", "{version}");
+        }
+        assert_eq!(selected(version, None), "*");
+    }
+    // These print nothing if a name is asked for, or fail for some contracts.
+    for version in [
+        "0.4.11",
+        "0.5.8",
+        "0.5.9",
+        "0.7.1",
+        "0.8.3",
+        "0.8.4-nightly.2021.4.8+commit.1a2b3c4d",
+    ] {
+        assert_eq!(selected(version, Some("Vault")), "*", "{version}");
+    }
+}
+
+#[test]
+fn libraries_can_have_the_form_of_a_metadata_file() {
+    let fixture = fixtures().last().unwrap();
+    let libraries = |given: Value| {
+        let mut b = bundle(&fixture, "Vault");
+        b.compiler_settings = json!({ "libraries": given }).as_object().cloned();
+        build_solc_standard_json(&b).unwrap()["settings"]["libraries"].clone()
+    };
+    // As 0.8.28 and 0.4.26 write them. A URL as the file name has colons of its own.
+    assert_eq!(
+        libraries(json!({"a.sol:L": "0x01", "a.sol:M": "0x02", "https://b.c/d.sol:L": "0x03"})),
+        json!({"a.sol": {"L": "0x01", "M": "0x02"}, "https://b.c/d.sol": {"L": "0x03"}})
+    );
+    assert_eq!(libraries(json!({"L": "0x01"})), json!({"": {"L": "0x01"}}));
+    // Anything else is for solc to judge.
+    for unchanged in [
+        json!({}),
+        json!({"a.sol": {"L": "0x01"}}),
+        json!({"a.sol": {"L": "0x01"}, "a.sol:M": "0x02"}),
+        json!({"a.sol:L": 1}),
+        json!(["a.sol:L"]),
+        json!("a.sol:L"),
+        json!(null),
+    ] {
+        assert_eq!(libraries(unchanged.clone()), unchanged);
+    }
 }
 
 #[test]
@@ -463,10 +630,85 @@ fn source_paths_stay_in_the_bundle() {
         "src/../../A.sol",
         "C:\\A.sol",
         "A\0.sol",
+        "A\n.sol",
+        "A\u{1b}[2J.sol",
+        "A\u{9b}2J.sol",
     ] {
         let err = with(path).unwrap_err().to_string();
         assert!(err.contains("use a relative path"), "{path:?}: {err}");
     }
+    assert!(with(&"a".repeat(MAX_NAME_LEN)).is_ok());
+    let err = with(&"a".repeat(MAX_NAME_LEN + 1)).unwrap_err().to_string();
+    assert!(err.contains("1025 bytes, and at most 1024"), "{err}");
+}
+
+/// Each call of a library needs six bytes of source, and each reference keeps the name.
+#[test]
+fn a_long_library_name_is_not_copied_for_each_reference() {
+    let fixture = fixtures().last().unwrap();
+    let read = |len: usize| {
+        let mut output = fixture["output"].clone();
+        let vault = &mut output["contracts"][FILE]["Vault"]["evm"]["deployedBytecode"];
+        let by_name = vault["linkReferences"][FILE].as_object_mut().unwrap();
+        let references = std::mem::take(by_name).into_iter().next().unwrap().1;
+        assert!(!references.as_array().unwrap().is_empty());
+        by_name.insert("L".repeat(len), references);
+        read_solc_output(&bundle(&fixture, "Vault"), &output)
+    };
+    let ranges = read(MAX_NAME_LEN).unwrap().open_ranges;
+    let label = format!("library_{FILE}:{}", "L".repeat(MAX_NAME_LEN));
+    assert!(ranges.iter().any(|r| r.label.as_ref() == Some(&label)));
+    let err = read(MAX_NAME_LEN + 1).unwrap_err().to_string();
+    assert!(err.contains("a name of 1025 bytes"), "{err}");
+}
+
+/// Code can hold metadata within metadata, and the search keeps all of it: 100 bytes for each byte.
+#[test]
+fn digests_are_not_searched_in_code_that_cannot_match() {
+    let vault = compiled(&serde_json::from_str(CONSTANT).unwrap(), "Vault");
+    let len = vault.runtime.len();
+    assert!(!digest_candidates(&vault, len).is_empty());
+    for other in [0, len - 1, len + 1] {
+        assert!(digest_candidates(&vault, other).is_empty());
+    }
+}
+
+/// As many ranges as fit into a bundle, next to the references of code of 128 KiB. Comparing each
+/// with each takes hours.
+#[test]
+fn declared_ranges_are_checked_without_comparing_them_with_each_reference() {
+    let range = |offset, len| ImmutableRange {
+        offset,
+        len,
+        label: None,
+    };
+    let compiled = CompiledRuntime {
+        runtime: vec![0; 128 << 10],
+        open_ranges: (0..2000).map(|i| range(i * 60, 20)).collect(),
+        ..compiled(&fixtures().last().unwrap(), "Vault")
+    };
+    let mut declared = vec![range(1999 * 60, 20); 700_000];
+    let started = Instant::now();
+    check_declared_ranges(&declared, &compiled).unwrap();
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(20), "{taken:?}");
+
+    // Two references without a gap are free as a whole, and the last range counts, too.
+    let next_to_each_other = CompiledRuntime {
+        open_ranges: vec![range(0, 20), range(20, 20)],
+        ..compiled.clone()
+    };
+    assert!(check_declared_ranges(&[range(10, 20)], &next_to_each_other).is_ok());
+    declared.push(range(1999 * 60, 21));
+    assert!(check_declared_ranges(&declared, &compiled).is_err());
+
+    // Numbers that no compiler prints are an error of the output, not a panic.
+    let impossible = CompiledRuntime {
+        open_ranges: vec![range(usize::MAX, 20)],
+        ..compiled
+    };
+    let err = check_declared_ranges(&[range(0, 1)], &impossible).unwrap_err();
+    assert!(err.to_string().contains("out of bounds"), "{err}");
 }
 
 #[test]
@@ -480,6 +722,12 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
     assert!(read(&|_, _| {}).is_ok());
     assert!(read(&|b, _| b.contract_name = Some(format!("{FILE}:Vault"))).is_ok());
     assert!(read(&|b, _| b.contract_name = Some("Other.sol:Vault".into())).is_err());
+    let misspelled = read(&|b, output| {
+        b.contract_name = Some("Vualt".into());
+        // What solc prints if it was only asked for that one.
+        output.as_object_mut().unwrap().remove("contracts");
+    });
+    assert!(misspelled.unwrap_err().contains("Vualt"));
     assert!(
         read(&|b, _| b.contract_name = None)
             .unwrap_err()
@@ -508,6 +756,34 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn a_contract_is_found_in_a_file_with_a_colon_in_its_name() {
+    let fixture = fixtures().last().unwrap();
+    let file = "https://example.org/Vault.sol";
+    let read = |outer: &str, prefix: &str, contract: &str| {
+        let mut submission = bundle(&fixture, contract);
+        let (_, source) = submission.sources.pop_first().unwrap();
+        submission.sources.insert(file.into(), source);
+        let by_name = fixture["output"]["contracts"]["src/Vault.sol"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, artifact)| (format!("{prefix}{name}"), artifact.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        read_solc_output(&submission, &json!({ "contracts": { outer: by_name } }))
+    };
+    let expected = compiled(&fixture, "Vault").runtime;
+    // As solc 0.4.23 and later write it, and as 0.4.18 does.
+    for (outer, prefix) in [(file, ""), ("https", "//example.org/Vault.sol:")] {
+        for contract in ["Vault", "https://example.org/Vault.sol:Vault"] {
+            assert_eq!(read(outer, prefix, contract).unwrap().runtime, expected);
+        }
+        for contract in ["Other", "https:Vault", "//example.org/Vault.sol:Vault"] {
+            assert!(read(outer, prefix, contract).is_err(), "{contract}");
+        }
+    }
 }
 
 #[test]
@@ -541,6 +817,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 fn a_directory_provides_the_compiler_for_each_version() {
     let root = std::env::temp_dir().join(format!("evm_atlas_solc_dir_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    let of_vvm = format!("vyper-0.3.7{}", std::env::consts::EXE_SUFFIX);
     for file in [
         "solc-0.8.1/solc-0.8.1",
         "0.8.2/solc-0.8.2",
@@ -548,6 +825,7 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "solc-..",
         "solc-0.5.3-nightly.2018.12.20",
         "v0.4.1b4/vyper",
+        &of_vvm,
     ] {
         fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
         fs::write(root.join(file), "").unwrap();
@@ -570,10 +848,20 @@ fn a_directory_provides_the_compiler_for_each_version() {
         resolve_compiler(&root, "vyper", "0.4.1b4+commit.4507d2a6").unwrap(),
         root.join("v0.4.1b4/vyper")
     );
+    assert_eq!(
+        resolve_compiler(&root, "vyper", "0.3.7+commit.6020b8bb").unwrap(),
+        root.join(&of_vvm)
+    );
     let error = |version| {
-        resolve_compiler(&root, "solc", version)
-            .unwrap_err()
-            .to_string()
+        let err = resolve_compiler(&root, "solc", version).unwrap_err();
+        // An invalid version is the fault of the submission, a missing compiler is not.
+        let message = format!("{err:#}");
+        assert_eq!(
+            err.is::<HostFault>(),
+            message.contains("no solc"),
+            "{message}"
+        );
+        message
     };
     // Another build of a release is not a substitute for it.
     for version in ["0.8.4", "0.5.3", "0.8.3-nightly.2021.3.1", "0.8.3-.."] {
@@ -590,6 +878,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "0.8.3\\x",
         "0.8.3\0",
         "0.8.x",
+        "0.x.3",
+        "x.8.3",
         "nightly",
     ] {
         assert!(error(version).contains("invalid"), "{version:?}");
@@ -598,6 +888,12 @@ fn a_directory_provides_the_compiler_for_each_version() {
         resolve_compiler(Path::new("solc"), "solc", "").unwrap(),
         Path::new("solc")
     );
+    // Compilers run in another directory, where a relative path would name another file.
+    let relative = Path::new("bin/solc");
+    assert_eq!(
+        resolve_compiler(relative, "solc", "").unwrap(),
+        std::env::current_dir().unwrap().join(relative)
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -605,6 +901,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
 mod with_fake_compiler {
     use super::*;
     use crate::verify::compiler::Limits;
+    use crate::verify::{Compilers, keccak256_hex, verify_submission_with_compiler};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn fake_solc() -> PathBuf {
@@ -639,7 +937,8 @@ mod with_fake_compiler {
             |_| {},
         )
         .unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
+        assert!(err.is::<HostFault>());
 
         // A compiler that stops without reading its input: the message is its own.
         let err = run_standard_json(
@@ -658,6 +957,34 @@ mod with_fake_compiler {
         run_standard_json("solc", &fake_solc(), input.into(), limits, |_| {})
             .map(|output| String::from_utf8(output).unwrap())
             .map_err(|err| err.to_string())
+    }
+
+    /// A slow machine must not cost anyone their submission, and an endless compilation must end.
+    #[test]
+    fn only_cpu_time_counts_against_a_submission() {
+        let limits = Limits {
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(120),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        let err = err.unwrap_err();
+        assert_eq!(err.to_string(), "solc used more than 1 seconds of CPU time");
+        assert!(!err.is::<HostFault>());
+
+        // The same compilation, but the machine is too busy to get to that limit.
+        let limits = Limits {
+            time: Duration::from_secs(1),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        assert!(err.unwrap_err().is::<HostFault>());
+    }
+
+    fn compute_forever() -> Vec<u8> {
+        json!({"sources": {"a": {"content": "compute without end"}}})
+            .to_string()
+            .into()
     }
 
     #[test]
@@ -717,7 +1044,7 @@ mod with_fake_compiler {
                 ..COMPILER_LIMITS
             };
             let err = run_standard_json("solc", &fake_solc(), input.clone(), limit, |_| {});
-            assert!(err.unwrap_err().to_string().contains("did not finish"));
+            assert!(format!("{:#}", err.unwrap_err()).contains("did not finish"));
             let id = fs::read_to_string(&file).ok()?;
             id.ends_with('\n').then_some(id)
         });

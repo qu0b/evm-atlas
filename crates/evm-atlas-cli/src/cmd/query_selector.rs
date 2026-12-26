@@ -1,4 +1,4 @@
-use crate::util::normalize_selector;
+use crate::util::{normalize_selector, print};
 use anyhow::Result;
 use evm_store::AtlasStore;
 use std::path::PathBuf;
@@ -8,16 +8,27 @@ pub struct Args {
     pub selector: String,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
+    /// List at most this many contracts
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
 }
 
 pub fn run(args: Args) -> Result<()> {
     let selector = normalize_selector(&args.selector)?;
-    let store = AtlasStore::open(&args.db)?;
-    let rows = store.find_by_selector(&selector, args.limit)?;
-    for (ch, addr) in rows {
-        println!("{ch}\t{addr}");
+    let store = AtlasStore::open_existing_or_empty(&args.db)?;
+    // One more than asked for shows whether the list is complete.
+    let rows = store.find_by_selector(&selector, args.limit.saturating_add(1))?;
+    if rows.len() > args.limit {
+        eprintln!(
+            "warning: more than {} contracts have {selector}, the others are not listed; \
+             use a larger --limit",
+            args.limit
+        );
     }
-    Ok(())
+    let lines = rows.iter().take(args.limit);
+    print(
+        &lines
+            .map(|(codehash, address)| format!("{codehash}\t{address}\n"))
+            .collect::<String>(),
+    )
 }

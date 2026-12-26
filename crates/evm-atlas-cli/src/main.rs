@@ -3,6 +3,7 @@ mod util;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -40,8 +41,18 @@ enum Command {
     Dataset(cmd::dataset::Args),
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // Errors quote files from others, for example a source line in a compiler message.
+            eprintln!("Error: {}", util::printable(&format!("{err:?}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Command::Disasm(args) => cmd::disasm::run(args),
         Command::Analyze(args) => cmd::analyze::run(args),

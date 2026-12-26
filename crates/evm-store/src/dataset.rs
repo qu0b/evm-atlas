@@ -10,13 +10,15 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::segment::{
-    NO_ADDRESS, Row, TempFile, collect_segment_files, collect_staged_files, is_segment_name,
-    parent_dir, promote_segment, read_segment, write_segment,
+    Codehash, NO_ADDRESS, Row, TempFile, check_name, collect_segment_files, parent_dir,
+    promote_segment, read_segment, remove_abandoned, verify_segment, write_segment,
 };
-use crate::verify::{Compilers, VerificationTier, shorten};
+use crate::verify::{
+    Compilers, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
+};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
-use bundles::{BundleQueue, Promoted};
+use bundles::{BundleQueue, Promoted, kept_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -26,6 +28,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod bundles;
+mod confirm;
+mod previous;
+mod staging;
+
+pub use bundles::read_bundle_json;
+pub use previous::{check_chain, check_replaces};
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -60,6 +68,12 @@ pub struct PromoteOptions {
     pub compilers: Compilers,
     /// How many bundles to compile at once.
     pub jobs: NonZeroUsize,
+    /// Reject staged `indexed/` and `sourcify-refs/` segments with a row that `db_path` does not
+    /// confirm. Without this, only their form is checked, and what they say is believed.
+    pub confirm_refs: bool,
+    /// The `sha256` of segments that the previous index lists and that were removed on purpose. Any
+    /// other one that is missing is an error.
+    pub withdrawn: Vec<String>,
     pub chain_id: u64,
 }
 
@@ -71,8 +85,23 @@ pub struct PromotionSummary {
     pub bundles_rejected: u64,
     pub bundles_skipped_duplicate: u64,
     pub rejected_details: Vec<RejectedBundle>,
+    /// Bundles that this machine could not check, because of its memory or disk, or because it lacks
+    /// the compiler that they need. They may be good, so they must stay staged.
+    #[serde(default)]
+    pub bundles_not_checked: u64,
+    #[serde(default)]
+    pub not_checked_details: Vec<RejectedBundle>,
     pub segments_promoted: u64,
     pub segments_rejected: u64,
+    /// Staged files that are neither a segment nor a bundle, by their directory and name. They are in
+    /// `rejected_details` as well.
+    #[serde(default)]
+    pub files_unrecognized: u64,
+    /// Contracts whose tier nobody can check: the record that gives it names a bundle that is missing
+    /// from `segments/bundles/`, or none. `progress` counts them all the same. Restoring the bundle,
+    /// or staging it again, removes a contract from this list.
+    #[serde(default)]
+    pub contracts_without_bundle: Vec<String>,
     pub manifest_path: String,
     pub progress_path: String,
     pub progress: ProgressReport,
@@ -111,18 +140,78 @@ fn save_records(records: &mut Vec<VerifiedSubmissionRecord>, dest: &Path) -> Res
 
 /// Replace `path` with `value` as JSON. Readers and other writers never see an incomplete file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let json = format!("{}\n", serde_json::to_string_pretty(value)?);
+    write_atomic(path, json.as_bytes())
+}
+
+fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let (temp, mut file) = TempFile::create(parent_dir(path))?;
-    file.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())
+    file.write_all(content)
         .with_context(|| format!("failed to write {}", path.display()))?;
     temp.rename(path)
 }
 
-/// Wait until no other promotion updates the index in `index_dir`, and keep others waiting until
-/// the returned file is closed.
-fn lock_index(index_dir: &Path) -> Result<fs::File> {
-    let path = index_dir.join(".promote.lock");
+/// The path of a segment in the bucket that `segments_dir` is a part of, such as
+/// `segments/indexed/<file>`. `None` if the segment is not in that directory.
+fn path_in_bucket(segment: &Path, segments_dir: &Path) -> Option<String> {
+    let mut path = String::from("segments");
+    for name in segment.strip_prefix(segments_dir).ok()? {
+        path.push('/');
+        path.push_str(&name.to_string_lossy());
+    }
+    Some(path)
+}
+
+/// List the segments that are in `segments/` next to the directory of `manifest_path` by their path
+/// in the bucket, however the caller named them. A published manifest shows nothing of the machine
+/// that wrote it, and `promote` finds the files again. Creates the directory, because only one that
+/// exists has a place next to it.
+pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) -> Result<()> {
+    let index_dir = parent_dir(manifest_path);
+    let index_dir = fs::create_dir_all(index_dir)
+        .and_then(|()| index_dir.canonicalize())
+        .with_context(|| format!("failed to create {}", index_dir.display()))?;
+    let Some(bucket) = index_dir.parent() else {
+        return Ok(());
+    };
+    let segments_dir = bucket.join("segments");
+    for entry in &mut manifest.segments {
+        let segment = Path::new(&entry.path).canonicalize().ok();
+        if let Some(path) = segment.and_then(|path| path_in_bucket(&path, &segments_dir)) {
+            entry.path = path;
+        }
+    }
+    Ok(())
+}
+
+/// Whoever writes to an index directory locks this file in it.
+const INDEX_LOCK: &str = ".promote.lock";
+
+/// Wait for everybody who updates an index that one of `outputs` belongs to, and keep others waiting
+/// until the returned files are closed. Whoever writes to an index has to do this before reading the
+/// segments, or an older report could replace a newer one. The directories and their lock files are
+/// created if necessary: the first promotion into a new index can start at any moment.
+pub fn lock_indexes_of(outputs: &[&Path]) -> Result<Vec<fs::File>> {
+    // Sorted, so that two processes cannot wait for each other. Each file once, or this process
+    // would wait for itself.
+    let mut locks = BTreeSet::new();
+    for output in outputs {
+        let dir = parent_dir(output);
+        let lock = dir.join(INDEX_LOCK);
+        let path = fs::create_dir_all(dir)
+            .and_then(|()| fs::File::create(&lock))
+            .and_then(|_| lock.canonicalize())
+            .with_context(|| format!("failed to create {}", lock.display()))?;
+        locks.insert(path);
+    }
+    locks.iter().map(|path| lock_file(path)).collect()
+}
+
+/// Wait until nobody else has locked the file at `path`, and keep others waiting until the returned
+/// file is closed.
+fn lock_file(path: &Path) -> Result<fs::File> {
     let context = || format!("failed to lock {}", path.display());
-    let file = fs::File::create(&path).with_context(context)?;
+    let file = fs::File::create(path).with_context(context)?;
     match file.lock() {
         Err(err) if err.kind() != ErrorKind::Unsupported => Err(err).with_context(context),
         _ => Ok(file),
@@ -187,6 +276,9 @@ pub fn export_indexed_segment(
 /// Export zero-source-duplication [`SourcifyRef`] rows from SQLite `verified_ground_truth`. Ground
 /// truth from elsewhere (contracts compiled for a test catalog, for example) is not on Sourcify.
 /// `full_match` and `partial_match` are Sourcify's former names for `exact_match` and `match`.
+///
+/// Ground truth does not say which chain it is about. If the catalog only has addresses of a
+/// contract on other chains, nothing shows that it exists on this one, and it is left out.
 pub fn export_sourcify_refs_segment(
     store: &AtlasStore,
     out_path: &Path,
@@ -201,6 +293,8 @@ pub fn export_sourcify_refs_segment(
          FROM verified_ground_truth v \
          LEFT JOIN addresses a ON a.codehash = v.codehash AND a.chain_id = ?1 \
          WHERE v.source_provider GLOB 'sourcify*' \
+           AND (a.address IS NOT NULL \
+                OR NOT EXISTS (SELECT 1 FROM addresses o WHERE o.codehash = v.codehash)) \
          ORDER BY v.codehash ASC, a.address ASC",
     )?;
     let rows = stmt.query_map([chain_id as i64], |r| {
@@ -228,21 +322,29 @@ pub fn export_sourcify_refs_segment(
 
 /// Deterministically verify a `.ndjson` or `.ndjson.zst` segment file and return its manifest entry.
 pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentManifestEntry> {
-    read_segment(path, kind, |_| {})
+    verify_segment(path, kind)
 }
 
 /// Run the full deterministic promoter pipeline:
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
+///    Their form is checked, and with `confirm_refs` also whether `--db` agrees with every row.
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
-///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
-/// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
+///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`, and the bundles
+///    themselves, sources included, into `segments/bundles/<artifact_sha256>.json`,
+///    see [`SubmissionBundle::published`](crate::verify::SubmissionBundle::published).
+/// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`, unless
+///    a segment that the previous manifest lists is missing, see [`check_replaces`].
 ///
+/// A staged file can be in `staging/<kind>/` or `staging/<contributor>/<kind>/`.
 /// Contributors control everything below `staging/`. A link or a special file there is rejected
 /// without opening it.
 ///
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
 /// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
 /// With more than one job, a result is saved once those of all earlier files are known.
+///
+/// A run that is killed can leave a temporary file (`.segment-*.tmp`) in `segments/` or `index/`.
+/// The first run that starts more than a day later removes it.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     promote_staging_saving_every(opts, SAVE_INTERVAL)
 }
@@ -257,62 +359,80 @@ fn promote_staging_saving_every(
         .as_deref()
         .map(AtlasStore::open_existing)
         .transpose()?;
+    let catalog = match &store {
+        _ if !opts.confirm_refs => None,
+        None => bail!("references can only be confirmed with a database (--db)"),
+        store => store.as_ref(),
+    };
+    let manifest_path = opts.index_dir.join("manifest.json");
+    let progress_path = opts.index_dir.join("progress.json");
+    previous::check_files(&manifest_path, &opts.segments_dir, &opts.withdrawn)?;
+    check_chain(&progress_path, opts.chain_id)?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
+    let bundles_dest = opts.segments_dir.join("bundles");
     fs::create_dir_all(&indexed_dest)?;
     fs::create_dir_all(&sourcify_dest)?;
     fs::create_dir_all(&submissions_dest)?;
     fs::create_dir_all(&opts.index_dir)?;
+    for dir in [
+        &indexed_dest,
+        &sourcify_dest,
+        &submissions_dest,
+        &bundles_dest,
+        &opts.index_dir,
+    ] {
+        remove_abandoned(dir);
+    }
 
     let mut segments_promoted = 0u64;
     let mut segments_rejected = 0u64;
-    let mut rejected_details = Vec::new();
+
+    let staged = staging::collect(&opts.staging_dir)?;
+    let mut rejected_details: Vec<_> = staged
+        .unrecognized
+        .iter()
+        .map(|(path, reason)| rejected(path, reason))
+        .collect();
 
     // 1. Promote verified staged indexed and sourcify-refs segments.
     //    Invalid staged segments are rejected individually so one bad upload cannot DoS promotion.
     //    A staged submissions segment is always rejected: its rows state their own tier, and only
     //    step 2 may assign one.
-    for (sub_dir, kind, dest_dir) in [
-        ("indexed", SegmentKind::Indexed, &indexed_dest),
-        ("sourcify-refs", SegmentKind::SourcifyRefs, &sourcify_dest),
-        ("submissions", SegmentKind::Submissions, &submissions_dest),
-    ] {
-        let staged = opts.staging_dir.join(sub_dir);
-        for file in collect_staged_files(&staged, is_segment_name)? {
-            let promoted = if kind == SegmentKind::Submissions {
-                Err(anyhow::anyhow!(
-                    "submission records cannot be staged; stage the SubmissionBundle under bundles/"
-                ))
-            } else {
-                promote_segment(&file, kind, dest_dir)?
-            };
-            match promoted {
-                Ok(_) => segments_promoted += 1,
-                Err(err) => {
-                    segments_rejected += 1;
-                    rejected_details
-                        .push(rejected(&file, format!("invalid staged segment: {err:#}")));
-                }
+    for (kind, file) in &staged.segments {
+        let dest_dir = match kind {
+            SegmentKind::Indexed => Ok(&indexed_dest),
+            SegmentKind::SourcifyRefs => Ok(&sourcify_dest),
+            SegmentKind::Submissions => Err(anyhow::anyhow!(
+                "submission records cannot be staged; stage the SubmissionBundle under bundles/"
+            )),
+        };
+        let promoted = match dest_dir {
+            Ok(dest_dir) => promote_segment(&opts.staging_dir, file, *kind, dest_dir, |row| {
+                catalog.map_or(Ok(()), |catalog| catalog.confirm(&row))
+            })?,
+            Err(err) => Err(err),
+        };
+        match promoted {
+            Ok(_) => segments_promoted += 1,
+            Err(err) => {
+                segments_rejected += 1;
+                rejected_details.push(rejected(file, format!("invalid staged segment: {err:#}")));
             }
         }
     }
 
-    // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
-    let mut bundle_files = Vec::new();
-    for sub_dir in ["bundles", "candidates"] {
-        bundle_files.extend(collect_staged_files(
-            &opts.staging_dir.join(sub_dir),
-            |path| path.extension().is_some_and(|ext| ext == "json"),
-        )?);
-    }
-
+    // 2. Deterministically verify staged SubmissionBundle JSON files, and keep the accepted ones.
     let bundles = BundleQueue {
-        files: &bundle_files,
+        staging: &opts.staging_dir,
+        files: &staged.bundles,
         store,
         compilers: &opts.compilers,
+        verify: verify_submission_with_compiler,
         sourcify_dir: &sourcify_dest,
         submissions_dir: &submissions_dest,
+        bundles_dir: &bundles_dest,
         chain_id: opts.chain_id,
         save_interval,
     }
@@ -323,41 +443,39 @@ fn promote_staging_saving_every(
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
     //    promotion may have added segments, and must not replace this index with an older one.
-    let _lock = lock_index(&opts.index_dir)?;
+    let _lock = lock_file(&opts.index_dir.join(INDEX_LOCK))?;
     let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
         &[indexed_dest],
         &[sourcify_dest],
         &[submissions_dest],
         opts.chain_id,
     )?;
+    check_replaces(&manifest_path, &manifest, &opts.withdrawn)?;
+    check_chain(&progress_path, opts.chain_id)?;
 
     // Normalize manifest segment paths to portable bucket-relative keys (`segments/<kind>/<file>`)
     // so published index/manifest.json never leaks local runner filesystem paths.
     for entry in &mut manifest.segments {
-        let p = Path::new(&entry.path);
-        if let Ok(rel) = p.strip_prefix(&opts.segments_dir) {
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            entry.path = format!("segments/{rel_posix}");
+        if let Some(path) = path_in_bucket(Path::new(&entry.path), &opts.segments_dir) {
+            entry.path = path;
         }
     }
 
-    let manifest_path = opts.index_dir.join("manifest.json");
-    let progress_path = opts.index_dir.join("progress.json");
     write_json_atomic(&manifest_path, &manifest)?;
     write_json_atomic(&progress_path, &progress)?;
 
     Ok(PromotionSummary {
-        staged_bundles_checked: bundle_files.len() as u64,
+        staged_bundles_checked: staged.bundles.len() as u64,
         bundles_accepted: bundles.accepted,
         bundles_rejected,
         bundles_skipped_duplicate: bundles.skipped_duplicate,
         rejected_details,
+        bundles_not_checked: bundles.not_checked.len() as u64,
+        not_checked_details: bundles.not_checked,
         segments_promoted,
         segments_rejected,
+        files_unrecognized: staged.unrecognized.len() as u64,
+        contracts_without_bundle: bundles.without_bundle,
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         progress_path: progress_path.to_string_lossy().into_owned(),
         progress,
@@ -370,44 +488,68 @@ fn is_proven(tier: VerificationTier) -> bool {
     tier.rank() >= VerificationTier::BytecodeExecMatch.rank()
 }
 
+/// Whether a published bundle is there. One that is damaged is an error: nobody would notice it
+/// otherwise, and staging the same bundle again would be skipped as a duplicate.
+fn is_kept(path: &Path) -> Result<bool> {
+    match fs::read(path) {
+        Ok(json) => check_name(path, &sha256_hex(&json))
+            .context("restore this bundle, or delete it and stage it again")
+            .map(|()| true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
+    bundles_dir: &Path,
     chain_id: u64,
 ) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
+    let mut without_bundle = BTreeMap::new();
     let mut proven_artifacts = BTreeSet::new();
+    let mut records = Vec::new();
+    let see = |tiers: &mut BTreeMap<_, _>, codehash: Codehash, tier: VerificationTier| {
+        let best = tiers
+            .entry(format!("0x{}", hex::encode(codehash)))
+            .or_insert(tier);
+        if tier.rank() > best.rank() {
+            *best = tier;
+        }
+    };
     for (dir, kind) in [
         (sourcify_dir, SegmentKind::SourcifyRefs),
         (submissions_dir, SegmentKind::Submissions),
     ] {
         for path in collect_segment_files(&[dir.to_path_buf()])? {
-            read_segment(&path, kind, |row| {
-                let (codehash, tier) = match row {
-                    Row::Sourcify {
-                        chain_id: chain,
-                        codehash,
-                        ..
-                    } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
-                    Row::Submission { codehash, record } => {
-                        if is_proven(record.tier) {
-                            proven_artifacts.extend(record.artifact_sha256);
-                        }
-                        (codehash, record.tier)
-                    }
-                    _ => return,
-                };
-                let best = tiers
-                    .entry(format!("0x{}", hex::encode(codehash)))
-                    .or_insert(tier);
-                if tier.rank() > best.rank() {
-                    *best = tier;
+            read_segment(&path, kind, |row| match row {
+                Row::Sourcify {
+                    chain_id: chain,
+                    codehash,
+                    ..
+                } if chain == chain_id => see(&mut tiers, codehash, VerificationTier::SourcifyRef),
+                Row::Submission { codehash, record } => {
+                    records.push((codehash, record.tier, record.artifact_sha256));
                 }
+                _ => {}
             })?;
+        }
+    }
+    for (codehash, tier, artifact) in records {
+        match artifact {
+            Some(artifact) if is_kept(&kept_path(bundles_dir, &artifact))? => {
+                if is_proven(tier) {
+                    proven_artifacts.insert(artifact);
+                }
+                see(&mut tiers, codehash, tier);
+            }
+            _ => see(&mut without_bundle, codehash, tier),
         }
     }
     Ok(Promoted {
         tiers,
+        without_bundle,
         proven_artifacts,
     })
 }
@@ -416,7 +558,7 @@ fn load_existing_submissions(
 mod tests {
     use super::bundles::read_bundle;
     use super::*;
-    use crate::verify::{SubmissionBundle, keccak256_hex};
+    use crate::verify::{MAX_JSON_VALUES, SubmissionBundle, keccak256_hex};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -428,11 +570,13 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn fake_solc() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")
     }
 
     /// Source for [`fake_solc`] that "compiles" to `runtime`.
+    #[cfg(unix)]
     fn solc_output(name: &str, runtime: &[u8]) -> String {
         let metadata = r#"{"compiler":{"version":"0.8.26+commit.8a97fa7a"}}"#;
         serde_json::json!({"contracts": {"B.sol": {name: {
@@ -559,6 +703,8 @@ mod tests {
                 vyper: None,
             },
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -607,6 +753,8 @@ mod tests {
                 db_path: None,
                 compilers: Compilers { solc, vyper },
                 jobs: NonZeroUsize::MIN,
+                confirm_refs: false,
+                withdrawn: Vec::new(),
                 chain_id: 1,
             })
             .unwrap_err();
@@ -707,6 +855,8 @@ mod tests {
             db_path: Some(db_path),
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -795,6 +945,8 @@ mod tests {
                 vyper: None,
             },
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -882,13 +1034,15 @@ mod tests {
             let opts = PromoteOptions {
                 staging_dir: root.join("staging"),
                 segments_dir: root.join(segments),
-                index_dir: root.join("index"),
+                index_dir: root.join(segments).join("index"),
                 db_path: Some(db_path.clone()),
                 compilers: Compilers {
                     solc: Some(solc),
                     vyper: None,
                 },
                 jobs: NonZeroUsize::MIN,
+                confirm_refs: false,
+                withdrawn: Vec::new(),
                 chain_id: 1,
             };
             promote_staging_saving_every(&opts, save_interval).unwrap()
@@ -914,7 +1068,7 @@ mod tests {
         }
         assert_eq!(at_the_end.progress, each.progress);
 
-        // This directory has no compiler, so every bundle that would be compiled is rejected: T3,
+        // This directory has no compiler, so no bundle that would be compiled is checked: T3,
         // which may do better with a later version, and the same contract from somebody else, which
         // may be an exact match.
         stage("6-other.json", &targets[0], "bob", &first);
@@ -922,19 +1076,63 @@ mod tests {
         fs::create_dir_all(&no_compilers).unwrap();
         for segments in ["at-the-end", "each"] {
             let again = promote(segments, no_compilers.clone(), SAVE_INTERVAL);
-            assert_eq!(bundle_counts(&again), (0, 4, 2));
-            for (rejected, name) in again
-                .rejected_details
+            assert_eq!(bundle_counts(&again), (0, 4, 0));
+            assert_eq!(again.bundles_not_checked, 2);
+            for (not_checked, name) in again
+                .not_checked_details
                 .iter()
                 .zip(["3-t3.json", "6-other.json"])
             {
-                assert!(rejected.path.ends_with(name), "{rejected:?}");
+                assert!(not_checked.path.ends_with(name), "{not_checked:?}");
                 assert!(
-                    rejected.reason.contains("no solc 0.8.26 in"),
-                    "{rejected:?}"
+                    not_checked.reason.contains("no solc 0.8.26 in"),
+                    "{not_checked:?}"
                 );
             }
             assert_eq!(again.progress, at_the_end.progress);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `segments/` is public, and only promotions write there.
+    #[test]
+    fn a_promotion_removes_what_a_killed_one_left() {
+        let root = temp_dir("abandoned");
+        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let mut left = Vec::new();
+        for dir in [
+            "segments/indexed",
+            "segments/sourcify-refs",
+            "segments/submissions",
+            "segments/bundles",
+            "index",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            let old = root.join(dir).join(".segment-7-0.tmp");
+            let file = fs::File::create(&old).unwrap();
+            file.set_modified(two_days_ago).unwrap();
+            let in_use = root.join(dir).join(".segment-7-1.tmp");
+            fs::write(&in_use, b"half a segment").unwrap();
+            left.push((old, in_use));
+        }
+        promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: None,
+            compilers: Compilers {
+                solc: None,
+                vyper: None,
+            },
+            jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
+            chain_id: 1,
+        })
+        .unwrap();
+        for (old, in_use) in left {
+            assert!(!old.exists(), "{}", old.display());
+            assert!(in_use.exists(), "{}", in_use.display());
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -974,6 +1172,8 @@ mod tests {
                             db_path: None,
                             compilers: Compilers::default(),
                             jobs: NonZeroUsize::MIN,
+                            confirm_refs: false,
+                            withdrawn: Vec::new(),
                             chain_id: 1,
                         })
                         .unwrap();
@@ -1004,7 +1204,7 @@ mod tests {
         };
         let largest = file("a-largest.json", MAX_BUNDLE_BYTES);
         assert_eq!(
-            read_bundle(&largest).unwrap().len() as u64,
+            read_bundle(&root, &largest).unwrap().len() as u64,
             MAX_BUNDLE_BYTES
         );
         file("b-too-large.json", MAX_BUNDLE_BYTES + 1);
@@ -1012,6 +1212,13 @@ mod tests {
         // The error message quotes the wrong value.
         let long = serde_json::json!({ "schema_version": "x".repeat(1_000_000) });
         fs::write(bundles.join("d-quoted.json"), long.to_string()).unwrap();
+        // Far below the limit in bytes. Each value takes 600 bytes in memory, in fields that no check
+        // needs as well as in others.
+        let objects = format!("[{}0]", "{\"\":0},".repeat(MAX_JSON_VALUES / 3));
+        for (name, field) in [("e", "compiler_settings"), ("f", "unknown")] {
+            let json = format!("{{\"{field}\": {{\"remappings\": {objects}}}}}");
+            fs::write(bundles.join(format!("{name}-objects.json")), json).unwrap();
+        }
 
         let summary = promote_staging(&PromoteOptions {
             staging_dir: root.join("staging"),
@@ -1020,10 +1227,12 @@ mod tests {
             db_path: None,
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
-        assert_eq!(summary.bundles_rejected, 4);
+        assert_eq!(summary.bundles_rejected, 6);
         let reasons: Vec<&str> = summary
             .rejected_details
             .iter()
@@ -1034,6 +1243,8 @@ mod tests {
         assert!(reasons[2].contains("bundle is larger than"));
         assert!(reasons[3].contains("xxx") && reasons[3].ends_with(" [...]"));
         assert!(reasons[3].len() < 5000);
+        assert!(reasons[4].contains("JSON values"), "{}", reasons[4]);
+        assert!(reasons[5].contains("JSON values"), "{}", reasons[5]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1078,22 +1289,126 @@ mod tests {
             db_path: Some(db_path),
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
         assert_eq!(summary.segments_promoted, 1);
         assert_eq!(summary.segments_rejected, 1);
         assert_eq!(summary.bundles_accepted, 0);
-        assert_eq!(summary.bundles_rejected, 1);
+        assert_eq!(summary.bundles_rejected, 0);
+        assert_eq!(summary.bundles_not_checked, 1);
         let reasons: Vec<&str> = summary
             .rejected_details
             .iter()
+            .chain(&summary.not_checked_details)
             .map(|r| r.reason.as_str())
             .collect();
         assert!(reasons[0].contains("cannot be staged"), "{reasons:?}");
         assert!(reasons[1].contains("--solc"), "{reasons:?}");
         assert_eq!(summary.progress.totals.covered_unique_codehashes, 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_verified_contract_is_only_exported_for_chains_where_it_is_known() {
+        let root = temp_dir("chains");
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        // The first contract is on chains 1 and 10, the second on chain 1, the third nowhere.
+        for (address, code, chain) in [
+            (Some([1; 20]), 1, 1),
+            (Some([2; 20]), 1, 10),
+            (Some([3; 20]), 2, 1),
+            (None, 3, 1),
+        ] {
+            let address = address.map(|a| format!("0x{}", hex::encode(a)));
+            let contract = store
+                .upsert_bytecode(&[0x60, code, 0x00], address.as_deref(), None, "rpc", None)
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE addresses SET chain_id = ?1 WHERE address = ?2",
+                    (chain, address),
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO verified_ground_truth (codehash, source_provider, abi_json) \
+                     VALUES (?1, 'sourcify_v2', '[]')",
+                    [&contract.codehash],
+                )
+                .unwrap();
+        }
+        let out = root.join("refs.ndjson");
+        for (chain, expected) in [(1, vec![0, 1, 3]), (10, vec![0, 2]), (5, vec![0])] {
+            export_sourcify_refs_segment(&store, &out, chain).unwrap();
+            let mut addresses = Vec::new();
+            read_segment(&out, SegmentKind::SourcifyRefs, |row| {
+                if let Row::Sourcify { address, .. } = row {
+                    addresses.push(address[0]);
+                }
+            })
+            .unwrap();
+            addresses.sort_unstable();
+            assert_eq!(addresses, expected, "chain {chain}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exports_do_not_depend_on_the_order_in_which_a_catalog_was_filled() {
+        let root = temp_dir("order");
+        // Two addresses share a contract, and neither the order of the addresses nor the one of the
+        // hashes is the order here or its reverse.
+        let rows = [(3, 1), (1, 2), (5, 3), (2, 1), (4, 4)];
+        let export = |name: &str, rows: &[(u8, u8)]| {
+            let mut store = AtlasStore::open_in_memory().unwrap();
+            for (address, code) in rows {
+                let address = format!("0x{}", hex::encode([*address; 20]));
+                let contract = store
+                    .upsert_bytecode(&[0x60, *code, 0x00], Some(&address), Some(7), "rpc", None)
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT OR IGNORE INTO verified_ground_truth (codehash, source_provider, abi_json) \
+                         VALUES (?1, 'sourcify_v2', '[]')",
+                        [&contract.codehash],
+                    )
+                    .unwrap();
+            }
+            let (indexed, refs) = (
+                root.join(format!("{name}-i")),
+                root.join(format!("{name}-r")),
+            );
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+            export_sourcify_refs_segment(&store, &refs, 1).unwrap();
+            [indexed, refs].map(|path| fs::read_to_string(path).unwrap())
+        };
+        let field = |text: &str, name: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[name].to_string())
+                .collect()
+        };
+
+        let [indexed, refs] = export("first", &rows);
+        assert!(field(&indexed, "address").is_sorted());
+        let pairs = field(&refs, "codehash")
+            .into_iter()
+            .zip(field(&refs, "address"));
+        assert!(pairs.clone().is_sorted());
+        assert_eq!(pairs.count(), rows.len());
+        for start in 1..rows.len() {
+            let mut other = rows;
+            other.rotate_left(start);
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
+            other.reverse();
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

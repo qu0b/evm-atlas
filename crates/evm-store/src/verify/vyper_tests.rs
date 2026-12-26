@@ -2,16 +2,15 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
-    verify_submission_with_compiler,
-};
+use crate::verify::{VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/vyper/0.2.16.json"),
     include_str!("../../tests/fixtures/vyper/0.3.1.json"),
     include_str!("../../tests/fixtures/vyper/0.3.7.json"),
     include_str!("../../tests/fixtures/vyper/0.3.10.json"),
+    // A beta with the settings and the code generator that are new in 0.5.
+    include_str!("../../tests/fixtures/vyper/0.5.0b3.json"),
     include_str!("../../tests/fixtures/vyper/0.4.3.json"),
 ];
 const FILE: &str = "src/Vault.vy";
@@ -22,9 +21,9 @@ fn fixtures() -> impl Iterator<Item = Value> {
     FIXTURES.iter().map(|f| serde_json::from_str(f).unwrap())
 }
 
-/// Fixtures of versions that tell the size of the immutables.
+/// Fixtures of versions that have immutables.
 fn fixtures_with_immutables() -> impl Iterator<Item = Value> {
-    fixtures().skip(2)
+    fixtures().skip(1)
 }
 
 fn bundle(fixture: &Value) -> SubmissionBundle {
@@ -76,6 +75,33 @@ fn is_bytecode_match(report: &VerificationReport) -> bool {
 }
 
 #[test]
+fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
+    // Only 0.3.5 to 0.3.9 write their version into the deployed code.
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.3.7");
+    let fixture = fixture.unwrap();
+    let mut target = deploy(&fixture);
+    let name = target
+        .windows(9)
+        .rposition(|w| w == b"\x65vyper\x83\x00\x03");
+    target[name.unwrap() + 9] = 9;
+    for (version, named) in [
+        ("0.3.7+commit.6020b8bb", true),
+        ("0.3.8b1", true),
+        // A prerelease only writes these three numbers, too.
+        ("0.3.9b1", false),
+        ("0.3.9", false),
+    ] {
+        let compiled = CompiledRuntime {
+            compiler_version: version.into(),
+            ..compiled(&fixture)
+        };
+        let reason = verify_recompiled(&target, &compiled).reason;
+        let hint = reason.ends_with("; the target names vyper 0.3.9");
+        assert_eq!(hint, named, "{version}: {reason}");
+    }
+}
+
+#[test]
 fn deployed_contracts_match_and_their_immutables_are_reported() {
     for fixture in fixtures_with_immutables() {
         let compiled = compiled(&fixture);
@@ -103,13 +129,37 @@ fn deployed_contracts_match_and_their_immutables_are_reported() {
 }
 
 #[test]
-fn immutables_of_unknown_size_do_not_match() {
-    let fixture = fixtures().nth(1).unwrap();
+fn only_the_end_of_ir_text_tells_the_size_of_the_immutables() {
+    let fixture = fixtures_with_immutables().next().unwrap();
     assert_eq!(fixture["compiler_version"], "0.3.1");
-    let compiled = compiled(&fixture);
-    assert!(compiled.open_ranges.is_empty());
-    let report = verify_recompiled(&deploy(&fixture), &compiled);
-    assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+    let real = &fixture["output"]["contracts"][FILE]["Vault"]["ir"];
+    let real = real.as_str().unwrap();
+    assert_eq!(immutables_in_text(real), Some(IMMUTABLES_LEN as u64));
+    let end = "[return, 512, [add, 160, _lllsz]]";
+    assert!(real.ends_with(&format!("{end}]]]")));
+
+    for other in [
+        // How a contract without immutables ends, one with the statement in its source, and one where
+        // it is not the last of the constructor.
+        "[seq,\n  [return, 0, [lll, 0, [seq, [revert, 0, 0]]]]]".to_string(),
+        format!("[seq, [return, 0, [lll, 0, [seq, [mload, 0 <{end}]]]>]]]]"),
+        format!("[seq, [return, 0, [lll, 0, [seq, /* {end}]]] */ [stop]]]]]"),
+        format!("[seq, [with, _lllsz, [lll, 0, [stop]], [seq, {end}, [stop]]]]"),
+        format!("[seq, {end}]"),
+        "[return, 512, [add, -160, _lllsz]]]]]".into(),
+        "[return, 512, [add, 160, 160, _lllsz]]]]]".into(),
+        "[return, [add, 160, _lllsz]]]]]".into(),
+        "[return, 0, [stop], [add, 160, _lllsz]]]]]".into(),
+        "[return, 512, _lllsz]]]]".into(),
+        "[return, 512, [add, 99999999999999999999, _lllsz]]]]]".into(),
+        String::new(),
+    ] {
+        assert_eq!(immutables_in_text(&other), None, "{other}");
+    }
+    // Text anywhere below the root is the name of an instruction.
+    let nested = json!({ "seq": ["pass", real] }).to_string();
+    let node: IrNode<true> = serde_json::from_str(&nested).unwrap();
+    assert_eq!(node.immutables_len, None);
 }
 
 #[test]
@@ -149,7 +199,6 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
         without_digest: true,
-        unknown_tail: false,
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -269,6 +318,31 @@ fn json_interfaces_have_the_form_that_the_version_reads() {
 }
 
 #[test]
+fn the_values_of_all_json_interfaces_are_limited_together() {
+    // `[0,0,...]` has as many values that are charged as separators.
+    let abi = |values: usize| format!("[0{}]", ",0".repeat(values - 1));
+    let input = |version: &str, sizes: &[usize]| {
+        let mut b = bundle(&fixtures().last().unwrap());
+        b.compiler_version = version.into();
+        b.sources = BTreeMap::from([(FILE.into(), String::new())]);
+        let files = sizes.iter().enumerate();
+        b.sources
+            .extend(files.map(|(i, &size)| (format!("interfaces/{i}.json"), abi(size))));
+        build_vyper_standard_json(&b)
+    };
+    let half = MAX_JSON_VALUES / 2;
+    for sizes in [&[MAX_JSON_VALUES][..], &[half, half]] {
+        input("0.3.10", sizes).unwrap();
+    }
+    for sizes in [&[MAX_JSON_VALUES + 1][..], &[half, half, 1]] {
+        let err = input("0.3.10", sizes).unwrap_err().to_string();
+        assert!(err.contains("JSON values"), "{err}");
+        // Only text for this version, which the compiler reads within its own limits.
+        input("0.4.3", sizes).unwrap();
+    }
+}
+
+#[test]
 fn the_compiler_input_is_ascii_json() {
     let value = json!({"é": "# © Curve \u{1f680} \\ \" \n"});
     let json = ascii_json(&value);
@@ -330,6 +404,19 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         assert_eq!(result.is_ok(), ok, "{claimed:?}");
     }
     assert!(read_changed(&|_, out| out["compiler"] = json!(null)).is_err());
+    // Vyper writes its prereleases in another way than Sourcify and the names of its binaries.
+    for (claimed, ok) in [
+        ("0.1.0-beta.17+commit.0671b7b", true),
+        ("0.1.0b17", true),
+        ("0.1.0-beta.16+commit.5e4a94a", false),
+        ("0.1.0", false),
+    ] {
+        let result = read_changed(&|b, out| {
+            b.compiler_version = claimed.into();
+            out["compiler"] = json!("vyper-0.1.0beta17");
+        });
+        assert_eq!(result.is_ok(), ok, "{claimed:?}");
+    }
 
     let err = read_changed(&|_, out| {
         let contract = out["contracts"][FILE].take();
@@ -373,6 +460,41 @@ fn the_size_of_the_immutables_is_read_from_the_deploy_node_only() {
         json!({"deploy": [0, {}, 1.5]}),
     ] {
         assert_eq!(len(other.clone()), None, "{other}");
+    }
+}
+
+#[test]
+fn the_size_of_the_immutables_is_the_end_of_the_code_layout() {
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.5.0b3");
+    let fixture = fixture.unwrap();
+    let len = |layout: Value| {
+        let mut output = fixture["output"].clone();
+        let code = compiled(&fixture).runtime.len() - IMMUTABLES_LEN;
+        output["contracts"][FILE]["Vault"]["layout"] = layout;
+        read(&bundle(&fixture), &output).map(|c| c.runtime.len() - code)
+    };
+    let at = |offset: u64, length: u64| json!({"offset": offset, "length": length, "type": "x"});
+    for (layout, expected) in [
+        // Modules are nested, and any of them can have the last one. Names do not matter.
+        (json!({"a": at(32, 96), "b": at(0, 32)}), 128),
+        (json!({"a": at(0, 32), "m": {"n": {"b": at(32, 64)}}}), 96),
+        (json!({"offset": at(0, 32), "length": at(32, 32)}), 64),
+        (json!({"m": {}}), 0),
+        (json!({}), 0),
+    ] {
+        let layout = json!({"code_layout": layout, "storage_layout": {"a": {"slot": 1u64 << 40}}});
+        assert_eq!(len(layout.clone()).unwrap(), expected, "{layout}");
+    }
+    // Without immutables there is no such key.
+    assert_eq!(len(json!({"storage_layout": {}})).unwrap(), 0);
+
+    for layout in [
+        json!({"a": at(0, MAX_IMMUTABLES_LEN + 1)}),
+        json!({"a": at(u64::MAX, 32)}),
+        json!({"a": {"offset": 0, "length": -1}}),
+        json!([]),
+    ] {
+        assert!(len(json!({"code_layout": layout})).is_err(), "{layout}");
     }
 }
 
@@ -427,6 +549,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use crate::verify::{Compilers, HostFault, keccak256_hex, verify_submission_with_compiler};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -469,47 +592,28 @@ mod with_fake_compiler {
             assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
             let code_len = target.len() - IMMUTABLES_LEN;
-            for (offset, ok) in [(code_len, true), (code_len - 1, false)] {
-                b.immutable_ranges = vec![ImmutableRange {
-                    offset,
-                    len: 32,
-                    label: None,
-                }];
-                let result = verify_submission_with_compiler(&b, &target, &with_vyper());
-                assert_eq!(result.is_ok(), ok);
-            }
-        }
-    }
-
-    /// The first fixture with immutables is of a version that does not tell their size, so nothing
-    /// shows that the declared range is right. It must not be an error, and it proves nothing.
-    #[test]
-    fn declared_immutables_of_unknown_size_are_accepted_but_prove_nothing() {
-        let fixture = fixtures().nth(1).unwrap();
-        assert_eq!(fixture["compiler_version"], "0.3.1");
-        let (mut b, target) = printing(&fixture, &fixture["output"]);
-        let code_len = target.len() - IMMUTABLES_LEN;
-        for (offset, len, ok) in [
-            (code_len, 32, true),
-            (target.len() - 32, 32, true),
-            // Code, data the target does not have, and sizes no immutable has.
-            (code_len - 1, 32, false),
-            (0, 1, false),
-            (target.len() - 31, 32, false),
-            (usize::MAX, 32, false),
-            (code_len, 0, false),
-            (code_len, 33, false),
-        ] {
-            let label = None;
-            b.immutable_ranges = vec![ImmutableRange { offset, len, label }];
-            match verify_submission_with_compiler(&b, &target, &with_vyper()) {
-                Ok(report) => {
-                    assert!(ok, "{offset} {len}");
-                    assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-                }
-                Err(err) => {
-                    assert!(!ok, "{offset} {len}: {err}");
-                    assert!(err.to_string().contains("immutable range at offset"));
+            for (offset, len, ok) in [
+                (code_len, 32, true),
+                (target.len() - 32, 32, true),
+                // Code, data the target does not have, and sizes no immutable has.
+                (code_len - 1, 32, false),
+                (0, 1, false),
+                (target.len() - 31, 32, false),
+                (usize::MAX, 32, false),
+                (code_len, 0, false),
+                (code_len, 33, false),
+            ] {
+                let label = None;
+                b.immutable_ranges = vec![ImmutableRange { offset, len, label }];
+                match verify_submission_with_compiler(&b, &target, &with_vyper()) {
+                    Ok(report) => {
+                        assert!(ok, "{offset} {len}");
+                        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+                    }
+                    Err(err) => {
+                        assert!(!ok, "{offset} {len}: {err}");
+                        assert!(err.to_string().contains("immutable range at offset"));
+                    }
                 }
             }
         }
@@ -556,8 +660,10 @@ mod with_fake_compiler {
         let old = fixtures().nth(2).unwrap();
         let orders = json!([old["output"], "hang"]);
         let (b, _) = printing(&old, &orders);
+        // The extra time for a busy machine is only for the first attempt.
         let limits = Limits {
-            time: Duration::from_secs(4),
+            cpu: Duration::from_secs(4),
+            time: Duration::from_secs(60),
             ..COMPILER_LIMITS
         };
         let vyper = with_vyper().vyper.unwrap();
@@ -574,7 +680,7 @@ mod with_fake_compiler {
                     });
                     assert_eq!(&result.unwrap(), first);
                     // An attempt with a limit of its own would end here at the earliest.
-                    assert!(started.elapsed() < used + limits.time);
+                    assert!(started.elapsed() < used + limits.cpu);
                 });
             }
         });
@@ -582,11 +688,14 @@ mod with_fake_compiler {
         // Without any result there is nothing to fall back to.
         let (b, _) = printing(&old, &json!("hang"));
         let limits = Limits {
-            time: Duration::from_secs(1),
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(3),
             ..limits
         };
+        let started = Instant::now();
         let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed() > Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
     }
 
     #[test]
@@ -599,9 +708,21 @@ mod with_fake_compiler {
         };
         // Never fall back to the bytecode of the submitter.
         let err = verify_submission_with_compiler(&b, &target, &only_solc).unwrap_err();
-        assert!(err.to_string().contains("--vyper"), "{err}");
+        assert!(format!("{err:#}").contains("--vyper"), "{err:#}");
+        assert!(err.is::<HostFault>());
         b.language = "solidity".into();
         let err = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap_err();
-        assert!(err.to_string().contains("--solc"), "{err}");
+        assert!(format!("{err:#}").contains("--solc"), "{err:#}");
+        assert!(err.is::<HostFault>());
+
+        // No option and no machine helps here, so the submission is refused.
+        for language in ["fe", "yul", "", "solidity ", "Vyper\n"] {
+            b.language = language.into();
+            for compilers in [&only_solc, &with_vyper()] {
+                let err = verify_submission_with_compiler(&b, &target, compilers).unwrap_err();
+                assert!(format!("{err:#}").contains("is not supported"), "{err:#}");
+                assert!(!err.is::<HostFault>(), "{language:?}");
+            }
+        }
     }
 }
