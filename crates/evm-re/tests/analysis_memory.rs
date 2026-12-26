@@ -207,6 +207,33 @@ fn stacks_that_shift_by_one_address_per_turn() {
     assert_bounded(&shifting_stacks());
 }
 
+/// Two kinds of memory at once. 15,000 blocks are entered with a full stack and 128 constant words in memory. And
+/// one block takes seven words from an empty stack with each of its 8,000 `CALL`s, in a loop that never gets
+/// back what it lost. Each kind alone stays below the limit.
+#[test]
+fn many_known_words_next_to_many_unknown_ones() {
+    const CALLS: usize = 8_000;
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x34]; // mstore(64, 128); CALLVALUE
+    code.extend([0x80; 199]); // DUP1
+    for i in 0..128 {
+        // PUSH1 1; offset; MSTORE
+        code.extend([&[0x60, 0x01][..], &push2(0x80 + 32 * i), &[0x52]].concat());
+    }
+    // if calldata[0]: go to the blocks
+    let start = code.len() + 6;
+    let blocks = start + 1 + CALLS + 9;
+    code.extend([&[0x5f, 0x35][..], &push2(blocks), &[0x57]].concat());
+    // JUMPDEST; the calls; the selector of an error, which a trace of errors follows; start; JUMP
+    assert_eq!(code.len(), start);
+    code.push(0x5b);
+    code.extend([0xf1; CALLS]);
+    code.extend([&[0x63, 0x12, 0x34, 0x56, 0x78][..], &push2(start), &[0x56]].concat());
+    assert_eq!(code.len(), blocks);
+    code.resize(MAX_CODE_LEN - 1, 0x5b);
+    code.push(0x00);
+    assert_bounded(&code);
+}
+
 /// Up to 0.2.12, Vyper keeps a struct in a struct behind a hash of its own, so the next member is in the
 /// word where solc would put the second member of the inner struct. Declaring both had no end.
 #[test]
