@@ -11,15 +11,18 @@ from test_flow_truth import catalog
 from test_split import write_exe
 
 from evm_atlas import behavior_truth, cli
-from evm_atlas.abi_calls import MAX_TOGETHER, driver, is_address, make_calls, words_in
+from evm_atlas.abi_calls import MAX_TOGETHER, driver, is_address, make_calls, spoil, words_in
 from evm_atlas.behavior_truth import (
     _FILLING,
     _ORIGIN,
     _STRANGER,
     Execution,
+    Outcome,
+    compare_decoding,
     evm_version,
     judge,
     outcomes_of,
+    replay_malformed,
     replay_together,
 )
 from evm_atlas.call_truth import compare, shape
@@ -79,6 +82,65 @@ def test_what_the_contract_returned_is_used_where_it_fits():
 def test_types_that_no_caller_can_encode_are_refused(name):
     with pytest.raises(ValueError):
         make_calls("0x11223344", [{"type": name}], [], "")
+
+
+def test_spoiled_data_does_not_decode_and_differs_in_one_bit_or_the_end():
+    narrow = {"address", "bool", "int24", "bytes4", "function", "uint8[3]"}
+    for inputs in ([], EVERYTHING, *[[param] for param in EVERYTHING]):
+        members = [shape(param) for param in inputs]
+        datas = [data for _, data in make_calls("0x11223344", inputs, [], "seed")[:-2]]
+        spoiled = spoil(datas, members, "seed")
+        assert spoiled == spoil(datas, members, "seed")
+        # Words behind an offset are left alone, and every number is a `uint256`.
+        expected = len(inputs) > 1 or (len(inputs) == 1 and inputs[0]["type"] in narrow)
+        assert bool(spoiled["dirty"]) == expected
+        for data in spoiled["dirty"]:
+            flips = [
+                (int.from_bytes(data, "big") ^ int.from_bytes(good, "big")).bit_count()
+                for good in datas
+                if len(good) == len(data)
+            ]
+            assert 1 in flips and compare(members, data[4:]) == "unfit"
+        assert bool(spoiled["short"]) == bool(inputs)
+        for data in spoiled["short"]:
+            assert any(good.startswith(data) and good != data for good in datas)
+            assert data[:4].hex() == "11223344" and compare(members, data[4:]) == "unfit"
+        assert max(map(len, spoiled.values())) <= MAX_TOGETHER
+
+
+def test_each_narrow_word_is_spoiled_where_it_is():
+    pair = {"type": "tuple", "components": [{"type": "uint256"}, {"type": "bool"}]}
+    inputs = [{"type": "bytes"}, pair, {"type": "bytes4[2]"}, {"type": "address"}]
+    good = make_calls("0x11223344", inputs, [], "")[0][1]
+    changed = set()
+    for data in spoil([good], [shape(param) for param in inputs], "")["dirty"]:
+        (at,) = {index // 32 for index, byte in enumerate(data[4:]) if byte != good[4 + index]}
+        changed.add(at)
+    assert changed == {2, 3, 4, 5}  # behind the offset and the `uint256`
+
+
+@pytest.mark.parametrize(
+    ("name", "unused"),
+    [
+        ("address", range(160, 256)),
+        ("bool", range(1, 256)),
+        ("uint8", range(8, 256)),
+        ("bytes4", range(224)),
+        ("bytes31", range(8)),
+        ("bytes32", range(0)),
+        ("uint256", range(0)),
+    ],
+)
+def test_every_unused_bit_can_be_wrong_and_no_other(name, unused):
+    members = [shape({"type": name})]
+    good = bytes(36)
+    found = set()
+    for seed in range(400):
+        for data in spoil([good], members, str(seed))["dirty"]:
+            word = int.from_bytes(data[4:], "big")
+            assert word.bit_count() == 1
+            found.add(word.bit_length() - 1)
+    assert found == set(unused)
 
 
 def test_words_and_addresses():
@@ -211,6 +273,65 @@ def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     assert int(_FILLING, 16) >> 248 == int(_FILLING, 16) & 0xFF == 1
 
 
+class Decoders:
+    """Runs codes that return an address argument, each with its own way to decode it."""
+
+    ADDRESS = (1 << 160) - 1
+
+    def call_batch(self, requests):
+        return [self.run(*params) for _, params in requests]
+
+    def run(self, message, block, options):
+        overrides = options["stateOverrides"]
+        assert overrides[A]["stateDiff"] == {ONE: WORD}
+        made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
+        code = overrides[A]["code"]
+        assert {value for _, value, _ in made} == {0}
+        return together(*(self.decode(code, data[4:]) for _, _, data in made))
+
+    def decode(self, code, data):
+        word = int.from_bytes(data[:32].ljust(32, b"\0"), "big")
+        strict, lenient_end, raw = code == "0x02", code == "0x01", code == "0x04"
+        if (len(data) < 32 and not lenient_end) or (strict and word > self.ADDRESS):
+            return "0x", {"error": "execution reverted"}
+        return hex(word if raw else word & self.ADDRESS), {}
+
+
+@pytest.mark.parametrize(
+    ("original", "skeleton", "dirty", "short"),
+    [
+        (1, 1, "same", "same"),
+        (2, 2, "same", "same"),
+        (1, 2, "refuses", "refuses"),  # solc 0.4 in the declaration of solc 0.8
+        (3, 2, "refuses", "same"),  # solc 0.5 to 0.7
+        (2, 3, "accepts", "same"),
+        (3, 4, "differs", "same"),  # nothing cleans the word
+    ],
+)
+def test_malformed_arguments_show_how_a_code_decodes(original, skeleton, dirty, short):
+    selector, own = "0x11223344", "0x55667788"
+    good = bytes.fromhex(selector[2:] + OWNER[2:].zfill(64))
+    call = Execution(9, A, OWNER, 0, good, ((ONE, WORD),))
+    done, refused = Outcome(True, "0x01", [], {}), Outcome(False, "0x", [], {})
+    pairs = [
+        (call._replace(data=good[:-1] + b"\0"), [refused, refused]),
+        (call._replace(stored=()), [Outcome(True, ZERO, [], {})] * 2),  # shows less
+        (call._replace(value=1), [done, done]),
+        (call._replace(data=b"lost"), None),
+        (call, [done, done]),
+    ]
+    members = [shape({"type": "address"})]
+    codes = [bytes([original]), bytes([skeleton])]
+    found = replay_malformed(Decoders(), pairs, members, *codes, own)
+    verdicts = {
+        kind: {compare_decoding(*pair) for _, pair in others} for kind, others in found.items()
+    }
+    assert verdicts == {"dirty": {dirty}, "short": {short}}
+    # Without a call that works there is nothing to compare with, and without arguments neither.
+    assert replay_malformed(Decoders(), pairs[:1], members, *codes, own) == {}
+    assert replay_malformed(Decoders(), pairs, [], *codes, own) == {}
+
+
 def verified_catalog(path, contracts, split="dev"):
     """Create a catalog from `(code, ABI, compiler version)`, the first one at the address `A`."""
     addresses = (A.upper().replace("X", "x"), OWNER)
@@ -306,6 +427,58 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     # Calls come from strangers and from the owner, whom the contract named.
     senders = {params[0]["to"] for _, params in node.requests}
     assert senders <= {_STRANGER, OWNER} and _STRANGER in senders
+
+
+TAKERS = {name: keccak256_hex(f"{name}(address)")[:10] for name in ("right", "wrong")}
+
+
+class PickyNode(Node):
+    """Its original code clears unused bits, its skeleton refuses some of them."""
+
+    def run(self, method, params):
+        overrides = params[2]["stateOverrides"]
+        made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
+        self.requests += [data for *_, data in made]
+        return together(*(self.answer(overrides[A]["code"], data) for *_, data in made))
+
+    @staticmethod
+    def answer(code, data):
+        word, is_skeleton = int.from_bytes(data[4:36], "big"), code == "0xaa"
+        if is_skeleton and data[:4].hex() == TAKERS["wrong"][2:]:
+            return WORD, {}
+        if len(data) < 36 or (is_skeleton and word >> 208):
+            return "0x", {"error": "execution reverted"}
+        return hex(word & Decoders.ADDRESS), {}
+
+
+@pytest.mark.parametrize("split", ["dev", "holdout"])
+def test_malformed_arguments_are_counted_apart_from_wrong_bodies(tmp_path, monkeypatch, split):
+    abi = [{"type": "function", "name": name, "inputs": [{"type": "address"}]} for name in TAKERS]
+    code = b"\x01\x02"
+    db = verified_catalog(tmp_path / "verified.db", [(code, abi, "0.7.6")], split)
+    bodies = [function(name, selector, 1) for name, selector in TAKERS.items()]
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    node = PickyNode({})
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
+    assert (report["same"], report["wrong"]) == (1, 1)
+    # Some of the unused bits are ignored by both, but one call that differs decides.
+    nothing = dict.fromkeys(("same", "refuses", "accepts", "differs"), 0)
+    expected = {"dirty": {**nothing, "refuses": 1}, "short": {**nothing, "same": 1}}
+    assert report["malformed"] == expected
+    assert [stratum["malformed"] for stratum in report["by_stratum"].values()] == [expected]
+    dirty = [data for data in node.requests if int.from_bytes(data[4:36], "big") >> 160]
+    assert {data[:4].hex() for data in dirty} == {TAKERS["right"][2:]}  # not the wrong one
+    assert {int.from_bytes(data[4:36], "big") >> 208 == 0 for data in dirty} == {True, False}
+    if split == "dev":
+        (failure,) = report["malformed_failures"]
+        assert (failure["kind"], failure["verdict"]) == ("dirty", "refuses")
+        assert failure["selector"] == TAKERS["right"]
+        assert int(failure["data"][10:], 16) >> 208 and "False" in failure["skeleton"]
+    else:
+        assert "malformed_failures" not in report
+        assert not any(text in json.dumps(report) for text in (*TAKERS.values(), A))
 
 
 def test_a_library_is_not_sent_ether():

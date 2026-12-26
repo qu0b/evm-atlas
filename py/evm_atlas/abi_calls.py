@@ -8,7 +8,7 @@ skeleton does not also shape the calls that test it.
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from .call_truth import Shape, shape
@@ -85,6 +85,45 @@ def make_calls(
     datas = [bytes.fromhex(selector[2:]) + _sequence(rng, members, known) for _ in range(count)]
     datas[-2] += rng.randbytes(rng.choice([20, 32, 68]))
     return [(int(at == count - 1), data) for at, data in enumerate(datas)]
+
+
+def _unused_bits(name: str) -> range:
+    """The bits of a word that are not part of a value of the type."""
+    if name.startswith("bytes"):
+        return range(256 - 8 * int(name[5:]))
+    return range(int(name.removeprefix("u").removeprefix("int")), 256)
+
+
+def _narrow_words(members: Sequence[Shape], at: int) -> Iterator[tuple[int, range]]:
+    """Yield where words with unused bits are, except for those behind an offset."""
+    for kind, size, detail in members:
+        if size is not None:
+            if kind == "word" and (unused := _unused_bits(detail)):
+                yield at, unused
+            elif kind == "tuple":
+                yield from _narrow_words(detail, at)
+            elif kind == "array":
+                yield from _narrow_words([detail[0]] * detail[1], at)
+        at += 32 if size is None else size
+
+
+def spoil(datas: Sequence[bytes], members: Sequence[Shape], seed: str) -> dict[str, list[bytes]]:
+    """Turn the data of good calls into data that no ABI encoder writes.
+
+    `dirty` data has one wrong bit outside the value of an argument, `short` data ends inside the
+    arguments. Whether the code refuses, ignores, or uses that depends on its compiler.
+    """
+    rng = random.Random(seed)
+    words = list(_narrow_words(members, 4))
+    dirty = []
+    for number in range(MAX_TOGETHER if words else 0):
+        data = datas[number % len(datas)]
+        at, unused = words[number % len(words)]
+        word = int.from_bytes(data[at : at + 32], "big") ^ 1 << rng.choice(unused)
+        dirty.append(data[:at] + word.to_bytes(32, "big") + data[at + 32 :])
+    head = sum(32 if size is None else size for _, size, _ in members)
+    short = [data[: 4 + end] for data in datas[:2] for end in (0, head // 2, head - 1) if head]
+    return {"dirty": list(dict.fromkeys(dirty)), "short": list(dict.fromkeys(short))}
 
 
 def words_in(outputs: Sequence[bytes]) -> list[int]:

@@ -175,6 +175,12 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     traced, and the value on one side is written into the argument or slot where the other side came from, also
     one more and one less. Comparisons that nothing reached before are steered in turn.
     `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
+  - `malformed` says what happens to arguments that no ABI encoder writes. Only functions that are the `same`
+    for good calls are asked, with made-up calls. In `dirty` data one bit outside of an `address`, `bool`, or
+    other narrow value is set, `short` data ends inside the arguments. A skeleton `refuses` what the original
+    code accepts, `accepts` what it refuses, or `differs` in another way. This does not count as `wrong`,
+    because no caller that knows the types sends such data, but it changes who can call: solc before 0.8
+    ignores unused bits. Words behind an offset are not changed. `malformed_failures` lists the calls on dev.
   - It takes `--contracts` of them, equally many of each compiler, so totals are not those of the catalog:
     read `by_stratum`. At most 3 bodies per contract are run, those with conditions
     first, then those with arguments. The others are `not_chosen`, and `coverage` is then null. `have_body` is

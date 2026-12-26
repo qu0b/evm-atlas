@@ -25,7 +25,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
 
-from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, words_in
+from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, spoil, words_in
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
 from .compile_rate import Compiled, compile_skeleton, emit
@@ -42,6 +42,8 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
+# What a skeleton does with malformed arguments, compared with the original code.
+_DECODING = ("same", "refuses", "accepts", "differs")
 # Providers serve the last 128 blocks from other nodes, which may not have all tracers.
 _DEPTH = 256
 # Who starts a transaction that makes several calls, and who makes them unless the contract knows
@@ -131,6 +133,10 @@ def executions_in(
 def evm_version(block: int) -> str:
     """The EVM of a block. Code for a later one fails there, e.g. on its first `PUSH0`."""
     return [name for first, name in _FORKS if first <= block][-1]
+
+
+Pairs = list[tuple[Execution, list[Outcome] | None]]
+"""Calls with what the original code and the skeleton did, or `None` if the node could not tell."""
 
 
 class Body(NamedTuple):
@@ -350,6 +356,39 @@ def replay_steered(
     return pairs
 
 
+def replay_malformed(
+    rpc: ArchiveRpcClient,
+    pairs: Pairs,
+    members: Sequence[Shape],
+    code: bytes,
+    other: bytes,
+    selector: str,
+) -> dict[str, Pairs]:
+    """Repeat calls that the original code accepted with arguments that no ABI encoder writes."""
+    accepted = [(c, p[0]) for c, p in pairs if p and p[0].succeeded and not c.value]
+    if not accepted:
+        return {}
+    # All of them have to see the same storage. Best one where the result shows something.
+    stored = min(accepted, key=lambda found: found[1].is_idle)[0].stored
+    calls = [call for call, _ in accepted if call.stored == stored]
+    made = {}
+    for kind, datas in spoil([c.data for c in calls], members, calls[0].account).items():
+        group = [calls[0]._replace(data=data) for data in datas]
+        found = _run_together(rpc, group, [(code, None), (other, selector)]) if group else None
+        if found:
+            made[kind] = [(call, list(pair)) for call, *pair in zip(group, *found, strict=True)]
+    return made
+
+
+def compare_decoding(original: Outcome, skeleton: Outcome) -> str:
+    """Return what the skeleton does with malformed arguments, seen from the original code."""
+    if original == skeleton:
+        return "same"
+    if original.succeeded == skeleton.succeeded:
+        return "differs"
+    return "refuses" if original.succeeded else "accepts"
+
+
 def judge(pairs: Iterable[list[Outcome] | None]) -> str:
     """Return what the calls to one function say about its body."""
     outcomes = [pair for pair in pairs if pair]
@@ -462,11 +501,29 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "have_body": _ratio(sum(functions.values()) - counts["empty"], sum(functions.values())),
         # Those of the bodies that were run whose result depends on a comparison.
         "conditional": {name: counts[f"conditional_{name}"] for name in names[:4]},
+        # Of the functions that are the `same` for good calls: what happens to malformed arguments.
+        "malformed": {
+            kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
+            for kind in ("dirty", "short")
+        },
     }
 
 
-def _shown(outcome: Outcome) -> str:
-    return repr(tuple(outcome))[:_MAX_SHOWN]
+def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, Any]:
+    """Describe a call that shows a difference, so that it can be repeated."""
+    original, skeleton = (repr(tuple(outcome))[:_MAX_SHOWN] for outcome in pair)
+    return {
+        "codehash": codehash,
+        "selector": "0x" + call.data[:4].hex(),
+        "block": call.block,
+        "account": call.account,
+        "sender": call.sender,
+        "value": call.value,
+        "stored": dict(call.stored),
+        "data": "0x" + call.data.hex()[:_MAX_SHOWN],
+        "original": original,
+        "skeleton": skeleton,
+    }
 
 
 def evaluate_behavior(
@@ -569,27 +626,37 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> list[tuple[Execution, list[Outcome] | None]]:
+    ) -> tuple[Pairs, dict[str, Pairs]]:
         codehash, selector, body, seen = job
         code, other, own = codes[codehash], skeletons[codehash].runtime, body.selector
         if not made_up:
-            return [(call, replay(rpc, call, code, other, own)) for call in seen]
+            return [(call, replay(rpc, call, code, other, own)) for call in seen], {}
         pairs = replay_together(rpc, seen, code, other, own)
+        members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
         if body.has_condition:
-            members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
             pairs += replay_steered(rpc, seen, members, code, other, own)
-        return pairs
+        if judge(pair for _, pair in pairs) != "same":
+            return pairs, {}
+        return pairs, replay_malformed(rpc, pairs, members, code, other, own)
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
-    if results and not any(pair for _, pairs in results for _, pair in pairs):
+    if results and not any(pair for _, (pairs, _) in results for _, pair in pairs):
         raise ValueError(
             "the node could not replay any call; it needs debug_traceCall with "
             "muxTracer and stateOverrides"
         )
-    judged: dict[tuple[str, str], list[tuple[Execution, list[Outcome] | None]]] = {}
-    for (codehash, selector, *_), pairs in results:
+    judged: dict[tuple[str, str], Pairs] = {}
+    misread = []
+    for (codehash, selector, *_), (pairs, malformed) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
+        for kind, others in malformed.items():
+            found = [(compare_decoding(*pair), call, pair) for call, pair in others if pair]
+            # One call that differs is enough, whatever the others do.
+            verdict, call, pair = next((f for f in found if f[0] != "same"), found[0])
+            count(codehash, **{f"{kind}_{verdict}": 1})
+            if verdict != "same":
+                misread.append({"kind": kind, "verdict": verdict, **shown(codehash, call, pair)})
     conditional = {(codehash, k) for codehash, k, body, _ in pending if body.has_condition}
     failures = []
     for (codehash, selector), pairs in judged.items():
@@ -599,20 +666,7 @@ def evaluate_behavior(
             count(codehash, **{f"conditional_{verdict}": 1})
         if verdict == "wrong":
             call, pair = next((c, p) for c, p in pairs if p and p[0] != p[1])
-            failures.append(
-                {
-                    "codehash": codehash,
-                    "selector": selector,
-                    "block": call.block,
-                    "account": call.account,
-                    "sender": call.sender,
-                    "value": call.value,
-                    "stored": dict(call.stored),
-                    "data": "0x" + call.data.hex()[:_MAX_SHOWN],
-                    "original": _shown(pair[0]),
-                    "skeleton": _shown(pair[1]),
-                }
-            )
+            failures.append(shown(codehash, call, pair))
 
     summary = _summarize(totals.pop(None))
     summary["by_stratum"] = {s: _summarize(totals[s]) for s in sorted(totals, key=str)}
@@ -622,5 +676,6 @@ def evaluate_behavior(
         summary["blind"] = True
     else:
         summary["failures"] = failures
+        summary["malformed_failures"] = misread
         summary["not_compiled"] = {c: s.error for c, s in skeletons.items() if s.error is not None}
     return summary

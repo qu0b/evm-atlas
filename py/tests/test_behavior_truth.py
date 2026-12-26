@@ -272,6 +272,10 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     strata = report.pop("by_stratum")
     failures = report.pop("failures", [])
     not_compiled = report.pop("not_compiled", None)
+    # Calls that were really made are not changed.
+    nothing = dict.fromkeys(("same", "refuses", "accepts", "differs"), 0)
+    assert report.pop("malformed") == {"dirty": nothing, "short": nothing}
+    assert report.pop("malformed_failures", None) == ([] if split == "dev" else None)
     assert report == {
         "contracts": 2,
         "failed": 1,
