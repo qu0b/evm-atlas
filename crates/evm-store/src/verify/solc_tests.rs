@@ -2,7 +2,9 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{HostFault, VerificationTier, check_declared_ranges, verify_recompiled};
+use crate::verify::{
+    HostFault, NotChecked, VerificationTier, check_declared_ranges, verify_recompiled,
+};
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -110,6 +112,8 @@ fn deployed_contracts_match_and_their_values_are_reported() {
             };
             assert_eq!(report.tier, Some(expected), "{version} {contract}");
             assert_eq!(report.immutable_values, values);
+            assert_eq!(report.source_digests, BTreeMap::new());
+            assert_eq!(report.not_checked, [NotChecked::Constructor]);
             assert_eq!(
                 report.recompiled_with.as_deref(),
                 Some(compiled.compiler_version.as_str())
@@ -181,6 +185,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
         let changed = runtime(&fixture["other_comment_factory"]);
         let compiled = confirm(compiled, &changed);
         assert_eq!(compiled.embedded_digests.len(), 1);
+        let end = digest_at_end(&compiled).unwrap();
         // The changed source only told where the digest is. The target can have any.
         let third = invert(&changed, &compiled.embedded_digests);
         for target in [changed, third] {
@@ -188,6 +193,12 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
             assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
             assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
             assert!(report.reason.contains("embedded metadata digest bytes"));
+
+            // Code can read them, so nobody has to guess what they are.
+            let digests = [&compiled.embedded_digests[0], &end];
+            let values =
+                digests.map(|r| (r.start, format!("0x{}", hex::encode(&target[r.clone()]))));
+            assert_eq!(report.source_digests, BTreeMap::from(values));
 
             // Only the digest is free, not the rest of the child or of its metadata.
             let child = &find_all_metadata(&target)[0];

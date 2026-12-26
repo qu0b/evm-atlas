@@ -16,11 +16,16 @@
 //! compiler, `compiled_runtime_hex` is the submitter's claim (copying the on-chain code gives an
 //! exact match), so such a report has no [`VerificationReport::recompiled_with`] and
 //! `dataset promote` does not accept it.
+//!
+//! No tier says anything about the constructor. The target is the code that it returned, and one
+//! `codehash` can be the result of many: two tokens that share it can have given everything to two
+//! different owners. [`VerificationReport::not_checked`] says so in each report.
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -239,6 +244,43 @@ impl SubmissionBundle {
     }
 }
 
+/// A part of a submission that its tier says nothing about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotChecked {
+    /// No compiler ran, so nothing connects the sources with the bytecode.
+    Sources,
+    /// What it stored when the contract was created: who owns it, or who has the first balance.
+    Constructor,
+    /// What the functions do. Only their selectors were compared.
+    Functions,
+}
+
+impl NotChecked {
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Sources => "the sources, because no compiler ran",
+            Self::Constructor => {
+                "the constructor, because the runtime code does not show what it did"
+            }
+            Self::Functions => "what the functions do, because only their selectors were compared",
+        }
+    }
+
+    /// For an accepted submission. If the sources are not checked, neither is their constructor.
+    fn by(tier: VerificationTier, was_recompiled: bool) -> Vec<Self> {
+        let mut parts = vec![if was_recompiled {
+            Self::Constructor
+        } else {
+            Self::Sources
+        }];
+        if tier.rank() < VerificationTier::RevmEquivalent.rank() {
+            parts.push(Self::Functions);
+        }
+        parts
+    }
+}
+
 /// Detailed deterministic verification report for a submission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationReport {
@@ -263,6 +305,13 @@ pub struct VerificationReport {
     /// Values found in the target at the positions the compiler left open, by immutable or library.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub immutable_values: BTreeMap<String, String>,
+    /// Digests of the source in the target that differ from those of the submission, by offset. They
+    /// need not match, but the code could read them, for example as an address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_digests: BTreeMap<usize, String>,
+    /// What the tier says nothing about. Empty if the submission is rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<NotChecked>,
 }
 
 /// Compute lowercase `0x`-prefixed Keccak-256 hex digest.
@@ -494,6 +543,21 @@ fn read_open_values(
     Ok(values)
 }
 
+/// Read those of the `digests` in the target that are not the ones of `compiled`.
+fn read_other_digests(
+    target: &[u8],
+    compiled: &[u8],
+    digests: impl Iterator<Item = Range<usize>>,
+) -> BTreeMap<usize, String> {
+    digests
+        .filter(|digest| target[digest.clone()] != compiled[digest.clone()])
+        .map(|digest| {
+            let value = format!("0x{}", hex::encode(&target[digest.clone()]));
+            (digest.start, value)
+        })
+        .collect()
+}
+
 /// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
 /// `immutable_ranges`, which are both the submitter's: ranges are limited in size.
 pub fn verify_compiled_bytecode(
@@ -566,7 +630,10 @@ fn compare_runtime(
         reason: String::new(),
         recompiled_with: recompiled.map(|c| c.compiler_version.clone()),
         immutable_values: BTreeMap::new(),
+        source_digests: BTreeMap::new(),
+        not_checked: Vec::new(),
     };
+    let not_checked = |tier| NotChecked::by(tier, recompiled.is_some());
 
     // Tier 0: Exact bit-for-bit bytecode match (including metadata).
     if target_runtime == compiled_runtime && !target_runtime.is_empty() {
@@ -577,6 +644,7 @@ fn compare_runtime(
             selector_recall: 1.0,
             selector_f1: 1.0,
             reason: "exact runtime bytecode match (T0)".to_string(),
+            not_checked: not_checked(VerificationTier::BytecodeExact),
             ..rejected
         };
     }
@@ -649,7 +717,7 @@ fn compare_runtime(
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
         match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = match (recompiled, digest_at_end) {
+                let mut reason = match (recompiled, &digest_at_end) {
                     (None, _) => "executable bytecode match after CBOR metadata strip",
                     (_, Some(_)) => "bytecode match except for the source digest in the metadata",
                     (_, None) => "bytecode match",
@@ -661,6 +729,8 @@ fn compare_runtime(
                 if digest_bytes > 0 {
                     reason += &format!(", {digest_bytes} embedded metadata digest bytes");
                 }
+                let embedded = recompiled.map_or(&[][..], |c| &c.embedded_digests);
+                let digests = embedded.iter().cloned().chain(digest_at_end);
                 return VerificationReport {
                     accepted: true,
                     tier: Some(VerificationTier::BytecodeExecMatch),
@@ -670,6 +740,8 @@ fn compare_runtime(
                     selector_f1: 1.0,
                     reason: reason + " (T1)",
                     immutable_values,
+                    source_digests: read_other_digests(target_part, compiled_part, digests),
+                    not_checked: not_checked(VerificationTier::BytecodeExecMatch),
                     ..rejected
                 };
             }
@@ -715,6 +787,11 @@ fn compare_runtime(
     VerificationReport {
         accepted: abi_aligned,
         tier: abi_aligned.then_some(VerificationTier::CandidateCompiled),
+        not_checked: if abi_aligned {
+            not_checked(VerificationTier::CandidateCompiled)
+        } else {
+            Vec::new()
+        },
         masked_bytes: masked_bytes + digest_bytes,
         first_mismatch_offset: first_mismatch,
         selector_precision,
@@ -1105,6 +1182,9 @@ mod tests {
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
         assert_eq!(report.selector_precision, 6.0 / 7.0);
         assert_eq!(report.selector_recall, 6.0 / 8.0);
+        // Nobody compiled anything here, and the functions differ in what they do.
+        let not_checked = [NotChecked::Sources, NotChecked::Functions];
+        assert_eq!(report.not_checked, not_checked);
         assert!(
             report.reason.contains("(selector_f1=0.8000, T3)"),
             "{}",
@@ -1112,6 +1192,7 @@ mod tests {
         );
         let report = compare(0..7, 2..10);
         assert_eq!((report.accepted, report.tier), (false, None));
+        assert_eq!(report.not_checked, []);
         assert!(report.reason.contains("insufficient"), "{}", report.reason);
         // Functions on one side alone.
         for report in [compare(0..0, 1..2), compare(1..2, 0..0)] {

@@ -1,9 +1,11 @@
-use crate::util::{load_bytecode_arg, print};
+use crate::util::{load_bytecode_arg, print, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::read_bundle_json;
 use evm_store::progress::VerifiedSubmissionRecord;
-use evm_store::verify::{Compilers, SubmissionBundle, sha256_hex, verify_submission_with_compiler};
+use evm_store::verify::{
+    Compilers, SubmissionBundle, VerificationReport, sha256_hex, verify_submission_with_compiler,
+};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -63,6 +65,23 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
     // In one piece, so that lines of two processes do not mix.
     file.write_all(format!("{start}{line}\n").as_bytes())?;
     Ok(())
+}
+
+/// What the comparison skipped, one line each, so that nobody has to ask for the JSON report to learn
+/// that a masked value is an unexpected one.
+fn left_out(report: &VerificationReport) -> String {
+    let mut lines = String::new();
+    for (label, value) in &report.immutable_values {
+        // Names of libraries and files are the submitter's.
+        lines += &printable(&format!("not_compared: {label} = {value}\n"));
+    }
+    for (offset, digest) in &report.source_digests {
+        lines += &format!("not_compared: digest of the source at offset {offset} = {digest}\n");
+    }
+    for part in &report.not_checked {
+        lines += &format!("not_checked: {}\n", part.explain());
+    }
+    lines
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -160,7 +179,7 @@ pub fn run(args: Args) -> Result<()> {
              exec_len: target={} compiled={} (masked={})\n\
              selector_f1: {:.4}\n\
              recompiled_with: {}\n\
-             reason: {}\n",
+             reason: {}\n{}",
             report.target_codehash,
             report.compiled_codehash,
             report.target_exec_len,
@@ -168,7 +187,8 @@ pub fn run(args: Args) -> Result<()> {
             report.masked_bytes,
             report.selector_f1,
             report.recompiled_with.as_deref().unwrap_or("none"),
-            report.reason
+            report.reason,
+            left_out(&report)
         )
     };
 
