@@ -313,9 +313,12 @@ pub(crate) struct ContractFacts {
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
-    pub(crate) log_topics: Vec<ResolvedLogTopic>,
+    /// Each with the block from which its `LOG` was reached: PC 0, or one that no known path leads to.
+    pub(crate) log_topics: Vec<(usize, ResolvedLogTopic)>,
     /// Where call data behind the selector is read, as far as the place is a constant.
     pub(crate) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(crate) free_pointers: BTreeSet<u64>,
     /// Where jumps to computed addresses lead, by the block that ends with one.
     pub(crate) jump_targets: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -375,6 +378,9 @@ fn facts_in_order(
     } else {
         Some(frontier.entry_constants())
     };
+    let mut log_topics: Vec<_> = (result.resolved_log_topics.into_iter())
+        .map(|topic| (0, topic))
+        .collect();
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
@@ -384,16 +390,14 @@ fn facts_in_order(
                 // Without budget left, every block is still read on its own.
                 let states = budget.max(1);
                 let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
-                let facts = Some(&mut facts);
-                let found = explore_function(insns, cfg, &program, pc, states, visits, facts);
+                let found =
+                    explore_function(insns, cfg, &program, pc, states, visits, Some(&mut facts));
                 explored.extend(found.blocks);
+                log_topics.extend(facts.log_topics.drain(..).map(|topic| (pc, topic)));
                 budget = budget.saturating_sub(found.effort.total());
             }
         }
     }
-    // Those of the exploration, and then those of code that it did not reach.
-    let mut log_topics = result.resolved_log_topics;
-    log_topics.append(&mut facts.log_topics);
     let known = ContractFacts {
         constants: vec![Constants {
             at_entry,
@@ -403,6 +407,7 @@ fn facts_in_order(
         data_words: facts.data_words,
         log_topics,
         calldata_offsets: facts.calldata_offsets,
+        free_pointers: facts.free_pointers,
         jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)

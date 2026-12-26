@@ -227,16 +227,36 @@ impl Program {
     }
 }
 
+/// What a program keeps at address 64.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    /// The start of a heap, which then moves, so that the trace does not know its address.
+    FreePointer,
+    /// Any small number, as in Vyper and in hand-written code.
+    Variable,
+    /// Nothing, so zero until something is stored.
+    Unused,
+}
+
 /// A program, and whether it computes with comparisons.
-fn program(rng: &mut Rng) -> (Vec<u8>, bool) {
+fn program(rng: &mut Rng, slot: Slot) -> (Vec<u8>, bool) {
     let mut program = Program::default();
-    // mstore(64, 128 + (calldataload(0) & 511)), so the trace does not know the heap's address.
-    program.push(0x1ff);
-    program.ops(&[0x5f, CALLDATALOAD, AND]);
-    program.push(0x80);
-    program.ops(&[ADD]);
-    program.push(0x40);
-    program.ops(&[MSTORE]);
+    if slot == Slot::FreePointer {
+        program.push(0x80);
+        program.push(0x40);
+        program.ops(&[MSTORE]);
+    }
+    if slot != Slot::Unused {
+        // mstore(64, start + (calldataload(0) & 511))
+        program.push(0x1ff);
+        program.ops(&[0x5f, CALLDATALOAD, AND]);
+        if slot == Slot::FreePointer {
+            program.push(0x80);
+            program.ops(&[ADD]);
+        }
+        program.push(0x40);
+        program.ops(&[MSTORE]);
+    }
     for _ in 0..3 + rng.below(8) {
         program.statement(rng);
     }
@@ -247,7 +267,7 @@ fn program(rng: &mut Rng) -> (Vec<u8>, bool) {
 type Returned = Option<[u8; 4]>;
 
 /// What each reverting run returns, and whether it destroyed the free pointer before: contracts keep it at or above
-/// 0x80, which the trace relies on.
+/// 0x80, which the trace relies on if they store the start of a heap there.
 fn returned(code: &[u8], rng: &mut Rng) -> Vec<(Returned, bool)> {
     let pool = interesting_words();
     let run = |rng: &mut Rng| {
@@ -279,14 +299,19 @@ fn returned(code: &[u8], rng: &mut Rng) -> Vec<(Returned, bool)> {
 }
 
 /// Check one program. Returns whether it reports an error, and whether it misses one that all runs return.
-fn check(seed: u64) -> (bool, bool) {
+fn check(seed: u64, slot: Slot) -> (bool, bool) {
     let mut rng = Rng(seed);
-    let (code, compares) = program(&mut rng);
+    let (code, compares) = program(&mut rng, slot);
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
     assert_eq!(cfg.blocks.len(), 1, "seed {seed}");
     let claims = analyze_symbolic(&insns, &cfg).revert_selectors;
-    let runs = returned(&code, &mut rng);
+    let mut runs = returned(&code, &mut rng);
+    if slot != Slot::FreePointer {
+        // There is no pointer to destroy.
+        runs.iter_mut()
+            .for_each(|(_, is_destroyed)| *is_destroyed = false);
+    }
     let hex = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     let sound = runs.iter().filter(|(_, is_destroyed)| !is_destroyed);
     let seen: BTreeSet<Option<String>> = sound.map(|(s, _)| s.as_ref().map(hex)).collect();
@@ -308,11 +333,16 @@ fn check(seed: u64) -> (bool, bool) {
     (!claims.is_empty(), misses)
 }
 
-fn check_all(seeds: std::ops::Range<u64>) {
+/// How many programs report an error, and how many miss one.
+fn check_all(seeds: std::ops::Range<u64>, slot: Slot) -> (u64, u64) {
     const THREADS: usize = 4;
     let programs = seeds.end - seeds.start;
     let count = &|shard: usize| {
-        let results = seeds.clone().skip(shard).step_by(THREADS).map(check);
+        let results = seeds
+            .clone()
+            .skip(shard)
+            .step_by(THREADS)
+            .map(|seed| check(seed, slot));
         results.fold((0, 0), |(reported, missed), (is_reported, is_missed)| {
             (
                 reported + u64::from(is_reported),
@@ -328,15 +358,25 @@ fn check_all(seeds: std::ops::Range<u64>) {
         shards.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     });
     println!("{programs} programs, {reported} errors reported, {missed} missed");
-    // A trace that gives up reports nothing false. It knows 2 of 5 programs, and misses one error in 13.
-    assert!(reported * 3 > programs, "{reported} of {programs}");
-    assert!(missed * 9 < reported, "{missed} missed, {reported} found");
+    (reported, missed)
 }
 
 /// Each rule about memory that overlaps was broken once, and these programs are enough to notice all of them.
 #[test]
 fn reported_errors_are_what_every_run_returns() {
-    check_all(4_000..8_000);
+    let (reported, missed) = check_all(4_000..8_000, Slot::FreePointer);
+    // A trace that gives up reports nothing false. It knows 2 of 5 programs, and misses one error in 13.
+    assert!(reported * 3 > 4_000, "{reported} of 4000");
+    assert!(missed * 9 < reported, "{missed} missed, {reported} found");
+}
+
+/// Without a heap, `mload(0x40)` can point to scratch memory, and no run is left out.
+#[test]
+fn contracts_without_a_heap_have_no_pointer_to_it() {
+    for slot in [Slot::Variable, Slot::Unused] {
+        let (reported, _) = check_all(4_000..8_000, slot);
+        assert!(reported * 5 > 4_000, "{reported} of 4000");
+    }
 }
 
 /// `ERROR_SEEDS=200000 cargo test --release -p evm-re --test error_execution -- --ignored --nocapture`
@@ -344,5 +384,7 @@ fn reported_errors_are_what_every_run_returns() {
 #[ignore = "takes as long as it is asked to"]
 fn more_programs() {
     let seeds = std::env::var("ERROR_SEEDS").map_or(100_000, |n| n.parse().unwrap());
-    check_all(8_000..8_000 + seeds);
+    for slot in [Slot::FreePointer, Slot::Variable, Slot::Unused] {
+        check_all(8_000..8_000 + seeds, slot);
+    }
 }
