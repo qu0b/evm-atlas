@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::ops::Range as MemoryRange;
+use std::ops::{Range as MemoryRange, RangeInclusive};
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -50,6 +50,9 @@ pub(super) enum AbsVal {
     /// Unknown / widened value.
     Top,
 }
+
+/// Length in bytes of the longest table of jumps that is followed. Solar's has five per entry.
+const MAX_JUMP_TABLE: u128 = 4096;
 
 /// Unaligned, so that `AbsVal` is hardly larger than a word and its tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -332,6 +335,53 @@ impl AbsVal {
             _ => return None,
         };
         Some(AbsVal::between(low, high, origin))
+    }
+
+    /// The remainder of a division by a known number.
+    pub(super) fn remainder(self, divisor: Self) -> Option<Self> {
+        let last = divisor.as_word32().and(divisor.range())?.1.checked_sub(1)?;
+        let (high, origin) = match self {
+            AbsVal::Top => (last, Origin::Masked),
+            AbsVal::Varying => (last, Origin::Varying),
+            AbsVal::Range(r) => (last.min(r.high.0), r.origin.max(Origin::Masked)),
+            _ => return None,
+        };
+        Some(AbsVal::between(0, high, origin))
+    }
+
+    /// `BYTE(index, self)`: one of the bytes of a known word, which compilers use as a small table.
+    pub(super) fn byte_at(self, index: Self) -> Option<Self> {
+        let word = self.as_word32()?;
+        let (AbsVal::Range(r), Some((first, last))) = (index, index.range()) else {
+            return None;
+        };
+        let selected = word
+            .iter()
+            .zip(0..)
+            .filter(|(_, at)| (first..=last).contains(at));
+        // Behind the word are zeros.
+        let zero = (last > 31).then_some(0);
+        let bytes = || {
+            selected
+                .clone()
+                .map(|(&byte, _)| u128::from(byte))
+                .chain(zero)
+        };
+        let origin = r.origin.max(Origin::Masked);
+        Some(AbsVal::between(bytes().min()?, bytes().max()?, origin))
+    }
+
+    /// The addresses in a table of jumps that this number was computed to choose from. Return addresses
+    /// that were joined also form a range, but do not lead to what lies between them.
+    pub(super) fn jump_table(&self) -> Option<RangeInclusive<usize>> {
+        let AbsVal::Range(r) = self else {
+            return None;
+        };
+        let (low, high) = (r.low.0, r.high.0);
+        if r.origin == Origin::Varying || high - low > MAX_JUMP_TABLE {
+            return None;
+        }
+        Some(usize::try_from(low).ok()?..=usize::try_from(high).ok()?)
     }
 
     /// A number of which `mask` clears some bits.

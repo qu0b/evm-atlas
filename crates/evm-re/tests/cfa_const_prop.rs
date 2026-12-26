@@ -194,8 +194,13 @@ fn mask_that_changes_the_target_or_an_unknown_mask_does_not_resolve() {
     let (code, pc) = with_target(&[0x61, 0xff, 0x00], &[0x16, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
-    // CALLDATASIZE as the mask: the target is input-dependent.
+    // CALLDATASIZE as the mask: the target is input-dependent. With as many bytes of call data as the
+    // address of the sink, this is where the jump goes.
     let (code, pc) = with_target(&[0x36], &[0x16, 0x56]);
+    assert!(reaches(&code, pc));
+    assert!(has_unresolved_jump(&code));
+    // The same with a word of call data added: nothing bounds the target.
+    let (code, pc) = with_target(&[0x36], &[0x16, 0x5f, 0x35, 0x01, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
 }
