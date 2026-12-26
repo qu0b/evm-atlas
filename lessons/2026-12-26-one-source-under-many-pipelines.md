@@ -12,7 +12,7 @@
     contract of either set changes.
   - Events, found on the way: the engine enters code that a cut-off exploration did not reach, but threw away the events
     that it met there. Keeping them finds the last 6 of 16,140 attainable events on dev and 2 more on blind, all in
-    the ABI. The lesson of the same day about limits had guessed that a contract with five of them needs a higher limit.
+    the ABI. Five of the six are in a contract whose cause was open.
 - The mapping keys have nothing to do with pipelines. They showed up in the same catalog, and changing one setting at a
   time ruled out each setting. The compiled tests of that rule all had `pragma abicoder v2`.
 - 18 of 3,700 verified dev contracts set `optimizerSteps`, 6 of them to `u`; 10 of 3,959 blind ones do.
