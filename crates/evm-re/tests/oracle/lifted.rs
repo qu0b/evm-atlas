@@ -869,6 +869,159 @@ fn free_pointers_are_only_trusted_as_far_as_the_code_allows() {
     assert!(total.runs > 90_000 && known * 3 > all, "{total:?}");
 }
 
+/// Code that allocates memory as solc does before 0.8, or almost: the length is never checked, and a copy of as many
+/// bytes, a loop, or a branch may show that it is small. That can come before or after the pointer is stored, on one
+/// path only, for another length, or after the pointer was used again. All of it can run twice.
+fn length_program(rng: &mut Rng) -> Vec<u8> {
+    const LOAD: [u8; 3] = [0x60, 0x40, 0x51];
+    const SET: [u8; 3] = [0x60, 0x40, 0x52];
+    let argument = |rng: &mut Rng| vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35];
+    // A target after `len` more bytes and the `JUMPI`.
+    let skip = |len: usize| vec![0x60, len as u8 + 3, 0x58, 0x01, 0x57];
+    let only_if = |condition: &[u8], part: &[u8]| {
+        [condition, &[0x15], &skip(part.len()), part, &[0x5b]].concat()
+    };
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52];
+    // How often the rest runs, and one pointer. Both stay on the stack.
+    code.extend([0x60, 1 + rng.below(2) as u8]);
+    code.extend(LOAD);
+    let start = code.len();
+    code.push(0x5b);
+    let slot = rng.below(2) as u8;
+    let mut lengths = [argument(rng), argument(rng), vec![0x60, slot, 0x54]];
+    // Half of a word cannot make a sum exceed 256 bits.
+    for length in &mut lengths {
+        if rng.below(2) == 0 {
+            length.extend([0x60, 0x01, 0x1c]);
+        }
+    }
+    for _ in 0..1 + rng.below(3) {
+        let own = rng.pick(&[0, 0, 1, 2, 2]);
+        let length = &lengths[own];
+        let other = if rng.below(12) == 0 {
+            lengths[rng.below(3) as usize].clone()
+        } else {
+            length.clone()
+        };
+        let hash = [
+            [argument(rng), LOAD.to_vec(), vec![0x52]].concat(),
+            [argument(rng), vec![0x5f, 0x52]].concat(),
+            [&[0x60, 0x20][..], &LOAD, &[0x20, 0x5f, 0x55]].concat(),
+        ]
+        .concat();
+        // The new pointer is `old + 32 + round(length)`, or not rounded.
+        let round: &[u8] = &[0x60, 0x1f, 0x01, 0x60, 0x1f, 0x19, 0x16];
+        let round = if rng.below(3) > 0 { round } else { &[] };
+        let allocate = [&length[..], round, &[0x81, 0x01, 0x60, 0x20, 0x01], &SET].concat();
+        // solc stores the length right after that.
+        let store = [&length[..], &[0x81, 0x52]].concat();
+        // What can show that it is small. The old pointer is on top of the stack.
+        let copy = [&other[..], &[0x5f, 0x82, 0x60, 0x20, 0x01, 0x37]].concat();
+        let shows = match rng.below(16) {
+            0..=5 => copy,
+            // end = p + 32 + length; to = p + 32; do { mstore(to, 1); to += 32 } while (end > to)
+            6..=10 => {
+                let first = [
+                    &other[..],
+                    &[0x81, 0x60, 0x20, 0x01, 0x01, 0x81, 0x60, 0x20, 0x01],
+                ];
+                let body = [0x5b, 0x60, 0x01, 0x81, 0x52, 0x60, 0x20, 0x01];
+                // 13 bytes back from `PC` to the `JUMPDEST`.
+                let test = [0x81, 0x81, 0x10, 0x60, 0x0d, 0x58, 0x03, 0x57, 0x50, 0x50];
+                let all = [&first.concat()[..], &body, &test].concat();
+                // solc does not enter the loop for an empty string.
+                if rng.below(2) == 0 {
+                    only_if(&other, &all)
+                } else {
+                    all
+                }
+            }
+            // Leave the function, or only this part, if it is large.
+            11 | 12 => {
+                let limit = rng.pick(&[
+                    &[0x60, 0xff][..],
+                    &[0x5f, 0x19],
+                    &[0x67, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                ]);
+                let test = [limit, &other, &[rng.pick(&[0x10, 0x11, 0x11, 0x11])]].concat();
+                [&test[..], &[0x15], &skip(1), &[0x00, 0x5b]].concat()
+            }
+            // Is it at least as large as before? `if (new < old || new > limit) stop`
+            13 | 14 => {
+                let sum = |depth: u8| {
+                    let old = 0x80 + depth;
+                    [&other[..], round, &[old, 0x01, 0x60, 0x20, 0x01]].concat()
+                };
+                let is_less = [&[0x80][..], &sum(2), &[0x10]].concat();
+                let limit = [0x65, 1, 0, 0, 0, 0, 0];
+                let is_more = [&limit[..], &sum(3), &[0x11, 0x17]].concat();
+                [is_less, is_more, vec![0x15], skip(1), vec![0x00, 0x5b]].concat()
+            }
+            _ => Vec::new(),
+        };
+        let shows = match rng.below(12) {
+            0 => only_if(&argument(rng), &shows),
+            _ => shows,
+        };
+        // Storage may change before the length is read again.
+        let between = match rng.below(24) {
+            0 => hash.clone(),
+            1 => [argument(rng), vec![0x60, slot, 0x55]].concat(),
+            2 => [argument(rng), vec![0x5f, 0x52]].concat(),
+            _ => Vec::new(),
+        };
+        let parts = match rng.below(4) {
+            0 => [store, shows, between, allocate].concat(),
+            _ => [allocate, store, between, shows].concat(),
+        };
+        let part = [&[0x50][..], &LOAD, &parts, &hash].concat();
+        if rng.below(3) == 0 && part.len() < 200 {
+            code.extend(only_if(&argument(rng), &part));
+        } else {
+            code.extend(part);
+        }
+    }
+    // while (--count)
+    code.extend([0x90, 0x60, 0x01, 0x90, 0x03, 0x90, 0x81, 0x61]);
+    code.extend([(start >> 8) as u8, start as u8, 0x57, 0x00]);
+    code
+}
+
+/// Lengths that are never checked are only small behind what shows it.
+#[test]
+fn lengths_are_only_small_where_the_code_shows_it() {
+    let seeds: Vec<u64> = (0..scaled(3_000)).collect();
+    let small = [0u64, 0, 1, 5, 31, 32, 33, 64, 100];
+    let mut pool: Vec<U256> = small.map(U256::from).to_vec();
+    // Enough to move a pointer from behind the scratch space into it, also if only half of it is used.
+    let back = |n: u64| U256::ZERO.sub(U256::from(32 * n));
+    pool.extend((3..9u64).map(back));
+    pool.extend([U256::from(1).shl(255), U256::from(1).shl(128)]);
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = length_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &pool);
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    let (all, known, _) = total.reads[&0x20];
+    assert!(total.runs > 90_000 && known * 4 > all, "{total:?}");
+}
+
 /// Code that copies calldata, return data, code, and memory with lengths that depend on the input, writes and
 /// calls in between, and reads it again: all of it, too much, or too little. All of it can run twice.
 fn copy_program(rng: &mut Rng) -> Vec<u8> {

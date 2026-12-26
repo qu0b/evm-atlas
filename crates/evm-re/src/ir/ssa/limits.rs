@@ -14,11 +14,12 @@ use super::free_pointer::POINTER;
 use super::{Block, Edge, Effect, Exit, Function, Value, ValueId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// What a number has at most that is shown to be small by what is known at `Facts::Accesses`, and by all.
+/// Enough for each address and length of a memory access.
 pub(super) const ACCESS_BITS: usize = 48;
-pub(super) const LIMITED_BITS: usize = 64;
-/// Operands of operands that are looked at to find what sets a number, or in a condition.
+/// Operands of operands that are looked at to find what sets a number.
 const MAX_OPERANDS: usize = 64;
+/// The same for conditions and sums. All branches are looked at.
+const MAX_PARTS: usize = 16;
 
 /// A place between two effects of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,7 +134,7 @@ impl Limits {
         known.map_or(&[], |known| known)
     }
 
-    /// Whether what `shown` tells about `id` holds at `place`. Every block that is looked at adds to `work`.
+    /// Whether what `shown` tells about `id` holds at `place`. What is looked at adds to `work`.
     pub(super) fn holds(
         &self,
         function: &Function,
@@ -197,7 +198,7 @@ impl Walk<'_> {
         let mut waiting = vec![(place.block, place.index)];
         let mut seen = BTreeSet::new();
         while let Some((block, end)) = waiting.pop() {
-            *work += 1;
+            *work += 1 + end / 8 + incoming[block].len();
             let mut effects = (0..end).rev().map(|index| self.effect(block, index));
             match effects.find(|step| !matches!(step, Step::Nothing)) {
                 Some(Step::Shows) => continue,
@@ -229,8 +230,8 @@ impl Walk<'_> {
         let mut waiting = vec![(place.block, place.index)];
         let mut seen = BTreeSet::new();
         while let Some((block, start)) = waiting.pop() {
-            *work += 1;
             let Block { effects, exit, .. } = &self.function.blocks[block];
+            *work += 1 + effects.len() / 8;
             let mut is_shown = false;
             for (index, effect) in effects.iter().enumerate().skip(start) {
                 match self.effect(block, index) {
@@ -275,7 +276,7 @@ impl Function {
     fn order(&self, condition: ValueId, is_true: bool) -> Vec<(ValueId, Option<ValueId>)> {
         let mut found = Vec::new();
         let mut waiting = vec![(condition, is_true)];
-        for _ in 0..MAX_OPERANDS {
+        for _ in 0..MAX_PARTS {
             let Some((id, is_true)) = waiting.pop() else {
                 break;
             };
@@ -308,7 +309,7 @@ impl Function {
     pub(super) fn addends(&self, whole: ValueId) -> Vec<ValueId> {
         let mut found = Vec::new();
         let mut waiting = vec![(whole, true)];
-        for _ in 0..MAX_OPERANDS {
+        for _ in 0..MAX_PARTS {
             let Some((id, is_whole)) = waiting.pop() else {
                 return found;
             };

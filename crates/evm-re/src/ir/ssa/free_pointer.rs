@@ -12,7 +12,7 @@
 //! Loops that copy write at `pointer + 32 + i`. That this is behind the pointer is taken for granted as well,
 //! and shown the same way: a counter that starts small and only grows by small numbers stays small.
 
-use super::limits::{ACCESS_BITS, AtMost, Facts, LIMITED_BITS, Limits, Place, Shown};
+use super::limits::{ACCESS_BITS, AtMost, Facts, Limits, Place, Shown};
 use super::{Effect, Exit, Function, Value, ValueId, number};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,9 +26,12 @@ pub(super) fn heap_start(code: &[u8]) -> usize {
     if is_old { 0x60 } else { 0x80 }
 }
 
-const MAX_BITS: usize = 128;
+/// 2^64 numbers with this many bits, added to a small one, still have less than 256.
+const MAX_BITS: usize = 160;
 /// What a counter starts with and what is added to it has at most this many bits.
 const MAX_STEP_BITS: usize = 64;
+/// So this many are enough for the counter, because no call has the gas for 2^64 steps.
+const COUNTER_BITS: usize = 129;
 /// Sums and products of counters that are looked at together.
 const MAX_COUNTERS: usize = 4;
 /// Operands of operands that are looked at for the size of a number.
@@ -238,8 +241,8 @@ struct Checker<'a> {
     shown: BTreeSet<Claim>,
     /// Whether these are small whatever is trusted.
     counters: BTreeMap<Claim, bool>,
-    /// Whether memory accesses or branches show that these are small.
-    limited: BTreeMap<Claim, bool>,
+    /// How many bits these have at most, if memory accesses or branches show it.
+    limited: BTreeMap<Claim, Option<usize>>,
     work: usize,
 }
 
@@ -342,24 +345,23 @@ impl Checker<'_> {
         let function = &lifted.function;
         let heap = self.heap;
         let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= heap);
-        let mut is_small = |id: ValueId, place| {
+        let mut is_small = |id: ValueId| {
             self.bits((n, id, place), 0) <= MAX_BITS || self.is_small((n, id, place), 0)
         };
         match function.value(id) {
             Value::Const(_) if is_free(id) => {}
             Value::Op { op: 0x01, args } => match args[..] {
-                [a, b] | [b, a] if is_free(a) && is_small(b, place) => {}
-                [a, b] | [b, a] if is_small(b, None) => waiting.push((n, a, place)),
-                // Where a pointer was used, it is a small number, too.
+                [a, b] | [b, a] if is_free(a) && is_small(b) => {}
+                // Where a pointer was used, it is a small number, too, so that does not tell them apart.
                 [a, b] | [b, a]
                     if (lifted.may_be_pointer(a), takes_last == (a == args[1]))
                         > (lifted.may_be_pointer(b), takes_last == (b == args[1]))
-                        && is_small(b, place) =>
+                        && is_small(b) =>
                 {
                     waiting.push((n, a, place));
                 }
                 // Or it was compared with the pointer: `if (new > 2^64 - 1 || new < old) panic()`.
-                [a, b] if self.is_limited((n, id, place)) => {
+                [a, b] if self.limit((n, id, place)).is_some() => {
                     let mut is_less = |old| self.is_at_most((n, old, place), id);
                     match (is_less(a), is_less(b)) {
                         (true, _) => waiting.push((n, a, place)),
@@ -475,6 +477,11 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        self.is_counter(claim)
+    }
+
+    /// Whether this value has at most `COUNTER_BITS` bits.
+    fn is_counter(&mut self, claim: Claim) -> bool {
         if let Some(&known) = self.counters.get(&claim) {
             return known;
         }
@@ -560,21 +567,17 @@ impl Checker<'_> {
                 _ => 256,
             },
         };
-        let limited = match place.map(|place| place.facts) {
-            Some(Facts::Accesses) => ACCESS_BITS,
-            _ => LIMITED_BITS,
-        };
-        if bits > limited && self.is_limited(claim) {
-            return limited;
+        // Nothing is known better than this, so do not look for it.
+        if bits <= ACCESS_BITS {
+            return bits;
         }
-        bits
+        self.limit(claim).map_or(bits, |limit| limit.min(bits))
     }
 
-    /// Whether memory accesses or branches show that this has at most `LIMITED_BITS` bits, or `ACCESS_BITS` if only
-    /// accesses count.
-    fn is_limited(&mut self, claim: Claim) -> bool {
+    /// How many bits this has at most, if memory accesses or branches show it.
+    fn limit(&mut self, claim: Claim) -> Option<usize> {
         let (n, id, Some(place)) = claim else {
-            return false;
+            return None;
         };
         let limits = &self.limits[n];
         let accesses = limits.accesses(id);
@@ -582,8 +585,8 @@ impl Checker<'_> {
             Facts::Accesses => &[],
             _ => limits.at_most(id),
         };
-        if accesses.is_none() && compared.is_empty() {
-            return false;
+        if accesses.is_none() && compared.is_empty() || self.work > MAX_WORK {
+            return None;
         }
         if let Some(&known) = self.limited.get(&claim) {
             return known;
@@ -592,44 +595,52 @@ impl Checker<'_> {
             effects: accesses.cloned().unwrap_or_default(),
             edges: BTreeSet::new(),
         };
+        let mut limit = ACCESS_BITS;
+        self.work += compared.len();
         for known in compared {
-            if !shown.edges.contains(&known.edge) && self.is_small_on(n, id, known) {
+            if !shown.edges.contains(&known.edge)
+                && let Some(bits) = self.bits_on(n, id, known)
+            {
+                limit = limit.max(bits);
                 shown.edges.insert(known.edge);
             }
         }
         let holds = self.holds((n, id, place), &shown);
-        self.limited.insert(claim, holds);
-        holds
+        let limit = holds.then_some(limit);
+        self.limited.insert(claim, limit);
+        limit
     }
 
-    /// Whether what an edge tells means that `id` is small there. This must not depend on what is being shown, so
-    /// only memory accesses count.
-    fn is_small_on(&mut self, n: usize, id: ValueId, known: &AtMost) -> bool {
+    /// How many bits `id` has at most on an edge, if what is known there means that it is small. This must not depend
+    /// on what is being shown, so only memory accesses count.
+    fn bits_on(&mut self, n: usize, id: ValueId, known: &AtMost) -> Option<usize> {
         let start = Place {
             block: 0,
             index: 0,
             facts: Facts::Accesses,
         };
         let place = self.end(n, known.edge.0, Some(start));
-        if let Some(other) = known.other {
-            let other = (n, other, place);
-            if self.bits(other, 0) > LIMITED_BITS && !self.is_small(other, 0) {
-                return false;
-            }
-        }
+        let bits = match known.other.map(|other| (n, other, place)) {
+            None => 0,
+            Some(other) => match self.bits(other, 0) {
+                bits if bits <= COUNTER_BITS => bits,
+                _ if self.is_counter(other) => COUNTER_BITS,
+                _ => return None,
+            },
+        };
         if self.limits[n].is_same(id, known.whole) {
-            return true;
+            return Some(bits);
         }
-        // No operand is larger than the sum if that has less than 256 bits. There are at most 2^6 of them.
+        // No operand is larger than the sum if that has less than 256 bits. There are not many of them.
         let mut own = 0;
         for part in self.functions[n].function.addends(known.whole) {
             if self.limits[n].is_same(id, part) {
                 own += 1;
             } else if self.bits((n, part, place), 0) > MAX_BITS {
-                return false;
+                return None;
             }
         }
-        own == 1 && self.bits((n, id, place), 0) < 256
+        (own == 1 && self.bits((n, id, place), 0) < 256).then_some(bits)
     }
 
     /// Whether this is at most `other`, which is computed from it, at the same place.

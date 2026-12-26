@@ -206,15 +206,10 @@ fn compiled_functions_read_what_their_source_says() {
     for row in rows.filter(|row| !row.starts_with('#')) {
         let (label, code) = row.rsplit_once(' ').expect("label and code");
         let code = hex::decode(code).expect("hex");
-        // Legacy code does not check the size of the copy that comes before the event, so the event could be
-        // written anywhere. Code from Yul does.
+        // Legacy code does not check the size of the copy that comes before the event. If it is too large, the call
+        // ends there, so the event is where it should be.
         let copied = facts(&lifted(&code, [0x54, 0xd6, 0x0b, 0x58]));
-        let log = if label.contains("via-ir") {
-            "log a0,a1"
-        } else {
-            "log unknown"
-        };
-        assert!(copied.contains(&log.into()), "{label}: {copied:?}");
+        assert!(copied.contains(&"log a0,a1".into()), "{label}: {copied:?}");
         for (name, selector, fact) in &expected {
             let found = facts(&lifted(&code, *selector));
             count += 1;
@@ -1062,6 +1057,163 @@ fn a_pointer_that_is_rounded_down_can_reach_the_scratch_space() {
     for n in [0xff, 0x80] {
         assert_eq!(found(n), "0x = ?", "{n:#x}");
     }
+}
+
+/// `old = pointer; pointer = old + round(length); between; shows; pop(old)`, on one of two ways.
+fn allocated(length: &[u8], between: &[u8], shows: &[u8]) -> Vec<u8> {
+    let round = [0x60, 0x1f, ADD, 0x60, 0x1f, NOT, 0x16];
+    let set = [0x81, ADD, 0x60, 0x40, MSTORE];
+    let parts = [
+        &[0x60, 0x40, MLOAD][..],
+        length,
+        &round,
+        &set,
+        between,
+        shows,
+    ];
+    skip_if_argument_3(&[&parts.concat()[..], &[0x50]].concat())
+}
+
+/// `CALLDATACOPY(old, 0, length)`, with `old` on top of the stack.
+fn copied_behind(length: &[u8]) -> Vec<u8> {
+    [length, &[PUSH0, 0x82, CALLDATACOPY]].concat()
+}
+
+/// solc before 0.8 never checks a length, but copies as many bytes. If it is large, the call ends there.
+#[test]
+fn a_length_is_small_if_as_many_bytes_were_copied() {
+    const POP: u8 = 0x50;
+    let set = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let found = |parts: &[&[u8]]| {
+        let parts = parts.concat();
+        behind_pointer(&[&set, &parts], &next)
+    };
+    let (length, copy) = (argument(2), copied_behind(&argument(2)));
+    assert_eq!(found(&[&allocated(&length, &[], &copy)]), known);
+    // It may also have come before.
+    let first = skip_if_argument_3(&[&[0x60, 0x80][..], &copy, &[POP]].concat());
+    let early = [
+        &[0x60, 0x80][..],
+        &copy,
+        &[POP],
+        &allocated(&length, &[], &[]),
+    ]
+    .concat();
+    assert_eq!(found(&[&early]), known);
+    assert_eq!(found(&[&first, &allocated(&length, &[], &[])]), unknown);
+    // Nothing was copied, another number of bytes, or only sometimes.
+    let half = [&length[..], &[0x60, 1, 0x1c]].concat();
+    let sometimes = skip_if_argument_3(&copy);
+    for shows in [
+        &[][..],
+        &copied_behind(&argument(1)),
+        &copied_behind(&half),
+        &[
+            &argument(1)[..],
+            &[0x60, copy.len() as u8 + 3, 0x58, ADD, JUMPI],
+            &copy,
+            &[0x5b],
+        ]
+        .concat(),
+    ] {
+        assert_eq!(
+            found(&[&allocated(&length, &[], shows)]),
+            unknown,
+            "{shows:x?}"
+        );
+    }
+    assert_eq!(found(&[&allocated(&length, &[], &sometimes)]), unknown);
+    // The pointer is used before the copy.
+    let used = [
+        &argument(0)[..],
+        &[0x60, 0x40, MLOAD, MSTORE],
+        &put(0, 1),
+        &[0x60, 32, 0x60, 0x40, MLOAD, KECCAK256, PUSH0, SSTORE],
+    ]
+    .concat();
+    let code = |between: &[u8], shows: &[u8]| {
+        let code = [&set[..], &allocated(&length, between, shows)].concat();
+        told(&[&code]).swap_remove(0)
+    };
+    assert_eq!(code(&[], &[&copy[..], &used].concat()), known);
+    assert_eq!(code(&used, &copy), unknown);
+}
+
+/// `if (length > n) stop` and the like.
+#[test]
+fn a_length_is_small_if_a_branch_shows_it() {
+    let set = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    let length = argument(2);
+    let limit = [0x67, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let huge = [PUSH0, NOT];
+    // Goes on if `length op limit` is zero, or if it is not.
+    let test = |op: u8, limit: &[u8], is_zero: bool| {
+        let not: &[u8] = if is_zero { &[0x15] } else { &[] };
+        let branch = [0x60, 4, 0x58, ADD, JUMPI, 0x00, 0x5b];
+        [limit, &length, &[op], not, &branch].concat()
+    };
+    let (lt, gt, eq) = (0x10, 0x11, 0x14);
+    for (op, limit, is_zero, is_known) in [
+        (gt, &limit[..], true, true),
+        (gt, &limit[..], false, false),
+        (gt, &huge[..], true, false),
+        (lt, &limit[..], false, true),
+        (lt, &limit[..], true, false),
+        (eq, &limit[..], false, true),
+        (eq, &limit[..], true, false),
+        // As signed numbers, large ones are less than zero.
+        (0x12, &limit[..], false, false),
+        (0x13, &limit[..], true, false),
+    ] {
+        let code = [test(op, limit, is_zero), allocated(&length, &[], &[])].concat();
+        let expected = if is_known {
+            "0x = keccak(a0)"
+        } else {
+            "0x = ?"
+        };
+        let found = behind_pointer(&[&set, &code], &next);
+        assert_eq!(found, expected, "{op:#x} {limit:x?} {is_zero}");
+    }
+}
+
+/// solc loads the length of a string from storage twice: to allocate memory, and to copy it.
+#[test]
+fn a_slot_has_the_same_length_until_something_can_change_it() {
+    let set = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    let load = |slot: u8| [0x60, slot, 0x54];
+    let found = |between: &[u8], slot: u8| {
+        let code = allocated(&load(7), between, &copied_behind(&load(slot)));
+        behind_pointer(&[&set, &code], &next)
+    };
+    assert_eq!(found(&[], 7), "0x = keccak(a0)");
+    assert_eq!(found(&[], 8), "0x = ?");
+    let store = [&argument(1)[..], &argument(0), &[SSTORE]].concat();
+    assert_eq!(found(&store, 7), "0x = ?");
+    let call = |op: u8| [&[PUSH0; 6][..], &[op, 0x50]].concat();
+    assert_eq!(found(&call(DELEGATECALL), 7), "0x = ?");
+}
+
+/// `MSTORE(old, 1); end = old + length; to = old; do { MSTORE(to, 1); to += 32 } while (end > to)`
+#[test]
+fn a_length_is_small_behind_a_loop_that_writes_as_far() {
+    let set = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    let found = |length: &[u8]| {
+        let start = [&[0x60, 1, 0x81, MSTORE][..], length, &[0x81, ADD, 0x81]].concat();
+        let body = [0x5b, 0x60, 1, 0x81, MSTORE, 0x60, 32, ADD];
+        // 13 bytes back from `PC` to the `JUMPDEST`.
+        let test = [0x81, 0x81, 0x10, 0x60, 13, 0x58, 0x03, JUMPI, 0x50, 0x50];
+        let copy = [&start[..], &body, &test].concat();
+        behind_pointer(&[&set, &allocated(length, &[], &copy)], &next)
+    };
+    let half = [&argument(2)[..], &[0x60, 1, 0x1c]].concat();
+    assert_eq!(found(&half), "0x = keccak(a0)");
+    // The end can lie before the start here, because the sum exceeds 256 bits.
+    assert_eq!(found(&argument(2)), "0x = ?");
 }
 
 /// Before 0.4.22, solc had no word of zeros behind the pointer, and the heap started at 0x60.
