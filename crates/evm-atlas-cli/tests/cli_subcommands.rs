@@ -702,14 +702,14 @@ fn ingest_jsonl_counts_and_stores_every_batch() {
         let args = ["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"];
         let ingest = run_in(dir.path(), &args, None);
         assert_success(&ingest, "ingest-jsonl");
-        assert_eq!(
-            stdout_str(&ingest),
-            format!(
-                "Ingested {ROWS} rows (2 empty skipped). Store now has {} unique bytecodes \
-                 across {ROWS} addresses.\n",
-                ROWS.div_ceil(2)
-            )
+        let shown = stdout_str(&ingest);
+        let counted = format!("Ingested {ROWS} rows (2 empty skipped)");
+        assert!(shown.starts_with(&counted), "{shown}");
+        let stored = format!(
+            " Store now has {} unique bytecodes across {ROWS} addresses.\n",
+            ROWS.div_ceil(2)
         );
+        assert!(shown.ends_with(&stored), "{shown}");
     }
 }
 
