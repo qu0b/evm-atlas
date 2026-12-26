@@ -145,14 +145,35 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
     let sled = "5b".repeat(12_000);
     // Counts to 100, which is more than is followed exactly, and then returns.
     let count = "5f loop: 600101 80 6064 11 @loop 57 50 56";
-    for (name, detour) in [("short", String::new()), ("long", sled.clone())] {
-        let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 {detour} back:");
+    // Two ways that take turns, so both are open when the walk stops. Only one of them comes back.
+    let half = &sled[..14_000];
+    let fork = |a: &str, b: &str| format!("600435 @other 57 {half} {a} other: {half} {b}");
+    let log = "5f5fa0";
+    for (name, detour) in [
+        ("short", log.to_string()),
+        ("many blocks", format!("{log} {sled}")),
+        (
+            "one long block",
+            format!("{log} {}", "600150".repeat(6_000)),
+        ),
+        ("the return address first", format!("{log} @back {sled} 56")),
+        ("the write last", format!("{sled} {log}")),
+        ("one", format!("{log} {}", fork("@back 56", "5f5ffd"))),
+        ("the other", format!("{log} {}", fork("5f5ffd", "@back 56"))),
+        (
+            "one, which writes last",
+            fork(&format!("{log} @back 56"), "5f5ffd"),
+        ),
+        ("the other, which writes last", fork("5f5ffd", log)),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: {detour} back:");
         assert_eq!(mutability(&before), [Mutability::Nonpayable; 2], "{name}");
     }
     // The same code, as long as a fallback can be, but no function runs after it.
     for (name, elsewhere) in [
         ("short", String::new()),
-        ("long", sled),
+        ("long", sled.clone()),
+        ("two long ways", fork("5f5ffd", "")),
         ("a loop and a return", format!("@end {count} end:")),
         // `mstore(0, n)`, where `n` is also the address of the dispatcher.
         (
@@ -160,7 +181,7 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
             format!("@back 5f 52 @end {count} end:"),
         ),
     ] {
-        let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 {elsewhere} 00 back:");
+        let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
         assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
     }
 }
