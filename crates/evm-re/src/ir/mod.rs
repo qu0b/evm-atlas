@@ -55,13 +55,13 @@ pub(crate) fn symbolic_and_topics(
 
     let summary = SymbolicSummary {
         storage_slots,
-        calldata_offsets: facts.calldata_offsets.into_iter().collect(),
+        calldata_offsets: facts.calldata_offsets.iter().copied().collect(),
         external_call_count: count(0xf1),
         staticcall_count: count(0xfa),
         delegatecall_count: count(0xf4),
         create_count: count(0xf0) + count(0xf5),
         selfdestruct_count: count(0xff),
-        revert_selectors: recover_revert_selectors(insns, cfg, &facts.entry_constants),
+        revert_selectors: recover_revert_selectors(insns, cfg, &facts),
         erc7201_slots,
     };
     (summary, facts.log_topics)

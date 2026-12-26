@@ -885,10 +885,13 @@ impl AbsState {
                 // The address of a slot behind a key is no better known than that of the key. The word
                 // stored last may be the pointer to free memory as well, which lies in front of it.
                 let is_behind = |at| offset.as_u64().is_some_and(|start| start <= at);
-                if !self.last_store_at.is_none_or(is_behind) {
+                // Nothing has to be known about the start if the word ends the range: after a loop that copies a
+                // key of more than two words, the pointer to free memory is no longer known.
+                let ends_there = end == Some(0x20);
+                if !ends_there && !self.last_store_at.is_none_or(is_behind) {
                     return None;
                 }
-                let may_be_zero = length.is_some() || end == Some(0x20);
+                let may_be_zero = length.is_some() || ends_there;
                 nested(last_store).or_else(|| {
                     // `layout at` and diamonds place variables at any number. Then the word has to end the
                     // hashed range, and it is not the end of a text of whole words.
@@ -896,7 +899,6 @@ impl AbsState {
                         let printable = |b: &u8| matches!(b, 0x20..0x7f);
                         w.as_word32().is_none_or(|w| w.iter().all(printable))
                     };
-                    let ends_there = end == Some(0x20);
                     let slot = last_store.map(AbsVal::element_base);
                     let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
                     root(slot, Layout::KeyThenSlot, false)

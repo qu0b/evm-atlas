@@ -17,7 +17,7 @@ mod values;
 mod word;
 
 pub use domain::{CfaResult, ResolvedLogTopic};
-pub(crate) use domain::{EntryConstants, EntryState, StorageAccess};
+pub(crate) use domain::{EntryState, StorageAccess};
 pub use reachability::run_rc_cfa;
 pub(crate) use reachability::{ContractFacts, contract_facts};
 pub(crate) use step::{private_memory, returns_data};

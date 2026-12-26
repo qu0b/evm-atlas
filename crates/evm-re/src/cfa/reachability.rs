@@ -307,6 +307,8 @@ pub(crate) struct ContractFacts {
     pub(crate) log_topics: Vec<ResolvedLogTopic>,
     /// Where call data behind the selector is read, as far as the place is a constant.
     pub(crate) calldata_offsets: BTreeSet<u64>,
+    /// Where jumps to computed addresses lead, by the block that ends with one.
+    pub(crate) jump_targets: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
@@ -361,12 +363,16 @@ fn facts_in_order(
             }
         }
     }
+    // Those of the exploration, and then those of code that it did not reach.
+    let mut log_topics = result.resolved_log_topics;
+    log_topics.append(&mut facts.log_topics);
     let known = ContractFacts {
         entry_constants,
         storage: facts.storage,
         data_words: facts.data_words,
-        log_topics: result.resolved_log_topics,
+        log_topics,
         calldata_offsets: facts.calldata_offsets,
+        jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
 }
