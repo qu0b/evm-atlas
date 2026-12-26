@@ -1869,7 +1869,16 @@ impl Program<'_> {
             // Code that is done with an index is the same for all of them.
             let stack = &machine.stack;
             machine.checked.retain(|(index, _)| stack.contains(index));
-            for pc in next {
+            let size = (machine.stack.len() + machine.memory.len()) / 8;
+            for (number, pc) in next.into_iter().enumerate() {
+                // A visit pays for itself and the two ways that a branch has. A jump can have many
+                // targets, and each may keep a state of its own.
+                let extra = if number < 2 { 0 } else { size };
+                let Some(rest) = budget.checked_sub(extra) else {
+                    *budget = 0;
+                    return;
+                };
+                *budget = rest;
                 let mut context = (pc, addresses.clone(), 0);
                 while context.2 < MAX_VARIANTS
                     && states
@@ -2240,6 +2249,50 @@ mod tests {
                 .values
                 .is_empty()
         );
+    }
+
+    /// 100 jumps, each to any of `targets` places, with 100 words in memory. Each jump leaves an
+    /// address of its own on the stack, so that every place keeps one state per jump.
+    fn jumps(targets: usize) -> Vec<u8> {
+        let push = |value: usize| [&[0x61][..], &(value as u16).to_be_bytes()].concat();
+        // PUSH0, SLOAD, POP: something to find.
+        let mut body = vec![0x5f, 0x54, 0x50];
+        for word in 0..100 {
+            // CALLER, PUSH2 0xa0 + 32 * word, MSTORE
+            body.extend([&[0x33][..], &push(0xa0 + 32 * word), &[0x52]].concat());
+        }
+        let first = 5 + body.len() + 14 * targets + 13 * 100 + 2;
+        for target in 0..targets {
+            // if (msg.sender.balance == 0) mstore(0x80, target)
+            let end = push(5 + body.len() + 13);
+            let store = [&push(first + 3 * target)[..], &[0x60, 0x80, 0x52]].concat();
+            body.extend([&[0x33, 0x31][..], &end, &[0x57], &store, &[0x5b, 0x5b]].concat());
+        }
+        for _ in 0..100 {
+            // JUMPDEST; if (msg.sender == 0) { push here; goto mload(0x80) }
+            let here = 5 + body.len();
+            let go = [&push(here)[..], &[0x60, 0x80, 0x51, 0x56]].concat();
+            body.extend([&[0x5b, 0x33][..], &push(here + 13), &[0x57], &go].concat());
+        }
+        body.extend([0x5b, 0x00]);
+        body.extend([0x5b, 0x50, 0x00].repeat(targets));
+        contract(&body)
+    }
+
+    #[test]
+    fn a_jump_pays_for_the_state_that_each_target_keeps() {
+        let spent = |targets| {
+            let code = jumps(targets);
+            let analysis = analyze_bytecode(&code).0;
+            let mut budget = MAX_WORK;
+            storage_types_within(&code, &analysis, &mut budget);
+            assert!(budget > 0);
+            MAX_WORK - budget
+        };
+        let (few, many) = (spent(2), spent(40));
+        // Each state is paid for when it is kept and again when it is visited.
+        let kept = 100 * (40 - 2);
+        assert!(many - few > 2 * kept * (100 / 8), "{few}, {many}");
     }
 
     /// Every value that a loop computes is new, but it stops at the budget, and a value that is

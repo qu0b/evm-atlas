@@ -208,6 +208,34 @@ fn a_test_that_does_not_change_the_outcome_is_not_a_function() {
     assert_eq!(selectors(&both), ["0xaabbccdd"]);
 }
 
+/// A call has at least the four bytes of its selector, and may have exactly these.
+#[test]
+fn calldata_size_is_known_up_to_the_selector_only() {
+    let is_a = format!("{} {} 14", msg_sig(), push_aligned(0xaabb_ccdd));
+    let then_a = format!("{is_a} @hit 57 5f5ffd hit: 00");
+    for size in ["04", "64"] {
+        for (name, condition) in [
+            ("size > n", format!("60{size} 36 11")),
+            ("n < size", format!("36 60{size} 10")),
+        ] {
+            let source = format!("{condition} @no 57 {then_a} no: 5f5ffd");
+            assert_eq!(selectors(&asm(&source)), ["0xaabbccdd"], "{name} {size}");
+        }
+        for (name, condition) in [
+            ("size == n", format!("60{size} 36 14")),
+            ("n == size", format!("36 60{size} 14")),
+        ] {
+            let source = format!("{condition} @go 57 5f5ffd go: {then_a}");
+            assert_eq!(selectors(&asm(&source)), ["0xaabbccdd"], "{name} {size}");
+        }
+    }
+    // A call with a selector never has three bytes, and always has more.
+    for impossible in ["6003 36 14", "36 6003 14", "6004 36 10", "6003 36 11 15"] {
+        let source = format!("{impossible} @go 57 5f5ffd go: {then_a}");
+        assert!(selectors(&asm(&source)).is_empty(), "{impossible}");
+    }
+}
+
 /// `msg.sig` reads as zero if there is no calldata, which is not a call to `0x00000000`.
 #[test]
 fn a_zero_selector_needs_calldata() {
@@ -270,6 +298,14 @@ fn truncated_and_corrupted_runtimes_never_panic() {
 }
 
 /// Every candidate selector runs the contract again, so the runs must share one budget.
+/// Time this thread has been running, where Linux reports it. Other processes must not count towards the
+/// bound.
+fn cpu_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
 #[test]
 fn work_is_bounded_with_many_candidates_and_much_state() {
     let test = |i: u32| {
@@ -289,6 +325,7 @@ fn work_is_bounded_with_many_candidates_and_much_state() {
     let many: String = (0..200).map(test).collect();
     let few: String = (0..40).map(test).collect();
     let started = Instant::now();
+    let before = cpu_time();
     for source in [
         format!("{memory} {few} end: {sled} 00"),
         format!("{many} {loops} end: {sled} 00"),
@@ -296,5 +333,9 @@ fn work_is_bounded_with_many_candidates_and_much_state() {
     ] {
         dispatch(&asm(&source));
     }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let spent = match (before, cpu_time()) {
+        (Some(before), Some(after)) => after - before,
+        _ => started.elapsed(),
+    };
+    assert!(spent < Duration::from_secs(5), "{spent:?}");
 }

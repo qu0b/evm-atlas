@@ -81,6 +81,23 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
         if compiler > "solc 0.8.2" {
             names.push("twoNumbers"); // The optimizer may have dropped a cleanup.
         }
+    } else if row.contract == "Constants" {
+        // Without a cleanup, a constant that is a mask itself shows nothing.
+        if compiler > "solc 0.8.2" {
+            names.push("wholeWord");
+            if compiler.contains("optimized") {
+                names.extend([
+                    "highBytes",
+                    "largestAddress",
+                    "lowByte",
+                    "ownMask",
+                    "several",
+                ]);
+                if is_ir {
+                    names.extend(["largest", "lowBytes"]);
+                }
+            }
+        }
     } else {
         names.push("never"); // It always reverts.
         if compiler < "solc 0.8" {
@@ -133,6 +150,98 @@ fn types_are_the_declared_ones_or_not_claimed() {
         }
         unknown.sort_unstable();
         assert_eq!(unknown, not_shown(row), "{label}");
+    }
+}
+
+/// `code` with another value for the version of solc in its metadata, which is a CBOR item.
+fn with_version(code: &[u8], version: &[u8]) -> Vec<u8> {
+    let key = b"\x64solc";
+    let at = code.windows(key.len()).rposition(|window| window == key);
+    let at = at.expect("a version") + key.len();
+    let len = u16::from_be_bytes([code[code.len() - 2], code[code.len() - 1]]);
+    let version_len = code.len() - 2 - at;
+    let mut changed = code[..at].to_vec();
+    changed.extend(version);
+    changed.extend((len + version.len() as u16 - version_len as u16).to_be_bytes());
+    changed
+}
+
+fn cbor_text(text: &str) -> Vec<u8> {
+    let len = text.len() as u8;
+    let mut item = if len < 24 {
+        vec![0x60 | len]
+    } else {
+        vec![0x78, len]
+    };
+    item.extend(text.as_bytes());
+    item
+}
+
+/// Builds that are no release write their version as text. How it is written changes no type, and a version
+/// that cannot be read is not an old one.
+#[test]
+fn the_version_may_be_a_text() {
+    let mut depends_on_version = 0;
+    for row in &rows() {
+        let release = row.compiler.split(' ').nth(1).unwrap();
+        // The rows before 0.5.9 name no version at all.
+        let names_release = !release.contains('-') && !release.starts_with("0.4.");
+        if row.contract == "Words" || !names_release {
+            continue;
+        }
+        let code = &row.runtime;
+        let types = found(code);
+        for text in [
+            release.to_string(),
+            format!("{release}+commit.0123abcd"),
+            format!("{release}-nightly.2024.10.8+commit.0123abcd"),
+        ] {
+            // Builds before 0.8.0 with its number may still use the old coder.
+            if release == "0.8.0" && text.contains('-') {
+                continue;
+            }
+            let found = found(&with_version(code, &cbor_text(&text)));
+            assert_eq!(found, types, "{} {text}", row.contract);
+        }
+        let mut without_metadata = code.clone();
+        without_metadata.extend([0, 0]);
+        let unknown = found(&without_metadata);
+        depends_on_version += usize::from(unknown != types);
+        for version in [
+            cbor_text(""),
+            cbor_text("0.8"),
+            cbor_text("0.8.x"),
+            cbor_text("0.99999999999.1"),
+            cbor_text("nightly"),
+            vec![0x44, 0, 8, 28, 0],
+            vec![0x80],
+            vec![0xf6],
+        ] {
+            let found = found(&with_version(code, &version));
+            assert_eq!(found, unknown, "{} {version:x?}", row.compiler);
+        }
+    }
+    assert!(depends_on_version >= 5, "{depends_on_version}");
+}
+
+/// Whether a build before 0.8.0 cleans the elements of an array depends on its date.
+#[test]
+fn a_build_before_the_new_coder_proves_no_element_types() {
+    let rows = rows();
+    let row = (rows.iter())
+        .find(|row| row.contract == "Types" && row.compiler == "solc 0.8.1 optimized")
+        .unwrap();
+    let triple = (row.functions.iter()).find(|function| function.name == "triple");
+    let selector = &triple.unwrap().selector;
+    for (version, expected) in [
+        ("0.8.0", "uint256,uint256,uint256"),
+        ("0.8.0+commit.0123abcd", "uint256,uint256,uint256"),
+        ("0.8.1-nightly.2021.1.2", "uint256,uint256,uint256"),
+        ("0.8.0-nightly.2020.12.1+commit.0123abcd", "?,?,?"),
+        ("0.7.6", "?,?,?"),
+    ] {
+        let found = found(&with_version(&row.runtime, &cbor_text(version)));
+        assert_eq!(found[selector], expected, "{version}");
     }
 }
 
@@ -217,6 +326,35 @@ fn the_cleanup_is_the_type() {
             "{value}"
         );
     }
+}
+
+/// A constant can look like a mask too. The mask of the cleanup is the one that was written later, whatever
+/// `DUP` and `SWAP` do to the order of the two.
+#[test]
+fn a_constant_that_looks_like_a_mask_is_not_the_cleanup() {
+    let (byte, mask) = ("60ff", "67ffffffffffffffff");
+    let all_ones = format!("7f{}", "ff".repeat(32));
+    for (value, expected) in [
+        // The mask on top, and below a copy of the value.
+        (format!("{byte} {mask} 16"), "uint64"),
+        (format!("{byte} {mask} 81 16 90 50"), "uint64"),
+        (format!("{byte} {mask} 90 16"), "uint64"),
+        (format!("{byte} 5f {mask} 90 91 16 90 50"), "uint64"),
+        // The mask is computed, or narrower than the value.
+        (format!("{byte} 6001 6001 6040 1b 03 81 16 90 50"), "uint64"),
+        (format!("{all_ones} {mask} 81 16 90 50"), "uint64"),
+        (format!("{mask} {byte} 81 16 90 50"), "uint8"),
+        // Other instructions between the literals and the `AND`.
+        (format!("{byte} {mask} 5f 54 15 50 90 16"), "uint64"),
+        // A copy of the mask is no newer than the mask.
+        (format!("{mask} 5f 54 81 16 90 50"), "uint64"),
+    ] {
+        let found = returned(&encode(&value));
+        assert_eq!(found.as_deref(), Some(expected), "{value}");
+    }
+    // The value comes from another block, and the encoder swaps it to the top.
+    let encoder = format!("{byte} @g 56 g: 6040 51 {mask} 90 91 16 81 52 6020 90 f3");
+    assert_eq!(returned(&encoder).as_deref(), Some("uint64"));
 }
 
 /// What happened before the code that encodes the result may belong to a conversion.

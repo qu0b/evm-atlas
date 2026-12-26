@@ -1,0 +1,147 @@
+//! Code in front of the dispatcher runs in each call of a function, so what it writes and reads counts.
+//!
+//! No compiler does that on its own, except for libraries, but assembly and the fallbacks of proxies
+//! can. `view` would hide such a write from the report, and `pure` such a read.
+
+use evm_re::analyze_bytecode;
+use evm_re::selector::Mutability;
+use std::collections::BTreeMap;
+
+const SELECTORS: [&str; 2] = ["0x18160ddd", "0x70a08231"];
+
+/// Bytecode from hex, with `name:` for a `JUMPDEST` and `@name` for a `PUSH2` of its address.
+fn assemble(source: &str) -> Vec<u8> {
+    let mut labels = BTreeMap::new();
+    let mut pc = 0;
+    for word in source.split_whitespace() {
+        if let Some(name) = word.strip_suffix(':') {
+            labels.insert(name, pc);
+        }
+        pc += match word.as_bytes() {
+            [.., b':'] => 1,
+            [b'@', ..] => 3,
+            hex => hex.len() / 2,
+        };
+    }
+    let words = source.split_whitespace().map(|word| {
+        if word.ends_with(':') {
+            "5b".to_owned()
+        } else if let Some(name) = word.strip_prefix('@') {
+            format!("61{:04x}", labels[name])
+        } else {
+            word.to_owned()
+        }
+    });
+    hex::decode(words.collect::<String>()).unwrap()
+}
+
+/// Runtime code that runs `before`, rejects value, and then has a function that returns 1 and one that
+/// returns slot 0.
+fn contract(before: &str) -> Vec<u8> {
+    assemble(&format!(
+        "{before} 3415 @unpaid 57 5f5ffd unpaid: 5f3560e01c
+         80 6370a08231 14 @one 57 80 6318160ddd 14 @load 57 5f5ffd
+         one: 60015f52 60205ff3
+         load: 5f545f52 60205ff3"
+    ))
+}
+
+fn mutability(before: &str) -> Vec<Mutability> {
+    let (analysis, _, _) = analyze_bytecode(&contract(before));
+    let functions = &analysis.dispatch.functions;
+    let found: Vec<_> = functions.iter().map(|f| f.selector.as_str()).collect();
+    assert_eq!(found, SELECTORS, "{before}");
+    assert!(functions.iter().all(|f| f.has_nonpayable_guard), "{before}");
+    functions.iter().map(|f| f.mutability).collect()
+}
+
+#[test]
+fn a_write_before_the_dispatcher_is_a_write_of_each_function() {
+    for before in [
+        "60015f55",                     // SSTORE
+        "60015f5d",                     // TSTORE
+        "5f5fa0",                       // LOG0
+        "5f5f5ff050",                   // CREATE
+        "5f5f5f5f5f335af150",           // CALL to the caller
+        "5f5f5f5f335af450",             // DELEGATECALL
+        "5f5f5f5f600160025af150",       // CALL to a builtin that also sends value
+        "5f546001015f55",               // a counter
+        "3615 @skip 57 60015f55 skip:", // SSTORE if there is calldata
+    ] {
+        assert_eq!(mutability(before), [Mutability::Nonpayable; 2], "{before}");
+    }
+}
+
+#[test]
+fn a_read_before_the_dispatcher_is_a_read_of_each_function() {
+    for before in [
+        "5f5450",                     // SLOAD
+        "5f5c50",                     // TLOAD
+        "3350",                       // CALLER
+        "5a50",                       // GAS that no call uses
+        "5f5f5f5f335afa50",           // STATICCALL to the caller
+        "3615 @skip 57 5f5450 skip:", // SLOAD if there is calldata
+    ] {
+        assert_eq!(mutability(before), [Mutability::View; 2], "{before}");
+    }
+}
+
+#[test]
+fn code_that_leaves_state_alone_on_the_way_to_a_function_changes_nothing() {
+    for before in [
+        "",
+        "60806040525f50",       // memory
+        "363450503d50",         // sizes and the value of the call
+        "5f5f5f5f5f60025af150", // CALL to a builtin
+        "5f5f5f5f60025afa50",   // STATICCALL to a builtin
+        // solc makes a library compare its own address with the one it was deployed at.
+        "73111111111111111111111111111111111111111130145f52",
+    ] {
+        let found = mutability(before);
+        assert_eq!(found, [Mutability::View, Mutability::Pure], "{before}");
+    }
+}
+
+/// Only the `ADDRESS` that solc itself writes is exempt, not whatever else a library reads there.
+#[test]
+fn what_a_library_reads_besides_its_check_counts() {
+    let check = "73111111111111111111111111111111111111111130145f52";
+    let checked_first = "30731111111111111111111111111111111111111111145f52";
+    for before in ["5f5450", "3350", "3050"] {
+        for code in [
+            format!("{check}{before}"),
+            format!("{checked_first}{before}"),
+            format!("{before}{check}"),
+        ] {
+            assert_eq!(mutability(&code), [Mutability::View; 2], "{code}");
+        }
+    }
+    // `address(this) & constant` in both orders compares nothing, so it is no check.
+    for code in [check, checked_first] {
+        let masked = code.replace("145f52", "165f52");
+        assert_eq!(mutability(&masked), [Mutability::View; 2], "{masked}");
+    }
+    for code in [check, checked_first] {
+        let found = mutability(code);
+        assert_eq!(found, [Mutability::View, Mutability::Pure], "{code}");
+    }
+}
+
+/// The proxy pattern in which only the admin gets to the functions: the write is on the other path.
+#[test]
+fn only_what_happens_on_the_path_to_a_function_counts() {
+    let before = "5f5433 14 @admin 57
+        5f5f5f5f 731111111111111111111111111111111111111111 5af4 5f5ff3 admin:";
+    // Each call reads the admin.
+    assert_eq!(mutability(before), [Mutability::View; 2]);
+    let before = "36 @functions 57 5f54 5f5260205ff3 functions:";
+    assert_eq!(mutability(before), [Mutability::View, Mutability::Pure]);
+}
+
+#[test]
+fn no_prefix_of_such_code_panics() {
+    let code = contract("5f546001015f55");
+    for end in 0..=code.len() {
+        analyze_bytecode(&code[..end]);
+    }
+}
