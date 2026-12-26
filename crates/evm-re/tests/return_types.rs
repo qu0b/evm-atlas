@@ -931,3 +931,39 @@ fn a_first_result_of_32_does_not_make_an_array() {
     let array = found(&contract(&dynamic("", "", "6005 1b"))).remove(SELECTOR);
     assert_eq!(array.as_deref(), Some("?[]"));
 }
+
+/// A path whose words look like an offset and something that does not fit it returns values like any other path.
+#[test]
+fn a_result_that_looks_like_an_offset_is_still_a_result() {
+    // Two paths that store some of the results, and one end.
+    let results = |one: &str, other: &str, end: &str| {
+        let code = contract(&format!(
+            "6040 51 42 @other 57 {one} @end 56 other: {other} end: {end} 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let flag = "5f54 15 15 81 6020 01 52";
+    let zeros = "6001 54 81 52 5f 81 6040 01 52 5f 81 6060 01 52 6080";
+    for (second, expected) in [
+        // 64 and then 0: the offset and the length of an empty text.
+        ("6040", "uint256,?,?,?"),
+        ("5f", "uint256,bool,?,?"),
+        ("6001", "uint256,bool,?,?"),
+        ("6002 54 15", "uint256,bool,?,?"),
+    ] {
+        let other = format!("{second} 81 6020 01 52");
+        let types = results(flag, &other, zeros);
+        assert_eq!(types.as_deref(), Some(expected), "{second}");
+    }
+    let flag = "5f54 15 15 81 52 6001 54 81 6020 01 52";
+    let word = "6002 54 81 6040 01 52 6060";
+    for (first, expected) in [
+        // 32 and then 35: a text of 35 bytes, which needs more space.
+        ("6020", "?,uint256,uint256"),
+        ("6001", "bool,uint256,uint256"),
+    ] {
+        let other = format!("{first} 81 52 6023 81 6020 01 52");
+        let types = results(flag, &other, word);
+        assert_eq!(types.as_deref(), Some(expected), "{first}");
+    }
+}

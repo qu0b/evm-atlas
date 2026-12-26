@@ -682,6 +682,8 @@ struct Machine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Returned {
     Words(Vec<Evidence>),
+    /// As many words, one of which could also be the offset of something that is not understood.
+    Ambiguous(Vec<Evidence>),
     /// `bytes` or `string`.
     Text,
     /// A dynamic array. `words` is the encoded size of its elements, if that is known and could be a
@@ -774,18 +776,20 @@ impl Machine {
         let cell = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
         let starts_dynamic =
             matches!(cell(0), Some(Value::Const(word, None)) if *word == Word::new(32));
+        let words = len.filter(|len| len / 32 <= MAX_RETURNED_WORDS).map(|len| {
+            let words = (0..len / 32).map(|i| cell(i).copied().unwrap_or(Value::FULL));
+            words.collect::<Vec<_>>()
+        });
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            return self.returned_dynamic(region, start, len, is_rounded);
+            let returned = self.returned_dynamic(region, start, len, is_rounded);
+            return match words {
+                Some(words) if returned == Returned::Unclear => {
+                    Returned::Ambiguous(words.into_iter().map(Value::evidence).collect())
+                }
+                _ => returned,
+            };
         }
-        match len {
-            Some(len) if len / 32 <= MAX_RETURNED_WORDS => {
-                let words: Vec<_> = (0..len / 32)
-                    .map(|i| cell(i).copied().unwrap_or(Value::FULL))
-                    .collect();
-                returned_words(&words).map_or(Returned::Unclear, Returned::Words)
-            }
-            _ => Returned::Unclear,
-        }
+        words.map_or(Returned::Unclear, |words| returned_words(&words))
     }
 
     /// `is_rounded` if the size of the result was rounded to whole words.
@@ -851,9 +855,8 @@ impl Machine {
 }
 
 /// The results in `words`, which may have texts of a known size among them. Those are encoded as the
-/// offset of their length and bytes, which follow behind all results. `None` if a word could be the
-/// offset of something else, such as an array.
-fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
+/// offset of their length and bytes, which follow behind all results.
+fn returned_words(words: &[Value]) -> Returned {
     let number = |i: usize| words.get(i)?.word().and_then(small);
     // The first offset is the size of all results.
     let results = (0..words.len()).find_map(|i| {
@@ -861,11 +864,20 @@ fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
         let len = number(results).filter(|_| results > i)?;
         (results + 1 + len.div_ceil(32) <= words.len()).then_some(results)
     });
-    let mut types: Vec<_> = words.iter().map(|word| word.evidence()).collect();
+    let types: Vec<_> = words.iter().map(|word| word.evidence()).collect();
     let Some(results) = results else {
-        return Some(types);
+        return Returned::Words(types);
     };
-    types.truncate(results);
+    match with_texts(words, types[..results].to_vec()) {
+        Some(types) => Returned::Words(types),
+        None => Returned::Ambiguous(types),
+    }
+}
+
+/// `types` of the results at the start of `words`, where the other words are the texts among them.
+fn with_texts(words: &[Value], mut types: Vec<Evidence>) -> Option<Vec<Evidence>> {
+    let number = |i: usize| words.get(i)?.word().and_then(small);
+    let results = types.len();
     let mut next = results;
     for (i, result) in types.iter_mut().enumerate() {
         if number(i) != Some(32 * next) || next == words.len() {
@@ -960,10 +972,11 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     let name = |evidence: Evidence| evidence.type_name(compiler);
     let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
     let mut words: Option<Vec<Evidence>> = None;
-    let (mut texts, mut arrays) = (false, Vec::new());
+    let (mut texts, mut arrays, mut doubts) = (false, Vec::new(), Vec::new());
     for returned in observed {
         match returned {
             Returned::Unclear => {}
+            Returned::Ambiguous(words) => doubts.push(words),
             Returned::Nested => return None,
             Returned::Text => texts = true,
             Returned::Array { element, words } => arrays.push((*element, *words)),
@@ -976,6 +989,15 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
                 Some(_) => return None,
                 None => words = Some(found.clone()),
             },
+        }
+    }
+    // If the results are as many words, these are values of the same types.
+    if let Some(known) = &mut words {
+        let len = known.len();
+        for doubt in doubts.iter().filter(|doubt| doubt.len() == len) {
+            for (known, doubt) in known.iter_mut().zip(*doubt) {
+                *known = known.join(*doubt);
+            }
         }
     }
     match (words, texts, arrays.is_empty()) {
