@@ -1,4 +1,4 @@
-use crate::util::print;
+use crate::util::{print, printable};
 use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
@@ -213,11 +213,21 @@ pub fn run(args: Args) -> Result<()> {
                     summary.contracts_without_bundle.len()
                 ),
             };
+            // Contributors choose the names of their files, so they must not start a line of their own.
+            let rejected = summary.rejected_details.first().map(|first| {
+                let first = printable(&format!("{}: {}", first.path, first.reason));
+                format!(
+                    "  not accepted: {}, all are listed with --json, the first is {}\n",
+                    summary.rejected_details.len(),
+                    first.replace('\n', " ")
+                )
+            });
+            let rejected = rejected.unwrap_or_default();
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
