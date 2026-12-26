@@ -206,6 +206,12 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
         ("a call that returns", format!("{sled} @end 56 end:")),
         ("an address that is not used", format!("@back {sled}")),
         ("a jump to somewhere else", format!("@end {sled} 56 end:")),
+        ("a loop and a return", format!("@end {count} end:")),
+        // `mstore(0, n)`, where `n` is also the address of the dispatcher.
+        (
+            "a number that looks like an address",
+            format!("@back 5f 52 @end {count} end:"),
+        ),
     ] {
         let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
         assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
