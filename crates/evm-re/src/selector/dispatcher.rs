@@ -1602,6 +1602,7 @@ impl Walker<'_> {
                 }
             }
             if blocks > MAX_BLOCK_VISITS {
+                self.stop_early(path);
                 return;
             }
             let (spent, limit) = if path.history.late {
@@ -1614,6 +1615,7 @@ impl Walker<'_> {
             while matches!(step, Step::Next) && path.insn < block.insn_end {
                 *spent += 1;
                 if *spent > limit {
+                    self.stop_early(path);
                     return;
                 }
                 let insn = &self.insns[path.insn];
@@ -1639,6 +1641,48 @@ impl Walker<'_> {
             self.follow(path, step, block.end_pc);
             let checked = std::mem::take(&mut self.checked_steps) / STEPS_PER_INSTRUCTION;
             instructions = instructions.saturating_add(checked);
+        }
+    }
+
+    /// The walk ends, although `path` and the queued ones do not. Each function that one of them may still
+    /// get to, by the edges in the code and the addresses that it writes, gets what happens on the way.
+    fn stop_early(&mut self, path: Path) {
+        let (insns, cfg) = (self.insns, self.cfg);
+        let entries: BTreeSet<usize> = self.found.entries.values().map(|e| e.pc).collect();
+        let mut before: BTreeMap<usize, Effects> = BTreeMap::new();
+        for path in [path].iter().chain(&self.queue).chain(&self.late) {
+            let words = path.machine.stack.iter().filter_map(Value::as_word);
+            let returns = words
+                .filter_map(|word| word.as_usize())
+                .filter(|pc| cfg.valid_jumpdests.contains(pc));
+            for pc in returns.chain([path.block_pc]) {
+                let known = before.entry(pc).or_default();
+                *known = known.or(path.machine.effects);
+            }
+        }
+        let mut work: Vec<usize> = before.keys().copied().collect();
+        while let Some(pc) = work.pop() {
+            let Some(block) = cfg.blocks.get(&pc).filter(|_| !entries.contains(&pc)) else {
+                continue;
+            };
+            let mut machine = Machine::anywhere();
+            machine.effects = before[&pc];
+            for at in block.insn_start..block.insn_end {
+                machine.note_effects(insns, block, at);
+                execute_in_body(&mut machine, &insns[at]);
+            }
+            for next in super::may_run_next(insns, cfg, block) {
+                let known = before.get(&next).copied();
+                let joined = known.unwrap_or_default().or(machine.effects);
+                if known != Some(joined) {
+                    before.insert(next, joined);
+                    work.push(next);
+                }
+            }
+        }
+        for entry in self.found.entries.values_mut() {
+            let assumed = before.get(&entry.pc).copied().unwrap_or_default();
+            entry.before = entry.before.or(assumed);
         }
     }
 

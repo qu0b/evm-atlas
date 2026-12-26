@@ -29,3 +29,18 @@ what a call does before it. The same went for a call value that only the shorter
 - Only ways that get to the function count. My first version also counted calls that end in the code that all calls
   share. `admin()` of a transparent proxy reads when the admin calls it and is forwarded for everyone else, so that
   version would have made it `payable`. The question is what the function does, not what the selector can lead to.
+
+## A limit that ends quietly is a claim
+
+The same question, asked of the first walk: it stops behind a state change after 10,000 instructions, and nothing
+said so. With `if (x) { emit E(); .. }` in front of the dispatcher, the functions were `nonpayable` if `..` was
+short and `view` if it was long. The pull request promised the opposite for all of its budgets. Now the paths that
+are open when the walk stops are followed roughly, by the edges in the code and the addresses that it writes, and
+each function they may get to has what they did.
+
+- To check such a promise, write one program per limit that is just too long for it, and the same program made short.
+- It is real: a fallback clears a word with `TSTORE` and then tests the selector in a helper. That function was
+  `view`. A run of the bytecode with the right word stored writes and succeeds.
+- The first version did the same after every jump that it could not follow, starting at the beginning of the code. All
+  tests passed, and 10 functions of a verified Vyper contract went from `view` to `nonpayable`: a memory offset was
+  also the address of a selector test. Compare whole reports before believing that a cautious rule costs nothing.
