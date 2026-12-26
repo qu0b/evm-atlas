@@ -139,6 +139,15 @@ impl Results {
     }
 }
 
+/// Something that Solidity computes only after a check. The code has that check itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// This sum, difference, or product does not overflow.
+    InRange(u32),
+    /// A word is divided by this one, which is not zero.
+    NotZero(u32),
+}
+
 struct Speller<'a> {
     variables: &'a [Variable],
     errors: &'a BTreeMap<[u8; 4], &'a ParsedSig>,
@@ -153,6 +162,18 @@ struct Speller<'a> {
     uses_panic: bool,
     /// Whether something is computed that solc would check for an overflow.
     can_wrap: bool,
+    /// How this body treats overflows, tried in this order: with the checks of solc, and without them.
+    is_checked: bool,
+    /// Checks that solc makes for the expression that comes next, which have to be left to it.
+    pending: Vec<Check>,
+    /// Results that did not overflow where the expression is that is written now.
+    in_range: Vec<u32>,
+    /// What the expression that is written now always computes.
+    computed: Vec<Check>,
+    /// Dividend, divisor, and quotient or remainder of what it divides, always or sometimes.
+    divisions: Vec<[u32; 3]>,
+    /// Whether what is written now is only computed under a condition.
+    is_optional: bool,
     /// Words that are not zero where the expression is that is written now.
     not_zero: Vec<u32>,
     /// Number of results that the function has.
@@ -247,6 +268,12 @@ impl<'a> Bodies<'a> {
             uses_loader: false,
             uses_panic: false,
             can_wrap: false,
+            is_checked: true,
+            pending: Vec::new(),
+            in_range: Vec::new(),
+            computed: Vec::new(),
+            divisions: Vec::new(),
+            is_optional: false,
             not_zero: Vec::new(),
             results: 0,
             waiting: 0,
@@ -287,10 +314,18 @@ impl<'a> Bodies<'a> {
         if is_too_wide && !matches!(end, Some(End::Revert(_))) {
             return None;
         }
-        // Finding out the types has read words as well.
-        speller.reach = 0;
-        speller.can_wrap = false;
-        let ending = end.and_then(|end| speller.ending(&end, params.is_some(), &results));
+        let ending = end.and_then(|end| {
+            // Finding out the types has read words as well.
+            let state = (speller.uses_state, speller.uses_arguments);
+            [true, false].into_iter().find_map(|is_checked| {
+                (speller.uses_state, speller.uses_arguments) = state;
+                (speller.uses_loader, speller.uses_panic) = (false, false);
+                (speller.reach, speller.waiting) = (0, 0);
+                (speller.is_checked, speller.can_wrap) = (is_checked, false);
+                (speller.pending.clear(), speller.in_range.clear());
+                speller.ending(&end, params.is_some(), &results)
+            })
+        });
         let text = match ending {
             Some(ending) => ending.text(),
             None if is_text => {
@@ -636,11 +671,27 @@ impl<'a> Speller<'a> {
     /// lack arguments.
     fn ending(&mut self, end: &End, has_signature: bool, returns: &Results) -> Option<Ending> {
         match end {
-            End::Return(data) => self.returned(data, returns),
-            End::Revert(data) if has_signature => self.reverted(data),
+            End::Return(data) => self.checked(|speller| speller.returned(data, returns)),
+            End::Revert(data) if has_signature => self.checked(|speller| speller.reverted(data)),
             End::Revert(_) => None,
             End::Either(either) => {
                 let (question, ends) = &**either;
+                if self.is_checked && has_signature {
+                    for (answer, [fails, other]) in [(true, [0, 1]), (false, [1, 0])] {
+                        let Some(check) = self.check(question, answer, &ends[fails]) else {
+                            continue;
+                        };
+                        self.pending.push(check);
+                        return self.given(question, !answer, |speller| {
+                            speller.ending(&ends[other], has_signature, returns)
+                        });
+                    }
+                }
+                // Both ways may end in the same way, and then nobody has to say what the question is.
+                let were_checked = !self.pending.is_empty();
+                if were_checked {
+                    self.checked(|speller| speller.answered(question, true))?;
+                }
                 let [yes, no] = [true, false].map(|answer| {
                     self.given(question, answer, |speller| {
                         speller.ending(&ends[usize::from(!answer)], has_signature, returns)
@@ -648,7 +699,7 @@ impl<'a> Speller<'a> {
                 });
                 let (yes, no) = (yes?, no?);
                 if yes == no {
-                    return Some(yes);
+                    return (!were_checked).then_some(yes);
                 }
                 let mut is = |answer| self.answered(question, answer);
                 let all = |condition: String, rest: String| {
@@ -708,6 +759,195 @@ impl<'a> Speller<'a> {
                 })
             }
         }
+    }
+
+    /// What `write` gives, if it always computes everything that the code has checked right before. So solc
+    /// makes the same checks there.
+    fn checked<T>(&mut self, write: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let pending = std::mem::take(&mut self.pending);
+        self.computed.clear();
+        self.divisions.clear();
+        for check in &pending {
+            if let Check::InRange(result) = check {
+                self.in_range.push(*result);
+            }
+        }
+        let written = write(self)?;
+        let are_made = pending.iter().all(|check| self.computed.contains(check));
+        (are_made && self.are_in_order(&pending)).then_some(written)
+    }
+
+    /// The check that solc makes for an expression, if this is one: the call ends with `end`, which is a
+    /// failure of solc's, if the answer to `question` is `answer`.
+    fn check(&mut self, question: &Bytes, answer: bool, end: &End) -> Option<Check> {
+        let End::Revert(data) = end else {
+            return None;
+        };
+        let panic = |code: u128| {
+            let code = literal(Word::new(code));
+            let start = [0x4e, 0x48, 0x7b, 0x71].map(Byte::Literal);
+            data.iter().eq(start.iter().chain(code.iter().rev()))
+        };
+        let source = self.sources.run(question)?.source;
+        let check = match source {
+            Source::IsZero(word) if answer && panic(0x12) => Check::NotZero(word),
+            _ if panic(0x11) => Check::InRange(self.overflow(source, answer)?),
+            _ => return None,
+        };
+        Some(check)
+    }
+
+    /// Whether solc makes the `pending` checks in this order. If two of them fail in different ways, the
+    /// second has to need the result that the first is about. The order is up to the compiler otherwise.
+    fn are_in_order(&self, pending: &[Check]) -> bool {
+        (pending.iter().enumerate()).all(|(number, &second)| {
+            pending[..number]
+                .iter()
+                .all(|&first| match (first, second) {
+                    (Check::InRange(result), Check::NotZero(divisor)) => (self.divisions.iter())
+                        .filter(|division| division[1] == divisor)
+                        .all(|division| division.iter().any(|&word| self.needs(word, result))),
+                    (Check::NotZero(divisor), Check::InRange(result)) => (self.divisions.iter())
+                        .any(|division| division[1] == divisor && self.needs(result, division[2])),
+                    _ => true,
+                })
+        })
+    }
+
+    /// Whether `word` is computed from `part`, or is it.
+    fn needs(&self, word: u32, part: u32) -> bool {
+        word == part
+            || match self.whole(word) {
+                Some(Source::Computed(_, a, b) | Source::Difference(_, a, b)) => {
+                    self.needs(a, part) || self.needs(b, part)
+                }
+                _ => false,
+            }
+    }
+
+    /// The sum, difference, or product that overflows exactly if the answer to the question `source` is
+    /// `answer`.
+    fn overflow(&mut self, source: Source, answer: bool) -> Option<u32> {
+        let max = [Byte::Literal(0xff); 32];
+        let one = literal(Word::ONE);
+        let (op, x, y) = match source {
+            // `x + 1` is zero.
+            Source::IsZero(sum)
+                if answer
+                    && matches!(self.whole(sum), Some(Source::Computed(0x01, a, b))
+                        if self.sources.bytes(a) == one || self.sources.bytes(b) == one) =>
+            {
+                return Some(sum);
+            }
+            Source::IsZero(x) if answer => (0x03, self.sources.bytes(x), one),
+            Source::Compared(0x14, a, b) if answer => {
+                let (a, b) = (self.sources.bytes(a), self.sources.bytes(b));
+                match (a == max, b == max) {
+                    (true, _) => (0x01, b, one),
+                    (_, true) => (0x01, a, one),
+                    _ => return None,
+                }
+            }
+            Source::Compared(0x10, a, b) if answer => {
+                match (self.whole(a), self.whole(b)) {
+                    // A sum that is less than a part of it, and a difference that is more than what it was.
+                    (Some(Source::Computed(0x01, x, y)), _) if b == x || b == y => return Some(a),
+                    (_, Some(Source::Difference(0x03, x, _))) if a == x => return Some(b),
+                    // `~x < y`, or `max - x < y`
+                    (
+                        Some(
+                            Source::Difference(0x18, x, ones)
+                            | Source::Difference(0x18 | 0x03, ones, x),
+                        ),
+                        _,
+                    ) if self.sources.bytes(ones) == max => {
+                        (0x01, self.sources.bytes(x), self.sources.bytes(b))
+                    }
+                    // `max / x < y`
+                    (Some(Source::Computed(0x04, ones, x)), _)
+                        if self.sources.bytes(ones) == max && !self.can_be_zero(x) =>
+                    {
+                        (0x02, self.sources.bytes(x), self.sources.bytes(b))
+                    }
+                    _ => match known(&self.sources.bytes(a)) {
+                        // `max - 5 < y` is about `y + 5`, although `max - 5 - y` overflows just as well.
+                        Some(limit) if limit.to_be_bytes()[0] >= 0x80 => {
+                            let room = Word::apply(0x18, limit, known(&max)?)?;
+                            (0x01, self.sources.bytes(b), literal(room))
+                        }
+                        _ => (0x03, self.sources.bytes(a), self.sources.bytes(b)),
+                    },
+                }
+            }
+            Source::Compared(0x14, a, b) => {
+                let (product, x) = self.divided_product(a, b)?;
+                return (!self.can_be_zero(x)).then_some(product);
+            }
+            // `x == 0 || y == x * y / x`
+            Source::Computed(0x17, a, b) if !answer => {
+                return [(a, b), (b, a)].into_iter().find_map(|(zero, equal)| {
+                    let Source::IsZero(factor) = self.flag(zero)? else {
+                        return None;
+                    };
+                    let Source::Compared(0x14, a, b) = self.flag(equal)? else {
+                        return None;
+                    };
+                    let (product, x) = self.divided_product(a, b)?;
+                    (x == factor).then_some(product)
+                });
+            }
+            // `x != 0 && max / x < y`
+            Source::Computed(0x16, a, b) if answer => {
+                let (x, y) = [(a, b), (b, a)]
+                    .into_iter()
+                    .find_map(|(is_not_zero, more)| {
+                        let Source::IsNotZero(factor) = self.flag(is_not_zero)? else {
+                            return None;
+                        };
+                        let Source::Compared(0x10, a, y) = self.flag(more)? else {
+                            return None;
+                        };
+                        let Source::Computed(0x04, ones, x) = self.whole(a)? else {
+                            return None;
+                        };
+                        (x == factor && self.sources.bytes(ones) == max).then_some((x, y))
+                    })?;
+                (0x02, self.sources.bytes(x), self.sources.bytes(y))
+            }
+            _ => return None,
+        };
+        let result = self.sources.binary(op, &x, &y);
+        Some(self.sources.term(&result))
+    }
+
+    /// `x * y` and `x` if `a` and `b` are `y` and `x * y / x`.
+    fn divided_product(&self, a: u32, b: u32) -> Option<(u32, u32)> {
+        [(a, b), (b, a)].into_iter().find_map(|(quotient, y)| {
+            let Source::Computed(0x04, product, x) = self.whole(quotient)? else {
+                return None;
+            };
+            let Source::Computed(0x02, c, d) = self.whole(product)? else {
+                return None;
+            };
+            ((x, y) == (c, d) || (x, y) == (d, c)).then_some((product, x))
+        })
+    }
+
+    /// The source that a word is all of.
+    fn whole(&self, term: u32) -> Option<Source> {
+        let run = self.sources.run(&self.sources.bytes(term))?;
+        (run.len == 32).then_some(run.source)
+    }
+
+    /// The source of a word that is zero or one.
+    fn flag(&self, term: u32) -> Option<Source> {
+        let word = self.sources.bytes(term);
+        let run = self.sources.run(&word)?;
+        self.sources.is_bool(&word).then_some(run.source)
+    }
+
+    fn can_be_zero(&self, term: u32) -> bool {
+        self.sources.smallest(&self.sources.bytes(term)) == Word::ZERO
     }
 
     /// `revert` with an error that is encoded as `data`.
@@ -970,8 +1210,10 @@ impl<'a> Speller<'a> {
                 .then(|| self.both(op, [a, b], true))?
                 .map(|expression| (expression, "bool".to_string())),
             Source::Difference(op, a, b) | Source::Computed(op, a, b) => {
+                let result = self.sources.word(run.source, 32);
+                let result = self.sources.term(&result);
                 let word = self.inside(CONSTANT * usize::from(run.from > 0), |speller| {
-                    speller.computed(op, [a, b])
+                    speller.computed(op, [a, b], result)
                 })?;
                 part(run, word)
             }
@@ -980,7 +1222,7 @@ impl<'a> Speller<'a> {
     }
 
     /// `op` of two words, as a `uint256`. solc checks some of these, and the code may not.
-    fn computed(&mut self, op: u8, words: [u32; 2]) -> Option<String> {
+    fn computed(&mut self, op: u8, words: [u32; 2], result: u32) -> Option<String> {
         let [a, b] = words.map(|word| self.sources.bytes(word));
         let operator = match op {
             0x01 => "+",
@@ -994,21 +1236,26 @@ impl<'a> Speller<'a> {
         };
         // solc fails here also in `unchecked`, and the code gets zero.
         let is_division = matches!(op, 0x04 | 0x06);
-        let can_be_zero = || self.sources.smallest(&b) == Word::ZERO;
-        if is_division && can_be_zero() && !self.not_zero.contains(&words[1]) {
+        if is_division && self.can_be_zero(words[1]) && !self.not_zero.contains(&words[1]) {
             return None;
         }
-        self.can_wrap |= matches!(op, 0x01..=0x03 | 0x0a);
+        if matches!(op, 0x01..=0x03 | 0x0a) {
+            if self.is_checked && !self.in_range.contains(&result) {
+                return None;
+            }
+            self.can_wrap |= !self.is_checked;
+        }
+        if is_division {
+            self.divisions.push([words[0], words[1], result]);
+        }
+        if !self.is_optional {
+            self.computed.push(match is_division {
+                true => Check::NotZero(words[1]),
+                false => Check::InRange(result),
+            });
+        }
         let is_turned = matches!(op, 0x01 | 0x02 | 0x18) && known(&a).is_some();
         let (a, b) = if is_turned { (b, a) } else { (a, b) };
-        // solc adds the complement to subtract a constant.
-        let negative = known(&b)
-            .filter(|b| op == 0x01 && b.to_be_bytes()[0] >= 0x80)
-            .and_then(|b| Word::apply(0x03, Word::ZERO, b));
-        let (operator, b) = match negative {
-            Some(b) => ("-", literal(b)),
-            None => (operator, b),
-        };
         let (left, is_wide) = self.inside(RIGHT_SIDE, |speller| speller.number(&a))?;
         if op == 0x18 && b == [Byte::Literal(0xff); 32] {
             return Some(match is_wide {
@@ -1045,8 +1292,15 @@ impl<'a> Speller<'a> {
         let [a, b] = words.map(|word| self.sources.bytes(word));
         let is_and = op == 0x16;
         let mut in_order = |first: &Bytes, second: &Bytes| {
-            let left = self.answered(first, holds)?;
-            let right = self.given(first, is_and, |speller| speller.answered(second, holds))?;
+            let before = self.computed.len();
+            let left = self.answered(first, holds);
+            let was_optional = std::mem::replace(&mut self.is_optional, true);
+            let right = self.given(first, is_and, |speller| speller.answered(second, holds));
+            self.is_optional = was_optional;
+            let (Some(left), Some(right)) = (left, right) else {
+                self.computed.truncate(before);
+                return None;
+            };
             Some(match is_and == holds {
                 true => format!("{} && {}", operand_of_and(left), operand_of_and(right)),
                 false => format!("{left} || {right}"),
@@ -1063,10 +1317,11 @@ impl<'a> Speller<'a> {
         answer: bool,
         write: impl FnOnce(&mut Self) -> Option<T>,
     ) -> Option<T> {
-        let before = self.not_zero.len();
+        let (not_zero, in_range) = (self.not_zero.len(), self.in_range.len());
         self.learn(flag, answer);
         let written = write(self);
-        self.not_zero.truncate(before);
+        self.not_zero.truncate(not_zero);
+        self.in_range.truncate(in_range);
         written
     }
 
@@ -1334,6 +1589,12 @@ mod tests {
             uses_loader: false,
             uses_panic: false,
             can_wrap: false,
+            is_checked: false,
+            pending: Vec::new(),
+            in_range: Vec::new(),
+            computed: Vec::new(),
+            divisions: Vec::new(),
+            is_optional: false,
             not_zero: Vec::new(),
             results: 0,
             waiting: 0,

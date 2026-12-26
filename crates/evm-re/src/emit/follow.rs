@@ -315,6 +315,12 @@ impl Sources {
         {
             return literal(result);
         }
+        // solc adds the complement to subtract a constant.
+        for (from, constant) in [(a, y), (b, x)] {
+            if let Some(constant) = constant.filter(|&word| op == 0x01 && is_negative(word)) {
+                return self.binary(0x03, from, &negated(constant));
+            }
+        }
         let by_bytes = |f: fn(Byte, Byte) -> Option<Byte>| -> Option<Bytes> {
             let mut out = [ZERO; 32];
             for (i, out) in out.iter_mut().enumerate() {
@@ -330,7 +336,10 @@ impl Sources {
                 .or_else(|| small(a).map(|by| (b, by)))
                 .and_then(|(hash, by)| self.behind(hash, by as u64)),
             0x02 if x == Some(Word::ZERO) || y == Some(Word::ZERO) => Some(literal(Word::ZERO)),
-            0x04 | 0x06 if y == Some(Word::ZERO) => Some(literal(Word::ZERO)),
+            0x04 | 0x06 if x == Some(Word::ZERO) || y == Some(Word::ZERO) => {
+                Some(literal(Word::ZERO))
+            }
+            0x10..=0x13 if a == b => Some(literal(Word::ZERO)),
             0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
                 .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),
             // solc halves the lowest byte of a text's slot to get its length.
@@ -459,9 +468,12 @@ impl Sources {
     }
 }
 
+fn is_negative(word: Word) -> bool {
+    word.to_be_bytes()[0] >= 0x80
+}
+
 /// `SLT` and `SGT`, which solc uses to check the length of the calldata.
 fn signed(op: u8, a: Word, b: Word) -> Option<Word> {
-    let is_negative = |word: Word| word.to_be_bytes()[0] >= 0x80;
     let is_less = |a: Word, b: Word| match (is_negative(a), is_negative(b)) {
         (true, false) => true,
         (false, true) => false,
@@ -521,6 +533,10 @@ fn product(a: Word, b: Word) -> Word {
         out.copy_from_slice(&digit.to_be_bytes()[8..]);
     }
     Word::from_be_bytes(bytes)
+}
+
+fn negated(word: Word) -> Bytes {
+    literal(Word::apply(0x03, Word::ZERO, word).unwrap_or(Word::ZERO))
 }
 
 /// `2**(8 * n)` as `n`.
@@ -1154,5 +1170,78 @@ mod tests {
         // 16 KB of memory, and then a question.
         assert!(ways("5f 613fe0 52 5f 54 @on 57 00 on: 00", 1, &mut budget).is_some());
         assert!(budget < 2_000 - 0x4000 / 32, "{budget}");
+    }
+
+    /// Computed with Python.
+    #[test]
+    fn products_and_powers_of_any_size_are_right() {
+        let cases = [
+            (
+                0x02,
+                "00000000000000e8eb174f64cd268110f5913f13055665f0fbb3e84e0ef15212",
+                "2d2c309ba0825acb80a50dd9001a6566141ec2c0e0045dce48d39be1ca37417a",
+                "a85d78c2fd0d14453f222c8dd4c48c67345aa48fd50a01d415e82f6b3ab5ae94",
+            ),
+            (
+                0x02,
+                "000000000000000000000000000000016eb1135ca700bc19bafe686044f85bd6",
+                "7d71435fd3cca1416868d91d937f5a1913e75c178af34e8144a15d898f61f037",
+                "03e08247fb02433db0fc81cfffc58d9e9125553fe0e62788bd5f6e44fd8a5afa",
+            ),
+            (
+                0x02,
+                "2aebb812645ec1173e49986be3a6cfce654875dfce5ca601c19dc4315875d214",
+                "4b584e858631af84341b6ba3c3c082eab39c15f37f54cdf7839e9e041f9ae58a",
+                "9887d9fc02aea75b7cda4a0c6cf3379dd2da58ae7bafc0b07cc9025be07722c8",
+            ),
+            (
+                0x02,
+                "00000000000000000000000000000002531482a197e25086b499b0377de1673e",
+                "e69421b762ae0371ff3f86ae9808b92c00cf3d1f2b22697f8c9b62b8e2e0a81b",
+                "cb25ee8a11a9460918d358fe2051b3ee323f64279fc7a089439b136544c6938a",
+            ),
+            (
+                0x02,
+                "cdabb5d75f33da49e59f5d5b6aea5ff137b530d2e14f0d18c1f016b1237ca403",
+                "c0a7746cffd3e0bbba2c62ffedeae059eeefc41f7e9d92c8de287052354a14fe",
+                "0700085f2457e97f7534d43e444bc9dca55ef685d2ccf02089af4378fa58f6fa",
+            ),
+            (
+                0x0a,
+                "00000000000000a6765be5db81d9ec77a0713ba23c708df9095a18f59c7b00ae",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+            ),
+            (
+                0x0a,
+                "000000000000004d3c1dd00dd89b157c15a2e56aba33ce48fca61ddc73e2bd19",
+                "0000000000000000000000000000000000000000000000000000000000000001",
+                "000000000000004d3c1dd00dd89b157c15a2e56aba33ce48fca61ddc73e2bd19",
+            ),
+            (
+                0x0a,
+                "00000000000000000000000000000002104dfcb12d700edd2ae3b58b915afffe",
+                "0000000000000000000000000000000000000000000000000000000000000003",
+                "726c6d6f48e2d4bee8ad23ca23b5c3f7e2ff972482a0bb73a5323c74d043fff8",
+            ),
+            (
+                0x0a,
+                "00000000000000000000000000000002f0748b006f0b9a045fb38df8fef78545",
+                "000000000000000000000000000000000000000000000000000000000000004d",
+                "f2ee3f161eb904b56d6cd954cf250bcf78ab709826ea0d2e9738d5a5729b86d5",
+            ),
+            (
+                0x0a,
+                "00000000000000000000000000000000000000000000000061666b4c9ff383fa",
+                "00000000000000000000000000000000000000000000000000000000000000ff",
+                "8000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ];
+        let word = |hex: &str| Word::from_be_bytes(hex::decode(hex).unwrap().try_into().unwrap());
+        let mut sources = Sources::default();
+        for (op, a, b, expected) in cases {
+            let found = sources.binary(op, &literal(word(a)), &literal(word(b)));
+            assert_eq!(known(&found), Some(word(expected)), "{a} {op:#x} {b}");
+        }
     }
 }

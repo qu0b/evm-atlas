@@ -44,8 +44,7 @@ const EXPECTED: &[(&str, &str)] = &[
         "twice(uint256,address)",
         "return load(hash(3, load(hash(3, arg0), arg1)), arg1);",
     ),
-    // Half of a word is no word that a body can say, and this one writes.
-    ("no_half(address)", ""),
+    // This one writes.
     ("approve(address,uint256)", ""),
 ];
 
@@ -124,7 +123,9 @@ fn skeleton(code: &[u8], signatures: &[(&str, &str)]) -> String {
 
 fn all_signatures() -> Vec<(&'static str, &'static str)> {
     let signatures = (EXPECTED.iter().map(|row| row.0)).chain(MEMBERS.iter().map(|row| row.0));
-    signatures.map(|name| (name, name)).collect()
+    (signatures.chain(["no_half(address)"]))
+        .map(|name| (name, name))
+        .collect()
 }
 
 fn body(skeleton: &str, name: &str) -> String {
@@ -146,6 +147,10 @@ fn elements_are_read_from_the_slot_that_vyper_uses() {
         let is_old = ["0.2.4", "0.2.8", "0.2.12"]
             .iter()
             .any(|version| compiler.ends_with(version));
+        // Only some releases check the half in a way that shows its type.
+        let half = ["return load(1, arg0) / 2;", "raw load(1, arg0) / 2"].map(written_out);
+        let body_of_half = body("no_half(address)");
+        assert!(half.contains(&body_of_half), "{compiler}: {body_of_half}");
         for (signature, forms) in MEMBERS {
             let expected = forms[usize::from(is_old)];
             assert_eq!(body(signature), written_out(expected), "{compiler}");

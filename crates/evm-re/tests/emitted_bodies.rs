@@ -64,9 +64,7 @@ const OTHERS: &[&str] = &[
     "counted()",
     "logged()",
     "asked(address)",
-    "sum()",
     "low()",
-    "flipped()",
     "element(uint256)",
     "shortName()",
     "longName()",
@@ -74,8 +72,19 @@ const OTHERS: &[&str] = &[
     "control()",
 ];
 
-/// Functions of `Others` that choose what to do, and their bodies.
+/// Functions of `Others` that compute or choose what to return, and their bodies.
 const CHOOSERS: &[(&str, &[&str])] = &[
+    (
+        "sum()",
+        &[
+            "unchecked { return slot_4 + slot_0_byte_21; }",
+            "unchecked { return slot_0_byte_21 + slot_4; }",
+            // solc checks this since 0.8.0.
+            "return slot_4 + slot_0_byte_21;",
+            "return slot_0_byte_21 + slot_4;",
+        ],
+    ),
+    ("flipped()", &["return slot_4 ^ 1;"]),
     (
         "either()",
         &["if (!slot_0_byte_20) { return 0; } return slot_4;"],
@@ -218,8 +227,6 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
 
 /// What depends on something that a body cannot say, or does more on one of its ways.
 const LOOKALIKES: &[&str] = &[
-    "isOdd()",
-    "isFar()",
     "isOrigin()",
     "hasFunds(address)",
     "isLucky()",
@@ -246,6 +253,8 @@ const BY_NUMBER: &[(&str, &str)] = &[
         "either()",
         "if (uint8(_load(0) >> 160) == 0) { return 0; } return slot_1;",
     ),
+    ("sum()", "return _load(4) + uint64(_load(0) >> 168);"),
+    ("flipped()", "return _load(4) ^ 1;"),
     (
         "hasStarted()",
         "return block.timestamp >= slot_1 && uint8(_load(0) >> 160) == 0;",
@@ -455,7 +464,7 @@ fn functions_that_choose_get_a_body_with_conditions() {
             bodies += usize::from(!body.is_empty());
         }
     }
-    assert!(bodies >= 40, "{bodies}");
+    assert!(bodies >= 64, "{bodies}");
 
     let rows = rows("Conditions");
     assert_eq!(rows.len(), 12);
@@ -535,8 +544,8 @@ const WORDS: &[(&str, &[&str])] = &[
     ),
     // Three words that are the encoding of a text as well.
     ("text()", &[r#"return "no";"#]),
-    // A remainder, a part of a word, and no result on one of two ways.
-    ("odd()", &[""]),
+    ("odd()", &["return slot_0 % 7;"]),
+    // A part of a word, and no result on one of two ways.
     ("part()", &[""]),
     ("lengths(uint256)", &[""]),
 ];
@@ -599,14 +608,17 @@ const FAILING: &[(&str, &[&str])] = &[
             "if (slot_0 != arg0) { revert Unauthorized(); } return;",
         ],
     ),
+    (
+        "triple(uint256)",
+        &["if (arg0 < slot_1) { revert NotFound(arg0 ^ 3); } return slot_1;"],
+    ),
     ("nothing()", &["return;"]),
 ];
 
-/// Errors with a text, a computed argument, no known name, and data that is shorter, longer, or not what
+/// Errors with a text, no known name, and data that is shorter, longer, or not what
 /// solc writes for the type.
 const OTHER_FAILURES: &[&str] = &[
     "reason()",
-    "triple(uint256)",
     "unlisted(uint256)",
     "cutOff(uint256)",
     "tooLong(uint256)",
@@ -661,7 +673,7 @@ fn conditions_that_a_body_cannot_say_give_none() {
     let rows = rows("Lookalikes");
     assert_eq!(rows.len(), 12);
     let mut controls = 0;
-    let signatures = [LOOKALIKES, &["padded(uint256)"]].concat();
+    let signatures = [LOOKALIKES, &["padded(uint256)", "isFar()", "isOdd()"]].concat();
     for (compiler, code) in rows {
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
         for signature in LOOKALIKES {
@@ -669,6 +681,14 @@ fn conditions_that_a_body_cannot_say_give_none() {
             assert!(declaration.contains(" returns ("), "{declaration}");
             assert_eq!(body, "", "{compiler}: {declaration}");
         }
+        // The optimizer looks at the lowest bit instead, which a body cannot say.
+        let (_, body) = function(&skeleton, &selector("isOdd()"));
+        assert!(
+            ["", "return (slot_1 % 2) == 1;"].contains(&body.as_str()),
+            "{compiler}: {body}"
+        );
+        let (_, body) = function(&skeleton, &selector("isFar()"));
+        assert_eq!(body, "return slot_2 < (slot_1 ^ 3);", "{compiler}");
         let (_, body) = function(&skeleton, &selector("padded(uint256)"));
         controls += usize::from(body == r#"require(arg0 != 1, "no"); return slot_1;"#);
     }
