@@ -1,4 +1,5 @@
 use super::hash::Seeded;
+use super::hash_end::HashEnd;
 use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary, keccak};
 use serde::{Deserialize, Serialize};
@@ -123,11 +124,14 @@ pub(super) enum Layout {
 pub(super) struct HashedRange<'a> {
     pub(super) offset: AbsVal,
     pub(super) len: AbsVal,
-    /// Bytes from the start of the word stored last to the end of the range, if known.
-    pub(super) behind_last_store: &'a dyn Fn() -> Option<i64>,
+    /// Where the range ends, if anything is known about it.
+    pub(super) end: Option<HashEnd>,
     /// Whether offset and length are literals of this instruction.
     pub(super) is_literal: &'a dyn Fn() -> bool,
 }
+
+/// The word that was stored last ends the hashed range.
+const WORD_ENDS: HashEnd = HashEnd::Behind(0x20);
 
 /// In which order a compiler hashes the slot of a mapping and the key of an element.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -799,9 +803,9 @@ impl AbsState {
         // At an unknown offset, a range starts with the last word if it is as long as what follows its
         // start.
         let last_word = || {
-            let end = self.last_store.and_then(|_| (hashed.behind_last_store)())?;
-            let is_start = len < 0x20 && end.cast_unsigned() == len;
-            self.last_store.filter(|_| is_start)
+            let end = HashEnd::Behind(len.cast_signed());
+            let word = self.last_store.filter(|_| len < 0x20);
+            word.filter(|_| hashed.end == Some(end))
         };
         let mut bytes = [0; MAX_CONST_STRING as usize];
         let mut is_deploy_const = false;
@@ -829,8 +833,11 @@ impl AbsState {
     ) -> Option<Region> {
         let HashedRange { offset, len, .. } = *hashed;
         let at = |by: u64| {
-            let word = self.const_mem.get(offset.as_u64()?.checked_add(by)?)?;
-            Some(values.get(word))
+            let word = |offset: u64| self.const_mem.get(offset.checked_add(by)?);
+            // At an unknown offset, the last word of the range may be the one stored last.
+            let is_last = by.checked_add(0x20) == len.as_u64() && hashed.end == Some(WORD_ENDS);
+            let word = offset.as_u64().and_then(word);
+            Some(values.get(word.or_else(|| self.last_store.filter(|_| is_last))?))
         };
         let last_store = self.last_store.map(|word| values.get(word));
         let root = |word: Option<AbsVal>, layout: Layout, shows_order: bool| {
@@ -884,25 +891,27 @@ impl AbsState {
             // Several whole words are often the `abi.encode` of a custom address scheme, which stores a length
             // or a pointer afterwards. A key of this length has the slot right behind it, stored last.
             Some(len) if len < 0x20 => None,
-            Some(len) if len % 0x20 == 0 && (hashed.behind_last_store)() != Some(0x20) => None,
+            Some(len) if len % 0x20 == 0 && hashed.end != Some(WORD_ENDS) => None,
             // Vyper hashes a string on its own, and then the slot with that hash.
             _ if order == HashOrder::SlotFirst => None,
-            // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
-            // it. Solady stores the slot of a set first, and a shorter seed behind it.
+            // A `string` or `bytes` key has any length, and solc stores the slot last, right behind it.
             length => {
-                let end = last_store.and_then(|_| (hashed.behind_last_store)());
-                // A slot is hashed as a whole. Constant strings are not, nor is the zero that
-                // terminates a copied string.
-                if end.is_some_and(|end| end < 0x20) {
-                    return None;
-                }
+                let end = last_store.and_then(|_| {
+                    let (start, at) = (offset.as_u64(), self.last_store_at);
+                    let known = || start?.checked_add(length?)?.checked_signed_diff(at?);
+                    hashed.end.or_else(|| known().map(HashEnd::Behind))
+                });
                 // The address of a slot behind a key is no better known than that of the key. The word
                 // stored last may be the pointer to free memory as well, which lies in front of it.
                 let is_behind = |at| offset.as_u64().is_some_and(|start| start <= at);
                 // Nothing has to be known about the start if the word ends the range: after a loop that copies a
                 // key of more than two words, the pointer to free memory is no longer known.
-                let ends_there = end == Some(0x20);
-                if !ends_there && !self.last_store_at.is_none_or(is_behind) {
+                let ends_there = end == Some(WORD_ENDS);
+                let may_end_there =
+                    end == Some(HashEnd::Difference) && self.last_store_at.is_none_or(is_behind);
+                // Solady hashes the slot of a set in front of a shorter seed.
+                let is_first = |len: u64| end == Some(HashEnd::Behind(len.cast_signed()));
+                if !ends_there && !may_end_there && !length.is_some_and(is_first) {
                     return None;
                 }
                 let may_be_zero = length.is_some() || ends_there;

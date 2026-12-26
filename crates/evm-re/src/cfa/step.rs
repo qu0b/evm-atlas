@@ -3,7 +3,7 @@ use super::domain::{
     AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, ResolvedLogTopic,
     StorageAccess, is_likely_bitmask,
 };
-use super::hash_end::hash_ends;
+use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
@@ -35,7 +35,7 @@ pub(super) struct Program<'a> {
     insns: &'a [Instruction],
     code: OnceCell<Vec<u8>>,
     namespaces: OnceCell<BTreeSet<Word>>,
-    hash_ends: OnceCell<BTreeMap<usize, i64>>,
+    hash_ends: OnceCell<BTreeMap<usize, Hashed>>,
     /// By the index of the first instruction of a block.
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
@@ -117,8 +117,8 @@ impl<'a> Program<'a> {
         })
     }
 
-    /// Bytes from the start of the word stored last to the end of the range hashed at `pc`.
-    fn hash_end(&self, pc: usize) -> Option<i64> {
+    /// What the block tells about the range hashed at `pc`.
+    fn hashed(&self, pc: usize) -> Option<Hashed> {
         let ends = self.hash_ends.get_or_init(|| hash_ends(self.insns));
         ends.get(&pc).copied()
     }
@@ -332,11 +332,13 @@ pub(super) fn step_insn(
             let off = values.get(state.pop());
             let len = values.get(state.pop());
             let is_namespaced = |slot: &Word| program.is_namespaced(slot);
+            // Only storage accesses need it, and every function is explored with a `Program` of its own.
+            let known = facts.as_ref().and_then(|_| program.hashed(insn.pc));
+            let known_len = known.and_then(|known| known.len).map(AbsVal::from_u64);
             let hashed = HashedRange {
                 offset: off,
-                len,
-                // Only storage accesses need it, and every function is explored with a `Program` of its own.
-                behind_last_store: &|| facts.as_ref().and_then(|_| program.hash_end(insn.pc)),
+                len: known_len.unwrap_or(len),
+                end: known.and_then(|known| known.end),
                 is_literal: &|| program.has_literal_operands(insn.pc),
             };
             let constant = state.hash_of_string(&hashed, values);
