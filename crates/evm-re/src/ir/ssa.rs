@@ -28,6 +28,7 @@
 
 mod free_pointer;
 mod known_branches;
+mod limits;
 mod memory;
 mod summary;
 
@@ -1526,14 +1527,28 @@ impl Lifter<'_> {
         };
         function.number_values(&numbers);
         function.drop_unused_params();
-        function.follow_known_branches();
+        let behind = function.follow_known_branches();
         function.drop_unused_params();
+        // What was taken for granted in blocks that are gone does not matter.
+        let number = |block: usize| {
+            behind
+                .get(numbers[block])
+                .copied()
+                .filter(|&n| n != usize::MAX)
+        };
+        let loads = |loads: BTreeSet<(usize, usize)>| {
+            let loads = loads.into_iter();
+            loads
+                .filter_map(|(block, pc)| Some((number(block)?, pc)))
+                .collect()
+        };
+        let pointers = self.values.pointers.into_iter();
         let sums = self.values.sums.into_iter();
         Lifted {
             function,
-            pointers: self.values.pointers,
+            pointers: pointers.map(|(id, all)| (id, loads(all))).collect(),
             sums: sums
-                .filter(|&(block, _)| numbers[block] != usize::MAX)
+                .filter_map(|(block, sums)| Some((number(block)?, sums)))
                 .collect(),
         }
     }

@@ -559,7 +559,11 @@ impl Lifter<'_> {
             && at == (None, POINTER as i64)
             && self.values.as_const(value).is_none()
         {
-            self.values.pointers.entry(value).or_default().insert(pc);
+            self.values
+                .pointers
+                .entry(value)
+                .or_default()
+                .insert(self.here);
         }
         // What is known about a part of it says more than `result`.
         let around = (at.0, at.1.saturating_sub(31))..(at.0, at.1.saturating_add(32));

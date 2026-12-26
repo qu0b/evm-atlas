@@ -28,7 +28,8 @@ struct Flags {
 }
 
 impl Function {
-    pub(super) fn follow_known_branches(&mut self) {
+    /// Returns the new number of each block, or `usize::MAX` if it is gone.
+    pub(super) fn follow_known_branches(&mut self) -> Vec<usize> {
         let count = self.blocks.len();
         let mut incoming: Vec<Vec<EdgeId>> = vec![Vec::new(); count];
         for (from, block) in self.blocks.iter().enumerate() {
@@ -66,8 +67,7 @@ impl Function {
                 let behind = self.blocks[test].exit.edges().map(|e| e.assign.len() + 1);
                 work += (self.edge(id).assign.len() + 1) * behind.sum::<usize>();
                 if work > MAX_WORK {
-                    self.renumber();
-                    return;
+                    return self.renumber();
                 }
                 match self.beyond(id, test, &flags) {
                     Some(edge) => {
@@ -94,7 +94,7 @@ impl Function {
             }
             incoming[test] = left;
         }
-        self.renumber();
+        self.renumber()
     }
 
     fn constant(&mut self, number: usize) -> ValueId {
@@ -252,7 +252,7 @@ impl Function {
     }
 
     /// Remove the blocks that nothing leads to any more.
-    fn renumber(&mut self) {
+    fn renumber(&mut self) -> Vec<usize> {
         let mut is_reached = vec![false; self.blocks.len()];
         let mut found = vec![0];
         while let Some(block) = found.pop() {
@@ -272,6 +272,9 @@ impl Function {
             edge.target = numbers[edge.target];
         }
         self.number_values(&numbers);
+        let kept = numbers.into_iter().zip(is_reached);
+        kept.map(|(number, is_reached)| if is_reached { number } else { usize::MAX })
+            .collect()
     }
 }
 

@@ -6,10 +6,14 @@
 //! all that wrote to it since then stored a constant of at least that much, or a pointer plus something of at most
 //! `MAX_BITS` bits. No call has the gas for enough additions to exceed 256 bits.
 //!
+//! solc before 0.8 adds lengths that it never checks. They are still small, because it copies as many bytes right
+//! after that, see `limits`. If one is not, the call runs out of gas before it loads the pointer again.
+//!
 //! Loops that copy write at `pointer + 32 + i`. That this is behind the pointer is taken for granted as well,
 //! and shown the same way: a counter that starts small and only grows by small numbers stays small.
 
-use super::{Edge, Effect, Exit, Function, Value, ValueId, number};
+use super::limits::{ACCESS_BITS, AtMost, Facts, LIMITED_BITS, Limits, Place, Shown};
+use super::{Effect, Exit, Function, Value, ValueId, number};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the pointer is.
@@ -29,14 +33,17 @@ const MAX_STEP_BITS: usize = 64;
 const MAX_COUNTERS: usize = 4;
 /// Operands of operands that are looked at for the size of a number.
 const MAX_DEPTH: usize = 8;
+/// Operands that are looked at to tell which one of a sum is the pointer.
+const MAX_WORK_PER_SUM: usize = 64;
 /// Values that are looked at in one program.
 const MAX_WORK: usize = 20_000;
 
-/// What has to be shown for one value of a function: that it is a pointer.
-type Claim = (usize, ValueId);
+/// What has to be shown for one value of a function: that it is a pointer, or that it is small. Without a place,
+/// it has to hold everywhere.
+type Claim = (usize, ValueId, Option<Place>);
 
-/// Values that were taken for pointers, and the program counters of the loads that gave them.
-pub(super) type Pointers = BTreeMap<ValueId, BTreeSet<usize>>;
+/// Values that were taken for pointers, and the loads that gave them: their blocks and program counters.
+pub(super) type Pointers = BTreeMap<ValueId, BTreeSet<(usize, usize)>>;
 
 /// Writes that were taken to be behind a pointer, or a constant if there is none, because what is added to it is
 /// small: by block, each with its program counter, the pointer, and the number that is added.
@@ -52,28 +59,39 @@ pub(super) struct Lifted {
 /// The program counters of loads that cannot be shown to give a pointer and of writes that cannot be shown to be
 /// behind one, even if only the others are trusted. If there are none, everything that was taken for granted holds.
 pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
+    let limits = functions.iter().map(|lifted| Limits::new(&lifted.function));
+    let limits: Vec<Limits> = limits.collect();
     let mut checker = Checker {
         functions,
+        limits: &limits,
         heap,
         doubted: BTreeSet::new(),
         shown: BTreeSet::new(),
         counters: BTreeMap::new(),
+        limited: BTreeMap::new(),
         work: 0,
     };
     loop {
         let mut new = loads_before_sets(functions, &checker.steps());
         for (n, lifted) in functions.iter().enumerate() {
             for (&id, loads) in &lifted.pointers {
-                if !loads.is_subset(&checker.doubted) && !checker.is_pointer((n, id)) {
-                    new.extend(loads);
+                for &(block, pc) in loads {
+                    if !checker.doubted.contains(&pc)
+                        && !checker.is_pointer((n, id, lifted.place(block, pc)))
+                    {
+                        new.insert(pc);
+                    }
                 }
             }
-            for &(pc, pointer, more) in lifted.sums.values().flatten() {
-                let holds = checker.doubted.contains(&pc)
-                    || (pointer.is_none_or(|id| checker.is_pointer((n, id)))
-                        && checker.is_small((n, more), 0));
-                if !holds {
-                    new.insert(pc);
+            for (&block, sums) in &lifted.sums {
+                for &(pc, pointer, more) in sums {
+                    let at = lifted.place(block, pc);
+                    let holds = checker.doubted.contains(&pc)
+                        || (pointer.is_none_or(|id| checker.is_pointer((n, id, at)))
+                            && checker.is_small((n, more, at), 0));
+                    if !holds {
+                        new.insert(pc);
+                    }
                 }
             }
         }
@@ -82,6 +100,46 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
         }
         checker.doubted.append(&mut new);
         checker.shown.clear();
+    }
+}
+
+impl Lifted {
+    /// Where the effect at `pc` is, if its block is still there.
+    fn place(&self, block: usize, pc: usize) -> Option<Place> {
+        let effects = &self.function.blocks.get(block)?.effects;
+        let index = effects.iter().position(|effect| effect.pc == pc)?;
+        Some(Place {
+            block,
+            index,
+            facts: Facts::All,
+        })
+    }
+
+    /// How likely this is the pointer in a sum: 2 if it is computed from one, 1 if that depends on edges or calls.
+    fn may_be_pointer(&self, id: ValueId) -> usize {
+        let Lifted {
+            function, pointers, ..
+        } = self;
+        let mut waiting = vec![id];
+        let mut most = 0;
+        for _ in 0..MAX_WORK_PER_SUM {
+            let Some(id) = waiting.pop() else {
+                break;
+            };
+            most = most.max(match function.value(id) {
+                _ if pointers.contains_key(&id) => 2,
+                Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => 1,
+                Value::Op {
+                    op: 0x01 | 0x16,
+                    args,
+                } => {
+                    waiting.extend(args);
+                    0
+                }
+                _ => 0,
+            });
+        }
+        most
     }
 }
 
@@ -153,7 +211,7 @@ fn loads_before_sets(functions: &[Lifted], steps: &Steps) -> BTreeSet<usize> {
 }
 
 impl Function {
-    fn small(&self, id: ValueId) -> Option<usize> {
+    pub(super) fn small(&self, id: ValueId) -> Option<usize> {
         match self.value(id) {
             Value::Const(word) => number(word),
             _ => None,
@@ -168,53 +226,20 @@ impl Function {
         let effects = &self.blocks.get(*block)?.effects;
         effects.iter().find(|effect| effect.pc == *pc)
     }
-
-    /// The number is less than two to the power of this.
-    fn bits(&self, id: ValueId, depth: usize) -> usize {
-        if depth == MAX_DEPTH {
-            return 256;
-        }
-        let of = |id: ValueId| self.bits(id, depth + 1);
-        match self.value(id) {
-            Value::Const(word) => {
-                let zeros = word.iter().take_while(|&&b| b == 0).count();
-                let first = word.get(zeros).map_or(0, |b| b.leading_zeros() as usize);
-                256 - 8 * zeros - first
-            }
-            // The sizes of calldata and code.
-            Value::Op {
-                op: 0x36 | 0x38, ..
-            } => 64,
-            Value::Op { op, args } => match (op, &args[..]) {
-                (0x01, &[a, b]) => (of(a).max(of(b)) + 1).min(256),
-                (0x02, &[a, b]) => (of(a) + of(b)).min(256),
-                (0x04, &[a, _]) => of(a),
-                (0x10..=0x15, _) => 1,
-                (0x16, &[a, b]) => of(a).min(of(b)),
-                (0x17 | 0x18, &[a, b]) => of(a).max(of(b)),
-                (0x1a, _) => 8,
-                (0x1b, &[by, a]) => self
-                    .small(by)
-                    .map_or(256, |n| (of(a) + n.min(256)).min(256)),
-                (0x1c, &[by, a]) => of(a).saturating_sub(self.small(by).unwrap_or(0)),
-                _ => 256,
-            },
-            _ => match self.origin(id).map(|effect| effect.op) {
-                Some(0x3b | 0x3d | 0x59 | 0x5a) => 64,
-                _ => 256,
-            },
-        }
-    }
 }
 
 struct Checker<'a> {
     functions: &'a [Lifted],
+    /// What each of them tells about numbers.
+    limits: &'a [Limits],
     heap: usize,
     /// Loads that are not trusted any more.
     doubted: BTreeSet<usize>,
     shown: BTreeSet<Claim>,
     /// Whether these are small whatever is trusted.
     counters: BTreeMap<Claim, bool>,
+    /// Whether memory accesses or branches show that these are small.
+    limited: BTreeMap<Claim, bool>,
     work: usize,
 }
 
@@ -222,13 +247,22 @@ impl Checker<'_> {
     fn steps(&mut self) -> Steps {
         let functions = self.functions.iter().enumerate();
         let steps = functions.map(|(n, Lifted { function, .. })| {
-            let blocks = function.blocks.iter().map(|block| {
-                let steps = block.effects.iter().filter_map(|effect| {
-                    if self.is_trusted(n, effect) {
-                        return Some(Step::Loads(effect.pc));
-                    }
-                    self.write(n, effect).map(Step::Writes)
-                });
+            let blocks = function.blocks.iter().enumerate().map(|(at, block)| {
+                let steps = block
+                    .effects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, effect)| {
+                        if self.is_trusted(n, effect) {
+                            return Some(Step::Loads(effect.pc));
+                        }
+                        let place = Place {
+                            block: at,
+                            index,
+                            facts: Facts::All,
+                        };
+                        self.write(n, effect, place).map(Step::Writes)
+                    });
                 steps.collect()
             });
             blocks.collect()
@@ -247,7 +281,7 @@ impl Checker<'_> {
     }
 
     /// Whether this leaves a pointer at `POINTER`, if it writes there.
-    fn write(&mut self, n: usize, effect: &Effect) -> Option<bool> {
+    fn write(&mut self, n: usize, effect: &Effect, place: Place) -> Option<bool> {
         let function = &self.functions[n].function;
         let args = &effect.args;
         let (at, len) = match effect.op {
@@ -264,18 +298,24 @@ impl Checker<'_> {
         }
         if !matches!(function.value(at), Value::Const(_)) {
             // Anything that is no pointer may be the address of this one.
-            return (!self.is_pointer((n, at))).then_some(false);
+            return (!self.is_pointer((n, at, Some(place)))).then_some(false);
         }
         let first = function.small(at).unwrap_or(usize::MAX);
         let end = len.map_or(usize::MAX, |len| first.saturating_add(len));
         if effect.op == 0x52 && first == POINTER {
-            return Some(self.is_pointer((n, args[1])));
+            let facts = Facts::AndLater;
+            return Some(self.is_pointer((n, args[1], Some(Place { facts, ..place }))));
         }
         (first < POINTER + 32 && end > POINTER).then_some(false)
     }
 
     /// Whether this value is in the heap or behind it, if all pointers that were loaded are.
     fn is_pointer(&mut self, claim: Claim) -> bool {
+        // Where nothing tells which operand of a sum is the pointer, take the first one, and then the last one.
+        self.all_follow(claim, false) || self.all_follow(claim, true)
+    }
+
+    fn all_follow(&mut self, claim: Claim, takes_last: bool) -> bool {
         let mut waiting = vec![claim];
         let mut seen = BTreeSet::new();
         while let Some(claim) = waiting.pop() {
@@ -283,7 +323,7 @@ impl Checker<'_> {
                 continue;
             }
             self.work += 1;
-            if self.work > MAX_WORK || !self.follows(claim, &mut waiting) {
+            if self.work > MAX_WORK || !self.follows(claim, takes_last, &mut waiting) {
                 return false;
             }
         }
@@ -292,17 +332,41 @@ impl Checker<'_> {
     }
 
     /// Whether this follows from what is added to `waiting`.
-    fn follows(&mut self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
-        let function = &self.functions[n].function;
+    fn follows(
+        &mut self,
+        (n, id, place): Claim,
+        takes_last: bool,
+        waiting: &mut Vec<Claim>,
+    ) -> bool {
+        let lifted = &self.functions[n];
+        let function = &lifted.function;
         let heap = self.heap;
         let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= heap);
-        let mut is_small =
-            |id: ValueId| function.bits(id, 0) <= MAX_BITS || self.is_small((n, id), 0);
+        let mut is_small = |id: ValueId, place| {
+            self.bits((n, id, place), 0) <= MAX_BITS || self.is_small((n, id, place), 0)
+        };
         match function.value(id) {
             Value::Const(_) if is_free(id) => {}
             Value::Op { op: 0x01, args } => match args[..] {
-                [a, b] | [b, a] if is_free(a) && is_small(b) => {}
-                [a, b] | [b, a] if is_small(b) => waiting.push((n, a)),
+                [a, b] | [b, a] if is_free(a) && is_small(b, place) => {}
+                [a, b] | [b, a] if is_small(b, None) => waiting.push((n, a, place)),
+                // Where a pointer was used, it is a small number, too.
+                [a, b] | [b, a]
+                    if (lifted.may_be_pointer(a), takes_last == (a == args[1]))
+                        > (lifted.may_be_pointer(b), takes_last == (b == args[1]))
+                        && is_small(b, place) =>
+                {
+                    waiting.push((n, a, place));
+                }
+                // Or it was compared with the pointer: `if (new > 2^64 - 1 || new < old) panic()`.
+                [a, b] if self.is_limited((n, id, place)) => {
+                    let mut is_less = |old| self.is_at_most((n, old, place), id);
+                    match (is_less(a), is_less(b)) {
+                        (true, _) => waiting.push((n, a, place)),
+                        (_, true) => waiting.push((n, b, place)),
+                        _ => return false,
+                    }
+                }
                 _ => return false,
             },
             // Rounded down to a multiple of something. The start of the heap is one, too.
@@ -317,16 +381,16 @@ impl Checker<'_> {
                     _ => false,
                 };
                 match args[..] {
-                    [mask, a] | [a, mask] if is_mask(mask) => waiting.push((n, a)),
+                    [mask, a] | [a, mask] if is_mask(mask) => waiting.push((n, a, place)),
                     _ => return false,
                 }
             }
-            Value::Param { .. } => self.push_new((n, id), waiting),
+            Value::Param { .. } => self.push_new((n, id, place), waiting),
             Value::Argument(at) => {
-                self.push_arguments((n, *at), waiting);
+                self.push_arguments((n, *at, place), waiting);
             }
             Value::Returned { block, index } => {
-                self.push_returned((n, *block, *index), waiting);
+                self.push_returned((n, *block, *index, place), waiting);
             }
             Value::Result { .. } => match function.origin(id) {
                 // Nothing sets it, so nothing uses it either.
@@ -339,36 +403,54 @@ impl Checker<'_> {
         true
     }
 
+    /// The end of a block, if the place matters.
+    fn end(&self, n: usize, block: usize, place: Option<Place>) -> Option<Place> {
+        place.map(|place| Place {
+            block,
+            index: self.functions[n].function.blocks[block].effects.len(),
+            facts: place.facts.min(Facts::All),
+        })
+    }
+
     /// All that edges set a parameter to.
-    fn push_new(&self, (n, id): Claim, waiting: &mut Vec<Claim>) {
-        let blocks = &self.functions[n].function.blocks;
-        let edges = blocks.iter().flat_map(|block| block.exit.edges());
-        let new = edges.flat_map(|edge: &Edge| &edge.assign);
-        let new = new.filter(|(param, _)| *param == id);
-        waiting.extend(new.map(|&(_, new)| (n, new)));
+    fn push_new(&self, (n, id, place): Claim, waiting: &mut Vec<Claim>) {
+        for (from, block) in self.functions[n].function.blocks.iter().enumerate() {
+            let new = block.exit.edges().flat_map(|edge| &edge.assign);
+            let new = new.filter(|(param, _)| *param == id);
+            waiting.extend(new.map(|&(_, new)| (n, new, self.end(n, from, place))));
+        }
     }
 
     /// What all callers pass for this argument of function `n`.
-    fn push_arguments(&self, (n, at): (usize, usize), waiting: &mut Vec<Claim>) {
+    fn push_arguments(
+        &self,
+        (n, at, place): (usize, usize, Option<Place>),
+        waiting: &mut Vec<Claim>,
+    ) {
         for (caller, Lifted { function, .. }) in self.functions.iter().enumerate() {
-            for block in &function.blocks {
+            for (from, block) in function.blocks.iter().enumerate() {
                 if let Exit::Call { function, args, .. } = &block.exit
                     && *function == n
                 {
-                    waiting.push((caller, args[at]));
+                    waiting.push((caller, args[at], self.end(caller, from, place)));
                 }
             }
         }
     }
 
     /// What the function that `block` calls can return.
-    fn push_returned(&self, (n, block, index): (usize, usize, usize), waiting: &mut Vec<Claim>) {
+    fn push_returned(
+        &self,
+        (n, block, index, place): (usize, usize, usize, Option<Place>),
+        waiting: &mut Vec<Claim>,
+    ) {
         // The block may be gone. Nothing uses the value then.
         let call = self.functions[n].function.blocks.get(block);
         if let Some(&Exit::Call { function, .. }) = call.map(|block| &block.exit) {
-            for block in &self.functions[function].function.blocks {
+            let blocks = self.functions[function].function.blocks.iter();
+            for (from, block) in blocks.enumerate() {
                 if let Exit::Return(items) = &block.exit {
-                    waiting.push((function, items[index]));
+                    waiting.push((function, items[index], self.end(function, from, place)));
                 }
             }
         }
@@ -376,7 +458,7 @@ impl Checker<'_> {
 
     /// Whether this value has at most `MAX_BITS` bits: a sum of a few counters, maybe times a small constant.
     fn is_small(&mut self, claim: Claim, depth: usize) -> bool {
-        let (n, id) = claim;
+        let (n, id, place) = claim;
         let function = &self.functions[n].function;
         if depth < MAX_COUNTERS
             && let Value::Op { op, args } = function.value(id)
@@ -384,10 +466,11 @@ impl Checker<'_> {
             let small = |id: ValueId| function.small(id).is_some_and(|n| n <= 0xff);
             match (op, &args[..]) {
                 (0x01, &[a, b]) => {
-                    return self.is_small((n, a), depth + 1) && self.is_small((n, b), depth + 1);
+                    return self.is_small((n, a, place), depth + 1)
+                        && self.is_small((n, b, place), depth + 1);
                 }
                 (0x02, &[a, b] | &[b, a]) if small(b) => {
-                    return self.is_small((n, a), depth + 1);
+                    return self.is_small((n, a, place), depth + 1);
                 }
                 _ => {}
             }
@@ -410,30 +493,158 @@ impl Checker<'_> {
 
     /// Whether this value is a small number, or one of `waiting` with a small number added or less than that.
     /// Every step of the call adds at most one, so that they do not make it large.
-    fn counts(&self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
+    fn counts(&mut self, (n, id, place): Claim, waiting: &mut Vec<Claim>) -> bool {
         let function = &self.functions[n].function;
-        let is_step = |id: ValueId| function.bits(id, 0) <= MAX_STEP_BITS;
+        let mut is_step = |id: ValueId| self.bits((n, id, place), 0) <= MAX_STEP_BITS;
         if is_step(id) {
             return true;
         }
         match function.value(id) {
             Value::Op { op, args } => match (op, &args[..]) {
-                (0x01, &[a, b] | &[b, a]) if is_step(b) => waiting.push((n, a)),
+                (0x01, &[a, b] | &[b, a]) if is_step(b) => waiting.push((n, a, place)),
                 (0x16, &[a, b] | &[b, a]) if matches!(function.value(b), Value::Const(_)) => {
-                    waiting.push((n, a));
+                    waiting.push((n, a, place));
                 }
-                (0x04, &[a, _]) | (0x1c, &[_, a]) => waiting.push((n, a)),
+                (0x04, &[a, _]) | (0x1c, &[_, a]) => waiting.push((n, a, place)),
                 _ => return false,
             },
-            Value::Param { .. } => self.push_new((n, id), waiting),
-            Value::Argument(at) => self.push_arguments((n, *at), waiting),
+            Value::Param { .. } => self.push_new((n, id, place), waiting),
+            Value::Argument(at) => self.push_arguments((n, *at, place), waiting),
             Value::Returned { block, index } => {
-                self.push_returned((n, *block, *index), waiting);
+                self.push_returned((n, *block, *index, place), waiting);
             }
             // Nothing sets it, so nothing uses it either.
             Value::Result { .. } => return function.origin(id).is_none(),
             _ => return false,
         }
         true
+    }
+
+    /// The number is less than two to the power of this.
+    fn bits(&mut self, claim: Claim, depth: usize) -> usize {
+        if depth == MAX_DEPTH {
+            return 256;
+        }
+        let (n, id, place) = claim;
+        let function = &self.functions[n].function;
+        let mut of = |id: ValueId| self.bits((n, id, place), depth + 1);
+        let bits = match function.value(id) {
+            Value::Const(word) => {
+                let zeros = word.iter().take_while(|&&b| b == 0).count();
+                let first = word.get(zeros).map_or(0, |b| b.leading_zeros() as usize);
+                256 - 8 * zeros - first
+            }
+            // The sizes of calldata and code.
+            Value::Op {
+                op: 0x36 | 0x38, ..
+            } => 64,
+            Value::Op { op, args } => match (op, &args[..]) {
+                (0x01, &[a, b]) => (of(a).max(of(b)) + 1).min(256),
+                (0x02, &[a, b]) => (of(a) + of(b)).min(256),
+                (0x04, &[a, by]) => {
+                    let by = function.small(by).and_then(usize::checked_ilog2);
+                    of(a).saturating_sub(by.unwrap_or(0) as usize)
+                }
+                (0x10..=0x15, _) => 1,
+                (0x16, &[a, b]) => of(a).min(of(b)),
+                (0x17 | 0x18, &[a, b]) => of(a).max(of(b)),
+                (0x1a, _) => 8,
+                (0x1b, &[by, a]) => function
+                    .small(by)
+                    .map_or(256, |n| (of(a) + n.min(256)).min(256)),
+                (0x1c, &[by, a]) => of(a).saturating_sub(function.small(by).unwrap_or(0)),
+                _ => 256,
+            },
+            _ => match function.origin(id).map(|effect| effect.op) {
+                Some(0x3b | 0x3d | 0x59 | 0x5a) => 64,
+                _ => 256,
+            },
+        };
+        let limited = match place.map(|place| place.facts) {
+            Some(Facts::Accesses) => ACCESS_BITS,
+            _ => LIMITED_BITS,
+        };
+        if bits > limited && self.is_limited(claim) {
+            return limited;
+        }
+        bits
+    }
+
+    /// Whether memory accesses or branches show that this has at most `LIMITED_BITS` bits, or `ACCESS_BITS` if only
+    /// accesses count.
+    fn is_limited(&mut self, claim: Claim) -> bool {
+        let (n, id, Some(place)) = claim else {
+            return false;
+        };
+        let limits = &self.limits[n];
+        let accesses = limits.accesses(id);
+        let compared = match place.facts {
+            Facts::Accesses => &[],
+            _ => limits.at_most(id),
+        };
+        if accesses.is_none() && compared.is_empty() {
+            return false;
+        }
+        if let Some(&known) = self.limited.get(&claim) {
+            return known;
+        }
+        let mut shown = Shown {
+            effects: accesses.cloned().unwrap_or_default(),
+            edges: BTreeSet::new(),
+        };
+        for known in compared {
+            if !shown.edges.contains(&known.edge) && self.is_small_on(n, id, known) {
+                shown.edges.insert(known.edge);
+            }
+        }
+        let holds = self.holds((n, id, place), &shown);
+        self.limited.insert(claim, holds);
+        holds
+    }
+
+    /// Whether what an edge tells means that `id` is small there. This must not depend on what is being shown, so
+    /// only memory accesses count.
+    fn is_small_on(&mut self, n: usize, id: ValueId, known: &AtMost) -> bool {
+        let start = Place {
+            block: 0,
+            index: 0,
+            facts: Facts::Accesses,
+        };
+        let place = self.end(n, known.edge.0, Some(start));
+        if let Some(other) = known.other {
+            let other = (n, other, place);
+            if self.bits(other, 0) > LIMITED_BITS && !self.is_small(other, 0) {
+                return false;
+            }
+        }
+        if self.limits[n].is_same(id, known.whole) {
+            return true;
+        }
+        // No operand is larger than the sum if that has less than 256 bits. There are at most 2^6 of them.
+        let mut own = 0;
+        for part in self.functions[n].function.addends(known.whole) {
+            if self.limits[n].is_same(id, part) {
+                own += 1;
+            } else if self.bits((n, part, place), 0) > MAX_BITS {
+                return false;
+            }
+        }
+        own == 1 && self.bits((n, id, place), 0) < 256
+    }
+
+    /// Whether this is at most `other`, which is computed from it, at the same place.
+    fn is_at_most(&mut self, (n, id, place): Claim, other: ValueId) -> bool {
+        let known = self.limits[n].at_most(id).iter();
+        let edges = known.filter(|known| known.whole == id && known.other == Some(other));
+        let shown = Shown {
+            effects: BTreeSet::new(),
+            edges: edges.map(|known| known.edge).collect(),
+        };
+        place.is_some_and(|place| !shown.edges.is_empty() && self.holds((n, other, place), &shown))
+    }
+
+    fn holds(&mut self, (n, id, place): (usize, ValueId, Place), shown: &Shown) -> bool {
+        let function = &self.functions[n].function;
+        self.limits[n].holds(function, id, place, shown, &mut self.work)
     }
 }
