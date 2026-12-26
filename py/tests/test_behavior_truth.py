@@ -392,6 +392,7 @@ class Node:
 
 @pytest.mark.parametrize("split", ["dev", "holdout"])
 def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
+    monkeypatch.setattr(behavior_truth, "_BYZANTIUM", 0)  # this node runs any code in block 5
     db = tmp_path / "active.db"
     catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)], split=split)
     selectors = [SEL, OTHER, "0x00000001", "0x00000002", "0x00000003", "0x00000009"]
@@ -518,6 +519,28 @@ def test_only_the_function_under_test_comes_from_the_skeleton():
         behavior_truth._ORIGINAL: {"code": "0x01"},
     }
     assert place(b"\x01", A) == {A: {"code": "0x01"}}
+
+
+@pytest.mark.parametrize(("block", "runs"), [(4_370_000, False), (4_370_001, True)])
+def test_a_skeleton_is_not_judged_where_the_code_in_front_of_it_cannot_run(block, runs):
+    """`RETURNDATACOPY` is not there before Byzantium, so every skeleton would look wrong."""
+    asked = []
+
+    class Chain:
+        def call_batch(self, requests):
+            asked.append(len(requests))
+            return [result(ONE, calls=[{"type": "CALL"}]) for _ in requests]
+
+    call = Execution(block, A, EOA, 0, bytes.fromhex(SEL[2:]))
+    skeleton = Skeleton(b"\x02", SEL, SEL, b"\x01")
+    single = behavior_truth.replay(Chain(), call, b"\x01", skeleton)
+    together = behavior_truth._run_together(Chain(), [call], [b"\x01", skeleton])
+    assert (bool(single), bool(together)) == (runs, runs)
+    assert asked == [2, 2] * runs
+    if not runs:
+        assert single.reason == together.reason == "before Byzantium"
+    # The original code alone needs nothing in front of it.
+    assert behavior_truth._run_together(Chain(), [call], [b"\x01"])
 
 
 def test_a_missing_catalog_is_an_error(tmp_path):

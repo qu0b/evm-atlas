@@ -21,6 +21,9 @@
 - A wrong turn: in between, a function that had been seen writing was `unseen`. I took it for a loss caused by the new
   search. It writes if `block.number % 88 < 40`, and each run takes a recent block. Repeat a run with `--block` before
   comparing two versions of the score.
+- Another wrong turn, of the score: on real calls, 7 bodies were `wrong`, all of them in one block before Byzantium. Even
+  `return slot_1;` failed there. The code that puts the skeleton in place uses `RETURNDATACOPY`, which old blocks do not
+  have. Such calls are refused with a reason now. If a trivial body is wrong, suspect the harness first.
 - Trap: a control that emits skeletons without names shows no writing body at all, because functions without a known
   signature declare no parameters. It agreed everywhere and showed nothing.
 - Evidence: `py/evm_atlas/behavior_truth.py`, `py/evm_atlas/steering.py`, and their tests

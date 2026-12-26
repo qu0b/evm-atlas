@@ -97,6 +97,8 @@ _VERIFIED = (
     f"{VIA_IR_SQL} FROM verified_ground_truth gt JOIN addresses a USING (codehash) "
     "GROUP BY gt.codehash"
 )
+# The code in front of a skeleton needs `RETURNDATACOPY` and `REVERT`.
+_BYZANTIUM = 4_370_000
 _TRACER = {
     "tracer": "muxTracer",
     "tracerConfig": {
@@ -305,10 +307,17 @@ def refusal_of(error: RpcError) -> Refusal:
     return Refusal("no error code" if error.code is None else f"error {error.code}")
 
 
+def _too_old(block: int, codes: Sequence[Code]) -> bool:
+    """Whether a skeleton would fail on the state in front of this block, whatever is in it."""
+    return block - 1 < _BYZANTIUM and any(isinstance(code, Skeleton) for code in codes)
+
+
 def replay(
     rpc: ArchiveRpcClient, call: Execution, code: Code, other: Code
 ) -> list[Outcome] | Refusal:
     """Run a call with both codes."""
+    if _too_old(call.block, (code, other)):
+        return Refusal("before Byzantium")
     requests = [_request(call, code), _request(call, other)]
     try:
         traces = with_rate_limit_backoff(partial(rpc.call_batch, requests))
@@ -325,6 +334,8 @@ def _trace_together(
 ) -> list[Any] | Refusal:
     """Trace calls that differ only in value and data one after the other, with each of the codes."""
     first = calls[0]
+    if _too_old(first.block, codes):
+        return Refusal("before Byzantium")
     start = "0x" + driver(first.account, [(call.value, call.data) for call in calls]).hex()
     requests = []
     for code in codes:

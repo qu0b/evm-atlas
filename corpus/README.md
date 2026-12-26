@@ -168,7 +168,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     the node could not run the calls.
   - `calls` counts the `replayed` calls, and the `refused` ones by error code. Read it before any verdict: with
     too many calls at once a node refuses some, and a score of the rest looks as good as a full one. A
-    function can be `same` although some of its calls were refused.
+    function can be `same` although some of its calls were refused. Calls `before Byzantium` are not run, because
+    the code that puts the skeleton in place needs `RETURNDATACOPY`.
   - `empty`: the function was called, and the skeleton has no body for it.
   - `precision` is `same` over `same` and `wrong`. **It has to be 1.0**, because an empty body is the honest
     answer if the code was not understood. `coverage` is `same` over all functions that were called.
