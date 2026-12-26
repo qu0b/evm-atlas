@@ -19,15 +19,18 @@ use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
-/// Standard JSON settings a bundle may set.
+/// Standard JSON settings a bundle may set: all that decide about the code, up to 0.5.
 const ALLOWED_SETTINGS: &[&str] = &[
     "bytecodeMetadata",
     "debug",
+    "disableStaticExceptions",
     "enable_decimals",
     "evmVersion",
     "experimentalCodegen",
+    "optLevel",
     "optimize",
     "search_paths",
+    "venom",
     "venomExperimental",
 ];
 
@@ -66,6 +69,12 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
         bail!("compiler_settings key {key:?} is not supported (allowed: {ALLOWED_SETTINGS:?})");
     }
     Ok(settings)
+}
+
+/// Whether a version is older than 0.`minor`.
+fn is_before(version: &str, minor: u32) -> bool {
+    let mut parts = release(version).split('.').map(str::parse::<u32>);
+    matches!((parts.next(), parts.next()), (Some(Ok(0)), Some(Ok(m))) if m < minor)
 }
 
 /// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
@@ -121,11 +130,15 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let mut left = MAX_JSON_VALUES;
     // Before 0.4 there are no modules: another file can only be an interface, and listing it as a
     // source would compile it as a contract.
-    let mut version = release(&submission.compiler_version).split('.');
-    let has_modules = !matches!(
-        (version.next(), version.next()),
-        (Some("0"), Some("1" | "2" | "3"))
-    );
+    let has_modules = !is_before(&submission.compiler_version, 4);
+    // Where the size of the immutables is. Older versions have no `layout` here. Since 0.5 the IR
+    // comes from the old code generator, also if the new one makes the code, and the old one refuses
+    // types without a bound.
+    let immutables = if is_before(&submission.compiler_version, 5) {
+        "ir"
+    } else {
+        "layout"
+    };
     for (file, content) in &submission.sources {
         validate_source_path(file)?;
         if has_modules || file == target {
@@ -142,7 +155,7 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let mut settings = vyper_settings(submission)?;
     settings.insert(
         "outputSelection".into(),
-        json!({ target: ["evm.deployedBytecode.object", "ir"] }),
+        json!({ target: ["evm.deployedBytecode.object", immutables] }),
     );
     let mut input = json!({
         "language": "Vyper",
@@ -263,6 +276,31 @@ struct Artifact {
     evm: Value,
     #[serde(default)]
     ir: IrNode<true>,
+    #[serde(default)]
+    layout: Layout,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct Layout {
+    #[serde(default)]
+    code_layout: Option<CodeLayout>,
+}
+
+/// Where the immutables are in their section. Those of a module are below its name.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum CodeLayout {
+    Immutable { offset: u64, length: u64 },
+    Module(BTreeMap<String, CodeLayout>),
+}
+
+impl CodeLayout {
+    fn end(&self) -> u64 {
+        match self {
+            Self::Immutable { offset, length } => offset.saturating_add(*length),
+            Self::Module(members) => members.values().map(Self::end).max().unwrap_or(0),
+        }
+    }
 }
 
 /// The parts of Vyper's IR that tell the size of the section of immutables: the last operand of
@@ -380,7 +418,8 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
     }
 
     // Without the size, the target is longer than the result, which is no match.
-    let immutables_len = artifact.ir.immutables_len.unwrap_or(0);
+    let by_layout = artifact.layout.code_layout.as_ref().map(CodeLayout::end);
+    let immutables_len = by_layout.or(artifact.ir.immutables_len).unwrap_or(0);
     if immutables_len > MAX_IMMUTABLES_LEN {
         bail!("vyper reports {immutables_len} bytes of immutables");
     }
