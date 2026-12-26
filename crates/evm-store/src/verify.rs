@@ -440,22 +440,14 @@ fn executable_slice(bytecode: &[u8]) -> &[u8] {
     }
 }
 
+/// Precision, recall, and F1. The last one is not computed from the other two: their rounding errors
+/// would put it below a limit that it reaches exactly.
 fn prf(tp: usize, pred: usize, gt: usize) -> (f64, f64, f64) {
-    if pred == 0 && gt == 0 {
+    if pred + gt == 0 {
         return (1.0, 1.0, 1.0);
     }
-    let p = if pred == 0 {
-        0.0
-    } else {
-        tp as f64 / pred as f64
-    };
-    let r = if gt == 0 { 0.0 } else { tp as f64 / gt as f64 };
-    let f1 = if p + r == 0.0 {
-        0.0
-    } else {
-        (2.0 * p * r) / (p + r)
-    };
-    (p, r, f1)
+    let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
+    (share(tp, pred), share(tp, gt), share(2 * tp, pred + gt))
 }
 
 /// Mask the bytes the compiler itself left open. Unlike [`validate_immutable_ranges`] there is no
@@ -993,6 +985,137 @@ mod tests {
             200,
         );
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn ranges_of_a_submitter_are_limited() {
+        let check = |ranges: &[(usize, usize)], exec_len| {
+            let ranges = ranges.iter().map(|&(offset, len)| ImmutableRange {
+                offset,
+                len,
+                label: None,
+            });
+            validate_immutable_ranges(&Vec::from_iter(ranges), exec_len)
+                .map(|mask| mask.iter().filter(|&&masked| masked).count())
+                .map_err(|err| err.to_string())
+        };
+        for (ranges, exec_len, masked) in [
+            (&[][..], 0, 0),
+            // One word, up to the last byte, and a quarter of the code.
+            (&[(96, 32)], 128, 32),
+            (&[(0, 32), (32, 32)], 256, 64),
+            // The address in a minimal proxy is more than a quarter.
+            (&[(10, 20)], 45, 20),
+            (&[(0, 9)], 10, 9),
+        ] {
+            assert_eq!(check(ranges, exec_len), Ok(masked), "{ranges:?}");
+        }
+        for (ranges, exec_len, reason) in [
+            (&[(0, 1)][..], 0, "empty"),
+            (&[(0, 0)], 128, "invalid length 0"),
+            (&[(0, 33)], 1024, "invalid length 33"),
+            (&[(97, 32)], 128, "exceeds executable"),
+            (&[(usize::MAX, 1)], 128, "overflow"),
+            (&[(0, 32), (31, 1)], 256, "overlapping"),
+            (&[(0, 32), (32, 1)], 128, "maximum allowed (32)"),
+            (&[(10, 21)], 45, "maximum allowed (20)"),
+            (&[(0, 10)], 10, "maximum allowed (9)"),
+        ] {
+            let err = check(ranges, exec_len).unwrap_err();
+            assert!(err.contains(reason), "{ranges:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_submission_needs_a_known_version_and_a_submitter() {
+        let target = [0x60, 0x01, 0x00];
+        let check = |version: u32, submitter: &str| {
+            let bundle = serde_json::from_value(serde_json::json!({
+                "schema_version": version, "codehash": keccak256_hex(&target), "license": "MIT",
+                "submitter": submitter, "language": "solidity", "compiler": "solc",
+                "compiler_version": "0.8.28", "compiled_runtime_hex": hex::encode(target),
+            }));
+            verify_submission_bundle(&bundle.unwrap(), &target)
+                .map(|report| report.tier)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(check(1, "alice"), Ok(Some(VerificationTier::BytecodeExact)));
+        for version in [0, 2] {
+            let err = check(version, "alice").unwrap_err();
+            assert!(err.contains("schema_version"), "{err}");
+        }
+        for submitter in ["", " "] {
+            let err = check(1, submitter).unwrap_err();
+            assert!(err.contains("submitter must not be empty"), "{err}");
+        }
+    }
+
+    /// A contract with functions `selectors`, and a constant that the source fixes.
+    fn functions(selectors: std::ops::Range<u8>, value: u8) -> Vec<u8> {
+        let mut code = hex::decode("5f3560e01c").unwrap();
+        let body = code.len() + 10 * selectors.len() + 1;
+        for selector in selectors {
+            code.extend([0x80, 0x63, 0xaa, 0xbb, 0xcc, selector, 0x14, 0x60]);
+            code.extend([body as u8, 0x57]);
+        }
+        code.extend([0x00, 0x5b, 0x60, value, 0x00]);
+        code
+    }
+
+    #[test]
+    fn a_candidate_needs_an_f1_of_exactly_four_fifths() {
+        // As many common functions as possible without exceeding it, which reaches it or does not.
+        for (pred, gt) in (1..=100).flat_map(|pred| (1..=100).map(move |gt| (pred, gt))) {
+            let tp = 2 * (pred + gt) / 5;
+            let f1 = prf(tp, pred, gt).2;
+            assert_eq!(
+                f1 >= 0.80,
+                2 * (pred + gt) % 5 == 0,
+                "{tp} {pred} {gt}: {f1}"
+            );
+        }
+        assert_eq!(prf(3, 4, 6), (0.75, 0.5, 0.6));
+        assert_eq!(prf(0, 0, 5), (0.0, 0.0, 0.0));
+        assert_eq!(prf(0, 0, 0), (1.0, 1.0, 1.0));
+
+        let compare = |compiled, target| {
+            verify_compiled_bytecode(&functions(target, 1), &functions(compiled, 2), &[])
+        };
+        // 6 common functions of 7 and 8, then 5 of 7 and 8.
+        let report = compare(1..8, 2..10);
+        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+        assert_eq!(report.selector_precision, 6.0 / 7.0);
+        assert_eq!(report.selector_recall, 6.0 / 8.0);
+        let report = compare(0..7, 2..10);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        assert!(report.reason.contains("insufficient"), "{}", report.reason);
+        // Functions on one side alone.
+        for report in [compare(0..0, 1..2), compare(1..2, 0..0)] {
+            assert!(!report.accepted);
+            assert!(report.reason.contains("insufficient"), "{}", report.reason);
+        }
+    }
+
+    #[test]
+    fn a_report_counts_the_bytes_that_were_not_compared() {
+        let word = |value: u8| [&[0x7f][..], &[value; 32], &[0x00; 95]].concat();
+        let range = ImmutableRange {
+            offset: 1,
+            len: 32,
+            label: None,
+        };
+        let report = verify_compiled_bytecode(&word(1), &word(2), &[range]);
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+        assert_eq!(report.masked_bytes, 32);
+        assert!(
+            report.reason.contains(", 32 masked immutable bytes (T1)"),
+            "{}",
+            report.reason
+        );
+        // Without code there is nothing to match, on either side.
+        for (target, compiled) in [(&[][..], &[][..]), (&[0x00], &[]), (&[], &[0x00])] {
+            assert_eq!(verify_compiled_bytecode(target, compiled, &[]).tier, None);
+        }
     }
 
     #[test]

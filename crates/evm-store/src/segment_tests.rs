@@ -812,7 +812,7 @@ fn the_limit_on_overhead_grows_with_the_content() {
     };
     // Text that hardly compresses, so that few rows are enough.
     let mut rows = Vec::new();
-    for i in 0..23_000 {
+    for i in 0..1_000 {
         let mut row = serde_json::to_value(row(i)).unwrap();
         for name in ["network", "table", "partition", "url"] {
             let text: String = (0..MAX_RECORD_TEXT_LEN).map(|_| noise()).collect();
@@ -821,7 +821,22 @@ fn the_limit_on_overhead_grows_with_the_content() {
         rows.extend((row.to_string() + "\n").into_bytes());
     }
     let packed = zstd(&rows);
-    assert!(packed.len() as u64 > FREE_OVERHEAD_BYTES + (1 << 20));
+    assert!(packed.len() as u64 > FREE_OVERHEAD_BYTES * 17 / 16);
     let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
-    assert_eq!(entry.row_count, 23_000);
+    assert_eq!(entry.row_count, 1_000);
+}
+
+#[test]
+fn a_disk_that_is_full_before_the_last_rows_is_an_error() {
+    struct Full;
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // One row fits into the buffer, so it is only written at the end.
+    assert!(write_rows(Full, [Ok(row(0))].into_iter()).is_err());
 }

@@ -1215,7 +1215,98 @@ mod tests {
         assert!(rendered.contains("75.00% (3/4)"));
         assert!(rendered.contains("80.00% (4/5)"));
         assert!(rendered.contains("alice"));
+        assert!(rendered.contains("duplicate=1 sourcify_superseded=1 unindexed=1"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rows_of_other_chains_are_listed_but_do_not_count() {
+        let root = temp_dir("chains");
+        let mut inputs = Vec::new();
+        for (name, more) in [
+            (
+                "indexed",
+                r#""bytecode_ref":{"kind":"rpc"},"block_number":7"#,
+            ),
+            ("sourcify", r#""match_type":"match""#),
+        ] {
+            let (address, codehash) = ("11".repeat(20), "22".repeat(32));
+            let row = format!(
+                r#"{{"chain_id":10,"address":"0x{address}","codehash":"0x{codehash}",{more}}}"#
+            );
+            inputs.push([root.join(format!("{name}.ndjson"))]);
+            fs::write(&inputs.last().unwrap()[0], row).unwrap();
+        }
+        let roll_up = |chain| rollup_segments(&inputs[0], &inputs[1], &[], chain).unwrap();
+        let (report, manifest) = roll_up(1);
+        assert_eq!(report, Rollup::<Address>::new().finish(1));
+        assert_eq!(manifest.segments.len(), 2);
+        assert!(manifest.segments.iter().all(|s| s.row_count == 1));
+        assert_eq!(roll_up(10).0.totals.covered_addresses, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_contract_is_credited_to_the_first_submission_of_its_best_tier() {
+        use VerificationTier::{BytecodeExact, BytecodeExecMatch, CandidateCompiled};
+        let mut rollup = Rollup::<u8>::new();
+        // Two addresses have the last contract.
+        for (address, code) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 5)] {
+            let id = rollup.see_codehash([code; 32]);
+            rollup.see_address(address, Evidence::Indexed, None, id, "rpc");
+        }
+        for (code, tier, name) in [
+            (1, CandidateCompiled, "zoe"),
+            (1, BytecodeExact, "bob"),
+            (1, BytecodeExact, "eve"),
+            (1, BytecodeExecMatch, "eve"),
+            (2, BytecodeExecMatch, "bob"),
+            (3, BytecodeExact, "zoe"),
+            (4, BytecodeExact, "alice"),
+            (5, CandidateCompiled, "carl"),
+        ] {
+            let model = Some(format!("model of {name}"));
+            rollup.see_submission([code; 32], tier, Some(name.into()), model);
+        }
+        let report = rollup.finish(1);
+        // Most contracts first, then most addresses, then by name.
+        let expected = [
+            ("bob", 2, 2),
+            ("carl", 1, 2),
+            ("alice", 1, 1),
+            ("zoe", 1, 1),
+        ];
+        let credited = |entries: &[AttributionEntry], prefix: &str| {
+            let expected = expected.map(|(name, unique_codehashes, addresses)| AttributionEntry {
+                name: format!("{prefix}{name}"),
+                unique_codehashes,
+                addresses,
+            });
+            assert_eq!(entries, expected);
+        };
+        credited(&report.contributors, "");
+        credited(&report.models, "model of ");
+        assert_eq!(report.dedup_stats.duplicate_submissions_skipped, 2);
+    }
+
+    #[test]
+    fn the_summary_leaves_out_what_is_empty() {
+        let shown = render_progress_summary(&Rollup::<Address>::new().finish(1));
+        for heading in ["sources", "contributors", "Models", "Deduplication"] {
+            assert!(!shown.contains(heading), "{shown}");
+        }
+        assert!(!shown.contains('#'), "{shown}");
+    }
+
+    #[test]
+    fn stored_code_without_an_address_counts_as_a_contract() {
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        let code = [0x60, 0x01, 0x00];
+        store
+            .upsert_bytecode(&code, None, None, "rpc", None)
+            .unwrap();
+        let totals = store.progress_report().unwrap().totals;
+        assert_eq!((totals.unique_codehashes, totals.total_addresses), (1, 0));
     }
 
     #[test]
