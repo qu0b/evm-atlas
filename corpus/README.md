@@ -106,7 +106,9 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   in the data, and must be 0.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
-  that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
+  that merely contain a `DELEGATECALL` or a proxy's creation code are not. Some proxies only serve their
+  owner, so the addresses in the code and in the storage that it reads call too. If another contract decides
+  who may call, the proxy is missed and lowers `precision`: look at each one on dev. `targets` counts the
   proxies whose current implementation can be found from the analysis: embedded in the code, in a
   slot to probe, or behind a beacon in such a slot.
 - `compile-rate` also scores what the compiled skeletons declare, because a skeleton without a single
@@ -222,6 +224,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
     If the original code accepts the ether although the ABI does not say `payable`, as functions of
     libraries do, the calls are repeated without it: no declaration can match that.
+  - On a catalog from `sample-created` nothing is verified, so the calls are made from the types that the
+    skeleton declares. A wrong type makes unusual calls, but both codes have to do the same with them.
   - Calls that only return zeros are repeated with something in the empty slots that the original code read,
     the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
     `stored` in `failures` lists the slots that differ from the chain.
@@ -281,7 +285,12 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     stranger, by each address that the code or its storage names, in transactions that those started, and
     with the empty slots filled.
   - A contract without an ABI has all its functions called, up to `--contracts` of them, spread over compilers.
-    Nobody knows which functions those have, so `recall` says nothing there.
+  - `overlooked` functions are in no ABI and not reported, but the code has the selector as a constant and knows
+    it. They lower `recall`. For a contract without an ABI this is the only sign that a function is missing. Only
+    a stranger calls them, so one that needs the owner's address to be told apart is not noticed, and neither is a
+    selector in a table, as Vyper has them. `constants_not_judged` counts contracts that the node did not try.
+  - What a call does after it passes its selector on does not count, as that can depend on the implementation of
+    a proxy. A selector that only the storage knows, as in a diamond, is not overlooked.
   - Vyper chooses a list by the remainder of the selector. With more than 22 lists, a false function can seem
     to exist.
 - `source-eval` looks for the events and errors that an ABI does not list in the contract's sources, which it
@@ -366,6 +375,17 @@ did. It needs `debug_traceBlockByNumber` and no other source. The hash of its op
 each code to one split, so the splits are equally distributed and new draws never overlap. Run
 `trace-flow --db "$ACTIVE"` and `trace-calls --db "$ACTIVE"` after each draw: they trace the same blocks
 again for `flow-eval` and `call-eval`. `behavior-eval` traces them itself.
+
+```bash
+uv run evm-atlas-py sample-created --split dev --db "$CREATED_DEV" --exclude-db "$DEV" "$HOLDOUT"
+uv run evm-atlas-py sample-created --split holdout --db "$CREATED_HOLDOUT" --exclude-db "$DEV" "$HOLDOUT"
+```
+
+`sample-created` takes the code that random blocks created, verified or not, and needs `trace_block`. Most
+creations are clones, so 1,500 blocks give 90 to 160 new contracts for a split. Clones with other data behind
+their code, such as the arguments of a minimal proxy, count as one. As these have no ABI, score them with
+`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`; the others find nothing to compare with. Do not mix them into a
+catalog from `sample-catalog`: `behavior-eval` would leave them out there.
 
 Each run of `sample-catalog` takes candidates from the whole export in random order until each stratum's
 quota is full. That takes about 45 seconds and 3 GB of memory. `--ranges N` reads only N random 1M-row
@@ -487,8 +507,9 @@ sampled contract on any of:
 2. opcode skeleton (opcodes without PUSH immediates or the metadata trailer);
 3. contract name plus ABI, which catches the same source rebuilt with other compiler settings.
 
-The third test needs an ABI, so `sample-active` applies only the first two.
+The third test needs an ABI, so `sample-active` and `sample-created` apply only the first two.
 
 Known limits: the population of `sample-catalog` is Sourcify-verified contracts, and that of
-`sample-active` is code in use, neither of which is all deployments; a fork that
+`sample-active` is code in use, neither of which is all deployments. `sample-created` covers those, but the
+contracts of one block often belong together, so its numbers vary more than their count suggests; a fork that
 renames the contract and changes its opcodes is not recognized as a clone.
