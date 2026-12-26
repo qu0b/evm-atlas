@@ -15,3 +15,8 @@ not only the data.
 
 Count first how often it matters. The verified dev contracts have 30 mappings in their layouts whose first key is a `string` or `bytes`, and
 none was missed, so this is about being general, not about a score.
+
+Correction of the same day: the order alone is not enough. A list library writes `account, prefix, previous entry` and
+hashes them with a literal length, and the first entry follows the sentinel 1. That looked like a mapping at slot 1 in one
+verified dev contract. solc computes the length of a real key with its slot, so a literal length rules it out. I had written
+that no score of the full sets moved, but only the rounded precision stayed the same. Compare the counts.
