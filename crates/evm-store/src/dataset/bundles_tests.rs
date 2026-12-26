@@ -1,7 +1,7 @@
 use super::*;
 use crate::dataset::{PromoteOptions, PromotionSummary, promote_staging_saving_every};
 use crate::segment::{Row, collect_segment_files, read_segment};
-use crate::verify::keccak256_hex;
+use crate::verify::{keccak256_hex, verify_submission_with_compiler};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -189,6 +189,7 @@ fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path
         files,
         store: None,
         compilers,
+        verify: verify_submission_with_compiler,
         submissions_dir: segments,
         save_interval: Duration::ZERO,
         state: Mutex::new(State::new(Promoted {
@@ -302,4 +303,67 @@ fn a_target_without_a_readable_analysis_is_promoted() {
         "{:?}",
         summary.rejected_details
     );
+}
+
+/// The submitter decides which code is analyzed, so one bundle must not stop the others.
+#[test]
+fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
+    fn verify(
+        bundle: &SubmissionBundle,
+        target: &[u8],
+        compilers: &Compilers,
+    ) -> Result<VerificationReport> {
+        match bundle.submitter.as_str() {
+            "1-text" => panic!("index out of bounds"),
+            "3-format" => panic!("no block at {}{}", target.len(), "é".repeat(1 << 20)),
+            "4-other" => std::panic::panic_any(7u8),
+            _ => verify_submission_with_compiler(bundle, target, compilers),
+        }
+    }
+    let targets: Vec<Vec<u8>> = (0..6).map(dispatcher).collect();
+    let setup = Setup::new("panic", &targets);
+    let names = [
+        "0-good", "1-text", "2-good", "3-format", "4-other", "5-good",
+    ];
+    for (name, target) in names.iter().zip(&targets) {
+        setup.stage(name, target, target, json!({}));
+    }
+    let files = names.map(|name| setup.bundle(name));
+    let compilers = Compilers {
+        solc: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")),
+        vyper: None,
+    };
+    for (jobs, save_interval) in [(1, Duration::MAX), (1, Duration::ZERO), (6, Duration::MAX)] {
+        let out = format!("{jobs}-{}", save_interval.is_zero());
+        let submissions = setup.segments(&out).join("submissions");
+        let sourcify = setup.segments(&out).join("sourcify");
+        for dir in [&submissions, &sourcify] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let outcome = BundleQueue {
+            files: &files,
+            store: Some(AtlasStore::open(&setup.root.join("atlas.db")).unwrap()),
+            compilers: &compilers,
+            verify,
+            sourcify_dir: &sourcify,
+            submissions_dir: &submissions,
+            chain_id: 1,
+            save_interval,
+        }
+        .run(NonZeroUsize::new(jobs).unwrap())
+        .unwrap();
+        let reasons: Vec<&str> = outcome.rejected.iter().map(|r| r.reason.as_str()).collect();
+        assert_eq!(reasons.len(), 3, "{out}: {reasons:?}");
+        assert_eq!(reasons[0], "bug in the verifier: index out of bounds");
+        assert!(reasons[1].starts_with("bug in the verifier: no block at 19é"));
+        assert!(reasons[1].len() < 10_000, "{}", reasons[1].len());
+        assert_eq!(reasons[2], "bug in the verifier: panic without a message");
+        assert_eq!(outcome.accepted, 3, "{out}");
+        let saved: Vec<String> = setup.records(&out).into_iter().map(|r| r.2).collect();
+        assert_eq!(
+            BTreeSet::from_iter(saved),
+            BTreeSet::from(["0-good", "2-good", "5-good"].map(String::from)),
+            "{out}"
+        );
+    }
 }

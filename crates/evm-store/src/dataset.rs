@@ -13,7 +13,7 @@ use crate::segment::{
     NO_ADDRESS, Row, TempFile, collect_segment_files, collect_staged_files, is_segment_name,
     parent_dir, promote_segment, read_segment, write_segment,
 };
-use crate::verify::{Compilers, VerificationTier, shorten};
+use crate::verify::{Compilers, VerificationTier, shorten, verify_submission_with_compiler};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use bundles::{BundleQueue, Promoted};
@@ -323,6 +323,7 @@ fn promote_staging_saving_every(
         files: &bundle_files,
         store,
         compilers: &opts.compilers,
+        verify: verify_submission_with_compiler,
         sourcify_dir: &sourcify_dest,
         submissions_dir: &submissions_dest,
         chain_id: opts.chain_id,
