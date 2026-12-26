@@ -609,7 +609,9 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     symlink("../outside.ndjson", staged.join("alice/file.ndjson")).unwrap();
     symlink("/dev/zero", staged.join("zero.ndjson")).unwrap();
     symlink("nowhere", staged.join("dangling")).unwrap();
-    let _socket = UnixListener::bind(staged.join("socket.ndjson")).unwrap();
+    // The system limits the path of a new socket to about 100 bytes, but not that of a renamed one.
+    let _socket = UnixListener::bind(root.join("s")).unwrap();
+    fs::rename(root.join("s"), staged.join("socket.ndjson")).unwrap();
 
     let files = collect_staged_files(&staged, is_segment_name).unwrap();
     let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(&staged, f).is_ok());
