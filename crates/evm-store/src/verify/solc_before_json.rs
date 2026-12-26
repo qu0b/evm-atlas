@@ -5,7 +5,9 @@
 //! rules of the solc runner apply to it.
 
 use super::SubmissionBundle;
-use super::compiler::{CompiledRuntime, Limits, release, run_compiler, validate_source_path};
+use super::compiler::{
+    CompiledRuntime, Limits, release, run_and_read, run_compiler, validate_source_path,
+};
 use super::solc::{read_solc_output, solc_settings};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -56,7 +58,13 @@ fn options(submission: &SubmissionBundle) -> Result<Vec<String>> {
         let Some(optimizer) = optimizer else {
             bail!("compiler_settings key {key:?} is not supported for solc before 0.4.11");
         };
-        if optimizer.get("enabled").is_some_and(|on| on == true) {
+        let enabled = match optimizer.get("enabled") {
+            None | Some(Value::Null) => false,
+            Some(enabled) => enabled
+                .as_bool()
+                .context("optimizer enabled is neither true nor false")?,
+        };
+        if enabled {
             options.push("--optimize".into());
             if let Some(runs) = optimizer.get("runs") {
                 let runs = runs.as_u64().context("optimizer runs is not a number")?;
@@ -149,8 +157,13 @@ pub(super) fn compile(
     validate_source_path(file)?;
     let options = options(submission)?;
     let input = content.clone().into_bytes();
-    let output = run_compiler("solc", solc, &options, input, limits, |_| {})?;
-    read_output(submission, &output)
+    run_and_read(
+        "solc",
+        solc,
+        &submission.compiler_version,
+        || run_compiler("solc", solc, &options, input, limits, |_| {}),
+        |output| read_output(submission, output),
+    )
 }
 
 #[cfg(test)]

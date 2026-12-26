@@ -1,4 +1,5 @@
-use anyhow::Result;
+use crate::util::{print, printable};
+use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
     ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
@@ -6,7 +7,7 @@ use evm_store::dataset::{
 };
 use evm_store::progress::{SegmentKind, render_progress_summary};
 use evm_store::verify::Compilers;
-use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -86,10 +87,12 @@ pub struct VerifySegmentArgs {
 
 #[derive(clap::Args)]
 pub struct PromoteArgs {
-    /// Staging directory containing untrusted submissions/segments.
+    /// Staging directory containing untrusted submissions/segments: segments below indexed/ or
+    /// sourcify-refs/, bundles below bundles/, each at the top or in a directory per contributor.
     #[arg(long)]
     pub staging: PathBuf,
-    /// Immutable promoted segments directory.
+    /// Immutable promoted segments directory. Accepted bundles are kept with their sources in its
+    /// directory bundles/, named after the artifact_sha256 of their record.
     #[arg(long)]
     pub segments: PathBuf,
     /// Index directory where manifest.json and progress.json are written atomically.
@@ -99,12 +102,27 @@ pub struct PromoteArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
-    /// recompile staged Solidity bundles. Without it they are rejected.
+    /// recompile staged Solidity bundles. A bundle whose version is missing is neither accepted nor
+    /// rejected, and the exit code is 1.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
     #[arg(long)]
     pub vyper: Option<PathBuf>,
+    /// How many bundles to compile at once. Each compiler process can take up to 4 GiB of memory,
+    /// although most need far less. The result does not depend on this number.
+    #[arg(long, default_value = "1")]
+    pub jobs: NonZeroUsize,
+    /// Reject staged indexed and sourcify-refs segments that contain a row which --db does not
+    /// confirm: other code, a later block, or no Sourcify match. Without this, any contributor can
+    /// state that a contract is verified. Segments that are already promoted are not checked again.
+    #[arg(long, requires = "db", default_value_t = false)]
+    pub confirm_refs: bool,
+    /// SHA-256 of a segment that was removed from --segments on purpose (repeatable). Any other
+    /// segment that the manifest in --index lists must still be there.
+    #[arg(long, value_name = "SHA256")]
+    pub withdrawn: Vec<String>,
+    /// Chain that progress.json is about. The one in --index must not be about another chain.
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -114,7 +132,7 @@ pub struct PromoteArgs {
 pub fn run(args: Args) -> Result<()> {
     match args.action {
         DatasetAction::ExportIndexed(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_indexed_segment(
                 &store,
                 &a.out,
@@ -137,10 +155,10 @@ pub fn run(args: Args) -> Result<()> {
                     entry.content_sha256
                 )
             };
-            write_stdout_ignore_broken_pipe(&out)
+            print(&out)
         }
         DatasetAction::ExportSourcifyRefs(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_sourcify_refs_segment(&store, &a.out, a.chain_id)?;
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&entry)?)
@@ -154,7 +172,7 @@ pub fn run(args: Args) -> Result<()> {
                     entry.content_sha256
                 )
             };
-            write_stdout_ignore_broken_pipe(&out)
+            print(&out)
         }
         DatasetAction::VerifySegment(a) => {
             let entry = verify_segment_file(&a.path, a.kind.into())?;
@@ -171,7 +189,7 @@ pub fn run(args: Args) -> Result<()> {
                     entry.content_sha256
                 )
             };
-            write_stdout_ignore_broken_pipe(&out)
+            print(&out)
         }
         DatasetAction::Promote(a) => {
             let summary = promote_staging(&PromoteOptions {
@@ -183,37 +201,59 @@ pub fn run(args: Args) -> Result<()> {
                     solc: a.solc,
                     vyper: a.vyper,
                 },
+                jobs: a.jobs,
+                confirm_refs: a.confirm_refs,
+                withdrawn: a.withdrawn,
                 chain_id: a.chain_id,
             })?;
+            let without_bundle = match &summary.contracts_without_bundle[..] {
+                [] => String::new(),
+                [first, ..] => format!(
+                    "  without a published bundle: {} contracts, the first is {first}\n",
+                    summary.contracts_without_bundle.len()
+                ),
+            };
+            // Contributors choose the names of their files, so they must not start a line of their own.
+            let rejected = summary.rejected_details.first().map(|first| {
+                let first = printable(&format!("{}: {}", first.path, first.reason));
+                format!(
+                    "  not accepted: {}, all are listed with --json, the first is {}\n",
+                    summary.rejected_details.len(),
+                    first.replace('\n', " ")
+                )
+            });
+            let rejected = rejected.unwrap_or_default();
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={}\n  segments: promoted={} rejected={}\n  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
                     summary.bundles_rejected,
+                    summary.bundles_not_checked,
                     summary.segments_promoted,
                     summary.segments_rejected,
+                    summary.files_unrecognized,
                     summary.manifest_path,
                     summary.progress_path,
                     render_progress_summary(&summary.progress)
                 )
             };
-            write_stdout_ignore_broken_pipe(&out)
+            print(&out)?;
+            // Everything else is done by now. Whoever cleans up staging/ after a successful run must
+            // not take these for rejected.
+            if let Some(first) = summary.not_checked_details.first() {
+                bail!(
+                    "{} of {} bundles were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
+                    summary.bundles_not_checked,
+                    summary.staged_bundles_checked,
+                    first.path,
+                    first.reason
+                );
+            }
+            Ok(())
         }
     }
-}
-
-fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(err.into());
-    }
-    Ok(())
 }

@@ -1,17 +1,16 @@
 //! `tests/fixtures/solc/combined-*.json` are unmodified outputs of real compilers for the source they
-//! contain, so these tests need no compiler.
+//! contain, so these tests need no compiler. 0.3.6 is a JavaScript build, called with
+//! `scripts/dev/solc-from-soljson.cjs`.
 
 use super::*;
 use crate::verify::solc::with_digests;
-use crate::verify::{
-    ImmutableRange, VerificationReport, VerificationTier, compile_submission_with_solc,
-    keccak256_hex, verify_recompiled,
-};
+use crate::verify::{ImmutableRange, VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/combined-0.4.4.json"),
     include_str!("../../tests/fixtures/solc/combined-0.4.8.json"),
     include_str!("../../tests/fixtures/solc/combined-0.4.10.json"),
+    include_str!("../../tests/fixtures/solc/combined-0.3.6.json"),
 ];
 const FILE: &str = "src/Vault.sol";
 
@@ -123,7 +122,7 @@ fn every_byte_the_compiler_fixes_must_match() {
     for fixture in fixtures() {
         let compiled = read(&fixture, "Vault").unwrap();
         let target = deploy(&compiled);
-        // 0.4.4 writes no digest, so there all of the code counts.
+        // Before 0.4.7 there is no digest, so there all of the code counts.
         let end = match evm_re::metadata::parse_metadata(&target) {
             Some(metadata) => metadata.offset,
             None => target.len(),
@@ -131,7 +130,7 @@ fn every_byte_the_compiler_fixes_must_match() {
         assert_eq!(end == target.len(), compiled.without_digest);
         assert_eq!(
             compiled.without_digest,
-            fixture["compiler_version"] == "0.4.4"
+            ["0.3.6", "0.4.4"].contains(&fixture["compiler_version"].as_str().unwrap())
         );
         let open = |i: usize| {
             compiled
@@ -198,6 +197,10 @@ fn settings_become_options_or_are_refused() {
         json!({"libraries": {"a.sol": {"A": "0x00"}}}),
         json!({"metadata": {"bytecodeHash": "none"}}),
         json!({"optimizer": true}),
+        // Another setting with the keys of this one.
+        json!({"debug": {"enabled": true}}),
+        json!({"optimizer": {"enabled": "true"}}),
+        json!({"optimizer": {"enabled": 1, "runs": 200}}),
         json!({"optimizer": {"enabled": true, "details": {"yul": true}}}),
         json!({"optimizer": {"enabled": true, "runs": "1 --add-std"}}),
         json!({"optimizer": {"enabled": true, "runs": -1}}),
@@ -240,6 +243,8 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         "60__".into(),
         format!("6{name}0"),
         format!("60{}", &name[1..]),
+        // Everything behind the first character could be code.
+        format!("60_{}", "0".repeat(39)),
         // The placeholder would end inside a character.
         format!("60{}é", &name[1..].replacen('D', "_D", 1)[..39]),
         format!("60{}", "é".repeat(20)),
@@ -254,7 +259,9 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
 #[cfg(unix)]
 #[test]
 fn a_submission_is_compiled_from_stdin() {
-    use crate::verify::{Compilers, verify_submission_with_compiler};
+    use crate::verify::{
+        Compilers, compile_submission_with_solc, keccak256_hex, verify_submission_with_compiler,
+    };
 
     let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
     for fixture in fixtures() {
@@ -272,10 +279,10 @@ fn a_submission_is_compiled_from_stdin() {
         assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
         b.sources.insert("Other.sol".into(), String::new());
-        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
         assert!(err.to_string().contains("exactly one"), "{err}");
         b.sources = BTreeMap::from([("../Vault.sol".into(), String::new())]);
-        let err = compile_submission_with_solc(&b, &solc, |_| false).unwrap_err();
+        let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
         assert!(err.to_string().contains("invalid source path"), "{err}");
     }
 }

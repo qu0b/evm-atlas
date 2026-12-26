@@ -15,6 +15,8 @@ const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
 const EIP1967_ADMIN_SLOT: &str =
     "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
+const ZEPPELINOS_ADMIN_SLOT: &str =
+    "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
 const IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
 const STANDARD_CODE: &str = "0x6080604052600080fd";
 
@@ -69,11 +71,53 @@ struct MockState {
     eth_call_requests: Vec<(String, String)>,
     requests: Vec<(String, Value)>,
     request_count: usize,
+    chain_id: u64,
+    head: u64,
+    /// A new block after every request, so that no two requests see the same head.
+    head_moves: bool,
+    tagged_blocks: HashMap<String, u64>,
+    /// Sent as the answer to a method, whatever it is asked.
+    fixed_results: HashMap<String, Value>,
 }
 
 impl MockState {
     fn new() -> Self {
-        Self::default()
+        Self {
+            chain_id: 1,
+            head: 100,
+            ..Self::default()
+        }
+    }
+
+    fn on_chain(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
+    }
+
+    fn with_moving_head(mut self) -> Self {
+        self.head_moves = true;
+        self
+    }
+
+    fn with_tagged_block(mut self, tag: &str, block: u64) -> Self {
+        self.tagged_blocks.insert(tag.to_string(), block);
+        self
+    }
+
+    fn with_fixed_result(mut self, method: &str, result: Value) -> Self {
+        self.fixed_results.insert(method.to_string(), result);
+        self
+    }
+
+    /// `None` for a tag that this node does not know the number of.
+    fn block_number(&self, param: &str) -> Option<u64> {
+        match param {
+            "latest" => Some(self.head),
+            tag => self.tagged_blocks.get(tag).copied().or_else(|| {
+                let digits = tag.strip_prefix("0x")?;
+                u64::from_str_radix(digits, 16).ok()
+            }),
+        }
     }
 
     fn with_code(mut self, addr: &str, code: &str) -> Self {
@@ -277,17 +321,33 @@ fn param_str(params: &Value, idx: usize) -> String {
         .to_string()
 }
 
+/// `BLOCK` in a code or a word stands for the number of the block that is asked for.
+fn in_block(hex: &str, block: Option<u64>) -> String {
+    hex.replace("BLOCK", &format!("{:08x}", block.unwrap_or(0)))
+}
+
 fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Result<Value, String> {
     let mut state = state
         .lock()
         .map_err(|_| "mock state poisoned".to_string())?;
     state.requests.push((method.to_string(), params.clone()));
     state.request_count += 1;
+    if state.head_moves {
+        state.head += 1;
+    }
     if let Some(message) = state.method_errors.get(method).cloned() {
         return Err(message);
     }
+    if let Some(result) = state.fixed_results.get(method) {
+        return Ok(result.clone());
+    }
     match method {
-        "eth_blockNumber" => Ok(json!("0x64")),
+        "eth_chainId" => Ok(json!(format!("0x{:x}", state.chain_id))),
+        "eth_blockNumber" => Ok(json!(format!("0x{:x}", state.head))),
+        "eth_getBlockByNumber" => state
+            .block_number(&param_str(params, 0))
+            .map(|number| json!({"number": format!("0x{number:x}")}))
+            .ok_or_else(|| "unknown block".to_string()),
         "eth_getCode" => {
             let addr = param_str(params, 0).to_ascii_lowercase();
             let code = state
@@ -295,7 +355,8 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
                 .get(&addr)
                 .cloned()
                 .unwrap_or_else(|| "0x".to_string());
-            Ok(json!(code))
+            let block = state.block_number(&param_str(params, 1));
+            Ok(json!(in_block(&code, block)))
         }
         "eth_getStorageAt" => {
             let addr = param_str(params, 0).to_ascii_lowercase();
@@ -305,7 +366,8 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
                 .get(&(addr, slot))
                 .cloned()
                 .unwrap_or_else(|| "0x0".to_string());
-            Ok(json!(value))
+            let block = state.block_number(&param_str(params, 2));
+            Ok(json!(in_block(&value, block)))
         }
         "eth_call" => {
             let tx = params.get(0).cloned().unwrap_or_else(|| json!({}));
@@ -455,7 +517,9 @@ fn fetch_eip1967_implementation_proxy_slot() {
         MockState::new()
             .with_code(&proxy, &proxy_code)
             // Short/unpadded storage word is right-aligned by the client.
-            .with_storage(&proxy, EIP1967_IMPL_SLOT, "0xc0ffee01"),
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, "0xc0ffee01")
+            // The implementation is a proxy itself. Only a beacon is asked for another address.
+            .with_call_result(&implementation, IMPLEMENTATION_SELECTOR, &word("bad")),
     );
     let dir = TempDir::new("impl-proxy");
     let db = dir.db();
@@ -469,6 +533,7 @@ fn fetch_eip1967_implementation_proxy_slot() {
         persisted_address(&db, &implementation).is_none(),
         "implementation should not be fetched without --follow-proxy"
     );
+    assert!(mock.eth_call_requests().is_empty());
     assert_eq!(address_count(&db), 1);
 }
 
@@ -693,13 +758,36 @@ fn fetch_storage_word_edge_cases() {
     assert_eq!(address_count(&db), 3);
 }
 
+/// An EIP-1167 clone of `target`.
+fn clone_bytecode(target: &str) -> String {
+    let target = &target[2..];
+    format!("0x363d3d373d3d3d363d73{target}5af43d82803e903d91602b57fd5bf3")
+}
+
+#[test]
+fn fetch_reads_the_implementation_of_a_clone_from_its_code() {
+    let clone = pad_address("c10e1");
+    let implementation = pad_address("c0ffee03");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&clone, &clone_bytecode(&implementation))
+            .with_code(&implementation, STANDARD_CODE),
+    );
+    let dir = TempDir::new("clone");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&clone, "--follow-proxy"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let row = persisted_address(&db, &clone).expect("clone row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation.clone()));
+    assert!(persisted_address(&db, &implementation).is_some());
+    assert!(mock.requests_for("eth_getStorageAt").is_empty());
+}
+
 #[test]
 fn fetch_zero_static_target_is_not_an_implementation() {
     let clone = pad_address("c10e");
-    let zero_target = format!(
-        "0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
-        "0".repeat(40)
-    );
+    let zero_target = clone_bytecode(&pad_address("0"));
     let mock = MockRpc::start(MockState::new().with_code(&clone, &zero_target));
     let dir = TempDir::new("zero-clone");
     let db = dir.db();
@@ -801,6 +889,319 @@ fn fetch_multiple_addresses_dedupes_and_emits_json_stream() {
     assert!(persisted_address(&db, &first.to_ascii_uppercase()).is_none());
 }
 
+/// The output is a report, storing is the job: it goes on for the addresses that are left.
+#[test]
+fn fetch_stores_everything_when_nobody_reads_the_output() {
+    let addresses = ["ab01", "ab02", "ab03"].map(pad_address);
+    let state = addresses.iter().fold(MockState::new(), |state, address| {
+        state.with_code(address, STANDARD_CODE)
+    });
+    let mock = MockRpc::start(state);
+    for json in [&[][..], &["--json"]] {
+        let dir = TempDir::new("closed-stdout");
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+            .arg("fetch")
+            .args(&addresses)
+            .args(json)
+            .args(["--rpc", mock.url(), "--db"])
+            .arg(dir.db())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "");
+        assert_eq!(address_count(&dir.db()), 3);
+    }
+}
+
+#[test]
+fn fetch_of_an_older_block_keeps_the_newer_code_and_says_so() {
+    let contract = pad_address("01de5");
+    let dir = TempDir::new("older-block");
+    let db = dir.db();
+    let hash = |code: &str| {
+        let bytes = evm_re::decode_hex_bytecode(code).expect("decode bytecode");
+        evm_re::keccak256_hex(&bytes)
+    };
+    let (new_code, old_code) = (STANDARD_CODE, "0x600100");
+
+    // The third fetch finds the newer code again, so there is nothing to say.
+    for (code, block, note) in [
+        (new_code, "200", false),
+        (old_code, "100", true),
+        (new_code, "150", false),
+    ] {
+        let mock = MockRpc::start(MockState::new().with_code(&contract, code));
+        let output = run_fetch(mock.url(), &db, &[&contract, "--block", block]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        assert_eq!(
+            stderr(&output).contains("keeps the code of block 200"),
+            note
+        );
+        assert_eq!(stderr(&output).contains(&hash(code)), note);
+        let row = persisted_address(&db, &contract).expect("persisted address row");
+        assert_eq!(row.codehash, hash(new_code));
+        assert_eq!(row.block_number, Some(200));
+    }
+}
+
+/// The same address has other code on another chain, whose blocks can have higher numbers.
+#[test]
+fn fetch_from_another_chain_does_not_touch_a_mainnet_catalog() {
+    let contract = pad_address("c4a1");
+    let mainnet = MockRpc::start(MockState::new().with_code(&contract, "0x600100"));
+    let other = MockRpc::start(
+        MockState::new()
+            .on_chain(8453)
+            .with_code(&contract, STANDARD_CODE),
+    );
+    let dir = TempDir::new("other-chain");
+    let chain_of = |db: &Path| sqlite_query(db, "SELECT address, chain_id FROM addresses");
+
+    let db = dir.db();
+    let output = run_fetch(mainnet.url(), &db, &[&contract, "--block", "100"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_fetch(other.url(), &db, &[&contract, "--block", "200"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("contracts of chain 1, not of chain 8453"),
+        "{err}"
+    );
+    assert!(other.requests_for("eth_getCode").is_empty());
+    let row = persisted_address(&db, &contract).expect("persisted row");
+    assert_eq!(row.codehash, codehash_of("0x600100"));
+    assert_eq!(chain_of(&db), json!([[contract, 1]]));
+
+    // Each chain has its own catalog, and one for another chain refuses mainnet as well.
+    let db = dir.path.join("8453.db");
+    let output = run_fetch(other.url(), &db, &[&contract]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(chain_of(&db), json!([[contract, 8453]]));
+    let output = run_fetch(mainnet.url(), &db, &[&contract]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(chain_of(&db), json!([[contract, 8453]]));
+}
+
+#[test]
+fn nothing_is_stored_if_the_chain_of_the_node_is_not_known() {
+    let contract = pad_address("c4a2");
+    let dir = TempDir::new("unknown-chain");
+    let db = dir.db();
+    let node = || MockState::new().with_code(&contract, STANDARD_CODE);
+    let mut nodes = vec![node().with_method_error("eth_chainId", "not available")];
+    for result in [
+        json!(null),
+        json!(1),
+        json!(""),
+        json!("0x"),
+        json!("0x0"),
+        json!("0xffffffffffffffff"),
+        json!("0x10000000000000001"),
+    ] {
+        nodes.push(node().with_fixed_result("eth_chainId", result));
+    }
+    for node in nodes {
+        let mock = MockRpc::start(node);
+        let output = run_fetch(mock.url(), &db, &[&contract]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("chain"), "{}", stderr(&output));
+        assert!(mock.requests_for("eth_getCode").is_empty());
+    }
+    let output = run_fetch(MockRpc::start(node()).url(), &db, &[&contract]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(address_count(&db), 1);
+}
+
+fn codehash_of(code: &str) -> String {
+    evm_re::keccak256_hex(&evm_re::decode_hex_bytecode(code).expect("decode bytecode"))
+}
+
+/// Both contracts have other code in every block, and the proxy another implementation.
+#[test]
+fn fetch_records_the_block_that_the_code_and_the_implementation_are_from() {
+    let proxy = pad_address("b10c1");
+    let other = pad_address("b10c2");
+    let proxy_code = format!("{}63BLOCK", slot_bytecode(EIP1967_IMPL_SLOT));
+    let implementation = format!("0x{}beefBLOCK", "0".repeat(52));
+    let node = || {
+        MockState::new()
+            .with_moving_head()
+            .with_tagged_block("finalized", 40)
+            .with_tagged_block("safe", 70)
+            .with_tagged_block("earliest", 0)
+            .with_code(&proxy, &proxy_code)
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &implementation)
+            .with_code(&other, "0x63BLOCK00")
+    };
+    let dir = TempDir::new("block-of-code");
+    for (tag, expected) in [
+        ("latest", None),
+        ("finalized", Some(40)),
+        ("safe", Some(70)),
+        ("earliest", Some(0)),
+        ("0x30", Some(48)),
+    ] {
+        let mock = MockRpc::start(node());
+        let db = dir.path.join(format!("{tag}.db"));
+        let output = run_fetch(mock.url(), &db, &[&proxy, &other, "--block", tag]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        assert_eq!(stderr(&output), "", "{tag}");
+
+        let row = |address: &str| persisted_address(&db, address).expect("persisted row");
+        let block = |row: &AddressRow| {
+            let block = row.block_number.expect("a block number");
+            u64::try_from(block).expect("a valid block number")
+        };
+        let (proxy_row, other_row) = (row(&proxy), row(&other));
+        let proxy_block = block(&proxy_row);
+        assert_eq!(
+            proxy_row.codehash,
+            codehash_of(&in_block(&proxy_code, Some(proxy_block))),
+            "{tag}: code of block {proxy_block}"
+        );
+        assert_eq!(
+            proxy_row.proxy_impl_addr,
+            Some(pad_address(&in_block("beefBLOCK", Some(proxy_block)))),
+            "{tag}: implementation in block {proxy_block}"
+        );
+        let other_block = block(&other_row);
+        assert_eq!(
+            other_row.codehash,
+            codehash_of(&in_block("0x63BLOCK00", Some(other_block))),
+            "{tag}: code of block {other_block}"
+        );
+        match expected {
+            Some(expected) => assert_eq!((proxy_block, other_block), (expected, expected)),
+            // A long list takes many blocks, and nodes forget the state of old ones.
+            None => assert!(other_block > proxy_block, "{proxy_block} {other_block}"),
+        }
+    }
+}
+
+#[test]
+fn an_implementation_is_read_in_the_block_of_its_proxy() {
+    let (proxy, target) = (pad_address("b10c3"), pad_address("b10c4"));
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_moving_head()
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&target[2..]))
+            .with_code(&target, "0x63BLOCK00"),
+    );
+    let dir = TempDir::new("block-of-implementation");
+    let db = dir.db();
+    let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let row = |address: &str| persisted_address(&db, address).expect("persisted row");
+    let (proxy_row, target_row) = (row(&proxy), row(&target));
+    assert_eq!(proxy_row.block_number, target_row.block_number);
+    let block = target_row.block_number.map(|block| block as u64);
+    assert_eq!(
+        target_row.codehash,
+        codehash_of(&in_block("0x63BLOCK00", block))
+    );
+}
+
+#[test]
+fn a_finalized_block_does_not_replace_newer_code() {
+    let contract = pad_address("b10c5");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_tagged_block("finalized", 40)
+            .with_code(&contract, "0x63BLOCK00"),
+    );
+    let dir = TempDir::new("finalized-after-latest");
+    let db = dir.db();
+    for tag in ["latest", "finalized"] {
+        let output = run_fetch(mock.url(), &db, &[&contract, "--block", tag]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        let kept = stderr(&output).contains("keeps the code of block 100");
+        assert_eq!(kept, tag == "finalized", "{}", stderr(&output));
+        let row = persisted_address(&db, &contract).expect("persisted row");
+        assert_eq!(row.block_number, Some(100));
+        assert_eq!(
+            row.codehash,
+            codehash_of(&in_block("0x63BLOCK00", Some(100)))
+        );
+    }
+}
+
+/// Then the tag itself has to do, and the row says nothing about the block.
+#[test]
+fn a_block_without_a_known_number_is_stored_without_one() {
+    let contract = pad_address("b10c6");
+    let dir = TempDir::new("no-block-number");
+    for (tag, failing) in [
+        ("latest", Some("eth_blockNumber")),
+        ("finalized", Some("eth_getBlockByNumber")),
+        // The next block, which can still change.
+        ("pending", None),
+    ] {
+        let mut node = MockState::new()
+            .with_tagged_block("finalized", 40)
+            .with_tagged_block("pending", 101)
+            .with_code(&contract, STANDARD_CODE);
+        if let Some(method) = failing {
+            node = node.with_method_error(method, "not available");
+        }
+        let mock = MockRpc::start(node);
+        let db = dir.path.join(format!("{tag}.db"));
+        let output = run_fetch(mock.url(), &db, &[&contract, "--block", tag]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        let err = stderr(&output);
+        assert!(err.contains("without a block number"), "{tag}: {err}");
+        assert_eq!(err.contains("not available"), failing.is_some(), "{err}");
+        assert_eq!(mock.requests_for("eth_getCode")[0][1], json!(tag));
+        let row = persisted_address(&db, &contract).expect("persisted row");
+        assert_eq!(row.block_number, None);
+    }
+}
+
+#[test]
+fn an_answer_that_is_no_block_number_is_not_stored_as_one() {
+    let contract = pad_address("b10c7");
+    let dir = TempDir::new("malformed-block");
+    let db = dir.db();
+    let not_numbers = [
+        json!(null),
+        json!(100),
+        json!(""),
+        json!("0x"),
+        json!("0xzz"),
+        json!("0x10000000000000000"),
+        json!([]),
+        json!({}),
+    ];
+    for not_number in not_numbers {
+        for (tag, method, result) in [
+            ("latest", "eth_blockNumber", not_number.clone()),
+            ("safe", "eth_getBlockByNumber", not_number.clone()),
+            (
+                "safe",
+                "eth_getBlockByNumber",
+                json!({ "number": not_number.clone() }),
+            ),
+        ] {
+            let mock = MockRpc::start(
+                MockState::new()
+                    .with_fixed_result(method, result.clone())
+                    .with_code(&contract, STANDARD_CODE),
+            );
+            let output = run_fetch(mock.url(), &db, &[&contract, "--block", tag]);
+            let err = stderr(&output);
+            assert!(output.status.success(), "{tag} {result}: {err}");
+            assert!(err.contains("failed to look up block"), "{result}: {err}");
+            assert_eq!(mock.requests_for("eth_getCode")[0][1], json!(tag));
+            let row = persisted_address(&db, &contract).expect("persisted row");
+            assert_eq!(row.block_number, None, "{tag} {result}");
+        }
+    }
+}
+
 #[test]
 fn fetch_block_argument_numeric_hex_and_tags() {
     let contract = pad_address("b10c");
@@ -862,6 +1263,45 @@ fn fetch_rpc_and_http_errors_fail_cleanly() {
     assert_eq!(address_count(&db), 0);
 }
 
+/// Providers put the API key into the path of the URL, and people paste output into public issues.
+#[test]
+fn no_message_shows_the_url_of_the_node() {
+    let dir = TempDir::new("secret-url");
+    let contract = pad_address("5ec2");
+    let fails_with = |url: &str, cause: &str| {
+        let url = format!("{url}/v3/SECRET?key=SECRET");
+        let output = run_fetch(&url, &dir.db(), &[&contract]);
+        assert!(!output.status.success());
+        let err = stderr(&output);
+        assert!(err.contains(cause), "got: {err}");
+        assert!(!err.contains("SECRET"), "got: {err}");
+    };
+    fails_with("http://127.0.0.1:1", "RPC request failed");
+    fails_with("ftp://127.0.0.1", "URL scheme is not allowed");
+    let refusing = MockRpc::start(MockState::new().with_http_error("eth_chainId", 401));
+    fails_with(refusing.url(), "401");
+    let web_page = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", web_page.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = web_page.accept().unwrap();
+        // One read may not be all of the request, and closing before it is read could reset it.
+        stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+        while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n<ht>")
+    });
+    fails_with(&url, "invalid JSON");
+    server.join().unwrap().unwrap();
+
+    let help = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["fetch", "--help"])
+        .env("ETH_RPC_URL", "http://127.0.0.1:1/v3/SECRET")
+        .output()
+        .unwrap();
+    let help = stdout(&help);
+    assert!(help.contains("ETH_RPC_URL"), "got: {help}");
+    assert!(!help.contains("SECRET"), "got: {help}");
+}
+
 #[test]
 fn fetch_storage_rpc_error_is_nonfatal() {
     let proxy = pad_address("57e1");
@@ -882,23 +1322,27 @@ fn fetch_storage_rpc_error_is_nonfatal() {
 
 #[test]
 fn fetch_ignores_admin_slot_as_implementation() {
-    let proxy = pad_address("ad01");
-    let admin = pad_address("ad11");
-    let proxy_code = slot_bytecode(EIP1967_ADMIN_SLOT);
-    let mock = MockRpc::start(
-        MockState::new()
-            .with_code(&proxy, &proxy_code)
-            .with_storage(&proxy, EIP1967_ADMIN_SLOT, &word(&admin[2..]))
-            .with_code(&admin, STANDARD_CODE),
-    );
-    let dir = TempDir::new("admin-slot");
-    let db = dir.db();
+    for (tag, slot) in [
+        ("admin-slot", EIP1967_ADMIN_SLOT),
+        ("zeppelinos-admin-slot", ZEPPELINOS_ADMIN_SLOT),
+    ] {
+        let proxy = pad_address("ad01");
+        let admin = pad_address("ad11");
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&proxy, &slot_bytecode(slot))
+                .with_storage(&proxy, slot, &word(&admin[2..]))
+                .with_code(&admin, STANDARD_CODE),
+        );
+        let dir = TempDir::new(tag);
+        let db = dir.db();
 
-    let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
-    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
-    let row = persisted_address(&db, &proxy).expect("proxy row");
-    assert_eq!(row.proxy_impl_addr, None);
-    assert!(persisted_address(&db, &admin).is_none());
-    assert_eq!(mock.requests_for("eth_getCode").len(), 1);
-    assert!(mock.requests_for("eth_getStorageAt").is_empty());
+        let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        let row = persisted_address(&db, &proxy).expect("proxy row");
+        assert_eq!(row.proxy_impl_addr, None, "{tag}");
+        assert!(persisted_address(&db, &admin).is_none());
+        assert_eq!(mock.requests_for("eth_getCode").len(), 1);
+        assert!(mock.requests_for("eth_getStorageAt").is_empty(), "{tag}");
+    }
 }

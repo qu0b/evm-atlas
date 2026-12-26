@@ -1,22 +1,38 @@
 //! What the compiler runners share: finding the compiler, running it, and what it returns.
 
-use super::ImmutableRange;
-use anyhow::{Context, Result, bail};
+use super::{ImmutableRange, SubmissionBundle};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+/// Marks an error that is no fault of the submission: it could not be checked on this machine, now.
+#[derive(Debug)]
+pub(crate) struct HostFault;
+
+impl fmt::Display for HostFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not be checked on this machine")
+    }
+}
+
 /// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
 /// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
+    /// CPU time of each process, in whole seconds. Reaching it is the fault of the submission. Not
+    /// every system can limit it (Windows cannot).
+    pub cpu: Duration,
+    /// Time on the clock. A compiler only computes, so if it reaches this limit and not the other,
+    /// the machine was busy.
     pub time: Duration,
     /// Address space of each process, in KiB. Not every system can limit it (macOS cannot).
     pub memory_kib: u64,
@@ -26,10 +42,14 @@ pub(super) struct Limits {
 /// The largest of 42 mainnet contracts needed 620 MB and printed 5 MB. Large `viaIR` contracts need more
 /// than a minute.
 pub(super) const COMPILER_LIMITS: Limits = Limits {
-    time: Duration::from_secs(600),
+    cpu: Duration::from_secs(600),
+    time: Duration::from_secs(1800),
     memory_kib: 4 << 20,
     output_bytes: 64 << 20,
 };
+
+/// How long a compiler may take to print its version. The official Vyper binaries need a second.
+const VERSION_TIME: Duration = Duration::from_secs(60);
 
 /// How much of a compiler's messages is kept. They quote the sources, so they can be of any size.
 const MAX_MESSAGE_BYTES: usize = 4096;
@@ -54,19 +74,42 @@ pub struct CompiledRuntime {
     pub unknown_tail: bool,
 }
 
+/// Longest name of a source file or a library, in bytes. They are kept once for each contract or
+/// reference, of which a few characters of source make another one.
+pub(super) const MAX_NAME_LEN: usize = 1024;
+
 pub(super) fn validate_source_path(name: &str) -> Result<()> {
+    if name.len() > MAX_NAME_LEN {
+        bail!(
+            "invalid source path in submission bundle: {} bytes, and at most {MAX_NAME_LEN} are allowed",
+            name.len()
+        );
+    }
     if name.trim().is_empty()
         || name.starts_with('/')
         || name.contains('\\')
-        || name.contains('\0')
+        || name.contains(char::is_control)
         || name.split('/').any(|seg| seg == "..")
     {
         bail!(
-            "invalid source path {name:?} in submission bundle: use a relative path without \"..\" and \
-             backslashes. If the files keep their order, new names only change the digest of the source"
+            "invalid source path {name:?} in submission bundle: use a relative path without \"..\", \
+             backslashes, and control characters. If the files keep their order, new names only change the digest of the source"
         );
     }
     Ok(())
+}
+
+/// The file and the name in `contract_name`: `Name`, or `path/File.sol:Name` where several files
+/// declare the same name. Sourcify has `:Name` for contracts compiled before solc 0.4.9, which did not
+/// know the file. No source can have an empty path, so this does not name one.
+pub(super) fn wanted_contract(submission: &SubmissionBundle) -> (Option<&str>, Option<&str>) {
+    match submission.contract_name.as_deref() {
+        Some(name) => match name.rsplit_once(':') {
+            Some((file, name)) => (Some(file).filter(|file| !file.is_empty()), Some(name)),
+            None => (None, Some(name)),
+        },
+        None => (None, None),
+    }
 }
 
 /// `X.Y.Z`, `X.Y.Z-<prerelease>` or `X.Y.Zb<n>` of a version string, without `v` prefix, commit and platform.
@@ -77,6 +120,44 @@ pub(super) fn release(version: &str) -> &str {
     let version = version.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
     version.split('+').next().unwrap_or(version)
+}
+
+/// The version of Solar in one like `0.8.39+commit.a849fe3d.solar.0.3.1`, the form in its metadata.
+/// Solar is another compiler for Solidity. The release is that of the solc it is compatible with.
+pub(super) fn solar_version(version: &str) -> Option<&str> {
+    version.trim().split_once(".solar.").map(|(_, solar)| solar)
+}
+
+/// Whether a compiler that says it is `printed` is the one that a submission `wants`.
+///
+/// Tools write the same prerelease as `0.1.0-beta.17` (Sourcify, GitHub), `0.1.0beta17` (Vyper
+/// itself), and `0.1.0b17` (PyPI).
+pub(super) fn is_release(printed: &str, wants: &str) -> bool {
+    // solc before 0.4.0 prints `0.3.5-48238c9f/Release-Linux/g++/Interpreter`, also if it is a
+    // nightly. Then only the commit tells which one it is.
+    let old = printed.split_once('/').and_then(|(v, _)| v.split_once('-'));
+    if let Some((numbers, commit)) = old {
+        let (wanted, is_prerelease) = match release(wants).split_once('-') {
+            Some((wanted, _)) => (wanted, true),
+            None => (release(wants), false),
+        };
+        let wanted_commit = wants.trim().split_once("+commit.").map(|(_, c)| c);
+        return numbers == wanted
+            && (!is_prerelease
+                || wanted_commit.is_some_and(|c| c.len() > 6 && commit.starts_with(c)));
+    }
+    let parts = |version: &str| -> Vec<Vec<u8>> {
+        let version = release(version).replace("alpha", "a").replace("beta", "b");
+        let is_same = |a: &u8, b: &u8| {
+            a.is_ascii_digit() == b.is_ascii_digit()
+                && a.is_ascii_alphanumeric()
+                && b.is_ascii_alphanumeric()
+        };
+        let parts = version.as_bytes().chunk_by(is_same);
+        let parts = parts.filter(|part| part[0].is_ascii_alphanumeric());
+        parts.map(<[u8]>::to_vec).collect()
+    };
+    parts(printed) == parts(wants) && solar_version(printed) == solar_version(wants)
 }
 
 /// Find the compiler `name`: `path` itself, or the binary for `version` in a directory laid out like
@@ -119,9 +200,18 @@ pub(super) fn resolve_compiler(path: &Path, name: &str, version: &str) -> Result
         path.join(format!("v{release}")).join(name),
     ]
     .into_iter()
+    // `vvm` adds `.exe` on Windows, `solc-select` does not.
+    .flat_map(|p| {
+        let mut with_suffix = p.clone().into_os_string();
+        with_suffix.push(std::env::consts::EXE_SUFFIX);
+        [p, with_suffix.into()]
+    })
     .find(|p| p.is_file())
     .map(|p| std::path::absolute(p).with_context(|| format!("failed to resolve {name} path")))
-    .unwrap_or_else(|| bail!("no {name} {release} in {}", path.display()))
+    .unwrap_or_else(|| {
+        // Whether such a version exists is not known here.
+        Err(anyhow!("no {name} {release} in {}", path.display()).context(HostFault))
+    })
 }
 
 /// A new, empty working directory, so that the compiler finds no files besides the sources it is given.
@@ -190,23 +280,45 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// The command `compiler`, with limited memory where the system supports it.
+/// Sent by the system if the machine runs out of memory. A compiler that reaches its own limit fails
+/// to allocate, and ends in another way.
+const SIGKILL: i32 = 9;
+/// Sent by the system if a process reaches its limit of CPU time.
+const SIGXCPU: i32 = 24;
+
+/// The signal that ended the compiler.
+fn signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = {
+        let _ = status;
+        None
+    };
+    signal
+}
+
+/// The command `compiler`, with limited memory and CPU time where the system supports it.
 fn limited_command(compiler: &Path, limits: Limits) -> Command {
     #[cfg(unix)]
     let command = {
-        // The standard library cannot set the limit. The shell replaces itself with the compiler, so
-        // signals reach it. The variables are those that shells add; Vyper's output depends on the
-        // number of them.
-        const SCRIPT: &str = "ulimit -v \"$0\" 2>/dev/null; unset PWD OLDPWD SHLVL; exec \"$@\"";
+        // The standard library cannot set limits. The shell replaces itself with the compiler, so
+        // signals reach it. The limit of CPU time is a soft one: at a hard one the system sends
+        // SIGKILL, as it does without memory. That signal can write a file with all memory of the
+        // process, hence `-c 0`. The variables are those that shells add; Vyper's output depends on
+        // the number of them.
+        const SCRIPT: &str = "ulimit -c 0 2>/dev/null; ulimit -v \"$0\" 2>/dev/null; \
+             ulimit -S -t \"$1\" 2>/dev/null; shift; unset PWD OLDPWD SHLVL; exec \"$@\"";
         let mut command = Command::new("sh");
         command
             .args(["-c", SCRIPT, &limits.memory_kib.to_string()])
+            .arg(limits.cpu.as_secs().max(1).to_string())
             .arg(compiler);
         command
     };
     #[cfg(not(unix))]
     let command = {
-        let _ = limits.memory_kib;
+        let _ = (limits.memory_kib, limits.cpu);
         Command::new(compiler)
     };
     command
@@ -247,7 +359,7 @@ pub(super) fn run_compiler(
     limits: Limits,
     configure: impl FnOnce(&mut Command),
 ) -> Result<Vec<u8>> {
-    let dir = EmptyDir::new()?;
+    let dir = EmptyDir::new().context(HostFault)?;
     let mut command = limited_command(compiler, limits);
     command.args(options);
     configure(&mut command);
@@ -257,7 +369,8 @@ pub(super) fn run_compiler(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn {name} binary {}", compiler.display()))?;
+        .with_context(|| format!("failed to spawn {name} binary {}", compiler.display()))
+        .context(HostFault)?;
     let mut stdin = child.stdin.take().context("compiler stdin is not piped")?;
     let mut stdout = child
         .stdout
@@ -302,15 +415,26 @@ pub(super) fn run_compiler(
         }
         Err(_) => {
             stop(&mut child);
-            bail!(
-                "{name} did not finish within {} seconds",
-                limits.time.as_secs()
+            let seconds = limits.time.as_secs();
+            return Err(
+                anyhow!("{name} did not finish within {seconds} seconds").context(HostFault)
             );
         }
     };
     let status = child
         .wait()
-        .context("failed while waiting for the compiler")?;
+        .context("failed while waiting for the compiler")
+        .context(HostFault)?;
+    match signal(status) {
+        Some(SIGKILL) => {
+            return Err(anyhow!("{name} exited with {status}").context(HostFault));
+        }
+        Some(SIGXCPU) => bail!(
+            "{name} used more than {} seconds of CPU time",
+            limits.cpu.as_secs()
+        ),
+        _ => {}
+    }
     if !status.success() {
         bail!(
             "{name} exited with {status}: {}",
@@ -318,6 +442,69 @@ pub(super) fn run_compiler(
         );
     }
     stdout.context("failed to read compiler output")
+}
+
+/// The version in the output of `--version`. solc prints `Version: 0.8.28+commit.7893614a.Linux.g++`
+/// after its name, Vyper only `0.3.10+commit.91361694`. Solar prints that of Solidity first, and then
+/// `Solc-Compatible Version:`, the one in its metadata.
+fn printed_version(output: &str) -> Option<&str> {
+    let version = output.rsplit_once("Version:").map_or(output, |(_, v)| v);
+    let version = version.split_whitespace().next()?;
+    let is_version = version.starts_with(|c: char| c.is_ascii_digit()) && version.contains('.');
+    is_version.then_some(version)
+}
+
+/// Run `compiler` for a submission that wants `version`, and `read` its output. If one of them fails,
+/// find out whether that says anything about the submission.
+///
+/// It does not if the compiler is another release. It does not either if the compiler gave no output
+/// and cannot even print its version: a file is missing or damaged, there is no space to unpack it, or
+/// it was not made for this machine.
+pub(super) fn run_and_read<T>(
+    name: &str,
+    compiler: &Path,
+    version: &str,
+    run: impl FnOnce() -> Result<Vec<u8>>,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    match run() {
+        Ok(output) => read(&output).map_err(|err| whose_fault(name, compiler, version, true, err)),
+        Err(err) => Err(whose_fault(name, compiler, version, false, err)),
+    }
+}
+
+fn whose_fault(
+    name: &str,
+    compiler: &Path,
+    version: &str,
+    works: bool,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if err.is::<HostFault>() {
+        return err;
+    }
+    let limits = Limits {
+        time: VERSION_TIME,
+        ..COMPILER_LIMITS
+    };
+    let options = ["--version".to_string()];
+    match run_compiler(name, compiler, &options, Vec::new(), limits, |_| {}) {
+        // A wrapper may only know the options for compiling.
+        Err(_) if works => err,
+        Err(broken) => {
+            anyhow!("{name} does not work, not even with --version: {broken:#}").context(HostFault)
+        }
+        Ok(output) => match printed_version(&String::from_utf8_lossy(&output)) {
+            Some(other) if !is_release(other, version) => anyhow!(
+                "the submission needs {name} {}, and {} is {}",
+                version.trim(),
+                compiler.display(),
+                shorten(other)
+            )
+            .context(HostFault),
+            _ => err,
+        },
+    }
 }
 
 /// Fail with the messages of severity `error`, if the output has any.
@@ -338,3 +525,7 @@ pub(super) fn check_errors(name: &str, errors: &[Value]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "compiler_tests.rs"]
+mod tests;

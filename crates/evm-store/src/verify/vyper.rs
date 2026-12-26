@@ -7,10 +7,10 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_standard_json, validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, release, resolve_compiler,
+    run_and_read, run_standard_json, validate_source_path, wanted_contract,
 };
-use super::{ImmutableRange, SubmissionBundle};
+use super::{ImmutableRange, MAX_JSON_VALUES, SubmissionBundle, charge_json_values, used_settings};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -52,7 +52,7 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     if submission.optimizer_runs.is_some() || submission.via_ir {
         bail!("optimizer_runs and via_ir do not apply to Vyper; use compiler_settings");
     }
-    let Some(given) = &submission.compiler_settings else {
+    let Some(settings) = used_settings(submission) else {
         let mut settings = Map::new();
         if let Some(evm_version) = &submission.evm_version {
             settings.insert("evmVersion".into(), json!(evm_version));
@@ -61,12 +61,6 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     };
     if submission.evm_version.is_some() {
         bail!("compiler_settings replaces evm_version; set one or the other");
-    }
-    let mut settings = given.clone();
-    // Present in settings copied from a compiler input, without effect on code. Vyper has no
-    // libraries to link.
-    for key in ["outputSelection", "compilationTarget", "libraries"] {
-        settings.remove(key);
     }
     if let Some(key) = settings
         .keys()
@@ -85,13 +79,7 @@ fn is_before(version: &str, minor: u32) -> bool {
 
 /// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
 fn target_file(submission: &SubmissionBundle) -> Result<&str> {
-    let (want_file, want_name) = match submission.contract_name.as_deref() {
-        Some(name) => match name.rsplit_once(':') {
-            Some((file, name)) => (Some(file), Some(name)),
-            None => (None, Some(name)),
-        },
-        None => (None, None),
-    };
+    let (want_file, want_name) = wanted_contract(submission);
     let files: Vec<&str> = submission
         .sources
         .keys()
@@ -119,7 +107,10 @@ fn target_file(submission: &SubmissionBundle) -> Result<&str> {
 /// The ABI in a JSON file: the file itself, or the `abi` of a build artifact.
 ///
 /// Since 0.4 Vyper reads such files like any other. Before, it wants the ABI and not the file.
-fn read_abi(file: &str, content: &str) -> Result<Value> {
+///
+/// In the bundle the file is one text, so its values are counted here. All files share what is `left`.
+fn read_abi(file: &str, content: &str, left: &mut usize) -> Result<Value> {
+    charge_json_values(content.as_bytes(), left)?;
     let mut json: Value = serde_json::from_str(content)
         .with_context(|| format!("interface {file:?} is not valid JSON"))?;
     if let Some(abi) = json.get_mut("abi") {
@@ -136,6 +127,7 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let target = target_file(submission)?;
     let mut sources = Map::new();
     let mut interfaces = Map::new();
+    let mut left = MAX_JSON_VALUES;
     // Before 0.4 there are no modules: another file can only be an interface, and listing it as a
     // source would compile it as a contract.
     let has_modules = !is_before(&submission.compiler_version, 4);
@@ -152,7 +144,10 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
         if has_modules || file == target {
             sources.insert(file.clone(), json!({ "content": content }));
         } else if file.ends_with(".json") {
-            interfaces.insert(file.clone(), json!({ "abi": read_abi(file, content)? }));
+            interfaces.insert(
+                file.clone(),
+                json!({ "abi": read_abi(file, content, &mut left)? }),
+            );
         } else {
             interfaces.insert(file.clone(), json!({ "content": content }));
         }
@@ -203,7 +198,8 @@ pub fn compile_submission_with_vyper(
     compile_within(COMPILER_LIMITS, submission, vyper, is_target)
 }
 
-/// `limits.time` is for the submission, not for each of the attempts.
+/// The limits of time are for the submission, not for each of the attempts. Attempts after the first
+/// are optional, so they do not get the extra time that a busy machine needs.
 fn compile_within(
     limits: Limits,
     submission: &SubmissionBundle,
@@ -213,38 +209,52 @@ fn compile_within(
     let started = Instant::now();
     let input = ascii_json(&build_vyper_standard_json(submission)?);
     let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
+    let time_for_all = limits.time.min(limits.cpu);
     let compile = |attempt: usize| {
+        let time = if attempt == 0 {
+            limits.time
+        } else {
+            time_for_all
+        };
         let limits = Limits {
-            time: limits.time.saturating_sub(started.elapsed()),
+            time: time.saturating_sub(started.elapsed()),
             ..limits
         };
-        let output = run_standard_json("vyper", &vyper, input.clone(), limits, |command| {
-            // The caller's environment would move the compiler's objects in memory, so it is
-            // not passed on. Each name added here puts one more small object before them. A
-            // name of more than 15 bytes is stored elsewhere and has no effect.
-            command.env_clear();
-            for key in ["PATH", "TMPDIR"] {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
+        let run = || {
+            run_standard_json("vyper", &vyper, input.clone(), limits, |command| {
+                // The caller's environment would move the compiler's objects in memory, so it is
+                // not passed on. Each name added here puts one more small object before them. A
+                // name of more than 15 bytes is stored elsewhere and has no effect.
+                command.env_clear();
+                for key in ["PATH", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
                 }
-            }
-            command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
-        })?;
-        read_vyper_output(submission, &output)
+                command.envs((0..attempt).map(|i| (format!("ORDER_{i}"), "1")));
+            })
+        };
+        run_and_read(
+            "vyper",
+            &vyper,
+            &submission.compiler_version,
+            run,
+            |output| read_vyper_output(submission, output),
+        )
     };
     let first = compile(0)?;
     if !UNORDERED_RELEASES.contains(&release(&first.compiler_version)) || is_target(&first) {
         return Ok(first);
     }
     for attempt in 1..ORDER_ATTEMPTS {
-        if started.elapsed() >= limits.time {
+        if started.elapsed() >= time_for_all {
             break;
         }
         match compile(attempt) {
             Ok(other) if is_target(&other) => return Ok(other),
             Ok(_) => {}
             // Stopped because the time is used up. The first result still counts.
-            Err(_) if started.elapsed() >= limits.time => break,
+            Err(_) if started.elapsed() >= time_for_all => break,
             Err(err) => return Err(err),
         }
     }
@@ -381,7 +391,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         .compiler
         .strip_prefix("vyper-")
         .context("vyper output has no compiler version")?;
-    if release(&submission.compiler_version) != release(compiler_version) {
+    if !is_release(compiler_version, &submission.compiler_version) {
         bail!(
             "submission compiler_version {:?} does not match vyper {compiler_version}",
             submission.compiler_version

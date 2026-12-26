@@ -1,8 +1,7 @@
 use evm_store::AtlasStore;
 use evm_store::dataset::PromotionSummary;
 use evm_store::progress::{
-    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SegmentManifestEntry,
-    SourcifyRef,
+    BytecodeRef, IndexedContractRef, ProgressReport, SegmentManifest, SourcifyRef,
 };
 use evm_store::verify::{
     ImmutableRange, SubmissionBundle, VerificationReport, VerificationTier, keccak256_hex,
@@ -80,7 +79,8 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
     let target_ch = keccak256_hex(&target);
     let target_hex = format!("0x{}", hex::encode(&target));
 
-    let records_path = root.join("promoted.ndjson");
+    // In a directory that does not exist yet.
+    let records_path = root.join("records/promoted.ndjson");
 
     // 1. T0 exact match via --bytecode + --record-out
     let sub_t0 = SubmissionBundle {
@@ -229,18 +229,24 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         serde_json::to_vec_pretty(&sub_wrong).unwrap(),
     )
     .unwrap();
-    let out = Command::new(cli_bin())
-        .args([
-            "verify-submission",
-            "--submission",
-            sub_wrong_path.to_str().unwrap(),
-            "--bytecode",
-            &target_hex,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+    for (format, shown) in [
+        (&["--json"][..], "\"accepted\": false"),
+        (&[], "verify-submission: REJECTED\n"),
+    ] {
+        let out = Command::new(cli_bin())
+            .args(["verify-submission", "--submission"])
+            .arg(&sub_wrong_path)
+            .args(["--bytecode", &target_hex])
+            .args(format)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(shown), "{stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("submission rejected: "), "{stderr}");
+        assert!(!stderr.contains("warning"), "{stderr}");
+    }
 
     let mut sub_wildcard = sub_t0;
     sub_wildcard.compiled_runtime_hex = format!("0x{}", hex::encode(&compiled_t1));
@@ -400,12 +406,21 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
     assert!(show_db.status.success());
     assert!(String::from_utf8_lossy(&show_db.stdout).contains("(0/1)"));
 
+    let show_both = Command::new(cli_bin())
+        .args(["progress", "show", "--db", db_path.to_str().unwrap()])
+        .args(["--file", progress_json.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!show_both.status.success());
+    assert!(String::from_utf8_lossy(&show_both.stderr).contains("at most one of --db"));
+
     let _ = fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
 #[test]
 fn verify_submission_with_mock_solc_and_dataset_promote_end_to_end() {
+    use evm_store::progress::SegmentManifestEntry;
     use std::os::unix::fs::PermissionsExt;
 
     let root = temp_dir("mock_solc_promote");
@@ -670,5 +685,395 @@ print(json.dumps({{
     assert_eq!(summary.progress.tiers.unresolved.unique_codehashes, 1);
     assert_eq!(summary.progress.totals.address_coverage_pct, 66.6667);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Each of these entries kept the promoter busy forever.
+#[cfg(unix)]
+#[test]
+fn staged_links_and_pipes_do_not_stop_a_promotion() {
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let root = temp_dir("staged_links");
+    let staging = root.join("staging");
+    fs::create_dir_all(staging.join("indexed")).unwrap();
+    fs::create_dir_all(staging.join("bundles")).unwrap();
+    let row = IndexedContractRef {
+        chain_id: 1,
+        address: format!("0x{}", "11".repeat(20)),
+        codehash: format!("0x{}", "22".repeat(32)),
+        block_number: Some(1),
+        bytecode_ref: BytecodeRef::Rpc {
+            block_number: Some(1),
+            tx_hash: None,
+        },
+    };
+    fs::write(
+        staging.join("indexed/good.ndjson"),
+        serde_json::to_string(&row).unwrap(),
+    )
+    .unwrap();
+    symlink("/dev/zero", staging.join("indexed/zero.ndjson")).unwrap();
+    symlink(".", staging.join("bundles/loop1")).unwrap();
+    symlink(".", staging.join("bundles/loop2")).unwrap();
+    fs::write(root.join("secret"), "\"do-not-quote-this\"").unwrap();
+    symlink("../../secret", staging.join("bundles/secret.json")).unwrap();
+    for pipe in ["indexed/pipe.ndjson", "bundles/pipe.json"] {
+        let made = Command::new("mkfifo").arg(staging.join(pipe)).status();
+        assert!(made.unwrap().success());
+    }
+
+    let mut child = Command::new(cli_bin())
+        .args(["dataset", "promote", "--json", "--staging"])
+        .arg(&staging)
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the promotion does not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.segments_promoted, 1);
+    assert_eq!(summary.progress.totals.unique_codehashes, 1);
+    let mut rejected: Vec<(&str, &str)> = summary
+        .rejected_details
+        .iter()
+        .map(|r| (r.path.rsplit('/').next().unwrap(), r.reason.as_str()))
+        .collect();
+    rejected.sort_unstable();
+    let link = "symbolic links cannot be staged";
+    assert_eq!(
+        rejected,
+        [
+            ("loop1", format!("read error: {link}").as_str()),
+            ("loop2", format!("read error: {link}").as_str()),
+            ("pipe.json", "read error: not a regular file"),
+            ("pipe.ndjson", "invalid staged segment: not a regular file"),
+            ("secret.json", format!("read error: {link}").as_str()),
+            (
+                "zero.ndjson",
+                format!("invalid staged segment: {link}").as_str()
+            ),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn promote_confirms_references_only_with_a_database() {
+    let root = temp_dir("confirm_refs");
+    let db = root.join("atlas.db");
+    let code = [0x60, 0x01, 0x00];
+    AtlasStore::open(&db)
+        .unwrap()
+        .upsert_bytecode(&code, Some(&"11".repeat(20)), Some(7), "rpc", None)
+        .unwrap();
+    // Well-formed, but this contract is not verified.
+    let claim = serde_json::json!({
+        "address": "11".repeat(20), "codehash": keccak256_hex(&code), "match_type": "exact_match",
+    });
+    fs::create_dir_all(root.join("staging/sourcify-refs")).unwrap();
+    fs::write(
+        root.join("staging/sourcify-refs/claim.ndjson"),
+        claim.to_string(),
+    )
+    .unwrap();
+    let promote = |out: &str, more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--json", "--staging"])
+            .arg(root.join("staging"))
+            .arg("--segments")
+            .arg(root.join(out).join("segments"))
+            .arg("--index")
+            .arg(root.join(out).join("index"))
+            .args(more)
+            .output()
+            .unwrap()
+    };
+    let without_db = promote("a", &["--confirm-refs"]);
+    assert!(!without_db.status.success());
+    assert!(String::from_utf8_lossy(&without_db.stderr).contains("--db"));
+    assert!(!root.join("a").exists());
+
+    let db = db.to_str().unwrap();
+    for (out, flags, covered) in [
+        ("b", &["--db", db][..], 1),
+        ("c", &["--db", db, "--confirm-refs"][..], 0),
+    ] {
+        let run = promote(out, flags);
+        assert!(run.status.success());
+        let summary: PromotionSummary = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(summary.segments_promoted, covered);
+        assert_eq!(summary.segments_rejected, 1 - covered);
+        assert_eq!(summary.progress.totals.covered_unique_codehashes, covered);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Serve one request: an HTTP header, then `body` again and again until the client hangs up or has
+/// `limit` bytes. Returns the URL and how many bytes were sent.
+fn serve_once(
+    status: &'static str,
+    body: Vec<u8>,
+    limit: usize,
+) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/progress.json", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+        while !request.next().unwrap().unwrap().is_empty() {}
+        stream
+            .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut sent = 0;
+        while sent < limit && stream.write_all(&body).is_ok() {
+            sent += body.len();
+        }
+        sent
+    });
+    (url, server)
+}
+
+#[test]
+fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
+    let root = temp_dir("show_url");
+    let indexed = root.join("indexed.ndjson");
+    let row = |n: u64| {
+        format!(
+            "{{\"chain_id\":1,\"address\":\"0x{n:040x}\",\"codehash\":\"0x{n:064x}\",\
+             \"block_number\":{},\"bytecode_ref\":{{\"kind\":\"rpc\"}}}}\n",
+            n * 2
+        )
+    };
+    // Every second block: 2,999 gaps, more than a report lists.
+    fs::write(&indexed, (1..=3_000).map(row).collect::<String>()).unwrap();
+    let report = root.join("progress.json");
+    let rollup = Command::new(cli_bin())
+        .args(["progress", "rollup", "--indexed"])
+        .arg(&indexed)
+        .arg("--out")
+        .arg(&report)
+        .output()
+        .unwrap();
+    assert!(rollup.status.success(), "{rollup:?}");
+    let body = fs::read(&report).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["indexed_blocks"]["omitted_gaps"], 1_999);
+    assert_eq!(parsed["indexed_blocks"]["omitted_gap_blocks"], 1_999);
+
+    let show = |url: &str| {
+        Command::new(cli_bin())
+            .args(["progress", "show", "--url", url])
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap()
+    };
+    let len = body.len();
+    let (url, server) = serve_once("200 OK", body, len);
+    let shown = show(&url);
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(shown.stdout, rollup.stdout);
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(text.contains("(3000 range(s), 2999 gap(s))"), "{text}");
+    server.join().unwrap();
+
+    // Spaces are valid at the start of a JSON text, so only the size can stop this one.
+    let limit = 256 << 20;
+    let (url, server) = serve_once("200 OK", vec![b' '; 1 << 20], limit);
+    let refused = show(&url);
+    assert!(!refused.status.success());
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(message.contains("larger than 16777216 bytes"), "{message}");
+    assert!(server.join().unwrap() < limit);
+
+    // A URL that signs a private object works until it expires, so no message may repeat it.
+    let (text, text_server) = serve_once("200 OK", b"no report".to_vec(), 1);
+    let (expired, expired_server) = serve_once("403 Forbidden", b"expired".to_vec(), 1);
+    let closed = "http://127.0.0.1:1/progress.json".to_string();
+    for (url, cause) in [
+        (text, "invalid ProgressReport"),
+        (expired, "403 Forbidden"),
+        (closed, "failed to fetch"),
+    ] {
+        let failed = show(&format!("{url}?signature=SECRET"));
+        assert!(!failed.status.success());
+        let message = String::from_utf8(failed.stderr).unwrap();
+        assert!(message.contains(cause), "{message}");
+        assert!(message.contains(&url), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+    text_server.join().unwrap();
+    expired_server.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// An exit code of 0 would tell whoever cleans up `staging/` that every bundle was judged.
+#[cfg(unix)]
+#[test]
+fn promote_fails_after_its_work_if_the_machine_could_not_check_a_bundle() {
+    let root = temp_dir("not_checked");
+    let bundles = root.join("staging/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let db = root.join("atlas.db");
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let mut store = AtlasStore::open(&db).unwrap();
+    let codehash = store
+        .upsert_bytecode(&code, None, None, "rpc", None)
+        .unwrap()
+        .codehash;
+    drop(store);
+    let bundle = serde_json::json!({
+        "schema_version": 1, "codehash": codehash, "submitter": "someone", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+        "sources": {"A.sol": "contract A {}"},
+    });
+    fs::write(bundles.join("a.json"), bundle.to_string()).unwrap();
+
+    let promote = |more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--solc", "true"])
+            .args(more)
+            .arg("--staging")
+            .arg(root.join("staging"))
+            .arg("--segments")
+            .arg(root.join("segments"))
+            .arg("--index")
+            .arg(root.join("index"))
+            .arg("--db")
+            .arg(&db)
+            .env("TMPDIR", root.join("missing"))
+            .output()
+            .unwrap()
+    };
+    let out = promote(&["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["bundles_not_checked"], 1);
+    assert_eq!(summary["bundles_rejected"], 0);
+    assert!(root.join("index/progress.json").is_file());
+    let message = String::from_utf8(out.stderr).unwrap();
+    for part in [
+        "1 of 1 bundles were neither accepted nor rejected",
+        "a.json",
+        "os error 2",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let out = promote(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("rejected=0 not_checked=1"), "{text}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Staging expires after a promotion. Whoever only has `segments/` must be able to check a claim.
+#[cfg(unix)]
+#[test]
+fn a_promoted_bundle_can_be_verified_again_without_staging() {
+    let root = temp_dir("kept_bundle");
+    let bundles = root.join("staging/alice/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let solc = root.join("solc");
+    let output = r#"{"contracts": {"A.sol": {"A": {"metadata": "{\"compiler\":{\"version\":\"0.8.26+commit.8a97fa7a\"}}", "evm": {"deployedBytecode": {"object": "608060405200"}}}}}}"#;
+    let script = format!("#!/bin/sh\n[ \"$1\" = --version ] || cat > /dev/null\necho '{output}'\n");
+    fs::write(&solc, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&solc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db = root.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let stored = store.upsert_bytecode(&code, None, None, "rpc", None);
+    let codehash = stored.unwrap().codehash;
+    drop(store);
+    let bundle = |source: &str| {
+        serde_json::json!({
+            "schema_version": 1, "codehash": codehash, "submitter": "alice", "license": "MIT",
+            "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+            "sources": {"A.sol": source},
+        })
+        .to_string()
+    };
+    let source = "// SPDX-License-Identifier: MIT\ncontract A { /* the work of a contributor */ }";
+    fs::write(bundles.join("a.json"), bundle(source)).unwrap();
+    let foreign = "// SPDX-License-Identifier: BUSL-1.1\ncontract A {}";
+    fs::write(bundles.join("0-foreign.json"), bundle(foreign)).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args(["dataset", "promote", "--staging"])
+        .arg(root.join("staging"))
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("accepted=1 skipped_duplicate=0 rejected=1"));
+    fs::remove_dir_all(root.join("staging")).unwrap();
+
+    let kept: Vec<_> = fs::read_dir(root.join("segments/bundles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let read = |json: &str| serde_json::from_str::<SubmissionBundle>(json).unwrap();
+    let kept_json = fs::read_to_string(&kept[0]).unwrap();
+    assert_eq!(read(&kept_json), read(&bundle(source)));
+    // The digest is that of the published file, so everybody can check it.
+    let name = format!(
+        "{}.json",
+        evm_store::verify::sha256_hex(kept_json.as_bytes())
+    );
+    assert_eq!(kept[0].file_name().unwrap().to_str(), Some(&name[..]));
+    let out = Command::new(cli_bin())
+        .args(["verify-submission", "--json", "--submission"])
+        .arg(&kept[0])
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["tier"], "bytecode_exact", "{report}");
+
+    // If the bundle gets lost, nobody can do that any more, and the next promotion says so.
+    let line = format!("without a published bundle: 1 contracts, the first is {codehash}");
+    let promote = || {
+        let out = Command::new(cli_bin())
+            .current_dir(&root)
+            .args(["dataset", "promote", "--staging", "staging"])
+            .args(["--segments", "segments", "--index", "index"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(!promote().contains("published bundle"));
+    fs::remove_file(&kept[0]).unwrap();
+    let text = promote();
+    assert!(text.contains(&line), "{text}");
     let _ = fs::remove_dir_all(&root);
 }

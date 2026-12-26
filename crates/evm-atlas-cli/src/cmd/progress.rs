@@ -1,9 +1,12 @@
+use crate::util::{http_client, print, read_answer, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
+use evm_store::dataset::{
+    check_chain, check_replaces, lock_indexes_of, use_bucket_paths, write_json_atomic,
+};
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -31,15 +34,20 @@ pub struct RollupArgs {
     /// Optional .ndjson / .ndjson.zst files or directories of VerifiedSubmissionRecord rows.
     #[arg(long = "submissions")]
     pub submissions: Vec<PathBuf>,
-    /// Target EVM chain ID to aggregate.
+    /// Chain to aggregate. The report in --out must not be one of another chain
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     /// Optional output path for index/progress.json.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Optional output path for index/manifest.json.
+    /// Optional output path for index/manifest.json. If the file exists, every segment that it lists
+    /// must be among the inputs, or nothing is written. Segments in ../segments/ of its directory are
+    /// listed by their path in the bucket (segments/...), others as they are given.
     #[arg(long)]
     pub manifest_out: Option<PathBuf>,
+    /// SHA-256 of a segment that was removed on purpose and may be missing (repeatable).
+    #[arg(long, value_name = "SHA256", requires = "manifest_out")]
+    pub withdrawn: Vec<String>,
     /// Print progress report as JSON instead of an ASCII progress dashboard.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -69,17 +77,30 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 fn run_rollup(args: RollupArgs) -> Result<()> {
-    let (report, manifest) = rollup_segments(
+    let outputs: Vec<&Path> = [&args.out, &args.manifest_out]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    let _locks = lock_indexes_of(&outputs)?;
+    if let Some(out_path) = &args.out {
+        check_chain(out_path, args.chain_id)?;
+    }
+    let (report, mut manifest) = rollup_segments(
         &args.indexed,
         &args.sourcify,
         &args.submissions,
         args.chain_id,
     )?;
 
+    if let Some(manifest_path) = &args.manifest_out {
+        check_replaces(manifest_path, &manifest, &args.withdrawn)?;
+    }
     if let Some(out_path) = &args.out {
         write_json_atomic(out_path, &report)?;
     }
     if let Some(manifest_path) = &args.manifest_out {
+        use_bucket_paths(&mut manifest, manifest_path)?;
         write_json_atomic(manifest_path, &manifest)?;
     }
 
@@ -88,7 +109,7 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
     } else {
         render_progress_summary(&report)
     };
-    write_stdout_ignore_broken_pipe(&output)
+    print(&output)
 }
 
 fn run_show(args: ShowArgs) -> Result<()> {
@@ -105,20 +126,22 @@ fn run_show(args: ShowArgs) -> Result<()> {
         serde_json::from_str(&raw)
             .with_context(|| format!("invalid ProgressReport JSON in {}", file_path.display()))?
     } else if let Some(url) = &args.url {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
-        let resp = client
+        let resp = http_client()?
             .get(url)
             .send()
+            .map_err(reqwest::Error::without_url);
+        let url = without_credentials(url);
+        let resp = resp
             .with_context(|| format!("failed to fetch {url}"))?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("HTTP error fetching {url}"))?;
-        resp.json::<ProgressReport>()
+        let raw = read_answer(resp).with_context(|| format!("failed to read {url}"))?;
+        serde_json::from_slice(&raw)
             .with_context(|| format!("invalid ProgressReport JSON from {url}"))?
     } else {
         let db_path = args.db.unwrap_or_else(|| PathBuf::from("data/atlas.db"));
-        let store = AtlasStore::open(&db_path)?;
+        let store = AtlasStore::open_existing(&db_path)?;
         store.progress_report()?
     };
 
@@ -127,30 +150,5 @@ fn run_show(args: ShowArgs) -> Result<()> {
     } else {
         render_progress_summary(&report)
     };
-    write_stdout_ignore_broken_pipe(&output)
-}
-
-fn write_json_atomic<T: serde::Serialize>(path: &PathBuf, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
-}
-
-fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(err.into());
-    }
-    Ok(())
+    print(&output)
 }

@@ -8,8 +8,9 @@ use std::path::PathBuf;
 #[derive(clap::Args)]
 pub struct Args {
     /// Hex bytecode string (0x...), @path/to/file.hex, or - for stdin
+    #[arg(conflicts_with_all = ["address", "codehash"])]
     pub bytecode: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "codehash")]
     pub address: Option<String>,
     #[arg(long)]
     pub codehash: Option<String>,
@@ -35,17 +36,15 @@ pub fn run(args: Args) -> Result<()> {
     let bytes = if let Some(bc) = args.bytecode {
         load_bytecode_arg(&bc)?
     } else {
-        let store = AtlasStore::open(&args.db)?;
+        let store = AtlasStore::open_existing(&args.db)?;
         if let Some(addr) = args.address {
             store
-                .get_by_address(&addr)?
+                .bytecode_by_address(&addr)?
                 .with_context(|| format!("contract not found in store for address {addr}"))?
-                .raw_bytecode
         } else if let Some(ch) = args.codehash {
             store
-                .get_by_codehash(&ch)?
+                .bytecode_by_codehash(&ch)?
                 .with_context(|| format!("contract not found in store for codehash {ch}"))?
-                .raw_bytecode
         } else {
             bail!("provide bytecode, --address, or --codehash");
         }

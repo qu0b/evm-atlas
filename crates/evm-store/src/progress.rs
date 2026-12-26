@@ -9,18 +9,21 @@
 //! into a single deduplicated `codehash -> best_tier` global progress report (`index/progress.json`)
 //! and content-addressed segment manifest (`index/manifest.json`).
 
-use crate::verify::{VerificationTier, is_allowed_submission_license, sha256_hex};
-use crate::{AtlasStore, normalize_address, normalize_hex_lower};
-use anyhow::{Context, Result, bail};
+use crate::segment::{
+    Address, Codehash, NO_ADDRESS, Row, collect_segment_files, parse_codehash, read_segment,
+};
+use crate::verify::VerificationTier;
+use crate::{AtlasStore, MAINNET, chain_of_addresses, normalize_address};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// External canonical pointer for a runtime bytecode blob (avoids duplicating Xatu/Sourcify data).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BytecodeRef {
     Xatu {
         network: String,
@@ -60,10 +63,49 @@ impl BytecodeRef {
             Self::Blob { .. } => "blob",
         }
     }
+
+    /// Every text with its name.
+    pub(crate) fn texts(&self) -> [(&'static str, Option<&String>); 4] {
+        const NONE: (&str, Option<&String>) = ("", None);
+        match self {
+            Self::Xatu {
+                network,
+                table,
+                partition,
+                url,
+            } => [
+                ("network", Some(network)),
+                ("table", Some(table)),
+                ("partition", partition.as_ref()),
+                ("url", url.as_ref()),
+            ],
+            Self::Sourcify {
+                chain_id: _,
+                address,
+                match_type,
+            } => [
+                ("address", Some(address)),
+                ("match_type", match_type.as_ref()),
+                NONE,
+                NONE,
+            ],
+            Self::Rpc {
+                block_number: _,
+                tx_hash,
+            } => [("tx_hash", tx_hash.as_ref()), NONE, NONE, NONE],
+            Self::Blob { sha256, url, cid } => [
+                ("sha256", Some(sha256)),
+                ("url", url.as_ref()),
+                ("cid", cid.as_ref()),
+                NONE,
+            ],
+        }
+    }
 }
 
 /// One row of an indexed-contract segment (`segments/indexed/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexedContractRef {
     #[serde(default = "default_chain_id")]
     pub chain_id: u64,
@@ -76,6 +118,7 @@ pub struct IndexedContractRef {
 
 /// One row of an upstream Sourcify reference segment (`segments/sourcify-refs/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourcifyRef {
     #[serde(default = "default_chain_id")]
     pub chain_id: u64,
@@ -92,6 +135,7 @@ pub struct SourcifyRef {
 
 /// One row of a promoted verified-submission segment (`segments/submissions/*.ndjson[.zst]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedSubmissionRecord {
     pub codehash: String,
     pub tier: VerificationTier,
@@ -107,6 +151,7 @@ pub struct VerifiedSubmissionRecord {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector_f1: Option<f64>,
+    /// Digest of the published bundle, see [`crate::verify::SubmissionBundle::published`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_sha256: Option<String>,
 }
@@ -151,8 +196,23 @@ pub struct BlockCoverage {
     pub min_block: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_block: Option<u64>,
+    /// Everything between the listed gaps, so the omitted ones are inside these ranges.
     pub ranges: Vec<[u64; 2]>,
+    /// The longest gaps, at most [`MAX_LISTED_GAPS`], in the order of the blocks.
     pub gaps: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_gaps: u64,
+    /// Number of blocks in the omitted gaps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_gap_blocks: u64,
+}
+
+/// Many blocks create no contract, so an index of all of them has more than a million gaps. The
+/// report is a summary that is fetched as a whole, and must not grow with the chain.
+const MAX_LISTED_GAPS: usize = 1000;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,598 +290,411 @@ fn pct(num: u64, den: u64) -> f64 {
     }
 }
 
-fn is_valid_codehash(norm: &str) -> bool {
-    norm.len() == 66 && norm.starts_with("0x") && norm[2..].bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for input in inputs {
-        if input.is_file() {
-            files.push(input.clone());
-        } else if input.is_dir() {
-            collect_dir_recursive(input, &mut files)?;
-        } else {
-            bail!("segment path does not exist: {}", input.display());
-        }
-    }
-    files.sort();
-    files.dedup();
-    Ok(files)
-}
-
-fn collect_dir_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_dir_recursive(&path, out)?;
-        } else if is_ndjson_segment(&path) {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn is_ndjson_segment(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    !name.starts_with('.')
-        && (name.ends_with(".ndjson")
-            || name.ends_with(".jsonl")
-            || name.ends_with(".ndjson.zst")
-            || name.ends_with(".jsonl.zst"))
-}
-
-fn read_segment_bytes(path: &Path) -> Result<(Vec<u8>, String, String, u64)> {
-    let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let transport_sha256 = sha256_hex(&raw);
-    let compressed_bytes = raw.len() as u64;
-    let is_zst = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".zst"));
-    let decompressed = if is_zst {
-        zstd::stream::decode_all(raw.as_slice())
-            .with_context(|| format!("failed to zstd-decode {}", path.display()))?
-    } else {
-        raw
-    };
-    let content_sha256 = sha256_hex(&decompressed);
-    Ok((
-        decompressed,
-        transport_sha256,
-        content_sha256,
-        compressed_bytes,
-    ))
-}
-
 fn compute_block_coverage(blocks: &BTreeSet<u64>) -> BlockCoverage {
-    let Some(&min_block) = blocks.first() else {
+    let (Some(&min_block), Some(&max_block)) = (blocks.first(), blocks.last()) else {
         return BlockCoverage::default();
     };
-    let Some(&max_block) = blocks.last() else {
-        return BlockCoverage::default();
-    };
-    let mut ranges: Vec<[u64; 2]> = Vec::new();
-    let mut iter = blocks.iter().copied();
-    let mut start = iter.next().unwrap();
-    let mut prev = start;
-    for b in iter {
-        if b == prev.saturating_add(1) {
-            prev = b;
-        } else {
-            ranges.push([start, prev]);
-            start = b;
-            prev = b;
-        }
-    }
-    ranges.push([start, prev]);
+    let mut gaps: Vec<[u64; 2]> = blocks
+        .iter()
+        .zip(blocks.iter().skip(1))
+        .filter(|&(before, after)| after - before > 1)
+        .map(|(before, after)| [before + 1, after - 1])
+        .collect();
 
-    let mut gaps = Vec::new();
-    for win in ranges.windows(2) {
-        let gap_start = win[0][1].saturating_add(1);
-        let gap_end = win[1][0].saturating_sub(1);
-        if gap_start <= gap_end {
-            gaps.push([gap_start, gap_end]);
-        }
+    let mut omitted = Vec::new();
+    if gaps.len() > MAX_LISTED_GAPS {
+        gaps.sort_unstable_by_key(|&[first, last]| (Reverse(last - first), first));
+        omitted = gaps.split_off(MAX_LISTED_GAPS);
+        gaps.sort_unstable();
     }
+
+    let mut ranges = Vec::with_capacity(gaps.len() + 1);
+    let mut start = min_block;
+    for &[first, last] in &gaps {
+        ranges.push([start, first - 1]);
+        start = last + 1;
+    }
+    ranges.push([start, max_block]);
 
     BlockCoverage {
         min_block: Some(min_block),
         max_block: Some(max_block),
         ranges,
         gaps,
+        omitted_gaps: omitted.len() as u64,
+        omitted_gap_blocks: omitted.iter().map(|[first, last]| last - first + 1).sum(),
     }
 }
 
-#[derive(Debug, Clone)]
 struct CodehashState {
+    codehash: Codehash,
     tier: VerificationTier,
     submitter: Option<String>,
     model: Option<String>,
 }
 
+/// How much a row says about which code an address has now, in rising order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Evidence {
+    Reference,
+    Indexed,
+    IndexedInBlock,
+}
+
+impl Evidence {
+    fn indexed(block: Option<u64>) -> Self {
+        match block {
+            Some(_) => Self::IndexedInBlock,
+            None => Self::Indexed,
+        }
+    }
+}
+
+/// What one row says about the code at an address. There can be tens of millions of these, so they
+/// have 40 bytes: codehash and source are positions in the tables of [`Rollup`], and the block is
+/// split into halves, high one first, which orders like the number and needs no padding.
+#[derive(Debug, Clone)]
+struct Sighting<A> {
+    address: A,
+    block: [u32; 2],
+    codehash: u32,
+    source: u32,
+    evidence: Evidence,
+}
+
+/// How many rows are collected before the superseded ones are dropped for the first time. Small in
+/// tests, so that they cover it.
+const FIRST_COMPACTION: usize = if cfg!(test) { 64 } else { 1 << 20 };
+
+/// Everything known so far, by address (`A`) and codehash.
+struct Rollup<A> {
+    codehash_ids: HashMap<Codehash, u32>,
+    codehashes: Vec<CodehashState>,
+    sources: Vec<String>,
+    /// Can have several rows for one address until [`Rollup::compact`]. A hash table would need
+    /// about three times the memory: part of it is empty, and it exists twice while it grows.
+    sightings: Vec<Sighting<A>>,
+    compact_at: usize,
+    blocks: BTreeSet<u64>,
+    dedup_stats: DedupStats,
+}
+
+impl<A: Ord> Rollup<A> {
+    fn new() -> Self {
+        Self {
+            codehash_ids: HashMap::new(),
+            codehashes: Vec::new(),
+            sources: Vec::new(),
+            sightings: Vec::new(),
+            compact_at: FIRST_COMPACTION,
+            blocks: BTreeSet::new(),
+            dedup_stats: DedupStats::default(),
+        }
+    }
+
+    fn see_codehash(&mut self, codehash: Codehash) -> u32 {
+        *self.codehash_ids.entry(codehash).or_insert_with(|| {
+            self.codehashes.push(CodehashState {
+                codehash,
+                tier: VerificationTier::Unresolved,
+                submitter: None,
+                model: None,
+            });
+            (self.codehashes.len() - 1) as u32
+        })
+    }
+
+    fn see_address(
+        &mut self,
+        address: A,
+        evidence: Evidence,
+        block: Option<u64>,
+        codehash: u32,
+        source: &str,
+    ) {
+        self.blocks.extend(block);
+        let source = match self.sources.iter().position(|s| s == source) {
+            Some(at) => at,
+            None => {
+                self.sources.push(source.to_string());
+                self.sources.len() - 1
+            }
+        } as u32;
+        let block = block.unwrap_or(0);
+        self.sightings.push(Sighting {
+            address,
+            block: [(block >> 32) as u32, block as u32],
+            codehash,
+            source,
+            evidence,
+        });
+        if self.sightings.len() >= self.compact_at {
+            self.compact();
+            // Twice what is left, so that sorting stays a small part of the work.
+            self.compact_at = FIRST_COMPACTION.max(2 * self.sightings.len());
+        }
+    }
+
+    /// Keep one row per address. An address has one code, although it can get another one
+    /// (`CREATE2` after `SELFDESTRUCT`, EIP-7702). The newest indexed row counts. Without an
+    /// indexed row, a Sourcify reference does. Rows that contradict each other in the same block
+    /// are ordered by content, so the result does not depend on the order of the files.
+    fn compact(&mut self) {
+        let (codehashes, sources) = (&self.codehashes, &self.sources);
+        let by_content = |a: &Sighting<A>, b: &Sighting<A>| -> Ordering {
+            let codehash = |s: &Sighting<A>| &codehashes[s.codehash as usize].codehash;
+            let source = |s: &Sighting<A>| &sources[s.source as usize];
+            codehash(a)
+                .cmp(codehash(b))
+                .then_with(|| source(a).cmp(source(b)))
+        };
+        // The row that counts comes first, and `dedup_by` keeps the first one.
+        self.sightings.sort_unstable_by(|a, b| {
+            a.address
+                .cmp(&b.address)
+                .then_with(|| (b.evidence, b.block).cmp(&(a.evidence, a.block)))
+                .then_with(|| by_content(b, a))
+        });
+        self.sightings
+            .dedup_by(|next, kept| next.address == kept.address);
+    }
+
+    fn see_submission(
+        &mut self,
+        codehash: Codehash,
+        tier: VerificationTier,
+        submitter: Option<String>,
+        model: Option<String>,
+    ) {
+        let Some(&id) = self.codehash_ids.get(&codehash) else {
+            self.dedup_stats.unindexed_submissions_skipped += 1;
+            return;
+        };
+        let current = &mut self.codehashes[id as usize];
+        if current.tier == VerificationTier::SourcifyRef {
+            self.dedup_stats.sourcify_superseded_submissions_skipped += 1;
+        } else if tier.rank() <= current.tier.rank() {
+            self.dedup_stats.duplicate_submissions_skipped += 1;
+        } else {
+            current.tier = tier;
+            current.submitter = submitter;
+            current.model = model;
+        }
+    }
+
+    fn finish(mut self, chain_id: u64) -> ProgressReport {
+        self.compact();
+        let mut address_counts = vec![0u64; self.codehashes.len()];
+        let mut source_counts = vec![0u64; self.sources.len()];
+        for sighting in &self.sightings {
+            address_counts[sighting.codehash as usize] += 1;
+            source_counts[sighting.source as usize] += 1;
+        }
+
+        let mut tiers = TierBreakdown::default();
+        let mut contributors: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut models: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (state, &addresses) in self.codehashes.iter().zip(&address_counts) {
+            let bucket = match state.tier {
+                VerificationTier::SourcifyRef => &mut tiers.sourcify_ref,
+                VerificationTier::BytecodeExact => &mut tiers.bytecode_exact,
+                VerificationTier::BytecodeExecMatch => &mut tiers.bytecode_exec_match,
+                VerificationTier::RevmEquivalent => &mut tiers.revm_equivalent,
+                VerificationTier::CandidateCompiled => &mut tiers.candidate_compiled,
+                VerificationTier::Unresolved => &mut tiers.unresolved,
+            };
+            bucket.unique_codehashes += 1;
+            bucket.addresses += addresses;
+            for (name, totals) in [
+                (&state.submitter, &mut contributors),
+                (&state.model, &mut models),
+            ] {
+                if let Some(name) = name {
+                    let total = totals.entry(name.clone()).or_default();
+                    total.0 += 1;
+                    total.1 += addresses;
+                }
+            }
+        }
+
+        let unique_codehashes = self.codehashes.len() as u64;
+        let total_addresses = self.sightings.len() as u64;
+        let covered_unique_codehashes = unique_codehashes - tiers.unresolved.unique_codehashes;
+        let covered_addresses = total_addresses - tiers.unresolved.addresses;
+        let unverified_unique_codehashes = unique_codehashes - tiers.sourcify_ref.unique_codehashes;
+        let decompiled_non_sourcify =
+            covered_unique_codehashes - tiers.sourcify_ref.unique_codehashes;
+        ProgressReport {
+            schema_version: 1,
+            chain_id,
+            indexed_blocks: compute_block_coverage(&self.blocks),
+            totals: ProgressTotals {
+                unique_codehashes,
+                total_addresses,
+                unverified_unique_codehashes,
+                covered_unique_codehashes,
+                covered_addresses,
+                unique_coverage_pct: pct(covered_unique_codehashes, unique_codehashes),
+                address_coverage_pct: pct(covered_addresses, total_addresses),
+                unverified_backlog_covered_pct: pct(
+                    decompiled_non_sourcify,
+                    unverified_unique_codehashes,
+                ),
+            },
+            tiers,
+            by_bytecode_source: self
+                .sources
+                .into_iter()
+                .zip(source_counts)
+                .filter(|(_, count)| *count > 0)
+                .collect(),
+            contributors: attribution(contributors),
+            models: attribution(models),
+            dedup_stats: self.dedup_stats,
+        }
+    }
+}
+
+fn attribution(totals: BTreeMap<String, (u64, u64)>) -> Vec<AttributionEntry> {
+    let mut entries: Vec<AttributionEntry> = totals
+        .into_iter()
+        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
+            name,
+            unique_codehashes,
+            addresses,
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.unique_codehashes
+            .cmp(&a.unique_codehashes)
+            .then_with(|| b.addresses.cmp(&a.addresses))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries
+}
+
 /// Deterministically roll up indexed contract refs, Sourcify refs, and verified submissions
 /// into a deduplicated [`ProgressReport`] and content-addressed [`SegmentManifest`].
+///
+/// Rows of other chains are checked, but do not count. The manifest describes whole files.
 pub fn rollup_segments(
     indexed_inputs: &[PathBuf],
     sourcify_inputs: &[PathBuf],
     submission_inputs: &[PathBuf],
     chain_id: u64,
 ) -> Result<(ProgressReport, SegmentManifest)> {
-    let indexed_files = collect_segment_files(indexed_inputs)?;
-    let sourcify_files = collect_segment_files(sourcify_inputs)?;
-    let submission_files = collect_segment_files(submission_inputs)?;
-
-    let mut manifest_entries = Vec::new();
-    // codehash -> set of unique addresses pointing to it
-    let mut codehash_addresses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    // address -> (codehash, bytecode_source) to ensure each address is counted once cleanly
-    let mut address_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut blocks: BTreeSet<u64> = BTreeSet::new();
-    let mut states: BTreeMap<String, CodehashState> = BTreeMap::new();
-    let mut dedup_stats = DedupStats::default();
-
-    // 1. Indexed contract references (Xatu / Sourcify / RPC / Blob)
-    for path in &indexed_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-        let mut seg_min_blk: Option<u64> = None;
-        let mut seg_max_blk: Option<u64> = None;
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: IndexedContractRef = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid IndexedContractRef at {}:{}",
-                    path.display(),
-                    line_no + 1
-                )
-            })?;
-            if row.chain_id != chain_id {
-                continue;
-            }
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            let addr = normalize_address(&row.address);
-            if let Some(b) = row.block_number {
-                blocks.insert(b);
-                seg_min_blk = Some(seg_min_blk.map_or(b, |m| m.min(b)));
-                seg_max_blk = Some(seg_max_blk.map_or(b, |m| m.max(b)));
-            }
-            let source_name = row.bytecode_ref.source_name().to_string();
-            if let Some((prev_ch, _)) = address_map.insert(addr.clone(), (ch.clone(), source_name))
-                && prev_ch != ch
-                && let Some(prev_set) = codehash_addresses.get_mut(&prev_ch)
-            {
-                prev_set.remove(&addr);
-            }
-            codehash_addresses
-                .entry(ch.clone())
-                .or_default()
-                .insert(addr);
-            states.entry(ch.clone()).or_insert(CodehashState {
-                tier: VerificationTier::Unresolved,
-                submitter: None,
-                model: None,
-            });
-            seg_codehashes.insert(ch);
-            row_count += 1;
+    let mut rollup = Rollup::<Address>::new();
+    let mut segments = Vec::new();
+    // Submissions come last: they only count for codehashes that are known by then.
+    for (inputs, kind) in [
+        (indexed_inputs, SegmentKind::Indexed),
+        (sourcify_inputs, SegmentKind::SourcifyRefs),
+        (submission_inputs, SegmentKind::Submissions),
+    ] {
+        for path in collect_segment_files(inputs)? {
+            segments.push(read_segment(&path, kind, |row| match row {
+                Row::Indexed {
+                    chain_id: chain,
+                    address,
+                    codehash,
+                    block_number,
+                    source,
+                } if chain == chain_id => {
+                    let codehash = rollup.see_codehash(codehash);
+                    rollup.see_address(
+                        address,
+                        Evidence::indexed(block_number),
+                        block_number,
+                        codehash,
+                        source,
+                    );
+                }
+                Row::Sourcify {
+                    chain_id: chain,
+                    address,
+                    codehash,
+                } if chain == chain_id => {
+                    let id = rollup.see_codehash(codehash);
+                    rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
+                    if address != NO_ADDRESS {
+                        rollup.see_address(address, Evidence::Reference, None, id, "sourcify");
+                    }
+                }
+                Row::Submission { codehash, record } => rollup.see_submission(
+                    codehash,
+                    record.tier,
+                    Some(record.submitter),
+                    record.model,
+                ),
+                Row::Indexed { .. } | Row::Sourcify { .. } => {}
+            })?);
         }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::Indexed,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: seg_min_blk,
-            max_block: seg_max_blk,
-            cid: None,
-        });
     }
-
-    // 2. Sourcify verified references (Tier S — zero source duplication)
-    for path in &sourcify_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: SourcifyRef = serde_json::from_str(line).with_context(|| {
-                format!("invalid SourcifyRef at {}:{}", path.display(), line_no + 1)
-            })?;
-            if row.chain_id != chain_id {
-                continue;
-            }
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            let addr = normalize_address(&row.address);
-            address_map
-                .entry(addr.clone())
-                .or_insert_with(|| (ch.clone(), "sourcify".to_string()));
-            codehash_addresses
-                .entry(ch.clone())
-                .or_default()
-                .insert(addr);
-            states.insert(
-                ch.clone(),
-                CodehashState {
-                    tier: VerificationTier::SourcifyRef,
-                    submitter: None,
-                    model: None,
-                },
-            );
-            seg_codehashes.insert(ch);
-            row_count += 1;
-        }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::SourcifyRefs,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: None,
-            max_block: None,
-            cid: None,
-        });
-    }
-
-    // 3. Verified decompilation / source submissions (T0..T3; never duplicate Sourcify or lower tiers)
-    for path in &submission_files {
-        let (decompressed, sha256, content_sha256, compressed_bytes) = read_segment_bytes(path)?;
-        let text = std::str::from_utf8(&decompressed)
-            .with_context(|| format!("non-UTF-8 segment {}", path.display()))?;
-        let mut row_count = 0u64;
-        let mut seg_codehashes = BTreeSet::new();
-
-        for (line_no, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let row: VerifiedSubmissionRecord = serde_json::from_str(line).with_context(|| {
-                format!(
-                    "invalid VerifiedSubmissionRecord at {}:{}",
-                    path.display(),
-                    line_no + 1
-                )
-            })?;
-            let ch = normalize_hex_lower(&row.codehash);
-            if !is_valid_codehash(&ch) {
-                bail!(
-                    "invalid codehash {:?} at {}:{}",
-                    row.codehash,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            if !is_allowed_submission_license(&row.license) {
-                bail!(
-                    "disallowed license {:?} at {}:{}",
-                    row.license,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            if matches!(
-                row.tier,
-                VerificationTier::Unresolved | VerificationTier::SourcifyRef
-            ) {
-                bail!(
-                    "invalid submission tier {:?} at {}:{} (submissions must be T0..T3)",
-                    row.tier,
-                    path.display(),
-                    line_no + 1
-                );
-            }
-            row_count += 1;
-            seg_codehashes.insert(ch.clone());
-
-            let Some(current) = states.get_mut(&ch) else {
-                dedup_stats.unindexed_submissions_skipped += 1;
-                continue;
-            };
-            if current.tier == VerificationTier::SourcifyRef {
-                dedup_stats.sourcify_superseded_submissions_skipped += 1;
-                continue;
-            }
-            if row.tier.rank() <= current.tier.rank() {
-                dedup_stats.duplicate_submissions_skipped += 1;
-                continue;
-            }
-            current.tier = row.tier;
-            current.submitter = Some(row.submitter);
-            current.model = row.model;
-        }
-
-        manifest_entries.push(SegmentManifestEntry {
-            kind: SegmentKind::Submissions,
-            path: path.to_string_lossy().into_owned(),
-            sha256,
-            content_sha256,
-            compressed_bytes,
-            uncompressed_bytes: decompressed.len() as u64,
-            row_count,
-            unique_codehashes: seg_codehashes.len() as u64,
-            min_block: None,
-            max_block: None,
-            cid: None,
-        });
-    }
-
-    let report = finalize_progress(
-        chain_id,
-        &blocks,
-        &codehash_addresses,
-        &address_map,
-        &states,
-        dedup_stats,
-    );
     let manifest = SegmentManifest {
         schema_version: 1,
-        segments: manifest_entries,
+        segments,
     };
-    Ok((report, manifest))
-}
-
-fn finalize_progress(
-    chain_id: u64,
-    blocks: &BTreeSet<u64>,
-    codehash_addresses: &BTreeMap<String, BTreeSet<String>>,
-    address_map: &BTreeMap<String, (String, String)>,
-    states: &BTreeMap<String, CodehashState>,
-    dedup_stats: DedupStats,
-) -> ProgressReport {
-    let mut tiers = TierBreakdown::default();
-    let mut contributors_acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut models_acc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-
-    for (ch, st) in states {
-        let addr_count = codehash_addresses
-            .get(ch)
-            .map_or(0u64, |set| set.len() as u64);
-        let bucket = match st.tier {
-            VerificationTier::SourcifyRef => &mut tiers.sourcify_ref,
-            VerificationTier::BytecodeExact => &mut tiers.bytecode_exact,
-            VerificationTier::BytecodeExecMatch => &mut tiers.bytecode_exec_match,
-            VerificationTier::RevmEquivalent => &mut tiers.revm_equivalent,
-            VerificationTier::CandidateCompiled => &mut tiers.candidate_compiled,
-            VerificationTier::Unresolved => &mut tiers.unresolved,
-        };
-        bucket.unique_codehashes += 1;
-        bucket.addresses += addr_count;
-
-        if let Some(sub) = &st.submitter {
-            let entry = contributors_acc.entry(sub.clone()).or_default();
-            entry.0 += 1;
-            entry.1 += addr_count;
-        }
-        if let Some(model) = &st.model {
-            let entry = models_acc.entry(model.clone()).or_default();
-            entry.0 += 1;
-            entry.1 += addr_count;
-        }
-    }
-
-    let mut by_bytecode_source: BTreeMap<String, u64> = BTreeMap::new();
-    for (_, src) in address_map.values() {
-        *by_bytecode_source.entry(src.clone()).or_default() += 1;
-    }
-
-    let unique_codehashes = states.len() as u64;
-    let total_addresses = address_map.len() as u64;
-    let covered_unique_codehashes =
-        unique_codehashes.saturating_sub(tiers.unresolved.unique_codehashes);
-    let covered_addresses = total_addresses.saturating_sub(tiers.unresolved.addresses);
-    let unverified_unique_codehashes =
-        unique_codehashes.saturating_sub(tiers.sourcify_ref.unique_codehashes);
-    let decompiled_non_sourcify =
-        covered_unique_codehashes.saturating_sub(tiers.sourcify_ref.unique_codehashes);
-
-    let totals = ProgressTotals {
-        unique_codehashes,
-        total_addresses,
-        unverified_unique_codehashes,
-        covered_unique_codehashes,
-        covered_addresses,
-        unique_coverage_pct: pct(covered_unique_codehashes, unique_codehashes),
-        address_coverage_pct: pct(covered_addresses, total_addresses),
-        unverified_backlog_covered_pct: pct(decompiled_non_sourcify, unverified_unique_codehashes),
-    };
-
-    let mut contributors: Vec<AttributionEntry> = contributors_acc
-        .into_iter()
-        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
-            name,
-            unique_codehashes,
-            addresses,
-        })
-        .collect();
-    contributors.sort_by(|a, b| {
-        b.unique_codehashes
-            .cmp(&a.unique_codehashes)
-            .then_with(|| b.addresses.cmp(&a.addresses))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let mut models: Vec<AttributionEntry> = models_acc
-        .into_iter()
-        .map(|(name, (unique_codehashes, addresses))| AttributionEntry {
-            name,
-            unique_codehashes,
-            addresses,
-        })
-        .collect();
-    models.sort_by(|a, b| {
-        b.unique_codehashes
-            .cmp(&a.unique_codehashes)
-            .then_with(|| b.addresses.cmp(&a.addresses))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    ProgressReport {
-        schema_version: 1,
-        chain_id,
-        indexed_blocks: compute_block_coverage(blocks),
-        totals,
-        tiers,
-        by_bytecode_source,
-        contributors,
-        models,
-        dedup_stats,
-    }
+    Ok((rollup.finish(chain_id), manifest))
 }
 
 impl AtlasStore {
     /// Compute an overarching [`ProgressReport`] directly from the local SQLite store
     /// (`bytecodes`, `addresses`, `verified_ground_truth`, and `decompilations`).
     pub fn progress_report(&self) -> Result<ProgressReport> {
-        let mut codehash_addresses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut address_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut blocks: BTreeSet<u64> = BTreeSet::new();
-        let mut states: BTreeMap<String, CodehashState> = BTreeMap::new();
+        // One snapshot for all tables, because another process may be adding contracts.
+        let _snapshot = self.conn.unchecked_transaction()?;
+        // Addresses stay text: `ingest-jsonl` stores whatever the input calls an address.
+        let mut rollup = Rollup::<String>::new();
 
-        {
-            let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let ch = normalize_hex_lower(&row?);
-                codehash_addresses.entry(ch.clone()).or_default();
-                states.entry(ch).or_insert(CodehashState {
-                    tier: VerificationTier::Unresolved,
-                    submitter: None,
-                    model: None,
-                });
-            }
+        let mut stmt = self.conn.prepare("SELECT codehash FROM bytecodes")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
         }
 
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT address, codehash, block_number, source FROM addresses")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (addr_raw, ch_raw, blk_opt, src) = row?;
-                let addr = normalize_address(&addr_raw);
-                let ch = normalize_hex_lower(&ch_raw);
-                if let Some(b) = blk_opt
-                    && b >= 0
-                {
-                    blocks.insert(b as u64);
-                }
-                address_map.insert(addr.clone(), (ch.clone(), src));
-                codehash_addresses
-                    .entry(ch.clone())
-                    .or_default()
-                    .insert(addr);
-                states.entry(ch).or_insert(CodehashState {
-                    tier: VerificationTier::Unresolved,
-                    submitter: None,
-                    model: None,
-                });
-            }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, codehash, block_number, source FROM addresses")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let address = normalize_address(row.get_ref(0)?.as_str()?);
+            let codehash = rollup.see_codehash(parse_codehash(row.get_ref(1)?.as_str()?)?);
+            let block = row
+                .get::<_, Option<i64>>(2)?
+                .and_then(|b| u64::try_from(b).ok());
+            rollup.see_address(
+                address,
+                Evidence::indexed(block),
+                block,
+                codehash,
+                row.get_ref(3)?.as_str()?,
+            );
         }
 
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT codehash FROM verified_ground_truth")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let ch = normalize_hex_lower(&row?);
-                if let Some(st) = states.get_mut(&ch) {
-                    st.tier = VerificationTier::SourcifyRef;
-                }
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash FROM verified_ground_truth WHERE source_provider GLOB 'sourcify*'",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = rollup.see_codehash(parse_codehash(row.get_ref(0)?.as_str()?)?);
+            rollup.codehashes[id as usize].tier = VerificationTier::SourcifyRef;
         }
 
-        let mut dedup_stats = DedupStats::default();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT codehash, pass_name, model FROM decompilations ORDER BY created_at ASC, codehash ASC")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (ch_raw, pass_name, model) = row?;
-                let ch = normalize_hex_lower(&ch_raw);
-                let tier = infer_local_pass_tier(&pass_name);
-                let Some(st) = states.get_mut(&ch) else {
-                    dedup_stats.unindexed_submissions_skipped += 1;
-                    continue;
-                };
-                if st.tier == VerificationTier::SourcifyRef {
-                    dedup_stats.sourcify_superseded_submissions_skipped += 1;
-                    continue;
-                }
-                if tier.rank() <= st.tier.rank() {
-                    dedup_stats.duplicate_submissions_skipped += 1;
-                    continue;
-                }
-                st.tier = tier;
-                st.model = Some(model);
-            }
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash, pass_name, model FROM decompilations \
+             ORDER BY created_at ASC, codehash ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            rollup.see_submission(
+                parse_codehash(row.get_ref(0)?.as_str()?)?,
+                infer_local_pass_tier(row.get_ref(1)?.as_str()?),
+                None,
+                Some(row.get(2)?),
+            );
         }
 
-        Ok(finalize_progress(
-            1,
-            &blocks,
-            &codehash_addresses,
-            &address_map,
-            &states,
-            dedup_stats,
-        ))
+        Ok(rollup.finish(chain_of_addresses(&self.conn)?.unwrap_or(MAINNET)))
     }
 }
 
@@ -847,6 +720,11 @@ fn ascii_bar(pct_val: f64, width: usize) -> String {
     let filled = ((clamped / 100.0) * width as f64).round() as usize;
     let filled = filled.min(width);
     format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+}
+
+/// Reports also come from a URL (`progress show --url`), and a terminal obeys control characters.
+fn printable(name: &str) -> String {
+    name.replace(char::is_control, "\u{fffd}")
 }
 
 /// Render a concise, deterministic ASCII overarching progress dashboard for terminal output.
@@ -885,18 +763,33 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
         non_sourcify_done,
         t.unverified_unique_codehashes,
     );
+    // The lines above count candidates as covered. A source whose functions do nothing gets T3 if it
+    // has the right selectors, so say how much of the coverage is no more than that.
+    let candidates = report.tiers.candidate_compiled.unique_codehashes;
+    if candidates > 0 {
+        let candidates_pct = pct(candidates, t.unique_codehashes);
+        let _ = writeln!(
+            out,
+            "  Of these, T3 only : {} {candidates_pct:6.2}% ({candidates}/{}) same interface, \
+             behavior not compared",
+            ascii_bar(candidates_pct, 24),
+            t.unique_codehashes,
+        );
+    }
 
     if let (Some(min_b), Some(max_b)) = (
         report.indexed_blocks.min_block,
         report.indexed_blocks.max_block,
     ) {
+        // Each omitted gap splits one of the listed ranges.
+        let omitted = report.indexed_blocks.omitted_gaps;
         let _ = writeln!(
             out,
             "  Indexed blocks    : {}..={} ({} range(s), {} gap(s))",
             min_b,
             max_b,
-            report.indexed_blocks.ranges.len(),
-            report.indexed_blocks.gaps.len()
+            (report.indexed_blocks.ranges.len() as u64).saturating_add(omitted),
+            (report.indexed_blocks.gaps.len() as u64).saturating_add(omitted),
         );
     }
 
@@ -947,7 +840,7 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
     if !report.by_bytecode_source.is_empty() {
         let _ = writeln!(out, "\nBytecode index sources (addresses):");
         for (src, count) in &report.by_bytecode_source {
-            let _ = writeln!(out, "  {src:<16} {count}");
+            let _ = writeln!(out, "  {:<16} {count}", printable(src));
         }
     }
 
@@ -957,7 +850,9 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
             let _ = writeln!(
                 out,
                 "  {:<24} {:>8} codehashes | {:>10} addresses",
-                c.name, c.unique_codehashes, c.addresses
+                printable(&c.name),
+                c.unique_codehashes,
+                c.addresses
             );
         }
     }
@@ -968,7 +863,9 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
             let _ = writeln!(
                 out,
                 "  {:<24} {:>8} codehashes | {:>10} addresses",
-                m.name, m.unique_codehashes, m.addresses
+                printable(&m.name),
+                m.unique_codehashes,
+                m.addresses
             );
         }
     }
@@ -993,6 +890,7 @@ pub fn render_progress_summary(report: &ProgressReport) -> String {
 mod tests {
     use super::*;
     use crate::verify::keccak256_hex;
+    use std::fs;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1002,6 +900,96 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Blocks with `count` gaps between them, of 1 to 1,500 blocks in mixed order.
+    fn blocks_with_gaps(count: u64) -> BTreeSet<u64> {
+        let mut block = 1_000;
+        let mut blocks = BTreeSet::from([block]);
+        for i in 0..count {
+            block += 2 + i * 7 % 1_500;
+            blocks.insert(block);
+        }
+        blocks
+    }
+
+    #[test]
+    fn block_coverage_lists_the_longest_gaps_and_counts_the_others() {
+        for count in [0, 1, 999, 1_000, 1_001, 5_000] {
+            let blocks = blocks_with_gaps(count);
+            let coverage = compute_block_coverage(&blocks);
+            let (min, max) = (coverage.min_block.unwrap(), coverage.max_block.unwrap());
+            let size = |[first, last]: &[u64; 2]| last - first + 1;
+
+            assert_eq!(coverage.gaps.len() as u64, count.min(1_000));
+            assert_eq!(coverage.omitted_gaps, count.saturating_sub(1_000));
+
+            // Ranges and gaps take turns and cover every block once.
+            assert_eq!(coverage.ranges.len(), coverage.gaps.len() + 1);
+            let mut next = min;
+            for (i, range) in coverage.ranges.iter().enumerate() {
+                for part in [Some(range), coverage.gaps.get(i)].into_iter().flatten() {
+                    assert_eq!(part[0], next);
+                    assert!(part[1] >= part[0]);
+                    next = part[1] + 1;
+                }
+            }
+            assert_eq!(next, max + 1);
+
+            // Listed gaps have no indexed block, and the numbers account for all others.
+            let listed: u64 = coverage.gaps.iter().map(size).sum();
+            assert!(
+                coverage
+                    .gaps
+                    .iter()
+                    .all(|&[first, last]| blocks.range(first..=last).next().is_none())
+            );
+            assert_eq!(
+                blocks.len() as u64 + listed + coverage.omitted_gap_blocks,
+                max - min + 1
+            );
+
+            // No omitted gap is longer than a listed one.
+            let mut all: Vec<u64> = (0..count).map(|i| 1 + i * 7 % 1_500).collect();
+            all.sort_unstable_by_key(|&n| Reverse(n));
+            all.truncate(1_000);
+            assert_eq!(listed, all.iter().sum::<u64>());
+
+            let json = serde_json::to_string_pretty(&coverage).unwrap();
+            assert!(json.len() < 150_000, "{} bytes", json.len());
+            assert_eq!(json.contains("omitted"), count > 1_000);
+            assert_eq!(
+                serde_json::from_str::<BlockCoverage>(&json).unwrap(),
+                coverage
+            );
+        }
+    }
+
+    #[test]
+    fn block_coverage_accepts_every_block_number() {
+        assert_eq!(
+            compute_block_coverage(&BTreeSet::new()),
+            BlockCoverage::default()
+        );
+        let coverage = compute_block_coverage(&BTreeSet::from([0, u64::MAX]));
+        assert_eq!(coverage.ranges, [[0, 0], [u64::MAX, u64::MAX]]);
+        assert_eq!(coverage.gaps, [[1, u64::MAX - 1]]);
+    }
+
+    #[test]
+    fn summary_counts_omitted_gaps() {
+        let mut rollup = Rollup::<u64>::new();
+        rollup.blocks = blocks_with_gaps(5_000);
+        let mut report = rollup.finish(1);
+        let summary = render_progress_summary(&report);
+        assert!(
+            summary.contains("(5001 range(s), 5000 gap(s))"),
+            "{summary}"
+        );
+
+        // A report can come from anywhere.
+        report.indexed_blocks.omitted_gaps = u64::MAX;
+        render_progress_summary(&report);
     }
 
     #[test]
@@ -1229,7 +1217,98 @@ mod tests {
         assert!(rendered.contains("75.00% (3/4)"));
         assert!(rendered.contains("80.00% (4/5)"));
         assert!(rendered.contains("alice"));
+        assert!(rendered.contains("duplicate=1 sourcify_superseded=1 unindexed=1"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rows_of_other_chains_are_listed_but_do_not_count() {
+        let root = temp_dir("chains");
+        let mut inputs = Vec::new();
+        for (name, more) in [
+            (
+                "indexed",
+                r#""bytecode_ref":{"kind":"rpc"},"block_number":7"#,
+            ),
+            ("sourcify", r#""match_type":"match""#),
+        ] {
+            let (address, codehash) = ("11".repeat(20), "22".repeat(32));
+            let row = format!(
+                r#"{{"chain_id":10,"address":"0x{address}","codehash":"0x{codehash}",{more}}}"#
+            );
+            inputs.push([root.join(format!("{name}.ndjson"))]);
+            fs::write(&inputs.last().unwrap()[0], row).unwrap();
+        }
+        let roll_up = |chain| rollup_segments(&inputs[0], &inputs[1], &[], chain).unwrap();
+        let (report, manifest) = roll_up(1);
+        assert_eq!(report, Rollup::<Address>::new().finish(1));
+        assert_eq!(manifest.segments.len(), 2);
+        assert!(manifest.segments.iter().all(|s| s.row_count == 1));
+        assert_eq!(roll_up(10).0.totals.covered_addresses, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_contract_is_credited_to_the_first_submission_of_its_best_tier() {
+        use VerificationTier::{BytecodeExact, BytecodeExecMatch, CandidateCompiled};
+        let mut rollup = Rollup::<u8>::new();
+        // Two addresses have the last contract.
+        for (address, code) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 5)] {
+            let id = rollup.see_codehash([code; 32]);
+            rollup.see_address(address, Evidence::Indexed, None, id, "rpc");
+        }
+        for (code, tier, name) in [
+            (1, CandidateCompiled, "zoe"),
+            (1, BytecodeExact, "bob"),
+            (1, BytecodeExact, "eve"),
+            (1, BytecodeExecMatch, "eve"),
+            (2, BytecodeExecMatch, "bob"),
+            (3, BytecodeExact, "zoe"),
+            (4, BytecodeExact, "alice"),
+            (5, CandidateCompiled, "carl"),
+        ] {
+            let model = Some(format!("model of {name}"));
+            rollup.see_submission([code; 32], tier, Some(name.into()), model);
+        }
+        let report = rollup.finish(1);
+        // Most contracts first, then most addresses, then by name.
+        let expected = [
+            ("bob", 2, 2),
+            ("carl", 1, 2),
+            ("alice", 1, 1),
+            ("zoe", 1, 1),
+        ];
+        let credited = |entries: &[AttributionEntry], prefix: &str| {
+            let expected = expected.map(|(name, unique_codehashes, addresses)| AttributionEntry {
+                name: format!("{prefix}{name}"),
+                unique_codehashes,
+                addresses,
+            });
+            assert_eq!(entries, expected);
+        };
+        credited(&report.contributors, "");
+        credited(&report.models, "model of ");
+        assert_eq!(report.dedup_stats.duplicate_submissions_skipped, 2);
+    }
+
+    #[test]
+    fn the_summary_leaves_out_what_is_empty() {
+        let shown = render_progress_summary(&Rollup::<Address>::new().finish(1));
+        for heading in ["sources", "contributors", "Models", "Deduplication"] {
+            assert!(!shown.contains(heading), "{shown}");
+        }
+        assert!(!shown.contains('#'), "{shown}");
+    }
+
+    #[test]
+    fn stored_code_without_an_address_counts_as_a_contract() {
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        let code = [0x60, 0x01, 0x00];
+        store
+            .upsert_bytecode(&code, None, None, "rpc", None)
+            .unwrap();
+        let totals = store.progress_report().unwrap().totals;
+        assert_eq!((totals.unique_codehashes, totals.total_addresses), (1, 0));
     }
 
     #[test]
@@ -1301,5 +1380,288 @@ mod tests {
         assert_eq!(report.tiers.bytecode_exact.unique_codehashes, 1);
         assert_eq!(report.tiers.bytecode_exact.addresses, 2);
         assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
+    }
+
+    #[test]
+    fn the_first_of_two_equal_results_in_a_catalog_is_credited() {
+        for (code, times) in [
+            (1, ["2026-01-02", "2026-01-01"]),
+            (2, ["2026-01-01", "2026-01-02"]),
+        ] {
+            let mut store = AtlasStore::open_in_memory().unwrap();
+            let contract = store
+                .upsert_bytecode(&[0x60, code, 0x00], None, None, "rpc", None)
+                .unwrap();
+            for (model, time) in times.iter().enumerate() {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO decompilations (codehash, pass_name, model, source_code, created_at) \
+                         VALUES (?1, 't0_exact', ?2, 'contract C {}', ?3)",
+                        (&contract.codehash, format!("model {model}"), time),
+                    )
+                    .unwrap();
+            }
+            let report = store.progress_report().unwrap();
+            let credited: Vec<&str> = report.models.iter().map(|m| m.name.as_str()).collect();
+            let first = times.iter().position(|t| *t == "2026-01-01").unwrap();
+            assert_eq!(credited, [format!("model {first}")]);
+            assert_eq!(report.dedup_stats.duplicate_submissions_skipped, 1);
+        }
+    }
+
+    /// Roll up `(address, block, code)` rows, one file each, and `(address, code)` references.
+    fn roll_up(indexed: &[(u8, Option<u64>, u8)], refs: &[(u8, u8)]) -> ProgressReport {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = temp_dir(&format!("addresses_{n}"));
+        let address = |a: u8| format!("0x{}", hex::encode([a; 20]));
+        let codehash = |c: u8| format!("0x{}", hex::encode([c; 32]));
+        let mut inputs = [vec![], vec![]];
+        for (i, &(a, block_number, c)) in indexed.iter().enumerate() {
+            let row = IndexedContractRef {
+                chain_id: 1,
+                address: address(a),
+                codehash: codehash(c),
+                block_number,
+                bytecode_ref: BytecodeRef::Rpc {
+                    block_number,
+                    tx_hash: None,
+                },
+            };
+            inputs[0].push((format!("i{i}.ndjson"), serde_json::to_string(&row)));
+        }
+        for (i, &(a, c)) in refs.iter().enumerate() {
+            let row = SourcifyRef {
+                chain_id: 1,
+                address: address(a),
+                codehash: codehash(c),
+                match_type: "match".into(),
+                compiler: None,
+                compiler_version: None,
+                metadata_cid: None,
+            };
+            inputs[1].push((format!("s{i}.ndjson"), serde_json::to_string(&row)));
+        }
+        let [indexed, refs] = inputs.map(|files| -> Vec<PathBuf> {
+            files
+                .into_iter()
+                .map(|(name, row)| {
+                    fs::write(root.join(&name), row.unwrap()).unwrap();
+                    root.join(name)
+                })
+                .collect()
+        });
+        let (report, _) = rollup_segments(&indexed, &refs, &[], 1).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        // Every address counts in exactly one tier and one source.
+        let t = &report.tiers;
+        assert_eq!(
+            t.sourcify_ref.addresses + t.unresolved.addresses,
+            report.totals.total_addresses
+        );
+        assert_eq!(
+            report.by_bytecode_source.values().sum::<u64>(),
+            report.totals.total_addresses
+        );
+        assert_eq!(report.totals.covered_addresses, t.sourcify_ref.addresses);
+        report
+    }
+
+    #[test]
+    fn an_address_counts_once_with_its_newest_code() {
+        // Redeployed: code 1, later code 2, which is verified (by a reference without address).
+        let rows = [(9, None, 1), (9, Some(5), 1), (9, Some(8), 2)];
+        let report = roll_up(&rows, &[(0, 2)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_addresses, 1);
+        assert_eq!(report.totals.unique_codehashes, 2);
+        // The other way round, only code that is gone is verified.
+        let report = roll_up(&rows, &[(0, 1)]);
+        assert_eq!(report.totals.covered_addresses, 0);
+        assert_eq!(report.totals.covered_unique_codehashes, 1);
+    }
+
+    #[test]
+    fn a_reference_adds_an_address_only_if_the_index_does_not_have_it() {
+        // The index says that address 9 has other code than the reference claims.
+        let report = roll_up(&[(9, None, 1)], &[(9, 2)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_addresses, 0);
+        assert_eq!(report.by_bytecode_source["rpc"], 1);
+
+        let report = roll_up(&[(9, None, 1)], &[(8, 1)]);
+        assert_eq!(report.totals.covered_addresses, 2);
+        assert_eq!(report.by_bytecode_source["sourcify"], 1);
+
+        // References without a known address are no addresses, however many there are.
+        let report = roll_up(&[(9, None, 1)], &[(0, 2), (0, 3)]);
+        assert_eq!(report.totals.total_addresses, 1);
+        assert_eq!(report.totals.covered_unique_codehashes, 2);
+    }
+
+    #[test]
+    fn the_report_does_not_depend_on_the_order_of_the_files() {
+        // Includes contradictions: two codes in one block, and two references for one address.
+        let mut indexed = vec![
+            (1, Some(5), 1),
+            (1, Some(7), 2),
+            (1, Some(7), 3),
+            (1, None, 4),
+            (2, None, 5),
+            (2, None, 6),
+            (3, Some(1), 1),
+        ];
+        let mut refs = vec![(1, 1), (4, 2), (4, 5), (0, 6), (3, 3)];
+        let expected = roll_up(&indexed, &refs);
+        for _ in 0..indexed.len() {
+            indexed.rotate_left(1);
+            refs.rotate_left(1);
+            assert_eq!(roll_up(&indexed, &refs), expected);
+            indexed.reverse();
+            assert_eq!(roll_up(&indexed, &refs), expected);
+            indexed.reverse();
+        }
+    }
+
+    /// The rows of one address arrive far apart and in any order. Compares with the obvious way to
+    /// do this, a table with the best row of each address.
+    #[test]
+    fn dropping_superseded_rows_early_changes_nothing() {
+        const ADDRESSES: u64 = 300;
+        let mut state = 1u64;
+        let mut random = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        // The halves of a block number are compared separately, so some differ only in one half.
+        let blocks = [
+            0,
+            1,
+            7,
+            1 << 32,
+            (1 << 32) + 7,
+            7 << 32,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        // In another order than their names have.
+        let sources = ["xatu", "rpc", "sourcify", "blob"];
+
+        let mut rollup = Rollup::<Address>::new();
+        let mut best = HashMap::new();
+        for _ in 0..20_000 {
+            let n = random(ADDRESSES);
+            let mut address = [0; 20];
+            address[12..].copy_from_slice(&n.to_be_bytes());
+            let codehash = [random(40) as u8; 32];
+            // Some addresses only have references, some never a block, and some only block 0.
+            let indexed = n % 4 > 0 && random(4) > 0;
+            let choices = [0, 0, 1, 8][(n % 4) as usize];
+            let block =
+                (indexed && choices > 0 && random(4) > 0).then(|| blocks[random(choices) as usize]);
+            let (evidence, source) = if indexed {
+                (Evidence::indexed(block), sources[random(4) as usize])
+            } else {
+                (Evidence::Reference, "sourcify")
+            };
+
+            let id = rollup.see_codehash(codehash);
+            rollup.see_address(address, evidence, block, id, source);
+            let row = (indexed, block, codehash, source);
+            let current = best.entry(address).or_insert(row);
+            *current = row.max(*current);
+
+            // The memory depends on the number of addresses, not on the number of rows.
+            assert!(rollup.sightings.len() < FIRST_COMPACTION.max(2 * best.len()));
+        }
+        assert_eq!(best.len() as u64, ADDRESSES);
+
+        rollup.compact();
+        let kept: Vec<_> = rollup
+            .sightings
+            .iter()
+            .map(|s| {
+                let block = (u64::from(s.block[0]) << 32) | u64::from(s.block[1]);
+                let row = (
+                    s.evidence != Evidence::Reference,
+                    (s.evidence == Evidence::IndexedInBlock).then_some(block),
+                    rollup.codehashes[s.codehash as usize].codehash,
+                    rollup.sources[s.source as usize].as_str(),
+                );
+                (s.address, row)
+            })
+            .collect();
+        let mut expected: Vec<_> = best.into_iter().collect();
+        expected.sort_unstable();
+        assert_eq!(kept, expected);
+    }
+
+    /// Mainnet has about 70 million addresses, so every 8 bytes here are half a gigabyte.
+    #[test]
+    fn a_sighting_has_40_bytes() {
+        assert_eq!(size_of::<Sighting<Address>>(), 40);
+    }
+
+    /// Selectors alone make a T3, so a summary has to tell such coverage from proven code. Reports
+    /// that were published before have the same `tiers`, and need no new field.
+    #[test]
+    fn the_summary_says_how_much_coverage_is_only_t3() {
+        let report = |tiers: &[VerificationTier]| {
+            let mut rollup = Rollup::<Address>::new();
+            for (byte, &tier) in (1u8..).zip(tiers) {
+                let id = rollup.see_codehash([byte; 32]);
+                rollup.see_address([byte; 20], Evidence::Indexed, None, id, "rpc");
+                rollup.see_submission([byte; 32], tier, None, None);
+            }
+            render_progress_summary(&rollup.finish(1))
+        };
+        use VerificationTier::*;
+        let line = |shown: &str| {
+            let mut lines = shown.lines().filter(|l| l.contains("T3 only"));
+            let line = lines.next().map(str::to_string);
+            assert_eq!(lines.next(), None);
+            line
+        };
+
+        let mixed = report(&[
+            BytecodeExact,
+            CandidateCompiled,
+            CandidateCompiled,
+            Unresolved,
+        ]);
+        assert!(mixed.contains("75.00% (3/4)"), "{mixed}");
+        let shown = line(&mixed).expect("candidates are not mentioned");
+        assert!(shown.contains("50.00% (2/4)"), "{shown}");
+        assert!(shown.contains("behavior not compared"), "{shown}");
+
+        // Nothing to warn about, whatever the other tiers are.
+        for proven in [
+            &[BytecodeExact, BytecodeExecMatch, RevmEquivalent, Unresolved][..],
+            &[Unresolved],
+            &[],
+        ] {
+            assert_eq!(line(&report(proven)), None);
+        }
+    }
+
+    #[test]
+    fn names_from_a_report_cannot_control_the_terminal() {
+        let name = "a\u{1b}[2J\nb\u{9b}c";
+        let entry = AttributionEntry {
+            name: name.into(),
+            unique_codehashes: 1,
+            addresses: 1,
+        };
+        let mut report = Rollup::<Address>::new().finish(1);
+        report.contributors = vec![entry.clone()];
+        report.models = vec![entry];
+        report.by_bytecode_source = BTreeMap::from([(name.into(), 1)]);
+        let shown = render_progress_summary(&report);
+        assert!(!shown.contains(|c: char| c.is_control() && c != '\n'));
+        assert_eq!(shown.matches("a\u{fffd}[2J\u{fffd}b\u{fffd}c").count(), 3);
     }
 }

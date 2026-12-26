@@ -2,10 +2,7 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
-    verify_submission_with_compiler,
-};
+use crate::verify::{VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/vyper/0.2.16.json"),
@@ -271,6 +268,31 @@ fn json_interfaces_have_the_form_that_the_version_reads() {
 }
 
 #[test]
+fn the_values_of_all_json_interfaces_are_limited_together() {
+    // `[0,0,...]` has as many values that are charged as separators.
+    let abi = |values: usize| format!("[0{}]", ",0".repeat(values - 1));
+    let input = |version: &str, sizes: &[usize]| {
+        let mut b = bundle(&fixtures().last().unwrap());
+        b.compiler_version = version.into();
+        b.sources = BTreeMap::from([(FILE.into(), String::new())]);
+        let files = sizes.iter().enumerate();
+        b.sources
+            .extend(files.map(|(i, &size)| (format!("interfaces/{i}.json"), abi(size))));
+        build_vyper_standard_json(&b)
+    };
+    let half = MAX_JSON_VALUES / 2;
+    for sizes in [&[MAX_JSON_VALUES][..], &[half, half]] {
+        input("0.3.10", sizes).unwrap();
+    }
+    for sizes in [&[MAX_JSON_VALUES + 1][..], &[half, half, 1]] {
+        let err = input("0.3.10", sizes).unwrap_err().to_string();
+        assert!(err.contains("JSON values"), "{err}");
+        // Only text for this version, which the compiler reads within its own limits.
+        input("0.4.3", sizes).unwrap();
+    }
+}
+
+#[test]
 fn the_compiler_input_is_ascii_json() {
     let value = json!({"é": "# © Curve \u{1f680} \\ \" \n"});
     let json = ascii_json(&value);
@@ -332,6 +354,19 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         assert_eq!(result.is_ok(), ok, "{claimed:?}");
     }
     assert!(read_changed(&|_, out| out["compiler"] = json!(null)).is_err());
+    // Vyper writes its prereleases in another way than Sourcify and the names of its binaries.
+    for (claimed, ok) in [
+        ("0.1.0-beta.17+commit.0671b7b", true),
+        ("0.1.0b17", true),
+        ("0.1.0-beta.16+commit.5e4a94a", false),
+        ("0.1.0", false),
+    ] {
+        let result = read_changed(&|b, out| {
+            b.compiler_version = claimed.into();
+            out["compiler"] = json!("vyper-0.1.0beta17");
+        });
+        assert_eq!(result.is_ok(), ok, "{claimed:?}");
+    }
 
     let err = read_changed(&|_, out| {
         let contract = out["contracts"][FILE].take();
@@ -464,6 +499,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use crate::verify::{Compilers, HostFault, keccak256_hex, verify_submission_with_compiler};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -593,8 +629,10 @@ mod with_fake_compiler {
         let old = fixtures().nth(2).unwrap();
         let orders = json!([old["output"], "hang"]);
         let (b, _) = printing(&old, &orders);
+        // The extra time for a busy machine is only for the first attempt.
         let limits = Limits {
-            time: Duration::from_secs(4),
+            cpu: Duration::from_secs(4),
+            time: Duration::from_secs(60),
             ..COMPILER_LIMITS
         };
         let vyper = with_vyper().vyper.unwrap();
@@ -611,7 +649,7 @@ mod with_fake_compiler {
                     });
                     assert_eq!(&result.unwrap(), first);
                     // An attempt with a limit of its own would end here at the earliest.
-                    assert!(started.elapsed() < used + limits.time);
+                    assert!(started.elapsed() < used + limits.cpu);
                 });
             }
         });
@@ -619,11 +657,14 @@ mod with_fake_compiler {
         // Without any result there is nothing to fall back to.
         let (b, _) = printing(&old, &json!("hang"));
         let limits = Limits {
-            time: Duration::from_secs(1),
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(3),
             ..limits
         };
+        let started = Instant::now();
         let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed() > Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
     }
 
     #[test]
@@ -636,9 +677,21 @@ mod with_fake_compiler {
         };
         // Never fall back to the bytecode of the submitter.
         let err = verify_submission_with_compiler(&b, &target, &only_solc).unwrap_err();
-        assert!(err.to_string().contains("--vyper"), "{err}");
+        assert!(format!("{err:#}").contains("--vyper"), "{err:#}");
+        assert!(err.is::<HostFault>());
         b.language = "solidity".into();
         let err = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap_err();
-        assert!(err.to_string().contains("--solc"), "{err}");
+        assert!(format!("{err:#}").contains("--solc"), "{err:#}");
+        assert!(err.is::<HostFault>());
+
+        // No option and no machine helps here, so the submission is refused.
+        for language in ["fe", "yul", "", "solidity ", "Vyper\n"] {
+            b.language = language.into();
+            for compilers in [&only_solc, &with_vyper()] {
+                let err = verify_submission_with_compiler(&b, &target, compilers).unwrap_err();
+                assert!(format!("{err:#}").contains("is not supported"), "{err:#}");
+                assert!(!err.is::<HostFault>(), "{language:?}");
+            }
+        }
     }
 }

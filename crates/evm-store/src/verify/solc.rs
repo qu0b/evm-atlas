@@ -5,10 +5,11 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_standard_json, validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, check_errors, is_release,
+    resolve_compiler, run_and_read, run_standard_json, solar_version, validate_source_path,
+    wanted_contract,
 };
-use super::{ImmutableRange, SubmissionBundle, solc_before_json};
+use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
@@ -35,7 +36,7 @@ const ALLOWED_SETTINGS: &[&str] = &[
 ];
 
 pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
-    let Some(given) = &submission.compiler_settings else {
+    let Some(mut settings) = used_settings(submission) else {
         let mut settings = Map::new();
         settings.insert(
             "optimizer".into(),
@@ -58,10 +59,6 @@ pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String,
             "compiler_settings replaces evm_version, optimizer_runs and via_ir; set one or the other"
         );
     }
-    let mut settings = given.clone();
-    // Present in settings copied from a compiler input or metadata file, without effect on code.
-    settings.remove("outputSelection");
-    settings.remove("compilationTarget");
     if let Some(key) = settings
         .keys()
         .find(|k| !ALLOWED_SETTINGS.contains(&k.as_str()))
@@ -131,25 +128,30 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
 
 /// Compile `submission.sources` with `solc`, a compiler or a directory of compilers by version.
 ///
-/// `is_target` tells whether a result is the wanted code. It only decides whether it is worth
-/// finding out where the result has digests of the source, which takes a second compilation.
+/// The target only decides whether it is worth finding out where the result has digests of the source,
+/// which takes a second compilation.
 pub fn compile_submission_with_solc(
     submission: &SubmissionBundle,
     solc: &Path,
-    is_target: impl Fn(&CompiledRuntime) -> bool,
+    target_runtime: &[u8],
 ) -> Result<CompiledRuntime> {
     let started = Instant::now();
-    let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
+    // A directory can have both for the same release.
+    let name = match solar_version(&submission.compiler_version) {
+        Some(_) => "solar",
+        None => "solc",
+    };
+    let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
     let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
-    let candidates = digest_candidates(&compiled);
-    if candidates.is_empty() || is_target(&compiled) {
+    let candidates = digest_candidates(&compiled, target_runtime.len());
+    if candidates.is_empty() || matches_bytecode(target_runtime, &compiled) {
         return Ok(compiled);
     }
     let with_candidates = CompiledRuntime {
         embedded_digests: candidates,
         ..compiled.clone()
     };
-    if !is_target(&with_candidates) {
+    if !matches_bytecode(target_runtime, &with_candidates) {
         return Ok(compiled);
     }
     // White space at the end of a file changes the digests and nothing else.
@@ -170,10 +172,17 @@ fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
         return solc_before_json::compile(submission, solc, limits);
     }
-    let output = run_standard_json("solc", solc, input, limits, |_| {})?;
-    let output: Value =
-        serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
-    read_solc_output(submission, &output)
+    run_and_read(
+        "solc",
+        solc,
+        &submission.compiler_version,
+        || run_standard_json("solc", solc, input, limits, |_| {}),
+        |output| {
+            let output = serde_json::from_slice(output)
+                .context("failed to parse solc standard-json stdout")?;
+            read_solc_output(submission, &output)
+        },
+    )
 }
 
 /// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.
@@ -205,8 +214,11 @@ pub(super) fn digest_at_end(compiled: &CompiledRuntime) -> Option<Range<usize>> 
 
 /// Everything in the code, except at its end, that looks like a digest. A constant can look the
 /// same, see [`with_digests`].
-fn digest_candidates(compiled: &CompiledRuntime) -> Vec<Range<usize>> {
-    if compiled.without_digest {
+///
+/// Nothing in code that has not the length of the target, because it cannot match. A target is as
+/// large as a chain allows, but a compiler prints megabytes.
+fn digest_candidates(compiled: &CompiledRuntime, target_len: usize) -> Vec<Range<usize>> {
+    if compiled.without_digest || compiled.runtime.len() != target_len {
         return Vec::new();
     }
     let code = &compiled.runtime;
@@ -226,7 +238,7 @@ pub(super) fn with_digests(
     if compiled.runtime.len() != changed.runtime.len() {
         return compiled;
     }
-    let mut digests = digest_candidates(&compiled);
+    let mut digests = digest_candidates(&compiled, changed.runtime.len());
     digests.retain(|range| {
         // Two hashes have almost no bytes in common. A constant that overlaps one has many.
         let same = range
@@ -256,14 +268,7 @@ pub(super) fn read_solc_output(
         bail!("solc used source {name:?}, which is not in the submission bundle");
     }
 
-    // `Name`, or `path/File.sol:Name` where several files declare the same name.
-    let (want_file, want_name) = match submission.contract_name.as_deref() {
-        Some(name) => match name.rsplit_once(':') {
-            Some((file, name)) => (Some(file), Some(name)),
-            None => (None, Some(name)),
-        },
-        None => (None, None),
-    };
+    let (want_file, want_name) = wanted_contract(submission);
     let contracts = output["contracts"]
         .as_object()
         .context("solc output missing `contracts` object")?;
@@ -313,7 +318,7 @@ pub(super) fn read_solc_output(
     let compiler_version = metadata["compiler"]["version"]
         .as_str()
         .context("solc metadata has no compiler version")?;
-    if release(&submission.compiler_version) != release(compiler_version) {
+    if !is_release(compiler_version, &submission.compiler_version) {
         bail!(
             "submission compiler_version {:?} does not match solc {compiler_version}",
             submission.compiler_version
@@ -346,6 +351,12 @@ fn read_references(
     out: &mut Vec<ImmutableRange>,
 ) -> Result<()> {
     for (key, references) in map.as_object().into_iter().flatten() {
+        if key.len() > MAX_NAME_LEN {
+            bail!(
+                "a name of {} bytes in solc output, and at most {MAX_NAME_LEN} are allowed",
+                key.len()
+            );
+        }
         for r in references.as_array().into_iter().flatten() {
             let field = |name: &str| {
                 r[name]
