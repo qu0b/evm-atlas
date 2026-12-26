@@ -11,6 +11,8 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    // `open` would create a missing catalog, and add tables to a database that is not one.
+    AtlasStore::open_existing(&args.db)?;
     let mut store = AtlasStore::open(&args.db)?;
     let hashes = store.list_codehashes()?;
     println!(
