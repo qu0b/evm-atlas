@@ -626,15 +626,15 @@ const FAILING: &[(&str, &[&str])] = &[
     ("nothing()", &["return;"]),
 ];
 
-/// Errors with a text, no known name, and data that is shorter, longer, or not what
-/// solc writes for the type.
+/// Errors with a text, and data that is shorter, longer, or not what solc writes for the type.
 const OTHER_FAILURES: &[&str] = &[
     "reason()",
-    "unlisted(uint256)",
     "cutOff(uint256)",
     "tooLong(uint256)",
     "dirty(uint256)",
 ];
+
+const REVERTS: &str = "assembly { revert(add(data, 32), mload(data)) }";
 
 /// The errors are given, because this is not about finding them.
 #[test]
@@ -649,6 +649,7 @@ fn custom_errors_are_reverted_with_their_arguments() {
     let functions = FAILING.iter().map(|row| row.0);
     let signatures: Vec<&str> = (functions.chain(errors))
         .chain(OTHER_FAILURES.iter().copied())
+        .chain(["unlisted(uint256)"])
         .collect();
     let rows = rows("Failing");
     assert_eq!(rows.len(), 6);
@@ -668,12 +669,33 @@ fn custom_errors_are_reverted_with_their_arguments() {
             let (_, body) = function(&with_errors, &selector(signature));
             assert_eq!(body, "", "{compiler} {signature}");
         }
-        // An error that is not declared cannot be named.
+        // An error that is not declared cannot be named, but its data is known.
+        let (_, unlisted) = function(&with_errors, &selector("unlisted(uint256)"));
+        let error = selector("Unlisted(uint256)");
+        let fails = format!("bytes memory data = abi.encodeWithSelector({error}, arg0); {REVERTS}");
+        assert!(unlisted.contains(&fails), "{compiler}: {unlisted}");
         analysis.symbolic.revert_selectors.clear();
         let without = skeleton(&code, &analysis, &signatures);
         for (signature, forms) in FAILING.iter().filter(|row| row.0 != "nothing()") {
-            assert!(forms[0].contains("revert"), "{signature}");
-            assert_eq!(function(&without, &selector(signature)).1, "", "{compiler}");
+            let [(_, named), (_, body)] =
+                [&with_errors, &without].map(|text| function(text, &selector(signature)));
+            assert_eq!(body.is_empty(), named.is_empty(), "{compiler}: {body}");
+            if body.is_empty() {
+                continue;
+            }
+            let error = errors.iter().find(|error| {
+                let (name, _) = error.split_once('(').unwrap();
+                forms[0].contains(&format!("revert {name}("))
+            });
+            let error = error.unwrap_or_else(|| panic!("{signature}"));
+            let fails = match error.ends_with("()") {
+                true => format!(
+                    "assembly {{ mstore(0, shl(224, {})) revert(0, 4) }}",
+                    selector(error)
+                ),
+                false => format!("bytes memory data = abi.encodeWithSignature(\"{error}\", "),
+            };
+            assert!(body.contains(&fails), "{compiler}: {body}");
         }
     }
     assert!(found >= 40, "{found}");
