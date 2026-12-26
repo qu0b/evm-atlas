@@ -1,12 +1,15 @@
 //! Data that compilers append to the code: creation code of contracts to deploy, strings, tables. It
 //! must not show up in the findings, and code that is hard to get to must not be taken for it.
 
+mod timing;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{SymbolicSummary, analyze_symbolic};
 use evm_re::proxy::ProxyKind;
 use evm_re::{analyze_bytecode, runnable_cfg};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 /// `Minted(uint256)`
 const MINTED: &str = "0x176b02bb2d12439ff7a20b59f402cca16c76f50508b13ef3166a600eb719354a";
@@ -1376,11 +1379,11 @@ fn many_jumps_with_many_stacks_are_too_many_paths() {
     for code in shapes {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        let start = Instant::now();
-        assert!(runnable_cfg(&insns, &cfg).blocks.contains_key(&0x5ff2));
+        let (runnable, spent) = timed(|| runnable_cfg(&insns, &cfg));
+        assert!(runnable.blocks.contains_key(&0x5ff2));
         // At most 0.1 s in a release build. The first two took 3 and 6 s there without the limit, and much longer in
         // a debug build.
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(spent < Duration::from_secs(10));
     }
 }
 
@@ -1456,12 +1459,8 @@ fn hostile_code_of_maximum_size_is_fast() {
     for code in shapes {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        // The fastest of three runs, because other work on the machine can stop one for a while.
-        let runs = std::array::from_fn::<_, 3, _>(|_| {
-            let start = Instant::now();
-            runnable_cfg(&insns, &cfg);
-            start.elapsed()
-        });
+        // The fastest of three runs, because other work on the machine can slow one down.
+        let runs = std::array::from_fn::<_, 3, _>(|_| timed(|| runnable_cfg(&insns, &cfg)).1);
         assert!(runs.into_iter().min() < Some(Duration::from_secs(1)));
     }
 }

@@ -1212,7 +1212,7 @@ fn constants(
             (op, &[b, a]) => of(a).zip(of(b)).and_then(|(low_a, low_b)| {
                 let (all_a, all_b) = (all_of(a), all_of(b));
                 let all = all_a.zip(all_b);
-                // The low bits of these depend on all bits of an operand.
+                // The low bits of these depend on all bits of an operand. Shifts by more than 32 bits are all alike.
                 let by = |by: Option<usize>| Some(u32::try_from(by?).unwrap_or(u32::MAX));
                 match op {
                     0x01 => result(
@@ -1229,7 +1229,8 @@ fn constants(
                     ),
                     0x04 => all.map(|(a, b)| (a.checked_div(b).unwrap_or(0), true)),
                     0x06 => all.map(|(a, b)| (a.checked_rem(b).unwrap_or(0), true)),
-                    0x0a => by(all_b).and_then(|b| {
+                    0x0a => all_b.and_then(|b| {
+                        let b = u32::try_from(b).ok()?;
                         result(low_a.wrapping_pow(b), all_a.and_then(|a| a.checked_pow(b)))
                     }),
                     0x16 => Some((low_a & low_b, all_a.or(all_b).is_some())),
@@ -1269,7 +1270,7 @@ fn constants(
 
 /// The low 64 bits of a constant.
 fn low_word(insn: &Instruction) -> Option<usize> {
-    let bytes = match insn.immediate.as_slice() {
+    let bytes = match &insn.immediate[..] {
         [] if insn.opcode.byte != 0x5f => return None,
         bytes => &bytes[bytes.len().saturating_sub(8)..],
     };

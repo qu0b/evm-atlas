@@ -7,6 +7,7 @@ mod evm;
 use evm::{Call, Rng, Word, compute, run};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::{Instruction, disassemble};
+use evm_re::opcode::decode_opcode;
 use evm_re::{analyze_bytecode, keccak256_hex, runnable_cfg, runnable_code};
 use std::collections::BTreeSet;
 
@@ -777,4 +778,178 @@ fn copied_code_that_random_jumps_get_to_is_kept() {
     }
     // Both happen often enough for this to mean something.
     assert!(runs > 200 && left_out > 2_000, "{runs} {left_out}");
+}
+
+/// `2 ** bits + more`, modulo 2^256.
+fn near_power(bits: usize, more: Word) -> Word {
+    let mut bytes = [0; 32];
+    bytes[31 - bits / 8] = 1 << (bits % 8);
+    compute(0x01, &[Word::from_bytes(&bytes), more]).unwrap()
+}
+
+fn push32(code: &mut Vec<u8>, value: Word) {
+    code.push(0x7f);
+    code.extend(value.bytes());
+}
+
+/// PUSH1 5; PUSH2 tail; PUSH0; CODECOPY
+const COPY_TAIL: [u8; 7] = [0x60, 5, 0x61, 0, 0, 0x5f, 0x39];
+
+/// Checks a program that starts with [`COPY_TAIL`] and leaves `value` on the stack. It gets an `ADD` of what
+/// is missing to the address of its last `JUMPDEST; CALLER; SELFDESTRUCT`, and a `JUMP`, in a block of its
+/// own if `splits`. The copy states these last bytes as data, but the jump lands there.
+///
+/// Returns whether the engine knows the address: then the report leaves the code out if the jump goes one byte
+/// further, where no `JUMPDEST` is.
+fn is_kept_and_known(mut code: Vec<u8>, value: Word, argument: Word, splits: bool) -> bool {
+    let to = code.len() + 33 + 1 + usize::from(splits) + 1 + 2;
+    let add = code.len() + 33;
+    push32(
+        &mut code,
+        compute(0x03, &[Word::from(to as u64), value]).unwrap(),
+    );
+    code.push(0x01);
+    code.extend(splits.then_some(0x5b));
+    code.extend([0x56, 0x60, 0x00, 0x5b, 0x33, 0xff]);
+    [code[3], code[4]] = u16::try_from(to - 2).unwrap().to_be_bytes();
+
+    let call = Call {
+        code: &code,
+        input: &argument.bytes(),
+        value: Word::default(),
+        caller: Word::MAX,
+        pool: &[],
+    };
+    let ran = run(&call, &mut Rng::new(0), 200);
+    assert_eq!(ran.last(), Some(&(to + 2)), "{}", hex::encode(&code));
+    let is_kept = |code: &[u8]| analyze_bytecode(code).0.symbolic.selfdestruct_count == 1;
+    assert!(is_kept(&code), "{to} runs in {}", hex::encode(&code));
+    code[add - 1] ^= 1;
+    !is_kept(&code)
+}
+
+/// What the engine computes from constants has to be what the EVM computes, or it has to say that it does not
+/// know. A wrong address of a jump hides the code that really runs.
+#[test]
+fn copied_code_at_a_computed_address_is_kept() {
+    let mut rng = Rng::new(33);
+    let near = [Word::default(), 1.into(), 2.into(), Word::MAX];
+    let (mut programs, mut known) = (0, 0);
+    'programs: while programs < 3_000 {
+        let argument = Word::from(rng.pick(&[0, 1, 7, 1 << 40]));
+        let mut code = COPY_TAIL.to_vec();
+        let mut stack: Vec<Word> = Vec::new();
+        let mut steps = 1 + rng.below(4);
+        while steps > 0 || stack.len() > 1 {
+            if rng.below(6) == 0 {
+                code.push(0x5b); // The rest is in another block.
+            }
+            if stack.len() < 2 || steps > 0 && rng.below(3) == 0 {
+                steps = steps.saturating_sub(1);
+                match rng.below(12) {
+                    0 => {
+                        stack.push(Word::from(code.len() as u64));
+                        code.push(0x58); // PC
+                    }
+                    1 => {
+                        stack.push(argument);
+                        code.extend([0x5f, 0x35]);
+                    }
+                    _ => {
+                        // Around the sizes at which a number of the engine or of the EVM ends.
+                        let bits = rng.pick(&[8, 31, 32, 63, 64, 65, 128, 192, 255]);
+                        let value = match rng.below(4) {
+                            0 => Word::from(rng.below(300) as u64),
+                            1 => rng.pick(&near),
+                            _ => near_power(bits, rng.pick(&near)),
+                        };
+                        stack.push(value);
+                        push32(&mut code, value);
+                    }
+                }
+                continue;
+            }
+            let opcode = match rng.below(8) {
+                0 => rng.pick(&[0x15, 0x19]),
+                1 => rng.pick(&[0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1a, 0x1d]),
+                _ => rng.pick(&ARITHMETIC),
+            };
+            let inputs = usize::from(decode_opcode(opcode).inputs);
+            let mut operands = stack.split_off(stack.len() - inputs);
+            operands.reverse();
+            // The interpreter does not divide large numbers.
+            let Some(result) = compute(opcode, &operands) else {
+                continue 'programs;
+            };
+            stack.push(result);
+            code.push(opcode);
+        }
+        programs += 1;
+        known += usize::from(is_kept_and_known(
+            code,
+            stack[0],
+            argument,
+            rng.below(4) == 0,
+        ));
+    }
+    assert!(known > 1_000, "{known}");
+}
+
+/// ADD, MUL, SUB, DIV, MOD, EXP, AND, OR, XOR, SHL, SHR
+const ARITHMETIC: [u8; 11] = [
+    0x01, 0x02, 0x03, 0x04, 0x06, 0x0a, 0x16, 0x17, 0x18, 0x1b, 0x1c,
+];
+
+/// The engine keeps 64 bits of a constant. Here the result of each operation is an operand of another one for
+/// which the other bits count, too.
+#[test]
+fn large_constants_are_not_taken_for_small_ones() {
+    let one = Word::from(1);
+    let small = [0, 1, 3, 64].map(Word::from);
+    let large = [
+        near_power(32, one),
+        near_power(63, one),
+        near_power(64, Word::MAX),
+        near_power(64, Word::default()),
+        near_power(64, one),
+        Word::MAX,
+    ];
+    let numbers = [&small[..], &large].concat();
+    // The operation, its other operand, and whether that is the first one.
+    let uses = [
+        None,                     // x
+        Some((0x1c, 1, true)),    // x >> 1
+        Some((0x1c, 64, true)),   // x >> 64
+        Some((0x04, 3, false)),   // x / 3
+        Some((0x06, 251, false)), // x % 251
+        Some((0x1b, 1, false)),   // 1 << x
+        Some((0x1c, 5, false)),   // 5 >> x
+        Some((0x0a, 3, true)),    // 3 ** x
+    ];
+    let (mut programs, mut known) = (0, 0);
+    for opcode in ARITHMETIC {
+        for (a, b) in (numbers.iter()).flat_map(|&a| numbers.iter().map(move |&b| (a, b))) {
+            for then in uses {
+                let mut code = COPY_TAIL.to_vec();
+                push32(&mut code, b);
+                push32(&mut code, a);
+                code.push(opcode);
+                let mut value = compute(opcode, &[a, b]);
+                if let Some((opcode, other, is_first)) = then {
+                    let other = Word::from(other);
+                    push32(&mut code, other);
+                    code.extend((!is_first).then_some(0x90)); // SWAP1
+                    code.push(opcode);
+                    value = value.and_then(|x| {
+                        compute(opcode, &if is_first { [other, x] } else { [x, other] })
+                    });
+                }
+                if let Some(value) = value {
+                    programs += 1;
+                    known += usize::from(is_kept_and_known(code, value, one, false));
+                }
+            }
+        }
+    }
+    assert!(programs > 6_000 && known > 3_000, "{programs} {known}");
 }
