@@ -12,7 +12,7 @@
 //! Loops that copy write at `pointer + 32 + i`. That this is behind the pointer is taken for granted as well,
 //! and shown the same way: a counter that starts small and only grows by small numbers stays small.
 
-use super::limits::{ACCESS_BITS, AtMost, Facts, Limits, Place, Shown};
+use super::limits::{ACCESS_BITS, AtMost, Facts, Limits, Place, Shown, natures};
 use super::{Effect, Exit, Function, Value, ValueId, number};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,7 +64,10 @@ pub(super) struct Lifted {
 /// The program counters of loads that cannot be shown to give a pointer and of writes that cannot be shown to be
 /// behind one, even if only the others are trusted. If there are none, everything that was taken for granted holds.
 pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
-    let limits = functions.iter().map(|lifted| Limits::new(&lifted.function));
+    let natures = natures(functions);
+    let limits = functions
+        .iter()
+        .map(|lifted| Limits::new(&lifted.function, &natures));
     let limits: Vec<Limits> = limits.collect();
     let mut checker = Checker {
         functions,
@@ -246,7 +249,7 @@ impl Function {
 struct Checker<'a> {
     functions: &'a [Lifted],
     /// What each of them tells about numbers.
-    limits: &'a [Limits],
+    limits: &'a [Limits<'a>],
     heap: usize,
     /// Loads that are not trusted any more.
     doubted: BTreeSet<usize>,
@@ -694,7 +697,30 @@ impl Checker<'_> {
                 return None;
             }
         }
-        (own == 1 && self.bits((n, id, place), 0) < 256).then_some(bits)
+        (own == 1 && self.has_spare_bit((n, id, place))).then_some(bits)
+    }
+
+    /// Whether this has less than 256 bits, whatever edges, callers, or functions set it to.
+    fn has_spare_bit(&mut self, claim: Claim) -> bool {
+        let mut waiting = vec![claim];
+        let mut seen = BTreeSet::new();
+        while let Some(claim) = waiting.pop() {
+            if !seen.insert(claim) || self.bits(claim, 0) < 256 {
+                continue;
+            }
+            self.work += 1;
+            let (n, id, place) = claim;
+            match self.functions[n].function.value(id) {
+                _ if self.work > MAX_WORK => return false,
+                Value::Param { .. } => self.push_new(claim, &mut waiting),
+                Value::Argument(at) => self.push_arguments((n, *at, place), &mut waiting),
+                Value::Returned { block, index } => {
+                    self.push_returned((n, *block, *index, place), &mut waiting);
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Whether this is at most `other`, which is computed from it, at the same place.

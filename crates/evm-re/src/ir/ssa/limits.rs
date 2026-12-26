@@ -12,7 +12,7 @@
 //! All of this only says something about one place in the code. It holds there if every way to it passes such an
 //! instruction or branch and nothing sets the number again after that.
 
-use super::free_pointer::POINTER;
+use super::free_pointer::{Lifted, POINTER};
 use super::{Block, Edge, Effect, Exit, Function, Value, ValueId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -22,6 +22,10 @@ pub(super) const ACCESS_BITS: usize = 48;
 const MAX_OPERANDS: usize = 64;
 /// The same for conditions and sums. All branches are looked at.
 const MAX_PARTS: usize = 16;
+/// Blocks that are looked at to find numbers that are the same in one function.
+const MAX_WALKED: usize = 20_000;
+/// How often numbers that are the same are looked for with what was found before.
+const MAX_ROUNDS: usize = 4;
 
 /// A place between two effects of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,8 +74,52 @@ pub(super) struct Shown {
     pub(super) edges: BTreeSet<EdgeId>,
 }
 
+/// What a function does, together with those that it calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Nature {
+    /// What it returns depends on nothing but its arguments.
+    is_pure: bool,
+    may_store: bool,
+    loads_pointer: bool,
+}
+
+/// Storage can be another one behind these. What is called can call back.
+fn may_store(op: u8) -> bool {
+    matches!(op, 0x55 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa)
+}
+
+pub(super) fn natures(functions: &[Lifted]) -> Vec<Nature> {
+    let own = functions.iter().map(|Lifted { function, .. }| {
+        let effects = || function.blocks.iter().flat_map(|block| &block.effects);
+        Nature {
+            is_pure: effects().all(|effect| effect.result.is_none()),
+            may_store: effects().any(|effect| may_store(effect.op)),
+            loads_pointer: effects().any(|effect| function.loads_pointer(effect)),
+        }
+    });
+    let mut natures: Vec<Nature> = own.collect();
+    let mut is_changed = true;
+    while std::mem::take(&mut is_changed) {
+        for (n, Lifted { function, .. }) in functions.iter().enumerate() {
+            for block in &function.blocks {
+                if let Exit::Call { function, .. } = block.exit {
+                    let (own, called) = (natures[n], natures[function]);
+                    natures[n] = Nature {
+                        is_pure: own.is_pure && called.is_pure,
+                        may_store: own.may_store || called.may_store,
+                        loads_pointer: own.loads_pointer || called.loads_pointer,
+                    };
+                    is_changed |= natures[n] != own;
+                }
+            }
+        }
+    }
+    natures
+}
+
 /// What the effects and branches of one function tell.
-pub(super) struct Limits {
+pub(super) struct Limits<'a> {
+    natures: &'a [Nature],
     /// A number that is always the same as this one, for each value.
     same: Vec<ValueId>,
     /// The effects that access memory at this address, or as many bytes as this.
@@ -98,14 +146,21 @@ fn accesses(effect: &Effect) -> impl Iterator<Item = ValueId> {
     at.iter().map(|&at| effect.args[at])
 }
 
-impl Limits {
-    pub(super) fn new(function: &Function) -> Self {
+impl<'a> Limits<'a> {
+    pub(super) fn new(function: &Function, natures: &'a [Nature]) -> Self {
+        let mut incoming = vec![Vec::new(); function.blocks.len()];
+        for (at, block) in function.blocks.iter().enumerate() {
+            for (side, edge) in block.exit.edges().enumerate() {
+                incoming[edge.target].push((at, side));
+            }
+        }
         let mut limits = Limits {
-            same: function.same_loads(),
+            natures,
+            same: function.same_numbers(natures, &incoming),
             accesses: BTreeMap::new(),
             at_most: BTreeMap::new(),
             passed: BTreeMap::new(),
-            incoming: vec![Vec::new(); function.blocks.len()],
+            incoming,
         };
         for (at, block) in function.blocks.iter().enumerate() {
             for (index, effect) in block.effects.iter().enumerate() {
@@ -126,8 +181,7 @@ impl Limits {
                     });
                 }
             }
-            for (side, edge) in block.exit.edges().enumerate() {
-                limits.incoming[edge.target].push((at, side));
+            for side in 0..block.exit.edges().count() {
                 if let Exit::Branch { condition, .. } = block.exit {
                     for (whole, other) in function.order(condition, side == 0) {
                         let edge = (at, side);
@@ -176,19 +230,38 @@ impl Limits {
         };
         let walk = Walk {
             function,
+            natures: self.natures,
             shown,
             sources,
+            reads_storage: false,
         };
-        walk.always_before(place, &self.incoming, work)
+        walk.always_before(place, &self.incoming, work, &mut BTreeSet::new())
             || (place.facts == Facts::AndLater && walk.always_after(place, work))
     }
 }
 
+/// What is asked: a slot of storage, or this function, and with which operands.
+type Question = (Option<usize>, Vec<ValueId>);
+
+/// The first one of those that are the same as each other.
+fn first(earlier: &BTreeMap<ValueId, ValueId>, mut id: ValueId) -> ValueId {
+    for _ in 0..=earlier.len() {
+        match earlier.get(&id) {
+            Some(&before) => id = before,
+            None => break,
+        }
+    }
+    id
+}
+
 struct Walk<'a> {
     function: &'a Function,
+    natures: &'a [Nature],
     shown: &'a Shown,
     /// Everything that the number depends on and that can change.
     sources: BTreeSet<ValueId>,
+    /// Whether it depends on storage as well.
+    reads_storage: bool,
 }
 
 /// What a part of a way says about the number.
@@ -204,6 +277,7 @@ impl Walk<'_> {
         // It uses the number before it can change it.
         match effect.result {
             Some(result) if self.sources.contains(&result) => Step::Changes,
+            _ if self.reads_storage && may_store(effect.op) => Step::Changes,
             _ if self.shown.effects.contains(&(block, index)) => Step::Shows,
             _ => Step::Nothing,
         }
@@ -212,7 +286,11 @@ impl Walk<'_> {
     fn edge(&self, (block, side): EdgeId, edge: &Edge) -> Step {
         let is_returned = |id: &ValueId| matches!(self.function.value(*id), Value::Returned { block: from, .. } if *from == block);
         let is_set = edge.assign.iter().any(|(p, _)| self.sources.contains(p));
-        if is_set || self.sources.iter().any(is_returned) {
+        let is_stored = match self.function.blocks[block].exit {
+            Exit::Call { function, .. } => self.reads_storage && self.natures[function].may_store,
+            _ => false,
+        };
+        if is_set || is_stored || self.sources.iter().any(is_returned) {
             Step::Changes
         } else if self.shown.edges.contains(&(block, side)) {
             Step::Shows
@@ -221,15 +299,27 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether every way from the start to `place` shows it, and nothing changes the number after that.
-    fn always_before(&self, place: Place, incoming: &[Vec<EdgeId>], work: &mut usize) -> bool {
+    /// Whether every way from the start to `place` shows it, and nothing changes the number after that. `last` gets
+    /// the effects or edges that show it last.
+    fn always_before(
+        &self,
+        place: Place,
+        incoming: &[Vec<EdgeId>],
+        work: &mut usize,
+        last: &mut BTreeSet<(usize, usize)>,
+    ) -> bool {
         let mut waiting = vec![(place.block, place.index)];
         let mut seen = BTreeSet::new();
         while let Some((block, end)) = waiting.pop() {
             *work += 1 + end / 8 + incoming[block].len();
-            let mut effects = (0..end).rev().map(|index| self.effect(block, index));
-            match effects.find(|step| !matches!(step, Step::Nothing)) {
-                Some(Step::Shows) => continue,
+            let mut effects = (0..end)
+                .rev()
+                .map(|index| (index, self.effect(block, index)));
+            match effects.find(|(_, step)| !matches!(step, Step::Nothing)) {
+                Some((index, Step::Shows)) => {
+                    last.insert((block, index));
+                    continue;
+                }
                 Some(_) => return false,
                 None if block == 0 => return false,
                 None => {}
@@ -240,7 +330,9 @@ impl Walk<'_> {
                     return false;
                 };
                 match self.edge((from, side), edge) {
-                    Step::Shows => {}
+                    Step::Shows => {
+                        last.insert((from, side));
+                    }
                     Step::Changes => return false,
                     Step::Nothing if seen.insert(from) => {
                         waiting.push((from, from_block.effects.len()));
@@ -268,7 +360,7 @@ impl Walk<'_> {
                         break;
                     }
                     Step::Changes => return false,
-                    Step::Nothing if effect.op == 0x51 && self.may_load_pointer(effect) => {
+                    Step::Nothing if self.function.loads_pointer(effect) => {
                         return false;
                     }
                     Step::Nothing => {}
@@ -277,8 +369,12 @@ impl Walk<'_> {
             if is_shown {
                 continue;
             }
-            if matches!(exit, Exit::Call { .. } | Exit::Return(_)) {
-                return false;
+            match exit {
+                Exit::Return(_) => return false,
+                Exit::Call { function, .. } if self.natures[*function].loads_pointer => {
+                    return false;
+                }
+                _ => {}
             }
             for (side, edge) in exit.edges().enumerate() {
                 match self.edge((block, side), edge) {
@@ -291,14 +387,14 @@ impl Walk<'_> {
         }
         true
     }
-
-    /// Only loads from this constant are taken for pointers.
-    fn may_load_pointer(&self, load: &Effect) -> bool {
-        self.function.small(load.args[0]) == Some(POINTER)
-    }
 }
 
 impl Function {
+    /// Only loads from this constant are taken for pointers.
+    fn loads_pointer(&self, effect: &Effect) -> bool {
+        effect.op == 0x51 && self.small(effect.args[0]) == Some(POINTER)
+    }
+
     /// Pairs of which the first number is at most the second one, or zero without one, if `condition` is not zero,
     /// or if it is.
     fn order(&self, condition: ValueId, is_true: bool) -> Vec<(ValueId, Option<ValueId>)> {
@@ -350,40 +446,131 @@ impl Function {
         Vec::new()
     }
 
-    /// For each value the first one that is the same number. What `SLOAD` gives twice for one slot is the same if
-    /// nothing in between can write to storage.
-    fn same_loads(&self) -> Vec<ValueId> {
-        let mut first: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-        for block in &self.blocks {
-            let mut loaded = BTreeMap::new();
-            for effect in &block.effects {
-                match (effect.op, effect.result) {
-                    (0x54, Some(result)) => {
-                        let known = *loaded.entry(effect.args[0]).or_insert(result);
-                        if known != result {
-                            first.insert(result, known);
+    /// For each value one that is the same number whenever both are known: what `SLOAD` gives twice for one slot if
+    /// nothing in between can write to storage, and what a function returns twice for the same arguments if it
+    /// depends on nothing else. solc has such a function for the length of a string in storage.
+    fn same_numbers(&self, natures: &[Nature], incoming: &[Vec<EdgeId>]) -> Vec<ValueId> {
+        let returned = self.values.iter().enumerate();
+        let returned = returned.filter_map(|(at, value)| match value {
+            Value::Returned { block, index } => Some(((*block, *index), ValueId(at as u32))),
+            _ => None,
+        });
+        let returned: BTreeMap<(usize, usize), ValueId> = returned.collect();
+        let mut earlier = BTreeMap::new();
+        let mut same = self.with_same_operands(&earlier);
+        let mut work = 0;
+        for _ in 0..MAX_ROUNDS {
+            let count = earlier.len();
+            for ((callee, operands), asked) in self.questions(natures, &same) {
+                let sources = operands.iter().map(|&id| self.sources(id));
+                let Some(sources) = sources.collect::<Option<Vec<_>>>() else {
+                    continue;
+                };
+                let is_load = callee.is_none();
+                let (effects, edges) = if is_load {
+                    (asked.clone(), BTreeSet::new())
+                } else {
+                    (BTreeSet::new(), asked.clone())
+                };
+                let walk = Walk {
+                    function: self,
+                    natures,
+                    shown: &Shown { effects, edges },
+                    sources: sources.into_iter().flatten().collect(),
+                    reads_storage: is_load,
+                };
+                let answers = |(block, at): (usize, usize)| -> Vec<ValueId> {
+                    if is_load {
+                        return self.blocks[block].effects[at].result.into_iter().collect();
+                    }
+                    let all = returned.range((block, 0)..=(block, usize::MAX));
+                    all.map(|(_, &id)| id).collect()
+                };
+                for &(block, at) in asked.iter().filter(|_| asked.len() > 1) {
+                    let effects = self.blocks[block].effects.len();
+                    let place = Place {
+                        block,
+                        index: if is_load { at } else { effects },
+                        facts: Facts::All,
+                    };
+                    let mut last = BTreeSet::new();
+                    let holds = walk.always_before(place, incoming, &mut work, &mut last);
+                    if work > MAX_WALKED {
+                        return self.with_same_operands(&earlier);
+                    }
+                    for id in answers((block, at)).into_iter().filter(|_| holds) {
+                        let index = |id: ValueId| match self.value(id) {
+                            Value::Returned { index, .. } => *index,
+                            _ => 0,
+                        };
+                        // In a loop that can be the same place. It gave what it gives now, then.
+                        let before = last.iter().map(|&at| {
+                            let mut answers = answers(at).into_iter();
+                            let answer = answers.find(|&other| index(other) == index(id));
+                            answer.map(|answer| first(&earlier, answer))
+                        });
+                        let before: Option<BTreeSet<ValueId>> = before.collect();
+                        let mut before = before.unwrap_or_default();
+                        before.remove(&id);
+                        if let (Some(&answer), 1) = (before.first(), before.len()) {
+                            earlier.entry(id).or_insert(answer);
                         }
                     }
-                    (0x55 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa, _) => loaded.clear(),
-                    _ => {}
                 }
             }
+            if earlier.len() == count {
+                break;
+            }
+            same = self.with_same_operands(&earlier);
         }
-        let mut same: Vec<ValueId> = (0..self.values.len() as u32).map(ValueId).collect();
-        if first.is_empty() {
-            return same;
+        same
+    }
+
+    /// All `SLOAD` by their slot, as block and position, and all calls of functions that only depend on their
+    /// arguments, as the edge that leads on.
+    fn questions(
+        &self,
+        natures: &[Nature],
+        same: &[ValueId],
+    ) -> BTreeMap<Question, BTreeSet<(usize, usize)>> {
+        let mut found: BTreeMap<Question, BTreeSet<(usize, usize)>> = BTreeMap::new();
+        let mut add = |callee, operands: &[ValueId], at| {
+            let operands = operands.iter().map(|id| same[id.0 as usize]).collect();
+            found.entry((callee, operands)).or_default().insert(at);
+        };
+        for (at, block) in self.blocks.iter().enumerate() {
+            for (index, effect) in block.effects.iter().enumerate() {
+                if effect.op == 0x54 {
+                    add(None, &effect.args, (at, index));
+                }
+            }
+            if let Exit::Call {
+                function,
+                args,
+                next: Some(_),
+            } = &block.exit
+                && natures[*function].is_pure
+            {
+                add(Some(*function), args, (at, 0));
+            }
         }
+        found
+    }
+
+    /// For each value the first one that is the same if these are.
+    fn with_same_operands(&self, earlier: &BTreeMap<ValueId, ValueId>) -> Vec<ValueId> {
         // Operands come before what uses them.
+        let mut same: Vec<ValueId> = Vec::with_capacity(self.values.len());
         let mut known: HashMap<(u8, Vec<ValueId>), ValueId> = HashMap::new();
         for (at, value) in self.values.iter().enumerate() {
             let id = ValueId(at as u32);
-            same[at] = match value {
-                Value::Op { op, args } => {
+            same.push(match value {
+                Value::Op { op, args } if !earlier.is_empty() => {
                     let args = args.iter().map(|arg| same[arg.0 as usize]).collect();
                     *known.entry((*op, args)).or_insert(id)
                 }
-                _ => first.get(&id).copied().unwrap_or(id),
-            };
+                _ => first(earlier, id),
+            });
         }
         same
     }
