@@ -268,7 +268,11 @@ impl Evidence {
     }
 
     fn unit(&self) -> Option<u32> {
-        let by_limit = || match (self.capacity?, self.max_length?) {
+        // solc asks for the room that a struct takes. A limit is then one that the source sets for a member.
+        let by_limit = || match (
+            self.capacity?,
+            self.max_length.filter(|_| self.room.is_none())?,
+        ) {
             // One byte, or one word.
             (_, 1) => None,
             (capacity, limit) if capacity.div_ceil(32) == limit.div_ceil(32) => Some(1),
@@ -1220,6 +1224,12 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Whether the value on top of the stack only decides the jump that follows: `PUSH target; JUMPI`.
+    fn is_jump_condition(&self, pc: usize) -> bool {
+        let push = self.code.get(pc).copied().unwrap_or(0);
+        matches!(push, 0x5f..=0x7f) && self.code.get(pc + 1 + push_len(push)) == Some(&0x57)
+    }
+
     fn target(&self, value: Value) -> Option<usize> {
         let Value::Const(word) = value else {
             return None;
@@ -1303,6 +1313,13 @@ impl<'a> Runner<'a> {
             0x01..=0x07 | 0x0a..=0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
                 let a = machine.stack.pop()?;
                 let b = machine.stack.pop()?;
+                // solc writes `if (a != b)` as a jump on `a - b`, which is no arithmetic.
+                let is_condition = op == 0x03 && self.is_jump_condition(machine.pc);
+                if is_condition && !matches!((a, b), (Value::Const(_), Value::Const(_))) {
+                    calldata.binary(0x14, a, b);
+                    machine.stack.push(Value::Unknown);
+                    return Some(None);
+                }
                 calldata.binary(op, a, b)
             }
             0x20 => {
@@ -1438,15 +1455,37 @@ impl<'a> Runner<'a> {
 
 /// Whether the first word that the code stores is where solc keeps the free memory pointer.
 fn sets_free_pointer(code: &[u8]) -> bool {
-    let mut stack = Vec::new();
+    // Small constants on the stack, and what is not known.
+    let mut stack: Vec<Option<usize>> = Vec::new();
     let mut pc = 0;
     while let Some(&op) = code.get(pc) {
         let len = push_len(op);
+        let below = |n: u8| stack.len().checked_sub(usize::from(n) + 1);
         match op {
-            0x5f..=0x7f => stack.push(code.get(pc + 1..=pc + len).unwrap_or(&[])),
-            0x80 if !stack.is_empty() => stack.extend_from_within(stack.len() - 1..),
-            0x52 => return stack.last() == Some(&&[0x40][..]),
-            0x81..=0x9f | 0x01..=0x1d | 0x30..=0x4a => {}
+            0x5f..=0x7f => {
+                let bytes = code.get(pc + 1..=pc + len).unwrap_or(&[]);
+                let number = (bytes.iter()).try_fold(0_usize, |n, &byte| {
+                    Some(n.checked_mul(256)? + usize::from(byte))
+                });
+                stack.push(number);
+            }
+            0x80..=0x8f => match below(op - 0x80) {
+                Some(at) => stack.push(stack[at]),
+                None => return false,
+            },
+            0x90..=0x9f => match (below(0), below(op - 0x8f)) {
+                (Some(top), Some(at)) => stack.swap(top, at),
+                _ => return false,
+            },
+            0x52 => return stack.last() == Some(&Some(FREE_POINTER)),
+            0x01..=0x1d | 0x30..=0x4a => {
+                let info = crate::opcode::decode_opcode(op);
+                let Some(rest) = stack.len().checked_sub(info.inputs.into()) else {
+                    return false;
+                };
+                stack.truncate(rest);
+                stack.extend((0..info.outputs).map(|_| None));
+            }
             _ => return false,
         }
         pc += 1 + len;
