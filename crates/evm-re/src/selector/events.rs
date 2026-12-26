@@ -115,8 +115,12 @@ struct Sum {
 /// itself, so a sum with one says nothing.
 fn table_starts(block: &[Instruction]) -> BTreeMap<usize, usize> {
     let mut starts = BTreeMap::new();
+    // Few blocks copy code, and nothing behind the last copy of one matters.
+    let Some(last) = block.iter().rposition(|insn| insn.opcode.byte == 0x39) else {
+        return starts;
+    };
     let mut stack: Vec<Option<Sum>> = Vec::new();
-    for insn in block {
+    for insn in &block[..=last] {
         let op = insn.opcode;
         let depth = op.dup_depth().or(op.swap_depth().map(|depth| depth + 1));
         let needed = depth.unwrap_or(op.inputs).into();
