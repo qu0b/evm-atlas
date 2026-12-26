@@ -82,6 +82,12 @@ contract Main is Base {
         slot = keccak256(abi.encodePacked(key, slot));
         Other storage o; assembly { o.slot := slot } o.a = 1;
     }
+    function ofLibrary() external { Slots.outside(); }
+    function changed(bytes32 at) private {
+        at = keccak256(abi.encode(at));
+        Other storage o; assembly { o.slot := at } o.a = 1;
+    }
+    function change() external { changed(ONE); }
     function inAssembly(uint key) external {
         bytes32 slot = keccak256("app.keyed");
         Other storage o; assembly { slot := add(slot, key) o.slot := slot } o.a = 1;
@@ -117,7 +123,8 @@ def real():
     layout = run_standard_json(compiler, request)["contracts"]["a.sol"]["Main"]["storageLayout"]
     refined, counts = refine_layout(payload, layout, [compiler])
     # What an earlier run added is replaced.
-    assert refine_layout(payload, refined, [compiler]) == (refined, counts)
+    old = refined | {"types": refined["types"] | {"t_old:placed": {"label": "uint256"}}}
+    assert refine_layout(payload, old, [compiler]) == (refined, counts)
     assert not any(mark in json.dumps(layout) for mark in (":placed", PLACED, UNUSED))
     return refined, counts
 
@@ -134,10 +141,8 @@ def test_only_what_the_contract_itself_can_run_counts(real):
         ("Named", NAMED),
         ("Other", 88),
     }
-    assert (counts["structs"], counts["slots_not_constant"]) == (
-        5,
-        3,
-    )  # `any`, `keyed`, `inAssembly`
+    # Not constant: `any`, `keyed`, `changed`, and `inAssembly`.
+    assert (counts["structs"], counts["slots_not_constant"]) == (5, 4)
 
 
 @needs_solc
@@ -259,6 +264,20 @@ def test_slots_near_a_struct_are_judged(own, slot, judged):
     result = score_storage(placed({}, {}, own=own), found(BASE, slot), None)
     assert result["extra_values"] == ([hex(slot)] if judged else [])
     assert result["counts"]["unlisted"] == (not judged)
+
+
+@pytest.mark.parametrize("marks", [({}, {UNUSED: True}), ({UNUSED: True}, {})])
+def test_a_slot_is_used_if_one_of_its_members_is(marks):
+    layout = placed(*marks)
+    for member in layout["types"]["struct"]["members"]:
+        member["slot"] = "0"
+    assert [v.used for v in declared_variables(layout)] == [True]
+
+
+def test_nothing_in_an_unused_struct_is_used():
+    layout = placed({}, {})
+    layout["storage"][0][UNUSED] = True
+    assert [v.used for v in declared_variables(layout)] == [False, False]
 
 
 def test_members_that_nobody_mentions_are_not_attainable():
