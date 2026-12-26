@@ -207,6 +207,15 @@ pub fn normalize_selector(input: &str) -> Result<String> {
     Ok(format!("0x{}", body.to_ascii_lowercase()))
 }
 
+/// `text` without the control characters that a terminal obeys. Else a file that somebody else wrote
+/// could clear the screen and print another result than the real one.
+pub fn printable(text: &str) -> String {
+    text.replace(
+        |c: char| c.is_control() && c != '\n' && c != '\t',
+        "\u{fffd}",
+    )
+}
+
 /// Write to stdout. If nobody reads it any more, as after `| head`, the rest is dropped without an
 /// error. `println!` panics then, and if the disk is full.
 pub fn print(text: &str) -> Result<()> {
@@ -441,5 +450,14 @@ mod tests {
                 "input {bad:?} produced unexpected error: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn printable_text_keeps_lines_and_loses_control_characters() {
+        assert_eq!(printable("a\n\tb é 0x1f"), "a\n\tb é 0x1f");
+        assert_eq!(
+            printable("\u{1b}[2J\r\u{7}\u{7f}\u{9b}\0"),
+            "\u{fffd}[2J\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
+        );
     }
 }

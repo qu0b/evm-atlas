@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use evm_re::ContractAnalysis;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::Path;
 
 const SCHEMA_SQL: &str = r#"
@@ -133,6 +134,10 @@ pub struct StoredContract {
     pub analysis: ContractAnalysis,
 }
 
+/// Largest bytecode that a catalog takes, about 700 times the largest contract on mainnet (EIP-170).
+/// What was stored can so be decompressed without trusting the catalog: zstd makes 1 GB of 33 kB.
+pub const MAX_BYTECODE_LEN: usize = 16 << 20;
+
 /// The chain of a catalog without addresses, and of addresses that nobody named a chain for.
 const MAINNET: u64 = 1;
 
@@ -215,6 +220,11 @@ impl AtlasStore {
         source: &str,
         proxy_impl_addr: Option<&str>,
     ) -> Result<()> {
+        ensure!(
+            analysis.raw_len <= MAX_BYTECODE_LEN,
+            "the bytecode has {} bytes, a catalog takes at most {MAX_BYTECODE_LEN}",
+            analysis.raw_len
+        );
         let analysis_json = serde_json::to_string(analysis)?;
         let proxy_kind = serde_json::to_string(&analysis.proxy.kind)?
             .trim_matches('"')
@@ -487,11 +497,22 @@ impl AtlasStore {
     }
 }
 
+fn decompress(compressed: &[u8]) -> Result<Vec<u8>> {
+    let mut code = Vec::new();
+    zstd::stream::Decoder::new(compressed)?
+        .take(MAX_BYTECODE_LEN as u64 + 1)
+        .read_to_end(&mut code)?;
+    ensure!(
+        code.len() <= MAX_BYTECODE_LEN,
+        "it has more than {MAX_BYTECODE_LEN} bytes"
+    );
+    Ok(code)
+}
+
 /// Decompress a stored bytecode. Neither SQLite nor these zstd frames have a checksum, and most
 /// damage decompresses to other code without an error, but the key of the row is the hash.
 fn checked_bytecode(codehash: &str, compressed: &[u8]) -> Result<Vec<u8>> {
-    zstd::stream::decode_all(compressed)
-        .map_err(anyhow::Error::from)
+    decompress(compressed)
         .and_then(|code| {
             let actual = evm_re::keccak256_hex(&code);
             ensure!(actual == codehash, "it hashes to {actual}");
@@ -548,6 +569,16 @@ pub fn normalize_hex_lower(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_of_the_largest_size_is_read() {
+        let zeros = |len: usize| {
+            let zeros = std::io::repeat(0).take(len as u64);
+            decompress(&zstd::stream::encode_all(zeros, 3).unwrap())
+        };
+        assert_eq!(zeros(MAX_BYTECODE_LEN).unwrap().len(), MAX_BYTECODE_LEN);
+        assert!(zeros(MAX_BYTECODE_LEN + 1).is_err());
+    }
 
     #[test]
     fn deduplicates_identical_bytecode_across_addresses() {

@@ -78,12 +78,12 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
     if name.trim().is_empty()
         || name.starts_with('/')
         || name.contains('\\')
-        || name.contains('\0')
+        || name.contains(char::is_control)
         || name.split('/').any(|seg| seg == "..")
     {
         bail!(
-            "invalid source path {name:?} in submission bundle: use a relative path without \"..\" and \
-             backslashes. If the files keep their order, new names only change the digest of the source"
+            "invalid source path {name:?} in submission bundle: use a relative path without \"..\", \
+             backslashes, and control characters. If the files keep their order, new names only change the digest of the source"
         );
     }
     Ok(())

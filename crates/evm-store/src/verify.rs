@@ -687,7 +687,7 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
     let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
     if claimed_codehash != expected_codehash {
         bail!(
-            "submission codehash {claimed_codehash} does not match target bytecode codehash {expected_codehash}"
+            "submission codehash {claimed_codehash:?} does not match target bytecode codehash {expected_codehash}"
         );
     }
     Ok(())

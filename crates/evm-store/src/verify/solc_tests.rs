@@ -492,6 +492,9 @@ fn source_paths_stay_in_the_bundle() {
         "src/../../A.sol",
         "C:\\A.sol",
         "A\0.sol",
+        "A\n.sol",
+        "A\u{1b}[2J.sol",
+        "A\u{9b}2J.sol",
     ] {
         let err = with(path).unwrap_err().to_string();
         assert!(err.contains("use a relative path"), "{path:?}: {err}");
