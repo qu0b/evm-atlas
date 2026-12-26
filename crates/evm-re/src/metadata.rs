@@ -7,7 +7,7 @@ pub struct ContractMetadata {
     pub offset: usize,
     /// Total stripped tail length including the trailing 2-byte big-endian length field.
     pub tail_len: usize,
-    /// Compiler family if recognized ("solc", "vyper", "fe", "solang", or "huff").
+    /// Compiler family if recognized ("solc", "solar", "vyper", "fe", "solang", or "huff").
     pub compiler: Option<String>,
     /// Compiler version string if present (e.g., "0.8.26").
     pub compiler_version: Option<String>,
@@ -31,7 +31,7 @@ const MAX_IMMUTABLE_TRAILER: usize = 2048;
 /// Detect and parse trailing Solidity/Vyper CBOR metadata.
 /// Handles:
 /// - Standard Solidity/Vyper trailing CBOR maps (`major == 5`), including `solc`, `ipfs`,
-///   `bzzr0`, `bzzr1`, `experimental`, and known alternative compiler keys (`fe`, `solang`, `huff`)
+///   `bzzr0`, `bzzr1`, `experimental`, and known alternative compiler keys (`solar`, `fe`, `solang`, `huff`)
 /// - Vyper 0.2.x–0.3.x trailing CBOR arrays (`major == 4`, e.g. `[0, 2, 4]` or `[{"vyper": ...}]`)
 /// - Vyper >=0.3.10 post-CBOR immutable trailers (32-byte word steps and bounded non-aligned
 ///   trailing data)
@@ -296,7 +296,7 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
                 has_known_key = true;
                 experimental = cur.read_bool()?;
             }
-            "fe" | "solang" | "huff" => {
+            "solar" | "fe" | "solang" | "huff" => {
                 has_known_key = true;
                 compiler = Some(key.clone());
                 compiler_version = read_version_value(&mut cur, 2)?;

@@ -25,7 +25,11 @@ struct Row {
 }
 
 fn rows() -> Vec<Row> {
-    (MATRIX.lines().filter(|line| !line.starts_with('#')))
+    parse(MATRIX)
+}
+
+fn parse(matrix: &str) -> Vec<Row> {
+    (matrix.lines().filter(|line| !line.starts_with('#')))
         .map(|line| {
             let fields: Vec<&str> = line.split('|').collect();
             let [contract, compiler, functions, runtime] = fields[..] else {
@@ -245,6 +249,61 @@ fn a_build_before_the_new_coder_proves_no_element_types() {
     }
 }
 
+/// The sources of the matrix, compiled by Solar. Like old versions of solc it writes no version of solc into
+/// the metadata, but its encoder does not clean the words that it gets.
+#[test]
+fn solar_cleans_where_it_loads() {
+    let (mut right, mut wrong) = (0, Vec::new());
+    for row in parse(include_str!("fixtures/return_types/solar.txt")) {
+        let found = found(&row.runtime);
+        for function in &row.functions {
+            let Some(types) = found.get(&function.selector) else {
+                continue;
+            };
+            let (types, returns) = (types.split(','), function.returns.split(','));
+            // The source has an array of structs here, and the code shows only that it is an array.
+            if function.name == "allPositions" {
+                assert_eq!(types.collect::<Vec<_>>(), ["?[]"]);
+                continue;
+            }
+            assert_eq!(types.clone().count(), returns.clone().count());
+            for (found, returned) in types.zip(returns) {
+                right += usize::from(found == returned);
+                if found != returned && found != "?" {
+                    wrong.push(function.name.clone());
+                }
+            }
+        }
+    }
+    // The code of a narrow value that is converted to `uint256` is the same as without the conversion.
+    wrong.sort();
+    wrong.dedup();
+    assert_eq!(wrong, ["maskedWord", "widened", "widenedOwner"]);
+    assert!(right >= 75, "{right}");
+}
+
+/// `x << n >> n` is a mask, and with an arithmetic shift a sign extension.
+#[test]
+fn a_word_that_is_shifted_and_shifted_back_is_cleaned() {
+    for (shifts, expected) in [
+        ("6060 1b 6060 1c", "address"),
+        ("60f8 1b 60f8 1c", "uint8"),
+        ("60e8 1b 60e8 1d", "int24"),
+        // Shifted back by less, or by more.
+        ("6060 1b 6058 1c", "?"),
+        ("6058 1b 6060 1c", "?"),
+        // Not whole bytes, nothing at all, and in the other order.
+        ("605f 1b 605f 1c", "?"),
+        ("5f 1b 5f 1c", "uint256"),
+        ("6060 1c 6060 1b", "?"),
+        // Something else happened in between.
+        ("6060 1b 5f54 01 6060 1c", "?"),
+    ] {
+        let found = returned(&encode(&format!("5f54 {shifts}")));
+        assert_eq!(found.as_deref(), Some(expected), "{shifts}");
+    }
+}
+
 /// Vyper returns words as they are, so an `address` looks like a number.
 #[test]
 fn nothing_is_claimed_for_other_compilers() {
@@ -436,6 +495,49 @@ fn what_the_encoder_does_to_a_value_counts() {
         ),
     ] {
         assert_eq!(returned(body).as_deref(), Some(expected), "{body}");
+    }
+}
+
+/// The encoder of old versions of solc cleans each result, so that a result without a mask is a whole word.
+/// Those versions wrote no number into the metadata, but Solar or something unknown may be behind it too.
+#[test]
+fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
+    let types = |keys: &str| {
+        let len = keys.len() as u16 / 2;
+        let metadata = format!("fe{keys}{len:04x}");
+        let code = [
+            contract(&encode("6001")),
+            hex::decode(metadata).expect("hex"),
+        ]
+        .concat();
+        assert_eq!(
+            analyze_bytecode(&code).0.metadata.map(|m| m.tail_len),
+            Some(keys.len() / 2 + 2),
+            "{keys}"
+        );
+        found(&code).remove(SELECTOR)
+    };
+    let digest = "11".repeat(32);
+    let bzzr0 = format!("65627a7a72305820{digest}");
+    let bzzr1 = format!("65627a7a72315820{digest}");
+    let ipfs = format!("646970667358221220{digest}");
+    let experimental = "6c6578706572696d656e74616cf5";
+    for old in [
+        format!("a1{bzzr0}"),
+        format!("a2{bzzr0}{experimental}"),
+        format!("a2{bzzr1}64736f6c6343000511"),
+    ] {
+        assert_eq!(types(&old).as_deref(), Some("uint256"), "{old}");
+    }
+    for other in [
+        format!("a2{ipfs}65736f6c617243000301"),
+        format!("a2{ipfs}65736f6c617269302e332e302d646576"),
+        format!("a2{ipfs}647a6b736343010500"),
+        format!("a1{ipfs}"),
+        format!("a2{bzzr0}647a6b736301"),
+        format!("a2{ipfs}64736f6c634300081c"),
+    ] {
+        assert_eq!(types(&other).as_deref(), Some("?"), "{other}");
     }
 }
 
