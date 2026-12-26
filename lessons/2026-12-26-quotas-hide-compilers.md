@@ -13,8 +13,9 @@
     declared. Idiom `results-in-scratch-memory`.
   - Another gap is a regression in the open PRs: for EVM versions before Shanghai, Solar writes zero as
     `RETURNDATASIZE`, and the merged engine finds none of 594 functions in 29 generated contracts. `main` finds
-    most of them. With `PUSH0` it finds all 996. Idiom `returndatasize-as-zero`. The 20 Solar contracts of dev do
-    not show it. On the blind half 5 of 192 functions are missed. Compiling own sources with Solar showed it.
+    386. With `PUSH0` the merged engine finds all 996, `main` 805. Idiom `returndatasize-as-zero`. The 20 Solar contracts of dev do
+    not show it. The blind half has it: 5 of 192 functions are missed, and none with that byte replaced (totals only).
+    Compiling own sources with Solar showed the cause.
 - Retry of: no
 - Killed by: -
 - Worth retrying: yes. Read `without_quota` in the output of each draw. A new compiler shows up there.
