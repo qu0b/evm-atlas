@@ -172,6 +172,17 @@ def test_everything_that_others_can_notice_is_compared():
     )
 
 
+def test_looking_at_an_address_that_nobody_has_changes_nothing():
+    nothing = {"codeHash": "0x" + "0" * 64}
+    looked_at = result("0x", post={B: nothing})
+    assert outcome_of(looked_at, EOA).changes == {}
+    assert outcome_of(looked_at, EOA).is_idle
+    # Unlike a payment to it, a contract that is made there, or one that is gone afterwards.
+    assert outcome_of(result("0x", post={B: {"balance": "0x1"}}), EOA).changes
+    assert outcome_of(result("0x", post={B: {"codeHash": ONE}}), EOA).changes
+    assert outcome_of(result("0x", pre={B: {"balance": "0x1"}}, post={B: nothing}), EOA).changes
+
+
 def test_logs_are_compared_in_the_order_they_were_written():
     inner = {"type": "CALL", "logs": [log(1, B)]}
     nested = result(ONE, [log(0), log(2)], calls=[inner])
@@ -367,6 +378,11 @@ def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):
     call = Execution(5, A, A, 0, bytes.fromhex(SEL[2:]))
     _, (_, _, options) = behavior_truth._request(call, b"\x01")
     assert options["stateOverrides"][A] == {"balance": behavior_truth._BALANCE, "code": "0x01"}
+    _, (_, _, options) = behavior_truth._request(call._replace(sender=EOA), b"\x01")
+    assert options["stateOverrides"] == {
+        A: {"code": "0x01"},
+        EOA: {"balance": behavior_truth._BALANCE},
+    }
 
 
 def test_only_the_function_under_test_comes_from_the_skeleton():

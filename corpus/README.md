@@ -151,6 +151,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   the original code and once with the compiled skeleton in its place. This is the only score of what
   functions do: all others can be perfect for a skeleton with empty functions.
   - `same`: success, returned data, logs, and all changes of the state are equal. Gas is not compared.
+  - Only the function under test comes from the skeleton. If the code asks another contract and that one calls
+    back, all other functions are the original ones, under their own selectors. So a verdict never depends on
+    whether other functions have bodies or known names.
   - `wrong`: a call differs. On dev, `failures` shows one for each function.
   - `failed` skeletons do not compile, with code generation. On dev, `not_compiled` says which and why.
   - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:

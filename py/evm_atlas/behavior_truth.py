@@ -222,6 +222,8 @@ def _changes(state: dict[str, Any], sender: str) -> dict[str, Any]:
         after = dict(state["post"].get(address, {}))
         if address.lower() == sender:
             after.pop("nonce", None)  # counts the call itself
+        if address not in state["pre"] and int(after.get("codeHash", "0x1"), 16) == 0:
+            del after["codeHash"]  # nobody has this address, and the code only looked at it
         if before or after:
             changes[address] = [before, after]
     return changes
