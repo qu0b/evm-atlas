@@ -329,6 +329,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
                 model: None,
                 selector_f1: None,
                 artifact_sha256: Some(digests[value as usize].clone()),
+                not_checked: None,
             }),
         }
     };
@@ -825,6 +826,61 @@ fn only_what_was_checked_is_published() {
         assert_ne!(text, plain, "{case}");
         assert_eq!(published(case, &text), expected, "{case}");
     }
+}
+
+/// Whoever reads the published segments has no report. So the record of an exact match has to say that
+/// its names and comments can be false, unless the code has the digest of the source.
+#[test]
+fn a_record_says_what_nobody_checked() {
+    use crate::verify::NotChecked::{Constructor, Functions, NamesAndComments};
+    use VerificationTier::{BytecodeExact, BytecodeExecMatch, CandidateCompiled};
+    let with_digest = |value: u8, digest: u8| {
+        let metadata = [
+            &b"\xa2\x64ipfs\x58\x22\x12\x20"[..],
+            &[digest; 32],
+            b"\x64solc\x43\x00\x08\x1a\x00\x33",
+        ];
+        [dispatcher(value), metadata.concat()].concat()
+    };
+    let cases = [
+        ("same", with_digest(1, 0xaa), with_digest(1, 0xaa)),
+        ("other", with_digest(2, 0xaa), with_digest(2, 0xbb)),
+        ("none", dispatcher(3), dispatcher(3)),
+        ("candidate", dispatcher(4), dispatcher(5)),
+    ];
+    let targets = cases.each_ref().map(|(_, target, _)| target.clone());
+    let setup = Setup::new("not-checked", &targets);
+    for (name, target, compiled) in &cases {
+        setup.stage(name, target, compiled, json!({}));
+    }
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 4, "{summary:?}");
+
+    let mut records = BTreeMap::new();
+    for path in collect_segment_files(&[setup.segments("out")]).unwrap() {
+        read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
+            if let Row::Submission { record, .. } = row {
+                records.insert(record.submitter, (record.tier, record.not_checked));
+            }
+        })
+        .unwrap();
+    }
+    let expected = [
+        ("same", BytecodeExact, vec![Constructor]),
+        (
+            "other",
+            BytecodeExecMatch,
+            vec![Constructor, NamesAndComments],
+        ),
+        ("none", BytecodeExact, vec![Constructor, NamesAndComments]),
+        (
+            "candidate",
+            CandidateCompiled,
+            vec![Constructor, Functions, NamesAndComments],
+        ),
+    ];
+    let expected = expected.map(|(name, tier, parts)| (name.to_string(), (tier, Some(parts))));
+    assert_eq!(records, BTreeMap::from(expected));
 }
 
 /// Such records come from versions that checked less than this one, the licenses of the sources for

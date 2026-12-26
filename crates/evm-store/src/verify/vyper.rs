@@ -214,8 +214,8 @@ pub(super) fn integrity_digest(code: &[u8]) -> Option<Range<usize>> {
         .then_some(digest)
 }
 
-/// The same for the creation code. `matches` gets no digest that is not confirmed by a second compilation,
-/// because the end of the code can also be a constant.
+/// The same for the creation code. Its digest of the source is in the result only if a second compilation
+/// confirms it, because the end of the code can also be a constant.
 pub(super) fn compile_creation_with_vyper(
     submission: &SubmissionBundle,
     vyper: &Path,
@@ -230,7 +230,7 @@ pub(super) fn compile_creation_with_vyper(
         embedded_digests: vec![digest.clone()],
         ..compiled.clone()
     };
-    if matches(&compiled) || !matches(&with_digest) {
+    if !matches(&with_digest) {
         return Ok(compiled);
     }
     let limits = Limits {

@@ -59,11 +59,10 @@ impl Bench {
     }
 
     fn verify(&self, target: &[u8], compiled: Option<&[u8]>, json: bool) -> (bool, String) {
-        let mut options = vec![];
-        if json {
-            options.push("--json");
-        }
-        let (accepted, stdout, _) = self.run(target, compiled, &options);
+        let record = self.record();
+        let options = ["--json", "--record-out", record.to_str().unwrap()];
+        let options = if json { &options[..] } else { &[] };
+        let (accepted, stdout, _) = self.run(target, compiled, options);
         (accepted, stdout)
     }
 
@@ -100,6 +99,11 @@ impl Bench {
         )
     }
 
+    /// Where the record of a report in JSON goes.
+    fn record(&self) -> PathBuf {
+        self.dir.join("record.ndjson")
+    }
+
     /// The lines of the text report about what was left out.
     fn left_out(&self, target: &[u8], compiled: Option<&[u8]>) -> (bool, Vec<String>) {
         let (accepted, text) = self.verify(target, compiled, false);
@@ -110,6 +114,8 @@ impl Bench {
 
 const CONSTRUCTOR: &str = "not_checked: the constructor, because the runtime code does not show \
                            what it did (--creation-bytecode compares it)";
+const TEXT: &str = "not_checked: names, comments, and imports without effect on the code, because no \
+                    digest in the code confirms them";
 
 #[test]
 fn a_report_lists_what_was_not_compared() {
@@ -127,13 +133,22 @@ fn a_report_lists_what_was_not_compared() {
     let expected = vec![immutable("aa"), CONSTRUCTOR.into()];
     assert_eq!(same_source, (true, expected));
     let other_comment = bench.left_out(&code(0xaa, 0xbb), None);
-    let expected = vec![immutable("aa"), digest("bb"), CONSTRUCTOR.into()];
+    let expected = vec![
+        immutable("aa"),
+        digest("bb"),
+        CONSTRUCTOR.into(),
+        TEXT.into(),
+    ];
     assert_eq!(other_comment, (true, expected));
 
     let (_, report) = bench.verify(&code(0xaa, 0xbb), None, true);
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["tier"], "bytecode_exec_match");
-    assert_eq!(report["not_checked"], json!(["constructor"]));
+    let unknown = json!(["constructor", "names_and_comments"]);
+    assert_eq!(report["not_checked"], unknown);
+    // Of all this, only the record is published.
+    let record: Value = serde_json::from_slice(&fs::read(bench.record()).unwrap()).unwrap();
+    assert_eq!(record["not_checked"], unknown);
     let digests = BTreeMap::from([("33", format!("0x{}", "bb".repeat(32)))]);
     assert_eq!(report["source_digests"], json!(digests));
     fs::remove_dir_all(&bench.dir).unwrap();
@@ -186,18 +201,26 @@ fn the_constructor_is_compared_with_the_code_that_created_the_contract() {
             word("bb", 32)
         ),
         format!("constructor_arguments: {}", word("07", 32)),
+        TEXT.to_string(),
     ];
     assert_eq!(lines, expected);
 
     let (_, text, _) = check(&creation, &[]);
-    assert!(text.ends_with("\nconstructor_arguments: none\n"), "{text}");
-    let (_, report, _) = check(&creation, &["--json"]);
+    let end = format!("\nconstructor_arguments: none\n{TEXT}\n");
+    assert!(text.ends_with(&end), "{text}");
+    let record = bench.record();
+    let options = ["--json", "--record-out", record.to_str().unwrap()];
+    let (_, report, _) = check(&creation, &options);
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(
         report["creation"],
-        json!({"matches": true, "first_mismatch_offset": null})
+        json!({"matches": true, "confirms": ["constructor"], "first_mismatch_offset": null})
     );
-    assert_eq!(report.get("not_checked"), None);
+    assert_eq!(report["not_checked"], json!(["names_and_comments"]));
+    // A record is about every contract with this code, and others can have another constructor.
+    let record: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let unknown = json!(["constructor", "names_and_comments"]);
+    assert_eq!(record["not_checked"], unknown);
 
     // `PUSH1 02`: this constructor does something else.
     let mut other = creation.clone();

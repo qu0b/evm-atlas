@@ -412,6 +412,7 @@ impl Worker<'_> {
             model: bundle.model,
             selector_f1: Some(report.selector_f1),
             artifact_sha256: Some(sha256_hex(&published)),
+            not_checked: Some(report.not_checked),
         })
     }
 }
