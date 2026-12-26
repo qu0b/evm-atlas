@@ -236,6 +236,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - Calls that the original code accepted are repeated with something in the empty slots that it read, the same
     for both codes. Without this, nearly every mapping getter looks right, whatever it reads, and so does a body
     that forgot to add a variable that happens to be zero.
+    If the original code refuses that, the call is left out, because no list is as long as the ones say.
     `stored` in `failures` lists the slots that differ from the chain.
   - What goes into empty slots are ones, which are valid for each type. A body that reads a number as a `bool` looks
     right then, as both are 1. So functions that are the `same` run again in up to 2 states, with a 2 for each byte

@@ -28,6 +28,7 @@ from evm_atlas.behavior_truth import (
     Execution,
     Outcome,
     Refusal,
+    _filled,
     compare_decoding,
     evm_version,
     judge,
@@ -389,27 +390,41 @@ def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     assert int(_FILLING, 16) >> 248 == int(_FILLING, 16) & 0xFF == 1
 
 
-@pytest.mark.parametrize(("accepts", "verdict"), [(False, "same"), (True, "wrong")])
-def test_a_filled_length_that_both_codes_refuse_says_nothing(accepts, verdict):
-    """Old code runs out of gas at a list of 2**248 items, new code panics."""
+@pytest.mark.parametrize(
+    ("refusing", "verdict"),
+    [(("0x01", "0x02"), "same"), (("0x01",), "same"), (("0x02",), "wrong"), ((), "same")],
+)
+def test_a_filled_length_that_the_original_code_refuses_says_nothing(refusing, verdict):
+    """Old code runs out of gas at a list of 2**248 items, new code panics, or does not look."""
 
     class Lists(Getters):
         def run(self, message, block, options):
             found = super().run(message, block, options)
-            if "callTracer" in found and options["stateOverrides"][A]["stateDiff"]:
-                is_skeleton = code_at(options["stateOverrides"], A) == "0x02"
-                if not (is_skeleton and accepts):
+            overrides = options["stateOverrides"]
+            if "callTracer" in found and overrides[A]["stateDiff"]:
+                code = code_at(overrides, A)
+                if code in refusing:
                     for made in found["callTracer"]["calls"]:
-                        made.update(error="out of gas", output="0x4e487b71" * is_skeleton or "0x")
+                        made.update(error="no", output="0x" if code == "0x01" else "0x4e487b71")
             return found
 
-    selector = "0x11223344"
-    node = Lists({"0x01": {selector: ONE}, "0x02": {selector: ONE}}, {TWO: WORD})
-    node.slots = {code: {selector: ONE, "0x55667788": TWO} for code in ("0x01", "0x02")}
-    calls = [Execution(9, A, OWNER, 0, bytes.fromhex(s[2:])) for s in (selector, "0x55667788")]
+    selectors = {"0x11223344": ONE, "0x55667788": TWO}
+    node = Lists(dict.fromkeys(("0x01", "0x02"), selectors), {TWO: WORD})
+    calls = [Execution(9, A, OWNER, 0, bytes.fromhex(s[2:])) for s in selectors]
     pairs = replay_together(node, calls, b"\x01", b"\x02")
     assert judge(pair for _, pair in pairs) == verdict
-    assert len(pairs) == (4 if accepts else 2)
+    assert len(pairs) == (2 if "0x01" in refusing else 4)
+
+
+def test_nothing_is_put_behind_a_short_text():
+    """Solc before 0.8 clears that when it writes the text, and later releases do not."""
+    behind = keccak_hex(bytes.fromhex(ONE[2:]))
+    last, far = (f"0x{int(behind, 16) + at:064x}" for at in (1023, 1024))
+    storage = dict.fromkeys((ONE, TWO, behind, last, far), ZERO)
+    texts = _filled(storage, {ONE})
+    assert set(texts) == {ONE, TWO, far} and texts[ONE] != texts[TWO] == _FILLING
+    assert set(_filled(storage, ())) == set(storage)
+    assert _filled({ONE: WORD, TWO: WORD}, {ONE}) == {}
 
 
 def test_an_empty_text_is_filled_with_a_valid_one():

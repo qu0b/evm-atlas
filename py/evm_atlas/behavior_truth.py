@@ -92,6 +92,7 @@ _SKELETON, _ORIGINAL = "0x" + "5c" * 20, "0x" + "0d" * 20
 # Clean for a `bool`, a number, or an address anywhere in the slot, and never zero.
 _FILLING = "0x" + "01" * 32
 _TEXT = f"0x{stored_text(31):064x}"
+_MAX_BEHIND = 1 << 10  # slots that a text can have
 # Enough for any value that a caller sends, whatever it owned in front of the block.
 _BALANCE = hex(1 << 120)
 # What a contract owns while stand-ins answer it, so that it can send any amount that is not absurd.
@@ -474,9 +475,17 @@ def _run_together(
 
 
 def _filled(storage: dict[str, str], texts: Container[str]) -> dict[str, str]:
-    """Return something valid for each empty slot. `texts` are those that hold a `string`."""
-    empty = (slot for slot, word in storage.items() if int(word, 16) == 0)
-    return {slot: _TEXT if slot in texts else _FILLING for slot in empty}
+    """Return something valid for each empty slot. `texts` are those that hold a `string`.
+
+    What a short text has behind the hash of its slot stays empty, as compilers do not agree on it.
+    """
+    empty = [slot for slot, word in storage.items() if int(word, 16) == 0]
+    starts = [int(keccak_hex(bytes.fromhex(slot[2:])), 16) for slot in empty if slot in texts]
+    return {
+        slot: _TEXT if slot in texts else _FILLING
+        for slot in empty
+        if not any(0 <= int(slot, 16) - start < _MAX_BEHIND for start in starts)
+    }
 
 
 def fill(
@@ -525,11 +534,9 @@ def replay_together(
     if accepted:
         again = fill(rpc, accepted, code)
         if again:
-            # No code accepts a list of that length, and each compiler says so in its own way.
+            # No list is that long, so refusing it says nothing. Some compilers do, and others do not.
             made = _compare(rpc, again, code, other)
-            pairs += [
-                (call, pair) for call, pair in made if not pair or any(o.succeeded for o in pair)
-            ]
+            pairs += [(call, pair) for call, pair in made if not pair or pair[0].succeeded]
         elif isinstance(again, Refusal):
             pairs += _pairs(accepted, again)
     return pairs
