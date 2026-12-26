@@ -271,6 +271,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     assert compiled == [("mysolc", False, old), ("mysolc", True, old), ("mysolc", False, old)]
     strata = report.pop("by_stratum")
     failures = report.pop("failures", [])
+    not_compiled = report.pop("not_compiled", None)
     assert report == {
         "contracts": 2,
         "failed": 1,
@@ -288,6 +289,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         **({"blind": True} if split == "holdout" else {}),
     }
     assert sum(s["contracts"] for s in strata.values()) == 2
+    assert not_compiled == ({keccak_hex(b"\x02"): "Bad"} if split == "dev" else None)
     if split == "dev":
         assert [(f["codehash"], f["selector"]) for f in failures] == [
             (keccak_hex(b"\x01" + SOLC), OTHER)

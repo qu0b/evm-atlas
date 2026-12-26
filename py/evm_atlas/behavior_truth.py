@@ -622,4 +622,5 @@ def evaluate_behavior(
         summary["blind"] = True
     else:
         summary["failures"] = failures
+        summary["not_compiled"] = {c: s.error for c, s in skeletons.items() if s.error is not None}
     return summary

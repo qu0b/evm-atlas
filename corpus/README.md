@@ -152,6 +152,7 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   functions do: all others can be perfect for a skeleton with empty functions.
   - `same`: success, returned data, logs, and all changes of the state are equal. Gas is not compared.
   - `wrong`: a call differs. On dev, `failures` shows one for each function.
+  - `failed` skeletons do not compile, with code generation. On dev, `not_compiled` says which and why.
   - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:
     the node could not run the calls.
   - `empty`: the function was called, and the skeleton has no body for it.
