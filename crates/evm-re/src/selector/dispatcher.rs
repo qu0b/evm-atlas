@@ -1686,6 +1686,8 @@ impl Walker<'_> {
                 (words.filter_map(|word| word.as_usize())).filter(|pc| returns.contains(pc)),
             );
             before.join(path.block_pc, path.machine.effects);
+            // Without a function, it may still succeed.
+            self.found.accepts_unmatched_calls |= path.machine.matched.is_none();
         }
         while let Some(pc) = before.work.pop() {
             let Some(block) = cfg.blocks.get(&pc).filter(|_| !entries.contains(&pc)) else {

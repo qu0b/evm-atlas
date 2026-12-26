@@ -15,8 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Calls per selector, every second one with a value.
 const RUNS: usize = 32;
-const MAX_STEPS: usize = 2_000;
+const MAX_STEPS: usize = 12_000;
 
+const ADD: u8 = 0x01;
 const DIV: u8 = 0x04;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
@@ -40,6 +41,7 @@ const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
+const PC: u8 = 0x58;
 const JUMPDEST: u8 = 0x5b;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
@@ -55,6 +57,12 @@ const BOTH: usize = 2;
 const LOOKALIKES: usize = 4;
 /// The fallback and the functions test the selector again.
 const SOURCE_TESTS: usize = 8;
+/// Code in front of the dispatcher, some of it too long to be followed to its end, with return addresses
+/// that may be relative to `PC`.
+const DETOURS: usize = 16;
+
+/// More blocks than are followed.
+const LONG: usize = 4_200;
 
 type Label = usize;
 
@@ -71,14 +79,17 @@ struct Program<'a> {
     rng: &'a mut Rng,
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
-    fixups: Vec<(usize, Label)>,
+    /// Where the address of a label is missing, less this number.
+    fixups: Vec<(usize, Label, usize)>,
     /// Bodies that are still to be written, and whether the selector is on the stack.
     bodies: Vec<Label>,
     helpers: Vec<Label>,
+    /// The same for those in front of the dispatcher, with the number of blocks in the middle.
+    detours: Vec<(Label, usize)>,
     fallback: Label,
     kept: Kept,
     constants: Vec<u32>,
-    /// Which of `EITHER` to `SOURCE_TESTS` it may have.
+    /// Which of `EITHER` to `DETOURS` it may have.
     parts: usize,
 }
 
@@ -91,6 +102,7 @@ impl Program<'_> {
             fixups: Vec::new(),
             bodies: Vec::new(),
             helpers: Vec::new(),
+            detours: Vec::new(),
             fallback: 0,
             kept: Kept::Low,
             constants: Vec::new(),
@@ -120,8 +132,33 @@ impl Program<'_> {
 
     fn push_label(&mut self, label: Label) {
         self.code.push(0x61);
-        self.fixups.push((self.code.len(), label));
+        self.fixups.push((self.code.len(), label, 0));
         self.code.extend([0, 0]);
+    }
+
+    /// The address of a label further on.
+    fn push_return_address(&mut self, label: Label) {
+        if self.parts & DETOURS == 0 || self.one_in(2) {
+            return self.push_label(label);
+        }
+        // PUSH2 n; PC; ADD
+        let at = self.code.len() + 1;
+        self.ops(&[0x61, 0, 0, PC, ADD]);
+        self.fixups.push((at, label, at + 2));
+    }
+
+    /// Something that a call may do on its way to the dispatcher.
+    fn detour(&mut self) {
+        let back = self.new_label();
+        self.number(1);
+        self.ops(&[SLOAD]);
+        self.jump_if(back);
+        let helper = self.new_label();
+        self.push_return_address(back);
+        let length = self.rng.pick(&[0, 0, 0, LONG]);
+        self.detours.push((helper, length));
+        self.jump(helper);
+        self.place(back);
     }
 
     fn jump_if(&mut self, label: Label) {
@@ -449,7 +486,7 @@ impl Program<'_> {
                     let back = self.new_label();
                     let helper = self.new_label();
                     self.helpers.push(helper);
-                    self.push_label(back);
+                    self.push_return_address(back);
                     self.jump(helper);
                     self.place(back);
                 }
@@ -505,6 +542,11 @@ impl Program<'_> {
             }
             _ => {}
         }
+        if self.parts & DETOURS > 0 {
+            for _ in 0..1 + self.rng.below(2) {
+                self.detour();
+            }
+        }
         self.load_selector();
         let count = 1 + self.rng.below(7);
         let mut selectors: Vec<u32> = (0..count).map(|_| self.any_selector()).collect();
@@ -530,8 +572,25 @@ impl Program<'_> {
             self.effect();
             self.ops(&[JUMP]);
         }
-        for (at, label) in self.fixups {
-            let pc = self.labels[label].unwrap() as u16;
+        for (helper, length) in std::mem::take(&mut self.detours) {
+            self.place(helper);
+            self.effect();
+            self.code.extend(std::iter::repeat_n(JUMPDEST, length));
+            self.effect();
+            if self.one_in(4) {
+                // It may also end the call.
+                let end = self.new_label();
+                self.ops(&[CALLVALUE]);
+                self.jump_if(end);
+                self.ops(&[JUMP]);
+                self.place(end);
+                self.ops(&[0x00]);
+            } else {
+                self.ops(&[JUMP]);
+            }
+        }
+        for (at, label, base) in self.fixups {
+            let pc = (self.labels[label].unwrap() - base) as u16;
             self.code[at..at + 2].copy_from_slice(&pc.to_be_bytes());
         }
         (self.code, self.constants)
@@ -716,6 +775,15 @@ fn functions_do_what_the_report_says() {
     }
 }
 
+/// What a call does before it gets to a function counts for the label of the function. Behind a detour that is
+/// too long, functions can be left out, and other calls may succeed for all that is known.
+#[test]
+fn detours_on_the_way_to_a_function_count() {
+    let allowed = ["missed", "fallback without need"];
+    let functions = check_all(0..60, DETOURS, &allowed);
+    assert!(functions > 200, "{functions}");
+}
+
 /// `selector == a && value == 0` is followed without its second half, so the function counts as payable.
 /// Whether an argument or the caller is right is not known either.
 #[test]
@@ -765,12 +833,18 @@ fn compiled_functions_do_what_the_report_says() {
 fn more_programs() {
     let number = |name: &str, or: u64| std::env::var(name).map_or(or, |n| n.parse().unwrap());
     let (from, n, parts) = (number("SEED", 1000), number("N", 2_000), number("PARTS", 0));
+    // The long ones take many steps.
+    let runs = if parts & DETOURS as u64 > 0 {
+        RUNS
+    } else {
+        4 * RUNS
+    };
     let mut counts: BTreeMap<&str, (usize, String)> = BTreeMap::new();
     let mut functions = 0;
     for seed in from..from + n {
         let mut rng = Rng::new(seed);
         let (code, constants) = Program::new(&mut rng, parts as usize).write();
-        let (found, reported) = check(&code, &constants, 4 * RUNS, seed);
+        let (found, reported) = check(&code, &constants, runs, seed);
         functions += reported;
         for (kind, what) in found {
             let (count, shortest) = counts.entry(kind).or_default();
