@@ -22,11 +22,11 @@
   together, none did, as they are controls for each other: a check of a scorer has to ask the way the scorer does.
   Calling 256 unknown selectors in a row reaches every list, and now none of the 300 exists.
 - Events, errors, and variables of such code had no score at all. Calling every function and storing what it does
-  (`trace-activity`) gives `activity-eval` something to compare with. It tells engines apart: on dev, `main` misses 26 of
-  the 40 errors seen, the merge none. The only "miss" of the merge was a fault of the truth: the compiler had hashed
-  the slot of an array in advance, and both constants were behind the code. The length of an array is read next to its
-  elements, so any slot in use can be the one that was hashed. Few events show up (31), as most functions that
-  change something refuse a stranger.
+  (`trace-activity`) gives `activity-eval` something to compare with. It tells engines apart: on dev, `main` misses 27 of
+  the 41 errors seen, on blind 24 of 28, and the merge none. The only "miss" of the merge on dev was a fault of the
+  truth: the compiler had hashed the slot of an array in advance, and both constants were behind the code. The length of
+  an array is read next to its elements, so any slot in use can be the one that was hashed. Few events show up (53 and
+  62), as most functions that change something refuse a stranger.
 - Not explained: one overlooked function on the created half of the holdout, for `main` and the merge alike. It
   may only be looked at when dev shows one.
 - Killed by: -
