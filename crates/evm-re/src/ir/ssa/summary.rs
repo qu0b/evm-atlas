@@ -3,9 +3,11 @@
 //! solc encodes data in functions of their own: `abi_encode(p, x)` writes `x` behind `p` and returns where the
 //! encoding ends. Without this, all of memory behind `p` would be unknown after that, and so would be the size.
 
-use super::memory::{Address, Memory, Target, Written};
+use super::copy_loops::Copy;
+use super::memory::{Address, Memory, Written};
 use super::{Lifter, Piece, Value, ValueId, Values, signed};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Operations and operands in one expression.
 const MAX_VALUES: usize = 32;
@@ -20,7 +22,8 @@ type Place = (Option<usize>, i64);
 /// A write behind this argument, how far behind it, and of how many bytes if that is known.
 pub(super) type Behind = (usize, i64, Option<usize>);
 
-/// An expression over arguments. Operands are positions in this list, and the last value is the result.
+/// An expression over arguments. Operands are positions in this list, and the last value is the result. An `MLOAD`
+/// gives what was in memory when the function was called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Formula(Vec<Value>);
 
@@ -30,6 +33,9 @@ pub(super) struct Summary {
     results: Vec<Option<Formula>>,
     /// What memory certainly holds at the end: bytes of the value, as in `Piece`.
     contents: BTreeMap<Place, (Formula, u8, u8)>,
+    /// The last copy that is still there: where it is, where its bytes were when the function was called, and how
+    /// many there are. This only holds if nothing that the function wrote hit them there.
+    copied: Option<[Formula; 3]>,
     /// All that it writes behind its arguments, on any path.
     behind: BTreeSet<Behind>,
     /// Everything else that it writes.
@@ -54,6 +60,7 @@ impl Summary {
             contents: contents
                 .map(|(at, content)| (*at, content.clone()))
                 .collect(),
+            copied: self.copied.clone().filter(|_| self.copied == other.copied),
             behind,
             written,
         }
@@ -84,6 +91,10 @@ impl Values {
                     args: args.collect::<Option<_>>()?,
                 }
             }
+            Value::Result { .. } if self.early.contains(&id) => Value::Op {
+                op: 0x51,
+                args: vec![self.collect(*self.loads.get(&id)?, depth + 1, list)?],
+            },
             _ => return None,
         };
         if list.len() == MAX_VALUES {
@@ -93,13 +104,33 @@ impl Values {
         Some(ValueId(list.len() as u32 - 1))
     }
 
-    /// The value of this expression for these arguments.
-    fn evaluate(&mut self, formula: &Formula, args: &[ValueId]) -> Option<ValueId> {
+    /// The value of this expression for these arguments and this memory. `zero` stands for what was never written.
+    /// If `is_start`, what is not known in memory is what was there when this function was called. No effect, edge,
+    /// or piece may use a value that is made of such a load, see `Values::loaded`.
+    fn evaluate(
+        &mut self,
+        formula: &Formula,
+        args: &[ValueId],
+        (zero, is_start): (Option<ValueId>, bool),
+        memory: &Memory,
+    ) -> Option<ValueId> {
         let mut found: Vec<ValueId> = Vec::with_capacity(formula.0.len());
         for value in &formula.0 {
             let id = match value {
                 Value::Const(word) => self.constant(*word),
                 Value::Argument(n) => args[*n],
+                Value::Op { op: 0x51, args } => {
+                    let from = found[args[0].0 as usize];
+                    let at = self.address(from);
+                    match self.word_at(at, zero, memory) {
+                        Some(word) => word,
+                        None if is_start => self.id(Value::Op {
+                            op: 0x51,
+                            args: vec![from],
+                        }),
+                        None => return None,
+                    }
+                }
                 Value::Op { op, args } => {
                     let args = args.iter().map(|arg| found[arg.0 as usize]);
                     let args = args.collect();
@@ -132,10 +163,18 @@ impl Lifter<'_> {
         });
         let contents: BTreeMap<_, _> = contents.take(MAX_PLACES).collect();
         let results = results.iter().map(|&id| values.formula(id)).collect();
+        let copied = memory.copied().and_then(|(to, from, len)| {
+            Some([
+                values.formula(to)?,
+                values.formula(from)?,
+                values.formula(len)?,
+            ])
+        });
         self.work += contents.values().map(|(f, ..)| f.0.len()).sum::<usize>();
         Summary {
             results,
             contents,
+            copied,
             behind: memory.behind().clone(),
             written: memory.written(),
         }
@@ -149,31 +188,63 @@ impl Lifter<'_> {
         is_zero: &BTreeMap<ValueId, bool>,
         memory: &mut Memory,
     ) -> Vec<Option<ValueId>> {
+        // Its expressions are about memory as it was before.
+        let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
+        let is_start = self.entry.is_some() && memory.is_untouched();
+        let contents = summary.contents.iter();
+        let contents: Vec<_> = contents
+            .map(|(at, (formula, ..))| {
+                let known = (zero, false);
+                (at, self.values.evaluate(formula, args, known, memory))
+            })
+            .collect();
+        let mut evaluate = |formula: &Formula| {
+            let known = (zero, is_start);
+            self.values.evaluate(formula, args, known, memory)
+        };
+        let results = summary.results.iter();
+        let results = results.map(|formula| evaluate(formula.as_ref()?)).collect();
+        let copied = summary
+            .copied
+            .as_ref()
+            .and_then(|[to, from, len]| Some((evaluate(to)?, evaluate(from)?, evaluate(len)?)));
+        let copied = copied.map(|(to, from, len)| {
+            let copy = Copy {
+                len,
+                data: Rc::new(self.data(from, len, memory)),
+                source: is_start.then_some(from),
+            };
+            (to, from, copy)
+        });
         memory.overwrite(summary.written);
         for &(argument, offset, len) in &summary.behind {
             let at = self.behind(args[argument], offset);
-            let target: Target = self.target(at, len, is_zero);
-            memory.erase(target);
+            self.erase_at(at, len, is_zero, memory);
         }
-        // Only now, because each of them holds after all writes.
-        for (&(argument, offset), (formula, skip, len)) in &summary.contents {
+        // Only now, because each of them holds after all writes. What is still there was not hit by any.
+        if let Some((to, from, copy)) = copied
+            && self.data(from, copy.len, memory) == *copy.data
+        {
+            self.place(to, copy, memory);
+        }
+        for (&(argument, offset), value) in contents {
+            let (formula, skip, len) = &summary.contents[&(argument, offset)];
             self.work += formula.0.len();
             let base = match argument {
                 Some(n) => args[n],
                 None => self.values.constant([0; 32]),
             };
-            let Some(value) = self.values.evaluate(formula, args) else {
-                continue;
-            };
             let at = self.behind(base, offset);
             let target = self.target(at, Some(usize::from(*len)), is_zero);
-            let (skip, len) = (*skip, *len);
             let at = self.values.address(at);
-            memory.insert(at, target.range.0, Piece { value, skip, len });
+            let (skip, len) = (*skip, *len);
+            // This may be something that was only loaded.
+            if let Some(value) = value {
+                memory.forget_at(target);
+                memory.insert(at, target.range.0, Piece { value, skip, len });
+            }
         }
-        let results = summary.results.iter();
-        let results = results.map(|formula| self.values.evaluate(formula.as_ref()?, args));
-        results.collect()
+        results
     }
 
     fn behind(&mut self, base: ValueId, offset: i64) -> ValueId {

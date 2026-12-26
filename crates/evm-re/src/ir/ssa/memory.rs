@@ -7,10 +7,12 @@
 //!
 //! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
+use super::copy_loops::{Copy, Copying, Store};
 use super::free_pointer::POINTER;
 use super::summary::{Behind, MAX_PLACES};
 use super::{Copied, Data, Lifter, Piece, Rest, Value, ValueId, Values, number};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// Pieces that are tracked.
 const MAX_PIECES: usize = 256;
@@ -50,7 +52,7 @@ struct Entry {
 }
 
 /// What was copied to memory, if its length or its bytes are not known.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Region {
     at: Address,
     /// The value that is `at`.
@@ -58,7 +60,10 @@ struct Region {
     /// The address is at least this. 0 for one that is not known.
     lowest: usize,
     len: ValueId,
-    by: Copied,
+    /// These bytes.
+    data: Rc<Data>,
+    /// Where they were when the function was called, if they were copied from there.
+    source: Option<ValueId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,11 +174,21 @@ impl Memory {
             entry.lowest = entry.lowest.min(other.lowest);
             entry.piece == other.piece
         });
-        self.region = self.region.zip(other.region).and_then(|(own, other)| {
-            let lowest = own.lowest.min(other.lowest);
-            let is_same = (own.at, own.len, own.by) == (other.at, other.len, other.by);
-            is_same.then_some(Region { lowest, ..own })
-        });
+        self.region = self
+            .region
+            .take()
+            .zip(other.region.as_ref())
+            .and_then(|(own, other)| {
+                let lowest = own.lowest.min(other.lowest);
+                let is_same = Region {
+                    lowest,
+                    ..other.clone()
+                } == Region {
+                    lowest,
+                    ..own.clone()
+                };
+                is_same.then_some(Region { lowest, ..own })
+            });
         self.written = self.written.join(other.written);
         self.note(other.behind.iter().copied());
     }
@@ -184,11 +199,22 @@ impl Memory {
         self.entries.retain(|&(base, _), entry| {
             by.1 <= entry.lowest || (base.is_none() && entry.lowest_end() <= by.0)
         });
-        self.region = self.region.filter(|region| by.1 <= region.lowest);
+        self.region = self.region.take().filter(|region| by.1 <= region.lowest);
     }
 
     /// Forget what is written over, except for the bytes around it.
     pub(super) fn erase(&mut self, target: Target) {
+        self.forget_at(target);
+        let (first, last) = target.range;
+        let end = last.saturating_add(target.len.unwrap_or(usize::MAX));
+        match target.argument {
+            Some(argument) => self.note([(argument, target.at.1, target.len)]),
+            None => self.written = self.written.join(Written(first, end)),
+        }
+    }
+
+    /// The same if this function did not write there.
+    pub(super) fn forget_at(&mut self, target: Target) {
         let (first, last) = target.range;
         let last_end = last.saturating_add(target.len.unwrap_or(usize::MAX));
         // Where it starts and ends, seen from the value that an address is given by, if that is known.
@@ -209,14 +235,13 @@ impl Memory {
             }
             is_kept
         });
-        self.region = self.region.filter(|region| match seen_from(region.at.0) {
-            Some((_, stop)) => stop <= region.at.1,
-            None => last_end <= region.lowest,
-        });
-        match target.argument {
-            Some(argument) => self.note([(argument, target.at.1, target.len)]),
-            None => self.written = self.written.join(Written(first, last_end)),
-        }
+        self.region = self
+            .region
+            .take()
+            .filter(|region| match seen_from(region.at.0) {
+                Some((_, stop)) => stop <= region.at.1,
+                None => last_end <= region.lowest,
+            });
         for (at, mut entry, start, stop) in cut {
             if entry.end(at) > stop {
                 // Less than 32, because the entry starts before `stop`.
@@ -234,6 +259,51 @@ impl Memory {
         if self.entries.len() < MAX_PIECES {
             self.entries.insert(at, Entry { lowest, piece });
         }
+    }
+
+    /// This is the last copy, and it is at `at`.
+    pub(super) fn keep(&mut self, at: Address, start: ValueId, lowest: usize, copy: Copy) {
+        self.region = Some(Region {
+            at,
+            start,
+            lowest,
+            len: copy.len,
+            data: copy.data,
+            source: copy.source,
+        });
+    }
+
+    /// Where the last copy is, where its bytes were when the function was called, and how many there are.
+    pub(super) fn copied(&self) -> Option<(ValueId, ValueId, ValueId)> {
+        let region = self.region.as_ref()?;
+        Some((region.start, region.source?, region.len))
+    }
+
+    /// Whether nothing was written yet.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.written == Written::NOTHING && self.behind.is_empty()
+    }
+
+    /// Insert pieces that follow each other.
+    pub(super) fn insert_all(&mut self, (base, start): Address, lowest: usize, pieces: &[Piece]) {
+        let is_known = base.is_none() || lowest > 0;
+        let mut done = 0;
+        for &piece in pieces {
+            let lowest = if is_known {
+                lowest.saturating_add(done)
+            } else {
+                0
+            };
+            self.insert((base, start + done as i64), lowest, piece);
+            done += usize::from(piece.len);
+        }
+    }
+
+    /// What is known behind this value, and about the last copy.
+    fn seen_from(&self, base: Option<ValueId>) -> (Vec<(Address, Entry)>, Option<Region>) {
+        let entries = self.entries.range((base, i64::MIN)..=(base, i64::MAX));
+        let entries = entries.map(|(&at, &entry)| (at, entry)).collect();
+        (entries, self.region.clone())
     }
 
     /// How many of the bytes between constant addresses were never written, from the first one on.
@@ -340,7 +410,7 @@ impl Values {
 
     /// How many bytes there are from `from` to `region`, if `size` bytes from there on end where `region` ends,
     /// or where the word is full in which it ends.
-    fn up_to_end(&self, from: Address, size: ValueId, region: &Region) -> Option<(usize, Rest)> {
+    fn up_to_end(&self, from: Address, size: ValueId, region: &Region) -> Option<(usize, Data)> {
         let before = region.at.1 - from.1;
         let (len, more) = self.address(region.len);
         let (rest, by) = self.address(size);
@@ -356,13 +426,14 @@ impl Values {
             let words = n - more - 31;
             base == len && words >= 0 && words % 32 == 0 && by + words == before
         });
-        let rest = match () {
+        let mut data = Data::clone(&region.data);
+        match data.rest {
             _ if region.at.0 != from.0 => return None,
-            _ if is_exact => Rest::Copied(region.by),
-            _ if is_padded => Rest::Padded(region.by),
+            _ if is_exact => {}
+            Rest::Copied(by) if is_padded && data.pieces.is_empty() => data.rest = Rest::Padded(by),
             _ => return None,
         };
-        Some((usize::try_from(before).ok()?, rest))
+        Some((usize::try_from(before).ok()?, data))
     }
 
     /// Whether `at` is behind all that `region` covers. Its copy did not run out of gas, so the sum is no
@@ -380,7 +451,14 @@ impl Values {
                 None => return false,
             },
         };
-        len.is_some() && rest == len && by >= more
+        // `n + 31 & ~31` is at least `n`.
+        let rounded = rest.and_then(|rest| {
+            self.either(0x16, rest, |sum, mask| {
+                (self.offset(mask) == Some(-32)).then(|| self.address(sum))
+            })
+        });
+        let is_rounded = rounded.is_some_and(|(rest, up)| rest == len && by + up - 31 >= more);
+        len.is_some() && ((rest == len && by >= more) || is_rounded)
     }
 
     /// Where a pointer plus a constant is, if this is that and something else, which may be a small number: the
@@ -444,6 +522,19 @@ impl Values {
         Some(self.constant(bytes.try_into().ok()?))
     }
 
+    /// The word at this address, if it is one value.
+    pub(super) fn word_at(
+        &mut self,
+        at: Address,
+        zero: Option<ValueId>,
+        memory: &Memory,
+    ) -> Option<ValueId> {
+        match memory.read(at, 32, zero)?[..] {
+            [Piece { value, len: 32, .. }] => Some(value),
+            ref pieces => self.join_constants(pieces),
+        }
+    }
+
     /// A constant that is small as a signed number.
     fn offset(&self, id: ValueId) -> Option<i64> {
         let word = self.as_const(id)?;
@@ -470,19 +561,26 @@ impl Lifter<'_> {
             0xf4 | 0xfa => (2, 3),
             _ => return None,
         };
-        let size = match self.values.address(args[len]) {
+        Some(self.data(args[at], args[len], memory))
+    }
+
+    /// What is known about `size` bytes at `at`.
+    pub(super) fn data(&mut self, at: ValueId, size_id: ValueId, memory: &Memory) -> Data {
+        let size = match self.values.address(size_id) {
             (None, size) => usize::try_from(size).ok(),
             _ => None,
         };
         if size == Some(0) {
-            return Some(Data::default());
+            return Data::default();
         }
         // An internal function does not know what its callers wrote.
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
-        let from = self.values.address(args[at]);
-        let copied = memory.region.and_then(|region| {
-            let (before, rest) = self.values.up_to_end(from, args[len], &region)?;
-            Some((memory.read(from, before, zero)?, rest))
+        let from = self.values.address(at);
+        let copied = memory.region.as_ref().and_then(|region| {
+            let (before, data) = self.values.up_to_end(from, size_id, region)?;
+            let mut pieces = memory.read(from, before, zero)?;
+            pieces.extend(data.pieces);
+            Some((pieces, data.rest))
         });
         // Of zeros that were never written it may read fewer if the size is not known.
         let (start, is_all) = match size {
@@ -495,11 +593,15 @@ impl Lifter<'_> {
             None => (start, Rest::Unknown),
         };
         self.work += pieces.len();
-        Some(Data { pieces, rest })
+        Data { pieces, rest }
     }
 
     /// The smallest and the largest address where an access at `at` can succeed.
-    fn range(&mut self, at: ValueId, is_zero: &BTreeMap<ValueId, bool>) -> (usize, usize) {
+    pub(super) fn range(
+        &mut self,
+        at: ValueId,
+        is_zero: &BTreeMap<ValueId, bool>,
+    ) -> (usize, usize) {
         if let Some(at) = self.values.as_const(at).and_then(number) {
             return (at, at);
         }
@@ -513,6 +615,21 @@ impl Lifter<'_> {
         let (block, pc) = self.here;
         let sums = self.values.sums.entry(block).or_default();
         sums.push((pc, pointer, more));
+    }
+
+    /// Forget what a write of `len` bytes at `at` hits, but not the last copy if this is behind it.
+    pub(super) fn erase_at(
+        &mut self,
+        at: ValueId,
+        len: Option<usize>,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &mut Memory,
+    ) {
+        let before = memory.region.clone();
+        let before = before.filter(|region| self.values.is_behind(at, region));
+        let target = self.target(at, len, is_zero);
+        memory.erase(target);
+        memory.region = before.or(memory.region.take());
     }
 
     /// What a write of `len` bytes at `at` hits. That can be more if it is only known what is in front of it.
@@ -570,11 +687,7 @@ impl Lifter<'_> {
         let (lowest, _) = self.range(at, is_zero);
         let at = self.values.address(at);
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
-        let known = match memory.read(at, 32, zero).as_deref() {
-            Some([Piece { value, len: 32, .. }]) => Some(*value),
-            Some(pieces) => self.values.join_constants(pieces),
-            None => None,
-        };
+        let known = self.values.word_at(at, zero, memory);
         let value = known.unwrap_or(result);
         if self
             .doubted
@@ -607,6 +720,7 @@ impl Lifter<'_> {
         by: Copied,
         is_zero: &BTreeMap<ValueId, bool>,
         memory: &mut Memory,
+        copying: &mut Option<Rc<Copying>>,
     ) {
         let constant = |id: ValueId| self.values.as_const(id).and_then(number);
         let (at, len) = match op {
@@ -621,32 +735,85 @@ impl Lifter<'_> {
         if len == Some(0) {
             return;
         }
+        // Whatever else is written ends what is known about a loop that copies.
+        let copying_here = copying.take().filter(|_| op == 0x52);
+        let step = copying_here.and_then(|copying| {
+            let store = self.loop_store(&copying, at, args[1])?;
+            Some((copying, store))
+        });
+        // Each turn writes somewhere behind where the first one did.
+        let first = match &step {
+            Some((_, Store::Word(to) | Store::Last(to, ..))) => Some(*to),
+            None => None,
+        };
         // Writing beyond the largest address runs out of gas.
         let written = memory.written;
         // Code clears the word behind a string that it copied. What comes before is not affected.
-        let before = memory.region;
-        let before = before.filter(|region| self.values.is_behind(at, region));
-        let target = match before {
-            Some(region) => self.target(region.start, None, is_zero),
-            None => self.target(at, len, is_zero),
+        let before = memory.region.clone();
+        let before = before.filter(|region| self.values.is_behind(first.unwrap_or(at), region));
+        let mut target = match (&before, first) {
+            (Some(region), _) => self.target(region.start, None, is_zero),
+            (None, Some(first)) => self.target(first, None, is_zero),
+            (None, None) => self.target(at, len, is_zero),
         };
-        memory.erase(target);
-        memory.region = before.or(memory.region);
         let own = self.values.address(at);
+        if first.is_some() {
+            target.own = (own, len);
+        }
+        let source = match &step {
+            Some((copying, Store::Word(_))) => self.copied_from(copying, args[1]),
+            _ => None,
+        };
+        let source = source.map(|from| self.values.address(from).0);
+        let source = source.map(|base| (base, memory.seen_from(base)));
+        memory.erase(target);
+        memory.region = before.clone().or(memory.region.take());
+        match step {
+            Some((copying_here, Store::Word(to))) => {
+                let is_hit = source.is_some_and(|(base, seen)| memory.seen_from(base) != seen);
+                *copying = self.next_word(&copying_here, to, args[1], is_hit);
+            }
+            Some((_, Store::Last(to, copy))) => {
+                self.place(to, copy, memory);
+                return;
+            }
+            None => {}
+        }
         let (base, start) = own;
-        let lowest = target.range.0.max(before.map_or(0, |region| region.lowest));
+        let lowest = target
+            .range
+            .0
+            .max(before.as_ref().map_or(0, |region| region.lowest));
         let region = Region {
             at: own,
             start: at,
             lowest,
             // The last operand of every copy.
             len: args[args.len() - 1],
-            by,
+            data: Rc::new(Data {
+                pieces: Vec::new(),
+                rest: Rest::Copied(by),
+            }),
+            source: None,
         };
         match op {
             0x52 => {
                 let (value, skip, len) = (args[1], 0, 32);
-                memory.insert(own, lowest, Piece { value, skip, len });
+                if let Some((new, old, skip)) = self.values.joined_bytes(value) {
+                    let new = Piece {
+                        value: new,
+                        skip: 0,
+                        len: skip,
+                    };
+                    let old = Piece {
+                        value: old,
+                        skip,
+                        len: 32 - skip,
+                    };
+                    memory.insert_all(own, lowest, &[new, old]);
+                } else {
+                    memory.insert(own, lowest, Piece { value, skip, len });
+                }
                 // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
                 if base.is_none()
                     && let Some(at) = lowest.checked_sub(28)
@@ -707,17 +874,7 @@ impl Lifter<'_> {
                     memory.region = Some(region);
                     return;
                 };
-                let mut done = 0;
-                for &piece in pieces {
-                    let is_known = base.is_none() || lowest > 0;
-                    let lowest = if is_known {
-                        lowest.saturating_add(done)
-                    } else {
-                        0
-                    };
-                    memory.insert((base, start + done as i64), lowest, piece);
-                    done += usize::from(piece.len);
-                }
+                memory.insert_all(own, lowest, pieces);
             }
             0x37 | 0x3c | 0x3e => memory.region = Some(region),
             _ => {}

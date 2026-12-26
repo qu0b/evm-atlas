@@ -26,6 +26,7 @@
 //! away from the scratch space and from itself is assumed at first and shown for the result. Where that fails,
 //! the function is lifted again without the assumption.
 
+mod copy_loops;
 mod free_pointer;
 mod known_branches;
 mod limits;
@@ -35,6 +36,7 @@ mod summary;
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use copy_loops::Copying;
 use free_pointer::{Lifted, Pointers, Sums};
 use memory::Memory;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
@@ -480,6 +482,13 @@ struct Values {
     selector: [u8; 4],
     /// Expressions with the same number as a `Value::Returned`, to tell where in memory something is.
     same: HashMap<ValueId, ValueId>,
+    /// The addresses that results of `MLOAD` were loaded from.
+    loads: HashMap<ValueId, ValueId>,
+    /// Those that were loaded before this function wrote anything, so its caller may know them.
+    early: BTreeSet<ValueId>,
+    /// Expressions with an `MLOAD` in them, which stands for a word that was in memory when this function was called.
+    /// They only tell where in memory something is and how much, like `same`.
+    loaded: BTreeSet<ValueId>,
     /// See `free_pointer::heap_start`.
     heap: usize,
     /// Taken for addresses of at least `heap`, see `free_pointer`.
@@ -495,6 +504,9 @@ impl Values {
             ids: HashMap::new(),
             selector,
             same: HashMap::new(),
+            loads: HashMap::new(),
+            early: BTreeSet::new(),
+            loaded: BTreeSet::new(),
             heap,
             pointers: Pointers::new(),
             sums: Sums::new(),
@@ -507,6 +519,11 @@ impl Values {
         }
         // `MAX_WORK` keeps this far below 2^32.
         let id = ValueId(self.list.len() as u32);
+        if let Value::Op { op, args } = &value
+            && (*op == 0x51 || args.iter().any(|arg| self.loaded.contains(arg)))
+        {
+            self.loaded.insert(id);
+        }
         self.list.push(value.clone());
         self.ids.insert(value, id);
         id
@@ -649,7 +666,10 @@ impl Values {
             (0x02, &[x, n] | &[n, x]) | (0x04, &[x, n]) if is(n, word(1)) => x,
             (0x16, &[x, n] | &[n, x]) if is(n, [0xff; 32]) => x,
             // The size of what was written up to `a`.
-            (0x03, &[a, b]) if let Some((rest, offset)) = self.difference(a, b) => {
+            (0x03, &[a, b])
+                if let Some((rest, offset)) = self.difference(a, b)
+                    && (!self.loaded.contains(&rest) || self.loaded.contains(&a)) =>
+            {
                 let offset = self.constant(signed(offset));
                 self.op(0x01, vec![offset, rest])
             }
@@ -733,6 +753,8 @@ struct State {
     memory: Memory,
     /// `RETURNDATASIZE`, which only changes with a call.
     returned: Option<ValueId>,
+    /// The loop that copies memory in which this is, or that has just ended.
+    copying: Option<Rc<Copying>>,
 }
 
 impl State {
@@ -742,6 +764,7 @@ impl State {
             is_zero: BTreeMap::new(),
             memory: Memory::new(),
             returned: None,
+            copying: None,
         }
     }
 
@@ -751,6 +774,9 @@ impl State {
             .retain(|id, known| other.is_zero.get(id) == Some(known));
         self.memory.restrict(&other.memory);
         self.returned = self.returned.filter(|_| self.returned == other.returned);
+        if self.copying != other.copying {
+            self.copying = None;
+        }
     }
 
     fn size(&self) -> usize {
@@ -771,6 +797,10 @@ struct Draft {
     /// What all of `incoming` agree on.
     entry: State,
     incoming: BTreeMap<EdgeId, State>,
+    /// The edge that led here first. For a loop, it comes from outside.
+    first: Option<EdgeId>,
+    /// Whether this is known not to be the start of a loop that copies, see `copy_loops`.
+    copies_nothing: bool,
     visits: usize,
     effects: Vec<Effect>,
     exit: DraftExit,
@@ -950,6 +980,13 @@ impl Lifter<'_> {
                 self.visit(block)?;
             }
             self.forget_unreachable()?;
+            if !self.waiting.is_empty() {
+                continue;
+            }
+            for block in self.unproven_loops()? {
+                self.blocks[block].copies_nothing = true;
+                self.join(block)?;
+            }
             if self.waiting.is_empty() {
                 return Ok(());
             }
@@ -1096,6 +1133,8 @@ impl Lifter<'_> {
             pc,
             entry: State::new(),
             incoming: BTreeMap::new(),
+            first: None,
+            copies_nothing: false,
             visits: 0,
             effects: Vec::new(),
             exit: DraftExit::Halt(INVALID, Vec::new(), None),
@@ -1126,6 +1165,7 @@ impl Lifter<'_> {
         let old = self.blocks[block].incoming.get(&edge);
         if old != Some(&state) {
             self.blocks[block].incoming.insert(edge, state);
+            self.blocks[block].first.get_or_insert(edge);
             self.join(block)?;
         }
         Ok(block)
@@ -1165,6 +1205,13 @@ impl Lifter<'_> {
                 _ => self.values.id(own),
             };
         }
+        if is_final {
+            self.blocks[block].copies_nothing = true;
+        }
+        if let Some(copying) = self.copying_at(block, &new.stack) {
+            new.copying = Some(copying);
+        }
+        let draft = &self.blocks[block];
         if draft.visits == 0 || new != draft.entry {
             self.blocks[block].entry = new;
             self.waiting.insert(block);
@@ -1236,7 +1283,8 @@ impl Lifter<'_> {
                         }
                         0x56 | 0x57 => {
                             state.stack = stack;
-                            let exit = self.jump(block, next, &args, state)?;
+                            let is_first = effects.is_empty();
+                            let exit = self.jump(block, next, &args, state, is_first)?;
                             return Ok((effects, exit));
                         }
                         _ if is_pure(op) => stack.push(self.values.op(op, args)),
@@ -1251,6 +1299,12 @@ impl Lifter<'_> {
                                     let State {
                                         is_zero, memory, ..
                                     } = &mut state;
+                                    self.values.loads.insert(new, args[0]);
+                                    if memory.is_untouched() {
+                                        self.values.early.insert(new);
+                                    } else {
+                                        self.values.early.remove(&new);
+                                    }
                                     self.load(pc, args[0], new, is_zero, memory)
                                 }),
                                 Some(data) if op == 0x20 => data
@@ -1264,10 +1318,14 @@ impl Lifter<'_> {
                                 _ => {}
                             }
                             let State {
-                                is_zero, memory, ..
+                                is_zero,
+                                memory,
+                                copying,
+                                ..
                             } = &mut state;
                             let at = Copied { block, pc };
-                            self.write_memory(op, &args, data.as_ref(), at, is_zero, memory);
+                            let read = data.as_ref();
+                            self.write_memory(op, &args, read, at, is_zero, memory, copying);
                             stack.extend(known.or(result));
                             effects.push(Effect {
                                 pc,
@@ -1348,6 +1406,7 @@ impl Lifter<'_> {
         next: usize,
         args: &[ValueId],
         mut state: State,
+        is_first: bool,
     ) -> Result<DraftExit, LiftError> {
         let (jumps, falls) = ((block, false), (block, true));
         let condition = args.get(1).copied();
@@ -1433,6 +1492,7 @@ impl Lifter<'_> {
                     self.used_up.insert(back);
                 }
                 state.returned = None;
+                state.copying = None;
                 let next = self.enter(jumps, back, state)?;
                 return Ok(DraftExit::Call(callee, args, Some(next)));
             }
@@ -1442,18 +1502,24 @@ impl Lifter<'_> {
             let (tested, is_inverted) = self.values.tested(id);
             then.is_zero.insert(tested, is_inverted);
             otherwise.is_zero.insert(tested, !is_inverted);
+            self.leave_loop(&mut then, tested, is_inverted, is_first);
+            self.leave_loop(&mut otherwise, tested, !is_inverted, is_first);
         }
+        // Blocks that are found first run first. Loops go on where they do not jump, and what follows them should
+        // only run once all is known about them.
+        let condition = condition.filter(|_| taken.is_none());
+        let otherwise = match condition {
+            Some(_) => Some(self.enter(falls, next, otherwise)?),
+            None => None,
+        };
         let then = match target {
             Some(target) => self.enter(jumps, target, then)?,
             None => self.enter(jumps, EXCEPTION, State::new())?,
         };
-        match condition.filter(|_| taken.is_none()) {
-            Some(condition) => {
-                let otherwise = self.enter(falls, next, otherwise)?;
-                Ok(DraftExit::Branch(condition, then, otherwise))
-            }
-            None => Ok(DraftExit::Goto(then, jumps)),
-        }
+        Ok(match condition.zip(otherwise) {
+            Some((condition, otherwise)) => DraftExit::Branch(condition, then, otherwise),
+            None => DraftExit::Goto(then, jumps),
+        })
     }
 }
 
