@@ -922,6 +922,8 @@ def test_true_compiler_is_spelled_like_the_metadata(version, family, expected):
         # The right number of the wrong compiler is no version.
         ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solc", "0.3.1"), (1, 1, 0), (1, 1, 0)),
         ("0.3.10", "vyper", (None, None), (1, 0, 0), (1, 0, 0)),
+        # The version of Solar is not known, only the one of solc that it is compatible with.
+        ("0.8.39+commit.a849fe3d", "solar", ("solar", "0.3.1"), (1, 1, 1), (0, 0, 0)),
         # Nothing is known about this contract, so naming a compiler is not judged.
         ("", "", ("solc", "0.8.20"), (0, 0, 0), (0, 0, 0)),
     ],
@@ -938,6 +940,31 @@ def test_a_missing_name_is_a_missed_compiler(analysis):
     result, _ = evaluate_contract([], analysis, compiler_version="0.8.20", compiler="solc")
     assert (result.gt_compiler, result.pred_compiler, result.tp_compiler) == (1, 0, 0)
     assert (result.gt_version, result.pred_version) == (1, 0)
+
+
+def test_store_reports_the_compiler_per_stratum(tmp_path):
+    solar = "0.8.39+commit.a849fe3d.solar.0.3.1"
+    contracts = [
+        ("solc", "0.8.20+commit.a1b79de6", {"compiler": "solc", "compiler_version": "0.8.20"}),
+        ("solc", "0.8.21+commit.d9974bed", {"compiler": "solc", "compiler_version": "0.8.20"}),
+        ("solar", solar, {"compiler": "solc", "compiler_version": None}),
+        ("solar", solar, None),
+    ]
+    rows = [
+        (f"0x{i:064x}", "C", compiler, version, [], {"metadata": metadata})
+        for i, (compiler, version, metadata) in enumerate(contracts)
+    ]
+    _create_eval_db_with_compiler(tmp_path / "c.db", rows)
+    report = evaluate_store(tmp_path / "c.db")
+
+    def counts(scores):
+        return [tuple(scores[kind][n] for n in ("tp", "pred", "gt")) for kind in kinds]
+
+    kinds = ("compiler", "version")
+    assert counts(report) == [(2, 3, 4), (1, 2, 4)]
+    strata = report["by_stratum"]
+    assert counts(strata["solidity 0.8"]) == [(2, 2, 2), (1, 2, 2)]
+    assert counts(strata["solar 0.8"]) == [(0, 1, 2), (0, 0, 2)]
 
 
 def test_custom_errors_scored_without_builtins():
