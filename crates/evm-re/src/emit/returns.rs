@@ -77,8 +77,11 @@ struct Evidence {
     full: bool,
     /// Some path gives a value that fits a narrower type, so a cleanup would have been redundant.
     narrow: bool,
-    /// The bits of all constants that were not cleaned.
-    literals: Word,
+    /// The bits that constants and narrow values without a cleanup may use.
+    uncleaned: Word,
+    /// A number that was rounded to whole words is a part of this sum. The size of a text is one. That of
+    /// an array is not, since its length is multiplied.
+    rounded: bool,
     /// The bytes by which some word was shifted left. Shifting it back is a mask.
     shifted: u8,
 }
@@ -92,15 +95,12 @@ impl Evidence {
         mixed: false,
         full: false,
         narrow: false,
-        literals: Word::ZERO,
+        uncleaned: Word::ZERO,
+        rounded: false,
         shifted: 0,
     };
     const FULL: Self = Self {
         full: true,
-        ..Self::NONE
-    };
-    const NARROW: Self = Self {
-        narrow: true,
         ..Self::NONE
     };
 
@@ -109,6 +109,21 @@ impl Evidence {
             cleanup: Some(cleanup),
             ..Self::NONE
         }
+    }
+
+    /// A value that was not cleaned, but cannot use other bits than these.
+    fn narrow(bits: Word) -> Self {
+        Self {
+            narrow: true,
+            uncleaned: bits,
+            ..Self::NONE
+        }
+    }
+
+    /// An upper bound of the value, if it is narrow on every path.
+    fn largest(self) -> Option<Word> {
+        let is_bounded = self.narrow && !self.full && self.cleanup.is_none();
+        is_bounded.then_some(self.uncleaned)
     }
 
     fn join(self, other: Self) -> Self {
@@ -121,7 +136,8 @@ impl Evidence {
             mixed: self.mixed || other.mixed || clash,
             full: self.full || other.full,
             narrow: self.narrow || other.narrow,
-            literals: Word::apply(0x17, self.literals, other.literals).unwrap_or(Word::ZERO),
+            uncleaned: Word::apply(0x17, self.uncleaned, other.uncleaned).unwrap_or(Word::ZERO),
+            rounded: self.rounded || other.rounded,
             shifted: if self.shifted == other.shifted {
                 self.shifted
             } else {
@@ -146,15 +162,15 @@ impl Evidence {
             None if !self.narrow && (self.full || encoder_cleans) => return full(),
             _ => return None,
         };
-        // An uncleaned constant must be a value of the type.
-        let excess = |op, by: u16| Word::apply(op, Word::new(by.into()), self.literals);
+        // What was not cleaned must be a value of the type anyway.
+        let excess = |op, by: u16| Word::apply(op, Word::new(by.into()), self.uncleaned);
         let (fits, name) = match cleanup {
             Cleanup::Bool => (excess(0x1c, 1), "bool".to_string()),
             Cleanup::Uint(160) => (excess(0x1c, 160), "address".to_string()),
             Cleanup::Uint(bits) => (excess(0x1c, bits), format!("uint{bits}")),
             Cleanup::Int(bits) => (excess(0x1c, bits - 1), format!("int{bits}")),
             Cleanup::Bytes(len) => (excess(0x1b, 8 * len), format!("bytes{len}")),
-            Cleanup::Text => (Some(self.literals), "string".to_string()),
+            Cleanup::Text => (Some(self.uncleaned), "string".to_string()),
             Cleanup::Distance | Cleanup::Copied => return None,
         };
         (!self.full && fits == Some(Word::ZERO)).then_some(name)
@@ -178,6 +194,8 @@ enum Value {
         region: Region,
         at: usize,
         exact: bool,
+        /// As in [`Evidence`].
+        rounded: bool,
     },
     /// The sum of an address and an unknown length, computed at this PC. Storing it as the free
     /// memory pointer shows that it was one.
@@ -234,13 +252,17 @@ impl Value {
 
     fn evidence(self) -> Evidence {
         match self {
-            Self::Const(literals, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
-                literals,
+            Self::Const(uncleaned, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
+                uncleaned,
                 copied: cleanup.is_some(),
                 ..Evidence::NONE
             },
             Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
             Self::Unknown(evidence) => evidence,
+            Self::Pointer { rounded, .. } => Evidence {
+                rounded,
+                ..Evidence::FULL
+            },
             _ => Evidence::FULL,
         }
     }
@@ -249,27 +271,30 @@ impl Value {
     fn address(self) -> Option<(Region, usize, bool)> {
         match self {
             Self::Const(word, _) => Some((Region::Fixed, small(word)?, true)),
-            Self::Pointer { region, at, exact } => Some((region, at, exact)),
+            Self::Pointer {
+                region, at, exact, ..
+            } => Some((region, at, exact)),
             _ => None,
         }
     }
 
-    fn join(self, other: Self) -> Self {
-        if self == other {
+    fn join(self, that: Self) -> Self {
+        if self == that {
             return self;
         }
         let is_pointer = |value| matches!(value, Self::Pointer { .. });
-        if (is_pointer(self) || is_pointer(other))
-            && let (Some((region, a, x)), Some((other, b, y))) = (self.address(), other.address())
+        if (is_pointer(self) || is_pointer(that))
+            && let (Some((region, a, x)), Some((other, b, y))) = (self.address(), that.address())
             && region == other
         {
             return Self::Pointer {
                 region,
                 at: a.min(b),
                 exact: x && y && a == b,
+                rounded: self.evidence().rounded || that.evidence().rounded,
             };
         }
-        Self::Unknown(self.evidence().join(other.evidence()))
+        Self::Unknown(self.evidence().join(that.evidence()))
     }
 
     fn is_nonzero(self) -> Option<bool> {
@@ -283,6 +308,10 @@ impl Value {
 
 /// Where solc keeps the free memory pointer.
 const FREE_POINTER: Value = Value::Const(Word::new(0x40), None);
+
+fn any_bits() -> Word {
+    Word::from_be_bytes([0xff; 32])
+}
 
 /// A word as a memory address or length. No call can pay for more than this.
 fn small(word: Word) -> Option<usize> {
@@ -378,7 +407,9 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         return Value::End(pc);
     }
     let is = |value: Value, cleanup| value.evidence().cleanup == Some(cleanup);
-    Value::Unknown(match (op, constant) {
+    // The bits that are left of any word.
+    let narrow = |op, a, b| Evidence::narrow(Word::apply(op, a, b).unwrap_or(any_bits()));
+    let result = match (op, constant) {
         _ if is_comparison => Evidence::cleaned(Cleanup::Bool),
         (0x01 | 0x03, Some(_)) if is(a, Cleanup::Distance) || is(b, Cleanup::Distance) => {
             Evidence::cleaned(Cleanup::Distance)
@@ -386,7 +417,7 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         (0x16 | 0x17, None) if is(a, Cleanup::Bool) && is(b, Cleanup::Bool) => {
             Evidence::cleaned(Cleanup::Bool)
         }
-        (0x16, Some(mask)) => mask_cleanup(mask).map_or(Evidence::NARROW, Evidence::cleaned),
+        (0x16, Some(mask)) => mask_cleanup(mask).map_or(Evidence::narrow(mask), Evidence::cleaned),
         (0x0b, _) => match a.word().and_then(small) {
             Some(last @ 0..31) => Evidence::cleaned(Cleanup::Int(8 * (last as u16 + 1))),
             _ => Evidence::FULL,
@@ -398,7 +429,7 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         }
         (0x1b, _) if shifted_bytes(a).is_some() => Evidence {
             shifted: shifted_bytes(a).unwrap_or(0),
-            ..Evidence::NARROW
+            ..narrow(op, a.word().unwrap_or(Word::ZERO), any_bits())
         },
         // What is left of a word that was shifted by as much in the other direction before.
         (0x1c | 0x1d, _) if shifted_bytes(a).is_some_and(|by| by == b.evidence().shifted) => {
@@ -410,11 +441,23 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
             })
         }
         // Moving a packed field to either end of the word leaves the other bits zero.
-        (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => Evidence::NARROW,
-        (0x04, _) if b.word().is_some_and(is_byte_shift) => Evidence::NARROW,
-        (0x02, Some(factor)) if is_byte_shift(factor) => Evidence::NARROW,
-        (0x1a, _) => Evidence::NARROW,
+        (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => {
+            narrow(op, a.word().unwrap_or(Word::ZERO), any_bits())
+        }
+        (0x04, Some(factor)) if b.word().is_some_and(is_byte_shift) => {
+            narrow(op, any_bits(), factor)
+        }
+        (0x02, Some(factor)) if is_byte_shift(factor) => narrow(op, any_bits(), factor),
+        (0x1a, _) => Evidence::narrow(Word::new(0xff)),
         _ => Evidence::FULL,
+    };
+    Value::Unknown(Evidence {
+        rounded: match op {
+            0x16 => is_rounding(a, b),
+            0x01 | 0x03 => a.evidence().rounded || b.evidence().rounded,
+            _ => false,
+        },
+        ..result
     })
 }
 
@@ -440,9 +483,23 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
         _ => return None,
     };
     let (region, at, exact) = pointer.address()?;
+    let rounded = a.evidence().rounded || b.evidence().rounded;
+    let unknown = Value::Unknown(Evidence {
+        rounded,
+        ..Evidence::FULL
+    });
     let moved = |at: Option<usize>, exact| {
-        at.map_or(Value::FULL, |at| Value::Pointer { region, at, exact })
+        at.map_or(unknown, |at| Value::Pointer {
+            region,
+            at,
+            exact,
+            rounded,
+        })
     };
+    let distance = Value::Unknown(Evidence {
+        rounded,
+        ..Evidence::cleaned(Cleanup::Distance)
+    });
     // A number, or a small negative one.
     let forward = other.word().and_then(small);
     let back = (other.word())
@@ -453,7 +510,7 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
             (Some(n), _) => moved(at.checked_add(n), exact),
             (_, Some(n)) => moved(at.checked_sub(n), exact),
             // Two addresses are never added.
-            _ if other.address().is_some() => Value::FULL,
+            _ if other.address().is_some() => unknown,
             _ => moved(Some(at), false),
         },
         0x03 if pointer_on_top => match (other, forward, back) {
@@ -462,19 +519,24 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
                     region: from,
                     at: start,
                     exact: known,
+                    ..
                 },
                 ..,
             ) if from == region => match at.checked_sub(start) {
                 Some(distance) if exact && known => Value::number(distance),
-                _ => Value::cleaned(Cleanup::Distance),
+                _ => distance,
             },
-            (Value::Pointer { .. }, ..) => Value::cleaned(Cleanup::Distance),
+            (Value::Pointer { .. }, ..) => distance,
             (_, Some(n), _) if region == Region::Fixed && exact && at >= n && n >= 0x80 => {
                 Value::number(at - n)
             }
             (_, Some(n), _) => moved(at.checked_sub(n), exact),
             (_, _, Some(n)) => moved(at.checked_add(n), exact),
-            _ => Value::FULL,
+            // The last word of a text begins `length & 31` bytes in front of its end.
+            _ => match other.evidence().largest().and_then(small) {
+                Some(n) => moved(at.checked_sub(n), false),
+                None => unknown,
+            },
         },
         // Allocations are aligned, so rounding only concerns the distance.
         0x16 if back == Some(32) => moved(Some(at & !31), exact),
@@ -651,6 +713,7 @@ impl Machine {
                 region,
                 at,
                 exact: true,
+                rounded: false,
             };
         }
         self.allocate(pc)
@@ -663,6 +726,7 @@ impl Machine {
             region,
             at: 0,
             exact: true,
+            rounded: false,
         };
         self.memory.forget_allocation(region);
         for value in self.stack.iter_mut().chain(self.memory.cells.values_mut()) {
@@ -695,6 +759,7 @@ impl Machine {
 
     /// Read the result that `RETURN(from, len)` hands to the caller.
     fn returned(&self, from: Value, len: Value) -> Returned {
+        let is_rounded = len.evidence().rounded;
         let len = match len {
             Value::Const(word, _) => match small(word) {
                 Some(0) => return Returned::Words(Vec::new()),
@@ -710,7 +775,7 @@ impl Machine {
         let starts_dynamic =
             matches!(cell(0), Some(Value::Const(word, None)) if *word == Word::new(32));
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            return self.returned_dynamic(region, start, len);
+            return self.returned_dynamic(region, start, len, is_rounded);
         }
         match len {
             Some(len) if len / 32 <= MAX_RETURNED_WORDS => {
@@ -723,7 +788,14 @@ impl Machine {
         }
     }
 
-    fn returned_dynamic(&self, region: Region, start: usize, len: Option<usize>) -> Returned {
+    /// `is_rounded` if the size of the result was rounded to whole words.
+    fn returned_dynamic(
+        &self,
+        region: Region,
+        start: usize,
+        len: Option<usize>,
+        is_rounded: bool,
+    ) -> Returned {
         let data = start + 0x40;
         let end = len.map_or(usize::MAX, |len| start + len);
         let words = len.map(|len| len / 32 - 2);
@@ -767,7 +839,7 @@ impl Machine {
                 Returned::Unclear
             };
         }
-        if self.rounded && could_be_text {
+        if is_rounded && could_be_text {
             return Returned::Text;
         }
         // Elements of several words are stored at several distances from the loop's pointer.
@@ -912,6 +984,12 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         }
         (None, true, true) => Some(vec!["string".to_string()]),
         (None, false, false) => {
+            // An array whose length is not known has several sizes. With only one, these are a few words, and
+            // the first of them is 32 by chance.
+            let size = arrays.first()?.1;
+            if size.is_some() && arrays.iter().all(|(_, words)| *words == size) {
+                return None;
+            }
             // Unrolled rounds of a loop show the size of an element.
             let sizes = arrays.iter().filter_map(|(_, words)| *words);
             if sizes.reduce(gcd).is_some_and(|size| size > 1) {
@@ -1332,7 +1410,7 @@ mod tests {
             (byte, "uint8", Evidence::FULL),
             (Evidence::FULL, "uint256", copied),
             (Evidence::FULL, "uint256", checked),
-            (Evidence::FULL, "uint256", Evidence::NARROW),
+            (Evidence::FULL, "uint256", Evidence::narrow(Word::ONE)),
         ] {
             let of = |evidence: Evidence| evidence.type_name(NOTHING_KNOWN);
             assert_eq!(of(certain).as_deref(), Some(name));
@@ -1367,7 +1445,7 @@ mod tests {
         let left = |bytes| shift(0x1b, bytes, Value::FULL).evidence();
         let back = |evidence| shift(0x1c, 12, Value::Unknown(evidence)).evidence().cleanup;
         assert_eq!(back(left(12).join(left(12))), Some(Cleanup::Uint(160)));
-        for other in [left(11), left(0), Evidence::NARROW] {
+        for other in [left(11), left(0), Evidence::narrow(any_bits())] {
             assert_eq!(back(left(12).join(other)), None);
             assert_eq!(back(other.join(left(12))), None);
         }
@@ -1388,7 +1466,7 @@ mod tests {
             (Evidence::NONE, Some("uint256")),
             (early, Some("uint256")),
             (compared, None),
-            (Evidence::NARROW, None),
+            (Evidence::narrow(Word::ONE), None),
         ] {
             let name = evidence.type_name(OLD);
             assert_eq!(name.as_deref(), expected, "{evidence:?}");
@@ -1412,7 +1490,7 @@ mod tests {
         ] {
             let with = |n: u16| {
                 let constant = Evidence {
-                    literals: bit(n),
+                    uncleaned: bit(n),
                     ..Evidence::NONE
                 };
                 let joined = Evidence::cleaned(cleanup).join(constant);
