@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
+use std::ops::Range as MemoryRange;
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -593,9 +594,14 @@ impl AbsState {
     }
 
     /// Forget every tracked word overlapping `[offset, offset + len)`. An unknown length reaches
-    /// to the end of memory; an unknown offset may alias anything.
-    pub(super) fn clobber_memory(&mut self, offset: AbsVal, len: AbsVal) {
-        self.overwrite(offset, len, None);
+    /// to the end of memory; an unknown offset may alias anything but `private` memory.
+    pub(super) fn clobber_memory(
+        &mut self,
+        offset: AbsVal,
+        len: AbsVal,
+        private: &MemoryRange<u64>,
+    ) {
+        self.overwrite(offset, len, None, private);
     }
 
     /// The same, and then track `word` with its offset and, if it can be one, its return address.
@@ -604,6 +610,7 @@ impl AbsState {
         offset: AbsVal,
         len: AbsVal,
         word: Option<(u16, ValueId, Option<u32>)>,
+        private: &MemoryRange<u64>,
     ) {
         if len.as_u64() == Some(0) {
             return;
@@ -619,7 +626,14 @@ impl AbsState {
                 (low.saturating_sub(31), end)
             }
             None if offset.as_word32().is_some() => return,
-            None => (0, u64::MAX),
+            None if private.is_empty() => (0, u64::MAX),
+            None => {
+                // The word at the end is private if all of it is.
+                self.const_mem.replace(0, private.start, None, 0);
+                self.mem_returns.replace(0, private.start, None, 0);
+                let end = private.end.saturating_sub(31);
+                (end.max(private.start), u64::MAX)
+            }
         };
         let limit = MAX_CONST_MEM_ENTRIES;
         let value = word.map(|(slot, value, _)| (slot, value));
@@ -756,11 +770,17 @@ impl AbsState {
     }
 
     /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
-    pub(super) fn store_word(&mut self, offset: AbsVal, value: ValueId, values: &Values) {
+    pub(super) fn store_word(
+        &mut self,
+        offset: AbsVal,
+        value: ValueId,
+        values: &Values,
+        private: &MemoryRange<u64>,
+    ) {
         let slot = offset.as_u64().and_then(|o| u16::try_from(o).ok());
         let slot = slot.filter(|&o| o <= MAX_CONST_MEM_OFFSET && !value.is_unknown());
         let word = slot.map(|slot| (slot, value, values.return_pc(value)));
-        self.overwrite(offset, AbsVal::from_u64(32), word);
+        self.overwrite(offset, AbsVal::from_u64(32), word, private);
         let stored = values.get(value);
         let is_address = matches!(stored, AbsVal::Region(_));
         let is_slot = stored.element_base().as_word32().is_some();

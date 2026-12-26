@@ -114,8 +114,12 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
         ("explain(address)", "nonpayable"),
         ("probe(address)", "view"),
     ];
+    let reserved: &[(&str, &str)] = &[(
+        "run(uint256,uint256,uint256,uint256,uint256[])",
+        "nonpayable",
+    )];
     let rows = matrix();
-    assert_eq!(rows.len(), 45);
+    assert_eq!(rows.len(), 49);
     for (contract, label, code) in rows {
         let (functions, events): (_, &[&str]) = match contract {
             "FlowProbe" => (
@@ -128,6 +132,8 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
                 attempts,
                 &["Got(uint256)", "Failed(uint256)", "Refused(bytes)"],
             ),
+            "FallbackProbe" => (&[], &["Kept(uint256)", "Replaced(uint256)"]),
+            "ReservedProbe" => (reserved, &["Done(uint256)"]),
             _ => (immutable, &[]),
         };
         let analysis = analyze_bytecode(&hex::decode(code).expect("hex runtime")).0;
