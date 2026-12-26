@@ -332,7 +332,8 @@ pub(super) fn step_insn(
             let off = values.get(state.pop());
             let len = values.get(state.pop());
             let is_namespaced = |slot: &Word| program.is_namespaced(slot);
-            // Only storage accesses need it, and every function is explored with a `Program` of its own.
+            // Only storage accesses need this and the region, and both take a walk over all code. Every
+            // function is explored with a `Program` of its own.
             let known = facts.as_ref().and_then(|_| program.hashed(insn.pc));
             let known_len = known.and_then(|known| known.len).map(AbsVal::from_u64);
             let hashed = HashedRange {
@@ -343,6 +344,7 @@ pub(super) fn step_insn(
             };
             let constant = state.hash_of_string(&hashed, values);
             let address = constant.or_else(|| {
+                facts.as_ref()?;
                 let order = program.hash_order;
                 let region = state.hash_region(&hashed, order, values, is_namespaced);
                 region.map(AbsVal::Region)
