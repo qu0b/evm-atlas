@@ -35,6 +35,9 @@ pub(super) fn runnable_blocks(
 /// The lowest address that running code may copy from although nothing can run there: it is no
 /// `JUMPDEST`, and the instruction before it does not continue. It must be where data begins.
 ///
+/// Data can begin with the byte of a `JUMPDEST` too, such as a text with `[`. Then the constant names a
+/// block as well, and only a `CODECOPY` that is known to read there tells that it is data.
+///
 /// `CODECOPY` is the only way to read data from the code, so any other number that equals such an
 /// address, such as an amount, says nothing. Compilers can push the source blocks earlier, for example
 /// in front of a loop. If one source is not known, every constant may be it.
@@ -47,13 +50,16 @@ fn data_start(
     running: &BTreeSet<usize>,
 ) -> Option<usize> {
     // This asks the instructions, because `cfg` may leave out blocks that cannot run.
-    let nothing_runs_at = |pc: usize| match insns.binary_search_by_key(&pc, |insn| insn.pc) {
-        Ok(at) if at > 0 => {
-            let before = insns[at - 1].opcode;
-            insns[at].opcode.byte != 0x5b && before.is_terminator && before.byte != 0x57
-        }
-        _ => false,
-    };
+    let nothing_runs_at =
+        |pc: usize, is_read: bool| match insns.binary_search_by_key(&pc, |insn| insn.pc) {
+            Ok(at) if at > 0 => {
+                let before = insns[at - 1].opcode;
+                (is_read || insns[at].opcode.byte != 0x5b)
+                    && before.is_terminator
+                    && before.byte != 0x57
+            }
+            _ => false,
+        };
     let blocks = || running.iter().filter_map(|pc| cfg.blocks.get(pc));
     let sources: Option<Vec<(usize, usize)>> = blocks()
         .flat_map(|block| {
@@ -64,6 +70,7 @@ fn data_start(
             })
         })
         .collect();
+    let is_read = sources.is_some();
     let sources = sources.unwrap_or_else(|| {
         let read = |insn: &Instruction| usize::try_from(insn.imm_as_u64()?).ok();
         blocks()
@@ -74,7 +81,7 @@ fn data_start(
             .collect()
     });
     (sources.into_iter())
-        .filter(|&(named_at, pc)| pc > named_at && nothing_runs_at(pc))
+        .filter(|&(named_at, pc)| pc > named_at && nothing_runs_at(pc, is_read))
         .map(|(_, pc)| pc)
         .min()
 }
@@ -245,6 +252,30 @@ mod tests {
             let found = runnable_blocks(&insns, cfg, &[]);
             assert_eq!(found, [0, 11, 13].into());
         }
+    }
+
+    #[test]
+    fn data_can_begin_with_the_byte_of_a_jumpdest() {
+        let found = |operands: [u8; 5], data: &[u8]| {
+            // CODECOPY, PUSH0, SLOAD, PUSH1 13, JUMPI, PUSH0, STOP, JUMPDEST, JUMP
+            let rest = [0x39, 0x5f, 0x54, 0x60, 13, 0x57, 0x5f, 0x00, 0x5b, 0x56];
+            let insns = disassemble(&[&operands[..], &rest, data].concat());
+            runnable_blocks(&insns, &ControlFlowGraph::build(&insns), &[])
+        };
+        // JUMPDEST, PUSH0, PUSH0, LOG0
+        let data = [0x5b, 0x5f, 0x5f, 0xa0];
+        // PUSH1 4, PUSH1 15, PUSH0
+        assert_eq!(found([0x60, 4, 0x60, 15, 0x5f], &data), [0, 11, 13].into());
+        // PUSH1 4, CALLDATASIZE, PUSH1 15: this only copies to 15, so 15 may be a function.
+        assert_eq!(
+            found([0x60, 4, 0x36, 0x60, 15], &data),
+            [0, 11, 13, 15].into()
+        );
+        // PUSH1 14 reads from the last byte of a block that runs.
+        assert_eq!(
+            found([0x60, 4, 0x60, 14, 0x5f], &data),
+            [0, 11, 13, 15].into()
+        );
     }
 
     /// `PUSH2 0x0400; <index>; ADD; PUSH0; CODECOPY`, with the size below.
