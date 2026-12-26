@@ -316,11 +316,15 @@ fn may_run_next(
     cfg: &ControlFlowGraph,
     blk: &BasicBlock,
 ) -> impl Iterator<Item = usize> {
-    let is_long = insns.last().is_some_and(|i| i.pc > 0xff);
     let block = &insns[blk.insn_start..blk.insn_end];
-    let written = written_addresses(block, if is_long { 2 } else { 1 });
+    let written = written_addresses(block, address_width(insns));
     let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
     blk.edges.iter().map(|e| e.target_pc).chain(written)
+}
+
+/// The number of bytes that compilers push for an address in this code.
+fn address_width(insns: &[Instruction]) -> usize {
+    1 + usize::from(insns.last().is_some_and(|i| i.pc > 0xff))
 }
 
 /// Constants in `block` that can be the target of a later jump.
