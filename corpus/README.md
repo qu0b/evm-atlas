@@ -397,6 +397,25 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.
 
+### Real contracts with other settings
+
+```bash
+uv run evm-atlas-py recompile-catalog --origin "$DEV" --db "$RECOMPILED" --seed 1 --solc /path/to/solc-0.8.* /path/to/solar
+uv run evm-atlas-py eval --fresh --db "$RECOMPILED"
+uv run evm-atlas-py source-eval --fresh --db "$RECOMPILED"
+```
+
+`recompile-catalog` compiles the sources of a dev catalog again, with settings drawn as for generated contracts
+(`--rare-settings` too) and often with a newer release of the same line. Real programs are larger than generated ones,
+and most of them use a few common settings. With Solar alone, 404 of 409 contracts compile, while mainnet has a handful.
+
+- The truth is as good as for other real contracts, not as for generated ones: sources declare variables that
+  nothing uses. **Compare each contract with its original** (`sourcesOf` in `sources_json` is the address). What only one
+  of the two builds shows is due to the settings.
+- Read each difference before calling it a fault. Constants that the optimizer moves into a function can make an error
+  unreachable, `roles[ROLE]` may be hashed in advance, and immutables have made-up values.
+- Sources come from Sourcify, about 240 contracts a minute. A blind holdout is refused.
+
 ### Known errors
 
 `corpus/generated/` holds 28 of these contracts, with their sources, for CI: `cargo test` compares what the

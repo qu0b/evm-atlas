@@ -68,10 +68,12 @@ def compile_skeleton(
     source: str,
     outputs: Sequence[str] = ("abi", "storageLayout", "evm.bytecode.object"),
     evm_version: str | None = None,
+    revert_strings: str | None = None,
 ) -> Compiled:
     """Compile through code generation, which "stack too deep" errors need to show up.
 
-    A skeleton gets no other setting than the one it asks for, and `evm_version` to run on old blocks.
+    A skeleton gets no other setting than the one it asks for. To run it, `evm_version` is that of an old block,
+    and `revert_strings` is `debug` if the original was built to say more than the sources about failures.
     """
     # The syntax tree belongs to the file, everything else to a contract in it.
     settings: dict[str, Any] = {
@@ -86,6 +88,8 @@ def compile_skeleton(
         settings["viaIR"] = True
     if evm_version:
         settings["evmVersion"] = evm_version
+    if revert_strings:
+        settings["debug"] = {"revertStrings": revert_strings}
     request = {
         "language": "Solidity",
         "sources": {"emitted.sol": {"content": source}},

@@ -484,6 +484,14 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     odd = {"type": "function", "name": "odd", "inputs": [{"type": "Set.Data storage"}]}
     contracts = [(code, [*ENTRIES.values(), odd], "0.4.11"), (b"\x03", [], "0.8.20")]
     db = verified_catalog(tmp_path / "verified.db", contracts, split)
+    conn = sqlite3.connect(db)
+    built = json.dumps({"compilerSettings": {"debug": {"revertStrings": "debug"}}})
+    conn.execute(
+        "UPDATE verified_ground_truth SET sources_json = ? WHERE codehash = ?",
+        (built, keccak_hex(code)),
+    )
+    conn.commit()
+    conn.close()
     owner = "0x" + OWNER[2:].zfill(64)
     original = {SELECTORS["owner"]: owner}
     skeleton = {SELECTORS["wrong"]: "0x", **original}
@@ -493,10 +501,11 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "evm-atlas", "print('source')")))
     monkeypatch.setattr(cli, "ArchiveRpcClient", lambda url: node)
     monkeypatch.setattr(behavior_truth, "_MAX_BODIES", 4)
-    versions = []
+    versions, settings = [], []
 
-    def compile_one(_, source, outputs, version):
+    def compile_one(_, source, outputs, version, strings):
         versions.append(version)
+        settings.append(strings)
         return Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
 
     monkeypatch.setattr(behavior_truth, "compile_skeleton", compile_one)
@@ -513,6 +522,11 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     assert (report["contracts"], report["empty"], report["functions"]) == (2, 1, 6)
     assert (report["block"], report["coverage"], report["have_body"]) == (30_000_000, None, 0.8333)
     assert set(versions) == {evm_version(30_000_000)}
+    # A skeleton explains failures like solc did in the original. The other contract has no functions.
+    assert settings[:2] in (["debug", "debug"], [None, "debug"]) and set(settings) <= {
+        "debug",
+        None,
+    }
     if split == "dev":
         assert [f["selector"] for f in report["failures"]] == [SELECTORS["wrong"]]
         assert set(report["by_stratum"]) == {"solidity 0.4", "solidity 0.8"}

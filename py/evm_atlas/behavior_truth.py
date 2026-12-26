@@ -108,6 +108,11 @@ _VERIFIED = (
     f"{VIA_IR_SQL} FROM verified_ground_truth gt JOIN addresses a USING (codehash) "
     "GROUP BY gt.codehash"
 )
+# Such a contract says "Ether sent to non-payable function" where others just fail.
+_WITH_DEBUG_STRINGS = (
+    "SELECT codehash FROM verified_ground_truth WHERE json_valid(sources_json) "
+    "AND json_extract(sources_json, '$.compilerSettings.debug.revertStrings') = 'debug'"
+)
 # The code in front of a skeleton needs `RETURNDATACOPY` and `REVERT`.
 _BYZANTIUM = 4_370_000
 # From here on it costs 2600 gas to call an account for the first time in a transaction, unless the
@@ -905,6 +910,7 @@ def evaluate_behavior(
             codehash: (address.lower(), abi, compiler_stratum(*compiler), compiler[:2])
             for codehash, address, abi, *compiler in (conn.execute(_VERIFIED) if made_up else ())
         }
+        debug = {c for (c,) in conn.execute(_WITH_DEBUG_STRINGS)} if made_up else set()
     finally:
         conn.close()
 
@@ -939,12 +945,13 @@ def evaluate_behavior(
         blocks = [call.block for seen in calls[codehash].values() for call in seen]
         first = min(blocks or [block or 1])
         version = evm_version(first - 1)  # the state is that of the block before
-        parsed = compile_skeleton(solc, source, ("ast", "abi"), version)
+        strings = "debug" if codehash in debug else None
+        parsed = compile_skeleton(solc, source, ("ast", "abi"), version, strings)
         functions = {} if parsed.error else functions_in(parsed.ast)
         if not any(functions.get(selector, Body()).exists for selector in calls[codehash]):
             return parsed  # nothing to run, and generating code takes most of the time
         return compile_skeleton(
-            solc, source, ("ast", "abi", "evm.deployedBytecode.object"), version
+            solc, source, ("ast", "abi", "evm.deployedBytecode.object"), version, strings
         )
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:

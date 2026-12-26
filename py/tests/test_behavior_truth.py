@@ -82,10 +82,11 @@ def test_the_compiler_gets_the_evm_version_and_returns_code_and_tree(tmp_path):
         f"print({json.dumps(output)!r})",
     )
     outputs = ("ast", "evm.deployedBytecode.object")
-    compiled = compile_skeleton(str(solc), "contract C {}", outputs, "paris")
+    compiled = compile_skeleton(str(solc), "contract C {}", outputs, "paris", "debug")
     assert (compiled.error, compiled.runtime, compiled.ast) == (None, b"\x5b\x00", {"nodes": []})
     settings = json.loads((tmp_path / "in").read_text())["settings"]
     assert settings["evmVersion"] == "paris"
+    assert settings["debug"] == {"revertStrings": "debug"}
     assert settings["outputSelection"] == {"*": {"*": ["evm.deployedBytecode.object"], "": ["ast"]}}
 
 
@@ -429,7 +430,8 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     monkeypatch.setattr(cli, "ArchiveRpcClient", lambda url: node)
     compiled = []
 
-    def compile_one(solc, _, outputs, version):
+    def compile_one(solc, _, outputs, version, strings):
+        assert strings is None
         compiled.append((solc, "evm.deployedBytecode.object" in outputs, version))
         abi = [{"type": "function", "name": f"unresolved_{s[2:]}", "inputs": []} for s in selectors]
         if len(compiled) > 2:
