@@ -4,6 +4,7 @@ use super::structs::StructRegistry;
 use super::types::AbiType;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_block_comment, selector_identifier};
 use crate::ContractAnalysis;
+use crate::selector::dispatcher::UnmatchedCalls;
 use crate::selector::{FunctionEntry, Mutability};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -131,7 +132,6 @@ pub(crate) fn plan<'a>(
 
 pub(crate) fn write_functions(
     out: &mut String,
-    analysis: &ContractAnalysis,
     rows: &[FunctionDecl],
     returns: &BTreeMap<String, Vec<String>>,
     coder: AbiCoder,
@@ -176,9 +176,32 @@ pub(crate) fn write_functions(
             func.reachable_blocks,
         );
     }
+}
 
-    if analysis.dispatch.has_fallback_or_receive {
-        let _ = writeln!(out, "    fallback() external payable {{ /* detected */ }}");
+/// Without `unmatched`, a payable `fallback` stands for whatever accepts such calls.
+pub(super) fn write_fallbacks(
+    out: &mut String,
+    analysis: &ContractAnalysis,
+    unmatched: Option<UnmatchedCalls>,
+) {
+    if !analysis.dispatch.has_fallback_or_receive {
+        return;
+    }
+    let calls = unmatched.unwrap_or(UnmatchedCalls {
+        receive: false,
+        fallback: true,
+        fallback_payable: true,
+    });
+    if calls.receive {
+        let _ = writeln!(out, "    receive() external payable {{ /* detected */ }}");
+    }
+    if calls.fallback {
+        let payable = if calls.fallback_payable {
+            " payable"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    fallback() external{payable} {{ /* detected */ }}");
     }
 }
 
@@ -205,5 +228,26 @@ fn render_returns(
             (format!(" returns ({})", types.join(",")), String::new())
         }
         _ => (String::new(), format!(" returns={}", returned.join(","))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_payable_fallback_is_only_assumed_if_the_calls_could_not_be_followed() {
+        // CALLDATASIZE, PUSH1 5, JUMPI, STOP, JUMPDEST, STOP
+        let mut analysis = crate::analyze_bytecode(&[0x36, 0x60, 0x05, 0x57, 0x00, 0x5b, 0x00]).0;
+        let mut declared = |unmatched, flag| {
+            analysis.dispatch.has_fallback_or_receive = flag;
+            let mut out = String::new();
+            write_fallbacks(&mut out, &analysis, unmatched);
+            out
+        };
+        let refused = UnmatchedCalls::default();
+        assert_eq!(declared(Some(refused), true), "");
+        assert!(declared(None, true).contains("fallback() external payable"));
+        assert_eq!(declared(None, false), "");
     }
 }

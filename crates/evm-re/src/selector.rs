@@ -4,7 +4,7 @@ use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod dispatcher;
+pub(crate) mod dispatcher;
 mod events;
 pub(crate) mod word;
 
@@ -110,6 +110,19 @@ pub fn analyze_dispatch_and_events(
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
     }
+}
+
+/// How the contract accepts calls that match none of `functions`. `None` if that cannot be followed.
+pub(crate) fn unmatched_calls(
+    code: &[u8],
+    functions: &[FunctionEntry],
+) -> Option<dispatcher::UnmatchedCalls> {
+    let insns = crate::disasm::disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let selectors = (functions.iter())
+        .filter_map(|f| u32::from_str_radix(f.selector.trim_start_matches("0x"), 16).ok())
+        .collect();
+    dispatcher::unmatched_calls(code, &insns, &cfg, &selectors)
 }
 
 /// Infer the mutability of every function from the call-value check seen while dispatching (decisive
@@ -263,24 +276,15 @@ fn explore(
 /// enters it: the side of a branch or the target of a jump that is dropped when the states run out,
 /// and everything behind a jump with an unknown target.
 ///
-/// A computed jump can only land where some code pointed it. Compilers write a return address in the
-/// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
-/// or as `n + PC` in Vyper before 0.3. The caller has to handle a pointer that was read from storage.
+/// The caller has to handle a pointer that was read from storage.
 fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     effects: &BTreeMap<usize, Effects>,
 ) -> BTreeMap<usize, Effects> {
-    let address_width = if insns.last().is_some_and(|i| i.pc > 0xff) {
-        2
-    } else {
-        1
-    };
     let mut before: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (pc, blk) in &cfg.blocks {
-        let written = written_addresses(&insns[blk.insn_start..blk.insn_end], address_width);
-        let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
-        for next in blk.edges.iter().map(|e| e.target_pc).chain(written) {
+        for next in may_run_next(insns, cfg, blk) {
             before.entry(next).or_default().push(*pc);
         }
     }
@@ -300,6 +304,27 @@ fn effects_behind(
         }
     }
     behind
+}
+
+/// Where the jumps of a block lead, and where a later one may go because of it.
+///
+/// A computed jump can only land where some code pointed it. Compilers write a return address in the
+/// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
+/// or as `n + PC` in Vyper before 0.3.
+fn may_run_next(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    blk: &BasicBlock,
+) -> impl Iterator<Item = usize> {
+    let block = &insns[blk.insn_start..blk.insn_end];
+    let written = written_addresses(block, address_width(insns));
+    let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
+    blk.edges.iter().map(|e| e.target_pc).chain(written)
+}
+
+/// The number of bytes that compilers push for an address in this code.
+fn address_width(insns: &[Instruction]) -> usize {
+    1 + usize::from(insns.last().is_some_and(|i| i.pc > 0xff))
 }
 
 /// Constants in `block` that can be the target of a later jump.

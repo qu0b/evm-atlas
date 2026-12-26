@@ -138,6 +138,57 @@ fn only_what_happens_on_the_path_to_a_function_counts() {
     assert_eq!(mutability(before), [Mutability::View, Mutability::Pure]);
 }
 
+/// Behind a write, a walk with a limit looks for more functions. What it has not seen when it stops must not
+/// make a function look harmless.
+#[test]
+fn a_detour_that_is_not_followed_to_its_end_may_write() {
+    let sled = "5b".repeat(12_000);
+    // Counts to 100, which is more than is followed exactly, and then returns.
+    let count = "5f loop: 600101 80 6064 11 @loop 57 50 56";
+    // Two ways that take turns, so both are open when the walk stops. Only one of them comes back.
+    let half = &sled[..14_000];
+    let fork = |a: &str, b: &str| format!("600435 @other 57 {half} {a} other: {half} {b}");
+    let log = "5f5fa0";
+    for (name, detour) in [
+        ("short", log.to_string()),
+        ("many blocks", format!("{log} {sled}")),
+        (
+            "one long block",
+            format!("{log} {}", "600150".repeat(6_000)),
+        ),
+        ("the return address first", format!("{log} @back {sled} 56")),
+        ("the write last", format!("{sled} {log}")),
+        ("one", format!("{log} {}", fork("@back 56", "5f5ffd"))),
+        ("the other", format!("{log} {}", fork("5f5ffd", "@back 56"))),
+        (
+            "one, which writes last",
+            fork(&format!("{log} @back 56"), "5f5ffd"),
+        ),
+        ("the other, which writes last", fork("5f5ffd", log)),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: {detour} back:");
+        assert_eq!(mutability(&before), [Mutability::Nonpayable; 2], "{name}");
+    }
+    // The same code, as long as a fallback can be, but no function runs after it.
+    for (name, elsewhere) in [
+        ("short", String::new()),
+        ("long", sled.clone()),
+        ("two long ways", fork("5f5ffd", "")),
+        ("a loop and a return", format!("@end {count} end:")),
+        // `mstore(0, n)`, where `n` is also the address of the dispatcher.
+        (
+            "a number that looks like an address",
+            format!("@back 5f 52 @end {count} end:"),
+        ),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
+        assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
+    }
+    // A number on the stack, `end + 2`, that is the address of the dispatcher by chance.
+    let before = format!("5f54 @log 57 @back 56 log: {log} @end 600201 {sled} end: 00 back:");
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
 #[test]
 fn no_prefix_of_such_code_panics() {
     let code = contract("5f546001015f55");
