@@ -58,6 +58,17 @@ impl Drop for TempDir {
     }
 }
 
+/// A way in which a node or what is in front of it fails for a moment.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// This status, with `Retry-After: 0`.
+    Http(u16),
+    Disconnect,
+    /// A response that ends in the middle.
+    CutOff,
+    RpcCode(i64),
+}
+
 #[derive(Default)]
 struct MockState {
     codes: HashMap<String, String>,
@@ -68,6 +79,12 @@ struct MockState {
     traced_calls: HashMap<String, Vec<Value>>,
     method_errors: HashMap<String, String>,
     http_errors: HashMap<String, u16>,
+    /// The first requests of each method fail.
+    fault: Option<(Fault, usize)>,
+    /// Addresses whose code cannot be read.
+    broken: HashSet<String>,
+    /// Requests of each method, with those that failed.
+    attempts: HashMap<String, usize>,
     eth_call_requests: Vec<(String, String)>,
     requests: Vec<(String, Value)>,
     request_count: usize,
@@ -153,6 +170,16 @@ impl MockState {
         self
     }
 
+    fn with_fault(mut self, fault: Fault, times: usize) -> Self {
+        self.fault = Some((fault, times));
+        self
+    }
+
+    fn with_broken(mut self, addr: &str) -> Self {
+        self.broken.insert(addr.to_ascii_lowercase());
+        self
+    }
+
     fn with_http_error(mut self, method: &str, status: u16) -> Self {
         self.http_errors.insert(method.to_string(), status);
         self
@@ -208,6 +235,11 @@ impl MockRpc {
             .expect("mock state lock")
             .eth_call_requests
             .clone()
+    }
+
+    fn attempts(&self, method: &str) -> usize {
+        let state = self.state.lock().expect("mock state lock");
+        state.attempts.get(method).copied().unwrap_or(0)
     }
 
     fn request_count(&self) -> usize {
@@ -279,10 +311,36 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> st
     let id = request.get("id").cloned().unwrap_or(json!(1));
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(json!([]));
-    let http_error = {
-        let guard = state.lock().expect("mock state lock");
-        guard.http_errors.get(method).copied()
+    let (http_error, fault) = {
+        let mut guard = state.lock().expect("mock state lock");
+        let attempts = guard.attempts.entry(method.to_string()).or_default();
+        *attempts += 1;
+        let attempts = *attempts;
+        let fault = guard.fault.filter(|(_, times)| attempts <= *times);
+        (guard.http_errors.get(method).copied(), fault)
     };
+    if let Some((fault, _)) = fault {
+        let response = match fault {
+            Fault::Disconnect => return Ok(()),
+            Fault::Http(status) => format!(
+                "HTTP/1.1 {status} Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            Fault::CutOff => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{\"id\""
+                    .to_string()
+            }
+            Fault::RpcCode(code) => {
+                let body =
+                    format!(r#"{{"id":1,"error":{{"code":{code},"message":"limit exceeded"}}}}"#);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+        };
+        stream.write_all(response.as_bytes())?;
+        return stream.flush();
+    }
     if let Some(status) = http_error {
         let body =
             br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"mock http error"}}"#;
@@ -348,6 +406,9 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
             .ok_or_else(|| "unknown block".to_string()),
         "eth_getCode" => {
             let addr = param_str(params, 0).to_ascii_lowercase();
+            if state.broken.contains(&addr) {
+                return Err(format!("no code for {addr}"));
+            }
             let code = state
                 .codes
                 .get(&addr)
@@ -1344,4 +1405,161 @@ fn fetch_finds_the_implementation_when_storage_or_beacon_give_none() {
     );
     let (found, _) = fetch_implementation(&mock, "trace-beacon", &proxy);
     assert_eq!(found, Some(implementation));
+}
+
+#[test]
+fn a_request_that_fails_for_a_moment_is_sent_again() {
+    let proxy = pad_address("a11");
+    let implementation = pad_address("b22");
+    thread::scope(|scope| {
+        for fault in [
+            Fault::Http(429),
+            Fault::Http(502),
+            Fault::Http(503),
+            Fault::Http(504),
+            Fault::Disconnect,
+            Fault::CutOff,
+            Fault::RpcCode(-32005),
+            Fault::RpcCode(429),
+        ] {
+            let (proxy, implementation) = (&proxy, &implementation);
+            scope.spawn(move || {
+                let mock = MockRpc::start(
+                    MockState::new()
+                        .with_code(proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+                        .with_storage(proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+                        .with_fault(fault, 1),
+                );
+                let dir = TempDir::new(&format!("fault-{fault:?}"));
+                let output = run_fetch(mock.url(), &dir.db(), &[proxy]);
+                let err = stderr(&output);
+                assert!(output.status.success(), "{fault:?}: {err}");
+                assert_eq!(err, "", "{fault:?}");
+                let row = persisted_address(&dir.db(), proxy).expect("proxy row");
+                assert_eq!(row.block_number, Some(100), "{fault:?}");
+                assert_eq!(
+                    row.proxy_impl_addr.as_ref(),
+                    Some(implementation),
+                    "{fault:?}"
+                );
+                for method in ["eth_blockNumber", "eth_getCode", "eth_getStorageAt"] {
+                    assert_eq!(mock.attempts(method), 2, "{fault:?} {method}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_request_is_not_sent_again_without_a_reason_or_without_end() {
+    let contract = pad_address("c33");
+    for (fault, attempts) in [
+        (Fault::Http(503), 5),
+        (Fault::Http(400), 1),
+        (Fault::Http(401), 1),
+        (Fault::Http(500), 1),
+        (Fault::RpcCode(-32000), 1),
+        (Fault::RpcCode(-32602), 1),
+    ] {
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&contract, STANDARD_CODE)
+                .with_fault(fault, usize::MAX),
+        );
+        let dir = TempDir::new(&format!("no-retry-{fault:?}"));
+        let output = run_fetch(mock.url(), &dir.db(), &["--block", "7", &contract]);
+        assert!(!output.status.success(), "{fault:?}");
+        assert_eq!(mock.attempts("eth_getCode"), attempts, "{fault:?}");
+        assert_eq!(address_count(&dir.db()), 0, "{fault:?}");
+    }
+}
+
+#[test]
+fn one_failure_does_not_end_the_list() {
+    let addr = |n: usize| pad_address(&format!("d{n:02}"));
+    let args: Vec<String> = (0..16).map(addr).collect();
+    let fetch = |broken: &[usize]| {
+        let mut state = MockState::new();
+        for addr in &args {
+            state = state.with_code(addr, STANDARD_CODE);
+        }
+        for &n in broken {
+            state = state.with_broken(&args[n]);
+        }
+        let mock = MockRpc::start(state);
+        let dir = TempDir::new(&format!("list-{}", broken.len()));
+        let mut list: Vec<&str> = args.iter().map(String::as_str).collect();
+        list.extend(["--block", "7"]);
+        let output = run_fetch(mock.url(), &dir.db(), &list);
+        let stored: Vec<usize> = (0..args.len())
+            .filter(|&n| persisted_address(&dir.db(), &args[n]).is_some())
+            .collect();
+        (output, stored, mock.attempts("eth_getCode"))
+    };
+
+    // Four in a row twice, and the last one.
+    let broken = [1, 2, 3, 4, 6, 7, 8, 9, 15];
+    let (output, stored, requests) = fetch(&broken);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    assert_eq!(stored, [0, 5, 10, 11, 12, 13, 14]);
+    assert_eq!(requests, 16);
+    assert!(err.contains("9 of 16 addresses failed"), "got: {err}");
+    for n in 0..args.len() {
+        let named = err.contains(&format!("error: {}: RPC error for eth_getCode", args[n]));
+        assert_eq!(named, broken.contains(&n), "{n}: {err}");
+    }
+
+    // Five in a row: the node is gone, and asking it for the rest takes hours.
+    let (output, stored, requests) = fetch(&[2, 3, 4, 5, 6]);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    assert_eq!(stored, [0, 1]);
+    assert_eq!(requests, 7);
+    assert!(
+        err.contains(&format!("was not tried, from {} on", args[7])),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn an_implementation_that_fails_is_named_and_does_not_end_the_list() {
+    let (proxy, implementation) = (pad_address("e44"), pad_address("e55"));
+    let other = pad_address("e66");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_broken(&implementation)
+            .with_code(&other, STANDARD_CODE),
+    );
+    let dir = TempDir::new("broken-implementation");
+    let output = run_fetch(mock.url(), &dir.db(), &["--follow-proxy", &proxy, &other]);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    let expected = format!("error: {proxy}: implementation {implementation}: RPC error");
+    assert!(err.contains(&expected), "got: {err}");
+    let row = persisted_address(&dir.db(), &proxy).expect("proxy row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation));
+    assert!(persisted_address(&dir.db(), &other).is_some());
+}
+
+#[test]
+fn messages_do_not_show_the_url() {
+    let contract = pad_address("f77");
+    for fault in [Fault::Http(401), Fault::Http(503)] {
+        let mock = MockRpc::start(MockState::new().with_fault(fault, usize::MAX));
+        let dir = TempDir::new(&format!("secret-{fault:?}"));
+        let url = format!("{}/v3/SECRET", mock.url());
+        let output = run_fetch(&url, &dir.db(), &[&contract]);
+        let err = stderr(&output);
+        assert!(!output.status.success());
+        assert!(err.contains("RPC returned HTTP error"), "got: {err}");
+        assert!(!err.contains("SECRET"), "got: {err}");
+    }
+    let dir = TempDir::new("secret-scheme");
+    let output = run_fetch("nohttp://SECRET", &dir.db(), &[&contract]);
+    let err = stderr(&output);
+    assert!(err.contains("RPC request failed"), "got: {err}");
+    assert!(!err.contains("SECRET"), "got: {err}");
 }

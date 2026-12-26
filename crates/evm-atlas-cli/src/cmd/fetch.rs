@@ -17,6 +17,8 @@ const ZEPPELINOS_ADMIN_SLOT: &str =
     "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
 const IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
 const MAX_PROXY_FOLLOW_DEPTH: usize = 4;
+/// After this many failures in a row, the rest of the list would most likely fail as well.
+const MAX_FAILURES_IN_A_ROW: usize = 5;
 /// Caller of the traced call. Nobody has the key, and no proxy should treat it as its admin.
 const TRACE_CALLER: &str = "0x65766d2d61746c61732070726f78792070726f62";
 /// Enough to look up an address in a few contracts, too little for a trace of many megabytes.
@@ -384,7 +386,9 @@ impl Fetcher<'_> {
         if !visited.insert(impl_addr.clone()) {
             return Ok(());
         }
-        let next = self.fetch_one(&impl_addr)?;
+        let next = self
+            .fetch_one(&impl_addr)
+            .with_context(|| format!("implementation {impl_addr}"))?;
         self.follow_proxy(next, visited, depth + 1)
     }
 }
@@ -405,14 +409,32 @@ pub fn run(args: Args) -> Result<()> {
         follow_proxy: args.follow_proxy,
     };
     let mut visited = HashSet::new();
-    for addr in addresses {
+    let (mut failed, mut in_a_row) = (0, 0);
+    for addr in &addresses {
         if !visited.insert(addr.clone()) {
             continue;
         }
+        if in_a_row == MAX_FAILURES_IN_A_ROW {
+            bail!(
+                "{in_a_row} addresses in a row failed, so the rest was not tried, from {addr} on"
+            );
+        }
         // Again for each address: a long list takes hours, and nodes forget the state of old blocks.
         fetcher.set_block(&args.block);
-        let impl_addr = fetcher.fetch_one(&addr)?;
-        fetcher.follow_proxy(impl_addr, &mut visited, 0)?;
+        let fetched = fetcher
+            .fetch_one(addr)
+            .and_then(|impl_addr| fetcher.follow_proxy(impl_addr, &mut visited, 0));
+        match fetched {
+            Ok(()) => in_a_row = 0,
+            Err(err) => {
+                eprintln!("error: {addr}: {err:#}");
+                failed += 1;
+                in_a_row += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} addresses failed", addresses.len());
     }
     Ok(())
 }
