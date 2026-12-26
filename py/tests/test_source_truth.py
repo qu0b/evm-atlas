@@ -221,7 +221,8 @@ def test_a_holdout_yields_totals_only(tmp_path, monkeypatch, capsys):
     db = verified(tmp_path, "holdout")
     seen = []
 
-    def fetch(address, client, *, fields):
+    def fetch(address, client, *, fields, max_retries):
+        assert max_retries > 3
         seen.append((address, fields))
         return payload("event Listed(uint);")
 
@@ -234,3 +235,193 @@ def test_a_holdout_yields_totals_only(tmp_path, monkeypatch, capsys):
     assert "wrong" not in report
     assert not any(text in printed for text in ("0x", "Name", "aa" * 20))
     assert sorted(seen) == [(A, "sources"), (B, "sources")]
+
+
+def word(number):
+    return number.to_bytes(32, "big")
+
+
+def hashed(data):
+    return int(keccak_hex(data), 16)
+
+
+ROLES, VAULT = hashed(b"roles"), hashed(b"vault")
+PLACED = Sources(
+    [
+        f"""
+        // a slot in a comment: sstore(0x77, 1), "commented.slot"
+        bytes32 constant VAULT = {VAULT:#x};
+        uint256 private constant SLOT_BASE = 1000000;
+        bytes32 constant ROLE = keccak256("OPERATOR");
+        bytes4 constant ACTION = bytes4(keccak256("Action"));
+        string constant NAME = "example.main"; string constant OWNER = "owner";
+        address constant TOKEN = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+        function withdraw(uint256 amount) external {{
+            bytes32 where = bytes32(uint256(300)); uint256 other = 0x99; uint amountSlots = f(17);
+            uint256 location = 400;
+            assembly {{
+                sstore(0x52, xor(sload(80), 1)) mstore(0x40, 0x60) let at := 0x61
+                store.slot := 9 let x := tload(at) old_slot := 0x62 self.slot := location r := sload(where)
+            }}
+        }}
+        """
+    ]
+)
+NAMESPACE = hashed(word(hashed(b"example.main") - 1)) & ~0xFF
+
+
+@pytest.mark.parametrize(
+    ("slot", "place"),
+    [
+        (0x52, "constant"),
+        (80, "constant"),
+        (9, "constant"),
+        (0x61, "constant"),
+        (0x62, "constant"),
+        (300, "constant"),
+        (400, "constant"),
+        # Other numbers in the sources, a slot in a comment, and the neighbor of a small slot.
+        (0x40, "absent"),
+        (0x60, "absent"),
+        (0x99, "absent"),
+        (17, "absent"),
+        (0x77, "absent"),
+        (0x53, "absent"),
+        (0x51, "absent"),
+        (301, "absent"),
+        # Structs at a number that no variable reaches, and at hashes.
+        (1_000_000, "constant"),
+        (1_000_255, "constant"),
+        (1_000_256, "absent"),
+        (999_999, "absent"),
+        (VAULT, "constant"),
+        (VAULT + 255, "constant"),
+        (VAULT + 256, "absent"),
+        (VAULT - 1, "absent"),
+        (hashed(b"example.main"), "text"),
+        (hashed(b"example.main") - 1, "text"),
+        (NAMESPACE + 2, "text"),
+        (NAMESPACE - 1, "absent"),
+        (hashed(b"commented.slot"), "absent"),
+        # A constant is no slot because it is large.
+        (hashed(b"somewhere else"), "absent"),
+    ],
+)
+def test_slots(slot, place):
+    assert PLACED.places_of_slots({slot}, set()) == {slot: place}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        b"owner".ljust(32, b"\0"),
+        word(hashed(b"OPERATOR")),
+        word(hashed(b"Action"))[:4].ljust(32, b"\0"),
+        bytes.fromhex(selector("withdraw(uint256)")[2:]).ljust(32, b"\0"),
+        word(0xC02AAA39B223FE8D0A0E5C4F27EAD9083C756CC2),
+        word(63),
+    ],
+)
+def test_elements_of_mappings_with_keys_from_the_sources(key):
+    known, member = hashed(key + word(7)), hashed(key + word(VAULT + 7))
+    behind = hashed(key + word(VAULT + 8))
+    slots = {known + 1, member, behind}
+    assert PLACED.places_of_slots(slots, {7}) == {
+        known + 1: "element",
+        member: "element",
+        behind: "absent",
+    }
+    # The mapping has to be there, and the key has to come first.
+    swapped = hashed(word(7) + key)
+    assert PLACED.places_of_slots({known, swapped}, {6}) == {known: "absent", swapped: "absent"}
+
+
+def test_a_key_that_the_sources_do_not_have_is_no_element():
+    slot = hashed(word(65) + word(7))
+    assert PLACED.places_of_slots({slot}, {7}) == {slot: "absent"}
+
+
+def slots_db(tmp_path, layout, slots, split=None):
+    db = verified(tmp_path, split)
+    conn = sqlite3.connect(db)
+    entries = [
+        {"slot": hex(slot), "access": "read", "is_mapping": is_mapping}
+        for slot, is_mapping in slots
+    ]
+    analysis = json.dumps({"dispatch": {}, "symbolic": {"storage_slots": entries}})
+    conn.execute("UPDATE bytecodes SET analysis_json = ?", (analysis,))
+    sources = json.dumps({"storageLayout": layout})
+    conn.execute("UPDATE verified_ground_truth SET sources_json = ?", (sources,))
+    conn.commit()
+    conn.close()
+    return db
+
+
+LAYOUT = {
+    "storage": [
+        {"label": "owner", "slot": "0", "type": "t_address"},
+        {"label": "config", "slot": "1", "type": "t_mapping"},
+    ],
+    "types": {
+        "t_address": {"encoding": "inplace", "numberOfBytes": "20"},
+        "t_mapping": {"encoding": "mapping", "numberOfBytes": "32"},
+    },
+}
+FOUND = [
+    (0, False),
+    (1, True),
+    (0x52, False),
+    (0x20, False),
+    # The same slot as another kind of variable is not the declared one.
+    (1, False),
+    (hashed(b"owner".ljust(32, b"\0") + word(1)), False),
+    (VAULT + 3, True),
+]
+
+
+def test_slots_that_no_layout_lists_are_judged_by_the_sources(tmp_path):
+    source = f'assembly {{ sstore(0x52, 1) }} string k = "owner"; bytes32 constant V = {VAULT:#x};'
+    report = evaluate_sources(slots_db(tmp_path, LAYOUT, FOUND), lambda _: payload(source))
+    # Two of the three contracts are Solidity.
+    assert report["slots"] == {
+        "listed": 4,
+        "constant": 4,
+        "text": 0,
+        "element": 2,
+        "absent": 4,
+        "unjudged": 0,
+        "precision": 0.7143,
+    }
+    slots = [wrong["slots"] for wrong in report["wrong"]]
+    assert slots == [{"0x1": "absent", "0x20": "absent"}] * 2
+
+
+def test_elements_belong_to_declared_and_to_recovered_mappings(tmp_path):
+    key = b"owner".ljust(32, b"\0")
+    # The first mapping only ever has this key, so the analysis does not know it.
+    slots = [(hashed(key + word(1)), False)]
+    slots += [(VAULT + 20, True), (hashed(key + word(VAULT + 20)), False)]
+    source = payload(f'string k = "owner"; bytes32 constant V = {VAULT:#x};')
+    report = evaluate_sources(slots_db(tmp_path, LAYOUT, slots), lambda _: source)
+    assert (report["slots"]["element"], report["slots"]["absent"]) == (4, 0)
+
+
+def test_without_a_layout_only_hashes_are_judged(tmp_path):
+    slots = [(3, False), (999_999_999_999_999_999_999 * 3 + 7, False), (VAULT, False)]
+    report = evaluate_sources(slots_db(tmp_path, None, slots), lambda _: payload(""))
+    assert (report["slots"]["listed"], report["slots"]["absent"]) == (0, 2)
+    assert report["slots"]["precision"] == 0.0
+
+
+def test_slots_without_sources_do_not_count(tmp_path):
+    report = evaluate_sources(slots_db(tmp_path, LAYOUT, FOUND), lambda _: None)
+    assert (report["slots"]["unjudged"], report["slots"]["precision"]) == (10, 1.0)
+    assert report["no_sources"] == 2
+
+
+def test_slots_of_a_holdout_yield_totals_only(tmp_path):
+    db = slots_db(tmp_path, LAYOUT, FOUND, "holdout")
+    report = evaluate_sources(db, lambda _: payload(""))
+    assert report["slots"]["absent"] > 0
+    assert "0x" not in json.dumps(report)
+    assert "wrong" not in report

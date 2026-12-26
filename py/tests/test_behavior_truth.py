@@ -431,7 +431,10 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
 
     def compile_one(solc, _, outputs, version):
         compiled.append((solc, "evm.deployedBytecode.object" in outputs, version))
-        return Compiled(None, runtime=b"\xaa", ast=ast) if len(compiled) < 3 else Compiled("Bad")
+        abi = [{"type": "function", "name": f"unresolved_{s[2:]}", "inputs": []} for s in selectors]
+        if len(compiled) > 2:
+            return Compiled("Bad")
+        return Compiled(None, abi=abi, runtime=b"\xaa", ast=ast)
 
     monkeypatch.setattr(behavior_truth, "compile_skeleton", compile_one)
     command = ["behavior-eval", "--db", str(db), "--solc", "mysolc", "--jobs", "1", "--no-sigs"]
@@ -446,6 +449,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     not_compiled = report.pop("not_compiled", None)
     unseen = [{"codehash": keccak_hex(b"\x01" + SOLC), "selector": "0x00000001"}]
     assert report.pop("unseen_writes", None) == (unseen if split == "dev" else None)
+    assert report.pop("misfits", None) == ([] if split == "dev" else None)
     # Calls that were really made are not changed.
     nothing = dict.fromkeys(("same", "refuses", "accepts", "differs"), 0)
     assert report.pop("malformed") == {"dirty": nothing, "short": nothing}
@@ -459,6 +463,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "idle": 1,
         "not_replayed": 1,
         "not_chosen": 0,
+        "misfit": 0,
         "empty": 1,
         "precision": 0.5,
         "coverage": 0.2,
@@ -487,6 +492,74 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "data": first[0]["data"],
     }
     assert first[0]["data"][10:] == second[0]["data"][10:] == "00" * 32
+
+
+def encoded(*words, tail=b""):
+    return b"".join(word.to_bytes(32, "big") for word in words) + tail
+
+
+PACKED = encoded(0x1133 << 96) + b"\x05" * 32
+GOOD = encoded(32, 1, tail=b"\x07".ljust(32, b"\0"))
+DID, REFUSED = outcome(ONE), outcome(ok=False)
+
+
+@pytest.mark.parametrize(
+    ("data", "original", "skeleton", "misfit"),
+    [
+        (PACKED, DID, REFUSED, True),
+        (PACKED, outcome("0x08c379a0", ok=False), REFUSED, True),
+        # The data can be read as declared, so the body is wrong.
+        (GOOD, DID, REFUSED, False),
+        (GOOD + b"\x01", DID, REFUSED, False),
+        # The skeleton took the call, or refused it for a reason of its own.
+        (PACKED, DID, outcome(), False),
+        (PACKED, DID, outcome("0x08c379a0", ok=False), False),
+        (PACKED, REFUSED, REFUSED, False),
+    ],
+)
+def test_data_that_is_not_what_the_skeleton_declares(data, original, skeleton, misfit):
+    call = Execution(5, A, EOA, 0, bytes.fromhex(SEL[2:]) + data)
+    shapes = [("bytes", None, None)]
+    assert behavior_truth.is_misfit(shapes, call, [original, skeleton]) == misfit
+    assert not behavior_truth.is_misfit(shapes, call, Refusal("x"))
+
+
+@pytest.mark.parametrize(
+    ("sent", "answers", "verdict"),
+    [
+        ([PACKED], [""], "misfit"),
+        ([PACKED, GOOD], ["", ONE], "same"),
+        ([PACKED, GOOD], [""] * 2, "wrong"),
+    ],
+)
+def test_a_function_is_judged_by_the_calls_that_fit(tmp_path, monkeypatch, sent, answers, verdict):
+    monkeypatch.setattr(behavior_truth, "_BYZANTIUM", 0)
+    calls = [frame(data=SEL + data.hex(), **{"from": EOA}) for data in sent]
+    db = catalog(tmp_path / "active.db", [(A, b"\x01" + SOLC, 5)])
+
+    class ByData(Node):
+        def call_batch(self, batch):
+            found = []
+            for _, (message, _, options) in batch:
+                overrides = options["stateOverrides"]
+                answer = ONE
+                if code_at(overrides, message["to"]) == "0xaa":
+                    answer = answers[[SEL + data.hex() for data in sent].index(message["data"])]
+                found.append(result(answer) if answer else result(error="execution reverted"))
+            return found
+
+    name, inputs = "unresolved_" + SEL[2:], [{"type": "bytes", "name": ""}]
+    abi = [{"type": "function", "name": name, "inputs": inputs}]
+    ast = tree(function(name, "0xabcdef01", 1))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    compiled = Compiled(None, abi=abi, runtime=b"\xaa", ast=ast)
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: compiled)
+    report = evaluate_behavior(db, tmp_path, ByData({5: calls}, {}), no_sigs=True)
+    assert {k: report[k] for k in ("same", "wrong", "misfit")} == {
+        k: int(k == verdict) for k in ("same", "wrong", "misfit")
+    }
+    assert report["precision"] == {"same": 1.0, "wrong": 0.0, "misfit": None}[verdict]
+    assert report["misfits"] == [{"codehash": keccak_hex(b"\x01" + SOLC), "selector": SEL}]
 
 
 @pytest.mark.parametrize(

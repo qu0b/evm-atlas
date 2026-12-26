@@ -246,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sources = sub.add_parser(
         "source-eval",
-        help="Look for events and errors that an ABI does not list in the contract's sources",
+        help="Look for events, errors, and slots that solc does not list in the contract's sources",
     )
     p_sources.add_argument("--db", type=Path, required=True)
 

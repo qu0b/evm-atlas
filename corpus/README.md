@@ -60,7 +60,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   contracts have one too), separately for mappings and for all other variables. A slot of the wrong
   kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
-  as wrong although it can be real. Check it in the bytecode before calling it an engine error.
+  as wrong although it can be real. **Judge the precision of storage by `source-eval`**, which looks both
+  kinds up in the sources.
 - Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
   low slots that no deployed code accesses: unused variables, those that only the constructor sets,
   and those that are only handed to external libraries. Take recall from `activity-eval`.
@@ -166,6 +167,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     back, all other functions are the original ones, under their own selectors. So a verdict never depends on
     whether other functions have bodies or known names.
   - `wrong`: a call differs. On dev, `failures` shows one for each function.
+  - `misfit`: the data cannot be read as the parameters that the skeleton declares, and it refuses the call. Some
+    contracts give a well-known selector to a function that reads packed data. No body can be right there, so
+    this is not `wrong`, but look at `misfits` on dev: an inferred type can be the reason as well (`call-eval`).
   - `failed` skeletons do not compile, with code generation. On dev, `not_compiled` says which and why.
   - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:
     the node could not run the calls.
@@ -256,6 +260,13 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   gets from Sourcify. ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
   is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
   of errors by this score.** It covers Solidity only.
+  - `slots` does the same for storage slots that solc's layout does not list, because assembly picks them:
+    those of proxies, of diamond storage, and of ERC-7201 namespaces. Right are a `constant` that is a hash or is
+    used as a slot, a `text` that hashes to it (EIP-1967 and ERC-7201 included), and an `element` of a mapping
+    whose key is in the sources, such as `config["owner"]`, which solc hashes in advance. A member of a struct is
+    up to 255 slots behind. Without a layout, only slots that must be hashes are judged.
+  - Measured on generated contracts, whose layouts list all: every one of 559 right slots was found, and 452 of
+    502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes.**
   - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.
   - Wrong: `embedded` lies behind the contract's own code, so it belongs to a contract that this one deploys.
     `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.

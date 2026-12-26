@@ -37,7 +37,7 @@ from .abi_calls import (
     words_in,
 )
 from .activity_truth import CALLS, embedded_compiler, frames
-from .call_truth import Shape, shape
+from .call_truth import Shape, compare, shape
 from .compile_rate import Compiled, EmitError, compile_skeleton, emit
 from .eval_loop import (
     VIA_IR_SQL,
@@ -698,6 +698,17 @@ def judge(pairs: Iterable[list[Outcome] | Refusal]) -> str:
     return "idle" if all(original.is_idle for original, _ in outcomes) else "same"
 
 
+def is_misfit(shapes: list[Shape], call: Execution, pair: list[Outcome] | Refusal) -> bool:
+    """Whether a skeleton with these parameters refuses data that cannot be read as such.
+
+    Some contracts give a well-known selector to a function that reads packed data. A skeleton that
+    declares the parameters cannot take such a call, whatever the body does.
+    """
+    if not pair or pair[0] == pair[1] or pair[1].succeeded or pair[1].output != "0x":
+        return False
+    return compare(shapes, call.data[4:]) == "unfit"
+
+
 def judge_writes(pairs: Iterable[list[Outcome] | Refusal]) -> str:
     """The same for a body that can write, where equal refusals say nothing about what it writes."""
     pairs = list(pairs)
@@ -810,7 +821,7 @@ def _ratio(part: int, whole: int) -> float | None:
 
 
 def _summarize(counts: Counter[str]) -> dict[str, Any]:
-    names = ("same", "wrong", "idle", "not_replayed", "not_chosen", "empty")
+    names = ("same", "wrong", "idle", "not_replayed", "not_chosen", "misfit", "empty")
     functions = {name: counts[name] for name in names}
     return {
         "contracts": counts["contracts"],
@@ -932,7 +943,9 @@ def evaluate_behavior(
         functions = {} if parsed.error else functions_in(parsed.ast)
         if not any(functions.get(selector, Body()).exists for selector in calls[codehash]):
             return parsed  # nothing to run, and generating code takes most of the time
-        return compile_skeleton(solc, source, ("ast", "evm.deployedBytecode.object"), version)
+        return compile_skeleton(
+            solc, source, ("ast", "abi", "evm.deployedBytecode.object"), version
+        )
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         skeletons = dict(zip(calls, pool.map(compiled, calls), strict=True))
@@ -1024,8 +1037,18 @@ def evaluate_behavior(
                 misread.append({"kind": kind, "verdict": verdict, **shown(codehash, call, pair)})
     conditional = {(codehash, k) for codehash, k, body, _ in pending if body.has_condition}
     writing = {(codehash, k) for codehash, k, body, _ in pending if body.writes}
-    failures, unseen = [], []
+    failures, unseen, misfits = [], [], []
     for (codehash, selector), pairs in judged.items():
+        if not made_up and judge(pair for _, pair in pairs) == "wrong":
+            (_, inputs), _ = declared_types(skeletons[codehash].abi)[selector]
+            shapes = [shape(param) for param in inputs]
+            others = [(c, pair) for c, pair in pairs if not is_misfit(shapes, c, pair)]
+            if len(others) < len(pairs):
+                misfits.append({"codehash": codehash, "selector": selector})
+            if not any(pair for _, pair in others):
+                count(codehash, misfit=1)
+                continue
+            pairs = others
         verdict = judge(pair for _, pair in pairs)
         count(codehash, **{verdict: 1})
         if (codehash, selector) in writing:
@@ -1052,5 +1075,6 @@ def evaluate_behavior(
         summary["failures"] = failures
         summary["malformed_failures"] = misread
         summary["unseen_writes"] = unseen
+        summary["misfits"] = misfits
         summary["not_compiled"] = {c: s.error for c, s in skeletons.items() if s.error is not None}
     return summary
