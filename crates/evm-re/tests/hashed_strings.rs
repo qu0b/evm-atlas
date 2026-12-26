@@ -235,6 +235,22 @@ fn a_slot_that_is_hashed_at_run_time_is_the_hash_of_the_string() {
 }
 
 #[test]
+fn a_part_of_the_last_word_is_not_its_start() {
+    // At an unknown address, sload(keccak256(address + by, 19))
+    let text = b"evm-atlas.vault.fee";
+    let program = |by: u8| {
+        let mut code = hash_text(text, &[PUSH1, 0, CALLDATALOAD], text.len() as u8);
+        let hash = code.split_off(code.len() - 3);
+        assert_eq!(hash, [KECCAK256, SLOAD, STOP]);
+        concat(&[&code, &[PUSH1, by, ADD], &hash])
+    };
+    assert_eq!(storage(&program(0)), [raw(keccak(text))]);
+    for by in [1, 13, 32] {
+        assert!(storage(&program(by)).is_empty(), "{by}");
+    }
+}
+
+#[test]
 fn a_string_that_varies_is_no_constant_slot() {
     // mstore(0x80, caller()); sload(keccak256(0x80, 0x13))
     let store = [CALLER, PUSH1, 0x80, MSTORE];

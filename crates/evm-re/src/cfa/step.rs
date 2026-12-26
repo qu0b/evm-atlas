@@ -428,6 +428,14 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         {
             element
         }
+        // `slot + index` with a slot from 2^255 on. Solar subtracts the negated slot, which is shorter.
+        (AbsVal::Range(_), AbsVal::Const(w))
+            if op == 0x03
+                && let Some(slot) = fold_binary(0x03, &[0; 32], w)
+                && let Some(element) = AbsVal::fold_element(a, AbsVal::Const(slot)) =>
+        {
+            element
+        }
         (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
         (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
             AbsVal::Top
