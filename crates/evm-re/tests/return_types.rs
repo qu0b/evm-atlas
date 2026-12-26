@@ -153,6 +153,98 @@ fn types_are_the_declared_ones_or_not_claimed() {
     }
 }
 
+/// `code` with another value for the version of solc in its metadata, which is a CBOR item.
+fn with_version(code: &[u8], version: &[u8]) -> Vec<u8> {
+    let key = b"\x64solc";
+    let at = code.windows(key.len()).rposition(|window| window == key);
+    let at = at.expect("a version") + key.len();
+    let len = u16::from_be_bytes([code[code.len() - 2], code[code.len() - 1]]);
+    let version_len = code.len() - 2 - at;
+    let mut changed = code[..at].to_vec();
+    changed.extend(version);
+    changed.extend((len + version.len() as u16 - version_len as u16).to_be_bytes());
+    changed
+}
+
+fn cbor_text(text: &str) -> Vec<u8> {
+    let len = text.len() as u8;
+    let mut item = if len < 24 {
+        vec![0x60 | len]
+    } else {
+        vec![0x78, len]
+    };
+    item.extend(text.as_bytes());
+    item
+}
+
+/// Builds that are no release write their version as text. How it is written changes no type, and a version
+/// that cannot be read is not an old one.
+#[test]
+fn the_version_may_be_a_text() {
+    let mut depends_on_version = 0;
+    for row in &rows() {
+        let release = row.compiler.split(' ').nth(1).unwrap();
+        // The rows before 0.5.9 name no version at all.
+        let names_release = !release.contains('-') && !release.starts_with("0.4.");
+        if row.contract == "Words" || !names_release {
+            continue;
+        }
+        let code = &row.runtime;
+        let types = found(code);
+        for text in [
+            release.to_string(),
+            format!("{release}+commit.0123abcd"),
+            format!("{release}-nightly.2024.10.8+commit.0123abcd"),
+        ] {
+            // Builds before 0.8.0 with its number may still use the old coder.
+            if release == "0.8.0" && text.contains('-') {
+                continue;
+            }
+            let found = found(&with_version(code, &cbor_text(&text)));
+            assert_eq!(found, types, "{} {text}", row.contract);
+        }
+        let mut without_metadata = code.clone();
+        without_metadata.extend([0, 0]);
+        let unknown = found(&without_metadata);
+        depends_on_version += usize::from(unknown != types);
+        for version in [
+            cbor_text(""),
+            cbor_text("0.8"),
+            cbor_text("0.8.x"),
+            cbor_text("0.99999999999.1"),
+            cbor_text("nightly"),
+            vec![0x44, 0, 8, 28, 0],
+            vec![0x80],
+            vec![0xf6],
+        ] {
+            let found = found(&with_version(code, &version));
+            assert_eq!(found, unknown, "{} {version:x?}", row.compiler);
+        }
+    }
+    assert!(depends_on_version >= 5, "{depends_on_version}");
+}
+
+/// Whether a build before 0.8.0 cleans the elements of an array depends on its date.
+#[test]
+fn a_build_before_the_new_coder_proves_no_element_types() {
+    let rows = rows();
+    let row = (rows.iter())
+        .find(|row| row.contract == "Types" && row.compiler == "solc 0.8.1 optimized")
+        .unwrap();
+    let triple = (row.functions.iter()).find(|function| function.name == "triple");
+    let selector = &triple.unwrap().selector;
+    for (version, expected) in [
+        ("0.8.0", "uint256,uint256,uint256"),
+        ("0.8.0+commit.0123abcd", "uint256,uint256,uint256"),
+        ("0.8.1-nightly.2021.1.2", "uint256,uint256,uint256"),
+        ("0.8.0-nightly.2020.12.1+commit.0123abcd", "?,?,?"),
+        ("0.7.6", "?,?,?"),
+    ] {
+        let found = found(&with_version(&row.runtime, &cbor_text(version)));
+        assert_eq!(found[selector], expected, "{version}");
+    }
+}
+
 /// Vyper returns words as they are, so an `address` looks like a number.
 #[test]
 fn nothing_is_claimed_for_other_compilers() {
