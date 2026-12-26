@@ -74,6 +74,7 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
         shown: BTreeSet::new(),
         counters: BTreeMap::new(),
         limited: BTreeMap::new(),
+        returned: BTreeMap::new(),
         had_choice: false,
         work: 0,
         sizes: 0,
@@ -225,6 +226,13 @@ impl Function {
         }
     }
 
+    /// This argument, if the function uses it.
+    fn argument(&self, argument: usize) -> Option<ValueId> {
+        let is_it = |value: &Value| *value == Value::Argument(argument);
+        let at = self.values.iter().position(is_it)?;
+        Some(ValueId(at as u32))
+    }
+
     /// The operation whose result this is.
     fn origin(&self, id: ValueId) -> Option<&Effect> {
         let Value::Result { block, pc } = self.value(id) else {
@@ -247,6 +255,8 @@ struct Checker<'a> {
     counters: BTreeMap<Claim, bool>,
     /// How many bits these have at most, if memory accesses or branches show it.
     limited: BTreeMap<Claim, Option<usize>>,
+    /// The same for arguments of functions that have returned, by function and argument.
+    returned: BTreeMap<(usize, usize), Option<usize>>,
     /// Whether nothing told which operand of a sum is the pointer.
     had_choice: bool,
     work: usize,
@@ -489,10 +499,10 @@ impl Checker<'_> {
                 _ => {}
             }
         }
-        self.is_counter(claim)
+        self.bits(claim, 0) <= COUNTER_BITS || self.is_counter(claim)
     }
 
-    /// Whether this value has at most `COUNTER_BITS` bits.
+    /// Whether this value counts up in small steps, so that it has at most `COUNTER_BITS` bits.
     fn is_counter(&mut self, claim: Claim) -> bool {
         if let Some(&known) = self.counters.get(&claim) {
             return known;
@@ -594,11 +604,11 @@ impl Checker<'_> {
         };
         let limits = &self.limits[n];
         let accesses = limits.accesses(id);
-        let compared = match place.facts {
-            Facts::Accesses => &[],
-            _ => limits.at_most(id),
+        let (compared, passed) = match place.facts {
+            Facts::Accesses => (&[][..], &[][..]),
+            _ => (limits.at_most(id), limits.passed(id)),
         };
-        if accesses.is_none() && compared.is_empty() || self.work > MAX_WORK {
+        if accesses.is_none() && compared.is_empty() && passed.is_empty() || self.work > MAX_WORK {
             return None;
         }
         if let Some(&known) = self.limited.get(&claim) {
@@ -609,7 +619,7 @@ impl Checker<'_> {
             edges: BTreeSet::new(),
         };
         let mut limit = ACCESS_BITS;
-        self.work += compared.len();
+        self.work += compared.len() + passed.len();
         for known in compared {
             if !shown.edges.contains(&known.edge)
                 && let Some(bits) = self.bits_on(n, id, known)
@@ -618,10 +628,41 @@ impl Checker<'_> {
                 shown.edges.insert(known.edge);
             }
         }
+        for known in passed {
+            if let Some(bits) = self.bits_after(known.function, known.argument) {
+                limit = limit.max(bits);
+                shown.edges.insert((known.block, 0));
+            }
+        }
         let holds = self.holds((n, id, place), &shown);
         let limit = holds.then_some(limit);
         self.limited.insert(claim, limit);
         limit
+    }
+
+    /// How many bits this argument has at most if the function returns, wherever that is.
+    fn bits_after(&mut self, n: usize, argument: usize) -> Option<usize> {
+        if let Some(&known) = self.returned.get(&(n, argument)) {
+            return known;
+        }
+        // While this is being found out, nothing follows from calls of the function to itself.
+        self.returned.insert((n, argument), None);
+        let function = &self.functions[n].function;
+        let id = function.argument(argument)?;
+        let start = Place {
+            block: 0,
+            index: 0,
+            facts: Facts::All,
+        };
+        let mut most = 0;
+        for (at, block) in function.blocks.iter().enumerate() {
+            self.work += 1;
+            if matches!(block.exit, Exit::Return(_)) {
+                most = most.max(self.limit((n, id, self.end(n, at, Some(start))))?);
+            }
+        }
+        self.returned.insert((n, argument), Some(most));
+        Some(most)
     }
 
     /// How many bits `id` has at most on an edge, if what is known there means that it is small. This must not depend

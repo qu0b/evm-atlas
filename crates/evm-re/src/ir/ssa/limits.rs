@@ -7,6 +7,8 @@
 //!
 //! A part of such a sum is small as well if the sum cannot exceed 256 bits, as in `end = pointer + 32 + len`.
 //!
+//! A function that was called and has returned went past all that its own code shows about its arguments.
+//!
 //! All of this only says something about one place in the code. It holds there if every way to it passes such an
 //! instruction or branch and nothing sets the number again after that.
 
@@ -49,6 +51,14 @@ pub(super) struct AtMost {
     pub(super) other: Option<ValueId>,
 }
 
+/// At the end of `block`, a number is what `function` is called with, as this argument.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Passed {
+    pub(super) block: usize,
+    pub(super) function: usize,
+    pub(super) argument: usize,
+}
+
 /// A block and the position among its edges.
 pub(super) type EdgeId = (usize, usize);
 
@@ -68,6 +78,8 @@ pub(super) struct Limits {
     accesses: BTreeMap<ValueId, BTreeSet<(usize, usize)>>,
     /// The edges that tell how large this can be.
     at_most: BTreeMap<ValueId, Vec<AtMost>>,
+    /// The calls that get this.
+    passed: BTreeMap<ValueId, Vec<Passed>>,
     /// The edges that lead to each block.
     incoming: Vec<Vec<EdgeId>>,
 }
@@ -92,6 +104,7 @@ impl Limits {
             same: function.same_loads(),
             accesses: BTreeMap::new(),
             at_most: BTreeMap::new(),
+            passed: BTreeMap::new(),
             incoming: vec![Vec::new(); function.blocks.len()],
         };
         for (at, block) in function.blocks.iter().enumerate() {
@@ -101,6 +114,16 @@ impl Limits {
                         let known = limits.accesses.entry(limits.same[id.0 as usize]);
                         known.or_default().insert((at, index));
                     }
+                }
+            }
+            if let Exit::Call { function, args, .. } = &block.exit {
+                for (argument, id) in args.iter().enumerate() {
+                    let known = limits.passed.entry(limits.same[id.0 as usize]);
+                    known.or_default().push(Passed {
+                        block: at,
+                        function: *function,
+                        argument,
+                    });
                 }
             }
             for (side, edge) in block.exit.edges().enumerate() {
@@ -131,6 +154,11 @@ impl Limits {
 
     pub(super) fn at_most(&self, id: ValueId) -> &[AtMost] {
         let known = self.at_most.get(&self.same[id.0 as usize]);
+        known.map_or(&[], |known| known)
+    }
+
+    pub(super) fn passed(&self, id: ValueId) -> &[Passed] {
+        let known = self.passed.get(&self.same[id.0 as usize]);
         known.map_or(&[], |known| known)
     }
 

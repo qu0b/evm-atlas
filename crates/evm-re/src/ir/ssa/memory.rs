@@ -380,9 +380,13 @@ impl Values {
     }
 
     /// Where a pointer plus a constant is, if this is that and something else, which may be a small number: the
-    /// counter of a loop, for instance.
-    fn behind_pointer(&self, (base, offset): Address) -> Option<(Address, ValueId)> {
-        let base = base?;
+    /// counter of a loop, for instance. An internal function cannot tell which one of two arguments is the pointer,
+    /// so this gives all that may be meant.
+    fn behind_pointer(&self, (base, offset): Address) -> Vec<(Address, ValueId)> {
+        let mut found = Vec::new();
+        let Some(base) = base else {
+            return found;
+        };
         let is_argument = |id: ValueId| matches!(self.get(id), Value::Argument(_));
         let is_base = |id: ValueId| self.pointers.contains_key(&id) || is_argument(id);
         if let Value::Op { op: 0x01, args } = self.get(base) {
@@ -391,13 +395,15 @@ impl Values {
                     continue;
                 };
                 if is_base(pointer) && offset + by >= 0 && self.may_be_small(more, 0) {
-                    return Some(((Some(pointer), offset + by), more));
+                    found.push(((Some(pointer), offset + by), more));
                 }
             }
         }
-        let is_constant =
-            offset >= self.heap as i64 && !is_base(base) && self.may_be_small(base, 0);
-        is_constant.then_some(((None, offset), base))
+        let is_constant = found.is_empty() && offset >= self.heap as i64 && !is_base(base);
+        if is_constant && self.may_be_small(base, 0) {
+            found.push(((None, offset), base));
+        }
+        found
     }
 
     /// Whether this may be shown to be small when the function is known.
@@ -511,8 +517,10 @@ impl Lifter<'_> {
         let mut range = self.range(at, is_zero);
         let mut len = len;
         let mut at = self.values.address(at);
-        if self.doubted.is_some_and(|d| !d.contains(&self.here.1)) {
-            let sum = self.values.behind_pointer(at);
+        if let Some(doubted) = self.doubted {
+            // Each doubt rules out one of them.
+            let doubts = doubted.get(&self.here.1).copied().unwrap_or(0);
+            let sum = self.values.behind_pointer(at).into_iter().nth(doubts);
             if let Some((behind, more)) = sum.filter(|(to, _)| range.0 == 0 || to.0.is_some()) {
                 self.assume(behind.0, more);
                 let is_pointer = |id| self.values.pointers.contains_key(&id);
@@ -555,7 +563,9 @@ impl Lifter<'_> {
             None => None,
         };
         let value = known.unwrap_or(result);
-        if self.doubted.is_some_and(|doubted| !doubted.contains(&pc))
+        if self
+            .doubted
+            .is_some_and(|doubted| !doubted.contains_key(&pc))
             && at == (None, POINTER as i64)
             && self.values.as_const(value).is_none()
         {

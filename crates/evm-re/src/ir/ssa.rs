@@ -298,20 +298,22 @@ pub fn lift(
 }
 
 /// Lift as if the free memory pointer of Solidity never leads into the scratch space or to itself. Where that
-/// cannot be shown for the result, lift again without trusting the loads in question. `lift` gets those, or
-/// nothing if it shall not trust any.
+/// cannot be shown for the result, lift again without trusting the instructions in question. `lift` gets how often
+/// each of them was doubted, or nothing if it shall not trust any.
 fn with_pointer(
     code: &[u8],
-    lift: impl Fn(Option<&BTreeSet<usize>>) -> Result<Vec<Lifted>, LiftError>,
+    lift: impl Fn(Option<&Doubts>) -> Result<Vec<Lifted>, LiftError>,
 ) -> Result<Vec<Function>, LiftError> {
-    let mut doubted = BTreeSet::new();
+    let mut doubted = Doubts::new();
     let mut functions = lift(Some(&doubted))?;
     for round in 1.. {
-        let mut new = free_pointer::doubtful(&functions, free_pointer::heap_start(code));
+        let new = free_pointer::doubtful(&functions, free_pointer::heap_start(code));
         if new.is_empty() {
             break;
         }
-        doubted.append(&mut new);
+        for pc in new {
+            *doubted.entry(pc).or_default() += 1;
+        }
         functions = lift((round < MAX_ROUNDS).then_some(&doubted))?;
     }
     let functions = functions.into_iter();
@@ -345,7 +347,7 @@ fn find_calls(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
-    doubted: Option<&BTreeSet<usize>>,
+    doubted: Option<&Doubts>,
 ) -> Result<Vec<Lifted>, LiftError> {
     let addresses = return_addresses(insns, cfg);
     let new = |entry| {
@@ -758,6 +760,9 @@ impl State {
 
 /// An edge by the block it starts in, and whether it is where a `JUMPI` goes on if it does not jump.
 type EdgeId = (usize, bool);
+
+/// How often what was taken for granted at a program counter could not be shown.
+type Doubts = BTreeMap<usize, usize>;
 /// Where the call starts, which is an edge like any other if the code jumps back there.
 const START: EdgeId = (usize::MAX, false);
 
@@ -842,9 +847,9 @@ struct Lifter<'a> {
     finds_calls: bool,
     /// The block and the program counter that are looked at.
     here: (usize, usize),
-    /// Loads that are no longer trusted to give a pointer, and writes that are no longer trusted to be behind
-    /// one, or `None` if none is. See `free_pointer`.
-    doubted: Option<&'a BTreeSet<usize>>,
+    /// Loads that are no longer trusted to give a pointer, and writes that are not behind what was taken for one,
+    /// or `None` if nothing is trusted. See `free_pointer`.
+    doubted: Option<&'a Doubts>,
     /// What is known about the functions that are called here.
     callees: BTreeMap<Entry, Callee>,
     /// The blocks that call each of them. Some may do something else by now.
