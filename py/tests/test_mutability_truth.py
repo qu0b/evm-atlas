@@ -12,7 +12,7 @@ import httpx
 import pytest
 from test_flow_truth import catalog
 
-from evm_atlas import cli, mutability_truth
+from evm_atlas import cli, mutability_truth, split
 from evm_atlas.mutability_truth import (
     LABELS,
     NotJudged,
@@ -38,6 +38,7 @@ abstract contract Base {
     function runHook() external { hook(); }
     function kept() external virtual returns (uint) { return 1; }
     function shared() public virtual returns (uint) { return 1; }
+    function price() external virtual returns (uint) { return 1; }
 }
 contract Main is Base {
     uint public constant FIXED = 7;
@@ -63,7 +64,16 @@ contract Main is Base {
         return 1;
     }
     function kept() external override returns (uint) { return stored; }
+    function gives() external returns (function () external view returns (uint)) {
+        return this.changing;
+    }
+    function uses() external returns (uint) { return this.gives()(); }
+    function before() external returns (uint) { return 1; }
+    uint public override price;
     receive() external payable {}
+}
+contract Stranger {
+    function shared() public returns (uint) { return 1; }
 }
 contract Unrelated is Base {
     function shared() public override returns (uint) { return stored++; }
@@ -85,6 +95,11 @@ EXPECTED = {
     "ignores(function)": ("pure", ""),
     "kept()": ("view", "check"),
     "runHook()": ("pure", ""),
+    "gives()": ("view", "check"),
+    "uses()": ("view", "check"),  # as long as `gives` still returns a `view` function
+    # A complaint about the variable behind it is not one about this function.
+    "before()": ("pure", ""),
+    "price()": ("view", "check"),
     # Another contract overrides it, so this says nothing about the body.
     "shared()": ("nonpayable", "override"),
 }
@@ -109,6 +124,12 @@ def test_the_compiler_finds_the_strictest_labels():
         **EXPECTED,
         "readsThrough()": ("view", "check"),
     }
+
+
+@needs_solc
+def test_an_override_does_not_change_functions_of_the_same_name():
+    found = strictest_labels(Solc("solc", given()["stdJsonInput"]), "a.sol:Stranger")
+    assert found == {selector("shared()"): ("pure", "")}
 
 
 @needs_solc
@@ -227,7 +248,33 @@ def test_old_releases_tell_places_only_in_the_message(monkeypatch):
         # NAMED is that of another constant or of a variable, and the compiler does not say which.
     }
     # Later releases refuse such a constant.
+    judge = mutability_truth._judge
+    versions = {(0, 4, 26): "0.4.26+commit.4563c3fc", (0, 5, 0): "0.5.0+commit.1d4f565a"}
+    labels = [judge(given(OLD, version=v), {k: "solc"})["COMPUTED", 0] for k, v in versions.items()]
+    assert labels == [("view", "check"), ("pure", "check")]
     assert strictest_labels(solc, "a.sol:Main")["COMPUTED", 0] == ("pure", "check")
+
+
+def test_an_overridden_function_without_a_place_is_found_by_name():
+    ast = old_ast()
+    functions = ast["nodes"][0]["nodes"]
+    functions[0]["name"] = functions[1]["name"]
+    labels = _Labels(Solc("solc", given(OLD)["stdJsonInput"]), {"a.sol": ast})
+    message = 'Overriding function changes state mutability from "pure" to "view".'
+    place = {"file": "a.sol", "start": labels.starts["a.sol"][1]}
+    assert labels._loosen({"message": message, "sourceLocation": place}, {})
+    assert labels.levels == [1, 1]
+    assert not labels._loosen({"message": message, "sourceLocation": place}, {})
+
+
+def test_overloads_without_selectors_are_unknown(monkeypatch):
+    ast = old_ast()
+    functions = ast["nodes"][0]["nodes"]
+    functions[0]["name"] = functions[1]["name"]
+    answer = {"sources": {"a.sol": {"ast": ast}}}
+    monkeypatch.setattr(Solc, "run", lambda *args: answer if args[2] else {})
+    found = strictest_labels(Solc("solc", given(OLD)["stdJsonInput"]), "a.sol:Main")
+    assert ("f", 0) not in found and ("FIXED", 0) in found
 
 
 def test_a_complaint_about_something_else_is_not_ignored(monkeypatch):
@@ -310,6 +357,13 @@ def test_a_blind_holdout_yields_totals_only(tmp_path, truth):
     assert list(report["by_stratum"]) == ["other"]
     text = json.dumps(report)
     assert "0x" not in text and "Main" not in text
+
+
+def test_strata_of_a_holdout_are_named_from_a_number_of_contracts_on(tmp_path, truth, monkeypatch):
+    monkeypatch.setattr(split, "MIN_BLIND_STRATUM", 2)
+    db = verified(tmp_path, REPORTED, "holdout")
+    report = evaluate_mutability(db, {(0, 8, 28): "solc"}, lambda _: given())
+    assert list(report["by_stratum"]) == ["solidity 0.8"]
 
 
 @pytest.mark.parametrize(
