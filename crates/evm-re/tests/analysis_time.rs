@@ -219,3 +219,47 @@ fn instructions_that_look_at_a_deep_stack() {
 fn stacks_that_shift_by_one_address_per_turn() {
     assert_fast("shifting stacks", &shifting_stacks(), 10);
 }
+
+/// 20 functions, each of which stores the same 2,000 variables into a slot of its own, dispatched as
+/// Vyper does it. The type of each such slot depends on all variables.
+#[test]
+fn many_variables_that_are_stored_in_many_slots() {
+    const FUNCTIONS: usize = 20;
+    const VARIABLES: usize = 2_000;
+    const SSTORE: u8 = 0x55;
+    const CALLER: u8 = 0x33;
+    // if calldatasize < 4: fall back; mstore(28, calldataload(0)); mload(0)
+    let mut code = vec![PUSH1, 0x04, 0x36, LT, ISZERO];
+    code.extend([&push2(13)[..], &[JUMPI], &push2(0), &[JUMP, JUMPDEST]].concat());
+    code.extend([PUSH1, 0, CALLDATALOAD, PUSH1, 28, MSTORE, PUSH1, 0, MLOAD]);
+    let entries = code.len() + FUNCTIONS * 11 + 1;
+    let body = entries + FUNCTIONS * 8;
+    for i in 0..FUNCTIONS {
+        let selector = (0x1111_1111 + i as u32 * 0x0101_0101).to_be_bytes();
+        code.extend([&[DUP1, PUSH4][..], &selector, &[EQ]].concat());
+        code.extend([&push2(entries + i * 8)[..], &[JUMPI]].concat());
+    }
+    code.push(STOP);
+    for i in 0..FUNCTIONS {
+        let slot = push2(0x7000 + i);
+        code.extend([&[JUMPDEST][..], &slot, &push2(body), &[JUMP]].concat());
+    }
+    assert_eq!(code.len(), body);
+    code.push(JUMPDEST);
+    for i in 1..=VARIABLES {
+        // SLOAD; DUP2; SSTORE
+        code.extend([&push2(i)[..], &[0x54, 0x81, SSTORE]].concat());
+    }
+    for i in 1..=VARIABLES {
+        code.extend([&[CALLER][..], &push2(i), &[SSTORE]].concat());
+    }
+    // return sload(1)
+    code.extend(
+        [
+            &push2(1)[..],
+            &[0x54, PUSH0, MSTORE, PUSH1, 0x20, PUSH0, 0xf3],
+        ]
+        .concat(),
+    );
+    assert_fast("many variables in many slots", &code, 10);
+}
