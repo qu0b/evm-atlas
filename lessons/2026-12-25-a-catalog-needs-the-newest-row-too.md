@@ -14,7 +14,13 @@
   catalog that have a block have the stored code at that block, and all 1,691 have it today.
 - Still open: a row without a block can replace the code but leaves the block of the old one. An
   existing test expects this.
+- The order needs blocks that are true. `fetch` looked up the number of `latest` once, and then read
+  the code of every address from whatever block was the latest by then. For `finalized` and `safe`
+  it stored no block, so an older code replaced a newer one. It now asks for the number first, once
+  per listed address, and reads the code, the slots, and the implementations in that block. Only
+  `pending`, and nodes that do not tell the number, still give rows without a block. A mock node
+  that starts a new block with every request shows such faults; one with a fixed head cannot.
 - Also: SQLite writes an open transaction to the file only when its page cache is full, and all
   connections of a process share that limit. A test that needs a half-written file has to wait for
   a journal that does not start with a zero byte. Otherwise it fails when other tests run beside it.
-- Evidence: `store_edges.rs` and `read_only.rs` in PR #347
+- Evidence: `store_edges.rs`, `read_only.rs`, and `cli_fetch.rs` in PR #347
