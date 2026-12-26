@@ -9,9 +9,9 @@
   all open engine PRs .987 and .992. On 1,168 dev contracts the merge has .994 and the ABIs .928. So the merge
   is closer to the truth than the ABIs that it was scored against.
   - 78 labels are stricter than what solc accepts. 28 are getters of 32-byte immutables, which look like constants,
-    and 28 depend on overrides. The 22 others were looked at on dev: code behind a certain revert, unused
-    values, 32-byte immutables in an expression, or a hook that only another contract overrides. For one of
-    them a call on chain was needed. No engine fault among those whose source was read.
+    and 28 depend on overrides. The sources of the 22 others were read: code behind a certain revert, unused
+    values, 32-byte immutables in an expression, or a hook that only another contract overrides. For one
+    contract, a call on chain confirmed that its transfers always revert. None is a fault of the engine.
   - 83 are looser. 27 come from `CALL` before 0.5, and 49 are in contracts with a `DELEGATECALL`, mostly calls to
     linked libraries. Bytecode cannot tell either from a write. The other 7 are `view` for `pure`.
 - Retry of: no
