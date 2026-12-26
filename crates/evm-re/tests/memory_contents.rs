@@ -1064,6 +1064,30 @@ fn a_pointer_that_is_rounded_down_can_reach_the_scratch_space() {
     }
 }
 
+/// Before 0.4.22, solc had no word of zeros behind the pointer, and the heap started at 0x60.
+#[test]
+fn the_heap_of_old_compilers_starts_right_behind_the_pointer() {
+    let set = |to: u8| [0x60, to, 0x60, 0x40, MSTORE];
+    let small = [&argument(2)[..], &[0x60, 0xff, 0x16]].concat();
+    let sum = [&small[..], &[0x60, 0x40, MLOAD, ADD]].concat();
+    let grow = skip_if_argument_3(&[&sum[..], &[0x60, 0x40, MSTORE]].concat());
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    assert_eq!(behind_pointer(&[&set(0x60), &grow], &next), known);
+    // The pointer itself lies there.
+    assert_eq!(behind_pointer(&[&set(0x5f), &grow], &next), unknown);
+    // The contract starts with another value, so this is no start of the heap.
+    let later = [&set(0x80)[..], &set(0x60), &grow].concat();
+    assert_eq!(behind_pointer(&[&later], &next), unknown);
+    // 0x60 is a multiple of 0x20, but becomes 0x40 or 0 with the others.
+    for (n, expected) in [(0x1f, known), (0x3f, unknown), (0x7f, unknown)] {
+        let mask = [0x60, n, NOT, 0x16, 0x60, 0x40, MSTORE];
+        let round = skip_if_argument_3(&[&sum[..], &mask].concat());
+        let found = behind_pointer(&[&set(0x60), &round], &next);
+        assert_eq!(found, expected, "{n:#x}");
+    }
+}
+
 /// A load that reads the pointer on one path and something else on another one gives no pointer.
 #[test]
 fn what_was_loaded_from_another_address_is_no_pointer() {

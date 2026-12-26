@@ -287,7 +287,7 @@ pub fn lift(
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
     let addresses = return_addresses(insns, cfg);
-    let mut functions = with_pointer(|doubted| {
+    let mut functions = with_pointer(code, |doubted| {
         let mut lifter = Lifter::new(code, insns, cfg, &addresses, selector, None, false);
         lifter.doubted = doubted;
         lifter.explore()?;
@@ -300,12 +300,13 @@ pub fn lift(
 /// cannot be shown for the result, lift again without trusting the loads in question. `lift` gets those, or
 /// nothing if it shall not trust any.
 fn with_pointer(
+    code: &[u8],
     lift: impl Fn(Option<&BTreeSet<usize>>) -> Result<Vec<Lifted>, LiftError>,
 ) -> Result<Vec<Function>, LiftError> {
     let mut doubted = BTreeSet::new();
     let mut functions = lift(Some(&doubted))?;
     for round in 1.. {
-        let mut new = free_pointer::doubtful(&functions);
+        let mut new = free_pointer::doubtful(&functions, free_pointer::heap_start(code));
         if new.is_empty() {
             break;
         }
@@ -326,7 +327,9 @@ pub fn lift_with_calls(
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Program, LiftError> {
-    let functions = with_pointer(|doubted| find_calls(code, insns, cfg, selector, doubted));
+    let functions = with_pointer(code, |doubted| {
+        find_calls(code, insns, cfg, selector, doubted)
+    });
     let functions =
         functions.or_else(|_| lift(code, insns, cfg, selector).map(|function| vec![function]));
     functions.map(|functions| Program { functions })
@@ -474,19 +477,22 @@ struct Values {
     selector: [u8; 4],
     /// Expressions with the same number as a `Value::Returned`, to tell where in memory something is.
     same: HashMap<ValueId, ValueId>,
-    /// Taken for addresses of at least 0x80, see `free_pointer`.
+    /// See `free_pointer::heap_start`.
+    heap: usize,
+    /// Taken for addresses of at least `heap`, see `free_pointer`.
     pointers: Pointers,
     /// Taken for addresses behind a pointer, see `free_pointer`.
     sums: Sums,
 }
 
 impl Values {
-    fn new(selector: [u8; 4]) -> Self {
+    fn new(selector: [u8; 4], heap: usize) -> Self {
         Self {
             list: Vec::new(),
             ids: HashMap::new(),
             selector,
             same: HashMap::new(),
+            heap,
             pointers: Pointers::new(),
             sums: Sums::new(),
         }
@@ -572,9 +578,7 @@ impl Values {
         let is_exact = |last: usize| last < memory::MAX_ADDRESS as usize;
         let (first, last) = match self.get(id) {
             Value::Const(word) => number(word).map_or(UNKNOWN, |n| (n, n)),
-            _ if self.pointers.contains_key(&id) => {
-                (free_pointer::FREE, memory::MAX_ADDRESS as usize)
-            }
+            _ if self.pointers.contains_key(&id) => (self.heap, memory::MAX_ADDRESS as usize),
             Value::Op { op, args } if args.len() == 2 => {
                 let (a, b) = (of(args[0]), of(args[1]));
                 let of_both =
@@ -864,7 +868,7 @@ impl<'a> Lifter<'a> {
             code,
             insns,
             cfg,
-            values: Values::new(selector),
+            values: Values::new(selector, free_pointer::heap_start(code)),
             blocks: Vec::new(),
             ids: HashMap::new(),
             return_addresses,

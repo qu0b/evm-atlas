@@ -1,9 +1,9 @@
 //! Whether the free memory pointer of Solidity does what `Memory` takes for granted: a word that is loaded
-//! from 0x40 and not known is at least 0x80, so what is written behind it hits neither the pointer nor the
-//! scratch space.
+//! from 0x40 and not known is at least where the heap starts, so what is written behind it hits neither the
+//! pointer nor the scratch space.
 //!
 //! This is an induction over the steps of a call. It holds at each load if the pointer was set before, and if
-//! all that wrote to it since then stored a constant of at least 0x80, or a pointer plus something of at most
+//! all that wrote to it since then stored a constant of at least that much, or a pointer plus something of at most
 //! `MAX_BITS` bits. No call has the gas for enough additions to exceed 256 bits.
 //!
 //! Loops that copy write at `pointer + 32 + i`. That this is behind the pointer is taken for granted as well,
@@ -12,9 +12,15 @@
 use super::{Edge, Effect, Exit, Function, Value, ValueId, number};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where the pointer is, and where the memory starts that it can point to.
+/// Where the pointer is.
 pub(super) const POINTER: usize = 0x40;
-pub(super) const FREE: usize = 0x80;
+
+/// Where the memory starts that the pointer can lead to. solc before 0.4.22 has no word of zeros in front of it.
+/// What follows from this is shown, so a wrong guess only loses facts.
+pub(super) fn heap_start(code: &[u8]) -> usize {
+    let is_old = code.starts_with(&[0x60, 0x60, 0x60, POINTER as u8, 0x52]);
+    if is_old { 0x60 } else { 0x80 }
+}
 
 const MAX_BITS: usize = 128;
 /// What a counter starts with and what is added to it has at most this many bits.
@@ -45,9 +51,10 @@ pub(super) struct Lifted {
 
 /// The program counters of loads that cannot be shown to give a pointer and of writes that cannot be shown to be
 /// behind one, even if only the others are trusted. If there are none, everything that was taken for granted holds.
-pub(super) fn doubtful(functions: &[Lifted]) -> BTreeSet<usize> {
+pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
     let mut checker = Checker {
         functions,
+        heap,
         doubted: BTreeSet::new(),
         shown: BTreeSet::new(),
         counters: BTreeMap::new(),
@@ -202,6 +209,7 @@ impl Function {
 
 struct Checker<'a> {
     functions: &'a [Lifted],
+    heap: usize,
     /// Loads that are not trusted any more.
     doubted: BTreeSet<usize>,
     shown: BTreeSet<Claim>,
@@ -266,7 +274,7 @@ impl Checker<'_> {
         (first < POINTER + 32 && end > POINTER).then_some(false)
     }
 
-    /// Whether this value is at least 0x80, if all pointers that were loaded are.
+    /// Whether this value is in the heap or behind it, if all pointers that were loaded are.
     fn is_pointer(&mut self, claim: Claim) -> bool {
         let mut waiting = vec![claim];
         let mut seen = BTreeSet::new();
@@ -286,7 +294,8 @@ impl Checker<'_> {
     /// Whether this follows from what is added to `waiting`.
     fn follows(&mut self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
         let function = &self.functions[n].function;
-        let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= FREE);
+        let heap = self.heap;
+        let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= heap);
         let mut is_small =
             |id: ValueId| function.bits(id, 0) <= MAX_BITS || self.is_small((n, id), 0);
         match function.value(id) {
@@ -296,13 +305,14 @@ impl Checker<'_> {
                 [a, b] | [b, a] if is_small(b) => waiting.push((n, a)),
                 _ => return false,
             },
-            // Rounded down to a multiple of at most 0x80.
+            // Rounded down to a multiple of something. The start of the heap is one, too.
             Value::Op { op: 0x16, args } => {
                 let is_mask = |id: ValueId| match function.value(id) {
                     Value::Const(word) => {
                         word[..31] == [0xff; 31]
                             && word[31] >= 0x80
                             && word[31].count_zeros() == word[31].trailing_zeros()
+                            && heap.trailing_zeros() >= word[31].trailing_zeros()
                     }
                     _ => false,
                 };

@@ -7,7 +7,7 @@
 //!
 //! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
-use super::free_pointer::{FREE, POINTER};
+use super::free_pointer::POINTER;
 use super::summary::{Behind, MAX_PLACES};
 use super::{Copied, Data, Lifter, Piece, Rest, Value, ValueId, Values, number};
 use std::collections::{BTreeMap, BTreeSet};
@@ -395,7 +395,8 @@ impl Values {
                 }
             }
         }
-        let is_constant = offset >= FREE as i64 && !is_base(base) && self.may_be_small(base, 0);
+        let is_constant =
+            offset >= self.heap as i64 && !is_base(base) && self.may_be_small(base, 0);
         is_constant.then_some(((None, offset), base))
     }
 
@@ -516,7 +517,7 @@ impl Lifter<'_> {
                 self.assume(behind.0, more);
                 let is_pointer = |id| self.values.pointers.contains_key(&id);
                 let base = if behind.0.is_some_and(is_pointer) {
-                    FREE
+                    self.values.heap
                 } else {
                     0
                 };
