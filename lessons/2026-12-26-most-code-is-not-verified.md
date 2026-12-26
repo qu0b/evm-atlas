@@ -19,8 +19,8 @@
 - Worth retrying: yes, with new blocks. It needs no ABI and no quota, and every draw is new code.
 - Traps:
   - Clones with arguments behind the code differ in their opcode skeleton, because data is read as opcodes. They
-    were a third of the first sample and would have been in both splits. Compare only the part that can run.
+    were about a fifth of the first sample and would have been in both splits. Compare only the part that can run.
   - A function "overlooked" by the engine can be no function: one contract was damaged before it was created, and its
     comparison jumps to no `JUMPDEST`; a diamond has its selectors in storage.
-  - Look at the scorer first if unusual code has bad scores. All eight differences of the merged engine that I read were
+  - Look at the scorer first if unusual code has bad scores. All ten differences of the merged engine that I read were
     gaps of the truth or limits of the report format, and none was a wrong finding.

@@ -24,6 +24,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -251,17 +252,13 @@ def overlooked(
 ) -> set[str] | None:
     """Return the selectors among the constants of the code that it tells from unknown ones.
 
-    Only a stranger calls them. Most constants are no selector of the contract, and trying each in all
-    circumstances would take longer than everything else. A diamond also knows the selectors in its
-    storage, which no analysis of the code can find, so what is found must not depend on that.
+    Only a stranger calls them, once. Most constants are no selector of the contract, and trying each
+    in all circumstances would take longer than everything else. The storage is empty, because a
+    diamond knows the selectors that are stored there, which no analysis of the code can find.
     """
-    found = possible_selectors(code) - known
-    for attempt in (Attempt(), Attempt(without_storage=True)):
-        answer = answered(rpc, account, code, found, known, block, only=attempt)
-        if answer is None:
-            return None
-        found = answer
-    return found
+    unnamed = possible_selectors(code) - known
+    alone = Attempt(without_storage=True)
+    return answered(rpc, account, code, unnamed, known, block, only=alone)
 
 
 def answered(
@@ -296,7 +293,10 @@ def answered(
         unknown = set(some[:4] if attempt.together == 1 else some)
         unknown |= {other for selector in left for other in neighbours(selector)}
         unknown -= known | asked
-        selectors = sorted(left) + sorted(unknown)
+        # By turns, so that each transaction starts with an unknown one. Some contracts do something for
+        # the first call only, such as paying a new caller.
+        turns = zip_longest(sorted(unknown), sorted(left))
+        selectors = [selector for turn in turns for selector in turn if selector]
         taken = _jumps(rpc, account, code, attempt, selectors, block)
         if taken:
             usual = usual.union(*(taken[selector] for selector in unknown))

@@ -143,7 +143,7 @@ def test_every_score_uses_these_selectors(catalog, tmp_path, monkeypatch):
     report = evaluate_store(catalog)["selectors"]
     assert (report["tp"], report["pred"], report["gt"]) == (2, 2, 2)
 
-    monkeypatch.setattr(dispatch_truth, "answered", lambda *_: set())
+    monkeypatch.setattr(dispatch_truth, "answered", lambda *_, **__: set())
     report = dispatch_truth.evaluate_dispatch(catalog, None, block=1)
     assert (report["in_abi"], report["unconfirmed"], report["not_in_code"]) == (2, 0, 0)
 

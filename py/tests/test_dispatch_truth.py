@@ -266,6 +266,14 @@ def test_a_lock_that_an_earlier_call_left_does_not_matter():
     assert answered(Node(), A, code, {X, Z}, {X, Z}, 30_000_000) == {X}
 
 
+def test_the_first_call_is_one_with_an_unknown_selector():
+    # if (tload(2)) stop; tstore(2, 1), as in a fallback that pays each caller once
+    code = bytes.fromhex("60025c600b57" + "600160025d" + "5b00")
+    node = Node()
+    assert answered(node, A, code, {X}, {X}, 30_000_000) == set()
+    assert 1 < node.most < _MAX_TOGETHER  # one transaction
+
+
 def test_a_node_that_cannot_trace_judges_nothing():
     code = dispatcher(X, before=ONLY_FOR_THE_ADMIN)
     assert answered(Node(refuses=[_STRANGER]), A, code, {X}, {X}, 30_000_000) is None
