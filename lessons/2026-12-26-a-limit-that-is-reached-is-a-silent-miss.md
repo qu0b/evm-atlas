@@ -12,7 +12,8 @@
     all of them are right, and no other number of `eval` changes. Offered as a patch for #352.
   - The limit is not the whole cause. In one of the eight, the first exploration misses the event even with a limit that
     it does not reach. The second one tells functions apart and finds it. Of the 6 events that are left, 5 are in one
-    contract that ten times as many states do not finish, so their cause is not known.
+    contract that ten times as many states do not finish. Later that day: the engine did find them in code that it
+    entered separately, and dropped them. See `2026-12-26-one-source-under-many-pipelines.md`.
   - Raising the first limit is worse: with ten times as many states, single contracts take up to 24 seconds.
 - What such contracts have in common: many small functions that are called from many places, such as via-IR code with
   the optimizer steps cut down to `u`, routers, and settlement contracts.

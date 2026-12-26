@@ -16,17 +16,22 @@ The default optimizer mostly inlines this code. It stays when the pipeline of th
 
 rule = """
 A trace that begins where the selector is pushed does not know the return address, and one that begins earlier has no
-selector to follow yet. Continue at every target of the jump that the control-flow analysis found over all paths. Each
-of them has run the shared block, so the revert data of each is this error. Whether it is an error is still
-decided at `REVERT`: the first four bytes of its data have to be the selector.
+selector to follow yet. If the block with the return can only run after the one with the selector, continue at every
+target of that jump that the control-flow analysis found over all paths: each of them has run both blocks.
+
+A block can only run after another one if its address is pushed once in the whole code, there or in a block for which
+the same holds, and nothing falls through to it. Without this condition, a target may belong to a path that
+never pushed the selector.
 """
 
 counterexamples = [
+  "solc merges the ends of functions, such as `JUMPDEST SWAP1 JUMP`, even if they have nothing else in common. If one function builds the data of a call and another that of an error, the targets of the shared end include the `REVERT` of the other one, and the selector of the call looks like an error.",
   "The arguments of an external call are encoded by shared code in the same way. Its selector is stored where the call reads it, and a revert behind the call has other data.",
 ]
 
-# 18 of 3,700 verified dev contracts set `optimizerSteps`, 6 of them to `u`. Following the returns finds 3 more errors in dev
-# contracts, all listed in their ABIs. All were compiled with via-IR.
+# 18 of 3,700 verified dev contracts set `optimizerSteps`, 6 of them to `u`. With this rule, the merge of 2026-12-26 finds one
+# more error on dev and two on blind, all listed in the ABIs. Without its condition, three selectors of functions on blind
+# looked like errors.
 [reproduction]
 solc = "0.8.28"
 evm = "london"
