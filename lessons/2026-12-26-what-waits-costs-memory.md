@@ -18,3 +18,12 @@ result is the same, and the program needs 18 MB.
 - `error_execution.rs` compares the trace with an interpreter on random programs of one block, where nothing but that
   block can be meant. Rules about pointers that may alias are hard to test with examples: after breaking 44 of them that no
   test had noticed, 4,000 random programs noticed every one that made a reported error wrong.
+
+**Later the same day, twice more**
+- What is known at the start of each block was written out for all 24,000 blocks before the first one was read, 1,000 words
+  of stack each: 215 MB. When some contracts began to be explored twice, nobody measured again, and it was 426 MB. The
+  words are now looked up for the block that is asked for.
+- The budget of a trace counts instructions, but a `CALL` on an empty stack makes seven unknown words, and all of them are
+  kept until the trace ends: 192 MB. They have a limit of their own.
+- A change that runs an existing step twice needs the hostile programs again, behind whatever makes it run twice. Here
+  that is a prologue like solc's, which none of them had.
