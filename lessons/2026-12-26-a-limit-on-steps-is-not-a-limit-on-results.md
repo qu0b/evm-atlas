@@ -8,7 +8,7 @@ steps, so the limit held, but each one left an effect and a value: 1.6 GB and 6 
 by repeating every short piece of code up to the size of a contract, in a loop, behind a jump, and in straight code.
 
 **What works:** what is made is counted as well, 2^18 values and effects for one external function and all that it calls.
-Real functions need 64,198 at most (60,000 functions of mainnet, dev and blind), and 0 of their lifted forms changed.
+Real functions need 64,198 at most (66,000 functions of mainnet, dev and blind), and 0 of their lifted forms changed.
 The program now needs 44 MB and 0.04 s. Long code that runs once is not affected, which has a test of its own.
 
 **Also learned**
