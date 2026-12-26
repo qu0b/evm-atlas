@@ -183,6 +183,12 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
     None
 }
 
+/// Whether `RETURNDATASIZE` may change: at calls, and at creations, which return the data of a constructor
+/// that reverted.
+pub(crate) fn returns_data(op: u8) -> bool {
+    matches!(op, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa)
+}
+
 /// What a block computed to leave it.
 #[derive(Default)]
 pub(super) struct Exit {
@@ -236,6 +242,8 @@ pub(super) fn step_insn(
             state.pop();
         }
         0x34 => state.stack.push(ValueId::CALL_VALUE),
+        // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
+        0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {
             let result = match values.get(state.pop()) {
                 AbsVal::CallValue if b == 0x15 => AbsVal::CallValueIsZero,
@@ -359,6 +367,7 @@ pub(super) fn step_insn(
                     None => state.clobber_memory(offset, len, &program.private_memory),
                 }
             }
+            state.nothing_returned &= !returns_data(b);
             for _ in 0..insn.opcode.inputs {
                 state.pop();
             }

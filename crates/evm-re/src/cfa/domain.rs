@@ -491,12 +491,15 @@ pub(super) struct AbsState {
     last_store_at: Option<u64>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
+    /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
+    pub(super) nothing_returned: bool,
     /// PC where the external function that was called starts. None before the dispatcher has found it, and
     /// where functions were joined.
     function: Option<NonZeroU32>,
 }
 
 impl AbsState {
+    /// Nothing is known, also not whether anything was called before.
     pub(super) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(32),
@@ -505,7 +508,16 @@ impl AbsState {
             last_store: None,
             last_store_at: None,
             callvalue_guarded: false,
+            nothing_returned: false,
             function: None,
+        }
+    }
+
+    /// The state in which the contract starts to run.
+    pub(super) fn at_start() -> Self {
+        Self {
+            nothing_returned: true,
+            ..Self::new()
         }
     }
 
@@ -549,6 +561,10 @@ impl AbsState {
             self.function = None;
             changed = true;
         }
+        if self.nothing_returned && !other.nothing_returned {
+            self.nothing_returned = false;
+            changed = true;
+        }
         if self.const_mem.0 == other.const_mem.0 {
             return changed;
         }
@@ -578,6 +594,7 @@ impl AbsState {
             let word = values.word(a);
             word.is_some() && (a == b || word == values.word(b))
         };
+        self.nothing_returned &= other.nothing_returned;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -843,6 +860,8 @@ pub(crate) struct EntryState {
     pub(crate) stack: Vec<Option<Word>>,
     /// Constant 32-byte memory words by offset.
     pub(crate) memory: BTreeMap<u64, Word>,
+    /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
+    pub(crate) nothing_returned: bool,
 }
 
 /// `EntryState` by block PC.
@@ -1032,6 +1051,7 @@ impl Frontier {
                     .filter_map(|(at, v)| Some((u64::from(at), values.word(v)?)))
                     .collect()
             },
+            nothing_returned: state.nothing_returned,
         };
         let blocks = states.into_iter();
         blocks.map(|(pc, state)| (pc, constants(state))).collect()

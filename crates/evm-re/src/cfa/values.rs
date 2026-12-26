@@ -29,6 +29,8 @@ impl ValueId {
     pub(super) const VARYING: Self = Self(1);
     pub(super) const CALL_VALUE: Self = Self(2);
     const CALL_VALUE_IS_ZERO: Self = Self(3);
+    /// The constant 0, see `inline`.
+    pub(super) const ZERO: Self = Self(INLINE);
 
     pub(super) fn is_unknown(self) -> bool {
         self == Self::TOP || self == Self::VARYING

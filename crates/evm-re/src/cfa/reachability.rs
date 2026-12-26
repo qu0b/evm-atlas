@@ -372,7 +372,7 @@ fn explore(
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0, 0, AbsState::new());
+    frontier.push(0, 0, AbsState::at_start());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.

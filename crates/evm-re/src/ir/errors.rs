@@ -18,7 +18,9 @@
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary, private_memory};
+use crate::cfa::{
+    EntryConstants, EntryState, Word, fold_binary, fold_unary, private_memory, returns_data,
+};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
@@ -106,6 +108,8 @@ struct Path {
     log: Vec<LogEntry>,
     /// Whether the oldest accesses were forgotten, so that memory known at the start may be stale.
     truncated: bool,
+    /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
+    nothing_returned: bool,
 }
 
 /// Recover the selectors of all errors whose encoding can be followed to a `REVERT`.
@@ -164,6 +168,7 @@ impl<'a> Tracer<'a> {
                 stack: seeded,
                 log: Vec::new(),
                 truncated: false,
+                nothing_returned: entry.nothing_returned,
             },
         )];
         for _ in 0..MAX_TRACE_BLOCKS {
@@ -246,6 +251,7 @@ impl<'a> Tracer<'a> {
                     .map_or_else(|| self.fresh(), Val::Const);
                 path.push(word);
             }
+            0x3d if path.nothing_returned => path.push(constant(0)),
             0x80..=0x8f => {
                 let top = self.require(path, usize::from(op - 0x80) + 1);
                 path.push(path.stack[top - usize::from(op - 0x80)]);
@@ -301,6 +307,7 @@ impl<'a> Tracer<'a> {
                 if let Some((at, len)) = written {
                     path.record(at, as_u64(&len), Access::Write(None));
                 }
+                path.nothing_returned &= !returns_data(op);
                 let folded = match (inputs, args[0], args[1]) {
                     (1, a, _) => self.fold(&[a], |w| fold_unary(op, &w[0])),
                     (2, a, b) => self.fold(&[a, b], |w| fold_binary(op, &w[0], &w[1])),
