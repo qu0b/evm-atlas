@@ -275,6 +275,24 @@ fn comparisons_with_anything_but_the_selector_are_not_functions() {
     assert_eq!(zero.into_keys().collect::<Vec<_>>(), ["0x00000000"]);
 }
 
+/// `x - 0` is `x`, but `0 - x` is not.
+#[test]
+fn only_a_zero_that_is_subtracted_leaves_the_selector() {
+    let selector: &[u8] = &[0x5f, 0x35, 0x60, 0xe0, 0x1c];
+    let push_eq: &[u8] = &[0x63, 0xaa, 0xbb, 0xcc, 0xdd, 0x14];
+    // Stack before `SUB`, from the top: selector, 0.
+    let unchanged = guarded_body(&[&[0x5f], selector, &[0x03]].concat(), push_eq);
+    let found: Vec<_> = recovered(&unchanged).into_keys().collect();
+    assert_eq!(found, ["0xaabbccdd"]);
+    // From the top: 0, selector.
+    let negated = guarded_body(&[selector, &[0x5f, 0x03]].concat(), push_eq);
+    assert!(recovered(&negated).is_empty());
+    // `0 - x` is zero for the same selector as `x`.
+    let zero = guarded_body(&[selector, &[0x5f, 0x03]].concat(), &[0x15]);
+    let found: Vec<_> = recovered(&zero).into_keys().collect();
+    assert_eq!(found, ["0x00000000"]);
+}
+
 /// `PUSH4 sel; calldataload(0) >> 224; EQ`: the shift amount sits between the selector and `EQ`.
 #[test]
 fn the_shift_amount_is_not_the_selector() {
@@ -418,6 +436,10 @@ fn only_a_branch_on_the_call_value_itself_is_a_nonpayable_guard() {
         // if (msg.sender == msg.value) throw, and an unrelated check after reading msg.value
         &[0x33, 0x34, 0x14, 0x60, 0x0e, 0x57],
         &[0x34, 0x33, 0x60, 0x0e, 0x57],
+        // if (msg.value != 0 && caller) throw: passing it does not mean that there is no value
+        &[0x34, 0x33, 0x16, 0x60, 0x0e, 0x57],
+        // require(msg.value == 0 || caller): neither does this
+        &[0x34, 0x15, 0x33, 0x17, 0x15, 0x60, 0x0e, 0x57],
     ] {
         assert!(!rejects_value(payable), "{payable:02x?}");
     }
