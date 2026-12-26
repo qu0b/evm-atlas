@@ -97,10 +97,13 @@ def caller(account: str) -> bytes:
 def neighbours(selector: str) -> list[str]:
     """Selectors that a dispatcher treats like this one up to the comparison with it.
 
-    Those on both sides are needed: a binary search can send the ones above another way.
+    Those on both sides are needed: a binary search can send the ones above another way. Jump tables have an
+    entry for each remainder, or for each value of a few adjacent bits. Those cannot be both the lowest
+    and the highest bit, so the number next to it or the one that differs in the highest bit takes the same entry.
     """
     value = int(selector, 16)
-    return [f"0x{(value + step) % (1 << 32):08x}" for step in (1, 2, -1, -2, _SAME_REMAINDER)]
+    near = [(value + step) % (1 << 32) for step in (1, 2, -1, -2, _SAME_REMAINDER)]
+    return [f"0x{other:08x}" for other in (*near, value ^ 1 << 31)]
 
 
 class Attempt(NamedTuple):

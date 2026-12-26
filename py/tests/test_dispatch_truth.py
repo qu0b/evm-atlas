@@ -39,6 +39,7 @@ def run(code, sender, data, origin, storage, call, transient=None):
         0x10: lambda a, b: a < b,
         0x11: lambda a, b: a > b,
         0x14: lambda a, b: a == b,
+        0x16: lambda a, b: a & b,
         0x17: lambda a, b: a | b,
         0x1B: lambda a, b: b << a,
         0x1C: lambda a, b: b >> a,
@@ -181,6 +182,15 @@ def test_two_functions_can_share_a_jump():
     assert answered(Node(), A, code, {X}, {X, Y}, 30_000_000) == {X}
 
 
+@pytest.mark.parametrize("shift", [0, 1, 5, 12, 20, 24])
+def test_a_table_for_some_bits_is_not_a_comparison(shift):
+    # Solar jumps to an entry for up to 8 adjacent bits. This contract has 256 entries and no functions.
+    head = f"60ff60003560e01c60{shift:02x}1c16800160120156"  # jump to 18 + 2 * (bits of sig)
+    code = bytes.fromhex(head + "5b00" * 256)
+    asked = [f"0x{(at * 0x9E3779B1) % (1 << 32):08x}" for at in range(1, 40)]
+    assert not [s for s in asked if answered(Node(), A, code, {s}, {s}, 30_000_000)]
+
+
 def wrongly_found(lists):
     """Ask for one selector per list of a contract that has as many lists and no functions."""
     # Vyper jumps to a list like this. Jumping there does not mean that the list has the selector.
@@ -191,9 +201,9 @@ def wrongly_found(lists):
 
 
 def test_choosing_a_list_by_the_remainder_is_not_a_comparison():
-    assert [wrongly_found(lists) for lists in (1, 7, 16, 22)] == [0, 0, 0, 0]
-    # With more lists, only random selectors help, and they do not find all of them.
-    assert 0 < wrongly_found(64) < 32
+    assert [wrongly_found(lists) for lists in (1, 7, 16, 22, 64)] == [0] * 5
+    # With more lists, unless a power of two, only random selectors help. They do not find all of them.
+    assert 0 < wrongly_found(67) < 33
 
 
 def test_many_selectors_are_asked_in_several_calls():
