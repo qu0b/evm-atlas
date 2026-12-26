@@ -240,9 +240,9 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         let mut data = none;
         let mut done = 0;
         for &(start, end) in &stated {
-            let end = end.min(data.len());
-            if done < end {
-                data[start.max(done)..end].fill(true);
+            let (start, end) = (start.max(done), end.min(data.len()));
+            if start < end {
+                data[start..end].fill(true);
                 done = end;
             }
         }

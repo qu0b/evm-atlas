@@ -735,6 +735,24 @@ fn data_that_follows_other_data_is_data() {
     assert!(writes(&contract(0x0a, 0x46, 0)));
 }
 
+/// The operand of a truncated last `PUSH` lies behind the code, and a copy may read from there.
+#[test]
+fn data_behind_a_truncated_push_is_no_panic() {
+    // CODECOPY(0, 15, `length`); CODECOPY(0, `start`, `next`); a computed jump; up to two STOPs; and a
+    // PUSH32 with one byte of its operand, which ends the code at 17 to 19 and its operand at 48 to 50
+    let programs = (0..3).flat_map(|more| {
+        let lengths = [0, 1, 2, 3, 4, 5, 33, 34, 35, 36, 60].into_iter();
+        let starts = lengths.flat_map(|l| [16, 17, 18, 19, 20, 48, 49, 50, 51].map(|s| (l, s)));
+        starts.flat_map(move |(l, s)| [0, 1, 40].map(|next| (more, l, s, next)))
+    });
+    for (more, length, start, next) in programs {
+        let head = [0x60, length, 0x60, 15, 0x5f, 0x39];
+        let second = [0x60, next, 0x60, start, 0x5f, 0x39];
+        let end = [&[0x00; 3][..more], &[0x7f, 0x5b]].concat();
+        analyze_bytecode(&[&head[..], &second, &COMPUTED_JUMP, &end].concat());
+    }
+}
+
 /// Every block is entered once, however many blocks mention it.
 #[test]
 fn hostile_code_of_maximum_size_is_fast() {
