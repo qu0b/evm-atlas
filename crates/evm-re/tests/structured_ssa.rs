@@ -4,7 +4,7 @@
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
-use evm_re::ir::structure::{Statement, StructureError, structure};
+use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 
 const SELECTOR: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
 
@@ -96,6 +96,7 @@ fn outline(statements: &[Statement]) -> String {
         } => format!("if({}|{})", outline(then), outline(otherwise)),
         Statement::Loop { block, body } => format!("{block}{{{}}}", outline(body)),
         Statement::Continue(block) => format!("continue{block}"),
+        Statement::Break(block) => format!("break{block}"),
         Statement::Labeled { next, body } => format!("{next}[{}]", outline(body)),
         Statement::Leave(next) => format!("leave{next}"),
     });
@@ -478,6 +479,60 @@ fn long_and_nested_code_neither_overflows_nor_takes_long() {
 }
 
 #[test]
+fn a_loop_at_the_start_is_not_a_condition_of_itself() {
+    // The only edge to the first block is its own.
+    let code = program([
+        vec![At("start"), Number(0), Op(SLOAD), To("start"), Op(JUMPI)],
+        store(1, 1).into(),
+    ]);
+    let text = outlined(&code);
+    assert!(
+        text.contains("0{r0 if(") && text.contains("break0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn many_conditions_neither_overflow_nor_take_long() {
+    let start = std::time::Instant::now();
+    // `a && b && ..`, evaluated from the left and from the right, and in turn with `||`.
+    let names: Vec<&'static str> = (0..900).map(|n| &*format!("end{n}").leak()).collect();
+    let word = |n: usize| {
+        let [high, low] = (4 + n as u16).to_be_bytes();
+        vec![Op(0x61), Op(high), Op(low), Op(CALLDATALOAD)]
+    };
+    let row = |count: usize, is_and: fn(usize) -> bool| {
+        let ends = names.iter().enumerate().take(count);
+        ends.fold(word(0), |left, (n, end)| {
+            short_circuit(is_and(n), left, end, word(n + 1))
+        })
+    };
+    let nested = |count: usize| {
+        let ends = names.iter().enumerate().take(count);
+        ends.fold(word(900), |right, (n, end)| {
+            short_circuit(true, word(n), end, right)
+        })
+    };
+    let count = |condition| {
+        let function = lifted(&if_store(condition)).unwrap();
+        structure(&function).map(|statements| conditions(&function, &statements).len())
+    };
+    // One condition has at most 32 levels, and the next ones are statements in each other.
+    assert_eq!(count(row(65, |_| true)), Ok(2));
+    // Following the first ones through all tests would take too long, so some stay as they are.
+    assert!(count(row(900, |_| true)).is_ok_and(|count| count > 28));
+    assert_eq!(count(nested(65)), Ok(2));
+    let _ = count(nested(900));
+    assert_eq!(count(row(30, |n| n % 2 == 0)), Ok(1));
+    // In turn with `||`, all of them lead to different places, and that gets too deep.
+    assert_eq!(
+        count(row(900, |n| n % 2 == 0)),
+        Err(StructureError::TooDeep)
+    );
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
 fn a_jump_back_to_the_start_does_not_hide_how_the_call_starts() {
     let function = lifted(&program([
         vec![At("start"), Number(0x40), Op(MLOAD), Number(1), Op(SSTORE)],
@@ -854,4 +909,292 @@ fn hostile_calls_do_not_take_long() {
         assert_eq!(program.expect("lifts").functions.len(), functions);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
+}
+
+/// `&&` and `||` as text. Arguments are named by their offset, everything else is `?`.
+fn text(function: &Function, condition: &Condition) -> String {
+    let name = |id: &ValueId| match function.value(*id) {
+        Value::Op {
+            op: CALLDATALOAD,
+            args,
+        } => number(function, args[0]).map_or("?".into(), |n| n.to_string()),
+        _ => "?".to_string(),
+    };
+    let (pair, operator) = match condition {
+        Condition::IsNotZero(id) => return name(id),
+        Condition::IsZero(id) => return format!("!{}", name(id)),
+        Condition::All(pair) => (pair, "&&"),
+        Condition::Any(pair) => (pair, "||"),
+    };
+    let (left, right) = (text(function, &pair.left), text(function, &pair.right));
+    format!("({left} {operator} {right})")
+}
+
+/// Every condition in the order of the statements.
+fn conditions(function: &Function, statements: &[Statement]) -> Vec<String> {
+    let of = |statement: &Statement| match statement {
+        Statement::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            let mut all = vec![text(function, condition)];
+            all.extend(conditions(function, then));
+            all.extend(conditions(function, otherwise));
+            all
+        }
+        Statement::Loop { body, .. } | Statement::Labeled { body, .. } => {
+            conditions(function, body)
+        }
+        _ => Vec::new(),
+    };
+    statements.iter().flat_map(of).collect()
+}
+
+fn conditions_of(parts: &[Part]) -> Vec<String> {
+    let function = lifted(parts).expect("lifts");
+    conditions(&function, &structure(&function).expect("has a structure"))
+}
+
+fn argument(offset: u8) -> [Part; 2] {
+    [Number(offset), Op(CALLDATALOAD)]
+}
+
+/// `left && right` as solc evaluates it: `left` stays on the stack where `right` is not needed. `||` without
+/// the `ISZERO`.
+fn short_circuit(is_and: bool, left: Vec<Part>, end: &'static str, right: Vec<Part>) -> Vec<Part> {
+    let test = if is_and {
+        vec![Op(0x80), Op(ISZERO)]
+    } else {
+        vec![Op(0x80)]
+    };
+    program([
+        left,
+        test,
+        vec![To(end), Op(JUMPI), Op(POP)],
+        right,
+        vec![At(end)],
+    ])
+}
+
+/// `if (condition) slot_1 = 1; slot_2 = 2;`
+fn if_store(condition: Vec<Part>) -> Vec<Part> {
+    program([
+        condition,
+        vec![Op(ISZERO), To("skip"), Op(JUMPI)],
+        store(1, 1).into(),
+        vec![At("skip")],
+        store(2, 2).into(),
+    ])
+}
+
+#[test]
+fn conditions_are_the_ones_of_the_source() {
+    let a = || argument(4).into();
+    let b = || argument(36).into();
+    let c = || argument(68).into();
+    let and = |left, end, right| short_circuit(true, left, end, right);
+    let or = |left, end, right| short_circuit(false, left, end, right);
+    let cases: [(Vec<Part>, &str); 6] = [
+        (and(a(), "x", b()), "(4 && 36)"),
+        (or(a(), "x", b()), "(4 || 36)"),
+        // The same as `(a && b) && c`.
+        (and(and(a(), "x", b()), "y", c()), "(4 && (36 && 68))"),
+        (or(and(a(), "x", b()), "y", c()), "((4 && 36) || 68)"),
+        (and(a(), "x", or(b(), "y", c())), "(4 && (36 || 68))"),
+        (or(a(), "x", and(b(), "y", c())), "(4 || (36 && 68))"),
+    ];
+    for (condition, expected) in cases {
+        let code = if_store(condition);
+        assert_eq!(conditions_of(&code), [expected]);
+        let text = outlined(&code);
+        assert!(
+            !text.contains('[') && !text.contains('='),
+            "{expected}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_block_that_does_more_than_find_something_out_is_no_part_of_a_condition() {
+    let between = |parts: Vec<Part>| {
+        conditions_of(&program([
+            argument(4).into(),
+            vec![Op(ISZERO), To("skip"), Op(JUMPI)],
+            parts,
+            argument(36).into(),
+            vec![Op(ISZERO), To("skip"), Op(JUMPI)],
+            store(1, 1).into(),
+            vec![At("skip")],
+            store(2, 2).into(),
+        ]))
+    };
+    let write = |slot: u8| vec![Number(7), Number(slot), Op(MSTORE)];
+    let hash = || vec![Number(32), Number(0), Op(0x20), Op(SLOAD), Op(POP)];
+    let joined = ["(4 && 36)"];
+    let apart = ["4", "36"];
+    assert_eq!(between(Vec::new()), joined);
+    assert_eq!(between(vec![Number(3), Op(SLOAD), Op(POP)]), joined);
+    assert_eq!(between(program([write(0), hash()])), joined);
+    assert_eq!(between(store(3, 3).into()), apart);
+    assert_eq!(between(write(0)), apart, "nothing hashes it");
+    assert_eq!(
+        between(program([hash(), write(0)])),
+        apart,
+        "after the hash"
+    );
+}
+
+#[test]
+fn branches_that_differ_in_what_they_set_are_not_joined() {
+    let code = |second| {
+        program([
+            vec![Number(7)],
+            branch(4, "out").into(),
+            vec![Op(POP), Number(second)],
+            branch(36, "out").into(),
+            store(1, 1).into(),
+            vec![Op(STOP), At("out"), Number(0), Op(SSTORE)],
+        ])
+    };
+    assert_eq!(conditions_of(&code(7)), ["(4 || 36)"]);
+    assert_eq!(conditions_of(&code(8)).len(), 2);
+}
+
+#[test]
+fn a_tested_value_that_is_used_later_is_still_set() {
+    // `f = a && b; if (f) slot_1 = 1; slot_0 = f;`
+    let code = program([
+        short_circuit(true, argument(4).into(), "x", argument(36).into()),
+        vec![Op(0x80), Op(ISZERO), To("skip"), Op(JUMPI)],
+        store(1, 1).into(),
+        vec![At("skip"), Number(0), Op(SSTORE)],
+    ]);
+    let function = lifted(&code).unwrap();
+    assert_eq!(stores(&function), [(Some(1), Some(1)), (Some(0), None)]);
+    let edges = function.blocks.iter().flat_map(|b| b.exit.edges());
+    let set: Vec<_> = edges.flat_map(|edge| &edge.assign).collect();
+    let numbers: Vec<_> = set.iter().map(|(_, new)| number(&function, *new)).collect();
+    // It is 0 where one of them is, and the second argument, which can be any number, where both are not.
+    assert_eq!(numbers.iter().filter(|n| **n == Some(0)).count(), 2);
+    assert_eq!(numbers.iter().filter(|n| n.is_none()).count(), 1);
+}
+
+#[test]
+fn the_start_of_a_loop_stays_its_only_entry() {
+    // `f = 1; while (f) f = calldataload(4);`: the first test is known, but going past it would be a second entry.
+    let code = program([
+        vec![
+            Number(1),
+            At("head"),
+            Op(0x80),
+            Op(ISZERO),
+            To("end"),
+            Op(JUMPI),
+        ],
+        vec![Op(POP)],
+        argument(4).into(),
+        vec![To("head"), Op(JUMP), At("end")],
+        store(1, 1).into(),
+    ]);
+    let text = outlined(&code);
+    assert_eq!(text.matches('{').count(), 1, "{text}");
+}
+
+#[test]
+fn loops_are_left_without_labels() {
+    let text = outlined(&counting_loop(branch(36, "end").into()));
+    assert!(text.contains("break1") && !text.contains('['), "{text}");
+    // From the inner loop, only the way out of both needs more than the end of its own loop.
+    let inner = program([
+        vec![At("inner")],
+        branch(36, "next").into(),
+        branch(68, "end").into(),
+        store(1, 1).into(),
+        vec![To("inner"), Op(JUMP), At("next")],
+    ]);
+    let text = outlined(&counting_loop(inner));
+    assert_eq!(text.matches('{').count(), 2, "{text}");
+    assert!(text.contains("break1") && text.contains("break2"), "{text}");
+    assert!(!text.contains('['), "{text}");
+}
+
+#[test]
+fn compiled_conditions_are_the_ones_of_the_source() {
+    fn operators(condition: &Condition) -> usize {
+        match condition {
+            Condition::IsNotZero(_) | Condition::IsZero(_) => 0,
+            Condition::All(pair) | Condition::Any(pair) => {
+                1 + operators(&pair.left) + operators(&pair.right)
+            }
+        }
+    }
+    fn count(statements: &[Statement]) -> usize {
+        let counts = statements.iter().map(|statement| match statement {
+            Statement::If {
+                condition,
+                then,
+                otherwise,
+            } => operators(condition) + count(then) + count(otherwise),
+            Statement::Loop { body, .. } | Statement::Labeled { body, .. } => count(body),
+            _ => 0,
+        });
+        counts.sum()
+    }
+    // Name, selector, and `&&` and `||` in the source.
+    let functions: [(&str, [u8; 4], usize); 10] = [
+        ("both", [0x56, 0xd0, 0xb4, 0x9d], 1),
+        ("either", [0xd6, 0xca, 0xca, 0xdd], 1),
+        ("chain", [0x09, 0x78, 0x39, 0x68], 2),
+        ("mixed", [0x7f, 0x81, 0x33, 0xec], 2),
+        ("nested", [0xfa, 0x83, 0xd2, 0x20], 2),
+        ("stored", [0x8c, 0x39, 0x62, 0x22], 1),
+        ("mapped", [0x61, 0xda, 0x84, 0xa0], 1),
+        ("required", [0x6d, 0x7f, 0xcb, 0xf6], 1),
+        // One `if` in the other, with a statement between them.
+        ("apart", [0x6f, 0xf0, 0x3a, 0x13], 0),
+        // The way out of the loop by its condition and the one by `break` are the same.
+        ("loops", [0x3c, 0x26, 0xd4, 0xdc], 3),
+    ];
+    let rows = include_str!("fixtures/conditions/matrix.txt").lines();
+    let mut exact = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let (label, code) = row.rsplit_once(' ').expect("<label> <hex>");
+        let insns = disassemble(&hex::decode(code).expect("hex"));
+        let cfg = ControlFlowGraph::build(&insns);
+        for (name, selector, expected) in functions {
+            let program = lift_with_calls(&insns, &cfg, selector).expect("lifts");
+            let bodies = program.functions.iter().map(|f| structure(f).unwrap());
+            let bodies: Vec<_> = bodies.collect();
+            let found: usize = bodies.iter().map(|body| count(body)).sum();
+            for function in &program.functions {
+                let is_selector = |id: &ValueId| {
+                    let mut others = functions.iter().map(|(_, selector, _)| selector);
+                    matches!(function.value(*id), Value::Const(word) if word[..28] == [0; 28]
+                        && others.any(|other| word[28..] == *other))
+                };
+                let compares = function.blocks.iter().any(|block| match block.exit {
+                    Exit::Branch { condition, .. } => match function.value(condition) {
+                        Value::Op { args, .. } => args.iter().any(is_selector),
+                        _ => false,
+                    },
+                    _ => false,
+                });
+                assert!(!compares, "{label} {name}: part of the dispatcher is left");
+            }
+            // Every value goes through an internal function there, also between two tests.
+            if label.ends_with(" via-ir") {
+                continue;
+            }
+            let labels = bodies.iter().filter(|body| outline(body).contains('['));
+            assert_eq!(labels.count(), 0, "{label} {name}");
+            // The optimizer copies code that several branches lead to, which then share nothing. In via-IR it
+            // adds the check for calldata that is too short to the one for ether.
+            let is_exact = found == expected;
+            let may_differ = label.contains("optimized") && name != "apart";
+            assert!(is_exact || may_differ, "{label} {name}: {found}");
+            exact += usize::from(is_exact);
+        }
+    }
+    assert!(exact >= 60, "{exact} of 80");
 }

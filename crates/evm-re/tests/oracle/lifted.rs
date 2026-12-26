@@ -7,7 +7,7 @@ use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, pars
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
-use evm_re::ir::structure::{Statement, StructureError, structure};
+use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -60,6 +60,7 @@ enum Flow {
     Return(Vec<U256>),
     Leave(usize),
     Continue(usize),
+    Break(usize),
 }
 
 /// One activation of a function.
@@ -201,6 +202,21 @@ impl Runner<'_> {
         Ok(Flow::Next)
     }
 
+    fn holds(&mut self, condition: &Condition) -> Result<bool, Halt> {
+        Ok(match condition {
+            Condition::IsNotZero(id) => !self.value(*id).is_zero(),
+            Condition::IsZero(id) => self.value(*id).is_zero(),
+            Condition::All(pair) | Condition::Any(pair) => {
+                let left = self.holds(&pair.left)?;
+                if left != matches!(condition, Condition::All(_)) {
+                    return Ok(left);
+                }
+                self.block(pair.block)?;
+                self.holds(&pair.right)?
+            }
+        })
+    }
+
     fn statements(&mut self, statements: &[Statement]) -> Result<Flow, Halt> {
         for statement in statements {
             self.steps = self.steps.checked_sub(1).ok_or(Halt::StepLimit)?;
@@ -218,7 +234,7 @@ impl Runner<'_> {
                     then,
                     otherwise,
                 } => {
-                    let taken = !self.value(*condition).is_zero();
+                    let taken = self.holds(condition)?;
                     self.statements(if taken { then } else { otherwise })?
                 }
                 Statement::Loop { block, body } => loop {
@@ -226,6 +242,7 @@ impl Runner<'_> {
                     match self.statements(body)? {
                         Flow::Next => {}
                         Flow::Continue(to) if to == *block => {}
+                        Flow::Break(from) if from == *block => break Flow::Next,
                         flow => break flow,
                     }
                 },
@@ -234,6 +251,7 @@ impl Runner<'_> {
                     flow => flow,
                 },
                 Statement::Continue(block) => Flow::Continue(*block),
+                Statement::Break(block) => Flow::Break(*block),
                 Statement::Leave(next) => Flow::Leave(*next),
             };
             if !matches!(flow, Flow::Next) {
@@ -321,6 +339,8 @@ struct Tally {
     loops: usize,
     /// Branches with two arms.
     alternatives: usize,
+    /// Conditions with `&&` or `||`.
+    joined: usize,
     /// Internal functions, counted for each external one that calls them.
     helpers: usize,
     calls: usize,
@@ -347,6 +367,7 @@ impl Tally {
         self.labels += other.labels;
         self.loops += other.loops;
         self.alternatives += other.alternatives;
+        self.joined += other.joined;
         self.helpers += other.helpers;
         self.calls += other.calls;
         self.blocks += other.blocks;
@@ -387,8 +408,12 @@ impl Tally {
                     self.count(body);
                 }
                 Statement::If {
-                    then, otherwise, ..
+                    condition,
+                    then,
+                    otherwise,
                 } => {
+                    let is_joined = matches!(condition, Condition::All(_) | Condition::Any(_));
+                    self.joined += usize::from(is_joined);
                     self.alternatives += usize::from(!then.is_empty() && !otherwise.is_empty());
                     self.count(then);
                     self.count(otherwise);
@@ -471,14 +496,25 @@ enum Mode {
 
 const MODES: [Mode; 2] = [Mode::Copies, Mode::Calls];
 
-/// Every function that the dispatcher analysis finds.
-fn selectors(claims: &Claims) -> Vec<[u8; 4]> {
+/// Every function that the dispatcher analysis finds. If it finds none, all literals of four bytes that
+/// are compared with `EQ`, for unoptimized code from Yul. `LIFT_FOUND_ONLY=1` leaves those out.
+fn selectors(code: &[u8], claims: &Claims) -> Vec<[u8; 4]> {
     let selectors = claims.functions.iter().filter_map(|(function, ..)| {
         let mut out = [0; 4];
         hex::decode_to_slice(function.selector.strip_prefix("0x")?, &mut out).ok()?;
         Some(out)
     });
-    selectors.collect()
+    let selectors: Vec<_> = selectors.collect();
+    if !selectors.is_empty() || std::env::var_os("LIFT_FOUND_ONLY").is_some() {
+        return selectors;
+    }
+    let insns = disassemble(code);
+    let compared = insns
+        .windows(3)
+        .filter(|w| w[1..].iter().any(|insn| insn.opcode.byte == 0x14));
+    let literals = compared.filter_map(|w| w[0].imm_as_selector4());
+    let literals: BTreeSet<[u8; 4]> = literals.collect();
+    literals.into_iter().collect()
 }
 
 /// Each of them on `runs` inputs.
@@ -487,7 +523,7 @@ fn check(code: &[u8], runs: usize, mode: Mode) -> Tally {
     let pool = &claims.pool();
     let mut tally = Tally::default();
     let mut rng = Rng(code.len() as u64);
-    for selector in selectors(&claims) {
+    for selector in selectors(code, &claims) {
         let Some(lifted) = tally.lift(code, selector, mode) else {
             continue;
         };
@@ -622,7 +658,7 @@ fn wrong_functions_are_noticed() {
         }
     }
     println!("{noticed:?}");
-    assert_eq!(noticed.len(), 5 + 7);
+    assert_eq!(noticed.len(), 7 + 9);
     for (kind, (noticed, all)) in noticed {
         // It takes an input that reaches the damage, and for loops one with a second turn.
         assert!(noticed * 3 > all, "{kind}: {noticed} of {all}");
@@ -692,6 +728,34 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
             _ => false,
         })
     });
+    change("other operator", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::If { condition, .. } => match condition {
+                Condition::All(pair) => {
+                    *condition = Condition::Any(pair.clone());
+                    true
+                }
+                Condition::Any(pair) => {
+                    *condition = Condition::All(pair.clone());
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    });
+    change("missing right side", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::If { condition, .. } => match condition {
+                Condition::All(pair) | Condition::Any(pair) => {
+                    *condition = pair.left.clone();
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    });
     change("missing assignment", &|_, body| {
         first(body, &mut |statement| match statement {
             Statement::Assign(pairs) => {
@@ -705,6 +769,14 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
         first(body, &mut |statement| match statement {
             Statement::Loop { block, body } => {
                 let next = *block;
+                let again = Statement::Continue(next);
+                while first(body, &mut |statement| {
+                    let is_found = *statement == again;
+                    if is_found {
+                        *statement = Statement::Break(next);
+                    }
+                    is_found
+                }) {}
                 body.push(Statement::Leave(next));
                 let body = vec![std::mem::replace(statement, Statement::Continue(0))];
                 *statement = Statement::Labeled { next, body };
@@ -783,6 +855,8 @@ fn internal_functions_are_the_ones_that_the_compiler_made() {
             let can_be_missed = ["external_fun_", "revert_error_", "panic_error_"]
                 .iter()
                 .any(|kind| name.starts_with(kind));
+            // It gets the selector out of the calldata, and what does that is always copied.
+            let can_be_missed = can_be_missed || name == "shift_right_unsigned";
             assert!(!here.is_empty() || can_be_missed, "{label} {function}");
             for f in here {
                 let is_same = f.1 == arguments && f.2.is_none_or(|n| n == results);

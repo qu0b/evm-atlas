@@ -16,6 +16,8 @@
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
 
+mod known_branches;
+
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
@@ -41,13 +43,14 @@ const EXCEPTION: usize = usize::MAX;
 const CALLER: usize = usize::MAX - 1;
 const INVALID: u8 = 0xfe;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValueId(u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Const([u8; 32]),
-    /// Has the value that the block was last entered with, see `Edge::assign`.
+    /// A variable that edges set, see `Edge::assign`. `block` is where it was found, or the one behind it if
+    /// that is gone, and need not be the block that these edges lead to.
     Param {
         block: usize,
         index: usize,
@@ -85,7 +88,8 @@ pub struct Effect {
 pub struct Edge {
     /// Index into `Function::blocks`.
     pub target: usize,
-    /// Parameters of the target and their new values. All are read before any is written.
+    /// Parameters and their new values, of the target and of blocks that this edge goes past. All are read
+    /// before any is written.
     pub assign: Vec<(ValueId, ValueId)>,
 }
 
@@ -473,9 +477,20 @@ impl Values {
             [Some(a), Some(b)] => fold_binary(op, a, b),
             _ => None,
         };
-        match folded.or_else(|| self.known_from_selector(op, &args)) {
-            Some(word) => self.constant(word),
-            None => self.id(Value::Op { op, args }),
+        let same = |args: &[ValueId]| args.len() == 2 && args[0] == args[1];
+        let folded = folded.or_else(|| match op {
+            0x03 | 0x10..=0x13 | 0x18 if same(&args) => Some(word(0)),
+            0x14 if same(&args) => Some(word(1)),
+            _ => self.known_from_selector(op, &args),
+        });
+        if let Some(word) = folded {
+            return self.constant(word);
+        }
+        // A `switch` in Yul compares with 0.
+        let is_zero = |id: ValueId| self.as_const(id) == Some(&[0; 32]);
+        match (op, &args[..]) {
+            (0x14, &[x, zero] | &[zero, x]) if is_zero(zero) => self.op(0x15, vec![x]),
+            _ => self.id(Value::Op { op, args }),
         }
     }
 
@@ -1172,7 +1187,14 @@ impl Lifter<'_> {
         let target = number(target).filter(|pc| self.cfg.valid_jumpdests.contains(pc));
         if let Some(target) = target.filter(|_| self.finds_calls && condition.is_none()) {
             self.work += state.stack.len();
+            // Within a function of its own, the selector would not be known. Unoptimized code from Yul has one
+            // that shifts the first word of the calldata.
+            let mut items = state.stack.iter();
+            let first_word = items.rposition(|&id| self.values.is_first_word(id));
             for at in self.return_places(block, next, target, &state.stack) {
+                if first_word.is_some_and(|argument| argument > at) {
+                    continue;
+                }
                 let callee = (target, state.stack.len() - at - 1);
                 self.calls.entry(callee).or_default().insert(block);
                 let known = *self.callees.entry(callee).or_insert_with(|| {
@@ -1299,20 +1321,27 @@ impl Lifter<'_> {
             results,
             values: self.values.list,
         };
-        for value in &mut function.values {
-            if let Value::Param { block, .. }
-            | Value::Result { block, .. }
-            | Value::Returned { block, .. } = value
-            {
-                *block = numbers[*block];
-            }
-        }
+        function.number_values(&numbers);
+        function.drop_unused_params();
+        function.follow_known_branches();
         function.drop_unused_params();
         function
     }
 }
 
 impl Function {
+    /// Values of blocks that are gone have no number, and nothing uses them.
+    fn number_values(&mut self, numbers: &[usize]) {
+        for value in &mut self.values {
+            if let Value::Param { block, .. }
+            | Value::Result { block, .. }
+            | Value::Returned { block, .. } = value
+            {
+                *block = numbers.get(*block).copied().unwrap_or(usize::MAX);
+            }
+        }
+    }
+
     /// Drop parameters that no effect, condition, or end depends on.
     fn drop_unused_params(&mut self) {
         let mut sources: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();

@@ -3,7 +3,11 @@
 //! Follows N. Ramsey, "Beyond Relooper" (ICFP 2022): a block that several edges lead to is placed behind
 //! a labeled statement around its immediate dominator, and every edge to it leaves that statement. This
 //! gives nested statements for every graph whose loops have one entry, without copying code and without
-//! variables that hold a state. Code behind a loop is placed behind it, not in it.
+//! variables that hold a state. Only a `return` or `revert` with nothing before it can be written several
+//! times. Code behind a loop is placed behind it, not in it.
+//!
+//! Before that, branches that share a target become one with `&&` or `||`, if what runs between them only
+//! serves to find out the second condition.
 
 use super::ssa::{Edge, Exit, Function, ValueId};
 use std::fmt;
@@ -12,6 +16,44 @@ use std::fmt;
 const MAX_DEPTH: usize = 100;
 /// `if` statements in each other that `fall_through` makes. Without them the result has a `Leave` more.
 const MAX_ELSE_DEPTH: usize = 16;
+/// `All` and `Any` in each other.
+const MAX_CONDITION_DEPTH: usize = 32;
+
+/// Evaluated from the left, and only as far as needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    IsNotZero(ValueId),
+    IsZero(ValueId),
+    /// `left && right`
+    All(Box<Pair>),
+    /// `left || right`
+    Any(Box<Pair>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub left: Condition,
+    /// The effects of this block run between the two, so only if `right` is needed.
+    pub block: usize,
+    pub right: Condition,
+}
+
+impl Condition {
+    /// Turn it into the opposite, with the same order.
+    fn invert(&mut self) {
+        if let Condition::All(pair) | Condition::Any(pair) = self {
+            pair.left.invert();
+            pair.right.invert();
+        }
+        let old = std::mem::replace(self, Condition::IsZero(ValueId::default()));
+        *self = match old {
+            Condition::IsNotZero(id) => Condition::IsZero(id),
+            Condition::IsZero(id) => Condition::IsNotZero(id),
+            Condition::All(pair) => Condition::Any(pair),
+            Condition::Any(pair) => Condition::All(pair),
+        };
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Statement {
@@ -20,9 +62,8 @@ pub enum Statement {
     Run(usize),
     /// Set the first of each pair to the second. All are read before any is written.
     Assign(Vec<(ValueId, ValueId)>),
-    /// `then` runs if `condition` is not zero.
     If {
-        condition: ValueId,
+        condition: Condition,
         then: Vec<Statement>,
         otherwise: Vec<Statement>,
     },
@@ -30,6 +71,8 @@ pub enum Statement {
     Loop { block: usize, body: Vec<Statement> },
     /// Go on with the next turn of this loop.
     Continue(usize),
+    /// Go on behind this loop.
+    Break(usize),
     /// Only serves as a target for `Leave`. Named after the block that follows it.
     Labeled { next: usize, body: Vec<Statement> },
     /// Go on behind the statement with this name.
@@ -57,15 +100,180 @@ impl fmt::Display for StructureError {
 impl std::error::Error for StructureError {}
 
 pub fn structure(function: &Function) -> Result<Vec<Statement>, StructureError> {
-    let graph = Graph::new(function)?;
+    let exits = join_branches(function);
+    let graph = Graph::new(function, &exits)?;
     let mut writer = Writer {
         function,
+        exits,
         graph: &graph,
         leaves: vec![0; function.blocks.len()],
     };
     let mut out = Vec::new();
     writer.block(0, &mut out, 0)?;
     Ok(out)
+}
+
+/// How a block ends, after branches were joined.
+enum Joined<'a> {
+    Branch {
+        condition: Condition,
+        then: &'a Edge,
+        otherwise: &'a Edge,
+        depth: usize,
+    },
+    /// Where it goes on, if it does.
+    Other(Option<&'a Edge>),
+    /// It runs as part of a condition.
+    InCondition,
+}
+
+impl<'a> Joined<'a> {
+    fn new(function: &'a Function, block: &'a Exit) -> Self {
+        match block {
+            Exit::Branch {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let (tested, is_inverted) = function.tested(*condition);
+                let condition = if is_inverted {
+                    Condition::IsZero(tested)
+                } else {
+                    Condition::IsNotZero(tested)
+                };
+                Joined::Branch {
+                    condition,
+                    then,
+                    otherwise,
+                    depth: 0,
+                }
+            }
+            exit => Joined::Other(exit.edges().next()),
+        }
+    }
+
+    fn edges(&self) -> impl Iterator<Item = &'a Edge> + use<'a> {
+        let (first, second) = match self {
+            Joined::Branch {
+                then, otherwise, ..
+            } => (Some(*then), Some(*otherwise)),
+            Joined::Other(edge) => (*edge, None),
+            Joined::InCondition => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
+/// Join each branch with the ones behind it. An inner pair starts at a later block than the one around it.
+fn join_branches(function: &Function) -> Vec<Joined<'_>> {
+    let blocks = function.blocks.iter();
+    let exits = blocks.map(|block| Joined::new(function, &block.exit));
+    let mut exits: Vec<Joined> = exits.collect();
+    let mut before = vec![0; exits.len()];
+    // The way in from outside, which a loop at the start needs.
+    before[0] = 1;
+    for edge in exits.iter().flat_map(Joined::edges) {
+        before[edge.target] += 1;
+    }
+    for block in (0..exits.len()).rev() {
+        while let Some(found) = join(function, &exits, &before, block) {
+            exits[block] = found.joined;
+            exits[found.second] = Joined::InCondition;
+            before[found.shared] -= 1;
+        }
+    }
+    exits
+}
+
+struct Found<'a> {
+    joined: Joined<'a>,
+    /// The block of the second branch.
+    second: usize,
+    /// The block that both branches led to, which has one edge less now.
+    shared: usize,
+}
+
+/// The end of `block` together with the branch that follows it.
+fn join<'a>(
+    function: &Function,
+    exits: &[Joined<'a>],
+    before: &[usize],
+    block: usize,
+) -> Option<Found<'a>> {
+    let Joined::Branch {
+        condition: left,
+        then,
+        otherwise,
+        depth: left_depth,
+    } = &exits[block]
+    else {
+        return None;
+    };
+    for (next, shared, next_is_then) in [(then, otherwise, true), (otherwise, then, false)] {
+        let Joined::Branch {
+            condition: right,
+            then,
+            otherwise,
+            depth,
+        } = &exits[next.target]
+        else {
+            continue;
+        };
+        let depth = 1 + depth.max(left_depth);
+        let is_only_way = before[next.target] == 1 && next.assign.is_empty();
+        if !is_only_way || depth > MAX_CONDITION_DEPTH || !only_reads(function, next.target) {
+            continue;
+        }
+        // `left && right` leads to the shared target where one of them does not hold, `left || right` where
+        // one does.
+        let (right_leads_there, other) = if then == shared {
+            (true, otherwise)
+        } else if otherwise == shared {
+            (false, then)
+        } else {
+            continue;
+        };
+        let mut right = right.clone();
+        if right_leads_there == next_is_then {
+            right.invert();
+        }
+        let pair = Box::new(Pair {
+            left: left.clone(),
+            block: next.target,
+            right,
+        });
+        let (condition, then, otherwise) = if next_is_then {
+            (Condition::All(pair), *other, *shared)
+        } else {
+            (Condition::Any(pair), *shared, *other)
+        };
+        let joined = Joined::Branch {
+            condition,
+            then,
+            otherwise,
+            depth,
+        };
+        return Some(Found {
+            joined,
+            second: next.target,
+            shared: shared.target,
+        });
+    }
+    None
+}
+
+/// Whether this block only finds something out: it reads, and what it writes to memory is there for a hash.
+/// Everything else stays a statement of its own.
+fn only_reads(function: &Function, block: usize) -> bool {
+    let mut is_hashed = false;
+    function.blocks[block].effects.iter().rev().all(|effect| {
+        is_hashed |= effect.op == 0x20;
+        match effect.op {
+            0x20 | 0x31 | 0x3b | 0x3f | 0x47 | 0x51 | 0x54 | 0x59 | 0x5a | 0x5c => true,
+            0x52 => is_hashed,
+            _ => false,
+        }
+    })
 }
 
 struct Graph {
@@ -80,11 +288,11 @@ struct Graph {
 }
 
 impl Graph {
-    fn new(function: &Function) -> Result<Self, StructureError> {
+    fn new(function: &Function, exits: &[Joined]) -> Result<Self, StructureError> {
         let count = function.blocks.len();
         let mut before: Vec<Vec<usize>> = vec![Vec::new(); count];
-        for (from, block) in function.blocks.iter().enumerate() {
-            for edge in block.exit.edges() {
+        for (from, exit) in exits.iter().enumerate() {
+            for edge in exit.edges() {
                 before[edge.target].push(from);
             }
         }
@@ -132,7 +340,8 @@ impl Graph {
         let mut behind_loop = vec![Vec::new(); count];
         let mut is_behind = vec![false; count];
         let mut size = vec![1; count];
-        for block in (1..count).rev() {
+        let is_block = |block: &usize| !matches!(exits[*block], Joined::InCondition);
+        for block in (1..count).rev().filter(is_block) {
             let dominator = dominator[block];
             let around = loops(block);
             if around.len() > MAX_DEPTH {
@@ -192,6 +401,7 @@ fn loops_around(before: &[Vec<usize>], is_loop: &[bool]) -> Vec<Option<usize>> {
 
 struct Writer<'a> {
     function: &'a Function,
+    exits: Vec<Joined<'a>>,
     graph: &'a Graph,
     /// How many `Leave` statements there are for each name.
     leaves: Vec<usize>,
@@ -251,20 +461,34 @@ impl Writer<'_> {
         body: &mut Vec<Statement>,
         depth: usize,
     ) -> Result<Option<usize>, StructureError> {
-        for (at, &next) in blocks.iter().enumerate() {
-            self.fall_through(body, &Statement::Leave(next), 0);
-            if self.leaves[next] > 0 {
-                let labeled = std::mem::take(body);
+        let mut follows = None;
+        for &next in blocks {
+            if let Some(block) = follows {
+                self.block(block, body, depth)?;
+            }
+            let leave = Statement::Leave(next);
+            let edges = self.leaves[next];
+            self.fall_through(body, &leave, 0);
+            follows = Some(next);
+            if self.leaves[next] > 0 && self.only_ends(next) {
+                replace(body, &leave, &Statement::Run(next));
+                // Without a way from the end of `body`, that was all of it.
+                follows = follows.filter(|_| self.leaves[next] < edges);
+            } else if self.leaves[next] > 0 {
+                let body_before = std::mem::take(body);
                 body.push(Statement::Labeled {
                     next,
-                    body: labeled,
+                    body: body_before,
                 });
             }
-            if at + 1 < blocks.len() {
-                self.block(next, body, depth)?;
-            }
         }
-        Ok(blocks.last().copied())
+        Ok(follows)
+    }
+
+    /// `return` or `revert` without anything to do before, which needs no more space than a jump to it.
+    fn only_ends(&self, block: usize) -> bool {
+        matches!(self.exits[block], Joined::Other(None))
+            && self.function.blocks[block].effects.is_empty()
     }
 
     /// Write how `block` ends. Returns the block that has to follow right behind that, if any.
@@ -274,18 +498,16 @@ impl Writer<'_> {
         out: &mut Vec<Statement>,
         depth: usize,
     ) -> Result<Option<usize>, StructureError> {
-        let function = self.function;
-        match &function.blocks[block].exit {
-            Exit::Halt { .. } | Exit::Return(_) | Exit::Call { next: None, .. } => Ok(None),
-            Exit::Goto(edge)
-            | Exit::Call {
-                next: Some(edge), ..
-            } => Ok(self.edge(block, edge, out)),
-            Exit::Branch {
+        match &self.exits[block] {
+            Joined::InCondition | Joined::Other(None) => Ok(None),
+            Joined::Other(Some(edge)) => Ok(self.edge(block, edge, out)),
+            Joined::Branch {
                 condition,
                 then,
                 otherwise,
+                ..
             } => {
+                let (then, otherwise) = (*then, *otherwise);
                 let size = |edge: &Edge| {
                     let is_inline = edge.target > block && !self.graph.is_behind[edge.target];
                     if is_inline {
@@ -296,25 +518,21 @@ impl Writer<'_> {
                 };
                 // No arm reaches its end, so one of them does not have to be nested. With the larger one
                 // outside, the depth is at most the logarithm of the size.
-                let then_is_nested = size(then) <= size(otherwise);
-                let (nested, outside) = if then_is_nested {
+                let mut condition = condition.clone();
+                let (nested, outside) = if size(then) <= size(otherwise) {
                     (then, otherwise)
                 } else {
+                    condition.invert();
                     (otherwise, then)
                 };
                 let mut arm = Vec::new();
                 if let Some(next) = self.edge(block, nested, &mut arm) {
                     self.block(next, &mut arm, depth + 1)?;
                 }
-                let (then, otherwise) = if then_is_nested {
-                    (arm, Vec::new())
-                } else {
-                    (Vec::new(), arm)
-                };
                 out.push(Statement::If {
-                    condition: *condition,
-                    then,
-                    otherwise,
+                    condition,
+                    then: arm,
+                    otherwise: Vec::new(),
                 });
                 Ok(self.edge(block, outside, out))
             }
@@ -337,13 +555,18 @@ impl Writer<'_> {
     }
 
     /// Remove `jump` where it leads to the end of `body` anyway. If a branch ends with it, what follows the
-    /// branch belongs to the other arm.
+    /// branch belongs to the other arm. If a loop is the end of `body`, the jump only has to leave the loop.
     fn fall_through(&mut self, body: &mut Vec<Statement>, jump: &Statement, depth: usize) {
+        let mut replaced = 0;
         if body.last() == Some(jump) {
             body.pop();
-            if let Statement::Leave(next) = jump {
-                self.leaves[*next] -= 1;
-            }
+            replaced = 1;
+        }
+        if let Some(Statement::Loop { block, body }) = body.last_mut() {
+            replaced += replace(body, jump, &Statement::Break(*block));
+        }
+        if let Statement::Leave(next) = jump {
+            self.leaves[*next] -= replaced;
         }
         if depth == MAX_ELSE_DEPTH {
             return;
@@ -354,7 +577,9 @@ impl Writer<'_> {
         });
         let rest = branch.map(|at| body.split_off(at + 1));
         if let Some(Statement::If {
-            then, otherwise, ..
+            condition,
+            then,
+            otherwise,
         }) = body.last_mut()
         {
             let other = if jumps(then) {
@@ -365,6 +590,26 @@ impl Writer<'_> {
             other.extend(rest.into_iter().flatten());
             self.fall_through(then, jump, depth + 1);
             self.fall_through(otherwise, jump, depth + 1);
+            if then.is_empty() && !otherwise.is_empty() {
+                std::mem::swap(then, otherwise);
+                condition.invert();
+            }
         }
     }
+}
+
+/// Returns how many there were. Statements are at most `MAX_DEPTH` deep.
+fn replace(statements: &mut [Statement], old: &Statement, new: &Statement) -> usize {
+    let count = statements.iter_mut().map(|statement| match statement {
+        Statement::If {
+            then, otherwise, ..
+        } => replace(then, old, new) + replace(otherwise, old, new),
+        Statement::Loop { body, .. } | Statement::Labeled { body, .. } => replace(body, old, new),
+        _ if statement == old => {
+            *statement = new.clone();
+            1
+        }
+        _ => 0,
+    });
+    count.sum()
 }
