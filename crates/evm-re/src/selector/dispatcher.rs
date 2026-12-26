@@ -108,6 +108,8 @@ pub(super) struct Dispatcher {
     pub(super) source_blocks: BTreeSet<usize>,
     /// A call that matches no selector can do something other than revert.
     pub(super) accepts_unmatched_calls: bool,
+    /// Where a binary search splits the selectors in two: the lowest one on each upper side.
+    halves: BTreeSet<u32>,
 }
 
 /// One operation applied to the selector: `op(constant, x)` or `op(x, constant)`.
@@ -213,6 +215,29 @@ impl Predicate {
             _ => return None,
         };
         aligned.as_u128().and_then(|v| u32::try_from(v).ok())
+    }
+
+    /// The lowest selector on the upper side of this comparison, if it splits the selectors in two.
+    fn upper_side(&self) -> Option<u32> {
+        let Self::Selector {
+            hash,
+            op: op @ (0x10 | 0x11),
+            constant,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let (selector, is_exact) = match &**hash {
+            [] => (*constant, true),
+            [LEFT_ALIGN] => {
+                let selector = Word::apply(0x1c, SELECTOR_SHIFT, *constant)?;
+                (selector, left_align(selector) == *constant)
+            }
+            _ => return None,
+        };
+        let is_below = *op == 0x11 || !is_exact;
+        u32::try_from(selector.as_u128()? + u128::from(is_below)).ok()
     }
 
     /// Whether this holds for a call with `selector`, if that decides it.
@@ -1582,7 +1607,9 @@ impl Walker<'_> {
                 step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
-                    self.candidates.extend(condition.predicate.selector());
+                    let predicate = &condition.predicate;
+                    self.candidates.extend(predicate.selector());
+                    self.found.halves.extend(predicate.upper_side());
                 }
             }
             if memory != Rc::as_ptr(&path.machine.memory.contents) {
@@ -1608,12 +1635,13 @@ impl Walker<'_> {
             return;
         }
         let known = |s: &u32| self.found.entries.contains_key(&s.to_be_bytes());
+        let is_unmatched = |s: &u32| !known(s) && !self.candidates.contains(s);
         // Any selector will do. This one keeps clear of the values code tends to single out.
-        let unmatched = (0x9e37_79b9u32..).find(|s| !known(s) && !self.candidates.contains(s));
+        let Some(usual) = (0x9e37_79b9u32..).find(is_unmatched) else {
+            return;
+        };
         let mut budget = MAX_CALL_INSTRUCTIONS;
-        let Some(unmatched) =
-            unmatched.and_then(|s| self.follow_call(Call::Selector(s), None, &mut budget))
-        else {
+        let Some(unmatched) = self.follow_call(Call::Selector(usual), None, &mut budget) else {
             return;
         };
         let candidates: Vec<u32> = (self.candidates.iter().copied())
@@ -1625,12 +1653,38 @@ impl Walker<'_> {
                 .follow_call(Call::Empty, None, &mut budget)
                 .is_none_or(|empty| empty.succeeds);
         }
-        for selector in candidates {
+        let mut decided = BTreeMap::new();
+        for &selector in &candidates {
             let call = Call::Selector(selector);
             let Some(behavior) = self.follow_call(call, Some(&unmatched), &mut budget) else {
-                return;
+                break;
             };
-            if let Some(entry) = behavior.entry {
+            decided.insert(selector, behavior.entry);
+        }
+        // Compilers search for the selector in halves. A call that goes to the other half differs from the
+        // first comparison on, which says nothing about the candidate, so compare it with one that goes to
+        // the same half. This has a budget of its own. Where that ends, the answers above stay.
+        let half = |s: u32| self.found.halves.range(..=s).next_back().copied();
+        let mut budget = MAX_CALL_INSTRUCTIONS;
+        let mut by_half: BTreeMap<u32, Option<Behavior>> = BTreeMap::new();
+        for &selector in candidates.iter().filter(|&&s| half(s) != half(usual)) {
+            let start = half(selector).unwrap_or(0);
+            let baseline = by_half.entry(start).or_insert_with(|| {
+                let mut same = (start..=u32::MAX).take_while(|&s| half(s).unwrap_or(0) == start);
+                let same = Call::Selector(same.find(is_unmatched)?);
+                self.follow_call(same, None, &mut budget)
+            });
+            let Some(baseline) = baseline else {
+                continue;
+            };
+            let call = Call::Selector(selector);
+            let Some(behavior) = self.follow_call(call, Some(baseline), &mut budget) else {
+                break;
+            };
+            decided.insert(selector, behavior.entry);
+        }
+        for (selector, entry) in decided {
+            if let Some(entry) = entry {
                 self.found.entries.insert(selector.to_be_bytes(), entry);
             }
         }
@@ -1898,8 +1952,9 @@ impl Walker<'_> {
                             && holds
                             && let Some(selector) = c.predicate.selector()
                         {
-                            // One selector gets here, and it is a candidate already. Zero is also
-                            // what a call without calldata reads; that call is followed later.
+                            // Only one selector gets here. Zero is also what a call without calldata
+                            // reads; that call is followed later.
+                            self.candidates.insert(selector);
                             self.found.accepts_unmatched_calls |= selector == 0;
                             continue;
                         }
@@ -1916,6 +1971,8 @@ impl Walker<'_> {
                 let Some(selector) = selector.filter(|&s| history.facts.admit(s)) else {
                     continue;
                 };
+                // A call without calldata may get here as well, see `decide_candidates`.
+                self.found.accepts_unmatched_calls |= selector == 0;
                 let selector = selector.to_be_bytes();
                 let Some(pc) = to.as_usize().filter(|pc| self.is_entry(*pc, taken)) else {
                     continue;
