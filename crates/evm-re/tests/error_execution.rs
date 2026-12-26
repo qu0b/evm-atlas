@@ -4,6 +4,7 @@
 //! The programs have one block, so nothing but that block can be meant by a reported selector: every run that reverts
 //! has to return it. If the program computes with comparisons, some run has to.
 
+#[expect(dead_code, reason = "programs and constants for `execution_oracle`")]
 mod oracle;
 
 use evm_re::cfg::ControlFlowGraph;

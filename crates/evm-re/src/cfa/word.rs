@@ -342,6 +342,8 @@ mod tests {
         assert_eq!(bin(0x06, MAX, ZERO), ZERO);
         assert_eq!(bin(0x04, MAX, w(3)), [0x55; 32]);
         for a in samples() {
+            assert_eq!(bin(0x12, a, a), ZERO);
+            assert_eq!(bin(0x13, a, a), ZERO);
             assert_eq!(bin(0x16, a, MAX), a);
             assert_eq!(bin(0x17, a, ZERO), a);
             assert_eq!(bin(0x18, a, a), ZERO);

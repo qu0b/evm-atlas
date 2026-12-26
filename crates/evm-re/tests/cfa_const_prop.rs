@@ -464,6 +464,25 @@ fn a_word_copied_from_the_code_never_prunes_a_branch() {
 }
 
 #[test]
+fn the_hash_of_a_word_copied_from_the_code_never_prunes_a_branch() {
+    // if (keccak256(0, 19) == 0x1111..) { sink }
+    let compare = [&[0x60, 19, 0x60, 0, 0x20][..], &push32([0x11; 32]), &[0x14]].concat();
+    let program = |data: u8| {
+        let copy = [0x60, 0x20, 0x60, data, 0x60, 0, 0x39];
+        with_target(&[&copy[..], &compare].concat(), &[0x57])
+    };
+    let data = program(0).0.len() as u8;
+    let (mut code, pc) = program(data);
+    code.extend([0; 32]);
+    code.push(0xfe);
+    assert!(reaches(&code, pc));
+    // The same word as a literal has the same hash in every deployment.
+    let literal = [0x60, 0, 0x60, 0, 0x52];
+    let (code, pc) = with_target(&[&literal[..], &compare].concat(), &[0x57]);
+    assert!(!reaches(&code, pc));
+}
+
+#[test]
 fn padding_of_a_truncated_push_is_not_data() {
     // CODECOPY(0, 15, 32); LOG1(0, 0, mem[0]); STOP. The code ends inside the operand of a `PUSH32`,
     // which the disassembler pads with zeros up to 33 bytes.
