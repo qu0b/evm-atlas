@@ -200,6 +200,12 @@ pub(super) fn resolve_compiler(path: &Path, name: &str, version: &str) -> Result
         path.join(format!("v{release}")).join(name),
     ]
     .into_iter()
+    // `vvm` adds `.exe` on Windows, `solc-select` does not.
+    .flat_map(|p| {
+        let mut with_suffix = p.clone().into_os_string();
+        with_suffix.push(std::env::consts::EXE_SUFFIX);
+        [p, with_suffix.into()]
+    })
     .find(|p| p.is_file())
     .map(|p| std::path::absolute(p).with_context(|| format!("failed to resolve {name} path")))
     .unwrap_or_else(|| {
