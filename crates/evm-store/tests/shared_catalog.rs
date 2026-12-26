@@ -201,3 +201,30 @@ fn a_progress_report_describes_one_state_of_the_catalog() {
         assert!(seen.len() > 10, "read only {} states", seen.len());
     });
 }
+
+#[test]
+fn many_can_migrate_one_catalog_at_once() {
+    let dir = Dir::new("migrate");
+    for round in 0..25 {
+        let path = dir.file(&format!("{round}.db"));
+        AtlasStore::open(&path).unwrap();
+        // As a catalog of version 1.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE bytecodes DROP COLUMN analysis_version;
+                 ALTER TABLE bytecodes DROP COLUMN engine_fingerprint;
+                 PRAGMA user_version = 1",
+            )
+            .unwrap();
+        let start = Barrier::new(8);
+        thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    AtlasStore::open(&path).unwrap();
+                });
+            }
+        });
+    }
+}
