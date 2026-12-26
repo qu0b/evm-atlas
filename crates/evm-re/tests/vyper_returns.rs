@@ -2,7 +2,8 @@
 //!
 //! `fixtures/vyper_returns/matrix.txt` holds runtimes compiled from `types.vy` next to it.
 
-use evm_re::{analyze_bytecode, emit::return_types, keccak256_hex};
+use evm_re::emit::{emit_solidity_skeleton_with_code, return_types};
+use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::BTreeMap;
 
 const MATRIX: &str = include_str!("fixtures/vyper_returns/matrix.txt");
@@ -231,4 +232,37 @@ fn variables_that_depend_on_each_other_get_one_type() {
     assert_eq!(circle("335f55"), ["address"]);
     assert_eq!(circle("335f55 426005 55"), ["uint256"]);
     assert_eq!(circle("335f55 3415600555"), ["?"]);
+}
+
+/// Vyper hashes the slot before the key and Solidity the key before the slot, so the element that a
+/// Solidity body names is in another slot than the one that the code reads.
+#[test]
+fn bodies_do_not_read_the_mappings_of_vyper() {
+    let signatures = ["total()", "balances(address)"];
+    let names: BTreeMap<String, Vec<String>> = (signatures.iter())
+        .map(|name| {
+            let selector = keccak256_hex(name.as_bytes())[..10].to_string();
+            (selector, vec![name.to_string()])
+        })
+        .collect();
+    let mut declared = 0;
+    for (compiler, code) in rows() {
+        let analysis = analyze_bytecode(&code).0;
+        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
+        let line = |name: &str| {
+            let start = format!("    function {name}(");
+            let line = skeleton.lines().find(|line| line.starts_with(&start));
+            line.expect(name).to_string()
+        };
+        assert!(
+            line("total").contains("return slot_"),
+            "{compiler}: {skeleton}"
+        );
+        assert!(
+            line("balances").ends_with(" */ }"),
+            "{compiler}: {skeleton}"
+        );
+        declared += usize::from(skeleton.contains(" internal mapping_slot_"));
+    }
+    assert!(declared >= 8, "{declared}");
 }
