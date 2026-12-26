@@ -811,7 +811,8 @@ fn is_kept_and_known(mut code: Vec<u8>, value: Word, argument: Word, splits: boo
     );
     code.push(0x01);
     code.extend(splits.then_some(0x5b));
-    code.extend([0x56, 0x60, 0x00, 0x5b, 0x33, 0xff]);
+    // Nothing names the last JUMPDEST, so the jumps are always followed.
+    code.extend([0x56, 0x60, 0x00, 0x5b, 0x33, 0xff, 0x5b]);
     [code[3], code[4]] = u16::try_from(to - 2).unwrap().to_be_bytes();
 
     let call = Call {
@@ -952,13 +953,19 @@ fn large_constants_are_not_taken_for_small_ones() {
                     programs += 1;
                     let is_known = is_kept_and_known(code, value, one, false);
                     known += usize::from(is_known);
-                    // If every number fits in 64 bits, there is no reason not to know the result. An `AND` only
-                    // needs one that does.
-                    let fits = |x: Word| x < near_power(64, Word::default());
+                    // If every number fits in 64 bits and nothing is lost on the way, there is no reason not to
+                    // know the result.
+                    let zero = Word::default();
+                    let fits = |x: Word| x < near_power(64, zero);
                     let known_operands = match opcode {
                         0x16 => fits(a) || fits(b),
-                        // Zero shifted by any distance is zero, but the engine only says so below 64.
-                        0x1b => fits(a) && fits(b) && b != Word::default(),
+                        // The engine computes no powers with larger exponents. A power of 64 can overflow to 0.
+                        0x0a => {
+                            fits(a)
+                                && b < near_power(32, zero)
+                                && (a == zero || result != Some(zero))
+                        }
+                        0x1b => a < Word::from(64) && fits(b),
                         _ => fits(a) && fits(b),
                     };
                     if known_operands && fits(result.unwrap()) && fits(value) {
