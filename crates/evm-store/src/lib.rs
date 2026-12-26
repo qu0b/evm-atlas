@@ -8,16 +8,23 @@ pub mod verify;
 
 use anyhow::{Context, Result, ensure};
 use evm_re::ContractAnalysis;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-const SCHEMA_SQL: &str = r#"
+const SETTINGS_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+"#;
 
+/// How long to wait for another process that creates the same catalog, as long as `rusqlite` waits
+/// for other locks.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS bytecodes (
     codehash          TEXT PRIMARY KEY,
     raw_len           INTEGER NOT NULL,
@@ -157,8 +164,7 @@ impl AtlasStore {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
-        conn.execute_batch(SCHEMA_SQL)
-            .context("failed to initialize evm-atlas schema")?;
+        set_up(&conn).context("failed to initialize evm-atlas schema")?;
         Ok(Self {
             conn,
             chain_id: MAINNET,
@@ -167,7 +173,7 @@ impl AtlasStore {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        set_up(&conn)?;
         Ok(Self {
             conn,
             chain_id: MAINNET,
@@ -451,6 +457,8 @@ impl AtlasStore {
     }
 
     pub fn stats(&self) -> Result<StoreStats> {
+        // One snapshot for all numbers, because another process may be adding contracts.
+        let _snapshot = self.conn.unchecked_transaction()?;
         let unique_bytecodes: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM bytecodes", [], |r| r.get(0))?;
@@ -495,6 +503,31 @@ impl AtlasStore {
             compressed_bytecode_bytes: compressed_bytecode_bytes as u64,
         })
     }
+}
+
+/// Make a database a catalog, if it is not one yet. SQLite does not wait for a lock that it needs
+/// in the middle of a statement, as for the switch to WAL mode, so this has to try again.
+fn set_up(conn: &Connection) -> rusqlite::Result<()> {
+    let start = Instant::now();
+    loop {
+        match try_set_up(conn) {
+            Err(err)
+                if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && start.elapsed() < PATIENCE =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// All tables or none, so that nobody finds half a catalog, even if this process is killed.
+fn try_set_up(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SETTINGS_SQL)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(SCHEMA_SQL)?;
+    tx.commit()
 }
 
 fn decompress(compressed: &[u8]) -> Result<Vec<u8>> {
