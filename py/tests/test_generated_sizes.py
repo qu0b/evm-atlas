@@ -60,6 +60,22 @@ def test_two_lengths_that_are_joined_are_not_the_same():
     assert len(found) > 20 and all(match[1] != match[2] for match in found)
 
 
+def test_no_condition_asks_for_more_items_than_a_list_gets():
+    """Otherwise the function would do the same as the one without the condition."""
+    seen = set()
+    for seed in range(400):
+        for forms in pairs(seed).values():
+            kind, parameters, _, body = forms["odd"]
+            condition = body.partition(";")[0]
+            for name in re.findall(r"\w+\[\] calldata (\w+)", parameters):
+                for length in re.findall(
+                    rf"\b{name}\.length(?: \* 32)?(?: [=<>]+ |, )(\d+)", condition
+                ):
+                    assert int(length) < 32 * 256 if kind == "product" else int(length) <= 200
+                    seen.add(kind)
+    assert {"exact", "order", "product", "joined"} <= seen
+
+
 def test_a_contract_only_has_what_it_uses():
     for seed in range(60):
         source = SizeGenerator(random.Random(seed)).source()
