@@ -51,6 +51,11 @@ const MAX_WORK: usize = 4_000_000;
 /// Values and effects that are made. A loop that leaves a word on the stack has a copy for each height of it, and
 /// `MAX_WORK` alone lets the copies of a long body fill gigabytes. Real functions need up to 65,000.
 const MAX_MADE: usize = 1 << 18;
+/// The same for all functions of a contract, with everything that is lifted again. Real contracts need up to 18
+/// million with calls. With copies, the largest ones need up to 264 million, but 99 of 100 less than 10 million.
+const MAX_CONTRACT_WORK: usize = 1 << 26;
+/// Real contracts need up to 1.9 million, 99 of 100 less than 250,000.
+const MAX_CONTRACT_MADE: usize = 1 << 21;
 /// Calls that wait for each other and return to the same address. More of them mean that a function calls
 /// itself. A few do not, because solc keeps one copy of equal code behind different calls.
 const MAX_SAME_CALLS: usize = 8;
@@ -267,6 +272,8 @@ pub enum LiftError {
     /// does not always return as many items. `lift_with_calls` copies such code and does not fail with this.
     NoFunction(usize),
     TooLarge,
+    /// The functions of this contract are too large together. All that are lifted after this one fail as well.
+    ContractTooLarge,
 }
 
 impl fmt::Display for LiftError {
@@ -276,73 +283,132 @@ impl fmt::Display for LiftError {
             LiftError::Recursion(pc) => write!(f, "recursive call that returns to {pc:#x}"),
             LiftError::NoFunction(pc) => write!(f, "block {pc:#x} depends on what calls it"),
             LiftError::TooLarge => write!(f, "function is too large"),
+            LiftError::ContractTooLarge => write!(f, "functions are too large together"),
         }
     }
 }
 
 impl std::error::Error for LiftError {}
 
-/// The code that runs for calls whose data starts with `selector`.
+/// What was looked at (see `MAX_WORK`) and made (see `MAX_MADE`) so far.
+#[derive(Debug, Clone, Copy, Default)]
+struct Costs {
+    work: usize,
+    made: usize,
+}
+
+/// A contract whose functions are lifted one after the other.
 ///
-/// `code` is the whole deployed bytecode, because contracts copy tables and constants out of it. `insns` has to
-/// contain all of it that can run: what follows them counts as `STOP`.
+/// Each function has limits of its own, and all of them share another one. Without that, code with a thousand
+/// selectors that lead to the same costly place would cost a thousand times as much. Which functions fail when it is
+/// used up depends on their order, so start with those that matter.
+pub struct Contract<'a> {
+    code: &'a [u8],
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    return_addresses: BTreeSet<usize>,
+    spent: Costs,
+}
+
+impl<'a> Contract<'a> {
+    /// `code` is the whole deployed bytecode, because contracts copy tables and constants out of it. `insns` has to
+    /// contain all of it that can run: what follows them counts as `STOP`.
+    pub fn new(code: &'a [u8], insns: &'a [Instruction], cfg: &'a ControlFlowGraph) -> Self {
+        Self {
+            code,
+            insns,
+            cfg,
+            return_addresses: return_addresses(insns, cfg),
+            spent: Costs::default(),
+        }
+    }
+
+    /// The code that runs for calls whose data starts with `selector`.
+    pub fn lift(&mut self, selector: [u8; 4]) -> Result<Function, LiftError> {
+        let mut functions = self.with_pointer(|contract, doubted, costs| {
+            let mut lifter = Lifter::new(contract, selector, None, false, doubted);
+            let explored = lifter.explore();
+            *costs = lifter.costs();
+            explored?;
+            Ok(vec![lifter.finish(&BTreeMap::new())])
+        })?;
+        Ok(functions.swap_remove(0))
+    }
+
+    /// The same with internal functions of their own instead of copies, which also covers recursion.
+    ///
+    /// Within an internal function nothing is known about its arguments and about memory. Where the target of a
+    /// jump depends on that, the function is copied to its calls, and if that is not enough, all of them are.
+    pub fn lift_with_calls(&mut self, selector: [u8; 4]) -> Result<Program, LiftError> {
+        let functions = self.with_pointer(|contract, doubted, costs| {
+            find_calls(contract, selector, doubted, costs)
+        });
+        let functions = functions.or_else(|_| self.lift(selector).map(|function| vec![function]));
+        functions.map(|functions| Program { functions })
+    }
+
+    /// Lift as if the free memory pointer of Solidity never leads into the scratch space or to itself. Where that
+    /// cannot be shown for the result, lift again without trusting the instructions in question. `lift` gets how
+    /// often each of them was doubted, or nothing if it shall not trust any, and tells what it has cost.
+    fn with_pointer(
+        &mut self,
+        lift: impl Fn(&Self, Option<&Doubts>, &mut Costs) -> Result<Vec<Lifted>, LiftError>,
+    ) -> Result<Vec<Function>, LiftError> {
+        let mut doubted = Doubts::new();
+        let mut round = 0;
+        loop {
+            let trusted = (round < MAX_ROUNDS).then_some(&doubted);
+            let mut costs = Costs::default();
+            let result = self.check().and_then(|()| lift(self, trusted, &mut costs));
+            self.spent.work += costs.work;
+            self.spent.made += costs.made;
+            // Only one result at a time is in memory.
+            let functions = match result {
+                Err(LiftError::TooLarge) => self.check().and(Err(LiftError::TooLarge)),
+                result => result,
+            }?;
+            self.spent.work += functions.iter().map(|lifted| lifted.work).sum::<usize>();
+            let heap = free_pointer::heap_start(self.code);
+            let (new, work) = free_pointer::doubtful(&functions, heap);
+            self.spent.work += work;
+            if new.is_empty() {
+                let functions = functions.into_iter();
+                return Ok(functions.map(|lifted| lifted.function).collect());
+            }
+            for pc in new {
+                *doubted.entry(pc).or_default() += 1;
+            }
+            round += 1;
+        }
+    }
+
+    /// Whether anything is left for the next function.
+    fn check(&self) -> Result<(), LiftError> {
+        if self.spent.work > MAX_CONTRACT_WORK || self.spent.made > MAX_CONTRACT_MADE {
+            return Err(LiftError::ContractTooLarge);
+        }
+        Ok(())
+    }
+}
+
+/// `Contract::lift` for one function.
 pub fn lift(
     code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
-    let addresses = return_addresses(insns, cfg);
-    let mut functions = with_pointer(code, |doubted| {
-        let mut lifter = Lifter::new(code, insns, cfg, &addresses, selector, None, false);
-        lifter.doubted = doubted;
-        lifter.explore()?;
-        Ok(vec![lifter.finish(&BTreeMap::new())])
-    })?;
-    Ok(functions.swap_remove(0))
+    Contract::new(code, insns, cfg).lift(selector)
 }
 
-/// Lift as if the free memory pointer of Solidity never leads into the scratch space or to itself. Where that
-/// cannot be shown for the result, lift again without trusting the instructions in question. `lift` gets how often
-/// each of them was doubted, or nothing if it shall not trust any.
-fn with_pointer(
-    code: &[u8],
-    lift: impl Fn(Option<&Doubts>) -> Result<Vec<Lifted>, LiftError>,
-) -> Result<Vec<Function>, LiftError> {
-    let mut doubted = Doubts::new();
-    let mut functions = lift(Some(&doubted))?;
-    for round in 1.. {
-        let new = free_pointer::doubtful(&functions, free_pointer::heap_start(code));
-        if new.is_empty() {
-            break;
-        }
-        for pc in new {
-            *doubted.entry(pc).or_default() += 1;
-        }
-        // Only one result at a time is in memory.
-        functions.clear();
-        functions = lift((round < MAX_ROUNDS).then_some(&doubted))?;
-    }
-    let functions = functions.into_iter();
-    Ok(functions.map(|lifted| lifted.function).collect())
-}
-
-/// The same with internal functions of their own instead of copies, which also covers recursion.
-///
-/// Within an internal function nothing is known about its arguments and about memory. Where the target of a
-/// jump depends on that, the function is copied to its calls, and if that is not enough, all of them are.
+/// `Contract::lift_with_calls` for one function.
 pub fn lift_with_calls(
     code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Program, LiftError> {
-    let functions = with_pointer(code, |doubted| {
-        find_calls(code, insns, cfg, selector, doubted)
-    });
-    let functions =
-        functions.or_else(|_| lift(code, insns, cfg, selector).map(|function| vec![function]));
-    functions.map(|functions| Program { functions })
+    Contract::new(code, insns, cfg).lift_with_calls(selector)
 }
 
 /// Lift every function that is called, and go on behind a call once it is known what comes back.
@@ -350,30 +416,23 @@ pub fn lift_with_calls(
 /// A function counts as one that never returns until a way back is found. What is known about it only
 /// changes from there to a number of results and to code that has to be copied, so this ends.
 fn find_calls(
-    code: &[u8],
-    insns: &[Instruction],
-    cfg: &ControlFlowGraph,
+    contract: &Contract,
     selector: [u8; 4],
     doubted: Option<&Doubts>,
+    costs: &mut Costs,
 ) -> Result<Vec<Lifted>, LiftError> {
-    let addresses = return_addresses(insns, cfg);
-    let new = |entry| {
-        let mut lifter = Lifter::new(code, insns, cfg, &addresses, selector, entry, true);
-        lifter.doubted = doubted;
-        lifter
-    };
+    let new = |entry| Lifter::new(contract, selector, entry, true, doubted);
     let mut lifters = BTreeMap::from([(None, new(None))]);
     let mut callees: BTreeMap<Entry, Callee> = BTreeMap::new();
     let mut callers: BTreeMap<Entry, BTreeSet<Option<Entry>>> = BTreeMap::new();
     let mut waiting = vec![None];
-    let (mut work, mut made) = (0, 0);
     while let Some(entry) = waiting.pop() {
         let Some(lifter) = lifters.get_mut(&entry) else {
             continue;
         };
-        (lifter.work, lifter.values.made) = (work, made);
+        (lifter.work, lifter.values.made) = (costs.work, costs.made);
         let result = lifter.explore().and_then(|()| lifter.outcome());
-        (work, made) = (lifter.work, lifter.values.made);
+        *costs = lifter.costs();
         let mut found = Vec::new();
         for callee in std::mem::take(&mut lifter.new_callees) {
             callers.entry(callee).or_default().insert(entry);
@@ -933,28 +992,26 @@ struct Lifter<'a> {
 
 impl<'a> Lifter<'a> {
     fn new(
-        code: &'a [u8],
-        insns: &'a [Instruction],
-        cfg: &'a ControlFlowGraph,
-        return_addresses: &'a BTreeSet<usize>,
+        contract: &'a Contract,
         selector: [u8; 4],
         entry: Option<Entry>,
         finds_calls: bool,
+        doubted: Option<&'a Doubts>,
     ) -> Self {
         Self {
-            code,
-            insns,
-            cfg,
-            values: Values::new(selector, free_pointer::heap_start(code)),
+            code: contract.code,
+            insns: contract.insns,
+            cfg: contract.cfg,
+            values: Values::new(selector, free_pointer::heap_start(contract.code)),
             blocks: Vec::new(),
             ids: HashMap::new(),
-            return_addresses,
+            return_addresses: &contract.return_addresses,
             waiting: BTreeSet::new(),
             work: 0,
             entry,
             finds_calls,
             here: (0, 0),
-            doubted: None,
+            doubted,
             callees: BTreeMap::new(),
             calls: BTreeMap::new(),
             new_callees: Vec::new(),
@@ -964,6 +1021,13 @@ impl<'a> Lifter<'a> {
 }
 
 impl Lifter<'_> {
+    fn costs(&self) -> Costs {
+        Costs {
+            work: self.work,
+            made: self.values.made,
+        }
+    }
+
     fn start(&mut self) -> Result<(), LiftError> {
         let mut state = State::new();
         if let Some((_, arguments)) = self.entry {
@@ -1636,7 +1700,7 @@ impl Lifter<'_> {
         };
         function.number_values(&numbers);
         function.drop_unused_params();
-        let behind = function.follow_known_branches();
+        let (behind, work) = function.follow_known_branches();
         function.drop_unused_params();
         // What was taken for granted in blocks that are gone does not matter.
         let number = |block: usize| {
@@ -1659,6 +1723,7 @@ impl Lifter<'_> {
             sums: sums
                 .filter_map(|(block, sums)| Some((number(block)?, sums)))
                 .collect(),
+            work,
         }
     }
 }

@@ -40,12 +40,55 @@ const MAX_DEPTH: usize = 8;
 const MAX_WORK_PER_SUM: usize = 64;
 /// Values that are looked at in one program.
 const MAX_WORK: usize = 20_000;
+/// Edges, calls, and returns that are looked at for what they set a value to. Real programs need up to 1.2 million.
+const MAX_SOURCES: usize = 1 << 21;
 /// Values whose size is looked at in one program. Sums can share their operands.
 const MAX_SIZES: usize = 200_000;
 
 /// What has to be shown for one value of a function: that it is a pointer, or that it is small. Without a place,
 /// it has to hold everywhere.
 type Claim = (usize, ValueId, Option<Place>);
+
+/// A value that edges, callers, or functions set, by function, and what counts there. Where it is asked for does not
+/// matter to what sets it.
+type Variable = (usize, ValueId, Option<Facts>);
+
+fn variable((n, id, place): Claim) -> Variable {
+    (n, id, place.map(|place| place.facts))
+}
+
+/// The claims that one claim depends on.
+#[derive(Default)]
+struct Queue {
+    waiting: Vec<Claim>,
+    seen: BTreeSet<Claim>,
+    /// Those for which all that sets them is in `seen` or `waiting`. In a loop with many edges, each edge asks for
+    /// every variable at another place.
+    variables: BTreeSet<Variable>,
+}
+
+impl Queue {
+    fn new(claim: Claim) -> Self {
+        Self {
+            waiting: vec![claim],
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, claim: Claim) {
+        self.waiting.push(claim);
+    }
+
+    /// The next one that was not there before.
+    fn pop(&mut self) -> Option<Claim> {
+        loop {
+            let claim = self.waiting.pop()?;
+            if self.seen.insert(claim) {
+                return Some(claim);
+            }
+        }
+    }
+}
 
 /// Values that were taken for pointers, and the loads that gave them: their blocks and program counters.
 pub(super) type Pointers = BTreeMap<ValueId, BTreeSet<(usize, usize)>>;
@@ -59,11 +102,14 @@ pub(super) struct Lifted {
     pub(super) function: Function,
     pub(super) pointers: Pointers,
     pub(super) sums: Sums,
+    /// What it took to follow known branches.
+    pub(super) work: usize,
 }
 
 /// The program counters of loads that cannot be shown to give a pointer and of writes that cannot be shown to be
 /// behind one, even if only the others are trusted. If there are none, everything that was taken for granted holds.
-pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
+/// Also returns how much was looked at to find out.
+pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> (BTreeSet<usize>, usize) {
     let natures = natures(functions);
     let limits = functions
         .iter()
@@ -79,14 +125,20 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
         heap,
         doubted: BTreeSet::new(),
         shown: BTreeSet::new(),
+        shown_variables: BTreeSet::new(),
         counters: BTreeMap::new(),
         limited: BTreeMap::new(),
         returned: BTreeMap::new(),
         had_choice: false,
         work: 0,
+        sources: 0,
         sizes: 0,
     };
+    let blocks = functions.iter().flat_map(|lifted| &lifted.function.blocks);
+    let size: usize = blocks.map(|block| 1 + block.effects.len()).sum();
+    let mut work = limits.iter().map(|limits| limits.walked).sum();
     loop {
+        work += size;
         let mut new = loads_before_sets(functions, &checker.steps());
         for (n, lifted) in functions.iter().enumerate() {
             for (&id, loads) in &lifted.pointers {
@@ -111,10 +163,12 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
             }
         }
         if new.is_subset(&checker.doubted) {
-            return checker.doubted;
+            work += checker.work + checker.sources + checker.sizes;
+            return (checker.doubted, work);
         }
         checker.doubted.append(&mut new);
         checker.shown.clear();
+        checker.shown_variables.clear();
     }
 }
 
@@ -271,6 +325,8 @@ struct Checker<'a> {
     /// Loads that are not trusted any more.
     doubted: BTreeSet<usize>,
     shown: BTreeSet<Claim>,
+    /// Those for which all that sets them is in `shown`.
+    shown_variables: BTreeSet<Variable>,
     /// Whether these are small whatever is trusted.
     counters: BTreeMap<Claim, bool>,
     /// How many bits these have at most, if memory accesses or branches show it.
@@ -280,6 +336,8 @@ struct Checker<'a> {
     /// Whether nothing told which operand of a sum is the pointer.
     had_choice: bool,
     work: usize,
+    /// See `MAX_SOURCES`.
+    sources: usize,
     sizes: usize,
 }
 
@@ -349,6 +407,10 @@ impl Checker<'_> {
         (first < POINTER + 32 && end > POINTER).then_some(false)
     }
 
+    fn is_exhausted(&self) -> bool {
+        self.work > MAX_WORK || self.sources > MAX_SOURCES
+    }
+
     /// Whether this value is in the heap or behind it, if all pointers that were loaded are.
     fn is_pointer(&mut self, claim: Claim) -> bool {
         // Where nothing tells which operand of a sum is the pointer, take the first one, and then the last one.
@@ -357,28 +419,24 @@ impl Checker<'_> {
     }
 
     fn all_follow(&mut self, claim: Claim, takes_last: bool) -> bool {
-        let mut waiting = vec![claim];
-        let mut seen = BTreeSet::new();
-        while let Some(claim) = waiting.pop() {
-            if self.shown.contains(&claim) || !seen.insert(claim) {
+        let mut queue = Queue::new(claim);
+        while let Some(claim) = queue.pop() {
+            if self.shown.contains(&claim) {
                 continue;
             }
             self.work += 1;
-            if self.work > MAX_WORK || !self.follows(claim, takes_last, &mut waiting) {
+            if self.is_exhausted() || !self.follows(claim, takes_last, &mut queue) {
                 return false;
             }
         }
-        self.shown.append(&mut seen);
+        self.shown.append(&mut queue.seen);
+        self.shown_variables.append(&mut queue.variables);
         true
     }
 
-    /// Whether this follows from what is added to `waiting`.
-    fn follows(
-        &mut self,
-        (n, id, place): Claim,
-        takes_last: bool,
-        waiting: &mut Vec<Claim>,
-    ) -> bool {
+    /// Whether this follows from what is added to `queue`.
+    fn follows(&mut self, claim: Claim, takes_last: bool, queue: &mut Queue) -> bool {
+        let (n, id, place) = claim;
         let lifted = &self.functions[n];
         let function = &lifted.function;
         let heap = self.heap;
@@ -400,14 +458,14 @@ impl Checker<'_> {
                         > (lifted.may_be_pointer(b), takes_last == (b == args[1]))
                         && is_small(b) =>
                 {
-                    waiting.push((n, a, place));
+                    queue.push((n, a, place));
                 }
                 // Or it was compared with the pointer: `if (new > 2^64 - 1 || new < old) panic()`.
                 [a, b] if self.limit((n, id, place)).is_some() => {
                     let mut is_less = |old| self.is_at_most((n, old, place), id);
                     match (is_less(a), is_less(b)) {
-                        (true, _) => waiting.push((n, a, place)),
-                        (_, true) => waiting.push((n, b, place)),
+                        (true, _) => queue.push((n, a, place)),
+                        (_, true) => queue.push((n, b, place)),
                         _ => return false,
                     }
                 }
@@ -425,16 +483,14 @@ impl Checker<'_> {
                     _ => false,
                 };
                 match args[..] {
-                    [mask, a] | [a, mask] if is_mask(mask) => waiting.push((n, a, place)),
+                    [mask, a] | [a, mask] if is_mask(mask) => queue.push((n, a, place)),
                     _ => return false,
                 }
             }
-            Value::Param { .. } => self.push_new((n, id, place), waiting),
-            Value::Argument(at) => {
-                self.push_arguments((n, *at, place), waiting);
-            }
-            Value::Returned { block, index } => {
-                self.push_returned((n, *block, *index, place), waiting);
+            Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => {
+                if !self.shown_variables.contains(&variable(claim)) {
+                    self.push_sources(claim, queue);
+                }
             }
             Value::Result { .. } => match function.origin(id) {
                 // Nothing sets it, so nothing uses it either.
@@ -456,44 +512,47 @@ impl Checker<'_> {
         })
     }
 
-    /// All that edges set a parameter to.
-    fn push_new(&self, (n, id, place): Claim, waiting: &mut Vec<Claim>) {
-        let new = self.new_values[n].get(&id).into_iter().flatten();
-        waiting.extend(new.map(|&(from, new)| (n, new, self.end(n, from, place))));
-    }
-
-    /// What all callers pass for this argument of function `n`.
-    fn push_arguments(
-        &self,
-        (n, at, place): (usize, usize, Option<Place>),
-        waiting: &mut Vec<Claim>,
-    ) {
-        for (caller, Lifted { function, .. }) in self.functions.iter().enumerate() {
-            for (from, block) in function.blocks.iter().enumerate() {
-                if let Exit::Call { function, args, .. } = &block.exit
-                    && *function == n
-                {
-                    waiting.push((caller, args[at], self.end(caller, from, place)));
-                }
-            }
+    /// All that a variable is set to: a parameter by edges, an argument by callers, a result by what is called.
+    fn push_sources(&mut self, claim: Claim, queue: &mut Queue) {
+        if !queue.variables.insert(variable(claim)) {
+            return;
         }
-    }
-
-    /// What the function that `block` calls can return.
-    fn push_returned(
-        &self,
-        (n, block, index, place): (usize, usize, usize, Option<Place>),
-        waiting: &mut Vec<Claim>,
-    ) {
-        // The block may be gone. Nothing uses the value then.
-        let call = self.functions[n].function.blocks.get(block);
-        if let Some(&Exit::Call { function, .. }) = call.map(|block| &block.exit) {
-            let blocks = self.functions[function].function.blocks.iter();
-            for (from, block) in blocks.enumerate() {
-                if let Exit::Return(items) = &block.exit {
-                    waiting.push((function, items[index], self.end(function, from, place)));
+        let (n, id, place) = claim;
+        let functions = self.functions;
+        match *functions[n].function.value(id) {
+            Value::Param { .. } => {
+                let new = self.new_values[n].get(&id).into_iter().flatten();
+                for &(from, new) in new {
+                    self.sources += 1;
+                    queue.push((n, new, self.end(n, from, place)));
                 }
             }
+            Value::Argument(at) => {
+                for (caller, Lifted { function, .. }) in functions.iter().enumerate() {
+                    self.sources += function.blocks.len();
+                    for (from, block) in function.blocks.iter().enumerate() {
+                        if let Exit::Call { function, args, .. } = &block.exit
+                            && *function == n
+                        {
+                            queue.push((caller, args[at], self.end(caller, from, place)));
+                        }
+                    }
+                }
+            }
+            Value::Returned { block, index } => {
+                // The block may be gone. Nothing uses the value then.
+                let call = functions[n].function.blocks.get(block);
+                if let Some(&Exit::Call { function, .. }) = call.map(|block| &block.exit) {
+                    let blocks = &functions[function].function.blocks;
+                    self.sources += blocks.len();
+                    for (from, block) in blocks.iter().enumerate() {
+                        if let Exit::Return(items) = &block.exit {
+                            queue.push((function, items[index], self.end(function, from, place)));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -528,22 +587,20 @@ impl Checker<'_> {
         if let Some(&known) = self.counters.get(&claim) {
             return known;
         }
-        let mut waiting = vec![claim];
-        let mut seen = BTreeSet::new();
+        let mut queue = Queue::new(claim);
         let mut is_small = true;
-        while let Some(claim) = waiting.pop().filter(|_| is_small) {
-            if seen.insert(claim) {
-                self.work += 1;
-                is_small = self.work <= MAX_WORK && self.counts(claim, &mut waiting);
-            }
+        while let Some(claim) = queue.pop().filter(|_| is_small) {
+            self.work += 1;
+            is_small = !self.is_exhausted() && self.counts(claim, &mut queue);
         }
         self.counters.insert(claim, is_small);
         is_small
     }
 
-    /// Whether this value is a small number, or one of `waiting` with a small number added or less than that.
+    /// Whether this value is a small number, or one of `queue` with a small number added or less than that.
     /// Every step of the call adds at most one, so that they do not make it large.
-    fn counts(&mut self, (n, id, place): Claim, waiting: &mut Vec<Claim>) -> bool {
+    fn counts(&mut self, claim: Claim, queue: &mut Queue) -> bool {
+        let (n, id, place) = claim;
         let function = &self.functions[n].function;
         let mut is_step = |id: ValueId| self.bits((n, id, place), 0) <= MAX_STEP_BITS;
         if is_step(id) {
@@ -551,17 +608,15 @@ impl Checker<'_> {
         }
         match function.value(id) {
             Value::Op { op, args } => match (op, &args[..]) {
-                (0x01, &[a, b] | &[b, a]) if is_step(b) => waiting.push((n, a, place)),
+                (0x01, &[a, b] | &[b, a]) if is_step(b) => queue.push((n, a, place)),
                 (0x16, &[a, b] | &[b, a]) if matches!(function.value(b), Value::Const(_)) => {
-                    waiting.push((n, a, place));
+                    queue.push((n, a, place));
                 }
-                (0x04, &[a, _]) | (0x1c, &[_, a]) => waiting.push((n, a, place)),
+                (0x04, &[a, _]) | (0x1c, &[_, a]) => queue.push((n, a, place)),
                 _ => return false,
             },
-            Value::Param { .. } => self.push_new((n, id, place), waiting),
-            Value::Argument(at) => self.push_arguments((n, *at, place), waiting),
-            Value::Returned { block, index } => {
-                self.push_returned((n, *block, *index, place), waiting);
+            Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => {
+                self.push_sources(claim, queue);
             }
             // Nothing sets it, so nothing uses it either.
             Value::Result { .. } => return function.origin(id).is_none(),
@@ -720,20 +775,17 @@ impl Checker<'_> {
 
     /// Whether this has less than 256 bits, whatever edges, callers, or functions set it to.
     fn has_spare_bit(&mut self, claim: Claim) -> bool {
-        let mut waiting = vec![claim];
-        let mut seen = BTreeSet::new();
-        while let Some(claim) = waiting.pop() {
-            if !seen.insert(claim) || self.bits(claim, 0) < 256 {
+        let mut queue = Queue::new(claim);
+        while let Some(claim) = queue.pop() {
+            if self.bits(claim, 0) < 256 {
                 continue;
             }
             self.work += 1;
-            let (n, id, place) = claim;
+            let (n, id, _) = claim;
             match self.functions[n].function.value(id) {
-                _ if self.work > MAX_WORK => return false,
-                Value::Param { .. } => self.push_new(claim, &mut waiting),
-                Value::Argument(at) => self.push_arguments((n, *at, place), &mut waiting),
-                Value::Returned { block, index } => {
-                    self.push_returned((n, *block, *index, place), &mut waiting);
+                _ if self.is_exhausted() => return false,
+                Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => {
+                    self.push_sources(claim, &mut queue);
                 }
                 _ => return false,
             }

@@ -130,6 +130,8 @@ pub(super) struct Limits<'a> {
     passed: BTreeMap<ValueId, Vec<Passed>>,
     /// The edges that lead to each block.
     incoming: Vec<Vec<EdgeId>>,
+    /// Blocks that were looked at for `same`.
+    pub(super) walked: usize,
 }
 
 /// The operands that are a number of bytes in memory, or the address of at least one byte.
@@ -154,13 +156,15 @@ impl<'a> Limits<'a> {
                 incoming[edge.target].push((at, side));
             }
         }
+        let (same, walked) = function.same_numbers(natures, &incoming);
         let mut limits = Limits {
             natures,
-            same: function.same_numbers(natures, &incoming),
+            same,
             accesses: BTreeMap::new(),
             at_most: BTreeMap::new(),
             passed: BTreeMap::new(),
             incoming,
+            walked,
         };
         for (at, block) in function.blocks.iter().enumerate() {
             for (index, effect) in block.effects.iter().enumerate() {
@@ -448,8 +452,9 @@ impl Function {
 
     /// For each value one that is the same number whenever both are known: what `SLOAD` gives twice for one slot if
     /// nothing in between can write to storage, and what a function returns twice for the same arguments if it
-    /// depends on nothing else. solc has such a function for the length of a string in storage.
-    fn same_numbers(&self, natures: &[Nature], incoming: &[Vec<EdgeId>]) -> Vec<ValueId> {
+    /// depends on nothing else. solc has such a function for the length of a string in storage. Also returns how many
+    /// blocks were looked at.
+    fn same_numbers(&self, natures: &[Nature], incoming: &[Vec<EdgeId>]) -> (Vec<ValueId>, usize) {
         let returned = self.values.iter().enumerate();
         let returned = returned.filter_map(|(at, value)| match value {
             Value::Returned { block, index } => Some(((*block, *index), ValueId(at as u32))),
@@ -496,7 +501,7 @@ impl Function {
                     let mut last = BTreeSet::new();
                     let holds = walk.always_before(place, incoming, &mut work, &mut last);
                     if work > MAX_WALKED {
-                        return self.with_same_operands(&earlier);
+                        return (self.with_same_operands(&earlier), work);
                     }
                     for id in answers((block, at)).into_iter().filter(|_| holds) {
                         let index = |id: ValueId| match self.value(id) {
@@ -523,7 +528,7 @@ impl Function {
             }
             same = self.with_same_operands(&earlier);
         }
-        same
+        (same, work)
     }
 
     /// All `SLOAD` by their slot, as block and position, and all calls of functions that only depend on their
