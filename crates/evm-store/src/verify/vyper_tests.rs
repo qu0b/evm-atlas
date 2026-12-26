@@ -269,6 +269,31 @@ fn json_interfaces_have_the_form_that_the_version_reads() {
 }
 
 #[test]
+fn the_values_of_all_json_interfaces_are_limited_together() {
+    // `[0,0,...]` has as many values that are charged as separators.
+    let abi = |values: usize| format!("[0{}]", ",0".repeat(values - 1));
+    let input = |version: &str, sizes: &[usize]| {
+        let mut b = bundle(&fixtures().last().unwrap());
+        b.compiler_version = version.into();
+        b.sources = BTreeMap::from([(FILE.into(), String::new())]);
+        let files = sizes.iter().enumerate();
+        b.sources
+            .extend(files.map(|(i, &size)| (format!("interfaces/{i}.json"), abi(size))));
+        build_vyper_standard_json(&b)
+    };
+    let half = MAX_JSON_VALUES / 2;
+    for sizes in [&[MAX_JSON_VALUES][..], &[half, half]] {
+        input("0.3.10", sizes).unwrap();
+    }
+    for sizes in [&[MAX_JSON_VALUES + 1][..], &[half, half, 1]] {
+        let err = input("0.3.10", sizes).unwrap_err().to_string();
+        assert!(err.contains("JSON values"), "{err}");
+        // Only text for this version, which the compiler reads within its own limits.
+        input("0.4.3", sizes).unwrap();
+    }
+}
+
+#[test]
 fn the_compiler_input_is_ascii_json() {
     let value = json!({"é": "# © Curve \u{1f680} \\ \" \n"});
     let json = ascii_json(&value);
