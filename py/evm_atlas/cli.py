@@ -418,6 +418,8 @@ def format_eval_summary(report: dict[str, Any]) -> str:
                 f"    {operation:<12}: P={k['precision']:.4f}  R={k['recall']:.4f}  "
                 f"F1={k['f1']:.4f} (tp={k['tp']} pred={k['pred']} gt={k['gt']})"
             )
+        if c["undecided"]:
+            lines.append(f"    undecided   : {c['undecided']}, in functions that no code names")
         lines.append(
             f"    placed in data: {c['misplaced_functions']} functions and "
             f"{c['misplaced_events']} events"

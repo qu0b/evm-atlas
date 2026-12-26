@@ -42,7 +42,15 @@ def count_instructions(source_map: Any) -> int | None:
 
 
 def own_code(code: bytes, own_instructions: Any) -> tuple[Counter[int], int] | None:
-    """Count the opcodes of the contract's own code and return its length.
+    """Count the opcodes of the contract's own code and return its length, or None if unknown."""
+    own = _own_instructions(code, own_instructions)
+    return own and (Counter(opcode for opcode, _ in own[0]), own[1])
+
+
+def _own_instructions(
+    code: bytes, own_instructions: Any
+) -> tuple[list[tuple[int, bytes]], int] | None:
+    """Return the instructions of the contract's own code and its length.
 
     None if the number of instructions is unknown or does not lead to the end of the code. It would
     not if one entry stood for several instructions, as for Yul's `verbatim`, or in some maps of solc
@@ -59,13 +67,41 @@ def own_code(code: bytes, own_instructions: Any) -> tuple[Counter[int], int] | N
         return None
     if end < len(code) and code[end] not in _SEPARATORS and not _is_closed(own):
         return None
-    return Counter(opcode for opcode, _ in own), end
+    return own, end
+
+
+def _jumpdests(own: list[tuple[int, bytes]]) -> dict[int, int]:
+    """Map the address of each `JUMPDEST` in `own` to its index."""
+    addresses = accumulate((1 + len(immediate) for _, immediate in own), initial=0)
+    numbered = enumerate(zip(addresses, own, strict=False))
+    return {at: index for index, (at, (opcode, _)) in numbered if opcode == _JUMPDEST}
+
+
+def _named_opcodes(own: list[tuple[int, bytes]]) -> set[int]:
+    """Return the opcodes that run if each pushed address of a `JUMPDEST` may be jumped to.
+
+    solc also leaves functions in the code that no other code calls. They cannot run, unless the
+    constructor stored a pointer to one, which the runtime code does not show.
+    """
+    jumpdests = _jumpdests(own)
+    seen: set[int] = set()
+    work = [0]
+    while work:
+        for index in range(work.pop(), len(own)):
+            if index in seen:
+                break
+            seen.add(index)
+            opcode, immediate = own[index]
+            if immediate and (target := jumpdests.get(int.from_bytes(immediate))) is not None:
+                work.append(target)
+            if opcode in _ENDS:
+                break
+    return {own[index][0] for index in seen}
 
 
 def _is_closed(own: list[tuple[int, bytes]]) -> bool:
     """Whether execution cannot leave `own` by running on or by a jump to a pushed address."""
-    addresses = accumulate((1 + len(immediate) for _, immediate in own), initial=0)
-    targets = {at for at, (opcode, _) in zip(addresses, own, strict=False) if opcode == _JUMPDEST}
+    targets = _jumpdests(own)
     return own[-1][0] in _ENDS and all(
         int.from_bytes(pushed) in targets
         for (_, pushed), (opcode, _) in pairwise(own)
@@ -79,27 +115,38 @@ def _entries(analysis: Any, section: str, name: str) -> list[dict[str, Any]]:
     return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
 
 
-def score_code(analysis: Any, code: bytes | None, own_instructions: Any) -> dict[str, Any] | None:
+def score_code(
+    analysis: Any, code: bytes | None, own_instructions: Any, *, pushes_targets: bool = True
+) -> dict[str, Any] | None:
     """Compare which operations the analysis reports with those in the contract's own code.
 
-    Also name the functions and events that it places in data. None if the contract is not judged.
+    Also name the functions and events that it places in data. An operation is undecided, neither right
+    nor wrong, if it only occurs in functions whose address no code pushes. Solar also takes addresses
+    from tables, so its code has to be scored without `pushes_targets`: then everything is decided.
+    None if the contract is not judged.
     """
-    own = own_code(code or b"", own_instructions)
-    if own is None:
+    judged = _own_instructions(code or b"", own_instructions)
+    if judged is None:
         return None
-    opcodes, end = own
+    own, end = judged
+    opcodes = {opcode for opcode, _ in own}
+    named = _named_opcodes(own) if pushes_targets else opcodes
     symbolic = analysis.get("symbolic") if isinstance(analysis, dict) else None
     counters: Mapping[str, Any] = symbolic if isinstance(symbolic, dict) else {}
     counts = Counter(contracts=1)
-    missed, extra = [], []
+    missed, extra, undecided = [], [], []
     for operation, (counter, values) in OPERATIONS.items():
         reported = counters.get(counter)
         found = isinstance(reported, int) and reported > 0
-        real = any(opcodes[value] for value in values)
+        real = bool(values & named)
+        if not real and values & opcodes:
+            undecided.append(operation)
+            continue
         counts[f"pred_{operation}"], counts[f"gt_{operation}"] = int(found), int(real)
         counts[f"tp_{operation}"] = int(found and real)
         if found != real:
             (extra if found else missed).append(operation)
+    counts["undecided"] = len(undecided)
     misplaced: dict[str, list[str]] = {}
     for kind, name, position in (("functions", "selector", "entry_pc"), ("events", "topic0", "pc")):
         entries = [e for e in _entries(analysis, "dispatch", kind) if type(e.get(position)) is int]
@@ -109,5 +156,6 @@ def score_code(analysis: Any, code: bytes | None, own_instructions: Any) -> dict
         "counts": dict(counts),
         "missed_operations": missed,
         "extra_operations": extra,
+        "undecided_operations": undecided,
         "misplaced": misplaced,
     }

@@ -2,13 +2,14 @@
 
 import json
 import sqlite3
+import sys
 
 import pytest
 import zstandard
 
 from evm_atlas import cli
 from evm_atlas.code_truth import count_instructions, own_code, score_code
-from evm_atlas.eval_loop import evaluate_store
+from evm_atlas.eval_loop import evaluate_contract, evaluate_store
 from evm_atlas.split import mark_split
 
 # PUSH1 0xff, CALL, STOP; the separator; then data that decodes to CREATE and SELFDESTRUCT.
@@ -117,6 +118,59 @@ def test_operations_in_data_are_extra():
     assert wrong["extra_operations"] == ["create", "selfdestruct"]
 
 
+@pytest.mark.parametrize(
+    ("code", "instructions", "decided"),
+    [
+        # STOP; JUMPDEST; CALL; STOP: nothing pushes the address 1.
+        ("005bf100fe", 4, False),
+        # PUSH1 3; STOP; JUMPDEST; CALL; STOP: a pushed address can be a stored function pointer.
+        ("6003005bf100fe", 5, True),
+        # The same with a wider PUSH, and with an address that is one off.
+        ("62000005005bf100fe", 5, True),
+        ("6004005bf100fe", 5, False),
+        # Only part of the constant is the address.
+        ("610104005bf100fe", 5, False),
+        # The function that pushes the address is not named itself. Then it is, by its own code.
+        ("005b6005005bf100fe", 7, False),
+        ("60045b005b6007005bf100fe", 9, False),
+        ("60046000505b6003005b6010005bf100fe", 12, False),
+        # PUSH1 4; STOP; JUMPDEST; PUSH1 7; JUMP; JUMPDEST; CALL; STOP: one function names the next.
+        ("6003005b600756" + "5bf100fe", 8, True),
+        # Runs on into the JUMPDEST: behind CALLVALUE, JUMPI, and an undefined opcode.
+        ("345bf100fe", 4, True),
+        ("5f5f575bf100fe", 6, True),
+        ("0c5bf100fe", 4, True),
+        # An endless loop: JUMPDEST; PUSH1 0; JUMP, and then CALL.
+        ("5b600056f100fe", 5, False),
+    ],
+)
+def test_operations_that_no_code_names_are_undecided(code, instructions, decided):
+    for calls in (0, 1):
+        judged = score_code(analysis(calls=calls), bytes.fromhex(code), instructions)
+        assert judged is not None
+        assert judged["undecided_operations"] == ([] if decided else ["call"])
+        assert judged["missed_operations"] == (["call"] if decided and not calls else [])
+        assert judged["extra_operations"] == []
+        counts = judged["counts"]
+        assert (counts.get("gt_call", 0), counts["undecided"]) == (int(decided), int(not decided))
+        assert counts.get("pred_call", 0) == int(decided and calls)
+
+
+def test_code_of_solar_is_decided_everywhere():
+    # Its jump tables can be in the data, packed into one constant, or a sum with a multiple of the index.
+    judged = score_code(analysis(), bytes.fromhex("005bf100fe"), 4, pushes_targets=False)
+    assert judged is not None
+    assert (judged["missed_operations"], judged["undecided_operations"]) == (["call"], [])
+
+
+def test_a_named_use_decides_an_operation_with_unnamed_ones():
+    # CALL; STOP; JUMPDEST; CALL; STOP, and then a CREATE in the data, which stays extra.
+    judged = score_code(analysis(creates=1), bytes.fromhex("f1005bf100fef0"), 5)
+    assert judged is not None
+    assert judged["missed_operations"] == ["call"]
+    assert (judged["extra_operations"], judged["undecided_operations"]) == (["create"], [])
+
+
 def test_functions_and_events_in_data_are_misplaced():
     result = score_code(analysis(functions=(0, 5), events=(3, 4)), CODE, OWN)
     assert result is not None
@@ -179,7 +233,33 @@ def test_eval_scores_operations(tmp_path, capsys):
     assert "2 contracts whose own code is known" in out
     assert "selfdestruct: P=0.0000" in out
     assert "delegatecall" not in out  # neither present nor reported
+    assert "undecided" not in out
     assert "placed in data: 0 functions and 2 events" in out
+
+
+@pytest.mark.parametrize(
+    ("compiler", "undecided"), [("solc", 1), ("solar", 0), ("Solar", 0), ("", 1)]
+)
+def test_eval_knows_which_compiler_writes_jump_tables(compiler, undecided):
+    # STOP; JUMPDEST; CALL; STOP
+    result, _ = evaluate_contract(
+        [],
+        analysis(),
+        compiler=compiler,
+        compiler_version="0.8.38",
+        code=bytes.fromhex("005bf100fe"),
+        own_instructions=4,
+    )
+    assert result.code is not None
+    assert result.code["counts"]["undecided"] == undecided
+
+
+def test_eval_prints_undecided_operations(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys.modules[__name__], "CODE", bytes.fromhex("005bf100fe"))
+    monkeypatch.setattr(sys.modules[__name__], "OWN", 4)
+    make_catalog(tmp_path / "dev.db", known=3, unknown=0)
+    assert cli.main(["eval", "--db", str(tmp_path / "dev.db")]) == 0
+    assert "undecided   : 3, in functions that no code names" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("known", "published"), [(4, False), (5, True)])

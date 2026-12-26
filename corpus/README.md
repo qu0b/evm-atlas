@@ -76,7 +76,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   code ends. Without a separator behind it, that code must be closed: it ends in a halt or a jump, and all static
   jumps stay inside.
   This covers every solc version, but not Vyper. Both precision and recall can reach 1.0. A contract
-  counts once per operation. `misplaced_functions` and `misplaced_events` were reported at an address
+  counts once per operation. solc also leaves functions in the code that nothing calls. An operation that only
+  occurs there is `undecided` and does not count: it cannot run, unless the constructor stored a pointer to the
+  function, which the runtime code does not show. Solar takes addresses from tables too, so there everything counts. `misplaced_functions` and `misplaced_events` were reported at an address
   in the data, and must be 0.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries

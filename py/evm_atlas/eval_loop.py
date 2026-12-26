@@ -504,7 +504,9 @@ def evaluate_contract(
         mut_checked=len(tp_s),
         mut_exact=mut_exact,
         storage=score_storage(storage_layout, analysis, code),
-        code=score_code(analysis, code, own_instructions),
+        code=score_code(
+            analysis, code, own_instructions, pushes_targets=compiler.lower() != "solar"
+        ),
     )
     return result, mut_confusion
 
@@ -544,7 +546,7 @@ def _add_to_group(
 
 def _summarize_code(counts: Counter[str]) -> dict[str, Any]:
     """Score each operation over contracts, which count once however often they use it."""
-    names = ("contracts", "misplaced_functions", "misplaced_events")
+    names = ("contracts", "undecided", "misplaced_functions", "misplaced_events")
     summary: dict[str, Any] = {name: counts[name] for name in names}
     for operation in OPERATIONS:
         tp, pred, gt = (counts[f"{count}_{operation}"] for count in ("tp", "pred", "gt"))
