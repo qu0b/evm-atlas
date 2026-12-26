@@ -85,7 +85,8 @@ pub(super) struct Outcome {
     pub without_bundle: Vec<String>,
 }
 
-/// Why a bundle was not accepted.
+/// Why a bundle was not accepted. The reasons are cut before they wait for an earlier file: they can
+/// quote a bundle, and while one bundle compiles, another thread can refuse thousands.
 enum Refusal {
     Rejected(String),
     /// The submission may be good. The rest of the run goes on, because a bundle can bring this about
@@ -95,7 +96,7 @@ enum Refusal {
 
 impl From<String> for Refusal {
     fn from(reason: String) -> Self {
-        Self::Rejected(reason)
+        Self::Rejected(shorten(&reason))
     }
 }
 
@@ -107,7 +108,7 @@ impl From<&str> for Refusal {
 
 impl From<anyhow::Error> for Refusal {
     fn from(err: anyhow::Error) -> Self {
-        let reason = format!("{err:#}");
+        let reason = shorten(&format!("{err:#}"));
         if err.is::<HostFault>() {
             Self::NotChecked(reason)
         } else {
@@ -121,9 +122,13 @@ fn not_configured(missing: &str) -> Refusal {
     anyhow!("{missing}").context(HostFault).into()
 }
 
+/// `0x` and 64 digits.
+const CODEHASH_LEN: usize = 66;
+
 /// The result for one file, before it is compared with those of the files before it.
 struct Checked {
     artifact_sha256: Option<String>,
+    /// Absent if it is too long to be one.
     codehash: Option<String>,
     record: Result<VerifiedSubmissionRecord, Refusal>,
 }
@@ -368,7 +373,8 @@ impl Worker<'_> {
             .map_err(|err| format!("invalid SubmissionBundle JSON: {err}"))?;
         let artifact_sha256 = sha256_hex(&bundle.published()?);
         checked.artifact_sha256 = Some(artifact_sha256.clone());
-        checked.codehash = Some(normalize_hex_lower(&bundle.codehash));
+        checked.codehash =
+            Some(normalize_hex_lower(&bundle.codehash)).filter(|c| c.len() <= CODEHASH_LEN);
         covered(checked)?;
         let store = self.store.as_ref().ok_or_else(|| {
             not_configured("no --db store configured to resolve target runtime bytecode")
