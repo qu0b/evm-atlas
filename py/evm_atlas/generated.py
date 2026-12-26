@@ -10,7 +10,8 @@ and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
 are built in scratch memory, and calls leave their selector there. With rare settings, some keep two error
 selectors in one constant, some have functions with so many variables that solc keeps a part of them in
-memory, and some use `abi.encode(a, b)` as a mapping key, which is hashed like any other whole words.
+memory, some use `abi.encode(a, b)` as a mapping key, which is hashed like any other whole words, and some
+read slots that no variable has, at the hash of an encoded string. Some of these have no mapping.
 Functions take and return values of many types, including enums, structs, and arrays, and variables
 have many types too. Unlike the rest, types are not always recoverable: the optimizer drops a cleanup
 that a narrower value makes redundant, and `delete` does not show what an array contains.
@@ -291,6 +292,8 @@ class _Generator:
         self.locals = (0, 0, 1, 2) if depth else (0, 0, 1, 2, 8)
         # `x.slot` needs solc 0.7.
         self.uses_assembly = version >= (0, 7, 0) and rng.random() < 0.4
+        # A mapping shows in which order the compiler hashes key and slot. Some contracts have none.
+        self.has_mappings = not (rare and self.uses_assembly and rng.random() < 0.3)
         self.loaders: dict[str, str] = {}
         self.lock_type = rng.choice(("uint256", "uint256 transient" if transient else "bool"))
         self.uses_lock = False
@@ -346,6 +349,8 @@ class _Generator:
         keys = tuple(rng.choice(_KEY_TYPES) for _ in range(rng.choice((0, 0, 0, 1, 1, 2))))
         array = rng.choice(("", "", "", "", "[]", f"[{rng.randint(2, 5)}]"))
         value = rng.choice((*_VALUE_TYPES, "string", "Record", _SET, _LEDGER))
+        if not self.has_mappings:
+            keys, value = (), "string" if value in (_SET, _LEDGER) else value
         return _Variable(name, keys, array, value, accessor)
 
     def _signature(self, name: str, topics: int = 0) -> _Signature:
@@ -416,7 +421,9 @@ class _Generator:
             members = f"{text}.count ^ uint256(uint160({text}.owner))"
             text, kind = f"({text}.open ? 7 : {members})", "uint256"
         elif kind == "string":
-            text, kind = f"bytes({text}).length", "uint256"
+            by_text = self.rare and self.uses_assembly and self.rng.random() < 0.4
+            text = self.load_by_text(text) if by_text else f"bytes({text}).length"
+            kind = "uint256"
         elif kind == _SET:
             text, kind = f"{text}.rank({self.unknown('bytes32')})", "uint256"
         elif kind == _LEDGER:
@@ -641,6 +648,14 @@ class _Generator:
             )
         keys = [self.convert(self.unknown(key), key, "uint256") for key in variable.keys]
         return f"load_{variable.name}({', '.join(keys)})"
+
+    def load_by_text(self, text: str) -> str:
+        """Read the slot at the hash of a string in storage, which belongs to no variable."""
+        self.loaders[""] = (
+            f"function load_at(bytes32 slot) internal view returns (uint256 r) "
+            f"{{ assembly {_MEMORY_SAFE * self.crowded}{{ r := sload(slot) }} }}"
+        )
+        return f"load_at(keccak256(abi.encode({text})))"
 
     def store(self, variable: _Variable) -> str:
         keys = [self.convert(self.unknown(key), key, "uint256") for key in variable.keys]

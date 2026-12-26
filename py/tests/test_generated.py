@@ -242,6 +242,26 @@ def test_packed_errors_need_the_option():
             assert rare_generator(seed, (0, 6, 0), create2=False).source() == plain
 
 
+def test_some_rare_contracts_read_slots_at_the_hash_of_a_text():
+    sources = [body_of(rare_generator(seed).source()) for seed in range(60)]
+    using = [text for text in sources if "load_at(" in text]
+    assert len(using) > 3
+    for text in using:
+        assert text.count("function load_at(bytes32 slot)") == 1
+        # The text is a variable: a literal would be hashed at compile time.
+        assert re.search(r"load_at\(keccak256\(abi\.encode\((namespace\d\(\)\.)?var\d", text)
+        assert "assembly" in text
+    assert not any("load_at(" in body_of(source(seed)) for seed in range(60))
+    # A mapping would show the order in which the compiler hashes, so some contracts have none.
+    without = [rare_generator(seed) for seed in range(120)]
+    without = [g for g in without if not g.has_mappings]
+    assert any("load_at(" in g.source() for g in without)
+    kinds = {kind for g in without for v in g.variables for kind in (*v.keys, v.value)}
+    assert not kinds & {generated._SET, generated._LEDGER}
+    assert not any(v.keys for g in without for v in g.variables)
+    assert all(generator(seed).has_mappings for seed in range(60))
+
+
 def test_rare_contracts_have_keys_of_whole_words():
     keys = []
     for seed in range(60):

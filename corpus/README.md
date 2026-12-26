@@ -342,7 +342,9 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   choose one by where they store it, as Solady does. With via-IR, half of them have functions with more variables
   than fit on the stack. solc then keeps some in memory in front of the heap, sometimes a 0 that it later uses
   as an address. Such contracts take solc several seconds each. Half of the string keys are `abi.encode(..)` of
-  one to three words. Without the option, a seed gives the same contracts as before.
+  one to three words. Some contracts read slots at `keccak256(abi.encode(text))` of a string in storage, which
+  no variable has, and some have no mapping, which would tell an engine how to read other hashes. Without the
+  option, a seed gives the same contracts as before.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.
