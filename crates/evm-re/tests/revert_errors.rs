@@ -20,6 +20,8 @@ const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
 const ISZERO: u8 = 0x15;
+const NOT: u8 = 0x19;
+const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
@@ -599,6 +601,61 @@ fn overlapping_writes_drop_the_selector_and_adjacent_ones_do_not() {
         assert!(errors(&copy(0, &[CALLDATASIZE])).is_empty(), "{op:#x}");
         assert_eq!(errors(&copy(0, &[0x5f])), [SEL], "{op:#x} of nothing");
         assert!(errors(&copy(0, &[0x60, 1])).is_empty(), "{op:#x}");
+    }
+}
+
+/// An error at `ptr`, `mstore(ptr + distance + f(calldataload(4)), caller())`, and `revert(ptr, 4)`. The error survives in
+/// every run if `f` cannot be less than `4 - distance`.
+#[test]
+fn an_index_may_be_negative() {
+    let reported = |distance: u8, f: &[u8]| {
+        let write = [
+            &[CALLER, 0x60, 0x04, CALLDATALOAD],
+            f,
+            &[DUP3, ADD, 0x60, distance, ADD, MSTORE],
+        ];
+        let code = concat(&[
+            &build_error(),
+            &concat(&write),
+            &[0x60, 0x04, SWAP1, REVERT],
+        ]);
+        errors(&code) == [SEL]
+    };
+    let minus_32 = [0x60, 0x20, SWAP1, SUB];
+    let plus_word = concat(&[&minus_32, &[0x60, 0x24, CALLDATALOAD, ADD]]);
+    // `(ptr + index) - ptr`
+    let there_and_back = [DUP3, ADD, DUP3, SWAP1, SUB];
+
+    assert!(reported(0x04, &[]));
+    assert!(!reported(0x03, &[]));
+    assert!(reported(0x04, &there_and_back));
+    for f in [
+        minus_32.to_vec(),
+        plus_word,
+        concat(&[&minus_32, &there_and_back]),
+        concat(&[&there_and_back, &minus_32]),
+    ] {
+        assert!(reported(0x24, &f), "{f:02x?}");
+        assert!(!reported(0x23, &f), "{f:02x?}");
+    }
+    // `0 - index` and `not(index)` have no lower bound, but `64 - index` is what is left of 64 bytes.
+    assert!(!reported(0x7f, &[0x5f, SUB]));
+    assert!(!reported(0x7f, &[NOT]));
+    assert!(reported(0x04, &[0x60, 0x40, SUB]));
+}
+
+/// The same error is returned with a length that can be paid for, and with one that always runs out of gas.
+#[test]
+fn nobody_pays_for_an_endless_error() {
+    let revert = |len: &[u8]| concat(&[&build_error(), len, &[SWAP1, REVERT]]);
+    assert_eq!(errors(&revert(&[0x61, 0x10, 0x00])), [SEL]);
+    let long: [&[u8]; 3] = [
+        &[0x65, 0x01, 0, 0, 0, 0, 0],
+        &[0x5f, NOT],
+        &[0x60, 0x01, 0x5f, SUB],
+    ];
+    for len in long {
+        assert!(errors(&revert(len)).is_empty(), "{len:02x?}");
     }
 }
 
