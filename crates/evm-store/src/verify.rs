@@ -4,6 +4,9 @@
 //! - [`VerificationTier::BytecodeExact`] (`T0`): bit-for-bit `keccak256` match including metadata.
 //! - [`VerificationTier::BytecodeExecMatch`] (`T1`): bit-for-bit executable bytecode match after
 //!   stripping trailing Solidity/Vyper CBOR auxdata and masking bounded immutable/library ranges.
+//!   After a recompilation the auxdata is not stripped: only the digests of the source are free.
+//!   Inline assembly could read them or jump into them, so only T0 says something about these 32
+//!   bytes.
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
 //!   recovered `evm-re` ABI selectors/proxy structure.
@@ -16,18 +19,64 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tiny_keccak::{Hasher, Keccak};
 
+mod compiler;
 mod solc;
+mod solc_before_json;
+mod vyper;
 
-pub use solc::{CompiledRuntime, build_solc_standard_json, compile_submission_with_solc};
+pub use compiler::CompiledRuntime;
+pub use solc::{build_solc_standard_json, compile_submission_with_solc};
+pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
+
+/// The compilers that rebuild submissions. Each is a binary, or a directory with one per version.
+#[derive(Debug, Clone, Default)]
+pub struct Compilers {
+    pub solc: Option<PathBuf>,
+    pub vyper: Option<PathBuf>,
+}
+
+impl Compilers {
+    /// Fail if one of them cannot be started, so that it does not count against the submissions.
+    pub fn check(&self) -> Result<()> {
+        for (name, path) in [("solc", &self.solc), ("vyper", &self.vyper)] {
+            if let Some(path) = path {
+                compiler::check_compiler(name, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The compiler for the language of `submission`, or the option that would provide it.
+    pub fn select(
+        &self,
+        submission: &SubmissionBundle,
+    ) -> std::result::Result<&Path, &'static str> {
+        if is_vyper(submission) {
+            self.vyper.as_deref().ok_or("--vyper")
+        } else {
+            self.solc.as_deref().ok_or("--solc")
+        }
+    }
+}
+
+fn is_vyper(submission: &SubmissionBundle) -> bool {
+    submission.language.eq_ignore_ascii_case("vyper")
+}
 
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
 pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
+
+/// Largest code whose ABI is recovered to compare it with a target of ordinary size, in bytes.
+/// Contracts on chain have at most 24,576 (EIP-170), but compilers do not enforce that, and the
+/// analysis takes about 550 times the size of the code in memory. This leaves room for candidates
+/// that were compiled without the optimizer.
+const MAX_ANALYZED_LEN: usize = 128 << 10;
 
 /// Permissive SPDX license expressions accepted for decompiled source submissions.
 pub const ALLOWED_SUBMISSION_LICENSES: &[&str] = &[
@@ -112,14 +161,14 @@ pub struct SubmissionBundle {
     /// Optional target contract when `sources` declares several: `Name` or `path/File.sol:Name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_name: Option<String>,
-    /// Complete solc Standard JSON `settings`, for what the fields above cannot express
-    /// (remappings, libraries, optimizer details, metadata options). Replaces `evm_version`,
+    /// Complete Standard JSON `settings` for solc or Vyper, for what the fields above cannot express
+    /// (remappings, libraries, optimizer details, search paths). Replaces `evm_version`,
     /// `optimizer_runs` and `via_ir`, which must then be left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler_settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub immutable_ranges: Vec<ImmutableRange>,
-    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with `--solc`).
+    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with a compiler).
     #[serde(default)]
     pub compiled_runtime_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,46 +442,6 @@ fn read_open_values(
     Ok(values)
 }
 
-/// Mask source digests in metadata of *embedded* contracts (a factory carries its children's
-/// creation code). Like the trailing metadata, they change with comments and file paths. Only the
-/// digest bytes are masked, and only where both sides have metadata at the same position; compiler
-/// version and everything else in it still has to match.
-fn mask_embedded_digests(target_exec: &[u8], compiled_exec: &[u8], mask: &mut [bool]) {
-    let ours: BTreeMap<usize, _> = evm_re::metadata::find_all_metadata(compiled_exec)
-        .into_iter()
-        .map(|m| (m.offset, m))
-        .collect();
-    for theirs in evm_re::metadata::find_all_metadata(target_exec) {
-        let Some(own) = ours.get(&theirs.offset) else {
-            continue;
-        };
-        if own.tail_len != theirs.tail_len {
-            continue;
-        }
-        let region = theirs.offset..theirs.offset + theirs.tail_len;
-        for (a, b) in [
-            (&theirs.ipfs_hex, &own.ipfs_hex),
-            (&theirs.swarm_hex, &own.swarm_hex),
-        ] {
-            let at = digest_position(&target_exec[region.clone()], a);
-            if let Some((start, len)) = at
-                && at == digest_position(&compiled_exec[region.clone()], b)
-            {
-                mask[region.start + start..region.start + start + len].fill(true);
-            }
-        }
-    }
-}
-
-fn digest_position(region: &[u8], digest_hex: &Option<String>) -> Option<(usize, usize)> {
-    let digest = hex::decode(digest_hex.as_deref()?.strip_prefix("0x")?).ok()?;
-    if digest.is_empty() {
-        return None;
-    }
-    let start = region.windows(digest.len()).position(|w| w == digest)?;
-    Some((start, digest.len()))
-}
-
 /// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
 /// `immutable_ranges`, which are both the submitter's: ranges are limited in size.
 pub fn verify_compiled_bytecode(
@@ -446,11 +455,25 @@ pub fn verify_compiled_bytecode(
 
 /// Verify bytecode that was just recompiled from source against `target_runtime`.
 pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> VerificationReport {
-    let mask = compiler_mask(
-        &compiled.open_ranges,
-        executable_slice(&compiled.runtime).len(),
-    );
+    let mask = compiler_mask(&compiled.open_ranges, compiled.runtime.len());
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    verify_recompiled(target_runtime, compiled)
+        .tier
+        .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+}
+
+/// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything
+/// can be in a target, so only a plain version number is repeated.
+fn other_compiler(target_runtime: &[u8], compiled: &CompiledRuntime) -> Option<String> {
+    let metadata = evm_re::metadata::parse_metadata(target_runtime)?;
+    let (name, version) = (metadata.compiler?, metadata.compiler_version?);
+    let is_plain = version.len() <= 11 && version.bytes().all(|b| b == b'.' || b.is_ascii_digit());
+    (is_plain && version != compiler::release(&compiled.compiler_version))
+        .then(|| format!("{name} {version}"))
 }
 
 fn compare_runtime(
@@ -461,6 +484,12 @@ fn compare_runtime(
 ) -> VerificationReport {
     let target_exec = executable_slice(target_runtime);
     let compiled_exec = executable_slice(compiled_runtime);
+    // What has to match. Code that was just recompiled has no byte at its end that is free, except
+    // the digest of the source: solc writes the rest of the metadata from the version and settings.
+    let (target_part, compiled_part) = match recompiled {
+        Some(_) => (target_runtime, compiled_runtime),
+        None => (target_exec, compiled_exec),
+    };
     let rejected = VerificationReport {
         accepted: false,
         tier: None,
@@ -509,29 +538,55 @@ fn compare_runtime(
         }
     };
     let masked_bytes = mask.iter().filter(|&&b| b).count();
+    let digest_at_end = recompiled.and_then(solc::digest_at_end);
+    if let Some(digest) = digest_at_end.clone() {
+        mask[digest].fill(true);
+    }
+    let free_bytes = mask.iter().filter(|&&b| b).count();
 
     // Tier 1: Executable bytecode match after CBOR stripping and bounded immutable masks.
     let mismatch = |mask: &[bool]| {
         let differs =
-            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_exec[i] != compiled_exec[i];
-        let common = target_exec.len().min(compiled_exec.len());
+            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_part[i] != compiled_part[i];
+        let common = target_part.len().min(compiled_part.len());
         (0..common)
             .find(|&i| differs(i))
-            .or((target_exec.len() != compiled_exec.len()).then_some(common))
+            .or((target_part.len() != compiled_part.len()).then_some(common))
     };
     let mut first_mismatch = mismatch(&mask);
     let mut digest_bytes = 0;
-    if first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
-        mask_embedded_digests(target_exec, compiled_exec, &mut mask);
-        digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
+    if let Some(compiled) = recompiled
+        && first_mismatch.is_some()
+    {
+        for slot in compiled.embedded_digests.iter().cloned().flatten() {
+            if let Some(slot) = mask.get_mut(slot) {
+                *slot = true;
+            }
+        }
+        digest_bytes = mask.iter().filter(|&&b| b).count() - free_bytes;
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if first_mismatch.is_none() && !target_exec.is_empty() {
+    if let Some(compiled) = recompiled.filter(|c| !c.without_digest)
+        && first_mismatch.is_some_and(|at| at >= compiled_exec.len())
+    {
+        conflict = "; the code matches up to its metadata, which depends on the exact compiler \
+                    version and settings"
+            .to_string();
+        if let Some(named) = other_compiler(target_runtime, compiled) {
+            conflict += &format!(" (the target names {named})");
+        }
+    }
+    if first_mismatch.is_none() && !target_part.is_empty() {
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
-        match read_open_values(target_exec, ranges) {
+        match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = "executable bytecode match after CBOR metadata strip".to_string();
+                let mut reason = match (recompiled, digest_at_end) {
+                    (None, _) => "executable bytecode match after CBOR metadata strip",
+                    (_, Some(_)) => "bytecode match except for the source digest in the metadata",
+                    (_, None) => "bytecode match",
+                }
+                .to_string();
                 if masked_bytes > 0 {
                     reason += &format!(", {masked_bytes} masked immutable bytes");
                 }
@@ -555,6 +610,17 @@ fn compare_runtime(
     }
 
     // Tier 3: Compiled candidate with verified ABI selector / proxy structural alignment.
+    if compiled_runtime.len() > MAX_ANALYZED_LEN.max(target_runtime.len()) {
+        return VerificationReport {
+            masked_bytes: masked_bytes + digest_bytes,
+            first_mismatch_offset: first_mismatch,
+            reason: format!(
+                "bytecode mismatch, and {} bytes of compiled code are too many to compare its ABI",
+                compiled_runtime.len()
+            ),
+            ..rejected
+        };
+    }
     let (target_analysis, _, _) = evm_re::analyze_bytecode(target_runtime);
     let (compiled_analysis, _, _) = evm_re::analyze_bytecode(compiled_runtime);
     let selectors = |functions: &[evm_re::selector::FunctionEntry]| -> BTreeSet<String> {
@@ -646,18 +712,34 @@ pub fn verify_submission_bundle(
     ))
 }
 
-/// Validate a [`SubmissionBundle`] and verify it either by recompiling its sources (when `solc` is
-/// a compiler, or a directory of compilers by version) or via its embedded `compiled_runtime_hex`.
+/// Validate a [`SubmissionBundle`] and verify it by recompiling its sources, or, if no compiler is
+/// given at all, via its embedded `compiled_runtime_hex`.
 pub fn verify_submission_with_compiler(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
-    solc: Option<&Path>,
+    compilers: &Compilers,
 ) -> Result<VerificationReport> {
-    let Some(solc) = solc else {
+    if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
-    };
+    }
     validate_envelope(submission, target_runtime)?;
-    let compiled = compile_submission_with_solc(submission, solc)?;
+    let compiler = match compilers.select(submission) {
+        Ok(compiler) => compiler,
+        Err(option) => bail!(
+            "submission language {:?} needs {option} to recompile the sources",
+            submission.language
+        ),
+    };
+    let compiled = if is_vyper(submission) {
+        compile_submission_with_vyper(submission, compiler, |compiled| {
+            target_runtime.len() == compiled.runtime.len()
+                && matches_bytecode(target_runtime, compiled)
+        })?
+    } else {
+        compile_submission_with_solc(submission, compiler, |compiled| {
+            matches_bytecode(target_runtime, compiled)
+        })?
+    };
 
     // The compiler knows where its immutables are. Declared ranges are only documentation, and
     // must not claim freedom for bytes that the source fixes.
@@ -668,9 +750,15 @@ pub fn verify_submission_with_compiler(
                 .iter()
                 .any(|c| (c.offset..c.offset + c.len).contains(&i))
         };
+        // Bytes behind the compiled code are not fixed by the source either.
+        let in_unknown_tail = |end| {
+            compiled.unknown_tail
+                && r.offset >= compiled.runtime.len()
+                && end <= target_runtime.len()
+        };
         let end = r.offset.checked_add(r.len);
         if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
-            || !end.is_some_and(|end| (r.offset..end).all(covered))
+            || !end.is_some_and(|end| in_unknown_tail(end) || (r.offset..end).all(covered))
         {
             bail!(
                 "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",
@@ -788,6 +876,35 @@ mod tests {
             200,
         );
         assert!(overlap.is_err());
+    }
+
+    #[test]
+    fn only_code_of_a_plausible_size_is_analyzed() {
+        // One function, followed by data that is not reached.
+        let dispatcher = |value: u8, len: usize| {
+            let mut code = hex::decode("5f3560e01c63aabbccdd14600f57005b600000").unwrap();
+            code[17] = value;
+            code.resize(len, 0x5b);
+            code
+        };
+        let tier = |target: &[u8], compiled: &[u8]| {
+            let report = verify_compiled_bytecode(target, compiled, &[]);
+            assert_eq!(report.accepted, report.tier.is_some());
+            assert_eq!(report.accepted, !report.reason.contains("too many"));
+            report.tier
+        };
+        let small = dispatcher(1, 19);
+        let candidate = Some(VerificationTier::CandidateCompiled);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN)), candidate);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN + 1)), None);
+
+        // A target of that size was analyzed before, and equal code needs no analysis.
+        let large = dispatcher(1, MAX_ANALYZED_LEN + 1);
+        let same_size = dispatcher(2, MAX_ANALYZED_LEN + 1);
+        assert_eq!(tier(&large, &same_size), candidate);
+        assert_eq!(tier(&large, &dispatcher(2, MAX_ANALYZED_LEN + 2)), None);
+        let exact = Some(VerificationTier::BytecodeExact);
+        assert_eq!(tier(&large, &large), exact);
     }
 
     #[test]

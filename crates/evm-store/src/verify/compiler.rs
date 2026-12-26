@@ -1,0 +1,340 @@
+//! What the compiler runners share: finding the compiler, running it, and what it returns.
+
+use super::ImmutableRange;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
+/// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    pub time: Duration,
+    /// Address space of each process, in KiB. Not every system can limit it (macOS cannot).
+    pub memory_kib: u64,
+    pub output_bytes: usize,
+}
+
+/// The largest of 42 mainnet contracts needed 620 MB and printed 5 MB. Large `viaIR` contracts need more
+/// than a minute.
+pub(super) const COMPILER_LIMITS: Limits = Limits {
+    time: Duration::from_secs(600),
+    memory_kib: 4 << 20,
+    output_bytes: 64 << 20,
+};
+
+/// How much of a compiler's messages is kept. They quote the sources, so they can be of any size.
+const MAX_MESSAGE_BYTES: usize = 4096;
+
+/// Runtime bytecode as the compiler emits it: positions whose value is only known at deployment
+/// are zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledRuntime {
+    pub runtime: Vec<u8>,
+    /// Immutables, unlinked libraries, and a library's own address. References to the same value
+    /// have the same label.
+    pub open_ranges: Vec<ImmutableRange>,
+    /// Digests of the source in the metadata of embedded contracts (a factory carries the code of
+    /// its children). They change with comments and file paths, so they need not match.
+    pub embedded_digests: Vec<Range<usize>>,
+    /// Version the compiler reports for itself, e.g. `0.8.28+commit.7893614a`.
+    pub compiler_version: String,
+    /// The compiler puts no digest of the source into the code, so nothing at its end may differ.
+    pub without_digest: bool,
+    /// The deployed contract may be longer than `runtime`, but the compiler does not say by how
+    /// much. Such a target is never a bytecode match.
+    pub unknown_tail: bool,
+}
+
+pub(super) fn validate_source_path(name: &str) -> Result<()> {
+    if name.trim().is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.split('/').any(|seg| seg == "..")
+    {
+        bail!(
+            "invalid source path {name:?} in submission bundle: use a relative path without \"..\" and \
+             backslashes. If the files keep their order, new names only change the digest of the source"
+        );
+    }
+    Ok(())
+}
+
+/// `X.Y.Z`, `X.Y.Z-<prerelease>` or `X.Y.Zb<n>` of a version string, without `v` prefix, commit and platform.
+///
+/// The commit is not compared: official builds of one release for different platforms have
+/// different commits (0.5.11 is `c082d0b4` or `22be8592`). The report names the one that ran.
+pub(super) fn release(version: &str) -> &str {
+    let version = version.trim();
+    let version = version.strip_prefix('v').unwrap_or(version);
+    version.split('+').next().unwrap_or(version)
+}
+
+/// Find the compiler `name`: `path` itself, or the binary for `version` in a directory laid out like
+/// the ones `solc-select`, `svm` and `vvm` maintain, or with `v<version>/<name>` files.
+pub(super) fn resolve_compiler(path: &Path, name: &str, version: &str) -> Result<PathBuf> {
+    if !path.is_dir() {
+        // Compilation runs in another directory. A bare name is looked up in PATH.
+        return if path.components().count() > 1 {
+            std::path::absolute(path).with_context(|| format!("failed to resolve {name} path"))
+        } else {
+            Ok(path.to_path_buf())
+        };
+    }
+    let release = release(version);
+    // The version is untrusted and becomes part of a path. Prereleases have more after the numbers:
+    // `0.5.3-nightly.2018.12.20`, `0.4.1b4`.
+    let mut parts = release.splitn(3, '.');
+    let mut number = || {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let numbered = number()
+        && number()
+        && parts
+            .next()
+            .is_some_and(|p| p.starts_with(|c: char| c.is_ascii_digit()));
+    if !numbered
+        || !release
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        bail!("invalid compiler_version {version:?} in submission bundle");
+    }
+    let file = format!("{name}-{release}");
+    [
+        path.join(&file),
+        path.join(&file).join(&file),
+        path.join(release).join(&file),
+        path.join(format!("v{release}")).join(name),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .map(|p| std::path::absolute(p).with_context(|| format!("failed to resolve {name} path")))
+    .unwrap_or_else(|| bail!("no {name} {release} in {}", path.display()))
+}
+
+/// A new, empty working directory, so that the compiler finds no files besides the sources it is given.
+struct EmptyDir(PathBuf);
+
+impl EmptyDir {
+    fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("evm-atlas-compile-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to create {}", dir.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EmptyDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Fail if `compiler` cannot be started. This is a mistake of whoever chose it, not of a submission.
+/// What is in a directory of compilers is only known when a version is needed.
+pub(super) fn check_compiler(name: &str, compiler: &Path) -> Result<()> {
+    if !compiler.is_dir() {
+        Command::new(compiler)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .with_context(|| format!("cannot run {name} binary {}", compiler.display()))?;
+    }
+    Ok(())
+}
+
+/// Stop a compiler and what it started. The official Vyper binaries unpack themselves and compile
+/// in a child process. They pass SIGTERM on to it, but SIGKILL would leave it running.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The standard library can only send SIGKILL. `kill` is part of every POSIX shell.
+        let asked = Command::new("sh")
+            .args(["-c", "kill -TERM \"$0\"", &child.id().to_string()])
+            .stderr(Stdio::null())
+            .status();
+        if asked.is_ok_and(|status| status.success()) {
+            // The official Vyper binaries need 0.1 seconds, this allows 5.
+            for _ in 0..250 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The command `compiler`, with limited memory where the system supports it.
+fn limited_command(compiler: &Path, limits: Limits) -> Command {
+    #[cfg(unix)]
+    let command = {
+        // The standard library cannot set the limit. The shell replaces itself with the compiler, so
+        // signals reach it. The variables are those that shells add; Vyper's output depends on the
+        // number of them.
+        const SCRIPT: &str = "ulimit -v \"$0\" 2>/dev/null; unset PWD OLDPWD SHLVL; exec \"$@\"";
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", SCRIPT, &limits.memory_kib.to_string()])
+            .arg(compiler);
+        command
+    };
+    #[cfg(not(unix))]
+    let command = {
+        let _ = limits.memory_kib;
+        Command::new(compiler)
+    };
+    command
+}
+
+/// The beginning of `message`, cut to [`MAX_MESSAGE_BYTES`].
+pub(crate) fn shorten(message: &str) -> String {
+    let message = message.trim();
+    if message.len() <= MAX_MESSAGE_BYTES {
+        return message.to_string();
+    }
+    let mut end = MAX_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [...]", &message[..end])
+}
+
+/// Run `compiler --standard-json`, see [`run_compiler`].
+pub(super) fn run_standard_json(
+    name: &str,
+    compiler: &Path,
+    input: Vec<u8>,
+    limits: Limits,
+    configure: impl FnOnce(&mut Command),
+) -> Result<Vec<u8>> {
+    let options = ["--standard-json".to_string()];
+    run_compiler(name, compiler, &options, input, limits, configure)
+}
+
+/// Run `compiler` with `input` as stdin and return its stdout (`name` is for messages). `configure`
+/// can change the command, for example its environment.
+pub(super) fn run_compiler(
+    name: &str,
+    compiler: &Path,
+    options: &[String],
+    input: Vec<u8>,
+    limits: Limits,
+    configure: impl FnOnce(&mut Command),
+) -> Result<Vec<u8>> {
+    let dir = EmptyDir::new()?;
+    let mut command = limited_command(compiler, limits);
+    command.args(options);
+    configure(&mut command);
+    let mut child = command
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn {name} binary {}", compiler.display()))?;
+    let mut stdin = child.stdin.take().context("compiler stdin is not piped")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("compiler stdout is not piped")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("compiler stderr is not piped")?;
+
+    // A compiler that stops early closes stdin; its exit status and stderr say why.
+    thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let (sender, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let errors = thread::spawn(move || {
+            let mut buf = Vec::new();
+            // Read everything, or the compiler would wait. Keep one byte more than is shown.
+            let _ = (&mut stderr)
+                .take(MAX_MESSAGE_BYTES as u64 + 1)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            buf
+        });
+        let mut buf = Vec::new();
+        let read = (&mut stdout)
+            .take(limits.output_bytes as u64 + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf);
+        // The compiler may still be running if it has more to print.
+        let _ = match read {
+            Ok(buf) if buf.len() > limits.output_bytes => sender.send(None),
+            read => sender.send(Some((read, errors.join().unwrap_or_default()))),
+        };
+    });
+    let (stdout, stderr) = match finished.recv_timeout(limits.time) {
+        Ok(Some(output)) => output,
+        Ok(None) => {
+            stop(&mut child);
+            bail!("{name} printed more than {} bytes", limits.output_bytes);
+        }
+        Err(_) => {
+            stop(&mut child);
+            bail!(
+                "{name} did not finish within {} seconds",
+                limits.time.as_secs()
+            );
+        }
+    };
+    let status = child
+        .wait()
+        .context("failed while waiting for the compiler")?;
+    if !status.success() {
+        bail!(
+            "{name} exited with {status}: {}",
+            shorten(&String::from_utf8_lossy(&stderr))
+        );
+    }
+    stdout.context("failed to read compiler output")
+}
+
+/// Fail with the messages of severity `error`, if the output has any.
+pub(super) fn check_errors(name: &str, errors: &[Value]) -> Result<()> {
+    let errors: Vec<&str> = errors
+        .iter()
+        .filter(|e| e["severity"] == "error")
+        .map(|e| {
+            e["formattedMessage"]
+                .as_str()
+                .or(e["message"].as_str())
+                .unwrap_or("compiler error")
+                .trim()
+        })
+        .collect();
+    if !errors.is_empty() {
+        bail!("{name} compilation failed: {}", shorten(&errors.join("; ")));
+    }
+    Ok(())
+}

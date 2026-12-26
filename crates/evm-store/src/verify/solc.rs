@@ -4,57 +4,37 @@
 //! so the compiler runs in an empty directory, every source it used must be in the bundle, and the
 //! version is taken from the compiler's own output.
 
-use super::{ImmutableRange, SubmissionBundle};
+use super::compiler::{
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
+    run_standard_json, validate_source_path,
+};
+use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
+use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
-use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-
-/// Longest time one compilation may take. Large `viaIR` contracts need more than a minute.
-const SOLC_TIMEOUT: Duration = Duration::from_secs(600);
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::path::Path;
+use std::time::Instant;
 
 /// Standard JSON settings a bundle may set. Everything else is refused; `modelChecker`, for
 /// example, makes solc start other programs.
+///
+/// `experimental` (since 0.8.35) only permits features that something else selects. A bundle can
+/// select code generators and EVM versions, but no other input language and no other output.
 const ALLOWED_SETTINGS: &[&str] = &[
     "debug",
     "evmVersion",
+    "experimental",
     "libraries",
     "metadata",
     "optimizer",
     "remappings",
     "viaIR",
+    "viaSSACFG",
 ];
 
-/// Runtime bytecode as solc emits it: positions whose value is only known at deployment are zero.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledRuntime {
-    pub runtime: Vec<u8>,
-    /// Immutables, unlinked libraries, and a library's own address. References to the same value
-    /// have the same label.
-    pub open_ranges: Vec<ImmutableRange>,
-    /// Version the compiler reports for itself, e.g. `0.8.28+commit.7893614a`.
-    pub compiler_version: String,
-}
-
-fn validate_source_path(name: &str) -> Result<()> {
-    if name.trim().is_empty()
-        || name.starts_with('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name.split('/').any(|seg| seg == "..")
-    {
-        bail!("invalid source path {:?} in submission bundle", name);
-    }
-    Ok(())
-}
-
-fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
+pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     let Some(given) = &submission.compiler_settings else {
         let mut settings = Map::new();
         settings.insert(
@@ -88,7 +68,28 @@ fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     {
         bail!("compiler_settings key {key:?} is not supported (allowed: {ALLOWED_SETTINGS:?})");
     }
+    if let Some(Value::Object(libraries)) = settings.get_mut("libraries") {
+        nest_libraries(libraries);
+    }
     Ok(settings)
+}
+
+/// Turn `{"File.sol:Name": address}`, the form in metadata files, into `{"File.sol": {"Name":
+/// address}}`, which is the only one that solc reads. Early versions write the name alone. They also
+/// ignore the file that a library is given for, so it can be empty.
+fn nest_libraries(libraries: &mut Map<String, Value>) {
+    if !libraries.values().all(Value::is_string) {
+        return;
+    }
+    let mut files: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for (library, address) in std::mem::take(libraries) {
+        let (file, name) = library.rsplit_once(':').unwrap_or(("", &library));
+        files
+            .entry(file.to_string())
+            .or_default()
+            .insert(name.to_string(), address);
+    }
+    libraries.extend(files.into_iter().map(|(file, names)| (file, names.into())));
 }
 
 /// Build a deterministic Solidity Standard JSON Input payload for `solc --standard-json`.
@@ -128,150 +129,124 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
     }))
 }
 
-/// `X.Y.Z` or `X.Y.Z-<prerelease>` of a version string, without `v` prefix, commit and platform.
-///
-/// The commit is not compared: official builds of one release for different platforms have
-/// different commits (0.5.11 is `c082d0b4` or `22be8592`). The report names the one that ran.
-fn release(version: &str) -> &str {
-    let version = version.trim();
-    let version = version.strip_prefix('v').unwrap_or(version);
-    version.split('+').next().unwrap_or(version)
-}
-
-/// Find the compiler: `solc` itself, or the binary for `version` in a directory laid out like the
-/// ones `solc-select` and `svm` maintain (or simply holding `solc-<version>` files).
-fn resolve_solc(solc: &Path, version: &str) -> Result<PathBuf> {
-    if !solc.is_dir() {
-        // Compilation runs in another directory. A bare name is looked up in PATH.
-        return if solc.components().count() > 1 {
-            std::path::absolute(solc).context("failed to resolve solc path")
-        } else {
-            Ok(solc.to_path_buf())
-        };
-    }
-    let release = release(version);
-    // The version is untrusted and becomes part of a path.
-    let parts: Vec<&str> = release.split('.').collect();
-    if parts.len() != 3
-        || !parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        bail!("invalid compiler_version {version:?} in submission bundle");
-    }
-    let name = format!("solc-{release}");
-    [
-        solc.join(&name),
-        solc.join(&name).join(&name),
-        solc.join(release).join(&name),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .map(|p| std::path::absolute(p).context("failed to resolve solc path"))
-    .unwrap_or_else(|| bail!("no solc {release} in {}", solc.display()))
-}
-
-/// A new, empty working directory, so that solc finds no files besides the sources it is given.
-struct EmptyDir(PathBuf);
-
-impl EmptyDir {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("evm-atlas-solc-{}-{id}", std::process::id()));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-                Err(err) => {
-                    return Err(err).with_context(|| format!("failed to create {}", dir.display()));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for EmptyDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
-    }
-}
-
-fn run_solc(solc: &Path, input: Vec<u8>, timeout: Duration) -> Result<Vec<u8>> {
-    let dir = EmptyDir::new()?;
-    let mut child = Command::new(solc)
-        .arg("--standard-json")
-        .current_dir(&dir.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to spawn solc binary {}", solc.display()))?;
-    let mut stdin = child.stdin.take().context("solc stdin is not piped")?;
-    let mut stdout = child.stdout.take().context("solc stdout is not piped")?;
-    let mut stderr = child.stderr.take().context("solc stderr is not piped")?;
-
-    // A compiler that stops early closes stdin; its exit status and stderr say why.
-    thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let (sender, finished) = mpsc::channel();
-    thread::spawn(move || {
-        let errors = thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
-        let mut buf = Vec::new();
-        let read = stdout.read_to_end(&mut buf).map(|_| buf);
-        let _ = sender.send((read, errors.join().unwrap_or_default()));
-    });
-    let Ok((stdout, stderr)) = finished.recv_timeout(timeout) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("solc did not finish within {} seconds", timeout.as_secs());
-    };
-    let status = child.wait().context("failed while waiting for solc")?;
-    if !status.success() {
-        bail!(
-            "solc exited with {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        );
-    }
-    stdout.context("failed to read solc output")
-}
-
 /// Compile `submission.sources` with `solc`, a compiler or a directory of compilers by version.
+///
+/// `is_target` tells whether a result is the wanted code. It only decides whether it is worth
+/// finding out where the result has digests of the source, which takes a second compilation.
 pub fn compile_submission_with_solc(
     submission: &SubmissionBundle,
     solc: &Path,
+    is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
+    let started = Instant::now();
+    let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
+    let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
+    let candidates = digest_candidates(&compiled);
+    if candidates.is_empty() || is_target(&compiled) {
+        return Ok(compiled);
+    }
+    let with_candidates = CompiledRuntime {
+        embedded_digests: candidates,
+        ..compiled.clone()
+    };
+    if !is_target(&with_candidates) {
+        return Ok(compiled);
+    }
+    // White space at the end of a file changes the digests and nothing else.
+    let mut changed = submission.clone();
+    for content in changed.sources.values_mut() {
+        content.push('\n');
+    }
+    let limits = Limits {
+        time: COMPILER_LIMITS.time.saturating_sub(started.elapsed()),
+        ..COMPILER_LIMITS
+    };
+    let changed = compile(&changed, &solc, limits)?;
+    Ok(with_digests(compiled, &changed))
+}
+
+fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result<CompiledRuntime> {
     let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
-    let solc = resolve_solc(solc, &submission.compiler_version)?;
-    let output = run_solc(&solc, input, SOLC_TIMEOUT)?;
+    if solc_before_json::lacks_standard_json(&submission.compiler_version) {
+        return solc_before_json::compile(submission, solc, limits);
+    }
+    let output = run_standard_json("solc", solc, input, limits, |_| {})?;
     let output: Value =
         serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
     read_solc_output(submission, &output)
 }
 
-fn read_solc_output(submission: &SubmissionBundle, output: &Value) -> Result<CompiledRuntime> {
-    let errors: Vec<&str> = output["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| e["severity"] == "error")
-        .map(|e| {
-            e["formattedMessage"]
-                .as_str()
-                .or(e["message"].as_str())
-                .unwrap_or("compiler error")
-                .trim()
-        })
-        .collect();
-    if !errors.is_empty() {
-        bail!("solc compilation failed: {}", errors.join("; "));
+/// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.
+const DIGEST_LEN: usize = 32;
+const IPFS_PREFIX: &str = "0x1220";
+
+/// Where the digest of the source is in the `metadata` of `code`, if it has one of the size that
+/// solc writes. The parser takes any size, up to a kilobyte.
+fn digest_range(code: &[u8], metadata: &ContractMetadata) -> Option<Range<usize>> {
+    let hex = match (&metadata.ipfs_hex, &metadata.swarm_hex) {
+        (Some(ipfs), None) => ipfs.strip_prefix(IPFS_PREFIX)?,
+        (None, Some(swarm)) => swarm.strip_prefix("0x")?,
+        _ => return None,
+    };
+    let digest = hex::decode(hex).ok().filter(|d| d.len() == DIGEST_LEN)?;
+    let start = code[metadata.offset..]
+        .windows(DIGEST_LEN)
+        .position(|bytes| bytes == digest)?;
+    Some(metadata.offset + start..metadata.offset + start + DIGEST_LEN)
+}
+
+/// The digest of the source that solc put at the end of `compiled`.
+pub(super) fn digest_at_end(compiled: &CompiledRuntime) -> Option<Range<usize>> {
+    if compiled.without_digest {
+        return None;
     }
+    digest_range(&compiled.runtime, &parse_metadata(&compiled.runtime)?)
+}
+
+/// Everything in the code, except at its end, that looks like a digest. A constant can look the
+/// same, see [`with_digests`].
+fn digest_candidates(compiled: &CompiledRuntime) -> Vec<Range<usize>> {
+    if compiled.without_digest {
+        return Vec::new();
+    }
+    let code = &compiled.runtime;
+    let end = parse_metadata(code).map_or(code.len(), |metadata| metadata.offset);
+    find_all_metadata(&code[..end])
+        .iter()
+        .filter_map(|metadata| digest_range(code, metadata))
+        .collect()
+}
+
+/// Set the digests of `compiled`: candidates that differ in the code compiled from the same source
+/// with other white space. A constant stays the same, even one that repeats a real digest.
+pub(super) fn with_digests(
+    mut compiled: CompiledRuntime,
+    changed: &CompiledRuntime,
+) -> CompiledRuntime {
+    if compiled.runtime.len() != changed.runtime.len() {
+        return compiled;
+    }
+    let mut digests = digest_candidates(&compiled);
+    digests.retain(|range| {
+        // Two hashes have almost no bytes in common. A constant that overlaps one has many.
+        let same = range
+            .clone()
+            .filter(|&i| compiled.runtime[i] == changed.runtime[i])
+            .count();
+        same <= DIGEST_LEN / 4
+    });
+    compiled.embedded_digests = digests;
+    compiled
+}
+
+pub(super) fn read_solc_output(
+    submission: &SubmissionBundle,
+    output: &Value,
+) -> Result<CompiledRuntime> {
+    check_errors(
+        "solc",
+        output["errors"].as_array().map_or(&[], Vec::as_slice),
+    )?;
     if let Some(name) = output["sources"]
         .as_object()
         .into_iter()
@@ -294,20 +269,26 @@ fn read_solc_output(submission: &SubmissionBundle, output: &Value) -> Result<Com
         .context("solc output missing `contracts` object")?;
     let candidates: Vec<(String, &Value, &str)> = contracts
         .iter()
-        .filter(|(file, _)| want_file.is_none_or(|want| want == *file))
         .flat_map(|(file, by_name)| {
             by_name
                 .as_object()
                 .into_iter()
                 .flatten()
-                .map(move |(name, artifact)| (file, name, artifact))
+                .map(move |(name, artifact)| (format!("{file}:{name}"), artifact))
         })
-        .filter(|(_, name, _)| want_name.is_none_or(|want| want == *name))
-        .filter_map(|(file, name, artifact)| {
+        .filter(|(contract, _)| {
+            // Early versions split this at the first colon, also if it belongs to the file:
+            // `https` and `//example.org/File.sol:Name`. A name has none.
+            contract.rsplit_once(':').is_some_and(|(file, name)| {
+                want_file.is_none_or(|want| want == file)
+                    && want_name.is_none_or(|want| want == name)
+            })
+        })
+        .filter_map(|(contract, artifact)| {
             let object = artifact["evm"]["deployedBytecode"]["object"]
                 .as_str()?
                 .trim();
-            (!object.is_empty()).then(|| (format!("{file}:{name}"), artifact, object))
+            (!object.is_empty()).then_some((contract, artifact, object))
         })
         .collect();
     let (artifact, object) = match candidates.as_slice() {
@@ -344,6 +325,17 @@ fn read_solc_output(submission: &SubmissionBundle, output: &Value) -> Result<Com
         runtime,
         open_ranges,
         compiler_version: compiler_version.to_string(),
+        embedded_digests: Vec::new(),
+        // What looks like metadata at the end of the code is then a constant.
+        without_digest: submission
+            .compiler_settings
+            .as_ref()
+            .is_some_and(|settings| {
+                settings
+                    .get("metadata")
+                    .is_some_and(|m| m["appendCBOR"] == false)
+            }),
+        unknown_tail: false,
     })
 }
 

@@ -5,6 +5,7 @@ use evm_store::dataset::{
     promote_staging, verify_segment_file,
 };
 use evm_store::progress::{SegmentKind, render_progress_summary};
+use evm_store::verify::Compilers;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -98,9 +99,12 @@ pub struct PromoteArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
-    /// recompile staged SubmissionBundles. Without it every bundle is rejected.
+    /// recompile staged Solidity bundles. Without it they are rejected.
     #[arg(long)]
     pub solc: Option<PathBuf>,
+    /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
+    #[arg(long)]
+    pub vyper: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -175,7 +179,10 @@ pub fn run(args: Args) -> Result<()> {
                 segments_dir: a.segments,
                 index_dir: a.index,
                 db_path: a.db,
-                solc_bin: a.solc,
+                compilers: Compilers {
+                    solc: a.solc,
+                    vyper: a.vyper,
+                },
                 chain_id: a.chain_id,
             })?;
             let out = if a.json {
