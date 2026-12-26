@@ -1144,6 +1144,30 @@ mod tests {
     }
 
     #[test]
+    fn a_block_is_entered_with_no_return_data_only_if_every_context_says_so() {
+        let known = |called: &[bool]| {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for (i, called) in called.iter().enumerate() {
+                let mut state = AbsState::at_start();
+                state.nothing_returned = !called;
+                // Two contexts.
+                state.callvalue_guarded = i % 2 == 1;
+                frontier.push(0, 1, state);
+            }
+            frontier.entry_constants()[&1].nothing_returned
+        };
+        assert!(known(&[false, false, false]));
+        for called in [
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+        ] {
+            assert!(!known(&called), "{called:?}");
+        }
+    }
+
+    #[test]
     fn a_write_replaces_what_it_overlaps_and_leaves_copies_alone() {
         let mut map = SlotMap::new();
         for slot in [0x40, 0, 0x20] {

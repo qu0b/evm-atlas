@@ -339,31 +339,63 @@ fn a_table_may_be_a_word() {
     assert!(entered(&unknown_word).is_empty());
 }
 
-#[test]
-fn joined_constants_do_not_lead_to_what_lies_between() {
-    // Eight paths choose block 1 or 3 at 0x80, one every 0x10 bytes, and go on in the same place. An
-    // exploration does not follow that many one by one, so it joins the two numbers.
-    let end = 7 * 12 + 2;
+/// Eight paths that each run `path(n)` and go on in `end`. An exploration does not follow that many one by one,
+/// so it joins their states. Returns the topics that are logged.
+fn joined(path: impl Fn(u8) -> Vec<u8>, end: &[u8], blocks: &[(usize, u8)]) -> Vec<u8> {
+    let length: usize = (0..8).map(|n| path(n).len() + 10).sum();
     let mut code = Vec::new();
-    for path in 0..7 {
-        let next = code.len() as u8 + 11;
-        code.extend([PUSH1, path, CALLDATALOAD, PUSH1, next, JUMPI]);
-        code.extend([PUSH1, 1 + path % 2 * 2, PUSH1, end, JUMP, JUMPDEST]);
+    for n in 0..8 {
+        let next = code.len() + path(n).len() + 10;
+        let next = u8::try_from(next).expect("short") - 1;
+        code.extend([PUSH1, n, CALLDATALOAD, PUSH1, next, JUMPI]);
+        code.extend(path(n));
+        // The last test falls through or stops.
+        code.extend([PUSH1, u8::try_from(length).expect("short"), JUMP, JUMPDEST]);
     }
-    code.extend([PUSH1, 3]);
-    assert_eq!(code.len(), usize::from(end));
-    code.extend([JUMPDEST, PUSH1, 0x10, MUL, PUSH1, 0x80, ADD, JUMP]);
-    for n in 0..5 {
-        code.resize(0x80 + 0x10 * n, STOP);
-        code.extend([JUMPDEST, STOP]);
+    code[length - 1] = STOP;
+    assert_eq!(code.len(), length);
+    code.push(JUMPDEST);
+    code.extend(end);
+    for &(at, topic) in blocks {
+        assert!(code.len() <= at, "{} > {at}", code.len());
+        code.resize(at, STOP);
+        code.extend([JUMPDEST, PUSH32]);
+        code.extend([topic; 32]);
+        code.extend([PUSH0, PUSH0, LOG1, STOP]);
     }
     let insns = disassemble(&code);
-    let cfg = ControlFlowGraph::build(&insns);
-    let targets = &run_rc_cfa(&insns, &cfg, &[]).resolved_dynamic_edges[&usize::from(end)];
-    assert_eq!(targets, &BTreeSet::from([0x90, 0xb0]));
-    let blocks = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 1_000).0;
-    let entered: Vec<usize> = blocks.into_iter().filter(|&pc| pc >= 0x80).collect();
-    assert_eq!(entered, [0x90, 0xb0]);
+    let topics = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]).resolved_log_topics;
+    let topic = |t: String| hex::decode(&t[2..]).expect("hex")[0];
+    let topics: BTreeSet<u8> = topics.into_iter().map(|t| topic(t.topic0)).collect();
+    topics.into_iter().collect()
+}
+
+#[test]
+fn joined_constants_do_not_lead_to_what_lies_between() {
+    // jump(0x100 + 0x30 * number), where the paths have the number 0 or 2
+    let end = [PUSH1, 0x30, MUL, PUSH2, 1, 0, ADD, JUMP];
+    let blocks = [(0x100, 0x77), (0x130, 0x78), (0x160, 0x79)];
+    let found = joined(|n| vec![PUSH1, n % 2 * 2], &end, &blocks);
+    assert_eq!(found, [0x77, 0x79]);
+}
+
+#[test]
+fn a_joined_state_has_returned_data_if_one_of_its_paths_has() {
+    // if (returndatasize() != 0) log1(0, 0, 0x77..), and only the last path has called something.
+    let end = [POP, RETURNDATASIZE, PUSH2, 1, 0, JUMPI, STOP];
+    let found = |last: Vec<u8>| {
+        let path = |n: u8| {
+            let number = [PUSH1, n + 1];
+            if n == 7 {
+                concat(&[&last, &number])
+            } else {
+                number.to_vec()
+            }
+        };
+        joined(path, &end, &[(0x100, 0x77)])
+    };
+    assert_eq!(found(call(0xfa, 6)), [0x77]);
+    assert!(found(vec![PUSH0; 6]).is_empty());
 }
 
 /// The bound of a number may be assumed, so code that no jump is known to reach is still analyzed.
