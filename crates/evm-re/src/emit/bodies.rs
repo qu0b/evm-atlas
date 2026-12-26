@@ -585,11 +585,6 @@ impl<'a> Bodies<'a> {
                 return None;
             }
         }
-        if let Some(end) = end.as_ref().filter(|end| end.has_flags())
-            && (self.is_same_for_all_answers(function, &some_lengths, end, &mut speller)).is_none()
-        {
-            return None;
-        }
         let given: Option<Vec<AbiType>> = returns.and_then(|types| types.iter().cloned().collect());
         let (results, found) = match given {
             Some(types) => (Results::Types(types), None),
@@ -625,14 +620,14 @@ impl<'a> Bodies<'a> {
         }
         // Finding out the types has read words as well.
         let state = (speller.uses_state, speller.uses_arguments);
-        let ending = end.and_then(|end| {
+        let ending = end.as_ref().and_then(|end| {
             // With checks that are left to solc, with none, and with quotients by anything as well.
             let ways = [(true, false), (false, false), (false, true)];
             ways.into_iter().find_map(|(is_checked, may_divide)| {
                 loop {
                     speller.start_again(state, is_checked, may_divide);
                     let known = speller.outdated.len();
-                    let ending = speller.ending(&end, params.is_some(), &results);
+                    let ending = speller.ending(end, params.is_some(), &results);
                     // With a variable for each value that has turned out to be needed later.
                     if speller.outdated.len() == known || known >= MAX_KEPT {
                         return ending;
@@ -655,6 +650,12 @@ impl<'a> Bodies<'a> {
             None => return None,
         };
         if speller.reach > MAX_REACH {
+            return None;
+        }
+        // This takes many calls, so it comes last.
+        if let Some(end) = end.as_ref().filter(|end| end.has_flags())
+            && (self.is_same_for_all_answers(function, &some_lengths, end, &mut speller)).is_none()
+        {
             return None;
         }
         if speller.uses_state && function.mutability == Mutability::Pure {

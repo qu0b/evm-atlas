@@ -212,31 +212,49 @@ fn what_depends_on_more_than_the_flag_has_no_body() {
     }
 }
 
-/// Runs `code` as the only function `f(uint256,uint256)`, and gives its body.
+/// Runs `code` as the only function `f(uint256,uint256)`, and gives its body. `@x` pushes the place of the
+/// `JUMPDEST` that is written `x:`.
 fn alone(code: &str) -> String {
     let selector = keccak256_hex(b"f(uint256,uint256)")[2..10].to_string();
-    // PUSH0 CALLDATALOAD 224 SHR PUSH4 EQ PUSH1 0x11 JUMPI PUSH0 PUSH0 REVERT JUMPDEST
-    let code = format!("5f3560e01c63{selector}146011575f5ffd5b{code}").replace(' ', "");
-    let code = hex::decode(code).unwrap();
+    let code = format!(
+        "5f 35 60e0 1c 63{selector} 14 @start 57 5f 5f fd start: {}",
+        code
+    );
+    let mut places = BTreeMap::new();
+    let mut at = 0;
+    for part in code.split_whitespace() {
+        if let Some(name) = part.strip_suffix(':') {
+            assert!(places.insert(name, at).is_none(), "{name}");
+        }
+        at += match (part.strip_prefix('@'), part.strip_suffix(':')) {
+            (Some(_), _) => 3,
+            (_, Some(_)) => 1,
+            _ => part.len() / 2,
+        };
+    }
+    let bytes = |part: &str| match (part.strip_prefix('@'), part.strip_suffix(':')) {
+        (Some(name), _) => format!("61{:04x}", places[name]),
+        (_, Some(_)) => "5b".to_string(),
+        _ => part.to_string(),
+    };
+    let code: String = code.split_whitespace().map(bytes).collect();
     body(
-        &skeleton(&code, ["f(uint256,uint256)"]),
+        &skeleton(&hex::decode(code).unwrap(), ["f(uint256,uint256)"]),
         "f(uint256,uint256)",
     )
 }
 
+/// Calls whoever called, without a value and without data, and leaves the flag on the stack.
+const CALL: &str = "5f 5f 5f 5f 5f 33 5a f1";
+/// Fails with all that the call returned.
+const PASS_ON: &str = "3d 5f 5f 3e 3d 5f fd";
+
 /// A failure is only passed on if nothing but the `REVERT` with all of the data comes behind it.
 #[test]
 fn a_failure_is_passed_on_with_all_of_its_data() {
-    // if (!msg.sender.call(gas(), 0)) <fail>; stop
-    let with = |fail: &str| {
-        alone(&format!("5f 5f 5f 5f 5f 33 5a f1 6060 57 {fail} {}", {
-            // Fills up to the target of the jump, which is at 0x60 with the 0x12 bytes in front.
-            let len = 0x12 + 11 + fail.replace(' ', "").len() / 2;
-            "fe ".repeat(0x60 - len) + "5b 00"
-        }))
-    };
+    let with = |fail: &str| alone(&format!("{CALL} @ok 57 {fail} ok: 00"));
     let passed_on = r#"_callMany(msg.sender, 0, "", 0);"#;
-    assert_eq!(with("3d 5f 5f 3e 3d 5f fd"), passed_on);
+    assert_eq!(with(PASS_ON), passed_on);
     assert_eq!(with("3d 5f 6080 3e 3d 6080 fd"), passed_on);
     let refused = r#"(bool sent0, ) = msg.sender.call(""); require(sent0);"#;
     assert_eq!(with("5f 5f fd"), refused);
@@ -249,6 +267,57 @@ fn a_failure_is_passed_on_with_all_of_its_data() {
     ] {
         assert_eq!(with(other), "", "{other}");
     }
+}
+
+/// Something else than the flag can decide whether the function fails with the data of the call.
+#[test]
+fn a_failure_that_the_flag_does_not_cause_is_written_where_it_is() {
+    let found = alone(&format!("{CALL} 50 6004 35 @ok 57 {PASS_ON} ok: 00"));
+    let start = r#"(bool sent0, ) = msg.sender.call(""); if (arg0 == 0) { "#;
+    let fails = "assembly { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) } }";
+    assert_eq!(found, format!("{start}{fails}"));
+    // The other way around, where it looks even more like a failed call.
+    let found = alone(&format!("{CALL} 50 6004 35 15 @ok 57 {PASS_ON} ok: 00"));
+    let start = start.replace("arg0 == 0", "arg0 != 0");
+    assert_eq!(found, format!("{start}{fails}"));
+}
+
+/// The gas that `send` gives depends on the value, and no data comes with it.
+#[test]
+fn only_a_transfer_gives_a_stipend() {
+    let sent = "bool sent0 = payable(msg.sender).send(arg0);";
+    let send = |len: &str| {
+        alone(&format!(
+            "5f 5f {len} 5f 6004 35 33 6004 35 15 6108fc 02 f1 50 00"
+        ))
+    };
+    assert_eq!(send("5f"), sent);
+    assert_eq!(send("6004"), "");
+    // gas = arg0 != 0 ? <some> : <none>
+    let jump = |some: &str, none: &str| {
+        let call = "5f 5f 5f 5f 6004 35 33 86 f1 50 00";
+        alone(&format!(
+            "6004 35 @some 57 {none} @call 56 some: {some} call: {call}"
+        ))
+    };
+    assert_eq!(jump("5f", "6108fc"), sent);
+    assert_eq!(jump("6108fc", "5f"), "");
+    assert_eq!(jump("6108fc", "6108fc"), "");
+}
+
+/// A size that only matters behind another check is found, although that check alone changes nothing.
+#[test]
+fn a_size_behind_two_checks_is_found() {
+    // if (returndatasize() > 1000 && returndatasize() == <size>) sstore(1, 7)
+    let checked = |size: &str| {
+        alone(&format!(
+            "{CALL} 50 6103e8 3d 11 @large 57 00 large: 61{size} 3d 14 @this 57 00 this: 6007 6001 55 00"
+        ))
+    };
+    assert_eq!(checked("05dc"), "");
+    // Without the second check, every size does the same.
+    let plain = format!("{CALL} 50 6103e8 3d 11 @large 57 00 large: 00");
+    assert_eq!(alone(&plain), r#"(bool sent0, ) = msg.sender.call("");"#);
 }
 
 /// Code that is cut off anywhere, or has another byte somewhere, is still only followed.

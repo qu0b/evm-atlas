@@ -61,7 +61,6 @@ const RETURNERS: &[(&str, &str)] = &[
 
 const OTHERS: &[&str] = &[
     "set(address,uint256,string)",
-    "asked(address)",
     "low()",
     "shortName()",
     "longName()",
@@ -238,7 +237,6 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
 /// What depends on something that a body cannot say, or does more on one of its ways.
 const LOOKALIKES: &[&str] = &[
     "hasGas()",
-    "calls(address)",
     "halfKnown(uint256)",
     "counts(uint256)",
     "manyWays(uint256)",
@@ -459,7 +457,7 @@ fn functions_that_do_more_keep_an_empty_body() {
     }
 }
 
-/// Some of the functions of `Others` and `Lookalikes` write or emit something before they return.
+/// Some of the functions of `Others` and `Lookalikes` write, emit, or call something before they return.
 #[test]
 fn functions_with_effects_have_them_in_their_body() {
     let counted = ["slot_4 = slot_4 + 1; ", "slot_0_byte_21"];
@@ -467,9 +465,15 @@ fn functions_with_effects_have_them_in_their_body() {
     let logged = ["_log1(abi.encode(1), 0x", "7"];
     let writes = ["if (arg0 > 5) { slot_1 = arg0; ", "slot_2"];
     let raw = ["if (arg0 > 5) { _store(1, arg0); ", "_load(2)"];
+    let asked = [r#"(bool sent0, ) = arg0.call(""); "#, "7"];
+    // The other contract may change `slot_2`, so it is only read behind the call.
+    let calls = [r#"(bool sent0, ) = arg0.call(""); "#, "return slot_2;"];
+    let raw_calls = [r#"(bool sent0, ) = arg0.call(""); "#, "_load(2)"];
     let mut builds = 0;
     for (contract, signature, texts) in [
-        ("Others", "counted()", &[counted, plain][..]),
+        ("Others", "asked(address)", &[asked][..]),
+        ("Lookalikes", "calls(address)", &[calls, raw_calls]),
+        ("Others", "counted()", &[counted, plain]),
         ("Others", "logged()", &[logged]),
         ("Lookalikes", "writes(uint256)", &[writes, raw]),
     ] {
@@ -480,11 +484,16 @@ fn functions_with_effects_have_them_in_their_body() {
                 let rest = body.split_once(first).map(|(_, rest)| rest);
                 rest.is_some_and(|rest| rest.contains(second))
             };
+            // solc 0.4 sends 32 zeros for `a.call("")`, which are no arguments of any function.
+            if compiler.contains("0.4.") && signature.ends_with("(address)") {
+                assert_eq!(body, "", "{compiler} {signature}");
+                continue;
+            }
             assert!(texts.iter().any(has), "{compiler} {signature}: {body}");
             builds += 1;
         }
     }
-    assert_eq!(builds, 36);
+    assert_eq!(builds, 56);
 }
 
 #[test]

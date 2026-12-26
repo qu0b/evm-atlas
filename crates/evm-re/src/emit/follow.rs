@@ -150,9 +150,9 @@ pub(super) struct Write {
 }
 
 /// What leads to another state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Change {
-    Write(Write),
+    Write(Box<Write>),
     /// This one of [`Sources::calls`], which knows the state before it.
     Call(u32),
 }
@@ -235,21 +235,21 @@ impl Sources {
     /// The state after a change.
     fn changed(&mut self, change: Change) -> State {
         let next = self.changes.len() as State + 1;
-        let state = *self.states.entry(change).or_insert(next);
+        let state = *self.states.entry(change.clone()).or_insert(next);
         if state == next {
             self.changes.push(change);
         }
         state
     }
 
-    fn change(&self, state: State) -> Option<Change> {
-        Some(self.changes[state.checked_sub(1)? as usize])
+    fn change(&self, state: State) -> Option<&Change> {
+        Some(&self.changes[state.checked_sub(1)? as usize])
     }
 
     /// The write that led to `state`, if it was one.
     pub(super) fn write(&self, state: State) -> Option<Write> {
         match self.change(state)? {
-            Change::Write(write) => Some(write),
+            Change::Write(write) => Some(**write),
             Change::Call(_) => None,
         }
     }
@@ -1471,7 +1471,7 @@ impl Program<'_> {
                     if op.byte == 0x55 {
                         let (before, slot, word) = (*state, *a, *b);
                         let write = Write { before, slot, word };
-                        *state = sources.changed(Change::Write(write));
+                        *state = sources.changed(Change::Write(Box::new(write)));
                         let state = *state;
                         let end = self.go_on(path, call, sources, budget, forks)?;
                         return Some(End::Wrote(state, Box::new(end)));
