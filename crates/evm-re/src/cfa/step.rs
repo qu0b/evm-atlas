@@ -133,9 +133,10 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
     enum Item {
         Literal(Option<u64>),
         CallDataSize,
-        IsTooShort,
+        /// Whether there are four bytes, or whether there are not.
+        HasSelector,
     }
-    let selector_len = Item::Literal(Some(4));
+    let literal = |n| Item::Literal(Some(n));
     let mut stack: Vec<Item> = Vec::new();
     let mut start = None;
     for insn in insns {
@@ -153,26 +154,28 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
             0x36 => stack.push(Item::CallDataSize),
             0x10 | 0x11 => {
                 let (a, b) = (stack.pop()?, stack.pop()?);
-                let (size, limit) = if op == 0x10 { (a, b) } else { (b, a) };
-                if size != Item::CallDataSize || limit != selector_len {
+                let (less, more) = if op == 0x10 { (a, b) } else { (b, a) };
+                let is_short = less == Item::CallDataSize && more == literal(4);
+                let is_long = less == literal(3) && more == Item::CallDataSize;
+                if !is_short && !is_long {
                     return None;
                 }
-                stack.push(Item::IsTooShort);
+                stack.push(Item::HasSelector);
             }
-            0x15 if stack.last() == Some(&Item::IsTooShort) => {}
+            0x15 if stack.last() == Some(&Item::HasSelector) => {}
             0x52 if start.is_none() => {
                 let (at, value) = (stack.pop()?, stack.pop()?);
                 let Item::Literal(Some(value)) = value else {
                     return None;
                 };
-                if at != Item::Literal(Some(FREE_POINTER_SLOT)) {
+                if at != literal(FREE_POINTER_SLOT) {
                     return None;
                 }
                 start = Some(u16::try_from(value).ok()?);
             }
             0x57 => {
                 stack.pop()?;
-                return start.filter(|_| stack.pop() == Some(Item::IsTooShort));
+                return start.filter(|_| stack.pop() == Some(Item::HasSelector));
             }
             _ => return None,
         }

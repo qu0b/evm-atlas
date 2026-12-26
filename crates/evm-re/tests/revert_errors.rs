@@ -306,14 +306,23 @@ fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
     assert!(errors(&program(&limit, &store, false)).is_empty());
     // A function may have stored the pointer behind an array of its own, unless the contract does nothing
     // but ask for a selector then.
-    let accepted = concat(&[&store_heap(0x60), &[CALLDATASIZE, 0x60, 4, GT, ISZERO]]);
-    let accepted = concat(&[&accepted, &[0x60, 14, JUMPI, JUMPDEST]]);
-    assert_eq!(errors(&program(&accepted, &store, false)), [SEL]);
+    let accepted: [&[u8]; 3] = [
+        &[CALLDATASIZE, 0x60, 4, GT, ISZERO, 0x60, 14, JUMPI, JUMPDEST],
+        &[0x60, 3, CALLDATASIZE, GT, 0x60, 13, JUMPI, JUMPDEST],
+        &[CALLDATASIZE, 0x60, 3, LT, 0x60, 13, JUMPI, JUMPDEST],
+    ];
+    for question in accepted {
+        let prologue = concat(&[&store_heap(0x60), question]);
+        let found = errors(&program(&prologue, &store, false));
+        assert_eq!(found, [SEL], "{question:02x?}");
+    }
     let array = [CALLDATASIZE, 0x60, 0x80, MSTORE];
     let mut other_limit = heap_at(0x60);
     other_limit[7] = 5;
     let mut longer_than = heap_at(0x60);
     longer_than[9] = GT;
+    let mut shorter_than = heap_at(0x60);
+    shorter_than[7] = 3;
     let mut other_word = heap_at(0x60);
     other_word[8] = 0x5f;
     let mut other_slot = heap_at(0x60);
@@ -337,6 +346,7 @@ fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
         ]),
         other_limit,
         longer_than,
+        shorter_than,
         other_word,
         other_slot,
     ];
