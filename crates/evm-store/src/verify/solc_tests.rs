@@ -644,7 +644,7 @@ fn declared_ranges_are_checked_without_comparing_them_with_each_reference() {
     };
     let mut declared = vec![range(1999 * 60, 20); 700_000];
     let started = Instant::now();
-    check_declared_ranges(&declared, &compiled, 0).unwrap();
+    check_declared_ranges(&declared, &compiled).unwrap();
     let taken = started.elapsed();
     assert!(taken < std::time::Duration::from_secs(20), "{taken:?}");
 
@@ -653,16 +653,16 @@ fn declared_ranges_are_checked_without_comparing_them_with_each_reference() {
         open_ranges: vec![range(0, 20), range(20, 20)],
         ..compiled.clone()
     };
-    assert!(check_declared_ranges(&[range(10, 20)], &next_to_each_other, 0).is_ok());
+    assert!(check_declared_ranges(&[range(10, 20)], &next_to_each_other).is_ok());
     declared.push(range(1999 * 60, 21));
-    assert!(check_declared_ranges(&declared, &compiled, 0).is_err());
+    assert!(check_declared_ranges(&declared, &compiled).is_err());
 
     // Numbers that no compiler prints are an error of the output, not a panic.
     let impossible = CompiledRuntime {
         open_ranges: vec![range(usize::MAX, 20)],
         ..compiled
     };
-    let err = check_declared_ranges(&[range(0, 1)], &impossible, 0).unwrap_err();
+    let err = check_declared_ranges(&[range(0, 1)], &impossible).unwrap_err();
     assert!(err.to_string().contains("out of bounds"), "{err}");
 }
 

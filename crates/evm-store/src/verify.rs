@@ -810,16 +810,8 @@ pub fn verify_submission_bundle(
 ///
 /// A bundle has room for 700,000 of them, and a contract for thousands of references, so looking up
 /// each range must not depend on the number of references.
-fn check_declared_ranges(
-    declared: &[ImmutableRange],
-    compiled: &CompiledRuntime,
-    target_len: usize,
-) -> Result<()> {
-    let mut free = compiler_mask(&compiled.open_ranges, compiled.runtime.len())?;
-    if compiled.unknown_tail {
-        // Bytes behind the compiled code are not fixed by the source either.
-        free.resize(free.len().max(target_len), true);
-    }
+fn check_declared_ranges(declared: &[ImmutableRange], compiled: &CompiledRuntime) -> Result<()> {
+    let free = compiler_mask(&compiled.open_ranges, compiled.runtime.len())?;
     for r in declared {
         let end = r.offset.checked_add(r.len);
         let bytes = end.and_then(|end| free.get(r.offset..end));
@@ -857,11 +849,7 @@ pub fn verify_submission_with_compiler(
         compile_submission_with_solc(submission, compiler, target_runtime)?
     };
 
-    check_declared_ranges(
-        &submission.immutable_ranges,
-        &compiled,
-        target_runtime.len(),
-    )?;
+    check_declared_ranges(&submission.immutable_ranges, &compiled)?;
     Ok(verify_recompiled(target_runtime, &compiled))
 }
 

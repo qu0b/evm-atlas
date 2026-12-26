@@ -42,9 +42,6 @@ const UNORDERED_RELEASES: &[&str] = &["0.3.4", "0.3.5", "0.3.6", "0.3.7"];
 /// Each try moves the objects by one place, and the order of a small set repeats after 8.
 const ORDER_ATTEMPTS: usize = 16;
 
-/// The first version with immutables. Its IR is text, which does not tell their size.
-const UNSIZED_IMMUTABLES_RELEASE: &str = "0.3.1";
-
 /// Largest section of immutables to allocate. Deployed code is far smaller.
 const MAX_IMMUTABLES_LEN: u64 = 1 << 20;
 
@@ -320,6 +317,19 @@ impl<'de, const ROOT: bool> Deserialize<'de> for IrNode<ROOT> {
     }
 }
 
+/// The size of the immutables in the IR of 0.3.1, the first version that has them.
+///
+/// The last statement of such a contract returns its code, of `_lllsz` bytes, and the immutables:
+/// `[return, 384, [add, 160, _lllsz]]`, inside the root and two more nodes. Names and lines of the
+/// source are in the text as well, but none can be its end: they are followed by `>` or `*/`.
+fn immutables_in_text(ir: &str) -> Option<u64> {
+    let ir = ir.strip_suffix(", _lllsz]]]]]")?;
+    let (ir, len) = ir.rsplit_once(", [add, ")?;
+    let (_, code_start) = ir.rsplit_once("[return, ")?;
+    code_start.parse::<u64>().ok()?;
+    len.parse().ok()
+}
+
 struct IrVisitor<const ROOT: bool>;
 
 impl<'de, const ROOT: bool> Visitor<'de> for IrVisitor<ROOT> {
@@ -349,8 +359,11 @@ impl<'de, const ROOT: bool> Visitor<'de> for IrVisitor<ROOT> {
     }
 
     /// An instruction without operands. Up to 0.3.1 also the whole IR, as text.
-    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-        Ok(IrNode::default())
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(IrNode {
+            number: None,
+            immutables_len: if ROOT { immutables_in_text(text) } else { None },
+        })
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
@@ -437,7 +450,6 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         runtime,
         open_ranges,
         embedded_digests: Vec::new(),
-        unknown_tail: release(compiler_version) == UNSIZED_IMMUTABLES_RELEASE,
         compiler_version: compiler_version.to_string(),
         without_digest: true,
     })
