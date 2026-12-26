@@ -95,9 +95,6 @@ const CHECKED: &[(&str, &[&str])] = &[
 
 /// These do something else as well, or something that depends on more than can be written.
 const LOOKALIKES: &[&str] = &[
-    "asksAfter(address)",
-    "sends(address)",
-    "calls(address)",
     "delegates(address)",
     "creates()",
     "ends(address)",

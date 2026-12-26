@@ -13,6 +13,11 @@
 //!
 //! A `STATICCALL` has no effect. It is followed if the code treats its result as solc does: a failure is
 //! passed on, a result that is too short is refused, and what is behind the result changes nothing.
+//!
+//! The contract that a `CALL` runs can do anything, also call this one. So a `CALL` begins a new state in which
+//! every slot, balance, and code may be another one. If the code asks for words, it has to treat them as solc
+//! does. Otherwise it gets a flag that says whether the call succeeded, and data of unknown size, on which
+//! nothing may depend but a `REVERT` with all of it.
 
 use crate::disasm::Instruction;
 use crate::selector::word::Word;
@@ -71,12 +76,15 @@ pub(super) enum Source {
     Computed(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
-    /// What an instruction says about a word: `BALANCE`, `EXTCODEHASH`, or `BLOCKHASH`.
-    About(u8, Term),
+    /// What an instruction says about a word: `BALANCE`, `EXTCODEHASH`, or `BLOCKHASH`. The first two may
+    /// change with each `CALL`, so they belong to the state that the last one has begun.
+    About(u8, Term, State),
     /// What `GAS` gives, with a number of its own.
     Gas(u32),
-    /// The size of the code at an address.
-    CodeSize(Term),
+    /// The size of the code at an address, also since the last `CALL`.
+    CodeSize(Term, State),
+    /// Whether this one of [`Sources::calls`] succeeds.
+    Sent(u32),
     /// A word that this one of [`Sources::calls`] returns, and the size of the data that it fails with.
     Returned(u32, u32),
     FailureSize(u32),
@@ -106,16 +114,31 @@ pub(super) struct Run {
     pub(super) source: Source,
 }
 
-/// A `STATICCALL` that has to return some words. No state changes while a function runs that has no effect, so the
-/// same call always gives the same.
+/// How another contract is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    /// `STATICCALL` with all gas.
+    Static,
+    /// `CALL` with all gas.
+    Call,
+    /// `CALL` with 2300 gas if no value is sent, and none otherwise: `send` and `transfer`.
+    Send,
+}
+
+/// A call that has to return some words. In the same state of the storage, the same `STATICCALL` always gives the
+/// same.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Request {
+    pub(super) kind: Kind,
+    /// The state in which it is made.
+    pub(super) state: State,
     pub(super) target: Bytes,
+    pub(super) value: Bytes,
     pub(super) data: Vec<Byte>,
     pub(super) words: usize,
 }
 
-/// The storage after some writes, as a number in [`Sources`]. Zero is what the call found.
+/// The storage after some writes and calls, as a number in [`Sources`]. Zero is what the call found.
 pub(super) type State = u32;
 
 /// A write, and the state before it.
@@ -124,6 +147,14 @@ pub(super) struct Write {
     pub(super) before: State,
     pub(super) slot: Bytes,
     pub(super) word: Bytes,
+}
+
+/// What leads to another state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Change {
+    Write(Write),
+    /// This one of [`Sources::calls`], which knows the state before it.
+    Call(u32),
 }
 
 /// An event: its topics, and its data.
@@ -173,9 +204,9 @@ pub(super) struct Sources {
     /// Data of other sizes than one or two words that was hashed, and how deep its sources are nested.
     hashed: Vec<(Vec<Byte>, u8)>,
     hashes: HashMap<Vec<Byte>, u32>,
-    /// The write that led to each state but the first.
-    writes: Vec<Write>,
-    states: HashMap<Write, State>,
+    /// What led to each state but the first.
+    changes: Vec<Change>,
+    states: HashMap<Change, State>,
     events: Vec<Event>,
     event_numbers: HashMap<Event, u32>,
     others: u32,
@@ -201,19 +232,43 @@ impl Sources {
         self.word(Source::Load(slot), 32)
     }
 
-    /// The state after a write.
-    fn wrote(&mut self, write: Write) -> State {
-        let next = self.writes.len() as State + 1;
-        let state = *self.states.entry(write).or_insert(next);
+    /// The state after a change.
+    fn changed(&mut self, change: Change) -> State {
+        let next = self.changes.len() as State + 1;
+        let state = *self.states.entry(change).or_insert(next);
         if state == next {
-            self.writes.push(write);
+            self.changes.push(change);
         }
         state
     }
 
-    /// The write that led to `state`, if it is not the first.
+    fn change(&self, state: State) -> Option<Change> {
+        Some(self.changes[state.checked_sub(1)? as usize])
+    }
+
+    /// The write that led to `state`, if it was one.
     pub(super) fn write(&self, state: State) -> Option<Write> {
-        Some(self.writes[state.checked_sub(1)? as usize])
+        match self.change(state)? {
+            Change::Write(write) => Some(write),
+            Change::Call(_) => None,
+        }
+    }
+
+    /// The state behind `call`, which is the one before it for a `STATICCALL`.
+    pub(super) fn state_behind(&mut self, call: u32) -> State {
+        let Request { kind, state, .. } = *self.called(call);
+        match kind {
+            Kind::Static => state,
+            Kind::Call | Kind::Send => self.changed(Change::Call(call)),
+        }
+    }
+
+    /// The state that the last `CALL` before `state` has begun. Writes do not change what it changes elsewhere.
+    pub(super) fn last_call(&self, mut state: State) -> State {
+        while let Some(write) = self.write(state) {
+            state = write.before;
+        }
+        state
     }
 
     fn event(&mut self, event: Event) -> u32 {
@@ -232,15 +287,19 @@ impl Sources {
     /// The word that `slot` has in `state`.
     pub(super) fn stored(&mut self, slot: &Bytes, state: State) -> Bytes {
         let mut at = state;
-        while let Some(write) = self.write(at) {
-            if write.slot == *slot {
-                return write.word;
+        while let Some(change) = self.change(at) {
+            match change {
+                Change::Write(write) if write.slot == *slot => return write.word,
+                Change::Write(write)
+                    if self.are_different(slot, &write.slot, &mut { MAX_COMPARED }) =>
+                {
+                    at = write.before;
+                }
+                _ => {
+                    let slot = self.term(slot);
+                    return self.word(Source::Reload(slot, at), 32);
+                }
             }
-            if !self.are_different(slot, &write.slot, &mut { MAX_COMPARED }) {
-                let slot = self.term(slot);
-                return self.word(Source::Reload(slot, at), 32);
-            }
-            at = write.before;
         }
         self.load(slot)
     }
@@ -283,17 +342,38 @@ impl Sources {
         }
     }
 
+    /// Whether `gas` is what solc gives to a contract that `value` is sent to with `send` or `transfer`: 2300 if
+    /// the value is zero, and nothing otherwise, as the EVM adds that itself. The new code generator jumps on the
+    /// value, and then the `answers` say what it is.
+    fn is_stipend(&mut self, gas: &Bytes, value: &Bytes, answers: &[(Bytes, bool)]) -> bool {
+        let is_zero = self.is_zero(value);
+        if self.binary(0x02, &is_zero, &literal(Word::new(2300))) == *gas {
+            return true;
+        }
+        let expected = match known(gas).and_then(Word::as_usize) {
+            Some(2300) => true,
+            Some(0) => false,
+            _ => return false,
+        };
+        self.question(&is_zero).is_some_and(|(question, if_zero)| {
+            let mut answers = answers.iter();
+            answers.any(|(asked, answer)| *asked == question && (*answer == if_zero) == expected)
+        })
+    }
+
     /// The number of `call`.
     fn call(&mut self, call: Request) -> u32 {
         let known = self.calls.iter().position(|(known, _)| *known == call);
         known.unwrap_or_else(|| {
-            let depth = self.depth_of(&call.target).max(self.depth_of(&call.data));
+            let depth = [&call.target, &call.value, &call.data[..]].map(|part| self.depth_of(part));
+            let depth = depth.into_iter().max().unwrap_or(0);
             self.calls.push((call, depth));
             self.calls.len() - 1
         }) as u32
     }
 
     /// The first `len` bytes that a call returns. Those behind the words that it has to return are not known.
+    /// If it does not have to return any, all are the same as before if they are read again.
     fn returned(&mut self, outcome: &Outcome, len: usize) -> Vec<Byte> {
         let words = match outcome {
             Outcome::Words(call, _) => self.called(*call).words,
@@ -305,6 +385,7 @@ impl Sources {
                 Outcome::Words(call, _) if word < words => {
                     self.word(Source::Returned(*call, word as u32), 32)
                 }
+                Outcome::Any(call, _) => self.word(Source::Returned(*call, word as u32), 32),
                 _ => self.other(false),
             };
             data.extend(word.iter().rev());
@@ -355,11 +436,11 @@ impl Sources {
             }
             Source::IsZero(a)
             | Source::IsNotZero(a)
-            | Source::CodeSize(a)
+            | Source::CodeSize(a, _)
             | Source::Extended(a, _)
-            | Source::About(_, a) => 1 + self.depth(a),
+            | Source::About(_, a, _) => 1 + self.depth(a),
             Source::Packed(number) => 1 + self.hashed[number as usize].1,
-            Source::Returned(call, _) | Source::FailureSize(call) => {
+            Source::Returned(call, _) | Source::FailureSize(call) | Source::Sent(call) => {
                 1 + self.calls[call as usize].1
             }
             Source::Hash(a, b)
@@ -399,8 +480,8 @@ impl Sources {
     }
 
     /// What an instruction decides or does that could differ with the length of an argument.
-    fn decisions(&self, op: u8, inputs: &[Bytes; 6]) -> [Option<Decision>; 2] {
-        let [a, b, c, d, e, f] = inputs;
+    fn decisions(&self, op: u8, inputs: &[Bytes; 7]) -> [Option<Decision>; 2] {
+        let [a, b, c, d, e, f, g] = inputs;
         let zero = literal(Word::ZERO);
         let exact = |word: &Bytes| known(word).unwrap_or(Word::ZERO);
         // A word that is not known is compared with something by the bounds that it has.
@@ -425,6 +506,7 @@ impl Sources {
             0x37 | 0x39 | 0x3e => [memory(a, c), None],
             0x5e => [memory(a, c), memory(b, c)],
             0x51..=0x53 => [memory(a, &word), None],
+            0xf1 => [memory(d, e), memory(f, g)],
             0xfa => [memory(c, d), memory(e, f)],
             _ => [None; 2],
         }
@@ -476,6 +558,7 @@ impl Sources {
                     | Source::IsNotZero(_)
                     | Source::Compared(..)
                     | Source::Computed(0x16 | 0x17, ..)
+                    | Source::Sent(_)
                     | Source::Other(_, true) => 1,
                     _ => 0xff,
                 },
@@ -903,6 +986,8 @@ pub(super) enum End {
     Revert(Vec<Byte>),
     /// A word that is zero or one, the end if it is one, and the end if it is zero.
     Either(Box<(Bytes, [End; 2])>),
+    /// This one of [`Sources::calls`] is made, whether it succeeds or not, and what happens then.
+    Sent(u32, Box<End>),
     /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, and if it returns fewer
     /// words the end is a `REVERT` without data. Otherwise this is the end.
     Called(u32, Box<End>),
@@ -916,6 +1001,34 @@ pub(super) enum End {
     Invalid,
 }
 
+impl End {
+    /// Whether a call that ends like this if other contracts return no data ends with `other` if they do.
+    /// Then there is no difference between a `REVERT` with that data and one without any.
+    pub(super) fn is_without_data(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Revert(data), Self::Forwarded(_)) => data.is_empty(),
+            (Self::Either(a), Self::Either(b)) => {
+                a.0 == b.0 && a.1.iter().zip(&b.1).all(|(a, b)| a.is_without_data(b))
+            }
+            (Self::Sent(m, a), Self::Sent(n, b))
+            | (Self::Called(m, a), Self::Called(n, b))
+            | (Self::Wrote(m, a), Self::Wrote(n, b))
+            | (Self::Logged(m, a), Self::Logged(n, b)) => m == n && a.is_without_data(b),
+            _ => self == other,
+        }
+    }
+
+    /// Whether a call is made on some way that only gives a flag.
+    pub(super) fn has_flags(&self) -> bool {
+        match self {
+            Self::Sent(..) => true,
+            Self::Either(either) => either.1.iter().any(Self::has_flags),
+            Self::Called(_, end) | Self::Wrote(_, end) | Self::Logged(_, end) => end.has_flags(),
+            Self::Return(_) | Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => false,
+        }
+    }
+}
+
 /// What the last call has returned.
 #[derive(Debug, Clone, Copy, Default)]
 enum Outcome {
@@ -925,6 +1038,8 @@ enum Outcome {
     Words(u32, usize),
     /// So many bytes that are not known.
     Short(usize),
+    /// So many bytes from a call that may have failed.
+    Any(u32, usize),
     Failed(u32),
     /// The data of a failure is in memory from this byte on. Whatever was there is lost.
     Copied(u32, usize),
@@ -939,7 +1054,7 @@ struct Path {
     memory: Vec<Byte>,
     outcome: Outcome,
     state: State,
-    /// Number of writes and events.
+    /// Number of writes, events, and calls that may have an effect.
     effects: usize,
     /// Requests that a jump depended on, and the answers that lead here.
     answers: Vec<(Bytes, bool)>,
@@ -990,6 +1105,16 @@ pub(super) enum Decision {
     Memory(Word, Word),
 }
 
+/// Forgets that data was copied to memory if the only thing that happened to it is the `REVERT` with all of it
+/// that comes last. Then it does not matter what it has overwritten.
+fn forget_copy(log: &mut Vec<(usize, Decision)>) {
+    if let [.., (_, copied @ Decision::Memory(..)), (_, passed_on)] = log[..]
+        && copied == passed_on
+    {
+        log.truncate(log.len() - 2);
+    }
+}
+
 /// The decisions of a call, each with its place in the code.
 pub(super) type Log = RefCell<Vec<(usize, Decision)>>;
 
@@ -998,7 +1123,8 @@ pub(super) struct Call<'a> {
     pub(super) is_payable: bool,
     /// What is in some slots.
     pub(super) storage: &'a [(Bytes, Bytes)],
-    /// Number of bytes that other contracts return behind what they are asked for.
+    /// Number of bytes that other contracts return behind what they are asked for, or at all if they are asked
+    /// for nothing.
     pub(super) behind: usize,
     /// Where to write down what may depend on the length of the calldata.
     pub(super) log: Option<&'a Log>,
@@ -1033,6 +1159,7 @@ impl Program<'_> {
                 outcome,
                 state,
                 effects,
+                answers,
                 ..
             } = &mut path;
             *budget = budget.checked_sub(1)?;
@@ -1059,12 +1186,13 @@ impl Program<'_> {
                 stack.swap(top, top.checked_sub(depth.into())?);
                 continue;
             }
-            let mut inputs = [[ZERO; 32]; 6];
+            let mut inputs = [[ZERO; 32]; 7];
             for input in inputs.get_mut(..op.inputs.into())? {
                 *input = stack.pop()?;
             }
-            let [a, b, c, d, e, f] = &inputs;
-            if let Some(log) = call.log {
+            let [a, b, c, ..] = &inputs;
+            let log = call.log;
+            if let Some(log) = log {
                 let decisions = sources.decisions(op.byte, &inputs);
                 let decisions = decisions.into_iter().flatten();
                 log.borrow_mut()
@@ -1111,10 +1239,17 @@ impl Program<'_> {
                     let len = small(b)?;
                     let from = room(a, len)?;
                     let data = memory[from..from + len].to_vec();
-                    return Some(if op.byte == 0xf3 {
-                        End::Return(data)
-                    } else {
-                        End::Revert(data)
+                    return Some(match *outcome {
+                        _ if op.byte == 0xf3 => End::Return(data),
+                        Outcome::Any(asked, size)
+                            if size == len && len > 0 && data == sources.returned(outcome, len) =>
+                        {
+                            if let Some(log) = log {
+                                forget_copy(&mut log.borrow_mut());
+                            }
+                            End::Forwarded(asked)
+                        }
+                        _ => End::Revert(data),
                     });
                 }
                 0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
@@ -1180,11 +1315,14 @@ impl Program<'_> {
                 0x38 => literal(Word::new(self.code.len() as u128)),
                 0x3b => {
                     let address = sources.term(&address(a));
-                    sources.word(Source::CodeSize(address), 32)
+                    let since = sources.last_call(*state);
+                    sources.word(Source::CodeSize(address, since), 32)
                 }
                 0x3d => match *outcome {
                     Outcome::Nothing => literal(Word::ZERO),
-                    Outcome::Words(_, len) | Outcome::Short(len) => literal(Word::new(len as u128)),
+                    Outcome::Words(_, len) | Outcome::Short(len) | Outcome::Any(_, len) => {
+                        literal(Word::new(len as u128))
+                    }
                     Outcome::Failed(call) | Outcome::Copied(call, _) => {
                         sources.word(Source::FailureSize(call), 32)
                     }
@@ -1197,7 +1335,7 @@ impl Program<'_> {
                             }
                             *outcome = Outcome::Copied(call, small(a)?);
                         }
-                        Outcome::Words(_, len) | Outcome::Short(len) => {
+                        Outcome::Words(_, len) | Outcome::Short(len) | Outcome::Any(_, len) => {
                             let (from, count) = (small(b)?, small(c)?);
                             // Reading more than there is fails, and all gas is lost.
                             let end = from.checked_add(count).filter(|&end| end <= len)?;
@@ -1214,23 +1352,48 @@ impl Program<'_> {
                     sources.others += 1;
                     sources.word(Source::Gas(sources.others), 32)
                 }
-                0xfa => {
+                0xf1 | 0xfa => {
+                    let (value, [c, d, e, f]) = match (op.byte, &inputs) {
+                        (0xf1, [_, _, value, rest @ ..]) => (*value, rest),
+                        (_, [_, _, rest @ .., _]) => (literal(Word::ZERO), rest),
+                    };
+                    let kind = match op.byte {
+                        0xfa => Kind::Static,
+                        _ if sources.is_stipend(a, &value, answers) => Kind::Send,
+                        _ => Kind::Call,
+                    };
                     let is_all_gas = (sources.run(a))
                         .is_some_and(|run| run.len == 32 && matches!(run.source, Source::Gas(_)));
                     let size = small(f)?;
-                    // The other contract may ask this one, which answers differently after a write.
-                    if !is_all_gas || !size.is_multiple_of(32) || *state != 0 {
+                    if !(is_all_gas || kind == Kind::Send) || !size.is_multiple_of(32) {
                         return None;
                     }
                     let len = small(d)?;
                     let from = room(c, len)?;
                     let to = room(e, size)?;
                     let request = Request {
+                        kind,
+                        state: *state,
                         target: address(b),
+                        value,
                         data: memory[from..from + len].to_vec(),
                         words: size / 32,
                     };
+                    *budget = budget.checked_sub(len / 4)?;
                     let asked = sources.call(request);
+                    if kind != Kind::Static {
+                        *effects += 1;
+                        if *effects > MAX_EFFECTS {
+                            return None;
+                        }
+                        *state = sources.state_behind(asked);
+                    }
+                    if kind != Kind::Static && size == 0 {
+                        *outcome = Outcome::Any(asked, call.behind);
+                        stack.push(sources.word(Source::Sent(asked), 1));
+                        let end = self.go_on(path, call, sources, budget, forks)?;
+                        return Some(End::Sent(asked, Box::new(end)));
+                    }
                     *forks = forks.checked_sub(1)?;
                     *budget =
                         budget.checked_sub(5 * (path.stack.len() + path.memory.len() / 32))?;
@@ -1262,14 +1425,18 @@ impl Program<'_> {
                 0x30 | 0x32 | 0x33 | 0x41 => sources.word(Source::Environment(op.byte), 20),
                 0x3a | 0x42 | 0x43 | 0x45 | 0x46 => sources.word(Source::Environment(op.byte), 32),
                 0x31 | 0x3f | 0x40 => {
-                    let about = if op.byte == 0x40 { *a } else { address(a) };
+                    let (about, since) = match op.byte {
+                        0x40 => (*a, 0),
+                        _ => (address(a), sources.last_call(*state)),
+                    };
                     let about = sources.term(&about);
-                    sources.word(Source::About(op.byte, about), 32)
+                    sources.word(Source::About(op.byte, about, since), 32)
                 }
                 0x47 => {
                     let this = sources.word(Source::Environment(0x30), 20);
                     let this = sources.term(&this);
-                    sources.word(Source::About(0x31, this), 32)
+                    let since = sources.last_call(*state);
+                    sources.word(Source::About(0x31, this, since), 32)
                 }
                 0x50 | 0x5b => continue,
                 0x51 => {
@@ -1304,7 +1471,7 @@ impl Program<'_> {
                     if op.byte == 0x55 {
                         let (before, slot, word) = (*state, *a, *b);
                         let write = Write { before, slot, word };
-                        *state = sources.wrote(write);
+                        *state = sources.changed(Change::Write(write));
                         let state = *state;
                         let end = self.go_on(path, call, sources, budget, forks)?;
                         return Some(End::Wrote(state, Box::new(end)));
@@ -1593,8 +1760,8 @@ mod tests {
             "5f 54 56",                // a jump to a slot
             "6001 56",                 // a jump into a `PUSH`
             "5f 5f 5d",                // TSTORE
-            "5f 5f 5f 5f 5f 5f 5f f1", // CALL
-            "5f 5f 5f 5f 5f 5f fa",    // STATICCALL
+            "5f 5f 5f 5f 5f 5f 5f f1", // CALL without gas
+            "5f 5f 5f 5f 5f 5f fa",    // STATICCALL without gas
             "5f 5f 5f f0",             // CREATE
             "5f ff",                   // SELFDESTRUCT
             "50",                      // nothing on the stack
@@ -1610,6 +1777,87 @@ mod tests {
         assert_eq!(follow("fe", &[], &mut 1000).0, Some(End::Invalid));
         assert!(follow("61ff", &[], &mut 1000).0.is_none());
         assert!(follow("5b", &[], &mut 1000).0.is_none());
+    }
+
+    /// What a slot, a balance, and the size of a code are may be something else after a `CALL`.
+    #[test]
+    fn a_call_begins_a_new_state() {
+        let call = "5f 5f 5f 5f 5f 33 5a f1 50";
+        let is_same = |ask: &str, between: &str| {
+            let (end, _) = follow(
+                &format!("{ask} {between} {ask} 14 5f 52 6020 5f f3"),
+                &[],
+                &mut 1000,
+            );
+            let mut end = end.unwrap();
+            while let End::Sent(_, next) | End::Wrote(_, next) = end {
+                end = *next;
+            }
+            let End::Return(data) = end else {
+                panic!("{end:?}");
+            };
+            data.last() == Some(&Byte::Literal(1))
+        };
+        for ask in ["6001 54", "33 31", "33 3f", "33 3b", "47"] {
+            assert!(is_same(ask, ""), "{ask}");
+            assert!(is_same(ask, "6007 6002 55"), "{ask}");
+            assert!(!is_same(ask, call), "{ask}");
+        }
+        // These are the same during the whole transaction.
+        for ask in ["6001 40", "42", "33"] {
+            assert!(is_same(ask, call), "{ask}");
+        }
+    }
+
+    /// `send` and `transfer` give 2300 gas if there is no value, which the EVM adds itself otherwise.
+    #[test]
+    fn a_stipend_depends_on_the_value() {
+        let kind = |gas: &str, value: &str| {
+            let code = format!("5f 5f 5f 5f {value} 33 {gas} f1 50 00");
+            let (end, sources) = follow(&code, &[], &mut 1000);
+            let Some(End::Sent(call, _)) = end else {
+                assert_eq!(end, None);
+                return None;
+            };
+            Some(sources.called(call).kind)
+        };
+        let of_slot = "5f 54 15 6108fc 02";
+        assert_eq!(kind(of_slot, "5f 54"), Some(Kind::Send));
+        assert_eq!(kind("6108fc", "5f"), Some(Kind::Send));
+        assert_eq!(kind("5f", "6001"), Some(Kind::Send));
+        assert_eq!(kind("5a", "5f 54"), Some(Kind::Call));
+        for (gas, value) in [
+            ("6108fc", "5f 54"),
+            ("5f", "5f 54"),
+            ("6108fc", "6001"),
+            ("5f", "5f"),
+            ("6108fd", "5f"),
+            ("5f 54 15 6108fd 02", "5f 54"),
+            (of_slot, "6001 5f 54 01"),
+            ("6103e8 5a 03", "5f"),
+        ] {
+            assert_eq!(kind(gas, value), None, "{gas} {value}");
+        }
+    }
+
+    /// Without data, a `REVERT` with it is one without any, wherever it is. Nothing else may differ.
+    #[test]
+    fn a_failure_without_data_looks_like_one_with_it() {
+        let forwarded = || End::Forwarded(1);
+        let empty = || End::Revert(Vec::new());
+        let sent = |end: End| End::Sent(1, Box::new(end));
+        let either = |yes: End, no: End| End::Either(Box::new(([ZERO; 32], [yes, no])));
+        assert!(empty().is_without_data(&forwarded()));
+        assert!(!forwarded().is_without_data(&empty()));
+        assert!(!End::Revert(vec![ZERO]).is_without_data(&forwarded()));
+        assert!(!End::Invalid.is_without_data(&forwarded()));
+        let some = sent(either(End::Return(Vec::new()), empty()));
+        assert!(some.is_without_data(&sent(either(End::Return(Vec::new()), forwarded()))));
+        assert!(!some.is_without_data(&sent(either(forwarded(), End::Return(Vec::new())))));
+        assert!(!some.is_without_data(&End::Sent(
+            2,
+            Box::new(either(End::Return(Vec::new()), forwarded()))
+        )));
     }
 
     /// The same words about the chain are the same source, and others are not.

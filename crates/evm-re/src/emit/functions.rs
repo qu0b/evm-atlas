@@ -160,7 +160,7 @@ pub(crate) fn write_functions(
     let mut logs = [false; 5];
     let mut texts = [false; 2];
     let mut divides = [false; 2];
-    let mut asks = [false; 4];
+    let mut asks = [false; 8];
     for row in rows {
         let func = row.func;
         let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
@@ -219,7 +219,7 @@ pub(crate) fn write_functions(
         }
         for (asks, needed) in asks
             .iter_mut()
-            .zip(body.as_ref().map_or([false; 4], |body| body.asks))
+            .zip(body.as_ref().map_or([false; 8], |body| body.asks))
         {
             *asks |= needed;
         }

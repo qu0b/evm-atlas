@@ -10,7 +10,7 @@ contract Lookalikes {
     mapping(uint256 => uint256) values;
     event Many(uint256[] numbers);
 
-    /// The other contract may read `count`.
+    // The first three have a body in the meantime, see `calling_bodies`.
     function asksAfter(address a) external { count = 1; other = Other(a).number(); }
     function sends(address payable a) external { count = 1; a.transfer(1); }
     function calls(address a) external { count = 1; (bool ok, ) = a.call(""); require(ok); }
