@@ -15,6 +15,12 @@
   version should show both spellings.
 - There are no official binaries of solc before 0.4.0, but JavaScript builds from 0.1.1 on.
   `scripts/dev/solc-from-soljson.cjs` makes them usable. Their number of optimizer runs is always 200.
+- Result: 124 of 129 contracts reach T0 or T1. Three are Fe, one needs an unreleased Solar. One, of solc
+  0.2.1, has the right functions and another layout.
+- That one shows that old solc is not deterministic: the same source gives other code when it is
+  compiled again in the same process. A new process matched 71 of 72 contracts, a second compilation in
+  it fewer. So the wrapper compiles once. Trying several states, as for Vyper 0.3.4 to 0.3.7, would
+  help 1 contract.
 - Killed by: n/a
 - Worth retrying: no
 - Not covered: 0.1.1 and 0.1.2, which do not return the runtime code. Fe has no runner.
