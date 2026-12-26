@@ -89,7 +89,7 @@ impl Names<'_> {
 
 /// Where solc puts the next variable. A value goes behind the previous one if it fits into the same
 /// slot, and everything else starts a new slot.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Cursor {
     slot: u128,
     byte: u8,
@@ -111,14 +111,18 @@ impl Cursor {
         }
     }
 
-    /// Declare whatever is needed for a variable of type `ty` to be placed at `target`, which must
-    /// not be before the cursor. `declare` takes the type, a name, and a comment.
+    /// Declare whatever is needed for a variable of type `ty` to be placed at `target`. `declare` takes
+    /// the type, a name, and a comment. Returns whether it can be there: not if something was declared
+    /// there before, or if it would reach into the next slot.
     fn advance(
         &mut self,
         target: Self,
         ty: &StorageType,
         mut declare: impl FnMut(String, String, String),
-    ) {
+    ) -> bool {
+        if target < *self || target.placed(ty) != target {
+            return false;
+        }
         while self.placed(ty) != target {
             let Self { slot, byte } = *self;
             // An array starts a new slot by itself.
@@ -160,6 +164,7 @@ impl Cursor {
                 byte: 0,
             },
         };
+        true
     }
 }
 
@@ -183,10 +188,13 @@ fn spell(ty: &StorageType, id: &str, names: &mut Names<'_>, structs: &mut String
                     slot: field.word.into(),
                     byte: field.byte,
                 };
-                cursor.advance(target, &field.ty, |ty, name, comment| {
+                let is_free = cursor.advance(target, &field.ty, |ty, name, comment| {
                     let comment = comment.replace("slot", "word");
                     let _ = writeln!(members, "        {ty} {name}; // {comment}");
                 });
+                if !is_free {
+                    continue;
+                }
                 let ty = spell(&field.ty, id, names, structs);
                 let name = place_name(&format!("word_{:x}", field.word), field.byte);
                 let _ = writeln!(members, "        {ty} {name};");
@@ -318,10 +326,13 @@ pub(super) fn write_storage(
                 slot: index.into(),
                 byte,
             };
-            cursor.advance(target, &ty, |ty, name, comment| {
+            let is_free = cursor.advance(target, &ty, |ty, name, comment| {
                 let name = names.unique(name);
                 let _ = writeln!(lines, "    {ty} private {name}; // {comment}");
             });
+            if !is_free {
+                continue;
+            }
             let spelled = spell(&ty, &id, &mut names, &mut structs);
             let name = names.unique(place_name(&base, byte));
             let _ = writeln!(
@@ -348,4 +359,82 @@ pub(super) fn write_storage(
     out.push_str(&lines);
     let _ = writeln!(out);
     declared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From every place to every place: either the variable gets there and what is declared fills
+    /// exactly what is in between, or it cannot be there and nothing is declared.
+    #[test]
+    fn a_variable_is_placed_where_it_should_be_or_not_at_all() {
+        let value = |size: u8| StorageType::Value(format!("uint{}", 8 * u32::from(size)), size);
+        let two_words = StorageType::Fixed(value(32).into(), 2);
+        let types = [value(1), value(20), value(32), StorageType::Text, two_words];
+        let places = || (0..4).flat_map(|slot| (0..32).map(move |byte| Cursor { slot, byte }));
+        let bytes = |from: Cursor, to: Cursor| {
+            (32 * to.slot + u128::from(to.byte)) - (32 * from.slot + u128::from(from.byte))
+        };
+        for ty in &types {
+            let size = match ty {
+                StorageType::Value(_, size) => *size,
+                _ => 32,
+            };
+            for (from, target) in places().flat_map(|from| places().map(move |to| (from, to))) {
+                let mut cursor = from;
+                let mut filled = 0;
+                let mut gaps = 0;
+                let is_there = cursor.advance(target, ty, |ty, _, _| {
+                    gaps += 1;
+                    assert!(gaps <= 3, "{from:?} {target:?}");
+                    filled += match ty.strip_prefix("uint256[") {
+                        Some(len) => 32 * len.trim_end_matches(']').parse::<u128>().unwrap(),
+                        None => ty["uint".len()..].parse::<u128>().unwrap() / 8,
+                    };
+                });
+                assert_eq!(is_there, from <= target && target.byte + size <= 32);
+                if !is_there {
+                    assert_eq!((cursor, gaps), (from, 0));
+                    continue;
+                }
+                // solc itself leaves the rest of a slot empty if the next variable does not fit.
+                let skipped = bytes(from, target) - filled;
+                assert!(skipped < 32, "{from:?} {target:?} {ty:?}");
+                assert!(skipped == 0 || from.byte > 0);
+                assert!(cursor > target);
+            }
+        }
+    }
+
+    /// The walks should not find such members, but one that did made this declare gaps without an end.
+    #[test]
+    fn members_that_overlap_are_left_out() {
+        let word = || StorageType::Value("uint256".to_string(), 32);
+        let field = |word, byte, ty| Field { word, byte, ty };
+        let inner = StorageType::Struct((0..3).map(|n| field(n, 0, word())).collect());
+        let fields = vec![
+            field(0, 0, word()),
+            field(1, 0, inner),
+            field(2, 0, word()),
+            field(3, 8, word()),
+            field(4, 0, word()),
+        ];
+        // Without this, a mistake would show as a test that takes all memory.
+        let mut behind = Cursor { slot: 4, byte: 0 };
+        let second = Cursor { slot: 2, byte: 0 };
+        assert!(!behind.advance(second, &word(), |ty, _, _| panic!("{ty}")));
+        let no_room = Cursor { slot: 4, byte: 8 };
+        assert!(!behind.advance(no_room, &word(), |ty, _, _| panic!("{ty}")));
+        let taken = BTreeSet::new();
+        let mut names = Names {
+            taken: &taken,
+            used: BTreeSet::new(),
+        };
+        let mut structs = String::new();
+        spell(&StorageType::Struct(fields), "1", &mut names, &mut structs);
+        let outer = "    struct Slot_1_Value_2 {\n        uint256 word_0;\n        \
+                     Slot_1_Value word_1;\n        uint256 word_4;\n    }\n";
+        assert!(structs.ends_with(outer), "{structs}");
+    }
 }

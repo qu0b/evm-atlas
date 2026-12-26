@@ -639,6 +639,14 @@ impl Layout<'_> {
             ty: word(),
         };
         fields.insert(0, first);
+        // Releases before 0.3.0 keep a struct in this one behind a hash of its own, so it takes one word
+        // here. solc puts its members in place, where the next member of this one can already be.
+        for next in 1..fields.len() {
+            let room = fields[next].word.saturating_sub(fields[next - 1].word);
+            if fields[next - 1].ty.slots() > room {
+                fields[next - 1].ty = value(Kind::Full);
+            }
+        }
         StorageType::Struct(fields)
     }
 }
@@ -1357,5 +1365,41 @@ mod tests {
         let element = format!("33 {base} 600435 01 55");
         let found = mapping(&format!("{first} {second} {element} 00"));
         assert_eq!(found, to(value(Kind::Full)));
+    }
+    /// Whatever is in the words behind a member of a struct is no part of that member.
+    #[test]
+    fn a_struct_in_a_struct_leaves_the_next_member_its_word() {
+        // keccak256(1 . caller), the hash of that, and the hash of the word behind that
+        let new = "60015f52 33602052 60405f20";
+        let old = format!("{new} 5f52 60205f20");
+        let own = format!("{old} 6001 01 5f52 60205f20");
+        let field = |word, ty| Field { word, byte: 0, ty };
+        let full = || value(Kind::Full);
+        let address = || value(Kind::Address);
+        let members = |fields: Vec<Field>| {
+            let members = StorageType::Struct(fields);
+            Some(StorageType::Mapping("address".to_string(), members.into()))
+        };
+        for (base, inner) in [(old.as_str(), own), (new, format!("{new} 6001 01"))] {
+            let inner = format!("42 {inner} 6001 01 55");
+            let next = format!("33 {base} 6002 01 55");
+            let last = format!("33 {base} 6003 01 55");
+            let expected = members(vec![
+                field(0, full()),
+                field(1, full()),
+                field(2, address()),
+                field(3, address()),
+            ]);
+            for body in [
+                format!("{inner} {next} {last} 00"),
+                format!("{last} {next} {inner} 00"),
+            ] {
+                assert_eq!(mapping(&body), expected, "{body}");
+            }
+            // Nothing else is in the second word of the inner struct.
+            let two = StorageType::Struct(vec![field(0, full()), field(1, full())]);
+            let expected = members(vec![field(0, full()), field(1, two), field(3, address())]);
+            assert_eq!(mapping(&format!("{inner} {last} 00")), expected);
+        }
     }
 }
