@@ -381,6 +381,15 @@ fn a_word_that_is_shifted_and_shifted_back_is_cleaned() {
         ("6060 1c 6060 1b", "?"),
         // Something else happened in between.
         ("6060 1b 5f54 01 6060 1c", "?"),
+        ("6060 1b 6001 17 6060 1c", "?"),
+        ("6060 1b 19 6060 1c", "?"),
+        // Another word was shifted left, and this one was not.
+        ("6060 1b 5f54 6060 1c 90 50", "?"),
+        ("6060 1b 5f54 6060 1d 90 50", "uint256"),
+        ("5f54 6060 1b 90 6060 1c 90 50", "?"),
+        ("80 6060 1b 50 6060 1c", "?"),
+        // The word that was shifted left, although another one lies on top of it at first.
+        ("6060 1b 5f54 90 6060 1c 90 50", "address"),
     ] {
         let found = returned(&encode(&format!("5f54 {shifts}")));
         assert_eq!(found.as_deref(), Some(expected), "{shifts}");
