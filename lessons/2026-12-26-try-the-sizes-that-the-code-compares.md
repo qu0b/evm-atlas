@@ -15,12 +15,13 @@
   - Only change storage for comparisons behind a read, and answers for those behind a call. Without this, most
     rounds went into the checks of the ABI decoder.
   - Look at a place again once somebody answers. What the first round compared was the size of no answer.
-- Now 27 of 27 are noticed, 59 of 60 of the natural ones, and none of 60 pairs that do the same is called wrong.
+- Now 27 of 27 are noticed, all 60 of the natural ones (20 in three builds each), and none of 60 pairs that do the
+  same is called wrong.
 - Found at once by the random ones: a condition on the sum of two lengths, which nobody had listed.
 - Killed by: a score whose inputs do not depend on what is compared, and a precondition taken from the output that
   is judged.
 - Traps: engines take parameter types from signature databases. Generated functions have names that no database has, so
-  95 % of them had no body, and their "0 wrong" said little. Import `abi-names` first.
-- Still unseen: a valid text or list in the answer of a call, and lengths above 32 KB.
+  27 of 631 had a body, and their "0 wrong" said little. With the names of `abi-names` it is 214.
+- Still unseen: lengths above 32 KB, and functions that need a text from one contract and a number from another.
 - Evidence: `py/evm_atlas/arguments.py`, `py/evm_atlas/steering.py`, `py/evm_atlas/generated_sizes.py`,
   `py/tests/test_steering.py`

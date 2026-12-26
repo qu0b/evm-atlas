@@ -257,12 +257,14 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     too: the calls are made by that account. So is the ether that is sent to a `payable` function.
   - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
     argument without code. So the first call to each address and selector puts a stand-in there, for both
-    codes. In turn it returns ones, returns numbers that all differ, refuses, and has no code. After that, its
+    codes. In turn it returns ones, returns numbers that all differ, returns a valid text or list with three items,
+    refuses, and has no code. After that, its
     answers are steered like storage. There are up to 6 more rounds. The caller accepts or refuses ether, and the
     contract gets some to send. An argument that names address zero or the contract itself names somebody else
     then. `answers` in `failures` lists all this as address, selector, words, and the
     number of bytes that are returned.
-  - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached.
+  - All calls that are new in a round get the same kind of answer. So a function that needs a flag from one contract
+    and a text from another can stay out of reach, and so does one that expects two texts, or a list of texts.
   - Nobody notices a slot that is read or written behind a call instead of in front of it, unless somebody looks
     at the storage and changes it during the call. So functions that are the `same` run again in up to 2 states, and
     now everybody who is called first logs and changes the slots that the original code uses, and sends one wei.

@@ -44,6 +44,8 @@ class Answer(NamedTuple):
 
 
 ACCEPT = (1,) * _WORDS  # `true`, and valid for each type of one word
+# A `string`, `bytes`, and a list of numbers or addresses: it begins behind this word and has 3 items.
+LISTED = (32, 3, *ACCEPT[2:])
 
 
 def numbers(address: str, selector: str) -> tuple[int, ...]:
@@ -143,8 +145,8 @@ def new_answers(
 ) -> list[tuple[Answer, ...]]:
     """Return the answers with those for what was `asked` and has none yet, the best ones first.
 
-    First everything is accepted, then all numbers differ, and then one kind of call after the other
-    is refused, or has nobody to answer it. Calls with the same selector are of one kind, because each
+    First everything is accepted, then all numbers differ, then all return a text or list, and then one
+    kind of call after the other is refused, or has nobody to answer it. Calls with the same selector are of one kind, because each
     of several calls to a function can name its own contract. The `caller` of the function can only
     accept or refuse ether, and the `account` only looks at its own.
     """
@@ -162,9 +164,14 @@ def new_answers(
 
     found = [answered(lambda *_: ACCEPT)]
     if any(len(selector) == 10 for _, selector in new):
-        found.append(
-            answered(lambda a, s: numbers(a, s) if len(s) == 10 and a != caller else ACCEPT)
-        )
+        for words in (numbers, lambda *_: LISTED):
+            found.append(
+                answered(
+                    lambda a, s, words=words: (
+                        words(a, s) if len(s) == 10 and a != caller else ACCEPT
+                    )
+                )
+            )
     for refused in dict.fromkeys(kind(*one) for one in new if one[0] != account):
         if refused != (PRESENT, True):
             found.append(

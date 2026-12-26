@@ -11,6 +11,7 @@ from test_steering import run_tracer, word
 
 from evm_atlas import behavior_truth
 from evm_atlas.abi_calls import call_back, driver, forwarder
+from evm_atlas.arguments import decode
 from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
@@ -23,12 +24,13 @@ from evm_atlas.behavior_truth import (
     replay_steered,
     rewrites_shown,
 )
-from evm_atlas.call_truth import shape
+from evm_atlas.call_truth import compare, shape
 from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.split import instructions
 from evm_atlas.stand_ins import (
     ACCEPT,
+    LISTED,
     PLAIN,
     PRESENT,
     Answer,
@@ -134,6 +136,7 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
     assert [[answer.words for answer in answers[1:]] for answers in found] == [
         [ACCEPT, ACCEPT, ACCEPT],
         [ACCEPT, numbers(TOKEN, SEND), ACCEPT],
+        [ACCEPT, LISTED, ACCEPT],
         [None, ACCEPT, ACCEPT],  # it has no code
         [ACCEPT, None, ACCEPT],
         [ACCEPT, ACCEPT, None],
@@ -146,9 +149,18 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
     assert new_answers([(EOA, ASK)], (), EOA, A)[1] == (Answer(EOA, ASK, ACCEPT),)
 
 
+def test_a_text_or_list_is_valid_for_every_type_that_has_items():
+    data = Answer(TOKEN, ASK, LISTED).data
+    for name in ("string", "bytes", "uint256[]", "address[]", "bool[]", "uint8[]"):
+        members = [shape({"type": name})]
+        ((found,), end) = decode(members, data)
+        assert len(found) == 3 and end <= len(data)
+        assert compare(members, data[:end]) == "fit"
+
+
 def test_calls_of_one_kind_are_refused_together():
     asked = [(TOKEN, SEND), (OTHER, SEND), (TOKEN, PLAIN), (EOA, PLAIN), (A, PRESENT)]
-    refusals = new_answers(asked, (), EOA, A)[2:]
+    refusals = new_answers(asked, (), EOA, A)[3:]
     assert [[answer.words is None for answer in answers] for answers in refusals] == [
         [True, True, False, False, False],
         [False, False, True, False, False],  # the caller may be the second one who gets ether
@@ -455,6 +467,14 @@ def spread_wrong(ask, *_):
     return (None if None in (first, second) else first + 2 * second), []
 
 
+def listed(ask, *_):
+    return (7 if ask(TOKEN, ASK) == 32 else None), []  # what decodes a text refuses anything else
+
+
+def listed_wrong(ask, *_):
+    return (8 if ask(TOKEN, ASK) == 32 else None), []
+
+
 def ignored(ask, *_):
     return (None if ask(TOKEN, ASK) is None else 7 + (ask(TOKEN, SEND) is None)), []
 
@@ -567,6 +587,7 @@ def itself_wrong(ask, *_):
         (held, held_wrong),  # only if the other contract answers with 500
         (paid, paid_wrong),  # only if the caller refuses the ether
         (spread, spread_wrong),  # only if two answers differ
+        (listed, listed_wrong),  # only if somebody returns a text or a list
         (ignored, ignored_wrong),  # only if the second of two calls is refused
         (stored, stored_wrong),  # only if the empty slot is filled, and somebody stands there
         (behind, behind_wrong),  # only if the first call is answered and the argument is 9
