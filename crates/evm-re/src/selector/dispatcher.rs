@@ -791,13 +791,15 @@ impl Machine {
     }
 
     /// Note what the first of `insns`, which is about to run, does with chain state.
-    fn note_effects(&mut self, insns: &[Instruction], library_check: Option<usize>) {
-        if !is_gas_argument(insns)
-            && !calls_builtin(self, &insns[0])
-            && library_check != Some(insns[0].pc)
-        {
-            self.effects.writes |= insns[0].opcode.is_state_modifying;
-            self.effects.reads |= insns[0].opcode.is_state_reading;
+    fn note_effects(&mut self, insns: &[Instruction], block: &crate::cfg::BasicBlock, at: usize) {
+        let insn = &insns[at];
+        let stateless = is_gas_argument(&insns[at..block.insn_end])
+            || calls_builtin(self, insn)
+            // solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
+            || block.start_pc == 0 && is_library_check(&insns[block.insn_start..block.insn_end], at);
+        if !stateless {
+            self.effects.writes |= insn.opcode.is_state_modifying;
+            self.effects.reads |= insn.opcode.is_state_reading;
         }
     }
 
@@ -914,8 +916,6 @@ struct Walker<'a> {
     found: Dispatcher,
     /// Constants compared with the selector, whatever the result is used for.
     candidates: BTreeSet<u32>,
-    /// Where solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
-    library_check: Option<usize>,
 }
 
 /// Work left for the walks that run once per function.
@@ -1318,22 +1318,26 @@ fn operands<const N: usize>(
     found
 }
 
-/// The `ADDRESS` with which a solc library starts: before dispatching, it compares the result with its
-/// own address, which deployment patched into the code, to tell delegated calls from direct ones.
-pub(super) fn library_check(insns: &[Instruction], cfg: &ControlFlowGraph) -> Option<usize> {
-    let entry = cfg.blocks.get(&0)?;
-    let is_address = |i: &Instruction| i.opcode.byte == 0x30;
-    let is_patched = |i: &Instruction| matches!(i.opcode.byte, 0x73 | 0x7f);
-    insns[entry.insn_start..entry.insn_end]
-        .windows(3)
-        .find_map(|w| match w {
-            [a, b, eq] if eq.opcode.byte == 0x14 => match (is_address(a), is_address(b)) {
-                (true, false) if is_patched(b) => Some(a.pc),
-                (false, true) if is_patched(a) => Some(b.pc),
-                _ => None,
-            },
-            _ => None,
-        })
+/// Whether the runtime is a solc library.
+pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
+    cfg.blocks.get(&0).is_some_and(|entry| {
+        let insns = &insns[entry.insn_start..entry.insn_end];
+        (0..insns.len()).any(|at| is_library_check(insns, at))
+    })
+}
+
+/// Whether the instruction `at` this place in the first block is the `ADDRESS` with which a solc library
+/// starts: before dispatching, it compares the result with its own address, which deployment patched into
+/// the code, to tell delegated calls from direct ones.
+fn is_library_check(first_block: &[Instruction], at: usize) -> bool {
+    let is = |at: usize, bytes: &[u8]| {
+        let insn = first_block.get(at);
+        insn.is_some_and(|insn| bytes.contains(&insn.opcode.byte))
+    };
+    let patched = [0x73, 0x7f];
+    is(at, &[0x30])
+        && (is(at + 1, &patched) && is(at + 2, &[0x14])
+            || at > 0 && is(at - 1, &patched) && is(at + 1, &[0x14]))
 }
 
 /// Evaluate the dispatcher of a runtime from PC 0.
@@ -1346,7 +1350,6 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         late: VecDeque::new(),
         found: Dispatcher::default(),
         candidates: BTreeSet::new(),
-        library_check: library_check(insns, cfg),
     };
     walker.enter(0, Machine::at_call_start(), History::default());
     walker.run();
@@ -1488,8 +1491,7 @@ impl Walker<'_> {
                     return;
                 }
                 let insn = &self.insns[path.insn];
-                path.machine
-                    .note_effects(&self.insns[path.insn..block.insn_end], self.library_check);
+                path.machine.note_effects(self.insns, block, path.insn);
                 step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
@@ -1591,8 +1593,7 @@ impl Walker<'_> {
             for at in block.insn_start..block.insn_end {
                 let insn = &self.insns[at];
                 *budget = budget.checked_sub(1)?;
-                path.machine
-                    .note_effects(&self.insns[at..block.insn_end], self.library_check);
+                path.machine.note_effects(self.insns, block, at);
                 let step = execute(self.code, &mut path.machine, insn);
                 path.machine.assume(call, insn);
                 let (target, condition) = match step {

@@ -123,7 +123,7 @@ fn describe_functions(
     dispatcher: &Dispatcher,
 ) -> Vec<FunctionEntry> {
     let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
-    let library = dispatcher::library_check(insns, cfg).is_some();
+    let library = dispatcher::is_solidity_library(insns, cfg);
     let effects_of = |blk: &BasicBlock, builtin_calls: &BTreeSet<usize>| {
         let block = &insns[blk.insn_start..blk.insn_end];
         let (writes, reads) = dispatcher::state_access(block, builtin_calls);
