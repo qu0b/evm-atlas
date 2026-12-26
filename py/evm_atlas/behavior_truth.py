@@ -334,11 +334,11 @@ def replay_steered(
         storage = accounts.get(first.account, {}).get("storage", {})
         datas = other_arguments(compared, members, [call.data for call in group])
         changes = [
-            (at, [first._replace(value=0, data=data) for data in datas[at : at + MAX_TOGETHER]])
+            (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
         ]
         empty = {slot: _FILLING for slot, word in storage.items() if int(word, 16) == 0}
-        for rank, slot, word in other_storage(compared, {**storage, **stored}):
+        for rank, slot, word in other_storage(compared, storage):
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, slot: word}.items()))

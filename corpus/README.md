@@ -168,10 +168,16 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
   - Calls that only return zeros are repeated with something in the empty slots that the original code read,
     the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
-    `filled_slots` in `failures` names these slots.
+    `stored` in `failures` lists the slots that differ from the chain.
+  - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So functions
+    whose body has a condition get up to 8 more rounds: the operands that the **original** code compares are
+    traced, and the value on one side is written into the argument or slot where the other side came from, also
+    one more and one less. Comparisons that nothing reached before are steered in turn.
+    `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
   - It takes `--contracts` of them, equally many of each compiler, so totals are not those of the catalog:
-    read `by_stratum`. At most 3 bodies per contract are run, those with arguments first. The others are
-    `not_chosen`, and `coverage` is then null. `have_body` is the share of functions with a body, run or not.
+    read `by_stratum`. At most 3 bodies per contract are run, those with conditions
+    first, then those with arguments. The others are `not_chosen`, and `coverage` is then null. `have_body` is
+    the share of functions with a body, run or not.
   - These calls are made by a small contract in the place of the caller, one after the other. So `msg.sender`
     is not `tx.origin`, and a call sees what the ones before it changed. A caller that is itself a contract
     in the original state does not answer if it is called back.

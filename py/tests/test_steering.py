@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import pytest
-from test_abi_calls import OWNER, ZERO, run_driver, together
+from test_abi_calls import (
+    ENTRIES,
+    OWNER,
+    SELECTORS,
+    ZERO,
+    Node,
+    run_driver,
+    together,
+    verified_catalog,
+)
+from test_behavior_truth import function, tree
 from test_flow_truth import A
 
-from evm_atlas.behavior_truth import _MAX_STATES, Execution, judge, replay_steered
+from evm_atlas import behavior_truth
+from evm_atlas.behavior_truth import (
+    _FILLING,
+    Execution,
+    Outcome,
+    judge,
+    replay_steered,
+)
 from evm_atlas.call_truth import shape
+from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.steering import (
     _MAX_CHANGES,
@@ -210,6 +228,28 @@ def nested_wrong(first, second, argument):
     return int(first == argument), []
 
 
+def locked(first, second, argument):
+    seen = [(1, "EQ", first, 9, SLOT)]
+    if first == 9:
+        seen.append((2, "EQ", second, 8, SECOND))
+        if second == 8:
+            seen.append((3, "EQ", argument, 7))
+            return (6 if argument == 7 else 5), seen
+    return 5, seen
+
+
+def locked_wrong(first, second, _):
+    return 5, []
+
+
+def amount(first, second, _):
+    return (second if first <= NOW else 0), [(1, "GT", first, NOW, SLOT)]
+
+
+def amount_wrong(first, second, _):
+    return (second if first < NOW else 0), []
+
+
 @pytest.mark.parametrize(
     ("original", "skeleton", "verdict"),
     [
@@ -217,16 +257,66 @@ def nested_wrong(first, second, argument):
         (ended, ended_wrong, "wrong"),  # only at the very second
         (nested, nested, "same"),
         (nested, nested_wrong, "wrong"),  # only behind the first condition
+        (locked, locked, "same"),
+        (locked, locked_wrong, "wrong"),  # only if two slots and the argument are right together
+        (amount, amount, "same"),
+        (amount, amount_wrong, "wrong"),  # only at the very second, and if there is an amount
     ],
 )
-def test_steered_calls_notice_wrong_conditions(original, skeleton, verdict):
+def test_steered_calls_notice_wrong_conditions(monkeypatch, original, skeleton, verdict):
+    monkeypatch.setattr(behavior_truth, "_MAX_STATES", 4)  # needs a good order
     node = Chain(original, skeleton)
     calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
     members = [shape({"type": "uint256"})]
     pairs = replay_steered(node, calls, members, b"\x01", b"\x02", "0x00000000")
     assert judge(pair for _, pair in pairs) == verdict
     assert calls[0] not in [call for call, _ in pairs], "those have been replayed before"
-    assert node.requests <= 4 * _MAX_STATES + 2
+    assert node.requests <= 4 * 4
+
+
+def test_the_same_place_is_not_steered_again_and_again(monkeypatch):
+    monkeypatch.setattr(behavior_truth, "_MAX_STATES", 100)
+    node = Chain(nested, nested)
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
+    members = [shape({"type": "uint256"})]
+    replay_steered(node, calls, members, b"\x01", b"\x02", "0x00000000")
+    assert node.requests < 4 * 30, "it has to run out of places"
+
+
+def test_other_empty_slots_are_tried_empty_and_filled():
+    calls = [Execution(9, A, OWNER, 0, bytes(36))]
+    pairs = replay_steered(Chain(ended, ended), calls, [], b"\x01", b"\x02", "0x00000000")
+    states = [dict(call.stored) for call, _ in pairs]
+    assert states[:2] == [{SLOT: word(NOW + 1), SECOND: _FILLING}, {SLOT: word(NOW + 1)}]
+
+
+def test_functions_with_conditions_come_first_and_are_steered(tmp_path, monkeypatch):
+    names = ["owner", "right", "wrong", "many"]
+    code = b"\x01\x02"
+    db = verified_catalog(tmp_path / "v.db", [(code, [ENTRIES[n] for n in names], "0.4.11")])
+    chosen = max(names, key=lambda name: SELECTORS[name])  # the last one otherwise
+    branch = {"nodeType": "IfStatement"}
+    bodies = [
+        function(n, SELECTORS[n], 1, statement=branch if n == chosen else None) for n in names
+    ]
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    monkeypatch.setattr(behavior_truth, "_MAX_BODIES", 1)
+    steered = []
+
+    def differs(_, calls, members, *codes):
+        steered.append((calls[0].data, members, *codes))
+        found = Outcome(True, "0x", [], {})
+        return [(calls[0], [found, found._replace(succeeded=False)])]
+
+    monkeypatch.setattr(behavior_truth, "replay_steered", differs)
+    node = Node({"0x" + code.hex(): {}, "0xaa": {}})
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
+    selector = SELECTORS[chosen]
+    assert steered == [(bytes.fromhex(selector[2:]), [], code, b"\xaa", selector)]
+    assert (report["wrong"], report["not_chosen"], report["same"]) == (1, 3, 0)
+    assert report["conditional"] == {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0}
 
 
 def test_a_node_that_cannot_trace_leaves_the_other_calls():
