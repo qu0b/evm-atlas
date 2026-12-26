@@ -1,5 +1,7 @@
 //! Offline integration coverage for `evm_re::ir` storage/error recovery.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
@@ -592,9 +594,7 @@ fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     }
     code.resize(TARGET_LEN, 0x00); // STOP padding to exactly 24 KiB
 
-    let started = Instant::now();
-    let sym = analyze(&code);
-    let elapsed = started.elapsed();
+    let (sym, elapsed) = timing::timed(|| analyze(&code));
 
     assert!(sym.storage_slots.is_empty());
     assert!(sym.revert_selectors.is_empty());
