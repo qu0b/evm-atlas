@@ -5,7 +5,9 @@
 //! that of the parameters, and cuts or checks each value that is narrower than a word:
 //! - ABI coder v2 and Vyper reject a value with unused bits set, so what is not checked uses all bits.
 //! - ABI coder v1 clears the unused bits when it loads the value. A value that is used as it is uses
-//!   all bits, and one that is never used says nothing.
+//!   all bits, and one that is never used says nothing. It loads each value once and first, so what assembly does
+//!   with the same word of the calldata later says nothing either.
+//! - solc before 0.4.7 clears them only where they matter, which is not in arithmetic.
 //!
 //! ABI coder v1 copies arrays to memory as they are, and solc does not clean what it loads from there. Then
 //! the element is followed to where it is used. Arithmetic, and a copy of the whole array, say nothing.
@@ -90,6 +92,14 @@ impl Cleanup {
         }
     }
 
+    /// The type of which this is the largest number.
+    fn from_limit(limit: &Word) -> Option<Self> {
+        if *limit == ONE {
+            return Some(Self::Uint(1));
+        }
+        Self::from_mask(limit).filter(|cleanup| matches!(cleanup, Self::Uint(_)))
+    }
+
     fn name(self) -> String {
         match self {
             Self::Bool | Self::Uint(1) => "bool".to_string(),
@@ -129,9 +139,11 @@ enum Value {
     Raw(WordId),
     Cleaned(WordId, Cleanup),
     IsZero(WordId),
-    /// Whether a word of the calldata is one of the first few numbers, or whether it is not. `true` if it was
-    /// compared with the last of them, as solc does with an enum, and not with their count.
-    Member(WordId, bool),
+    /// Whether a word of the calldata is one of the first few numbers, or whether it is not, and their count.
+    /// `true` if it was compared with the last of them, as solc does with an enum, and not with their count.
+    Member(WordId, u16, bool),
+    /// Whether a word of the calldata is above the largest number of this type, which has more than one byte.
+    Above(WordId, Cleanup),
     /// A word of the calldata without its lowest bits.
     High(WordId, u16),
     /// A word of the calldata without its highest bits, at the high end.
@@ -173,6 +185,13 @@ struct Copied {
 }
 
 const ZERO: Value = Value::Const([0; 32]);
+const ONE: Word = {
+    let mut word = [0; 32];
+    word[31] = 1;
+    word
+};
+/// Operands of a condition that a decoder checks, of which nothing is left to find out.
+const PASSED_CHECK: (Value, Value) = (ZERO, Value::Unknown);
 
 fn number(n: usize) -> Value {
     let mut word = [0; 32];
@@ -222,6 +241,55 @@ fn log2(word: &Word) -> Option<u16> {
     (ones == 1).then(|| (8 * (31 - at) as u16) + word[at].trailing_zeros() as u16)
 }
 
+/// What code that checks no value shows of a type.
+#[derive(Debug, Clone, Copy, Default)]
+struct Uses {
+    /// The code clears the bits that this type does not have.
+    cleaned: Option<Cleanup>,
+    /// Cleaned in different ways, or in a way that several types share.
+    ambiguous: bool,
+    /// Used with all its bits.
+    used: bool,
+    /// Used with all its bits by [`is_loose`] instructions only, for which old solc does not clean a value.
+    used_loosely: bool,
+    /// Some of its bits are shifted out, so that they need no cleanup.
+    is_shifted: bool,
+}
+
+impl Uses {
+    fn clean(&mut self, cleanup: Cleanup) {
+        self.ambiguous |= self.cleaned.is_some_and(|other| other != cleanup);
+        self.cleaned = Some(cleanup);
+    }
+
+    fn join(mut self, other: Self) -> Self {
+        if let Some(cleanup) = other.cleaned {
+            self.clean(cleanup);
+        }
+        self.ambiguous |= other.ambiguous;
+        self.used |= other.used;
+        self.used_loosely |= other.used_loosely;
+        self.is_shifted |= other.is_shifted;
+        self
+    }
+
+    fn is_used(self) -> bool {
+        self.used || self.used_loosely
+    }
+
+    /// What the uses say to someone who knows how the compiler cleans.
+    fn read(mut self, compiler: Compiler) -> Self {
+        self.used |= self.used_loosely && compiler.cleans;
+        self.ambiguous |= self.is_shifted && compiler.cleans;
+        self
+    }
+
+    /// The type that all uses agree with, if it is narrower than a word.
+    fn narrow(self) -> Option<Cleanup> {
+        self.cleaned.filter(|_| !self.used && !self.ambiguous)
+    }
+}
+
 /// What the code does with one word of the calldata.
 #[derive(Debug, Clone, Copy, Default)]
 struct Evidence {
@@ -233,10 +301,16 @@ struct Evidence {
     /// It does so after something used all bits. The decoder of solc checks a value first, so this is a check in
     /// the source, as in `require(x == uint8(x))`.
     is_late_check: bool,
-    /// The code clears the bits that this type does not have.
-    cleaned: Option<Cleanup>,
-    /// Cleaned in different ways, or in a way that several types share.
-    ambiguous: bool,
+    /// The code rejects a value above the largest one of this type, in one condition with the size of the
+    /// calldata or with other checks. Only the decoder of Solar does so. Without its optimizer, it compares the value
+    /// on its own and cuts it off at the same limit afterwards.
+    limited: Option<Cleanup>,
+    /// The first limit that a value was compared with is the largest one of this type.
+    limit: Option<Cleanup>,
+    /// By any instruction that loads the word.
+    uses: Uses,
+    /// By the instruction that has loaded a parameter first.
+    first_uses: Uses,
     /// The code asks first whether it is below a small number, as it does with an enum.
     is_member: bool,
     /// If it is not, the code halts as solc does for a number that is no member of an enum.
@@ -247,14 +321,14 @@ struct Evidence {
     is_open: bool,
     /// Used as an amount, which an enum is not.
     is_number: bool,
+    /// Compared with a number other than zero, as nobody does with a `bool`.
+    is_compared: bool,
     /// Compared with a power of two, which is how Vyper checked values before 0.3.4.
     below: Option<Cleanup>,
     /// Compared with the largest or smallest `decimal`, as Vyper checked them before 0.3.4.
     is_decimal: bool,
     /// Vyper before 0.2.16 inverts a negative value, so that the bits above those of its type are zero.
     is_inverted: bool,
-    /// Used with all its bits.
-    used: bool,
     /// Calldata is read at this offset.
     is_offset: bool,
     /// Compared with 2^32 or 2^64, as solc does with offsets and lengths before it uses them.
@@ -278,35 +352,30 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn clean(&mut self, cleanup: Cleanup) {
-        self.ambiguous |= self.cleaned.is_some_and(|other| other != cleanup);
-        self.cleaned = Some(cleanup);
-    }
-
     fn join(self, other: Self) -> Self {
         let mut out = self;
-        if let Some(cleanup) = other.cleaned {
-            out.clean(cleanup);
-        }
+        out.uses = self.uses.join(other.uses);
+        out.first_uses = self.first_uses.join(other.first_uses);
+        out.limited = self.limited.or(other.limited);
+        out.limit = self.limit.or(other.limit);
         out.checked = self.checked.or(other.checked);
         out.is_shift_check |= self.checked.is_none() && other.is_shift_check;
         out.is_late_check |= self.checked.is_none() && other.is_late_check;
         out.below = self.below.or(other.below);
-        out.ambiguous |= other.ambiguous;
         out.is_member |= other.is_member;
         out.is_enum |= other.is_enum;
         out.is_decimal |= other.is_decimal;
         out.is_rejected |= other.is_rejected;
         out.is_open |= other.is_open;
         out.is_number |= other.is_number;
-        out.used |= other.used;
+        out.is_compared |= other.is_compared;
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
         out
     }
 
     fn check(&mut self, cleanup: Cleanup) {
-        self.is_late_check |= self.checked.is_none() && self.used;
+        self.is_late_check |= self.checked.is_none() && self.uses.is_used();
         self.checked.get_or_insert(cleanup);
     }
 
@@ -329,15 +398,35 @@ impl Evidence {
             .or(by_limit)
     }
 
+    /// The type that the decoder of Solar checks.
+    fn solar_check(&self) -> Option<Cleanup> {
+        // The number of an enum has one byte, and is compared with others.
+        let is_byte = self.uses.cleaned == Some(Cleanup::Uint(8));
+        let is_enum = is_byte && self.is_member && self.is_rejected;
+        let checked = (self.checked.or(self.limited)).or(is_enum.then_some(Cleanup::Uint(8)));
+        checked.map(|checked| match checked {
+            // An enum with two members is checked like a `bool`.
+            Cleanup::Uint(1) if is_byte || self.is_compared => Cleanup::Uint(8),
+            checked => checked,
+        })
+    }
+
     fn type_name(self, compiler: Compiler) -> String {
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
         let by_decoder = !(compiler.is_solc && (self.is_shift_check || self.is_late_check));
         let checked = (self.checked.filter(|_| by_decoder)).or(below.filter(|_| compiler.compares));
-        let cleanup = match (checked, self.cleaned) {
+        let checked = if compiler.is_solar {
+            self.solar_check()
+        } else {
+            checked
+        };
+        let cleanup = match checked {
             // The ABI calls it `decimal` or `fixed168x10`, which Solidity cannot declare.
             _ if self.is_decimal && !compiler.is_solc => Some(Cleanup::Int(168)),
-            (Some(checked), _) if compiler.checks => Some(checked),
+            Some(checked) if compiler.checks => Some(checked),
+            // An enum, or a limit in the source. Without its optimizer, Solar writes both in the same way.
+            _ if self.is_member && self.is_rejected && compiler.has_separate_checks => None,
             // An offset to data that is never read.
             _ if self.is_bounded && compiler.is_solc => None,
             // An enum, which the ABI calls `uint8`. The source can also convert a `uint256` to one, which no
@@ -353,8 +442,15 @@ impl Evidence {
                 let is_open = self.is_member && compiler.is_solc && !is_number;
                 (!is_open).then_some(Cleanup::Uint(256))
             }
-            _ if self.used => Some(Cleanup::Uint(256)),
-            (_, cleaned) => cleaned.filter(|_| !self.ambiguous),
+            // The decoder has loaded the word first. Assembly that loads it again gets all bits.
+            _ => (self.first_uses.read(compiler).narrow()).or_else(|| {
+                let uses = self.uses.read(compiler);
+                if uses.used {
+                    Some(Cleanup::Uint(256))
+                } else {
+                    uses.narrow()
+                }
+            }),
         };
         cleanup.map_or_else(|| UNKNOWN_TYPE.to_string(), Cleanup::name)
     }
@@ -365,10 +461,16 @@ struct Compiler {
     is_solc: bool,
     /// Values that are not of their type are rejected.
     checks: bool,
+    /// Otherwise their unused bits are cleared before anything else uses them. solc does so since 0.4.7.
+    cleans: bool,
     /// This is done by comparison with a power of two.
     compares: bool,
     /// The code asks for as much calldata as the parameters take, without what is behind an offset.
     asks_for_heads: bool,
+    /// The largest value of a type is a check, if it is where Solar puts it.
+    is_solar: bool,
+    /// Solar has built the code without its optimizer: each check is a condition of its own.
+    has_separate_checks: bool,
 }
 
 impl Compiler {
@@ -385,12 +487,23 @@ struct Loaded {
     parent: Option<WordId>,
     at: i64,
     repeated: bool,
+    /// The instruction that loads it. Only parameters are told apart by it.
+    pc: usize,
+    /// The same parameter, as another instruction has loaded it before. That one has the evidence.
+    first: Option<WordId>,
     evidence: Evidence,
 }
 
 /// The calldata as one function reads it.
 #[derive(Debug, Default)]
 struct Calldata {
+    /// The instruction that runs.
+    pc: usize,
+    /// An instruction has run that solc did not write before 0.4.10: those of later forks, `REVERT`, and
+    /// `INVALID`, for which it had jumped to no `JUMPDEST`.
+    is_recent: bool,
+    /// Several checks were one condition.
+    joins_checks: bool,
     /// The contract used up its steps before this function had its share. With a full share, a function
     /// gets past its decoder.
     is_cut_off: bool,
@@ -430,7 +543,7 @@ impl Calldata {
                     }
             });
             if to.is_some_and(|to| !to.repeated) && !is_copy {
-                self.evidence(word).used = true;
+                self.record(word, |uses| uses.used = true);
             }
         }
     }
@@ -495,8 +608,16 @@ impl Calldata {
     }
 
     fn load(&mut self, parent: Option<WordId>, at: i64, repeated: bool) -> Value {
-        let known = (self.words.iter())
-            .position(|w| (w.parent, w.at, w.repeated) == (parent, at, repeated));
+        let pc = self.pc;
+        let is_same = |w: &Loaded| (w.parent, w.at, w.repeated) == (parent, at, repeated);
+        let first = self.words.iter().position(is_same);
+        let known = match first {
+            Some(first) if parent.is_none() && self.words[first].pc != pc => {
+                let again = self.words.iter().position(|w| is_same(w) && w.pc == pc);
+                again.or((self.words.len() >= MAX_WORDS).then_some(first))
+            }
+            first => first,
+        };
         let id = known.unwrap_or(self.words.len());
         if known.is_none() {
             if id >= MAX_WORDS || at < 0 {
@@ -506,14 +627,32 @@ impl Calldata {
                 parent,
                 at,
                 repeated,
+                pc,
+                first: first.map(|first| first as WordId),
                 evidence: Evidence::default(),
             });
         }
         Value::Raw(id as WordId)
     }
 
+    /// The word that was loaded first from the place of this one.
+    fn first(&self, word: WordId) -> WordId {
+        self.words[usize::from(word)].first.unwrap_or(word)
+    }
+
+    /// What is known about the word, whichever instruction has loaded it.
     fn evidence(&mut self, word: WordId) -> &mut Evidence {
-        &mut self.words[usize::from(word)].evidence
+        let first = self.first(word);
+        &mut self.words[usize::from(first)].evidence
+    }
+
+    fn record(&mut self, word: WordId, change: impl Fn(&mut Uses)) {
+        let is_first = self.first(word) == word;
+        let evidence = self.evidence(word);
+        change(&mut evidence.uses);
+        if is_first {
+            change(&mut evidence.first_uses);
+        }
     }
 
     /// An element of an array in memory, as it was loaded.
@@ -524,17 +663,19 @@ impl Calldata {
     /// The value is an operand that the EVM takes for an address: it ignores all other bits.
     fn use_address(&mut self, value: Value) {
         if let Value::Raw(word) = value {
-            self.evidence(word).clean(Cleanup::Uint(160));
+            self.record(word, |uses| uses.clean(Cleanup::Uint(160)));
         }
     }
 
     /// The value is an operand of something that needs all bits of its type.
     fn use_value(&mut self, value: Value) {
         match value {
-            Value::Raw(word) => self.evidence(word).used = true,
-            Value::Cleaned(word, Cleanup::Bool) => self.evidence(word).clean(Cleanup::Bool),
+            Value::Raw(word) => self.record(word, |uses| uses.used = true),
+            Value::Cleaned(word, Cleanup::Bool) => {
+                self.record(word, |uses| uses.clean(Cleanup::Bool));
+            }
             // Not a condition, so it is not known what depends on it.
-            Value::Member(word, _) => self.evidence(word).is_open = true,
+            Value::Member(word, ..) => self.evidence(word).is_open = true,
             _ => {}
         }
     }
@@ -571,6 +712,8 @@ impl Calldata {
         .filter(|&(word, ..)| {
             matches!(value, Value::Pointer { .. }) || self.words[usize::from(word)].parent.is_none()
         })
+        // What lies behind an offset is the same, whichever instruction has loaded the offset.
+        .map(|(word, at, repeated)| (self.first(word), at, repeated))
     }
 
     fn load_at(&mut self, address: Value, selector: Word) -> Value {
@@ -655,7 +798,11 @@ impl Calldata {
                         repeated: false,
                     };
                 }
-                Value::Unknown | Value::IsZero(_) | Value::Member(..) | Value::High(..) => {
+                Value::Unknown
+                | Value::IsZero(_)
+                | Value::Member(..)
+                | Value::Above(..)
+                | Value::High(..) => {
                     let repeated = true;
                     return Value::Pointer { word, at, repeated };
                 }
@@ -770,7 +917,14 @@ impl Calldata {
                     }),
                 );
                 self.bound(word, log2(&limit));
-                return self.compare_member(word, offset(&limit).map(|last| last + 1), true);
+                let largest = Cleanup::from_limit(&limit);
+                let evidence = self.evidence(word);
+                evidence.limit = evidence.limit.or(largest);
+                let count = offset(&limit).map(|last| last + 1);
+                return match (self.compare_member(word, count, true), largest) {
+                    (Value::Unknown, Some(largest)) => Value::Above(word, largest),
+                    (member, _) => member,
+                };
             }
             _ => {
                 for (end, size) in [(a, b), (b, a)] {
@@ -803,14 +957,12 @@ impl Calldata {
     /// An enum has 2 to 256 members, and its value is checked before it is used.
     fn compare_member(&mut self, word: WordId, count: Option<usize>, is_last: bool) -> Value {
         let evidence = self.evidence(word);
-        let is_small = count.is_some_and(|count| (2..=256).contains(&count));
-        evidence.is_member |= !evidence.used && is_small;
-        evidence.used = true;
-        if is_small {
-            Value::Member(word, is_last)
-        } else {
-            Value::Unknown
-        }
+        let count = count.filter(|count| (2..=256).contains(count));
+        evidence.is_member |= !evidence.uses.is_used() && count.is_some();
+        self.record(word, |uses| uses.used = true);
+        count.map_or(Value::Unknown, |count| {
+            Value::Member(word, count as u16, is_last)
+        })
     }
 
     /// With the largest value of a type, as Vyper did before 0.3.4.
@@ -838,6 +990,19 @@ impl Calldata {
         }
     }
 
+    /// The value is an operand of `op`.
+    fn use_operand(&mut self, op: u8, value: Value) {
+        let is_number = matches!(op, 0x01..=0x03 | 0x1b);
+        match value {
+            Value::Raw(word) if is_loose(op) => {
+                self.record(word, |uses| uses.used_loosely = true);
+                self.evidence(word).is_number |= is_number;
+            }
+            _ if is_number => self.use_number(value),
+            _ => self.use_value(value),
+        }
+    }
+
     fn ask_for(&mut self, size: i64) {
         let size = size - SELECTOR_LEN;
         if size > 0 && size % 32 == 0 {
@@ -849,14 +1014,14 @@ impl Calldata {
     fn check(&mut self, a: Value, b: Value) -> bool {
         for (a, b) in [(a, b), (b, a)] {
             if let (Value::Raw(word), Value::Cleaned(same, cleanup)) = (a, b)
-                && word == same
+                && self.first(word) == self.first(same)
             {
                 self.evidence(word).check(cleanup);
                 return true;
             }
             // All bits above the sign are equal to it.
             if let (Value::Signed(word, bits), Value::Signed(same, more)) = (a, b)
-                && (word, bits + 1) == (same, more)
+                && (self.first(word), bits + 1) == (self.first(same), more)
                 && Cleanup::Int(more).is_type()
             {
                 self.evidence(word).check(Cleanup::Int(more));
@@ -884,16 +1049,37 @@ impl Calldata {
             Value::Joined(id) => {
                 // Each is looked at once, since `x | x` leads to the same operands twice.
                 let mut pending = vec![usize::from(id)];
+                let mut seen = Vec::new();
+                let mut limits = Vec::new();
+                let mut has_check = false;
                 while let Some(id) = pending.pop() {
-                    let (a, b) = std::mem::replace(&mut self.joined[id], (ZERO, ZERO));
+                    let nothing = (Value::Unknown, Value::Unknown);
+                    let (a, b) = std::mem::replace(&mut self.joined[id], nothing);
+                    seen.push(id);
                     for value in [a, b] {
                         match value {
                             Value::Joined(id) => pending.push(id.into()),
                             Value::High(..) | Value::Low(..) => {
                                 self.is_zero(value);
+                                has_check = true;
                             }
+                            // Of an enum, or of a type with one byte.
+                            Value::Member(word, count, _) => {
+                                limits.push((word, Cleanup::Uint(if count == 2 { 1 } else { 8 })));
+                            }
+                            Value::Above(word, limit) => limits.push((word, limit)),
+                            // That the calldata is too short, or a check that was looked at before.
+                            ZERO => has_check = true,
                             _ => {}
                         }
+                    }
+                }
+                if has_check {
+                    for id in seen {
+                        self.joined[id] = PASSED_CHECK;
+                    }
+                    for (word, limit) in limits {
+                        self.evidence(word).limited.get_or_insert(limit);
                     }
                 }
                 Value::Unknown
@@ -931,7 +1117,8 @@ impl Calldata {
                 .map_or(Value::Unknown, Value::Const);
         }
         if matches!(op, 0x03 | 0x14 | 0x18) && self.check(a, b) {
-            return Value::Unknown;
+            // Solar joins it with others.
+            return self.join(PASSED_CHECK.0, PASSED_CHECK.1);
         }
         if matches!(op, 0x10..=0x13) {
             if matches!(op, 0x12 | 0x13) {
@@ -946,18 +1133,24 @@ impl Calldata {
             (Value::Const(word), other) | (other, Value::Const(word)) => (Some(word), other),
             _ => (None, Value::Unknown),
         };
+        if let (0x14, Some(number), Value::Raw(word)) = (op, constant, other) {
+            self.evidence(word).is_compared |= number != [0; 32];
+        }
         // solc does not clean what it loads from memory. The low bits of these results do not depend on
         // the high bits of the operands, so it cleans the result, if at all.
-        let is_modular = matches!(op, 0x01..=0x03 | 0x16..=0x18 | 0x1b);
         let is_mask = op == 0x16 && constant.is_some();
-        if is_modular && !is_mask && (self.is_in_memory(a) || self.is_in_memory(b)) {
+        if is_modular(op) && !is_mask && (self.is_in_memory(a) || self.is_in_memory(b)) {
             return Value::Unknown;
         }
         let amount = |word: Word| offset(&word).filter(|n| *n < 256).map(|n| n as u16);
         match (op, constant, other) {
             (0x16, Some(mask), Value::Raw(word)) => {
+                let evidence = self.evidence(word);
+                if evidence.limit.is_some() && evidence.limit == Cleanup::from_limit(&mask) {
+                    evidence.limited = evidence.limited.or(evidence.limit);
+                }
                 if let Some(cleanup) = Cleanup::from_mask(&mask) {
-                    self.evidence(word).clean(cleanup);
+                    self.record(word, |uses| uses.clean(cleanup));
                     return Value::Cleaned(word, cleanup);
                 }
             }
@@ -977,7 +1170,7 @@ impl Calldata {
                     && let Some(last @ 0..31) = amount(last)
                 {
                     let cleanup = Cleanup::Int(8 * (last + 1));
-                    self.evidence(word).clean(cleanup);
+                    self.record(word, |uses| uses.clean(cleanup));
                     return Value::Cleaned(word, cleanup);
                 }
             }
@@ -995,22 +1188,24 @@ impl Calldata {
                     && (bits >= 16 || self.array_of(word).is_none())
                 {
                     // Bits that are shifted out need no cleanup.
-                    self.evidence(word).ambiguous |= bits >= 64;
-                    self.evidence(word).used |= bits < 64;
+                    self.record(word, |uses| {
+                        uses.is_shifted |= bits >= 64;
+                        uses.used_loosely |= bits < 64;
+                    });
                     return if bits % 8 == 0 {
                         Value::Low(word, bits)
                     } else {
                         Value::Unknown
                     };
                 }
-                self.use_number(a);
-                self.use_number(b);
+                self.use_operand(op, a);
+                self.use_operand(op, b);
                 let other = if op == 0x1b { b } else { other };
                 return factor.map_or(Value::Unknown, |factor| self.times(other, &factor));
             }
             (0x1d, Some(by), Value::Raw(word)) if a == Value::Const(by) => {
                 if let Some(bits) = amount(by) {
-                    self.evidence(word).used = true;
+                    self.record(word, |uses| uses.used = true);
                     return Value::Signed(word, bits);
                 }
             }
@@ -1025,8 +1220,10 @@ impl Calldata {
                     (Value::Raw(word), Some(bits)) => {
                         // Every type has some of the bits that are left. All types that end within the
                         // last byte are numbers of the full width.
-                        self.evidence(word).used |= bits < 8;
-                        self.evidence(word).ambiguous |= bits >= 8;
+                        self.record(word, |uses| {
+                            uses.used |= bits < 8;
+                            uses.ambiguous |= bits >= 8;
+                        });
                         return Value::High(word, bits);
                     }
                     // Rounding with a division, before there was a mask for it.
@@ -1038,22 +1235,32 @@ impl Calldata {
                 }
             }
             (0x01, ..) => {
-                self.use_number(a);
-                self.use_number(b);
+                self.use_operand(op, a);
+                self.use_operand(op, b);
                 return self.add(a, b);
             }
             (0x03, ..) => {
-                self.use_number(a);
-                self.use_number(b);
+                self.use_operand(op, a);
+                self.use_operand(op, b);
                 return self.subtract(a, b);
             }
             // `x | 0` and `x ^ 0`.
-            (0x17 | 0x18, Some(word), _) if word == [0; 32] => return other,
+            (0x17 | 0x18, Some(word), _)
+                if word == [0; 32] && !matches!(other, Value::Member(..) | Value::Above(..)) =>
+            {
+                self.joins_checks |=
+                    matches!(other, Value::High(..) | Value::Low(..) | Value::Joined(_));
+                return other;
+            }
             (0x17, ..) => {
-                let is_check = |v| matches!(v, Value::High(..) | Value::Low(..) | Value::Joined(_));
-                self.use_value(a);
-                self.use_value(b);
+                let is_check = |v| {
+                    use Value::{Above, High, Joined, Low, Member};
+                    matches!(v, High(..) | Low(..) | Joined(_) | Member(..) | Above(..))
+                };
+                self.use_operand(op, a);
+                self.use_operand(op, b);
                 let is_checked = is_check(a) || is_check(b);
+                self.joins_checks |= is_checked && constant.is_some();
                 return if is_checked {
                     self.join(a, b)
                 } else {
@@ -1062,8 +1269,8 @@ impl Calldata {
             }
             _ => {}
         }
-        self.use_value(a);
-        self.use_value(b);
+        self.use_operand(op, a);
+        self.use_operand(op, b);
         Value::Unknown
     }
 
@@ -1214,6 +1421,7 @@ impl Calldata {
         let mut words = vec![Vec::new(); count];
         for (id, loaded) in self.words.iter().enumerate() {
             if loaded.parent.is_none()
+                && loaded.first.is_none()
                 && let Some(words) = words.get_mut((loaded.at / 32) as usize)
             {
                 words.push(id as WordId);
@@ -1237,6 +1445,18 @@ impl Calldata {
             })
             .collect()
     }
+}
+
+/// The low bits of the result do not depend on the high bits of the operands.
+fn is_modular(op: u8) -> bool {
+    matches!(op, 0x01..=0x03 | 0x16..=0x18 | 0x1b)
+}
+
+/// Solc before 0.4.7 leaves the unused bits in the operands. It cleans the result where that matters. It cleans
+/// nothing when it stores the key of a mapping in its getter, and in the first releases, when it compares two
+/// `bytes4`, takes a byte out of one, or logs a topic. A number that is compared is cleaned in all of them.
+fn is_loose(op: u8) -> bool {
+    is_modular(op) || matches!(op, 0x14 | 0x1a | 0x52 | 0xa0..=0xa4)
 }
 
 /// `DIV` by a power of two, which [`fold_binary`] leaves out for wide numbers.
@@ -1459,6 +1679,20 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Whether labels are as short as their address allows. Vyper pushes two bytes for each.
+    fn has_short_labels(&self) -> bool {
+        let mut pc = 0;
+        while let Some(&op) = self.code.get(pc) {
+            if let Some([0x60, to, 0x56 | 0x57]) = self.code.get(pc..pc + 3)
+                && self.targets.get(usize::from(*to)) == Some(&true)
+            {
+                return true;
+            }
+            pc += 1 + push_len(op);
+        }
+        false
+    }
+
     fn run(&mut self, selector: [u8; 4]) -> Calldata {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
@@ -1558,6 +1792,11 @@ impl<'a> Runner<'a> {
     ) -> Option<Option<usize>> {
         let op = *self.code.get(machine.pc)?;
         let pc = machine.pc;
+        calldata.pc = pc;
+        calldata.is_recent |= matches!(
+            op,
+            0x1b..=0x1e | 0x3d..=0x3f | 0x46..=0x4a | 0x5c..=0x5f | 0xf5 | 0xfa | 0xfd | 0xfe
+        );
         machine.pc += 1 + push_len(op);
         let known = |value: Value| match value {
             Value::Const(word) => offset(&word),
@@ -1597,7 +1836,7 @@ impl<'a> Runner<'a> {
                 let condition = machine.stack.pop()?;
                 calldata.is_zero(condition);
                 machine.decided_by = match condition {
-                    Value::Member(word, is_last) => Some((word, is_last)),
+                    Value::Member(word, _, is_last) => Some((word, is_last)),
                     _ => None,
                 };
                 let is_taken = match condition {
@@ -1619,7 +1858,8 @@ impl<'a> Runner<'a> {
                 Value::Const(word) => fold_unary(op, &word).map_or(Value::Unknown, Value::Const),
                 value if op == 0x15 => calldata.is_zero(value),
                 value => {
-                    calldata.use_value(value);
+                    // `~x` is `x ^ -1`.
+                    calldata.use_operand(0x18, value);
                     if let Value::Raw(word) = value {
                         calldata.evidence(word).is_inverted = true;
                     }
@@ -1681,7 +1921,7 @@ impl<'a> Runner<'a> {
                             stores.push(store);
                         }
                     }
-                    _ => calldata.use_value(value),
+                    _ => calldata.use_operand(op, value),
                 }
                 machine.overwrite_copied(place);
                 if known(address) == Some(FREE_POINTER)
@@ -1790,15 +2030,30 @@ impl<'a> Runner<'a> {
                     0xf1 | 0xf2 | 0xf4 | 0xfa => Some(1),
                     _ => None,
                 };
-                for (i, value) in machine.stack.split_off(rest).into_iter().rev().enumerate() {
+                let mut operands = machine.stack.split_off(rest);
+                operands.reverse();
+                for (i, &value) in operands.iter().enumerate() {
                     if address == Some(i) {
                         calldata.use_address(value);
                     } else {
-                        calldata.use_value(value);
+                        calldata.use_operand(op, value);
                     }
                 }
                 if info.is_terminator {
                     return None;
+                }
+                // What is written here is no longer the word that was stored before.
+                let written = match op {
+                    0x3c => Some((1, 3)),
+                    0x3e | 0x5e => Some((0, 2)),
+                    0xf1 | 0xf2 => Some((5, 6)),
+                    0xf4 | 0xfa => Some((4, 5)),
+                    _ => None,
+                };
+                if let Some((to, len)) = written
+                    && let (Some(to), Some(len)) = (known(operands[to]), known(operands[len]))
+                {
+                    machine.forget(to, len);
                 }
                 // EXTCODECOPY, RETURNDATACOPY, MSTORE8, MCOPY, and the calls
                 machine.is_written |=
@@ -1836,6 +2091,8 @@ fn sets_free_pointer(code: &[u8]) -> bool {
                 (Some(top), Some(at)) => stack.swap(top, at),
                 _ => return false,
             },
+            // A constant that marks the version of a contract.
+            0x50 if stack.pop().is_some() => {}
             0x52 => return stack.last() == Some(&Some(FREE_POINTER)),
             0x01..=0x1d | 0x30..=0x4a => {
                 let info = crate::opcode::decode_opcode(op);
@@ -1902,6 +2159,15 @@ fn hash(machine: &Machine, start: Option<usize>, len: Option<usize>) -> Value {
 /// that reads no parameters.
 pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<String, Vec<String>> {
     let mut runner = Runner::new(code);
+    let compiler = (analysis.metadata.as_ref()).and_then(|m| m.compiler.as_deref());
+    // Without a version, the name is only a guess for metadata that names no compiler, such as that of Solar.
+    let has_version = (analysis.metadata.as_ref()).is_some_and(|m| m.compiler_version.is_some());
+    let is_solc = match compiler {
+        Some("solc") => has_version || runner.sets_free_pointer,
+        Some(_) => false,
+        None => runner.sets_free_pointer,
+    };
+    let is_solar = !is_solc && compiler != Some("vyper") && runner.has_short_labels();
     let functions: Vec<_> = (analysis.dispatch.functions.iter())
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;
@@ -1913,25 +2179,30 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         let words = functions.iter().flat_map(|(_, calldata)| &calldata.words);
         words.filter(|word| test(&word.evidence)).count()
     };
-    let compiler = analysis
-        .metadata
-        .as_ref()
-        .and_then(|m| m.compiler.as_deref());
-    let is_solc = compiler.map_or(runner.sets_free_pointer, |name| name == "solc");
     // The source can check a value as well, and convert one that the decoder has checked.
     let checked = if is_solc {
         count(|e| e.checked.is_some() && !e.is_shift_check && !e.is_late_check)
+    } else if is_solar {
+        count(|e| e.solar_check().is_some())
     } else {
         count(|e| e.checked.is_some())
     };
-    let cleaned = count(|e| e.checked.is_none() && e.cleaned.is_some());
+    let cleaned = count(|e| e.checked.is_none() && e.uses.cleaned.is_some());
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);
     let mut compiler = Compiler {
         is_solc,
         checks: checked > cleaned || compares || is_default,
+        // The first release that does so is also the first one that writes metadata.
+        cleans: !is_solc
+            || analysis.metadata.is_some()
+            || functions.iter().any(|(_, c)| c.is_recent),
         compares,
         asks_for_heads: false,
+        is_solar,
+        has_separate_checks: is_solar
+            && checked > 0
+            && !functions.iter().any(|(_, calldata)| calldata.joins_checks),
     };
     // Vyper since 0.4.0, which does not name itself in the runtime. A parameter shows it that the older versions
     // would not have asked for, or a size that they would not have.

@@ -42,6 +42,7 @@ const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
+const GAS: u8 = 0x5a;
 const PUSH0: u8 = 0x5f;
 const PUSH1: u8 = 0x60;
 const PUSH2: u8 = 0x61;
@@ -50,6 +51,8 @@ const PUSH20: u8 = 0x73;
 const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
 const SWAP1: u8 = 0x90;
+const LOG1: u8 = 0xa1;
+const CALL: u8 = 0xf1;
 const REVERT: u8 = 0xfd;
 const INVALID: u8 = 0xfe;
 
@@ -98,6 +101,33 @@ const SOLC_MEMBERS: &[(&str, &str)] = &[
         "uint256[] bytes16 bytes16 bytes",
     ),
     ("narrow(uint256,address)", "uint256 address"),
+];
+const SOLC_NOTES: &[(&str, &str)] = &[
+    ("rely(address)", "address"),
+    ("hope(address,uint8)", "address uint8"),
+    ("deny(address)", "address"),
+    ("mask(uint256,uint256)", "uint256 uint256"),
+    ("move(uint256,uint256)", "uint256 uint256"),
+];
+const SOLC_OLD: &[(&str, &str)] = &[
+    ("balanceOf(address)", "address"),
+    ("count(uint64)", "uint64"),
+    ("next(uint8)", "uint8"),
+    ("isLast(bytes4)", "bytes4"),
+    ("report(bytes15)", "bytes15"),
+    ("step(uint8)", "uint8"),
+    ("pay(address,uint256)", "address uint256"),
+    ("keep(uint256)", "uint256"),
+];
+const SOLAR_VALUES: &[(&str, &str)] = &[
+    ("credit(address,uint64)", "address uint64"),
+    ("mark(bytes32,bool)", "uint256 bool"),
+    ("small(uint8,uint16,bytes4)", "uint8 uint16 bytes4"),
+    ("signed(int8,bool)", "int8 bool"),
+    ("act(uint8,uint256)", "uint8 uint256"),
+    ("enter(uint8,address)", "uint8 address"),
+    ("low(uint256)", "uint256"),
+    ("either(uint256,uint256)", "uint256 uint256"),
 ];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
@@ -161,6 +191,8 @@ fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String])
 /// What the code does not show in some builds, where the test expects `?` and not another type.
 fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Option<&'static str> {
     let minor: u32 = compiler.split('.').nth(1)?.parse().ok()?;
+    let patch: u32 = compiler.split('.').nth(2)?.parse().unwrap_or(0);
+    let is_uncleaned = (minor, patch) < (4, 7);
     match (signature, contract) {
         // ABI coder v1 copies the elements to memory without a look at them, and so does the function.
         ("passedOn(address[])" | "counted(address[])", _) if minor < 8 => Some("?[]"),
@@ -170,6 +202,18 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
+        // The code leaves the unused bits in the argument, and only the result is cleaned, or nothing.
+        ("balanceOf(address)" | "count(uint64)" | "next(uint8)", "OldProbe") if is_uncleaned => {
+            Some("?")
+        }
+        ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
+        // WRONG: without a check of the size, a word that only assembly reads looks like a parameter.
+        ("rely(address)", "NoteProbe") if minor < 5 => Some("address uint256"),
+        // Without the optimizer, the check of an enum looks like this too.
+        ("low(uint256)", "SolarProbe") if mode == "default" => Some("?"),
+        ("either(uint256,uint256)", "SolarProbe") if mode == "default" => Some("uint256 ?"),
+        // WRONG: a limit of 255 at the start of a function is joined with the check of the size.
+        ("low(uint256)", "SolarProbe") => Some("uint8"),
         _ => None,
     }
 }
@@ -188,6 +232,9 @@ fn compiled_functions_have_the_types_of_their_source() {
             "StructProbe" => SOLC_STRUCTS,
             "ArrayProbe" => SOLC_ARRAYS,
             "MemberProbe" => SOLC_MEMBERS,
+            "NoteProbe" => SOLC_NOTES,
+            "OldProbe" => SOLC_OLD,
+            "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
             "DecimalProbe" => VYPER_DECIMALS,
             _ => VYPER_VALUES,
@@ -205,7 +252,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 85);
+    assert_eq!(rows, 111);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -341,6 +388,119 @@ fn a_part_of_a_packed_word_is_not_its_type() {
     // `require(value >> 160 == 0)` about a `uint256` or `bytes32`.
     assert_eq!(types(&dispatch(0, &shift_check(0, 160))), "address");
     assert_eq!(types(&solc(&shift_check(5, 160))), "uint256");
+}
+
+/// Pushes the address `to`, in one byte or in two as solc and Vyper do in all but small contracts.
+fn label(to: usize, is_wide: bool) -> Vec<u8> {
+    match is_wide {
+        true => vec![PUSH2, (to >> 8) as u8, to as u8],
+        false => vec![PUSH1, to as u8],
+    }
+}
+
+/// `if (x > 255) revert; storage[0] = x`, where `joined` is added to the condition.
+fn limited(start: &[u8], is_wide: bool, joined: &[u8]) -> Vec<u8> {
+    let [a, b, c, d] = SELECTOR;
+    let mut code = start.to_vec();
+    code.extend([PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d, EQ]);
+    let label_len = label(0, is_wide).len();
+    let body = code.len() + label_len + 2;
+    code.extend(label(body, is_wide));
+    code.extend([
+        JUMPI,
+        STOP,
+        JUMPDEST,
+        PUSH1,
+        255,
+        PUSH1,
+        4,
+        CALLDATALOAD,
+        GT,
+    ]);
+    code.extend(joined);
+    code.push(ISZERO);
+    let end = code.len() + label_len + 4;
+    code.extend(label(end, is_wide));
+    code.extend([JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
+    code.extend([&first_parameter()[..], &KEEP, &[STOP]].concat());
+    code
+}
+
+#[test]
+fn a_limit_is_a_check_only_where_solar_puts_it() {
+    let is_short = [PUSH1, 0x24, CALLDATASIZE, LT, OR];
+    assert_eq!(types(&limited(&[], false, &is_short)), "uint8");
+    // `require(x <= 255)` in the source.
+    assert_eq!(types(&limited(&[], false, &[])), "uint256");
+    // `require(x <= 255 && y <= 1)`: two limits do not make each other a check.
+    let other = [PUSH1, 1, PUSH1, 0x24, CALLDATALOAD, GT, OR];
+    assert_eq!(types(&limited(&[], false, &other)), "uint256 uint256");
+    // Vyper joins assertions of the source with its own checks. It has a shift for the small types.
+    assert_eq!(types(&limited(&[], true, &is_short)), "uint256");
+    let pointer = [PUSH1, 0x80, PUSH1, 0x40, MSTORE];
+    assert_eq!(types(&limited(&pointer, false, &is_short)), "uint256");
+}
+
+#[test]
+fn the_first_load_of_a_parameter_is_the_decoders() {
+    let cleaned = [&first_parameter()[..], &address_mask(), &[AND], &KEEP].concat();
+    let raw = [&first_parameter()[..], &KEEP].concat();
+    // Assembly that reads the calldata itself gets all bits.
+    assert_eq!(types(&solc(&[&cleaned[..], &raw].concat())), "address");
+    // A `uint256` that something converts later.
+    assert_eq!(types(&solc(&[&raw[..], &cleaned].concat())), "uint256");
+}
+
+/// The same as [`solc`], without an instruction that solc before 0.4.7 did not know.
+fn old_solc(body: &[u8]) -> Vec<u8> {
+    let [a, b, c, d] = SELECTOR;
+    let mut code = vec![PUSH1, 0x60, PUSH1, 0x40, MSTORE, PUSH1, 0xe0, PUSH1, 2, EXP];
+    code.extend([PUSH1, 0, CALLDATALOAD, DIV, PUSH4, a, b, c, d, EQ]);
+    let end = code.len() as u8 + 4;
+    code.extend([PUSH1, end, JUMPI, STOP, JUMPDEST]);
+    code.extend(body);
+    code.push(STOP);
+    code
+}
+
+#[test]
+fn old_solc_cleans_an_argument_only_where_it_matters() {
+    let load = first_parameter();
+    let keep = [PUSH1, 0, SSTORE];
+    let used = |rest: &[u8]| types(&old_solc(&[&load[..], rest].concat()));
+    // The sum is cleaned, the key of a getter and the topic of an event are not.
+    let sum = [&[PUSH1, 1, ADD, PUSH1, 0xff, AND][..], &keep].concat();
+    let topic = [PUSH1, 0, PUSH1, 0, LOG1];
+    for unclear in [&sum[..], &[PUSH1, 0, MSTORE], &topic] {
+        assert_eq!(used(unclear), "?");
+        // A newer compiler has cleaned the argument before all of these. `REVERT` shows that it is newer.
+        let newer = [unclear, &[PUSH1, 0, PUSH1, 0, REVERT]].concat();
+        assert_eq!(used(&newer), "uint256");
+    }
+    // A variable that has a slot of its own.
+    assert_eq!(used(&keep), "uint256");
+    let cleaned = [&[DUP1, PUSH1, 0xff, AND][..], &keep, &sum].concat();
+    assert_eq!(used(&cleaned), "uint8");
+}
+
+#[test]
+fn what_a_call_returns_is_not_what_was_stored_there() {
+    // mstore(0, x), call(gas, 1, 0, 0, 32, out, 32), storage[0] = address(mload(0))
+    let program = |out: u8| {
+        let call = [
+            PUSH1, 32, PUSH1, out, PUSH1, 32, PUSH1, 0, PUSH1, 0, PUSH1, 1,
+        ];
+        let read = [PUSH1, 0, MLOAD];
+        let mut body = first_parameter();
+        body.extend([PUSH1, 0, MSTORE]);
+        body.extend(call);
+        body.extend([GAS, CALL, POP]);
+        body.extend([&read[..], &address_mask(), &[AND, PUSH1, 0, SSTORE]].concat());
+        old_solc(&body)
+    };
+    // As with `ecrecover(hash, ..)`, whose result is written over the hash.
+    assert_eq!(types(&program(0)), "?");
+    assert_eq!(types(&program(32)), "address");
 }
 
 #[test]
@@ -981,11 +1141,28 @@ fn many_offsets_inside_of_offsets_are_counted_once() {
 #[test]
 fn a_number_below_a_limit_is_no_enum_of_vyper() {
     // if (value >= 100) revert, and a checked address, so that parameters are known to be checked
-    let mut body = vec![PUSH1, 100, PUSH1, 4, CALLDATALOAD, LT, ISZERO];
-    reject_if_set(&mut body);
-    body.extend([PUSH1, 36, CALLDATALOAD, PUSH1, 160, SHR]);
-    reject_if_set(&mut body);
-    assert_eq!(vyper(&body), "uint256 address");
+    let program = |is_wide: bool| {
+        let [a, b, c, d] = SELECTOR;
+        let label_len = label(0, is_wide).len();
+        let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d, EQ];
+        code.extend(label(code.len() + label_len + 2, is_wide));
+        code.extend([JUMPI, STOP, JUMPDEST]);
+        for condition in [
+            &[PUSH1, 100, PUSH1, 4, CALLDATALOAD, LT, ISZERO][..],
+            &[PUSH1, 36, CALLDATALOAD, PUSH1, 160, SHR],
+        ] {
+            code.extend(condition);
+            code.push(ISZERO);
+            code.extend(label(code.len() + label_len + 4, is_wide));
+            code.extend([JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
+        }
+        code.push(STOP);
+        code
+    };
+    // Vyper pushes two bytes for each label.
+    assert_eq!(types(&program(true)), "uint256 address");
+    // Solar shortens them. Without its optimizer, this is how it checks an enum.
+    assert_eq!(types(&program(false)), "? address");
 }
 
 #[test]
