@@ -50,7 +50,13 @@ from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
-from .steering import comparison_tracer, has_condition, other_arguments, other_storage
+from .steering import (
+    can_write,
+    comparison_tracer,
+    has_condition,
+    other_arguments,
+    other_storage,
+)
 
 _WORKERS = 12
 _MAX_CALLS = 4  # per function
@@ -60,6 +66,7 @@ _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
 # What a skeleton does with malformed arguments, compared with the original code.
 _DECODING = ("same", "refuses", "accepts", "differs")
+_WRITING = ("same", "wrong", "unseen", "not_replayed")
 # Providers serve the last 128 blocks from other nodes, which may not have all tracers.
 _DEPTH = 256
 # Who starts a transaction that makes several calls, and who makes them unless the contract knows
@@ -155,6 +162,13 @@ class Outcome(NamedTuple):
             return not (self.output.strip("0x") or self.logs or self.changes)
         return self.output == "0x"
 
+    @property
+    def shows_writes(self) -> bool:
+        """Whether it has an event or a changed slot. Ether that came with the call is neither."""
+        return bool(self.logs) or any(
+            before or after.get("storage") for before, after in self.changes.values()
+        )
+
 
 def executions_in(
     root: dict[str, Any], codehashes: dict[str, str], block: int
@@ -202,12 +216,18 @@ class Body(NamedTuple):
     selector: str = ""
     exists: bool = False
     has_condition: bool = False
+    writes: bool = False
+
+
+Function = tuple[Body, str, list[Execution]]
+"""What the skeleton has for a function, its selector, and the calls to it."""
 
 
 def functions_in(ast: Any) -> dict[str, Body]:
     """Map each selector of the original to what the skeleton has for it."""
     found = {}
     for contract in ast["nodes"]:
+        variables = {node["id"] for node in contract.get("nodes", ()) if node.get("stateVariable")}
         for node in contract.get("nodes", ()):
             if selector := node.get("functionSelector"):
                 # A public variable has a getter, which is a body.
@@ -215,7 +235,8 @@ def functions_in(ast: Any) -> dict[str, Body]:
                     (node.get("body") or {}).get("statements")
                 )
                 own = "0x" + selector
-                body = Body(own, has_body, has_body and has_condition(node.get("body")))
+                code = node.get("body") if has_body else None
+                body = Body(own, has_body, has_condition(code), can_write(code, variables))
                 found[original_selector(node["name"]) or own] = body
     return found
 
@@ -464,6 +485,25 @@ def judge(pairs: Iterable[list[Outcome] | Refusal]) -> str:
     return "idle" if all(original.is_idle for original, _ in outcomes) else "same"
 
 
+def judge_writes(pairs: Iterable[list[Outcome] | Refusal]) -> str:
+    """The same for a body that can write, where equal refusals say nothing about what it writes."""
+    pairs = list(pairs)
+    verdict = judge(pairs)
+    if verdict not in ("same", "idle"):
+        return verdict
+    return "same" if any(pair and pair[0].shows_writes for pair in pairs) else "unseen"
+
+
+def take_turns(functions: list[Function]) -> list[Function]:
+    """Put functions that write and those that do not in turn, so that neither kind is left out."""
+    turns: Counter[bool] = Counter()
+    order = []
+    for function in functions:
+        order.append((turns[function[0].writes], not function[0].writes, function))
+        turns[function[0].writes] += function[0].exists
+    return [function for *_, function in sorted(order, key=lambda item: item[:2])]
+
+
 def observe_executions(
     rpc: ArchiveRpcClient, by_block: dict[int, dict[str, str]]
 ) -> dict[str, dict[str, list[Execution]]]:
@@ -573,6 +613,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "have_body": _ratio(sum(functions.values()) - counts["empty"], sum(functions.values())),
         # Those of the bodies that were run whose result depends on a comparison.
         "conditional": {name: counts[f"conditional_{name}"] for name in names[:4]},
+        # Those that can emit an event or change storage: `unseen` if no call ever did.
+        "writing": {name: counts[f"writing_{name}"] for name in _WRITING},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -689,7 +731,7 @@ def evaluate_behavior(
         declared = [(functions[k], k, v) for k, v in calls[codehash].items() if k in functions]
         # Those with conditions first, and then with arguments, which can go wrong in more ways.
         declared.sort(key=lambda f: (not f[0].has_condition, len(f[2][0].data) == 4, f[1]))
-        for body, selector, seen in declared:
+        for body, selector, seen in take_turns(declared):
             bodies += body.exists
             if not body.exists:
                 count(codehash, empty=1)
@@ -716,7 +758,7 @@ def evaluate_behavior(
                 seen = [call for call in seen if not call.value]
                 pairs = replay_together(rpc, seen, code, other)
         members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
-        if body.has_condition:
+        if body.has_condition or body.writes:
             pairs += replay_steered(rpc, seen, members, code, other)
         if judge(pair for _, pair in pairs) != "same":
             return pairs, {}
@@ -749,10 +791,16 @@ def evaluate_behavior(
             if verdict != "same":
                 misread.append({"kind": kind, "verdict": verdict, **shown(codehash, call, pair)})
     conditional = {(codehash, k) for codehash, k, body, _ in pending if body.has_condition}
-    failures = []
+    writing = {(codehash, k) for codehash, k, body, _ in pending if body.writes}
+    failures, unseen = [], []
     for (codehash, selector), pairs in judged.items():
         verdict = judge(pair for _, pair in pairs)
         count(codehash, **{verdict: 1})
+        if (codehash, selector) in writing:
+            written = judge_writes(pair for _, pair in pairs)
+            count(codehash, **{f"writing_{written}": 1})
+            if written == "unseen":
+                unseen.append({"codehash": codehash, "selector": selector})
         if (codehash, selector) in conditional:
             count(codehash, **{f"conditional_{verdict}": 1})
         if verdict == "wrong":
@@ -769,5 +817,6 @@ def evaluate_behavior(
     else:
         summary["failures"] = failures
         summary["malformed_failures"] = misread
+        summary["unseen_writes"] = unseen
         summary["not_compiled"] = {c: s.error for c, s in skeletons.items() if s.error is not None}
     return summary

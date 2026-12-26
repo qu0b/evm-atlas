@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 
 import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
@@ -12,6 +13,7 @@ from test_split import write_exe
 from evm_atlas import behavior_truth, cli, compile_rate
 from evm_atlas.abi_calls import forwarder
 from evm_atlas.behavior_truth import (
+    Body,
     Execution,
     Outcome,
     Refusal,
@@ -21,9 +23,11 @@ from evm_atlas.behavior_truth import (
     executions_in,
     functions_in,
     judge,
+    judge_writes,
     outcome_of,
     outcomes_of,
     place,
+    take_turns,
 )
 from evm_atlas.compile_rate import Compiled, compile_skeleton
 from evm_atlas.rpc import RpcError
@@ -103,10 +107,10 @@ def test_bodies_are_found_by_the_selector_of_the_original():
         function("isOpen", "0x00000004", 1, statement={"nodeType": "IfStatement"}),
     )
     assert functions_in(ast) == {
-        "0x00000001": ("0x00000001", True, False),
-        SEL: ("0x00000002", False, False),
-        "0x00000003": ("0x00000003", True, False),
-        "0x00000004": ("0x00000004", True, True),
+        "0x00000001": ("0x00000001", True, False, False),
+        SEL: ("0x00000002", False, False, False),
+        "0x00000003": ("0x00000003", True, False, False),
+        "0x00000004": ("0x00000004", True, True, False),
     }
 
 
@@ -124,18 +128,98 @@ contract C {
     if parsed.error:
         pytest.skip(f"solc does not take this source: {parsed.error}")
     functions = functions_in(parsed.ast)
-    assert functions[SEL] == (keccak_hex(b"unresolved_11223344()")[:10], False, False)
+    assert functions[SEL] == (keccak_hex(b"unresolved_11223344()")[:10], False, False, False)
     names = (b"total()", b"one()", b"isLarge()")
     assert {name: functions[keccak_hex(name)[:10]][1:] for name in names} == {
-        b"total()": (True, False),
-        b"one()": (True, False),
-        b"isLarge()": (True, True),
+        b"total()": (True, False, False),
+        b"one()": (True, False, False),
+        b"isLarge()": (True, True, False),
     }
     assert parsed.runtime == b""
     outputs = ("ast", "evm.deployedBytecode.object")
     compiled = compile_skeleton("solc", source, outputs, "london")
     assert compiled.ast == parsed.ast
     assert 0x5F not in {op for op, _ in instructions(strip_cbor_metadata(compiled.runtime))}
+
+
+@pytest.mark.skipif(not shutil.which("solc"), reason="needs solc")
+def test_bodies_that_write_are_those_that_solc_would_not_call_view():
+    source = """// SPDX-License-Identifier: UNLICENSED
+pragma solidity >=0.8.0;
+contract C {
+    event E(uint256);
+    struct S { uint128 a; uint128 b; }
+    uint256 total; uint256 other; bool open; S pair; uint256[] list;
+    mapping(address => mapping(uint256 => S)) deep;
+    function w_assign() external { total = 5; }
+    function w_add(uint256 x) external { total += x; }
+    function w_count() external { total++; }
+    function w_down() external { --total; }
+    function w_delete() external { delete deep[msg.sender][1]; }
+    function w_deep(uint128 x) external { deep[msg.sender][total].b = x; }
+    function w_member() external { pair.a = 1; }
+    function w_both() external { (total, other) = (other, total); }
+    function w_second() external { uint256 x; (x, other) = (other, total); }
+    function w_event(uint256 x) external { emit E(x); }
+    function w_late(uint256 x) external { if (x > 5) { return; } while (x < 3) { x++; other = x; } }
+    function w_helper(uint256 x) external { require(x > 1); store(x, 2); }
+    function w_paid() external payable { pay(); }
+    function w_push(uint256 x) external { list.push(x); }
+    function w_asks(address x) external { C(x).w_assign(); }
+    function w_sends(address payable x) external { x.transfer(1); }
+    function w_calls(address x) external { (bool ok, ) = x.call(""); require(ok); }
+    function r_asks(address x) external returns (uint256) { return C(x).v_total(); }
+    function r_calls(address x) external { (bool ok, ) = x.staticcall(""); require(ok); }
+    function v_total() external view returns (uint256) { return list.length + total; }
+    function r_local(uint256 x) external returns (uint256) { uint256 y = x; y += 1; y++; return y; }
+    function r_memory(uint256 x) external returns (uint256) { S memory s; s.b = 1; return s.b + x; }
+    function r_array() external returns (uint256) { uint256[2] memory s; s[1] = total; return s[1]; }
+    function r_result() external returns (uint256 r) { r = total; delete r; }
+    function r_helper(uint256 x) external returns (uint256) { return load(x); }
+    function r_compare() external returns (bool) { return total == other && !open; }
+    function r_refuse() external { require(msg.sender == address(uint160(total)), "no"); }
+    function store(uint256 slot, uint256 x) private { assembly { sstore(slot, x) } }
+    function load(uint256 slot) private view returns (uint256 x) { assembly { x := sload(slot) } }
+    function pay() private { total = msg.value; }
+}"""
+    compiled = compile_skeleton("solc", source, ("ast", "abi"))
+    if compiled.error:
+        pytest.skip(f"solc does not take this source: {compiled.error}")
+    names = {body: name for name, body in _selectors(compiled.ast).items()}
+    found = {names[selector]: body.writes for selector, body in functions_in(compiled.ast).items()}
+    assert len(found) == 27
+    assert {name for name, writes in found.items() if writes} == {n for n in found if n[0] == "w"}
+    # The second opinion: solc warns about each function that only reads.
+    output = json.loads(
+        subprocess.run(
+            ["solc", "--standard-json"],
+            input=json.dumps(
+                {
+                    "language": "Solidity",
+                    "sources": {"a.sol": {"content": source}},
+                    "settings": {"outputSelection": {"*": {"*": ["abi"]}}},
+                }
+            ),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    readers = {
+        source.encode()[error["sourceLocation"]["start"] :].split(b"(")[0].split()[-1].decode()
+        for error in output["errors"]
+        if error["errorCode"] == "2018"
+    }
+    assert readers | {"v_total"} == {name for name, writes in found.items() if not writes}
+
+
+def _selectors(ast):
+    return {
+        node["name"]: "0x" + node["functionSelector"]
+        for contract in ast["nodes"]
+        for node in contract.get("nodes", ())
+        if "functionSelector" in node
+    }
 
 
 def result(output=None, logs=(), pre=None, post=None, **root):
@@ -228,6 +312,38 @@ def test_equal_outcomes_only_count_if_an_empty_body_would_differ():
     assert judge([Refusal("x")]) == "not_replayed"
 
 
+def test_a_body_that_writes_is_right_only_if_a_write_was_seen():
+    refused, zeros = outcome("0x08c379a0", ok=False), outcome()
+    returned = outcome(ONE)
+    # Ether that a caller sends moves whatever the body does.
+    paid = outcome(ONE, changes={A: [{}, {"balance": "0x1"}], EOA: [{}, {"balance": "0x0"}]})
+    unseen = [refused, zeros, returned, paid]
+    assert [o.shows_writes for o in unseen] == [False] * 4
+    assert judge_writes([o, o] for o in unseen) == "unseen"
+    seen = [
+        outcome(logs=[1]),
+        outcome(changes={A: [{}, {"storage": {ONE: ONE}}]}),
+        outcome(changes={A: [{ONE: ONE}, {}]}),  # a slot that is set to zero
+    ]
+    for one in seen:
+        assert one.shows_writes
+        assert judge_writes([[refused, refused], [one, one]]) == "same"
+        assert judge_writes([[one, one], [refused, zeros]]) == "wrong"
+        assert judge_writes([[zeros, one]]) == "wrong"
+    assert judge_writes([Refusal("x")]) == "not_replayed"
+
+
+def test_functions_that_write_and_others_take_turns():
+    writer, reader = Body("", True, writes=True), Body("", True)
+    order = [(reader, "a", []), (reader, "b", []), (reader, "c", []), (writer, "d", [])]
+    order += [(writer, "e", []), (Body(), "empty", [])]
+    # An empty body is not run, so it takes no turn from the ones behind it.
+    for functions in (order, [order[-1], *order[:-1]]):
+        turns = [selector for _, selector, _ in take_turns(functions)]
+        assert [t for t in turns if t != "empty"] == ["d", "a", "e", "b", "c"]
+        assert len(turns) == 6
+
+
 def front(called, own):
     return forwarder(called, own, behavior_truth._SKELETON, behavior_truth._ORIGINAL)
 
@@ -298,10 +414,14 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         },
         {SEL: "0xabcdef01"},
     )
+    logged = {"typeDescriptions": {"typeIdentifier": "t_function_event_nonpayable$__$returns$__$"}}
+    event = {"eventCall": {"nodeType": "FunctionCall", "expression": logged}}
     ast = tree(
         function("unresolved_11223344", "0xabcdef01", 1),
         function("f", OTHER, 1, statement={"nodeType": "IfStatement"}),
-        *(function(f"f{s}", s, 1) for s in selectors[2:4]),
+        # The original returns zero, so that nobody can say whether this event is right.
+        function("f1", "0x00000001", 1, statement=event),
+        function("f2", "0x00000002", 1),
         function("empty", "0x00000003"),
     )
     monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "evm-atlas", "print('source')")))
@@ -323,6 +443,8 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     strata = report.pop("by_stratum")
     failures = report.pop("failures", [])
     not_compiled = report.pop("not_compiled", None)
+    unseen = [{"codehash": keccak_hex(b"\x01" + SOLC), "selector": "0x00000001"}]
+    assert report.pop("unseen_writes", None) == (unseen if split == "dev" else None)
     # Calls that were really made are not changed.
     nothing = dict.fromkeys(("same", "refuses", "accepts", "differs"), 0)
     assert report.pop("malformed") == {"dirty": nothing, "short": nothing}
@@ -341,6 +463,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "coverage": 0.2,
         "have_body": 0.8,
         "conditional": {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0},
+        "writing": {"same": 0, "wrong": 0, "unseen": 1, "not_replayed": 0},
         "calls": {"replayed": 3, "refused": {"no error code": 1}},
         **({"blind": True} if split == "holdout" else {}),
     }

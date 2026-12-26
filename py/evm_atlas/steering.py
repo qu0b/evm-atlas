@@ -8,7 +8,7 @@ Only the original code is asked. What the skeleton compares would hide the condi
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 from typing import Any
 
 from .call_truth import Shape, in_range
@@ -156,3 +156,41 @@ def has_condition(node: Any) -> bool:
     if node.get("nodeType") in ("IfStatement", "Conditional") or node.get("operator") in _COMPARE:
         return True
     return any(has_condition(value) for value in node.values())
+
+
+def _base(node: dict[str, Any]) -> Iterator[Any]:
+    """Yield the variables that an expression on the left of an assignment belongs to."""
+    kind = node.get("nodeType")
+    if kind == "Identifier":
+        yield node.get("referencedDeclaration")
+    elif kind == "TupleExpression":
+        for part in node.get("components") or ():
+            yield from _base(part or {})
+    elif kind in ("IndexAccess", "MemberAccess"):
+        yield from _base(node.get("baseExpression") or node.get("expression") or {})
+
+
+def can_write(node: Any, variables: Container[Any]) -> bool:
+    """Whether a function body can emit an event or change a state, by its syntax tree.
+
+    `variables` are the IDs of the state variables.
+    """
+    if isinstance(node, list):
+        return any(can_write(item, variables) for item in node)
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("nodeType")
+    changed: Any = {}
+    if kind == "Assignment":
+        changed = node.get("leftHandSide")
+    elif kind == "UnaryOperation" and node.get("operator") in ("++", "--", "delete"):
+        changed = node.get("subExpression")
+    elif kind == "FunctionCall":
+        # Such as `t_function_internal_nonpayable$_t_uint256_$returns$__$`, also for events.
+        called = (node.get("expression") or {}).get("typeDescriptions") or {}
+        name = (called.get("typeIdentifier") or "").partition("$")[0]
+        if name.startswith("t_function_") and name.endswith(("_nonpayable", "_payable")):
+            return True
+    if any(variable in variables for variable in _base(changed)):
+        return True
+    return any(can_write(value, variables) for value in node.values())

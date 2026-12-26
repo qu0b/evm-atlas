@@ -191,6 +191,11 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     traced, and the value on one side is written into the argument or slot where the other side came from, also
     one more and one less. Comparisons that nothing reached before are steered in turn.
     `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
+  - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
+    most of them refuse a stranger. If all calls are refused, both codes give the same reason, and the function
+    is `same` although nothing that it writes was compared. Here that is `unseen`. So read `writing` for
+    bodies that write: `same` means that some call showed an event or a changed slot. Dev reports list the
+    others in `unseen_writes`. Functions that write and those that only read take turns in what is run.
   - `malformed` says what happens to arguments that no ABI encoder writes. Only functions that are the `same`
     for good calls are asked, with made-up calls. In `dirty` data one bit outside of an `address`, `bool`, or
     other narrow value is set, `short` data ends inside the arguments. A skeleton `refuses` what the original
