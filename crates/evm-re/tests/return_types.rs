@@ -776,6 +776,33 @@ fn zeros_behind_a_text_survive_what_is_written_around_them() {
     }
 }
 
+/// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
+/// the same type, so it is no text on either.
+#[test]
+fn a_text_has_to_be_one_on_every_path() {
+    let result = |last: &str| {
+        let head = "6040 51 6001 81 52 6040 81 6020 01 52 600a 81 6040 01 52";
+        format!("{head} {last} 81 6060 01 52 6080 90 f3")
+    };
+    let paths = |first: &str, second: &str| {
+        let (first, second) = (result(first), result(second));
+        returned(&format!("6024 35 @g 57 {first} g: {second}"))
+    };
+    let letters = format!("7f{}{}", "61".repeat(10), "00".repeat(22));
+    let cleaned = "5f54 6001 6001 60b0 1b 03 19 16";
+    let longer = format!("7f{}{}", "61".repeat(11), "00".repeat(21));
+    let text = Some("?,string");
+    for (last, expected) in [
+        (cleaned, text),
+        (&letters, text),
+        (&longer, None),
+        ("5f54", None),
+    ] {
+        assert_eq!(paths(&letters, last).as_deref(), expected, "{last}");
+        assert_eq!(paths(last, &letters).as_deref(), expected, "{last}");
+    }
+}
+
 /// An element that the encoder loads from memory may not have been cleaned, and a value that it compares
 /// with a small number may be an enum. Before the encoder starts, neither says anything.
 #[test]
