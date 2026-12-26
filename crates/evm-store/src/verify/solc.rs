@@ -8,7 +8,7 @@ use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
     run_and_read, run_standard_json, validate_source_path,
 };
-use super::{ImmutableRange, SubmissionBundle, solc_before_json};
+use super::{ImmutableRange, SubmissionBundle, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
@@ -35,7 +35,7 @@ const ALLOWED_SETTINGS: &[&str] = &[
 ];
 
 pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
-    let Some(given) = &submission.compiler_settings else {
+    let Some(mut settings) = used_settings(submission) else {
         let mut settings = Map::new();
         settings.insert(
             "optimizer".into(),
@@ -58,10 +58,6 @@ pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String,
             "compiler_settings replaces evm_version, optimizer_runs and via_ir; set one or the other"
         );
     }
-    let mut settings = given.clone();
-    // Present in settings copied from a compiler input or metadata file, without effect on code.
-    settings.remove("outputSelection");
-    settings.remove("compilationTarget");
     if let Some(key) = settings
         .keys()
         .find(|k| !ALLOWED_SETTINGS.contains(&k.as_str()))

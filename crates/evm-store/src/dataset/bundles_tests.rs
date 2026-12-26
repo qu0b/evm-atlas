@@ -679,7 +679,9 @@ fn only_what_was_checked_is_published() {
     let x = dispatcher(1);
     let setup = Setup::new("hidden", std::slice::from_ref(&x));
     setup.stage("0", &x, &x, json!({}));
-    let plain = fs::read_to_string(setup.bundle("0")).unwrap();
+    let staged = fs::read_to_string(setup.bundle("0")).unwrap();
+    let settings = r#""compiler_settings":{"optimizer":{"enabled":true}}"#;
+    let plain = staged.replacen('{', &format!("{{{settings},"), 1);
     let published = |out: &str, text: &str| {
         fs::write(setup.bundle("0"), text).unwrap();
         let summary = setup.promote(out, 1, Duration::MAX).unwrap();
@@ -695,6 +697,10 @@ fn only_what_was_checked_is_published() {
 
     let secret = "SPDX-License-Identifier: BUSL-1.1";
     let first = |field: &str| plain.replacen('{', &format!("{{{field},"), 1);
+    let setting = |field: &str| {
+        let start = r#""compiler_settings":{"#;
+        plain.replacen(start, &format!("{start}{field},"), 1)
+    };
     let hidden = [
         ("unknown field", first(&format!(r#""notes":"{secret}""#))),
         (
@@ -710,6 +716,14 @@ fn only_what_was_checked_is_published() {
             first(&format!(r#""compiled_runtime_hex":"{secret}""#)),
         ),
         ("blank space", format!("{plain}{}", " \n".repeat(1000))),
+        (
+            "selected output",
+            setting(&format!(r#""outputSelection":"{secret}""#)),
+        ),
+        (
+            "compiled contract",
+            setting(&format!(r#""compilationTarget":{{"B.sol":"{secret}"}}"#)),
+        ),
     ];
     for (case, text) in hidden {
         assert_ne!(text, plain, "{case}");

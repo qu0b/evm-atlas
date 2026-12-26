@@ -17,6 +17,12 @@
 - Worth retrying: no. Publish what was checked, not the file it was found in: decompress and compress
   again. Errors of the reader must then be told from those of the writer, because the owner can damage
   the file after the check, and that must reject one segment and not end the promotion.
+- Later, the same fault once more: the runners drop `outputSelection` and `compilationTarget` from the
+  settings of a bundle, but the published bundle still had them, with any text inside. What a check
+  skips and what is published must come from one list. Test:
+  `a_published_bundle_has_the_settings_that_the_compiler_gets`.
+- Not covered: solc up to 0.5.0 ignores nested settings that it does not know, and newer versions
+  ignore libraries and remappings that nothing uses, so text in them is published, like comments.
 - Not covered: white space between the parts of a row, and texts of up to 256 bytes, are content.
 - Also: the 95 installed `solc` versions from 0.4.4 to 0.8.39 were asked to import a file from outside
   their directory. None did, so error messages do not quote files of the host.
