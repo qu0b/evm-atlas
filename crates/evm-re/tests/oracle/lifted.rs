@@ -490,10 +490,10 @@ impl Tally {
         let name = hex::encode(selector);
         let start = Instant::now();
         let program = match mode {
-            Mode::Copies => lift(&insns, &cfg, selector).map(|function| Program {
+            Mode::Copies => lift(code, &insns, &cfg, selector).map(|function| Program {
                 functions: vec![function],
             }),
-            Mode::Calls => lift_with_calls(&insns, &cfg, selector),
+            Mode::Calls => lift_with_calls(code, &insns, &cfg, selector),
         };
         let bodies = program.map(|program| {
             let functions = program.functions.into_iter();
@@ -1125,7 +1125,7 @@ fn internal_functions(code: &[u8]) -> BTreeSet<(usize, usize, Option<usize>)> {
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
     let programs = Claims::new(code).selectors().into_iter();
-    let programs = programs.filter_map(|s| lift_with_calls(&insns, &cfg, s).ok());
+    let programs = programs.filter_map(|s| lift_with_calls(code, &insns, &cfg, s).ok());
     let functions = programs.flat_map(|p| p.functions.into_iter().skip(1));
     let functions = functions.map(|f| (f.blocks[0].pc, f.arguments, f.results));
     functions.collect()

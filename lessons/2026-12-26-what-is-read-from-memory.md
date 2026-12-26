@@ -35,6 +35,10 @@
   those added, the first version failed within 3,000 programs. A fuzzer only tests what its generator can write.
 - A sum of addresses overflowed and panicked in debug builds only. All fuzzing had used release builds, where it
   wraps without a word. Build fuzzers with `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true`.
+- Code that a contract copies out of itself is constant, too. Vyper since 0.3.10 reads the address of a function
+  from such a table, at a place that depends on the selector: `CODECOPY`, `MLOAD`, `JUMP`. In 128 Vyper builds,
+  101 of 1,663 functions had an unknown jump before and 35 have one now. Only a run over all selectors in the
+  code showed them, because the dispatcher analysis does not list what it cannot find.
 - Not known, because the bytecode does not say it: legacy code does not check the size of a string that it
   copies, so an event behind that copy could be anywhere. Data of a length that is only known in a run
   (`bytes`, arrays, forwarded calldata) has no list of pieces at all.

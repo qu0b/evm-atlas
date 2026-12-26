@@ -233,15 +233,17 @@ impl std::error::Error for LiftError {}
 
 /// The code that runs for calls whose data starts with `selector`.
 ///
-/// `insns` has to contain all code that can run: what follows it counts as `STOP`.
+/// `code` is the whole deployed bytecode, because contracts copy tables and constants out of it. `insns` has to
+/// contain all of it that can run: what follows them counts as `STOP`.
 pub fn lift(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
     let addresses = return_addresses(insns, cfg);
     let mut functions = with_pointer(|doubted| {
-        let mut lifter = Lifter::new(insns, cfg, &addresses, selector, None, false);
+        let mut lifter = Lifter::new(code, insns, cfg, &addresses, selector, None, false);
         lifter.doubted = doubted;
         lifter.explore()?;
         Ok(vec![lifter.finish(&BTreeMap::new())])
@@ -274,13 +276,14 @@ fn with_pointer(
 /// Within an internal function nothing is known about its arguments and about memory. Where the target of a
 /// jump depends on that, the function is copied to its calls, and if that is not enough, all of them are.
 pub fn lift_with_calls(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Program, LiftError> {
-    let functions = with_pointer(|doubted| find_calls(insns, cfg, selector, doubted));
+    let functions = with_pointer(|doubted| find_calls(code, insns, cfg, selector, doubted));
     let functions =
-        functions.or_else(|_| lift(insns, cfg, selector).map(|function| vec![function]));
+        functions.or_else(|_| lift(code, insns, cfg, selector).map(|function| vec![function]));
     functions.map(|functions| Program { functions })
 }
 
@@ -289,6 +292,7 @@ pub fn lift_with_calls(
 /// A function counts as one that never returns until a way back is found. What is known about it only
 /// changes from there to a number of results and to code that has to be copied, so this ends.
 fn find_calls(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
@@ -296,7 +300,7 @@ fn find_calls(
 ) -> Result<Vec<Lifted>, LiftError> {
     let addresses = return_addresses(insns, cfg);
     let new = |entry| {
-        let mut lifter = Lifter::new(insns, cfg, &addresses, selector, entry, true);
+        let mut lifter = Lifter::new(code, insns, cfg, &addresses, selector, entry, true);
         lifter.doubted = doubted;
         lifter
     };
@@ -733,6 +737,7 @@ enum DraftExit {
 }
 
 struct Lifter<'a> {
+    code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     values: Values,
@@ -758,6 +763,7 @@ struct Lifter<'a> {
 
 impl<'a> Lifter<'a> {
     fn new(
+        code: &'a [u8],
         insns: &'a [Instruction],
         cfg: &'a ControlFlowGraph,
         return_addresses: &'a BTreeSet<usize>,
@@ -766,6 +772,7 @@ impl<'a> Lifter<'a> {
         finds_calls: bool,
     ) -> Self {
         Self {
+            code,
             insns,
             cfg,
             values: Values::new(selector),

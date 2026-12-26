@@ -2,7 +2,9 @@
 
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
-use evm_re::ir::ssa::{Exit, Function, Piece, Program, Value, ValueId, lift, lift_with_calls};
+use evm_re::ir::ssa::{
+    Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+};
 
 const ADD: u8 = 0x01;
 const NOT: u8 = 0x19;
@@ -101,7 +103,7 @@ fn facts(function: &Function) -> Vec<String> {
 
 fn lifted(code: &[u8], selector: [u8; 4]) -> Function {
     let insns = disassemble(code);
-    lift(&insns, &ControlFlowGraph::build(&insns), selector).expect("lifts")
+    lift(code, &insns, &ControlFlowGraph::build(&insns), selector).expect("lifts")
 }
 
 /// The program that `parts` make up, and its facts.
@@ -206,6 +208,9 @@ fn memory_that_was_never_written_is_zero_and_the_rest_unknown() {
     assert_eq!(told(&[&put(0, 0), &anywhere, &hash(0, 32)]), ["0x = ?"]);
     let long = [&argument(1)[..], &[PUSH0, PUSH0, CALLDATACOPY]].concat();
     assert_eq!(told(&[&long, &hash(0, 32)]), ["0x = ?"]);
+    // Code can be copied from a place or with a length that is not known, too.
+    let code_from = [&[0x60, 32][..], &argument(1), &[PUSH0, 0x39]].concat();
+    assert_eq!(told(&[&code_from, &hash(0, 32)]), ["0x = ?"]);
     let unknown_length = [&argument(1)[..], &[PUSH0, KECCAK256, PUSH0, SSTORE]].concat();
     assert_eq!(told(&[&unknown_length]), ["0x = ?"]);
     assert_eq!(told(&[&hash(7, 0)]), ["0x = keccak()"]);
@@ -220,6 +225,107 @@ fn copies_within_memory_keep_what_they_copy() {
     // Source and target overlap.
     let shifted = told(&[&words, &copy(16, 0, 64), &hash(0, 80)]);
     assert_eq!(shifted, ["0x = keccak(a0[0..16],a0,a1)"]);
+}
+
+/// The bytes of the code are known, and those behind it are zero.
+#[test]
+fn copied_code_is_constant() {
+    let copy = |to, from, len| [0x60, len, 0x60, from, 0x60, to, 0x39];
+    // The first 5 bytes of the code are the start of this copy, the other 27 stay zero.
+    let code = [&copy(0, 0, 5)[..], &[PUSH0, MLOAD, PUSH0, SSTORE]].concat();
+    let start = format!("0x = 0x{}{}", hex::encode(&code[..5]), "0".repeat(54));
+    assert_eq!(told(&[&code]), [start]);
+    let behind = [&copy(0, 200, 32)[..], &[PUSH0, MLOAD, PUSH0, SSTORE]].concat();
+    assert_eq!(told(&[&behind]), ["0x = 0x"]);
+    // Together with a word that is not constant, it is no constant.
+    let mixed = [
+        &put(0, 0)[..],
+        &copy(0, 0, 5),
+        &[PUSH0, MLOAD, PUSH0, SSTORE],
+    ]
+    .concat();
+    assert_eq!(told(&[&mixed]), ["0x = ?"]);
+}
+
+/// Vyper finds the function in a table behind the code since 0.3.10, at a place that the selector gives.
+#[test]
+fn a_jump_table_in_the_code_leads_to_the_function() {
+    // CODECOPY(30, 33 + 2 * (selector & 1), 2); JUMP(MLOAD(0))
+    let mut code = vec![
+        PUSH0,
+        CALLDATALOAD,
+        0x60,
+        0xe0,
+        0x1c,
+        0x60,
+        2,
+        0x81,
+        0x60,
+        1,
+        0x16,
+    ];
+    code.extend([
+        0x60, 1, 0x1b, 0x60, 33, ADD, 0x60, 30, 0x39, PUSH0, MLOAD, 0x56,
+    ]);
+    for value in [7, 8] {
+        code.extend([0x5b, 0x60, value, PUSH0, SSTORE]);
+    }
+    assert_eq!(code.len(), 33);
+    code.extend([0, 23, 0, 28]);
+    assert_eq!(
+        facts(&lifted(&code, [0, 0, 0, 2])),
+        ["0x = 0x7", "0x = 0x8"]
+    );
+    assert_eq!(facts(&lifted(&code, [0, 0, 0, 3])), ["0x = 0x8"]);
+    // An entry that is no `JUMPDEST` fails, and one that the input selects is unknown.
+    code[34] = 24;
+    assert_eq!(facts(&lifted(&code, [0, 0, 0, 2])), [""; 0]);
+    let (insns, selector) = (disassemble(&code), [0, 0, 0, 2]);
+    code[1] = 0x36;
+    let changed = disassemble(&code);
+    assert!(lift(&code, &insns, &ControlFlowGraph::build(&insns), selector).is_ok());
+    let unknown = lift(
+        &code,
+        &changed,
+        &ControlFlowGraph::build(&changed),
+        selector,
+    );
+    assert!(
+        matches!(unknown, Err(LiftError::UnknownJump(_))),
+        "{unknown:?}"
+    );
+}
+
+/// The function `grant(address)` in every compiled Vyper probe, whatever its dispatcher looks like.
+#[test]
+fn compiled_vyper_functions_are_found_by_their_selector() {
+    let rows = include_str!("fixtures/storage/matrix.txt").lines();
+    let mut versions = Vec::new();
+    for row in rows.filter(|row| row.starts_with("VyperRoleProbe ")) {
+        let (label, code) = row.rsplit_once(' ').expect("label and code");
+        let code = hex::decode(code).expect("hex");
+        if !code
+            .windows(4)
+            .any(|bytes| bytes == [0x70, 0x28, 0x4d, 0x19])
+        {
+            continue;
+        }
+        let function = lifted(&code, [0x70, 0x28, 0x4d, 0x19]);
+        let effects = function.blocks.iter().flat_map(|block| &block.effects);
+        let slots: Vec<String> = effects
+            .filter(|effect| matches!(effect.op, 0x54 | SSTORE))
+            .map(|effect| show(&function, effect.args[0]))
+            .collect();
+        assert!(
+            slots.iter().any(|slot| slot.contains("keccak(")),
+            "{label}: {slots:?}"
+        );
+        versions.push(label);
+    }
+    assert!(
+        versions.iter().any(|label| label.contains(" 0.3.10 ")),
+        "{versions:?}"
+    );
 }
 
 #[test]
@@ -416,8 +522,8 @@ fn code_that_was_cut_off_or_is_huge_is_no_problem() {
     for len in (0..code.len()).step_by(3) {
         let insns = disassemble(&code[..len]);
         let cfg = ControlFlowGraph::build(&insns);
-        let _ = lift(&insns, &cfg, [0xd0, 0xb9, 0x2d, 0xff]);
-        let _ = lift_with_calls(&insns, &cfg, [0x2b, 0xd3, 0xd5, 0x78]);
+        let _ = lift(&code[..len], &insns, &cfg, [0xd0, 0xb9, 0x2d, 0xff]);
+        let _ = lift_with_calls(&code[..len], &insns, &cfg, [0x2b, 0xd3, 0xd5, 0x78]);
     }
     // Offsets and lengths next to every limit, for all that reads or writes memory.
     let huge: [&[u8]; 7] = [
@@ -440,9 +546,10 @@ fn code_that_was_cut_off_or_is_huge_is_no_problem() {
                     &[a, b].concat(),
                     &[MSTORE, op],
                 ];
-                let insns = disassemble(&code.concat());
+                let code = code.concat();
+                let insns = disassemble(&code);
                 let cfg = ControlFlowGraph::build(&insns);
-                let program: Program = lift_with_calls(&insns, &cfg, [0; 4]).expect("lifts");
+                let program: Program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
                 assert_eq!(program.functions.len(), 1);
             }
         }

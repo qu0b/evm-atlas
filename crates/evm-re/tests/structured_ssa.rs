@@ -67,8 +67,9 @@ fn assemble(parts: &[Part]) -> Vec<u8> {
 }
 
 fn lifted(parts: &[Part]) -> Result<Function, LiftError> {
-    let insns = disassemble(&assemble(parts));
-    lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR)
+    let code = assemble(parts);
+    let insns = disassemble(&code);
+    lift(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR)
 }
 
 fn number(function: &Function, id: ValueId) -> Option<u8> {
@@ -379,15 +380,14 @@ fn return_addresses_in_memory_last_until_something_may_overwrite_them() {
     );
     let unknown = Err(LiftError::UnknownJump(0));
     for at in [0x21, 0x5f] {
-        assert_eq!(
-            call(store_at(vec![Number(at)])),
-            unknown,
-            "{at:#x} overlaps"
-        );
+        let input = vec![Number(4), Op(CALLDATALOAD), Number(at), Op(MSTORE)];
+        assert_eq!(call(input), unknown, "{at:#x} overlaps");
     }
-    // Then it is a jump to 7, which fails.
-    let replaced = call(store_at(vec![Number(0x40)])).unwrap();
-    assert_eq!(stores(&replaced), []);
+    // Then it is a jump to 7 or, with only some of the bytes, to another place without a `JUMPDEST`. It fails.
+    for at in [0x21, 0x40, 0x5f] {
+        let replaced = call(store_at(vec![Number(at)])).unwrap();
+        assert_eq!(stores(&replaced), [], "{at:#x}");
+    }
     assert_eq!(call(store_at(vec![Number(4), Op(CALLDATALOAD)])), unknown);
     // Without a remainder the sum can exceed 2^256 and lead anywhere.
     let mut unbounded = vec![Number(4), Op(CALLDATALOAD), Number(32), Op(0x02)];
@@ -446,7 +446,7 @@ fn whatever_fails_ends_with_invalid() {
     // The rest of an instruction that is cut off counts as zero, and what follows the code as `STOP`.
     for code in [&[][..], &[0x60], &[0x61, 1], &[JUMPDEST]] {
         let insns = disassemble(code);
-        let function = lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
+        let function = lift(code, &insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
         assert!(matches!(
             function.blocks[0].exit,
             Exit::Goto(_) | Exit::Halt { op: STOP, .. }
@@ -470,7 +470,7 @@ fn long_and_nested_code_neither_overflows_nor_takes_long() {
         code.extend([0x60, 4, CALLDATALOAD, 0x61, high, low, JUMPI]);
     }
     let insns = disassemble(&code);
-    let function = lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
+    let function = lift(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
     assert_eq!(structure(&function), Err(StructureError::TooDeep));
     // Pushing in a loop until the stack is full.
     let grows = [At("more"), Number(1), To("more"), Op(JUMP)];
@@ -544,9 +544,10 @@ fn a_jump_back_to_the_start_does_not_hide_how_the_call_starts() {
 }
 
 fn with_calls(parts: &[Part]) -> Program {
-    let insns = disassemble(&assemble(parts));
+    let code = assemble(parts);
+    let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    lift_with_calls(&insns, &cfg, SELECTOR).expect("lifts")
+    lift_with_calls(&code, &insns, &cfg, SELECTOR).expect("lifts")
 }
 
 /// Arguments and results of each internal function.
@@ -903,7 +904,7 @@ fn hostile_calls_do_not_take_long() {
     for (code, functions) in [(attempts, 1), (assemble(&circle), 9)] {
         let start = std::time::Instant::now();
         let insns = disassemble(&code);
-        let program = lift_with_calls(&insns, &ControlFlowGraph::build(&insns), SELECTOR);
+        let program = lift_with_calls(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR);
         let took = start.elapsed();
         assert_eq!(program.expect("lifts").functions.len(), functions);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
@@ -1159,10 +1160,11 @@ fn compiled_conditions_are_the_ones_of_the_source() {
     let mut exact = 0;
     for row in rows.filter(|row| !row.starts_with('#')) {
         let (label, code) = row.rsplit_once(' ').expect("<label> <hex>");
-        let insns = disassemble(&hex::decode(code).expect("hex"));
+        let code = hex::decode(code).expect("hex");
+        let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
         for (name, selector, expected) in functions {
-            let program = lift_with_calls(&insns, &cfg, selector).expect("lifts");
+            let program = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
             let bodies = program.functions.iter().map(|f| structure(f).unwrap());
             let bodies: Vec<_> = bodies.collect();
             let found: usize = bodies.iter().map(|body| count(body)).sum();
@@ -1203,7 +1205,7 @@ fn time_to_lift(code: &[u8]) -> (std::time::Duration, usize) {
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
     let start = std::time::Instant::now();
-    let function = lift(&insns, &cfg, SELECTOR).expect("lifts");
+    let function = lift(code, &insns, &cfg, SELECTOR).expect("lifts");
     let took = start.elapsed();
     let effects = function.blocks.iter().flat_map(|block| &block.effects);
     (took, effects.filter(|effect| effect.op == MSTORE).count())

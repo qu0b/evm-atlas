@@ -264,6 +264,17 @@ impl Values {
         (Some(rest), offset)
     }
 
+    /// The word that these bytes make up, if all of them are constant.
+    fn join_constants(&mut self, pieces: &[Piece]) -> Option<ValueId> {
+        let mut bytes = Vec::with_capacity(32);
+        for piece in pieces {
+            let first = usize::from(piece.skip);
+            let word = self.as_const(piece.value)?;
+            bytes.extend(&word[first..first + usize::from(piece.len)]);
+        }
+        Some(self.constant(bytes.try_into().ok()?))
+    }
+
     /// A constant that is small as a signed number.
     fn offset(&self, id: ValueId) -> Option<i64> {
         let word = self.as_const(id)?;
@@ -325,7 +336,8 @@ impl Lifter<'_> {
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
         let known = match memory.read(at, 32, zero).as_deref() {
             Some([Piece { value, len: 32, .. }]) => Some(*value),
-            _ => None,
+            Some(pieces) => self.values.join_constants(pieces),
+            None => None,
         };
         let value = known.unwrap_or(result);
         if self.doubted.is_some_and(|doubted| !doubted.contains(&pc))
@@ -402,6 +414,35 @@ impl Lifter<'_> {
             0x53 => {
                 let (value, skip, len) = (args[1], 31, 1);
                 memory.insert(target.at, lowest, Piece { value, skip, len });
+            }
+            // Vyper since 0.3.10 looks up functions in a table behind the code.
+            0x39 => {
+                let from = self.values.as_const(args[1]).and_then(number);
+                let len = len.filter(|&len| len <= MAX_READ);
+                let (Some(from), Some(len)) = (from, len) else {
+                    return;
+                };
+                for done in (0..len).step_by(32) {
+                    let mut word = [0; 32];
+                    let bytes = self.code.get(from.saturating_add(done)..);
+                    let count = (len - done).min(32);
+                    for (to, &byte) in word[..count].iter_mut().zip(bytes.unwrap_or_default()) {
+                        *to = byte;
+                    }
+                    let piece = Piece {
+                        value: self.values.constant(word),
+                        skip: 0,
+                        len: count as u8,
+                    };
+                    let is_known = base.is_none() || lowest > 0;
+                    let lowest = if is_known {
+                        lowest.saturating_add(done)
+                    } else {
+                        0
+                    };
+                    memory.insert((base, start + done as i64), lowest, piece);
+                }
+                self.work += len / 32;
             }
             0x5e => {
                 let mut done = 0;
