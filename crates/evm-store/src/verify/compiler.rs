@@ -72,6 +72,8 @@ pub struct CompiledRuntime {
     /// Files of the submission that the contract may not use: those that the compiler does not name in
     /// its metadata, or all but the file of the contract if it does not say.
     pub maybe_unused: Vec<String>,
+    /// Whether the compiler says which files the contract uses.
+    pub names_used_files: bool,
 }
 
 /// Longest name of a source file or a library, in bytes. They are kept once for each contract or
