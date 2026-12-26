@@ -26,6 +26,7 @@ use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Blocks followed from one starting block.
 const MAX_TRACE_BLOCKS: usize = 64;
@@ -198,17 +199,17 @@ impl<'a> Tracer<'a> {
         let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
         let mut work = vec![(
             start,
-            Path {
+            Rc::new(Path {
                 stack: seeded,
                 log: Vec::new(),
                 truncated: false,
                 nothing_returned: entry.nothing_returned,
-            },
+            }),
         )];
         // Blocks that only run after the first one did.
         let mut behind_start = BTreeSet::from([start]);
         for _ in 0..MAX_TRACE_BLOCKS {
-            let Some((pc, mut path)) = work.pop() else {
+            let Some((pc, path)) = work.pop() else {
                 return;
             };
             let Some(blk) = self.cfg.blocks.get(&pc) else {
@@ -220,6 +221,7 @@ impl<'a> Tracer<'a> {
             };
             self.budget = left;
             *visits.entry(pc).or_default() += 1;
+            let mut path = Rc::unwrap_or_clone(path);
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
             if self.carries_selector(&path) {
                 let mut next = self.successors(blk, branch, path, behind_start.contains(&pc));
@@ -238,18 +240,19 @@ impl<'a> Tracer<'a> {
     }
 
     /// `branch` is the `(target, condition)` consumed by the block's final jump. `is_behind_start` tells
-    /// whether `blk` only runs after the block where the trace begins.
+    /// whether `blk` only runs after the block where the trace begins. The successors share one path, because there
+    /// may be thousands of them, and few are followed.
     fn successors(
         &self,
         blk: &BasicBlock,
         branch: Option<(Val, Val)>,
         path: Path,
         is_behind_start: bool,
-    ) -> Vec<(usize, Path)> {
+    ) -> Vec<(usize, Rc<Path>)> {
         let Some((target, condition)) = branch else {
             // Only a fallthrough block has edges here.
-            let edges = blk.edges.iter();
-            return edges.map(|e| (e.target_pc, path.clone())).collect();
+            let (edges, path) = (blk.edges.iter(), Rc::new(path));
+            return edges.map(|e| (e.target_pc, Rc::clone(&path))).collect();
         };
         let known = |word: Word| Some(word != [0; 32]);
         let (if_false, if_true) = match condition {
@@ -267,7 +270,7 @@ impl<'a> Tracer<'a> {
             {
                 self.assume_all(&mut path, self.choices[i].test, if_true == Some(taken));
             }
-            path
+            Rc::new(path)
         };
         let may_be =
             |taken: bool| if_false.or(Some(taken)) == Some(taken) || if_true == Some(taken);
@@ -287,7 +290,7 @@ impl<'a> Tracer<'a> {
                 // start of the trace. That is not so elsewhere: the end of a function may be shared with
                 // functions that never ran this start.
                 let path = decided(path, true);
-                next.extend(targets.iter().map(|&pc| (pc, path.clone())));
+                next.extend(targets.iter().map(|&pc| (pc, Rc::clone(&path))));
             }
         }
         next
