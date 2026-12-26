@@ -113,14 +113,14 @@ fn run_and_check(
     runs: usize,
     rng: &mut Rng,
 ) -> (BTreeSet<usize>, bool) {
-    let (analysis, insns, cfg) = analyze_bytecode(code);
+    let (_, insns, cfg) = analyze_bytecode(code);
     let runnable = match runnable_code(&insns) {
         some if some.len() < insns.len() => ControlFlowGraph::build(some),
         all => runnable_cfg(all, &cfg),
     };
     let mut ran = execute(build, code, pointers, runs, rng);
-    // Metadata is no part of the CFG, and changed code can run into it.
-    ran.retain(|pc| *pc < analysis.exec_len);
+    // Metadata is no part of the CFG, unless code can run into it. Behind the code is a `STOP`.
+    ran.retain(|pc| *pc < code.len());
     for &pc in &ran {
         let is_kept = runnable.block_containing_pc(pc).is_some();
         assert!(

@@ -16,4 +16,10 @@
   Dev and 208,860 random digests in real contracts did not show the second mistake. One more false
   `delegatecall` in the totals of the blind holdout did, and planting a `0x5b` at the copied
   addresses of dev contracts then reproduced it (393 of 9,409, now 0).
+- A third version was wrong the other way. It asked whether the code mentions a `JUMPDEST` in the metadata, but
+  nobody has to mention it if the caller chooses the target: `PUSH0; CALLDATALOAD; JUMP` alone hid a
+  selfdestruct in the digest, and two tests demanded that. Now the stack is followed forward from PC 0, as for
+  data (see 2026-12-25-data-is-not-code.md), and a target that is not known may be in the metadata. The rule
+  about mentions is gone. Of 6,897 dev contracts, 2 lose their metadata section: one jumps to a word from
+  memory, and Solar compiles a dense `switch` to `JUMP(table + 5 * i)`, with the bound in another block.
 - Evidence: `crates/evm-re/tests/runnable_metadata.rs`, PR #348

@@ -78,8 +78,13 @@ fn a_jump_to_a_pointer_in_storage_may_land_anywhere() {
     factories.retain(|(build, _)| !build.ends_with("via-ir"));
     assert_eq!(factories.len(), 4);
     for (build, code) in factories {
-        let found = analyze_bytecode(&code).0.symbolic;
-        assert_eq!(operations(&found), [0, 1, 1, 1, 1], "{build}");
+        // There can be more, because the bytes of the metadata may run as well.
+        let found = operations(&analyze_bytecode(&code).0.symbolic);
+        let least = [0, 1, 1, 1, 1];
+        assert!(
+            found.iter().zip(least).all(|(&n, least)| n >= least),
+            "{build}: {found:?}"
+        );
     }
 }
 

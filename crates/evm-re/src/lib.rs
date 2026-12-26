@@ -71,8 +71,8 @@ pub fn split_executable(raw_bytecode: &[u8]) -> (&[u8], Option<ContractMetadata>
     }
 }
 
-/// Whether execution from PC 0 can get to a byte at or behind `end`: by running on, by a static jump,
-/// or, if a jump on the way has a computed target, at a `JUMPDEST` that the code mentions.
+/// Whether execution from PC 0 can get to a byte at or behind `end`: by running on, or by a jump whose target
+/// is there or is not known.
 fn runs_past(bytecode: &[u8], end: usize) -> bool {
     // Straight-line execution starts at PC 0 or at a `JUMPDEST`. For most contracts, this scan shows that
     // none of it gets past `end`.
@@ -94,17 +94,12 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
 
     let insns = disassemble(bytecode);
     let cfg = ControlFlowGraph::build(&insns);
-    let gets_there = |found: &[bool]| {
-        let mut blocks = cfg.blocks.values();
-        blocks.any(|block| block.end_pc > end && found[block.start_pc])
-    };
+    let gets_there = |pc: usize| cfg.blocks.get(&pc).is_some_and(|block| block.end_pc > end);
     let on_static_paths = follow(&insns, &cfg, vec![0], |_, _| {});
-    gets_there(&on_static_paths)
+    let mut found = cfg.blocks.keys().filter(|&&pc| on_static_paths[pc]);
+    found.any(|&pc| gets_there(pc))
         || (cfg.dynamic_jump_blocks.iter()).any(|&pc| on_static_paths[pc])
-            && gets_there(&follow_mentions(&insns, &cfg, |block, at, _| {
-                // `MLOAD` to `SSTORE` use up a constant as an address in memory or storage.
-                (block.get(at + 1)).is_none_or(|i| !(0x51..=0x55).contains(&i.opcode.byte))
-            }))
+            && may_land_in(&insns, &cfg, bytecode, |pc| pc < end, gets_there)
 }
 
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
@@ -178,7 +173,7 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   code before it mentions that address, and may copy from there. It ends where the code says, because
 ///   the address of the code behind it may be computed. If the code does not say where data ends, that
 ///   data hides nothing.
-/// - If a jump may land in data after all, none of it counts as data, see [`may_land_in_hidden_code`].
+/// - If a jump may land in data after all, none of it counts as data, see [`may_land_in`].
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     let mut bytecode = Vec::new();
     for insn in insns {
@@ -305,7 +300,10 @@ fn runnable_blocks(
         }
     }
     let mut runs = follow(insns, cfg, entries, |_, _| {});
-    if may_land_in_hidden_code(insns, cfg, bytecode, &runs) {
+    let hidden = |pc: usize| cfg.valid_jumpdests.contains(&pc) && !runs[pc];
+    if cfg.valid_jumpdests.iter().any(|&pc| hidden(pc))
+        && may_land_in(insns, cfg, bytecode, |pc| runs[pc], hidden)
+    {
         // What was taken for data may be code.
         let every = cfg.valid_jumpdests.iter().copied().chain([0]).collect();
         runs = follow(insns, cfg, every, |_, _| {});
@@ -652,27 +650,24 @@ fn copied_ranges(
     ranges
 }
 
-/// Whether a jump in the blocks that `runs` flags may land at a `JUMPDEST` that it does not flag.
+/// Whether execution from PC 0 may get to a block that is `hidden`. All others that it gets to are in `runs`.
 ///
 /// Compilers push the address of a `JUMPDEST` and pass it on as a return address, so
-/// [`lands_in_hidden_code`] follows the stack from PC 0. Vyper jumps to an entry of a table in the code, see
+/// [`gets_to`] follows the stack from PC 0. Vyper jumps to an entry of a table in the code, see
 /// [`TableLoads`]. If a target can be anything else, such as calldata or another word in memory, the jump may
 /// land anywhere. So may a jump to a function pointer in storage: the constructor can have stored any address,
 /// and it is not part of this code.
-fn may_land_in_hidden_code(
+fn may_land_in(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     bytecode: &[u8],
-    runs: &[bool],
+    runs: impl Fn(usize) -> bool,
+    hidden: impl Fn(usize) -> bool,
 ) -> bool {
-    let hidden = |pc: usize| cfg.valid_jumpdests.contains(&pc) && !runs[pc];
-    if !cfg.valid_jumpdests.iter().any(|&pc| hidden(pc)) {
-        return false;
-    }
     let mut masks = BTreeSet::new();
     let mut entries = 0;
     let mut targets = BTreeMap::new();
-    for block in cfg.blocks.values().filter(|b| runs[b.start_pc]) {
+    for block in cfg.blocks.values().filter(|b| runs(b.start_pc)) {
         let insns = block_insns(insns, block);
         // The operands of each `AND`. solc masks function pointers before it jumps to them.
         let mut masked = BTreeMap::new();
@@ -713,7 +708,7 @@ fn may_land_in_hidden_code(
         };
         targets.extend(target.map(|target| (block.start_pc, target)));
     }
-    lands_in_hidden_code(insns, cfg, &targets, &masks, hidden)
+    gets_to(insns, cfg, &targets, &masks, hidden)
 }
 
 /// Where the computed jump at the end of a block goes.
@@ -724,7 +719,7 @@ enum Target {
     Entries(Vec<usize>),
 }
 
-/// What is known about a value on the stack while [`lands_in_hidden_code`] walks.
+/// What is known about a value on the stack while [`gets_to`] walks.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Value {
     /// Zero, or a constant that can be the address of a `JUMPDEST`.
@@ -758,7 +753,7 @@ struct Left {
 ///
 /// solc tests the result of a call a second time after a `try`, and the stack has another height then. So this
 /// keeps what a branch says about the value that it tests.
-fn lands_in_hidden_code(
+fn gets_to(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     targets: &BTreeMap<usize, Target>,
@@ -922,7 +917,7 @@ fn lands_in_hidden_code(
     false
 }
 
-/// All stacks of [`lands_in_hidden_code`] as one graph, which stays finite if functions call themselves.
+/// All stacks of [`gets_to`] as one graph, which stays finite if functions call themselves.
 ///
 /// A path from a node down to the empty stack is a stack. What a block leaves for the next one is a row of
 /// nodes, and an equal row for the same block is the same one. So a return address keeps what its own caller
@@ -1027,7 +1022,7 @@ impl Stacks {
     }
 }
 
-/// Limits the work of [`lands_in_hidden_code`], in values that the blocks on its way take and leave. Each
+/// Limits the work of [`gets_to`], in values that the blocks on its way take and leave. Each
 /// block costs a `STEP` as well.
 const MAX_WALK: usize = 1 << 20;
 const STEP: usize = 32;
