@@ -6,12 +6,20 @@ import json
 import sqlite3
 
 import pytest
-from test_behavior_truth import function, log, result, tree
+from test_behavior_truth import code_at, function, log, result, tree
 from test_flow_truth import catalog
 from test_split import write_exe
 
 from evm_atlas import behavior_truth, cli
-from evm_atlas.abi_calls import MAX_TOGETHER, driver, is_address, make_calls, spoil, words_in
+from evm_atlas.abi_calls import (
+    MAX_TOGETHER,
+    driver,
+    forwarder,
+    is_address,
+    make_calls,
+    spoil,
+    words_in,
+)
 from evm_atlas.behavior_truth import (
     _FILLING,
     _ORIGIN,
@@ -198,6 +206,90 @@ def test_a_driver_makes_all_calls_and_does_nothing_if_called_back():
         driver(A, [(0, b"")] * (MAX_TOGETHER + 1))
 
 
+def run_forwarder(code: bytes, data: bytes, target) -> tuple[bool, bytes]:
+    """Execute the few instructions that a forwarder has, with `target(account, data)` behind it."""
+    places, pc = {}, 0
+    for op, immediate in instructions(code):
+        places[pc] = op, immediate
+        pc += 1 + len(immediate)
+    stack, memory, answer, pc = [], bytearray(1 << 16), b"", 0
+    binary = {
+        0x02: lambda a, b: a * b % (1 << 256),
+        0x04: lambda a, b: a // b,
+        0x0A: lambda a, b: pow(a, b, 1 << 256),
+        0x11: lambda a, b: int(a > b),
+        0x14: lambda a, b: int(a == b),
+        0x18: lambda a, b: a ^ b,
+    }
+    while True:
+        op, immediate = places[pc]
+        pc += 1 + len(immediate)
+        if 0x60 <= op <= 0x7F:
+            stack.append(int.from_bytes(immediate, "big"))
+        elif op in binary:
+            stack.append(binary[op](stack.pop(), stack.pop()))
+        elif op in (0x36, 0x3D, 0x5A):
+            stack.append({0x36: len(data), 0x3D: len(answer), 0x5A: 1 << 24}[op])
+        elif op in (0x80, 0x84):
+            stack.append(stack[0x7F - op])
+        elif op in (0x37, 0x3E):
+            to, at, size = stack.pop(), stack.pop(), stack.pop()
+            source = data if op == 0x37 else answer
+            assert (to, at, size) == (0, 0, len(source))
+            memory[:size] = source
+        elif op == 0x51:
+            at = stack.pop()
+            stack.append(int.from_bytes(memory[at : at + 32], "big"))
+        elif op == 0x52:
+            at = stack.pop()
+            memory[at : at + 32] = stack.pop().to_bytes(32, "big")
+        elif op == 0x50:
+            stack.pop()
+        elif op == 0xF4:
+            gas, account, at, size, _, out_size = (stack.pop() for _ in range(6))
+            assert gas == 1 << 24 and out_size == 0
+            succeeded, answer = target(f"0x{account:040x}", bytes(memory[at : at + size]))
+            stack.append(int(succeeded))
+        elif op == 0x57:
+            to, condition = stack.pop(), stack.pop()
+            if condition:
+                assert places[to][0] == 0x5B
+                pc = to
+        elif op in (0xF3, 0xFD):
+            at, size = stack.pop(), stack.pop()
+            assert len(stack) == 1  # the account
+            return op == 0xF3, bytes(memory[at : at + size])
+        else:
+            assert op == 0x5B, hex(op)
+
+
+@pytest.mark.parametrize("succeeded", [True, False])
+@pytest.mark.parametrize("answer", [b"", b"\x07", b"\xff" * 100])
+@pytest.mark.parametrize("rest", [b"", b"\x01", b"\xff" * 27, b"\xee" * 28, bytes(range(200))])
+@pytest.mark.parametrize("called", ["0x11223344", "0x00005500", "0x00000000", "0xffffffff"])
+@pytest.mark.parametrize("own", ["0xaabbccdd", "0x11223344"])
+def test_a_forwarder_replaces_one_function_and_nothing_else(called, own, rest, answer, succeeded):
+    code = forwarder(called, own, A, OWNER)
+    seen = []
+
+    def target(account, data):
+        seen.append((account, data))
+        return succeeded, answer
+
+    names = {called, own, "0x11223345", "0x91223344", "0x00000001"}
+    datas = [bytes.fromhex(name[2:]) + rest for name in sorted(names)]
+    # Less than 4 bytes are no selector, although reading them gives one with zeros.
+    datas += [b"", b"\0", b"\0\0\x55", b"\0\0\0", b"\x11\x22\x33"]
+    for data in datas:
+        assert run_forwarder(code, data, target) == (succeeded, answer)
+    assert seen == [
+        (A, bytes.fromhex(own[2:]) + data[4:])
+        if data[:4] == bytes.fromhex(called[2:])
+        else (OWNER, data)
+        for data in datas
+    ]
+
+
 def together(*outputs, **changes):
     calls = [result(output, **root)["callTracer"] for output, root in outputs]
     state = {"pre": {}, "post": {_ORIGIN: {"nonce": 1}, **changes}}
@@ -234,7 +326,7 @@ class Getters:
     def run(self, message, block, options):
         overrides = options["stateOverrides"]
         storage = {**self.storage, **overrides[A]["stateDiff"]}
-        slots = self.slots[overrides[A]["code"]]
+        slots = self.slots[code_at(overrides, A)]
         made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
         read = [slots["0x" + data[:4].hex()] for _, _, data in made]
         if options["tracer"] == "prestateTracer":
@@ -260,10 +352,10 @@ ZERO, ONE, TWO = "0x" + "0" * 64, "0x" + "1".zfill(64), "0x" + "2".zfill(64)
 def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     storage, own_slot, traced, verdict
 ):
-    selector, own = "0x11223344", "0x55667788"
-    node = Getters({"0x01": {selector: ONE}, "0x02": {own: own_slot}}, storage, traced)
+    selector = "0x11223344"
+    node = Getters({"0x01": {selector: ONE}, "0x02": {selector: own_slot}}, storage, traced)
     calls = [Execution(9, A, OWNER, value, bytes.fromhex(selector[2:])) for value in (0, 1)]
-    pairs = replay_together(node, calls, b"\x01", b"\x02", own)
+    pairs = replay_together(node, calls, b"\x01", b"\x02")
     assert judge(pair for _, pair in pairs) == verdict
     repeated = [call for call, _ in pairs[2:]]
     fills = traced and not storage
@@ -285,7 +377,7 @@ class Decoders:
         overrides = options["stateOverrides"]
         assert overrides[A]["stateDiff"] == {ONE: WORD}
         made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
-        code = overrides[A]["code"]
+        code = code_at(overrides, A)
         assert {value for _, value, _ in made} == {0}
         return together(*(self.decode(code, data[4:]) for _, _, data in made))
 
@@ -309,7 +401,7 @@ class Decoders:
     ],
 )
 def test_malformed_arguments_show_how_a_code_decodes(original, skeleton, dirty, short):
-    selector, own = "0x11223344", "0x55667788"
+    selector = "0x11223344"
     good = bytes.fromhex(selector[2:] + OWNER[2:].zfill(64))
     call = Execution(9, A, OWNER, 0, good, ((ONE, WORD),))
     done, refused = Outcome(True, "0x01", [], {}), Outcome(False, "0x", [], {})
@@ -322,14 +414,14 @@ def test_malformed_arguments_show_how_a_code_decodes(original, skeleton, dirty, 
     ]
     members = [shape({"type": "address"})]
     codes = [bytes([original]), bytes([skeleton])]
-    found = replay_malformed(Decoders(), pairs, members, *codes, own)
+    found = replay_malformed(Decoders(), pairs, members, *codes)
     verdicts = {
         kind: {compare_decoding(*pair) for _, pair in others} for kind, others in found.items()
     }
     assert verdicts == {"dirty": {dirty}, "short": {short}}
     # Without a call that works there is nothing to compare with, and without arguments neither.
-    assert replay_malformed(Decoders(), pairs[:1], members, *codes, own) == {}
-    assert replay_malformed(Decoders(), pairs, [], *codes, own) == {}
+    assert replay_malformed(Decoders(), pairs[:1], members, *codes) == {}
+    assert replay_malformed(Decoders(), pairs, [], *codes) == {}
 
 
 def verified_catalog(path, contracts, split="dev"):
@@ -373,7 +465,7 @@ class Node:
         selectors = ["0x" + data[:4].hex() for _, _, data in made]
         if SELECTORS["refused"] in selectors:
             raise RpcError(method, "tracer timeout")
-        answers = self.answers[overrides[A]["code"]]
+        answers = self.answers[code_at(overrides, A)]
         return together(*((answers.get(selector, WORD), {}) for selector in selectors))
 
     def __enter__(self):
@@ -439,7 +531,7 @@ class PickyNode(Node):
         overrides = params[2]["stateOverrides"]
         made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
         self.requests += [data for *_, data in made]
-        return together(*(self.answer(overrides[A]["code"], data) for *_, data in made))
+        return together(*(self.answer(code_at(overrides, A), data) for *_, data in made))
 
     @staticmethod
     def answer(code, data):
@@ -509,7 +601,7 @@ class Ether(Node):
 
     def run(self, method, params):
         overrides = params[2]["stateOverrides"]
-        code = overrides[A]["code"]
+        code = code_at(overrides, A)
         made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
         refused = ("0x", {"error": "execution reverted"})
         return together(

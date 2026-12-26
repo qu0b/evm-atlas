@@ -25,7 +25,16 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
 
-from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, spoil, words_in
+from .abi_calls import (
+    MAX_TOGETHER,
+    TOTAL_GAS,
+    driver,
+    forwarder,
+    is_address,
+    make_calls,
+    spoil,
+    words_in,
+)
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
 from .compile_rate import Compiled, EmitError, compile_skeleton, emit
@@ -49,6 +58,8 @@ _DEPTH = 256
 # Who starts a transaction that makes several calls, and who makes them unless the contract knows
 # somebody. No code ever ran at either.
 _ORIGIN, _STRANGER = "0x" + "a7" * 20, "0x" + "5e" * 20
+# Where the two codes are while a body is tested. No code ever ran there either.
+_SKELETON, _ORIGINAL = "0x" + "5c" * 20, "0x" + "0d" * 20
 # Clean for a `bool`, a number, or an address anywhere in the slot, and never zero.
 _FILLING = "0x" + "01" * 32
 # Enough for any value that a caller sends, whatever it owned in front of the block.
@@ -93,6 +104,35 @@ class Execution(NamedTuple):
     value: int
     data: bytes
     stored: tuple[tuple[str, str], ...] = ()
+
+
+class Skeleton(NamedTuple):
+    """One function of a skeleton, which takes the place of the original one.
+
+    All others stay as they were, because the code under test may ask a contract that calls back. These
+    calls must not depend on whether the skeleton has bodies and names for other functions.
+    """
+
+    runtime: bytes
+    called: str
+    own: str
+    original: bytes
+
+
+Code = bytes | Skeleton
+"""What runs at the account of a call: the original code, or that with one function replaced."""
+
+
+def place(code: Code, account: str) -> dict[str, dict[str, Any]]:
+    """Return the state overrides that let the account run this code."""
+    if isinstance(code, bytes):
+        return {account: {"code": "0x" + code.hex()}}
+    front = forwarder(code.called, code.own, _SKELETON, _ORIGINAL)
+    return {
+        account: {"code": "0x" + front.hex()},
+        _SKELETON: {"code": "0x" + code.runtime.hex()},
+        _ORIGINAL: {"code": "0x" + code.original.hex()},
+    }
 
 
 class Outcome(NamedTuple):
@@ -207,30 +247,22 @@ def outcomes_of(trace: dict[str, Any], count: int) -> list[Outcome] | None:
     return outcomes
 
 
-def _request(call: Execution, code: bytes, selector: str) -> tuple[str, list[Any]]:
-    accounts = {call.sender: {"balance": _BALANCE}}
-    accounts.setdefault(call.account, {})["code"] = "0x" + code.hex()
+def _request(call: Execution, code: Code) -> tuple[str, list[Any]]:
+    accounts = place(code, call.account)
+    accounts.setdefault(call.sender, {})["balance"] = _BALANCE
     message = {
         "from": call.sender,
         "to": call.account,
         "value": hex(call.value),
-        "data": selector + call.data[4:].hex(),
+        "data": "0x" + call.data.hex(),
     }
     options = {**_TRACER, "stateOverrides": accounts}
     return "debug_traceCall", [message, hex(call.block - 1), options]
 
 
-def replay(
-    rpc: ArchiveRpcClient, call: Execution, code: bytes, other: bytes, selector: str
-) -> list[Outcome] | None:
-    """Run a call with both codes, or return None if the node cannot.
-
-    `selector` calls the function in the other code, where one without a known name has its own.
-    """
-    requests = [
-        _request(call, code, "0x" + call.data[:4].hex()),
-        _request(call, other, selector),
-    ]
+def replay(rpc: ArchiveRpcClient, call: Execution, code: Code, other: Code) -> list[Outcome] | None:
+    """Run a call with both codes, or return None if the node cannot."""
+    requests = [_request(call, code), _request(call, other)]
     try:
         traces = with_rate_limit_backoff(partial(rpc.call_batch, requests))
     except RpcError:
@@ -241,23 +273,18 @@ def replay(
 def _trace_together(
     rpc: ArchiveRpcClient,
     calls: Sequence[Execution],
-    codes: Sequence[tuple[bytes, str | None]],
+    codes: Sequence[Code],
     *tracers: dict[str, Any],
 ) -> list[Any] | None:
     """Trace calls that differ only in value and data one after the other, with each of the codes."""
     first = calls[0]
+    start = "0x" + driver(first.account, [(call.value, call.data) for call in calls]).hex()
     requests = []
-    for code, selector in codes:
-        prefix = bytes.fromhex(selector[2:]) if selector else None
-        made = [(c.value, (prefix or c.data[:4]) + c.data[4:]) for c in calls]
-        accounts = {
-            _ORIGIN: {"balance": _BALANCE},
-            first.sender: {"balance": _BALANCE, "code": "0x" + driver(first.account, made).hex()},
-            first.account: {
-                "code": "0x" + code.hex(),
-                "stateDiff": dict(first.stored),
-            },
-        }
+    for code in codes:
+        accounts = place(code, first.account)
+        accounts[first.account]["stateDiff"] = dict(first.stored)
+        accounts[_ORIGIN] = {"balance": _BALANCE}
+        accounts[first.sender] = {"balance": _BALANCE, "code": start}
         message = {"from": _ORIGIN, "to": first.sender, "gas": hex(TOTAL_GAS), "data": "0x"}
         for tracer in tracers:
             options = {**tracer, "stateOverrides": accounts}
@@ -269,7 +296,7 @@ def _trace_together(
 
 
 def _run_together(
-    rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[tuple[bytes, str | None]]
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code]
 ) -> list[list[Outcome]] | None:
     """Return the outcome of each call with each of the codes."""
     traces = _trace_together(rpc, calls, codes, _TRACER) or []
@@ -277,9 +304,9 @@ def _run_together(
     return outcomes if len(outcomes) == len(codes) else None
 
 
-def _fill(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: bytes) -> list[Execution]:
+def _fill(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code) -> list[Execution]:
     """Return the calls with the empty slots filled that the code reads in them, if there are any."""
-    traces = _trace_together(rpc, calls, [(code, None)], {"tracer": "prestateTracer"})
+    traces = _trace_together(rpc, calls, [code], {"tracer": "prestateTracer"})
     if not traces:
         return []
     account = traces[0].get(calls[0].account, {})
@@ -289,14 +316,14 @@ def _fill(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: bytes) -> lis
 
 
 def replay_together(
-    rpc: ArchiveRpcClient, calls: Sequence[Execution], code: bytes, other: bytes, selector: str
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code
 ) -> list[tuple[Execution, list[Outcome] | None]]:
     """Like `replay` for each of the calls, but the changes that one makes stay for the next.
 
     Most mappings are empty at made-up keys, and then any body that returns zero looks right. So calls
     that only returned zeros are repeated with something in the slots that the original code read.
     """
-    codes = [(code, None), (other, selector)]
+    codes = [code, other]
     found = _run_together(rpc, calls, codes)
     if found is None:
         return [(call, None) for call in calls]
@@ -313,9 +340,8 @@ def replay_steered(
     rpc: ArchiveRpcClient,
     calls: Sequence[Execution],
     members: Sequence[Shape],
-    code: bytes,
-    other: bytes,
-    selector: str,
+    code: Code,
+    other: Code,
 ) -> list[tuple[Execution, list[Outcome]]]:
     """Repeat calls with arguments and storage that lead the original code other ways.
 
@@ -332,12 +358,12 @@ def replay_steered(
             break
         _, depth, _, group = heappop(waiting)
         if tried:  # the calls that were given have been replayed
-            found = _run_together(rpc, group, [(code, None), (other, selector)])
+            found = _run_together(rpc, group, [code, other])
             for call, *pair in zip(group, *found, strict=True) if found else ():
                 pairs.append((call, list(pair)))
         if tried == _MAX_STATES:
             break
-        compared, accounts = _trace_together(rpc, group, [(code, None)], *tracers) or ([], {})
+        compared, accounts = _trace_together(rpc, group, [code], *tracers) or ([], {})
         compared = [item for item in compared if item[0] not in known]
         known.update(pc for pc, *_ in compared)
         first, stored = group[0], dict(group[0].stored)
@@ -364,9 +390,8 @@ def replay_malformed(
     rpc: ArchiveRpcClient,
     pairs: Pairs,
     members: Sequence[Shape],
-    code: bytes,
-    other: bytes,
-    selector: str,
+    code: Code,
+    other: Code,
 ) -> dict[str, Pairs]:
     """Repeat calls that the original code accepted with arguments that no ABI encoder writes."""
     accepted = [(c, p[0]) for c, p in pairs if p and p[0].succeeded and not c.value]
@@ -378,7 +403,7 @@ def replay_malformed(
     made = {}
     for kind, datas in spoil([c.data for c in calls], members, calls[0].account).items():
         group = [calls[0]._replace(data=data) for data in datas]
-        found = _run_together(rpc, group, [(code, None), (other, selector)]) if group else None
+        found = _run_together(rpc, group, [code, other]) if group else None
         if found:
             made[kind] = [(call, list(pair)) for call, *pair in zip(group, *found, strict=True)]
     return made
@@ -454,7 +479,7 @@ def calls_from_abi(
             Execution(block, address, _STRANGER, 0, bytes.fromhex(selector[2:]))
             for _, selector in getters[:MAX_TOGETHER]
         ]
-        answers = (_run_together(rpc, asked, [(code, None)]) if asked else None) or [[]]
+        answers = (_run_together(rpc, asked, [code]) if asked else None) or [[]]
         known = words_in([bytes.fromhex(a.output[2:]) for a in answers[0] if a.succeeded])
         people = [w for w in known if is_address(w) and f"0x{w:040x}" != address]
         made = {}
@@ -643,21 +668,22 @@ def evaluate_behavior(
         job: tuple[str, str, Body, list[Execution]],
     ) -> tuple[Pairs, dict[str, Pairs]]:
         codehash, selector, body, seen = job
-        code, other, own = codes[codehash], skeletons[codehash].runtime, body.selector
+        code = codes[codehash]
+        other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other, own)) for call in seen], {}
-        pairs = replay_together(rpc, seen, code, other, own)
+            return [(call, replay(rpc, call, code, other)) for call in seen], {}
+        pairs = replay_together(rpc, seen, code, other)
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
             # Without `payable` no declaration accepts ether, but functions of any library do.
             if selector not in payable_functions(known[codehash][1]):
                 seen = [call for call in seen if not call.value]
-                pairs = replay_together(rpc, seen, code, other, own)
+                pairs = replay_together(rpc, seen, code, other)
         members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
         if body.has_condition:
-            pairs += replay_steered(rpc, seen, members, code, other, own)
+            pairs += replay_steered(rpc, seen, members, code, other)
         if judge(pair for _, pair in pairs) != "same":
             return pairs, {}
-        return pairs, replay_malformed(rpc, pairs, members, code, other, own)
+        return pairs, replay_malformed(rpc, pairs, members, code, other)
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))

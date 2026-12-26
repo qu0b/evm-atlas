@@ -165,3 +165,24 @@ def driver(account: str, calls: Sequence[tuple[int, bytes]]) -> bytes:
         return found + b"\x00"
 
     return code(len(code(0))) + b"".join(data for _, data in calls)
+
+
+def forwarder(called: str, own: str, code_of: str, others: str) -> bytes:
+    """Return code that runs calls of the function `called` with the code of the account `code_of`.
+
+    There the function has the selector `own`. Any other call gets the code of `others`. Everything
+    else about the call stays the same, and so does what comes back.
+    """
+    change = int(called, 16) ^ int(own, 16)
+    swap = int(code_of, 16) ^ int(others, 16)
+    parts = [
+        "366000600037",  # calldatacopy(0, 0, calldatasize())
+        # chosen := and(eq(selector, called), gt(calldatasize(), 3)), which stays on the stack
+        f"60e060020a6000510463{called[2:]}146003361102",
+        f"8063{change:08x}0260e060020a0260005118600052",  # selector ^= chosen * change
+        f"73{swap:040x}0273{others[2:]}18",  # account := others ^ chosen * swap
+        "60006000366000845af4",  # delegatecall(gas(), account, 0, calldatasize(), 0, 0)
+        "3d600060003e",  # returndatacopy(0, 0, returndatasize())
+    ]
+    code = bytes.fromhex("".join(parts))
+    return code + bytes.fromhex(f"61{len(code) + 8:04x}573d6000fd5b3d6000f3")

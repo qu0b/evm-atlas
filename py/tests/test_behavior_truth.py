@@ -10,9 +10,11 @@ from test_flow_truth import SOLC, A, B, catalog, frame
 from test_split import write_exe
 
 from evm_atlas import behavior_truth, cli, compile_rate
+from evm_atlas.abi_calls import forwarder
 from evm_atlas.behavior_truth import (
     Execution,
     Outcome,
+    Skeleton,
     evaluate_behavior,
     evm_version,
     executions_in,
@@ -20,6 +22,7 @@ from evm_atlas.behavior_truth import (
     judge,
     outcome_of,
     outcomes_of,
+    place,
 )
 from evm_atlas.compile_rate import Compiled, compile_skeleton
 from evm_atlas.rpc import RpcError
@@ -213,10 +216,23 @@ def test_equal_outcomes_only_count_if_an_empty_body_would_differ():
     assert judge([None]) == "not_replayed"
 
 
-class Node:
-    """Runs `code -> selector -> result`, and refuses calls to selectors that it does not know."""
+def front(called, own):
+    return forwarder(called, own, behavior_truth._SKELETON, behavior_truth._ORIGINAL)
 
-    def __init__(self, blocks, results):
+
+def code_at(overrides, account):
+    """The code that runs a call to the function under test: that of the skeleton, if there is one."""
+    return overrides.get(behavior_truth._SKELETON, overrides[account])["code"]
+
+
+class Node:
+    """Runs `code -> selector -> result`, and refuses calls to selectors that it does not know.
+
+    `renamed` are the functions of the skeleton that have another selector there.
+    """
+
+    def __init__(self, blocks, results, renamed=()):
+        self.renamed = dict(renamed)
         self.blocks, self.results, self.requests = blocks, results, []
 
     def call(self, method, params):
@@ -228,10 +244,15 @@ class Node:
         found = []
         for method, (message, block, options) in calls:
             assert (method, block) == ("debug_traceCall", "0x4")
-            code = options["stateOverrides"][message["to"]]["code"]
-            if message["data"][:10] not in self.results[code]:
+            overrides = options["stateOverrides"]
+            called, code = message["data"][:10], code_at(overrides, message["to"])
+            if behavior_truth._SKELETON in overrides:
+                expected = front(called, self.renamed.get(called, called))
+                assert overrides[message["to"]]["code"] == "0x" + expected.hex()
+                assert overrides[behavior_truth._ORIGINAL]["code"] in self.results
+            if called not in self.results[code]:
                 raise RpcError(method, "tracer timeout")
-            found.append(self.results[code][message["data"][:10]])
+            found.append(self.results[code][called])
         return found
 
     def __enter__(self):
@@ -258,11 +279,12 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
                 "0x00000001": result("0x" + "0" * 64),
             },
             "0xaa": {
-                "0xabcdef01": result(ONE),
+                SEL: result(ONE),
                 OTHER: result(ONE),
                 "0x00000001": result("0x" + "0" * 64),
             },
         },
+        {SEL: "0xabcdef01"},
     )
     ast = tree(
         function("unresolved_11223344", "0xabcdef01", 1),
@@ -343,8 +365,18 @@ def test_a_contract_without_a_skeleton_is_named(tmp_path, monkeypatch, engine, o
 
 def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):
     call = Execution(5, A, A, 0, bytes.fromhex(SEL[2:]))
-    _, (_, _, options) = behavior_truth._request(call, b"\x01", SEL)
+    _, (_, _, options) = behavior_truth._request(call, b"\x01")
     assert options["stateOverrides"][A] == {"balance": behavior_truth._BALANCE, "code": "0x01"}
+
+
+def test_only_the_function_under_test_comes_from_the_skeleton():
+    placed = place(Skeleton(b"\x02", SEL, OTHER, b"\x01"), A)
+    assert placed == {
+        A: {"code": "0x" + front(SEL, OTHER).hex()},
+        behavior_truth._SKELETON: {"code": "0x02"},
+        behavior_truth._ORIGINAL: {"code": "0x01"},
+    }
+    assert place(b"\x01", A) == {A: {"code": "0x01"}}
 
 
 def test_a_missing_catalog_is_an_error(tmp_path):

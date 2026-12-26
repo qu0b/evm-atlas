@@ -21,6 +21,7 @@ from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
     Outcome,
+    Skeleton,
     judge,
     replay_steered,
 )
@@ -169,6 +170,7 @@ def test_the_tracer_only_looks_at_one_account():
 
 
 NOW = 1_700_000_000
+ONE_CODE, OTHER_CODE = b"\x01", b"\x02"
 
 
 class Chain:
@@ -268,7 +270,7 @@ def test_steered_calls_notice_wrong_conditions(monkeypatch, original, skeleton, 
     node = Chain(original, skeleton)
     calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
     members = [shape({"type": "uint256"})]
-    pairs = replay_steered(node, calls, members, b"\x01", b"\x02", "0x00000000")
+    pairs = replay_steered(node, calls, members, ONE_CODE, OTHER_CODE)
     assert judge(pair for _, pair in pairs) == verdict
     assert calls[0] not in [call for call, _ in pairs], "those have been replayed before"
     assert node.requests <= 4 * 4
@@ -279,13 +281,13 @@ def test_the_same_place_is_not_steered_again_and_again(monkeypatch):
     node = Chain(nested, nested)
     calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
     members = [shape({"type": "uint256"})]
-    replay_steered(node, calls, members, b"\x01", b"\x02", "0x00000000")
+    replay_steered(node, calls, members, ONE_CODE, OTHER_CODE)
     assert node.requests < 4 * 30, "it has to run out of places"
 
 
 def test_other_empty_slots_are_tried_empty_and_filled():
     calls = [Execution(9, A, OWNER, 0, bytes(36))]
-    pairs = replay_steered(Chain(ended, ended), calls, [], b"\x01", b"\x02", "0x00000000")
+    pairs = replay_steered(Chain(ended, ended), calls, [], ONE_CODE, OTHER_CODE)
     states = [dict(call.stored) for call, _ in pairs]
     assert states[:2] == [{SLOT: word(NOW + 1), SECOND: _FILLING}, {SLOT: word(NOW + 1)}]
 
@@ -314,11 +316,12 @@ def test_functions_with_conditions_come_first_and_are_steered(tmp_path, monkeypa
     node = Node({"0x" + code.hex(): {}, "0xaa": {}})
     report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
     selector = SELECTORS[chosen]
-    assert steered == [(bytes.fromhex(selector[2:]), [], code, b"\xaa", selector)]
+    replaced = Skeleton(b"\xaa", selector, selector, code)
+    assert steered == [(bytes.fromhex(selector[2:]), [], code, replaced)]
     assert (report["wrong"], report["not_chosen"], report["same"]) == (1, 3, 0)
     assert report["conditional"] == {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0}
 
 
 def test_a_node_that_cannot_trace_leaves_the_other_calls():
     calls = [Execution(9, A, OWNER, 0, bytes(36))]
-    assert replay_steered(Chain(ended, ended, True), calls, [], b"\x01", b"\x02", "0x1") == []
+    assert replay_steered(Chain(ended, ended, True), calls, [], ONE_CODE, OTHER_CODE) == []
