@@ -816,6 +816,7 @@ class Reentered:
         self.rewritten.append(rewritten)
         # Everybody who could be called got the same number of slots to rewrite.
         assert overrides[TOKEN]["code"][2:] == stand_in({SEND: ACCEPT}, A, len(rewritten)).hex()
+        assert overrides[TOKEN]["balance"] == behavior_truth._BALANCE  # to send ether back
         start = bytes.fromhex(overrides[OWNER]["code"][2:])
         assert start == driver(A, [(0, bytes.fromhex(SEL[2:]))], False, len(rewritten))
         value = self.versions[version](3, *(int(new, 16) for _, new in rewritten))
@@ -891,16 +892,15 @@ PAYS = {"right()": "0x12345678", "wrong()": "0x23456789", "mute()": "0x3456789a"
 class Payer:
     """Answers each function of `PAYS` with a word and a call. The storage only changes if told so."""
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        pass
+    refuses_storage = False
 
     def block_number(self):
         return 26_000_256
 
     def call_batch(self, requests):
+        (_, (*_, options)), *more = requests
+        if self.refuses_storage and not more and options["tracer"] == "prestateTracer":
+            raise RpcError("debug_traceCall", "no", -32001)
         return [self.run(*params) for _, params in requests]
 
     def run(self, message, _, options):
@@ -938,12 +938,30 @@ def test_the_report_says_whether_somebody_called_back(tmp_path, monkeypatch, spl
     report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", Payer())
     assert (report["same"], report["wrong"]) == (2, 1)
     assert report["called_back"] == {"same": 1, "wrong": 1, "unseen": 1}
+    assert report["calls"]["refused"] == {}
+    replayed = report["calls"]["replayed"]
     if split == "dev":
         (failure,) = report["failures"]
         assert failure["selector"] == PAYS["wrong()"]
         assert failure["rewritten"] == {SLOT: "0x" + "01" * 31 + "00"}
     else:
         assert "failures" not in report
+    # If the node does not say which slots there are, the report says so.
+    node = Payer()
+    node.refuses_storage = True
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
+    assert report["called_back"] == {"same": 0, "wrong": 0, "unseen": 3}
+    assert report["calls"]["refused"] == {"error -32001": 2 * len(PAYS)}  # two states each
+    assert 0 < report["calls"]["replayed"] < replayed
+
+
+def test_a_slot_that_became_zero_was_rewritten():
+    one = Execution(9, A, OWNER, 0, bytes(4), (), (), ((SLOT, word(0)),))
+    zeroed = {SLOT: word(3)}
+    assert rewrites_shown(one, outcome(changes={A: [zeroed, {}]}))
+    assert rewrites_shown(one, outcome(changes={A: [{}, {"storage": zeroed}]}))
+    assert not rewrites_shown(one, outcome(changes={A: [{}, {"balance": "0x1"}]}))
+    assert not rewrites_shown(one, outcome(changes={TOKEN: [zeroed, {}]}))
 
 
 NONE = (("", ()), ("", ()))

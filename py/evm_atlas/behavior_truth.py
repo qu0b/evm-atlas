@@ -642,7 +642,7 @@ def rewrites_shown(call: Execution, outcome: Outcome) -> bool:
     """Whether the call went on after somebody had written to the `rewritten` slots."""
     before, after = outcome.changes.get(call.account, ({}, {}))
     changed = before.keys() | after.get("storage", {}).keys()
-    return outcome.succeeded and any(slot in changed for slot, _ in call.rewritten)
+    return any(slot in changed for slot, _ in call.rewritten)
 
 
 def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
@@ -654,8 +654,8 @@ def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     made: dict[tuple[Any, ...], list[Execution]] = {}
     # Those that call the most lead the furthest.
     for call, pair in sorted(pairs, key=lambda found: -len(found[1][0].calls) if found[1] else 0):
-        # Only stand-ins call back, and the sender if it accepts ether.
-        if pair and pair[0].succeeded and pair[0].calls and call.answers:
+        # Only stand-ins call back, and the sender if it accepts ether. Failed calls list no `calls`.
+        if pair and pair[0].calls and call.answers:
             whom = tuple((kind, target, data[:10]) for kind, target, _, data in pair[0].calls)
             made.setdefault(whom, []).append(call)
     # Other calls are a sign of another way through the code.
