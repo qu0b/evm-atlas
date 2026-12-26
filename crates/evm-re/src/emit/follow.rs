@@ -3,9 +3,13 @@
 //! The arguments of the call are unknown, but well-formed: a `uint8` is a word of which only the lowest
 //! byte is unknown. The checks that solc makes on arguments then have a known result, and so has nearly
 //! everything else in a function that only returns a variable. A jump that depends on something unknown
-//! splits the call in two, and both parts go on with what the jump says about it. As soon as an
-//! instruction has an effect, the call is given up, so what is found holds for every such call in every
-//! state of the chain.
+//! splits the call in two, and both parts go on with what the jump says about it. An instruction whose
+//! effect is not followed ends the walk without a result, so what is found holds for every such call in
+//! every state of the chain.
+//!
+//! `SSTORE` and `LOG` are followed. Each write begins a new [state](State) of the storage, and what is read
+//! later belongs to that state, unless the slot is certainly another one. As in all Solidity code, places
+//! that are hashes of different things count as different, and as none of the first slots.
 //!
 //! A `STATICCALL` has no effect. It is followed if the code treats its result as solc does: a failure is
 //! passed on, a result that is too short is refused, and what is behind the result changes nothing.
@@ -23,6 +27,11 @@ const MAX_DEPTH: u8 = 8;
 const MAX_STACK: usize = 1024;
 /// Bytes that are hashed at once and kept. Nobody could read an expression for more.
 const MAX_HASHED: usize = 512;
+/// Writes and events of one call, and bytes of data in one event.
+const MAX_EFFECTS: usize = 32;
+const MAX_LOGGED: usize = 1024;
+/// Hashes that are looked into to tell two slots apart.
+const MAX_COMPARED: usize = 16;
 /// Jumps of one call that may depend on something unknown.
 pub(super) const MAX_FORKS: usize = 16;
 
@@ -37,8 +46,10 @@ pub(super) enum Source {
     /// The argument with this number, if it is a number of so many bytes with a sign. The word is filled with
     /// copies of the sign.
     Signed(u32, u8),
-    /// The word of storage in this slot.
+    /// The word that this slot had before the call.
     Load(Term),
+    /// The word that this slot has in this state of the storage, whose last write may have changed it.
+    Reload(Term, State),
     /// `keccak256(first . second)`.
     Hash(Term, Term),
     /// `keccak256(slot)` for a slot that is not known.
@@ -104,6 +115,24 @@ pub(super) struct Request {
     pub(super) words: usize,
 }
 
+/// The storage after some writes, as a number in [`Sources`]. Zero is what the call found.
+pub(super) type State = u32;
+
+/// A write, and the state before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Write {
+    pub(super) before: State,
+    pub(super) slot: Bytes,
+    pub(super) word: Bytes,
+}
+
+/// An event: its topics, and its data.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Event {
+    pub(super) topics: Vec<Bytes>,
+    pub(super) data: Vec<Byte>,
+}
+
 pub(super) fn literal(word: Word) -> Bytes {
     let bytes = word.to_be_bytes();
     std::array::from_fn(|i| Byte::Literal(bytes[31 - i]))
@@ -144,6 +173,11 @@ pub(super) struct Sources {
     /// Data of other sizes than one or two words that was hashed, and how deep its sources are nested.
     hashed: Vec<(Vec<Byte>, u8)>,
     hashes: HashMap<Vec<Byte>, u32>,
+    /// The write that led to each state but the first.
+    writes: Vec<Write>,
+    states: HashMap<Write, State>,
+    events: Vec<Event>,
+    event_numbers: HashMap<Event, u32>,
     others: u32,
 }
 
@@ -165,6 +199,88 @@ impl Sources {
     pub(super) fn load(&mut self, slot: &Bytes) -> Bytes {
         let slot = self.term(slot);
         self.word(Source::Load(slot), 32)
+    }
+
+    /// The state after a write.
+    fn wrote(&mut self, write: Write) -> State {
+        let next = self.writes.len() as State + 1;
+        let state = *self.states.entry(write).or_insert(next);
+        if state == next {
+            self.writes.push(write);
+        }
+        state
+    }
+
+    /// The write that led to `state`, if it is not the first.
+    pub(super) fn write(&self, state: State) -> Option<Write> {
+        Some(self.writes[state.checked_sub(1)? as usize])
+    }
+
+    fn event(&mut self, event: Event) -> u32 {
+        let next = self.events.len() as u32;
+        let number = *self.event_numbers.entry(event.clone()).or_insert(next);
+        if number == next {
+            self.events.push(event);
+        }
+        number
+    }
+
+    pub(super) fn logged(&self, event: u32) -> &Event {
+        &self.events[event as usize]
+    }
+
+    /// The word that `slot` has in `state`.
+    pub(super) fn stored(&mut self, slot: &Bytes, state: State) -> Bytes {
+        let mut at = state;
+        while let Some(write) = self.write(at) {
+            if write.slot == *slot {
+                return write.word;
+            }
+            if !self.are_different(slot, &write.slot, &mut { MAX_COMPARED }) {
+                let slot = self.term(slot);
+                return self.word(Source::Reload(slot, at), 32);
+            }
+            at = write.before;
+        }
+        self.load(slot)
+    }
+
+    /// Whether two slots are certainly not the same one. Looks into so many hashes that are `left`.
+    fn are_different(&self, a: &Bytes, b: &Bytes, left: &mut usize) -> bool {
+        let differ = |(a, b): (&Byte, &Byte)| matches!((a, b), (Byte::Literal(a), Byte::Literal(b)) if a != b);
+        if a.iter().zip(b).any(differ) {
+            return true;
+        }
+        let Some(rest) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = rest;
+        let hashed = |word: &Bytes| {
+            let run = self.run(word).filter(|run| run.len == 32)?;
+            let (start, by) = match run.source {
+                Source::Behind(start, by) => (self.run(&self.bytes(start))?.source, by),
+                source => (source, 0),
+            };
+            matches!(start, Source::Hash(..) | Source::Data(_)).then_some((start, by))
+        };
+        let is_low = |word: &Bytes| known(word).is_some_and(|word| word < Word::new(1 << 64));
+        match (hashed(a), hashed(b)) {
+            (Some(_), None) => is_low(b),
+            (None, Some(_)) => is_low(a),
+            (Some((a, m)), Some((b, n))) => match (a, b) {
+                // Places at different distances from one hash, or from two that are not the same.
+                _ if m != n => true,
+                _ if a == b => false,
+                (Source::Data(a), Source::Data(b)) => {
+                    self.are_different(&self.bytes(a), &self.bytes(b), left)
+                }
+                (Source::Hash(a, c), Source::Hash(b, d)) => [(a, b), (c, d)]
+                    .iter()
+                    .any(|(a, b)| self.are_different(&self.bytes(*a), &self.bytes(*b), left)),
+                _ => true,
+            },
+            _ => false,
+        }
     }
 
     /// The number of `call`.
@@ -234,7 +350,9 @@ impl Sources {
     /// The word of which the lowest `len` bytes come from `source`, and the others are zero.
     pub(super) fn word(&mut self, source: Source, len: usize) -> Bytes {
         let depth = match source {
-            Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
+            Source::Load(a) | Source::Reload(a, _) | Source::Data(a) | Source::Behind(a, _) => {
+                1 + self.depth(a)
+            }
             Source::IsZero(a)
             | Source::IsNotZero(a)
             | Source::CodeSize(a)
@@ -303,7 +421,7 @@ impl Sources {
             0x57 => [between(b, &zero)[0], uneven(a, &zero)],
             0x56 => [uneven(a, &zero), None],
             0x04..=0x0b | 0x16 | 0x17 | 0x19..=0x1d => [uneven(a, b), None],
-            0x20 | 0xf3 | 0xfd => [memory(a, b), None],
+            0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => [memory(a, b), None],
             0x37 | 0x39 | 0x3e => [memory(a, c), None],
             0x5e => [memory(a, c), memory(b, c)],
             0x51..=0x53 => [memory(a, &word), None],
@@ -583,8 +701,21 @@ impl Sources {
             low[len..].fill(Byte::Literal(sign));
             return low;
         }
+        // All bytes of a number that had this sign before they were cut off.
+        if let Some(run) = self.run(&low)
+            && let Source::Signed(_, size) | Source::Extended(_, size) = run.source
+            && (run.at, run.from) == (0, 0)
+            && size <= run.len
+        {
+            return self.word(run.source, 32);
+        }
         let low = self.term(&low);
         self.word(Source::Extended(low, len as u8), 32)
+    }
+
+    /// The number with a sign that has the lowest `len` bytes of `word`.
+    pub(super) fn with_sign(&mut self, word: &Bytes, len: usize) -> Bytes {
+        self.extended(word, len)
     }
 
     /// Some value of a type of `len` bytes that is filled with zeros, or with its sign.
@@ -777,6 +908,10 @@ pub(super) enum End {
     Called(u32, Box<End>),
     /// `REVERT` with the data that a call failed with.
     Forwarded(u32),
+    /// The write that leads to this state, and what happens then.
+    Wrote(State, Box<End>),
+    /// This one of [`Sources::logged`] is emitted, and what happens then.
+    Logged(u32, Box<End>),
     /// `INVALID`, which solc before 0.8 uses for `assert` and its own checks. All gas is lost.
     Invalid,
 }
@@ -803,6 +938,9 @@ struct Path {
     stack: Vec<Bytes>,
     memory: Vec<Byte>,
     outcome: Outcome,
+    state: State,
+    /// Number of writes and events.
+    effects: usize,
     /// Requests that a jump depended on, and the answers that lead here.
     answers: Vec<(Bytes, bool)>,
 }
@@ -893,6 +1031,8 @@ impl Program<'_> {
                 stack,
                 memory,
                 outcome,
+                state,
+                effects,
                 ..
             } = &mut path;
             *budget = budget.checked_sub(1)?;
@@ -937,7 +1077,15 @@ impl Program<'_> {
                     {
                         return Some(End::Forwarded(call));
                     }
-                    0x20 | 0x37 | 0x39 | 0x3c | 0x3e | 0x51..=0x53 | 0x5e | 0xf0..=0xff => {
+                    0x20
+                    | 0x37
+                    | 0x39
+                    | 0x3c
+                    | 0x3e
+                    | 0x51..=0x53
+                    | 0x5e
+                    | 0xa0..=0xa4
+                    | 0xf0..=0xff => {
                         return None;
                     }
                     _ => {}
@@ -993,7 +1141,7 @@ impl Program<'_> {
                         _ => sources.packed(data),
                     }
                 }
-                0x34 if call.is_payable => sources.other(false),
+                0x34 if call.is_payable => sources.word(Source::Environment(op.byte), 32),
                 0x34 => literal(Word::ZERO),
                 0x35 => {
                     // Arguments that are not there read as zero, but then the call is not well-formed.
@@ -1070,7 +1218,8 @@ impl Program<'_> {
                     let is_all_gas = (sources.run(a))
                         .is_some_and(|run| run.len == 32 && matches!(run.source, Source::Gas(_)));
                     let size = small(f)?;
-                    if !is_all_gas || !size.is_multiple_of(32) {
+                    // The other contract may ask this one, which answers differently after a write.
+                    if !is_all_gas || !size.is_multiple_of(32) || *state != 0 {
                         return None;
                     }
                     let len = small(d)?;
@@ -1141,8 +1290,36 @@ impl Program<'_> {
                 }
                 0x54 => match call.storage.iter().find(|(slot, _)| slot == a) {
                     Some((_, word)) => *word,
-                    None => sources.load(a),
+                    None => {
+                        // It is compared with what was written.
+                        *budget = budget.checked_sub(*effects)?;
+                        sources.stored(a, *state)
+                    }
                 },
+                0x55 | 0xa0..=0xa4 => {
+                    *effects += 1;
+                    if *effects > MAX_EFFECTS {
+                        return None;
+                    }
+                    if op.byte == 0x55 {
+                        let (before, slot, word) = (*state, *a, *b);
+                        let write = Write { before, slot, word };
+                        *state = sources.wrote(write);
+                        let state = *state;
+                        let end = self.go_on(path, call, sources, budget, forks)?;
+                        return Some(End::Wrote(state, Box::new(end)));
+                    }
+                    let len = small(b).filter(|&len| len <= MAX_LOGGED)?;
+                    let from = room(a, len)?;
+                    *budget = budget.checked_sub(len / 4)?;
+                    let event = Event {
+                        topics: inputs[2..usize::from(op.inputs)].to_vec(),
+                        data: memory[from..from + len].to_vec(),
+                    };
+                    let event = sources.event(event);
+                    let end = self.go_on(path, call, sources, budget, forks)?;
+                    return Some(End::Logged(event, Box::new(end)));
+                }
                 0x56 | 0x57 => {
                     let is_zero = match op.byte {
                         0x56 => literal(Word::ZERO),
@@ -1272,6 +1449,81 @@ mod tests {
 
     /// The lowest bit of a byte is the highest one of the byte below it.
     #[test]
+    fn a_number_keeps_its_sign_if_only_copies_of_it_are_cut_off() {
+        let mut sources = Sources::default();
+        let number = sources.word(Source::Signed(0, 8), 32);
+        assert_eq!(sources.with_sign(&number, 8), number);
+        assert_eq!(sources.with_sign(&number, 12), number);
+        assert_ne!(sources.with_sign(&number, 4), number);
+    }
+
+    /// Which slots are certainly different: a slot of each kind, and the kinds that it differs from.
+    #[test]
+    fn slots_are_only_different_if_they_must_be() {
+        // Words on the stack: a low number, a high one, an argument, `m[a]`, `m[b]`, `n[a]`, `m[a] + 1`, the
+        // start of an array in a mapping, and an element of one.
+        let hash = |key: &str, slot: &str| format!("{key} 5f 52 {slot} 6020 52 6040 5f 20");
+        let (a, b) = ("6004 35", "6024 35");
+        let data = format!("{} 5f 52 6020 5f 20", hash(a, "6001"));
+        let slots = [
+            "6005".to_string(),
+            format!("7f {}", "ab".repeat(32)),
+            a.to_string(),
+            hash(a, "6001"),
+            hash(b, "6001"),
+            hash(a, "6002"),
+            format!("{} 6001 01", hash(a, "6001")),
+            data.clone(),
+            format!("{data} 6044 35 01"),
+        ];
+        let mut sources = Sources::default();
+        let mut calldata = vec![ZERO; 4];
+        for _ in 0..3 {
+            calldata.extend(sources.unknown());
+        }
+        // The words, read back in one run so that equal arguments are the same.
+        let code: String = (slots.iter().enumerate())
+            .map(|(i, slot)| format!("{slot} {:04x} 52 ", 0x610100 + 32 * i))
+            .collect();
+        let code = hex::decode(format!("{code} 610120 610100 f3").replace(' ', "")).unwrap();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = Program {
+            code: &code,
+            insns: &insns,
+            jumpdests: &cfg.valid_jumpdests,
+        };
+        let call = Call {
+            calldata: &calldata,
+            is_payable: false,
+            storage: &[],
+            behind: 0,
+            log: None,
+        };
+        let end = program.follow(&call, &mut sources, &mut 1000, 0);
+        let Some(End::Return(data)) = end else {
+            panic!("{end:?}");
+        };
+        let word = |i: usize| -> Bytes { std::array::from_fn(|at| data[32 * i + 31 - at]) };
+        let different = |i: usize| -> Vec<usize> {
+            (0..slots.len())
+                .filter(|&j| sources.are_different(&word(i), &word(j), &mut { MAX_COMPARED }))
+                .collect()
+        };
+        assert_eq!(different(0), [1, 3, 4, 5, 6, 7]);
+        assert_eq!(different(1), [0]);
+        assert_eq!(different(2), [0; 0]);
+        assert_eq!(different(3), [0, 5, 6, 7]);
+        assert_eq!(different(4), [0, 5, 6, 7]);
+        assert_eq!(different(5), [0, 3, 4, 6, 7]);
+        assert_eq!(different(6), [0, 3, 4, 5, 7]);
+        assert_eq!(different(7), [0, 3, 4, 5, 6]);
+        assert_eq!(different(8), [0; 0]);
+        // Without a budget, nothing is certain that needs a look into a hash.
+        assert!(!sources.are_different(&word(0), &word(3), &mut 0));
+    }
+
+    #[test]
     fn half_of_a_number_that_is_known_in_part() {
         let low = |body: &str| known(&word(&format!("61ffff 19 16 {body} 60ff 16"))?.0);
         assert_eq!(low("610106 17 6001 1c"), Some(Word::new(0x83)));
@@ -1334,14 +1586,13 @@ mod tests {
         };
         assert!(ends(""));
         assert!(ends("5f 54 50"));
+        assert!(ends("5f 5f 55 5f 5f a0"));
         assert!(ends("34 60ff 57"));
         for start in [
             "5f 54 6005 57 5b",        // a jump that depends on a slot
             "5f 54 56",                // a jump to a slot
             "6001 56",                 // a jump into a `PUSH`
-            "5f 5f 55",                // SSTORE
             "5f 5f 5d",                // TSTORE
-            "5f 5f a0",                // LOG0
             "5f 5f 5f 5f 5f 5f 5f f1", // CALL
             "5f 5f 5f 5f 5f 5f fa",    // STATICCALL
             "5f 5f 5f f0",             // CREATE
@@ -1497,7 +1748,7 @@ mod tests {
         assert_eq!(again("", "6007 14"), Some(3));
         let fails = |first: &str, second: &str| {
             let code = format!(
-                "5f 54 {first} @on 57 5f 5f fd on: 5f 54 {second} @end 57 5f 5f 55 end: 00"
+                "5f 54 {first} @on 57 5f 5f fd on: 5f 54 {second} @end 57 5f 5f 5d end: 00"
             );
             ways(&code, 2, &mut 1000).is_none()
         };

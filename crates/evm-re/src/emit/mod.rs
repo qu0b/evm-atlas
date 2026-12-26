@@ -8,7 +8,7 @@
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
-//! - [`bodies`] and [`follow`]: bodies of functions that only return something or fail
+//! - [`bodies`] and [`follow`]: bodies of functions that return, write, emit, or fail
 //! - [`lengths`]: calldata for arguments of any size, for the bodies
 //! - [`returns`]: return types, read from how the code encodes its results
 //! - [`vyper`]: types of results and storage variables for Vyper, which cleans neither
@@ -64,7 +64,7 @@ pub fn emit_solidity_skeleton(
 }
 
 /// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
-/// shows, and with the bodies of functions that only return something or fail. `code` is the runtime that
+/// shows, and with the bodies of functions that are understood. `code` is the runtime that
 /// `analysis` describes.
 pub fn emit_solidity_skeleton_with_code(
     code: &[u8],
@@ -137,6 +137,7 @@ fn emit(
             analysis,
             &variables,
             error_sigs.clone(),
+            events::declared(&events),
             &taken,
             fn_names,
         )

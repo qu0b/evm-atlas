@@ -98,15 +98,13 @@ const SMALL: (&str, &str) = (
     "unchecked { if (arg0 >= _load(0)) { _panic(0x32); } return uint8(_div(_load((arg0 / 32) + uint256(keccak256(abi.encode(0)))), uint256(256) ** (arg0 % 32))); }",
 );
 
-/// These ask for something that has no name in every release of solc 0.8 or that is not the same twice, or
-/// have an effect.
+/// These ask for something that has no name in every release of solc 0.8 or that is not the same twice.
 const LOOKALIKES: &[&str] = &[
     "baseFee()",
     "random()",
     "transient(uint256)",
     "sizeOf(address)",
     "gasBefore()",
-    "counted(uint256)",
 ];
 
 /// Builds of `contract`: the compiler and its settings, and the runtime.

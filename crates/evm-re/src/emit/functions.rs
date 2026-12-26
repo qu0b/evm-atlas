@@ -156,7 +156,8 @@ pub(crate) fn write_functions(
     // empty one was not recovered. `assembly` returns a word whose type the code does not show."
         );
     }
-    let (mut loads, mut panics) = (false, false);
+    let (mut loads, mut stores, mut panics) = (false, false, false);
+    let mut logs = [false; 5];
     let mut texts = [false; 2];
     let mut divides = [false; 2];
     let mut asks = [false; 4];
@@ -202,7 +203,12 @@ pub(crate) fn write_functions(
             }
         }
         loads |= body.as_ref().is_some_and(|body| body.loads);
+        stores |= body.as_ref().is_some_and(|body| body.stores);
         panics |= body.as_ref().is_some_and(|body| body.panics);
+        let needed = body.as_ref().map_or([false; 5], |body| body.logs);
+        for (logs, needed) in logs.iter_mut().zip(needed) {
+            *logs |= needed;
+        }
         let needed = body.as_ref().map_or([false; 2], |body| body.texts);
         for (texts, needed) in texts.iter_mut().zip(needed) {
             *texts |= needed;
@@ -239,6 +245,10 @@ pub(crate) fn write_functions(
         if loads {
             let _ = writeln!(out, "{}", bodies.loader());
         }
+        if stores {
+            let _ = writeln!(out, "{}", bodies.writer());
+        }
+        out.push_str(&bodies.loggers(logs));
         out.push_str(&bodies.text_loaders(texts));
         if panics {
             let _ = writeln!(out, "{}", bodies.panic());
@@ -354,7 +364,8 @@ mod tests {
             let rows = plan(&analysis, &BTreeMap::new(), "Contract");
             let taken = BTreeSet::new();
             let names = BTreeMap::new();
-            let bodies = Bodies::new(&code, &analysis, &[], std::iter::empty(), &taken, &names);
+            let (none, events) = (std::iter::empty(), BTreeMap::new());
+            let bodies = Bodies::new(&code, &analysis, &[], none, events, &taken, &names);
             let mut structs = StructRegistry::new(&taken);
             let mut out = String::new();
             write_functions(&mut out, &rows, &returns, coder, &mut structs, Some(bodies));

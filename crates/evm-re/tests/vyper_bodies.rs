@@ -44,8 +44,10 @@ const EXPECTED: &[(&str, &str)] = &[
         "twice(uint256,address)",
         "return load(hash(3, load(hash(3, arg0), arg1)), arg1);",
     ),
-    // This one writes.
-    ("approve(address,uint256)", ""),
+    (
+        "approve(address,uint256)",
+        "_store(hash(hash(2, msg.sender), arg0), arg1);",
+    ),
 ];
 
 /// Members of a struct, which releases before 0.2.16 keep behind another hash.

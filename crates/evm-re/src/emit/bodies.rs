@@ -1,10 +1,14 @@
-//! Bodies of functions that do nothing but return something.
+//! Bodies of functions that return something, write to storage, and emit events.
 //!
-//! [`follow`](super::follow) runs a call with unknown but well-formed arguments. The bytes that it returns
-//! are all that the function does, and each of them is known or comes from an argument or a variable. A
-//! body is written if those bytes are exactly what Solidity returns for an expression of the declared
-//! variables, and if everything that decides which way the call goes is such an expression too. So the
-//! body does what the code does in every state of the chain. Everything else keeps an empty body.
+//! [`follow`](super::follow) runs a call with unknown but well-formed arguments. The bytes that it returns,
+//! writes, and logs are all that the function does, and each of them is known or comes from an argument or a
+//! variable. A body is written if those bytes are exactly what Solidity makes of an expression of the
+//! declared variables, and if everything that decides which way the call goes is such an expression too. So
+//! the body does what the code does in every state of the chain. Everything else keeps an empty body.
+//!
+//! Writes and events are statements in the order of the code. An expression reads a variable where it is
+//! used. If a write may have changed the variable since the code read it, the body keeps the old value in a
+//! variable of its own right before that write.
 //!
 //! The optimizer often removes what shows the type of a result, above all of constants. The word is known
 //! nevertheless, so the body returns it in `assembly`, and no type is claimed.
@@ -28,8 +32,8 @@
 
 use super::ParsedSig;
 use super::follow::{
-    Byte, Bytes, Call, End, Log, MAX_FORKS, Program, Request, Run, Source, Sources, ZERO, keccak,
-    known, literal,
+    Byte, Bytes, Call, End, Event, Log, MAX_FORKS, Program, Request, Run, Source, Sources, State,
+    ZERO, keccak, known, literal,
 };
 use super::lengths::{depends_on_rest, encode, parts, turning_points, width_of};
 use super::storage::{Variable, place_name};
@@ -84,6 +88,10 @@ const MAX_ASKED: usize = 5;
 const MAX_HASHED_AT_ONCE: usize = 5;
 /// Pieces of a word that is put together from several.
 const MAX_PIECES: usize = 6;
+/// Variables that one write changes, if they are in the same slot.
+const MAX_ASSIGNED: usize = 8;
+/// Values that a body keeps from before a write.
+const MAX_KEPT: usize = 8;
 /// Characters in the number of a slot. Hashes that contain others grow quickly.
 const MAX_SLOT: usize = 512;
 /// Characters in something computed. A word that is used twice is written twice.
@@ -94,6 +102,11 @@ pub(super) const ARGUMENT: &str = "arg";
 pub(super) const RESULT: &str = "result";
 /// Words that other contracts returned are called this, with their number.
 const ANSWER: &str = "answer";
+/// Values from before a write are called this, with their number.
+const KEPT: &str = "before";
+
+/// The declared events by topic 0, and which of their parameters are `indexed`.
+pub(super) type Events<'a> = BTreeMap<Word, (&'a ParsedSig, &'a [bool])>;
 
 /// Writes the bodies of the functions of one contract.
 pub(super) struct Bodies<'a> {
@@ -103,8 +116,13 @@ pub(super) struct Bodies<'a> {
     variables: &'a [Variable],
     /// The declared custom errors, by selector.
     errors: BTreeMap<[u8; 4], &'a ParsedSig>,
+    events: Events<'a>,
     /// solc hashes the key of a mapping before the slot, and others may not.
     is_solc: bool,
+    /// The name of the function that writes a slot by its number.
+    writer: String,
+    /// The names of the functions that emit an event without a declaration, by its number of topics.
+    logger: [String; 5],
     /// The name of the function that reads a slot, which nothing else in the contract has.
     loader: String,
     /// The names of the functions that read a text of Vyper, in the order of [`Speller::texts`].
@@ -127,6 +145,10 @@ pub(super) struct Body {
     pub(super) names_results: bool,
     /// Whether it needs [`Bodies::loader`].
     pub(super) loads: bool,
+    /// Whether it needs [`Bodies::writer`].
+    pub(super) stores: bool,
+    /// Which functions of [`Bodies::loggers`] it needs.
+    pub(super) logs: [bool; 5],
     /// Which functions of [`Bodies::text_loaders`] it needs.
     pub(super) texts: [bool; 2],
     /// Whether it needs [`Bodies::panic`].
@@ -194,7 +216,10 @@ struct Speller<'a> {
     errors: &'a BTreeMap<[u8; 4], &'a ParsedSig>,
     params: &'a [AbiType],
     is_solc: bool,
+    events: &'a Events<'a>,
     loader: &'a str,
+    writer: &'a str,
+    logger: &'a [String; 5],
     panic: &'a str,
     divide: &'a [String; 2],
     ask: &'a [String; 4],
@@ -203,6 +228,19 @@ struct Speller<'a> {
     uses_state: bool,
     uses_arguments: bool,
     uses_loader: bool,
+    uses_writer: bool,
+    /// Whether it writes to storage or emits something.
+    changes: bool,
+    logs: [bool; 5],
+    /// The storage where the expression is that is written now, or `None` if that does not matter.
+    state: Option<State>,
+    /// Whether [`Speller::just_written`] is at work.
+    is_searching: bool,
+    /// Words of storage that are needed after a write that may change them.
+    outdated: Vec<Bytes>,
+    /// Those that have a variable now, with their number in `outdated`, their type, and the number of words
+    /// that waited on the stack before each.
+    kept: Vec<(usize, String, usize)>,
     /// Which functions are used to read a text of Vyper: the one that fails if the text is too long, or the
     /// one that leaves out what is too much.
     texts: [bool; 2],
@@ -246,6 +284,9 @@ impl Speller<'_> {
     fn start_again(&mut self, state: (bool, bool), is_checked: bool, may_divide: bool) {
         (self.uses_state, self.uses_arguments) = state;
         (self.uses_loader, self.uses_panic) = (false, false);
+        (self.uses_writer, self.changes, self.logs) = (false, false, [false; 5]);
+        self.state = Some(0);
+        self.kept.clear();
         (self.asks, self.divides) = ([false; 4], [false; 2]);
         self.answers.clear();
         (self.reach, self.waiting) = (0, 0);
@@ -261,6 +302,7 @@ impl<'a> Bodies<'a> {
         analysis: &ContractAnalysis,
         variables: &'a [Variable],
         errors: impl Iterator<Item = &'a ParsedSig>,
+        events: Events<'a>,
         taken: &BTreeSet<String>,
         signatures: &'a BTreeMap<String, Vec<String>>,
     ) -> Self {
@@ -278,7 +320,10 @@ impl<'a> Bodies<'a> {
             insns,
             variables,
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
+            events,
             is_solc: super::returns::is_solc(code, analysis),
+            writer: unique("_store"),
+            logger: ["_log0", "_log1", "_log2", "_log3", "_log4"].map(unique),
             loader: unique("_load"),
             text_loader: ["_loadText", "_loadTextUpTo"].map(unique),
             panic: unique("_panic"),
@@ -296,6 +341,37 @@ impl<'a> Bodies<'a> {
     function {}(uint256 slot) private view returns (uint256 word) {{ assembly {{ word := sload(slot) }} }}",
             self.loader
         )
+    }
+
+    /// The function that bodies write slots with.
+    pub(super) fn writer(&self) -> String {
+        format!(
+            "    /// Writes `word` to `slot`, for what is not written like a declared variable.
+    function {}(uint256 slot, uint256 word) private {{ assembly {{ sstore(slot, word) }} }}",
+            self.writer
+        )
+    }
+
+    /// The functions that bodies emit events without a declaration with, as far as they are needed.
+    pub(super) fn loggers(&self, logs: [bool; 5]) -> String {
+        let needed = (self.logger.iter().enumerate()).zip(logs);
+        needed
+            .filter_map(|(named, is_needed)| is_needed.then_some(named))
+            .map(|(count, name)| {
+                let topics = |prefix: &str| -> String {
+                    (0..count)
+                        .map(|topic| format!(", {prefix}topic{topic}"))
+                        .collect()
+                };
+                format!(
+                    "    /// Emits an event with {count} topics whose declaration is not known.
+    function {name}(bytes memory data{}) private {{ assembly {{ log{count}(add(data, 32), mload(data){}) }} }}
+",
+                    topics("uint256 "),
+                    topics("")
+                )
+            })
+            .collect()
     }
 
     /// The functions that bodies read a text of Vyper with, as far as they are needed.
@@ -393,22 +469,28 @@ impl<'a> Bodies<'a> {
         returns: Option<&[Option<AbiType>]>,
     ) -> Option<Body> {
         let errors = std::mem::take(&mut self.errors);
-        let names = [&mut self.loader, &mut self.panic].map(std::mem::take);
+        let events = std::mem::take(&mut self.events);
+        let names = [&mut self.loader, &mut self.panic, &mut self.writer].map(std::mem::take);
         let ask = std::mem::take(&mut self.ask);
         let divide = std::mem::take(&mut self.divide);
-        let body = self.body_with(&errors, &names, (&divide, &ask), function, params, returns);
+        let logger = std::mem::take(&mut self.logger);
+        let functions = (&divide, &ask, &logger);
+        let declared = (&errors, &events);
+        let body = self.body_with(declared, &names, functions, function, params, returns);
         self.divide = divide;
         self.errors = errors;
-        [self.loader, self.panic] = names;
+        self.events = events;
+        [self.loader, self.panic, self.writer] = names;
         self.ask = ask;
+        self.logger = logger;
         body
     }
 
     fn body_with(
         &mut self,
-        errors: &BTreeMap<[u8; 4], &ParsedSig>,
-        [loader, panic]: &[String; 2],
-        (divide, ask): (&[String; 2], &[String; 4]),
+        (errors, events): (&BTreeMap<[u8; 4], &ParsedSig>, &Events<'_>),
+        [loader, panic, writer]: &[String; 3],
+        (divide, ask, logger): (&[String; 2], &[String; 4], &[String; 5]),
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
         returns: Option<&[Option<AbiType>]>,
@@ -418,7 +500,10 @@ impl<'a> Bodies<'a> {
             errors,
             params: params.unwrap_or_default(),
             is_solc: self.is_solc,
+            events,
             loader,
+            writer,
+            logger,
             panic,
             divide,
             ask,
@@ -427,6 +512,13 @@ impl<'a> Bodies<'a> {
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            uses_writer: false,
+            changes: false,
+            logs: [false; 5],
+            state: None,
+            is_searching: false,
+            outdated: Vec::new(),
+            kept: Vec::new(),
             texts: [false; 2],
             uses_panic: false,
             divides: [false; 2],
@@ -498,8 +590,15 @@ impl<'a> Bodies<'a> {
             // With checks that are left to solc, with none, and with quotients by anything as well.
             let ways = [(true, false), (false, false), (false, true)];
             ways.into_iter().find_map(|(is_checked, may_divide)| {
-                speller.start_again(state, is_checked, may_divide);
-                speller.ending(&end, params.is_some(), &results)
+                loop {
+                    speller.start_again(state, is_checked, may_divide);
+                    let known = speller.outdated.len();
+                    let ending = speller.ending(&end, params.is_some(), &results);
+                    // With a variable for each value that has turned out to be needed later.
+                    if speller.outdated.len() == known || known >= MAX_KEPT {
+                        return ending;
+                    }
+                }
             })
         });
         let text = match ending {
@@ -522,6 +621,15 @@ impl<'a> Bodies<'a> {
         if speller.uses_state && function.mutability == Mutability::Pure {
             return None;
         }
+        let writes = speller.uses_writer || speller.changes;
+        if writes && matches!(function.mutability, Mutability::Pure | Mutability::View) {
+            return None;
+        }
+        // Nothing comes behind the last statement.
+        let text = match text.strip_suffix(" return;") {
+            Some(text) if writes => text.to_string(),
+            _ => text,
+        };
         let text = match speller.can_wrap {
             true => format!("unchecked {{ {text} }}"),
             false => text,
@@ -531,6 +639,8 @@ impl<'a> Bodies<'a> {
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,
+            stores: speller.uses_writer,
+            logs: speller.logs,
             texts: speller.texts,
             panics: speller.uses_panic,
             divides: speller.divides,
@@ -792,7 +902,9 @@ fn returned_data<'a>(end: &'a End, found: &mut Vec<&'a [Byte]>) {
     match end {
         End::Return(data) => found.push(data),
         End::Revert(_) | End::Forwarded(_) | End::Invalid => {}
-        End::Called(_, end) => returned_data(end, found),
+        End::Called(_, end) | End::Wrote(_, end) | End::Logged(_, end) => {
+            returned_data(end, found);
+        }
         End::Either(either) => either.1.iter().for_each(|end| returned_data(end, found)),
     }
 }
@@ -1037,6 +1149,16 @@ impl<'a> Speller<'a> {
             End::Called(call, end) => self.asked(*call, false, |speller| {
                 speller.ending(end, has_signature, returns)
             }),
+            End::Wrote(state, end) => self.wrote(*state, |speller| {
+                speller.ending(end, has_signature, returns)
+            }),
+            End::Logged(event, end) => {
+                let event = self.sources.logged(*event).clone();
+                let statement = self.checked(|speller| speller.emitted(&event))?;
+                self.changes = true;
+                let rest = self.ending(end, has_signature, returns)?;
+                Some(Ending::Other(format!("{statement} {}", rest.text())))
+            }
             End::Either(either) => {
                 let (question, ends) = &**either;
                 // The check that a contract is there belongs to the call that follows.
@@ -1182,6 +1304,202 @@ impl<'a> Speller<'a> {
         let ending = self.inside(declared, rest);
         self.answers.pop();
         Some(Ending::Other(format!("{statement} {}", ending?.text())))
+    }
+
+    /// The statements that lead to `state`, and the end that `rest` writes.
+    fn wrote(
+        &mut self,
+        state: State,
+        rest: impl FnOnce(&mut Self) -> Option<Ending>,
+    ) -> Option<Ending> {
+        let write = self.sources.write(state)?;
+        let kept = self.kept.len();
+        // What is read from storage now, and cannot be read from there later.
+        let mut declarations = Vec::new();
+        for number in 0..self.outdated.len() {
+            let word = self.outdated[number];
+            let is_kept = self.kept.iter().any(|(kept, ..)| *kept == number);
+            if is_kept || !self.is_current(&word, write.before) || self.is_current(&word, state) {
+                continue;
+            }
+            let (value, ty) = self.inside(1, |speller| speller.typed(&word))?;
+            declarations.push((
+                format!("{KEPT}{number}"),
+                format!("{ty} {KEPT}{number} = {value}; "),
+            ));
+            self.kept.push((number, ty, self.waiting));
+            self.waiting += 1;
+        }
+        let words = declarations.len();
+        let statement = self.checked(|speller| speller.assigned(&write.slot, &write.word));
+        self.state = Some(state);
+        self.changes = true;
+        let rest = statement
+            .as_ref()
+            .and_then(|_| rest(self))
+            .map(|rest| rest.text());
+        self.state = Some(write.before);
+        self.waiting -= words;
+        self.kept.truncate(kept);
+        let statements = format!("{}{}", statement?, rest?);
+        // Not every way through the code needs all of them.
+        let declarations = (declarations.into_iter())
+            .filter_map(|(name, declaration)| statements.contains(&name).then_some(declaration));
+        Some(Ending::Other(
+            declarations.collect::<String>() + &statements,
+        ))
+    }
+
+    /// Whether `word`, which is read from storage, is what is there in `state`.
+    fn is_current(&mut self, word: &Bytes, state: State) -> bool {
+        let Some(run) = self.sources.run(word) else {
+            return false;
+        };
+        let (Source::Load(slot) | Source::Reload(slot, _)) = run.source else {
+            return false;
+        };
+        let slot = self.sources.bytes(slot);
+        self.sources.stored(&slot, state) == self.sources.word(run.source, 32)
+    }
+
+    /// The statements that write `word` to `slot`, each with a space behind it. There is none if the slot has
+    /// this word already.
+    fn assigned(&mut self, slot: &Bytes, word: &Bytes) -> Option<String> {
+        let current = self.sources.stored(slot, self.state?);
+        if current == *word {
+            return Some(String::new());
+        }
+        let before = self.reach;
+        if let Some(statements) = self.assigned_variables(slot, word, &current) {
+            return Some(statements);
+        }
+        self.reach = before;
+        let place = self.inside(RETURN, |speller| speller.slot(slot))?;
+        let word = self.inside(RETURN + 1, |speller| speller.spell(word, "uint256"))?;
+        self.uses_writer = true;
+        self.uses_state = true;
+        Some(format!("{}({place}, {word}); ", self.writer))
+    }
+
+    /// Assignments to the declared variables in `slot`, whose word is `current`, that are different in `word`.
+    fn assigned_variables(
+        &mut self,
+        slot: &Bytes,
+        word: &Bytes,
+        current: &Bytes,
+    ) -> Option<String> {
+        let mut statements = String::new();
+        let mut assigned = 0;
+        let mut at = 0;
+        while let Some(changed) = (at..32).find(|&i| word[i] != current[i]) {
+            // The variable that this byte is a part of.
+            let (start, path, ty) = (at..=changed).rev().find_map(|start| {
+                let before = self.reach;
+                let found = self.inside(RIGHT_SIDE, |speller| speller.variable(slot, start as u8));
+                match found {
+                    Some((path, StorageType::Value(name, size))) => (start + usize::from(*size)
+                        > changed)
+                        .then(|| (start, path, (name.clone(), usize::from(*size)))),
+                    _ => {
+                        self.reach = before;
+                        None
+                    }
+                }
+            })?;
+            let (name, size) = ty;
+            let mut value = [ZERO; 32];
+            let is_left = name.starts_with("bytes");
+            let to = if is_left { 32 - size } else { 0 };
+            value[to..to + size].copy_from_slice(&word[start..start + size]);
+            if width(&name, "int").is_some() && size < 32 {
+                value = self.sources.with_sign(&value, size);
+            }
+            // The value of the next variable must not depend on this one.
+            assigned += 1;
+            let is_simple = known(&value).is_some()
+                || (self.sources.run(&value)).is_some_and(|run| {
+                    matches!(
+                        run.source,
+                        Source::Argument(..) | Source::Signed(..) | Source::Environment(_)
+                    )
+                });
+            at = start + size;
+            let is_last = (at..32).all(|i| word[i] == current[i]);
+            if assigned > MAX_ASSIGNED || !(is_simple || is_last && assigned == 1) {
+                return None;
+            }
+            let value = self.spell(&value, &name)?;
+            statements.push_str(&format!("{path} = {value}; "));
+        }
+        self.uses_state = true;
+        Some(statements)
+    }
+
+    /// The statement that emits `event`.
+    fn emitted(&mut self, event: &Event) -> Option<String> {
+        let before = self.reach;
+        if let Some(statement) = self.emitted_as_declared(event) {
+            return Some(statement);
+        }
+        self.reach = before;
+        let count = event.topics.len();
+        if !event.data.len().is_multiple_of(32) || event.data.len() / 32 > MAX_ASKED {
+            return None;
+        }
+        let mut arguments = vec![match event.data.is_empty() {
+            true => "\"\"".to_string(),
+            false => {
+                let words = (0..event.data.len() / 32).map(|number| {
+                    let word = word_at(&event.data, 32 * number)?;
+                    self.inside(RETURN + number, |speller| speller.word(&word))
+                });
+                let words: Option<Vec<String>> = words.collect();
+                format!("abi.encode({})", words?.join(", "))
+            }
+        }];
+        for (number, topic) in event.topics.iter().enumerate() {
+            let waiting = RETURN + 1 + number;
+            arguments.push(self.inside(waiting, |speller| speller.spell(topic, "uint256"))?);
+        }
+        self.logs[count] = true;
+        Some(format!("{}({});", self.logger[count], arguments.join(", ")))
+    }
+
+    /// The statement that emits `event` if its declaration is known and all its values are words.
+    fn emitted_as_declared(&mut self, event: &Event) -> Option<String> {
+        let (name, topics) = event.topics.split_first()?;
+        let (sig, indexed) = *self.events.get(&known(name)?)?;
+        let count = indexed.iter().filter(|&&flag| flag).count();
+        if topics.len() != count || event.data.len() != 32 * (sig.params.len() - count) {
+            return None;
+        }
+        let mut topics = topics.iter();
+        let mut data = 0;
+        let mut values = Vec::new();
+        for (number, (ty, &is_indexed)) in sig.params.iter().zip(indexed).enumerate() {
+            let word = match is_indexed {
+                true => *topics.next()?,
+                false => {
+                    data += 32;
+                    word_at(&event.data, data - 32)?
+                }
+            };
+            // Those with an index are computed first, the last one of them before the others.
+            let behind = |flag: bool| indexed.iter().filter(move |&&other| other == flag).count();
+            let earlier = |flag: bool| {
+                indexed[..number]
+                    .iter()
+                    .filter(move |&&other| other == flag)
+                    .count()
+            };
+            let waiting = match is_indexed {
+                true => behind(true) - earlier(true) - 1,
+                false => behind(true) + 1 + earlier(false),
+            };
+            let ty = elementary(ty)?;
+            values.push(self.inside(waiting, |speller| speller.spell(&word, ty))?);
+        }
+        Some(format!("emit {}({});", sig.name, values.join(", ")))
     }
 
     /// An expression for the data of a call or an error: a selector, and words.
@@ -1493,7 +1811,7 @@ impl<'a> Speller<'a> {
         for word in words.iter().filter(|word| known(word).is_none()) {
             let (_, ty) = self.typed(word)?;
             let source = self.sources.run(word)?.source;
-            if ty == "bool" && matches!(source, Source::Load(_)) {
+            if ty == "bool" && matches!(source, Source::Load(_) | Source::Reload(..)) {
                 return None;
             }
             if found.as_ref().is_some_and(|found| *found != ty) {
@@ -1633,6 +1951,11 @@ impl<'a> Speller<'a> {
     fn typed(&mut self, word: &Bytes) -> Option<Typed> {
         let run = self.sources.run(word);
         let before = self.reach;
+        // What was just written is still there, and may have been computed from what is not.
+        if let Some(found) = self.just_written(word) {
+            return Some(found);
+        }
+        self.reach = before;
         if let Some(found) = run.and_then(|run| self.typed_run(word, run)) {
             return Some(found);
         }
@@ -1642,6 +1965,55 @@ impl<'a> Speller<'a> {
         }
         self.reach = before;
         Some((self.composed(word)?, "uint256".to_string()))
+    }
+
+    /// `word` as what a variable has now, if a write put it there and it is not simpler itself.
+    fn just_written(&mut self, word: &Bytes) -> Option<Typed> {
+        let now = self.state?;
+        let is_simple = match self.sources.run(word).map(|run| run.source) {
+            Some(
+                Source::Argument(..)
+                | Source::Signed(..)
+                | Source::Environment(_)
+                | Source::Returned(..),
+            ) => true,
+            Some(Source::Load(_) | Source::Reload(..)) => self.is_current(word, now),
+            _ => known(word).is_some(),
+        };
+        // The key of a mapping may be such a word itself, and is written as what it is.
+        if is_simple || std::mem::replace(&mut self.is_searching, true) {
+            return None;
+        }
+        let found = self.written_before(word, now);
+        self.is_searching = false;
+        found
+    }
+
+    /// The variable that has `word` in the state `now` because of a write.
+    fn written_before(&mut self, word: &Bytes, now: State) -> Option<Typed> {
+        let mut state = now;
+        let len = 32 - word.iter().rev().take_while(|byte| **byte == ZERO).count();
+        while let Some(write) = self.sources.write(state) {
+            let found = (0..=32 - len).find(|&at| write.word[at..at + len] == word[..len]);
+            if let Some(from) = found
+                && self.sources.stored(&write.slot, now) == write.word
+            {
+                let run = Run {
+                    at: 0,
+                    from: from as u8,
+                    len: len as u8,
+                    source: Source::Other(0, false),
+                };
+                let before = self.reach;
+                if let Some(found) = self.declared(&write.slot, run) {
+                    self.uses_state = true;
+                    return Some(found);
+                }
+                self.reach = before;
+            }
+            state = write.before;
+        }
+        None
     }
 
     /// `word` as a number that is put together from its pieces.
@@ -1812,9 +2184,14 @@ impl<'a> Speller<'a> {
                     _ => None,
                 }
             }
-            Source::Load(slot) => {
+            Source::Load(slot) | Source::Reload(slot, _) => {
                 let slot = self.sources.bytes(slot);
                 self.uses_state = true;
+                if let Some(state) = self.state
+                    && !self.is_current(word, state)
+                {
+                    return self.kept(word);
+                }
                 let before = self.reach;
                 self.declared(&slot, run).or_else(|| {
                     self.reach = before;
@@ -1835,6 +2212,7 @@ impl<'a> Speller<'a> {
             }
             Source::Environment(op) => {
                 let (expression, ty) = match op {
+                    0x34 => ("msg.value", "uint256"),
                     0x30 => ("address(this)", "address"),
                     0x32 => ("tx.origin", "address"),
                     0x33 => ("msg.sender", "address"),
@@ -1916,6 +2294,20 @@ impl<'a> Speller<'a> {
             }
             Source::Other(..) => None,
         }
+    }
+
+    /// The variable that keeps `word`, which storage does not have any more. Without one, it gets one in the
+    /// next attempt.
+    fn kept(&mut self, word: &Bytes) -> Option<Typed> {
+        let Some(number) = self.outdated.iter().position(|known| known == word) else {
+            if self.outdated.len() < MAX_KEPT {
+                self.outdated.push(*word);
+            }
+            return None;
+        };
+        let (_, ty, waiting) = self.kept.iter().find(|(kept, ..)| *kept == number)?;
+        self.reach = self.reach.max(self.waiting - waiting);
+        Some((format!("{KEPT}{number}"), ty.clone()))
     }
 
     /// `op` of two words, as a `uint256`. solc checks some of these, and the code may not.
@@ -2103,8 +2495,9 @@ impl<'a> Speller<'a> {
         let ty = format!("int{}", 8 * u32::from(len));
         let before = self.reach;
         if let Some(run) = self.sources.run(low)
-            && let Source::Load(slot) = run.source
+            && let Source::Load(slot) | Source::Reload(slot, _) = run.source
             && (run.at, run.len) == (0, len)
+            && self.state.is_none_or(|state| self.is_current(low, state))
         {
             let slot = self.sources.bytes(slot);
             let variable = self.variable(&slot, run.from);
@@ -2209,6 +2602,11 @@ impl<'a> Speller<'a> {
         match self.sources.run(word)?.source {
             Source::Compared(op, a, b) => return self.compared(op, [a, b], !is_zero),
             Source::Computed(op @ (0x16 | 0x17), a, b) => return self.both(op, [a, b], !is_zero),
+            Source::IsZero(inner) | Source::IsNotZero(inner) if self.sources.is_bool(word) => {
+                let is_flipped = matches!(self.sources.run(word)?.source, Source::IsZero(_));
+                let inner = self.sources.bytes(inner);
+                return self.is_zero(&inner, is_zero != is_flipped);
+            }
             _ => {}
         }
         let before = std::mem::take(&mut self.reach);
@@ -2220,7 +2618,7 @@ impl<'a> Speller<'a> {
         self.reach = self.reach.max(before);
         let operator = if is_zero { "==" } else { "!=" };
         Some(match ty.as_str() {
-            "bool" if is_zero => format!("!{expression}"),
+            "bool" if is_zero => format!("!{}", in_brackets(expression)),
             "bool" => expression,
             "address" => format!("{expression} {operator} address(0)"),
             _ => format!("{expression} {operator} 0"),
@@ -2322,6 +2720,7 @@ mod tests {
     use super::super::storage_types::Field;
     use super::*;
 
+    static NO_LOGGERS: [String; 5] = [const { String::new() }; 5];
     static NO_ASKERS: [String; 4] = [const { String::new() }; 4];
     static NO_DIVIDERS: [String; 2] = [const { String::new() }; 2];
     static NO_SIGNATURES: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2356,19 +2755,30 @@ mod tests {
     }
 
     fn speller<'a>(variables: &'a [Variable], params: &'a [AbiType]) -> Speller<'a> {
+        static NO_EVENTS: Events = BTreeMap::new();
         static NO_ERRORS: BTreeMap<[u8; 4], &ParsedSig> = BTreeMap::new();
         Speller {
             variables,
             errors: &NO_ERRORS,
             params,
             is_solc: true,
+            events: &NO_EVENTS,
             loader: "_load",
+            writer: "_store",
+            logger: &NO_LOGGERS,
             panic: "_panic",
             divide: &NO_DIVIDERS,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            uses_writer: false,
+            changes: false,
+            logs: [false; 5],
+            state: None,
+            is_searching: false,
+            outdated: Vec::new(),
+            kept: Vec::new(),
             texts: [false; 2],
             uses_panic: false,
             divides: [false; 2],
@@ -2482,6 +2892,36 @@ mod tests {
             spell(piece(&word, 0, 1, 1), "uint256"),
             some("uint256(uint8(arg3)) << 8")
         );
+    }
+
+    /// Two variables in one slot are only assigned one after the other if neither value needs the slot.
+    #[test]
+    fn variables_in_one_slot_do_not_change_each_other() {
+        let mut variables = variables(vec![value("uint128", 16), value("uint128", 16)]);
+        (variables[1].slot, variables[1].byte) = (variables[0].slot, 16);
+        let params = types(&["uint128"]);
+        let slot = number(0);
+        let assigned = |write: &dyn Fn(&Bytes, &Bytes) -> Bytes| {
+            let mut speller = speller(&variables, &params);
+            speller.state = Some(0);
+            let old = speller.sources.load(&slot);
+            let new = argument(&mut speller.sources, 0, "uint128").unwrap();
+            speller.assigned(&slot, &write(&old, &new)).unwrap()
+        };
+        let both = |low: &Bytes, high: &Bytes| -> Bytes {
+            std::array::from_fn(|i| if i < 16 { low[i] } else { high[i - 16] })
+        };
+        let high = |old: &Bytes| piece(old, 16, 16, 0);
+        assert_eq!(assigned(&|old, _| *old), "");
+        assert_eq!(assigned(&|old, new| both(new, &high(old))), "v0 = arg0; ");
+        assert_eq!(assigned(&|old, new| both(old, new)), "v1 = arg0; ");
+        assert_eq!(assigned(&|_, new| both(new, new)), "v0 = arg0; v1 = arg0; ");
+        assert_eq!(
+            assigned(&|old, _| both(&high(old), &high(old))),
+            "v0 = v1; "
+        );
+        let exchanged = assigned(&|old, _| both(&high(old), old));
+        assert!(exchanged.starts_with("_store(0, "), "{exchanged}");
     }
 
     #[test]
@@ -2860,6 +3300,7 @@ mod tests {
                 &analysis,
                 variables,
                 std::iter::empty(),
+                Events::new(),
                 &taken,
                 &NO_SIGNATURES,
             );
@@ -2938,6 +3379,7 @@ mod tests {
             &analysis,
             variables,
             std::iter::empty(),
+            Events::new(),
             &BTreeSet::new(),
             &NO_SIGNATURES,
         );
@@ -3092,11 +3534,14 @@ mod tests {
     }
 
     #[test]
-    fn the_value_of_a_payable_call_is_not_known() {
+    fn a_payable_call_may_have_a_value() {
         let returned = "34 5f 52 6020 5f f3";
         let body = |mutability| body(returned, mutability, Some(&[]), &["uint256"]);
         assert_eq!(body(Mutability::View).as_deref(), Some("return 0;"));
-        assert_eq!(body(Mutability::Payable), None);
+        assert_eq!(
+            body(Mutability::Payable).as_deref(),
+            Some("return msg.value;")
+        );
     }
 
     #[test]
@@ -3156,6 +3601,7 @@ mod tests {
                 &analysis,
                 &[],
                 std::iter::empty(),
+                Events::new(),
                 &BTreeSet::new(),
                 &NO_SIGNATURES,
             );

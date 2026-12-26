@@ -61,8 +61,6 @@ const RETURNERS: &[(&str, &str)] = &[
 
 const OTHERS: &[&str] = &[
     "set(address,uint256,string)",
-    "counted()",
-    "logged()",
     "asked(address)",
     "low()",
     "shortName()",
@@ -240,7 +238,6 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
 /// What depends on something that a body cannot say, or does more on one of its ways.
 const LOOKALIKES: &[&str] = &[
     "hasGas()",
-    "writes(uint256)",
     "calls(address)",
     "halfKnown(uint256)",
     "counts(uint256)",
@@ -460,6 +457,34 @@ fn functions_that_do_more_keep_an_empty_body() {
             assert_eq!(body, "", "{compiler}: {declaration}");
         }
     }
+}
+
+/// Some of the functions of `Others` and `Lookalikes` write or emit something before they return.
+#[test]
+fn functions_with_effects_have_them_in_their_body() {
+    let counted = ["slot_4 = slot_4 + 1; ", "slot_0_byte_21"];
+    let plain = ["_store(4, _load(4) + 1); ", "uint64(_load(0) >> 168)"];
+    let logged = ["_log1(abi.encode(1), 0x", "7"];
+    let writes = ["if (arg0 > 5) { slot_1 = arg0; ", "slot_2"];
+    let raw = ["if (arg0 > 5) { _store(1, arg0); ", "_load(2)"];
+    let mut builds = 0;
+    for (contract, signature, texts) in [
+        ("Others", "counted()", &[counted, plain][..]),
+        ("Others", "logged()", &[logged]),
+        ("Lookalikes", "writes(uint256)", &[writes, raw]),
+    ] {
+        for (compiler, code) in rows(contract) {
+            let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &[signature]);
+            let (_, body) = function(&skeleton, &selector(signature));
+            let has = |[first, second]: &[&str; 2]| {
+                let rest = body.split_once(first).map(|(_, rest)| rest);
+                rest.is_some_and(|rest| rest.contains(second))
+            };
+            assert!(texts.iter().any(has), "{compiler} {signature}: {body}");
+            builds += 1;
+        }
+    }
+    assert_eq!(builds, 36);
 }
 
 #[test]
