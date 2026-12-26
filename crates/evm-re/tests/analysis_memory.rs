@@ -11,6 +11,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 const MAX_PEAK_BYTES: usize = 256 << 20;
+/// More than this is refused, which ends the process. A walk that never ends would otherwise take all
+/// memory of the machine before anything is measured.
+const REFUSED_BYTES: usize = 4 * MAX_PEAK_BYTES;
 
 struct TrackingAllocator;
 
@@ -20,12 +23,19 @@ thread_local! {
     static PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
-fn grow(bytes: usize) {
+/// Count `bytes`, or return `false` if that is too much.
+fn grow(bytes: usize) -> bool {
+    let count = |in_use: &Cell<usize>| {
+        let sum = in_use.get().saturating_add(bytes);
+        if sum > REFUSED_BYTES {
+            return false;
+        }
+        in_use.set(sum);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(sum)));
+        true
+    };
     // The allocator also runs while a thread shuts down, when the counters are gone.
-    let _ = IN_USE.try_with(|in_use| {
-        in_use.set(in_use.get().wrapping_add(bytes));
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(in_use.get())));
-    });
+    IN_USE.try_with(count).unwrap_or(true)
 }
 
 fn shrink(bytes: usize) {
@@ -33,10 +43,13 @@ fn shrink(bytes: usize) {
     let _ = IN_USE.try_with(|in_use| in_use.set(in_use.get().saturating_sub(bytes)));
 }
 
-// SAFETY: every call is forwarded unchanged to `System`; counting does not allocate.
+// SAFETY: every call is forwarded unchanged to `System` or refused, which null stands for. Counting does
+// not allocate.
 unsafe impl GlobalAlloc for TrackingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        grow(layout.size());
+        if !grow(layout.size()) {
+            return std::ptr::null_mut();
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -47,7 +60,9 @@ unsafe impl GlobalAlloc for TrackingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // Old and new block exist at the same time while the contents move.
-        grow(new_size);
+        if !grow(new_size) {
+            return std::ptr::null_mut();
+        }
         shrink(layout.size());
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -101,6 +116,28 @@ fn peak_counts_what_is_held_at_the_same_time() {
     assert!((1 << 20..1 << 21).contains(&in_turn), "{in_turn}");
     let together = peak_bytes(|| (0..8).map(|_| vec![1u8; 1 << 20]).collect::<Vec<_>>());
     assert!((8 << 20..9 << 20).contains(&together), "{together}");
+}
+
+/// What a walk without an end does, for [`growth_without_end_is_stopped`].
+#[test]
+#[ignore = "ends the process"]
+fn grow_without_end() {
+    let mut lines = String::new();
+    loop {
+        lines.push_str("        uint256 __gap;\n");
+    }
+}
+
+#[test]
+fn growth_without_end_is_stopped() {
+    let this = std::env::current_exe().expect("path of the tests");
+    let run = std::process::Command::new(this)
+        .args(["grow_without_end", "--exact", "--ignored", "--nocapture"])
+        .output()
+        .expect("runs");
+    let message = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success());
+    assert!(message.contains("memory allocation of"), "{message}");
 }
 
 /// Every block adds a constant to memory, so no two states are equal.
@@ -166,4 +203,17 @@ fn helpers_with_many_callers() {
 #[test]
 fn stacks_that_shift_by_one_address_per_turn() {
     assert_bounded(&shifting_stacks());
+}
+
+/// Up to 0.2.12, Vyper keeps a struct in a struct behind a hash of its own, so the next member is in the
+/// word where solc would put the second member of the inner struct. Declaring both had no end.
+#[test]
+fn structs_in_structs() {
+    let matrix = include_str!("fixtures/nested_structs/matrix.txt");
+    let rows = matrix.lines().filter(|line| !line.starts_with('#'));
+    let codes = rows.map(|line| line.split_once('|').expect("compiler|runtime").1);
+    assert_eq!(codes.clone().count(), 4);
+    for code in codes {
+        assert_bounded(&hex::decode(code).expect("hex runtime"));
+    }
 }
