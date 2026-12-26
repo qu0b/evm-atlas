@@ -46,11 +46,14 @@ fn data_start(
     cfg: &ControlFlowGraph,
     running: &BTreeSet<usize>,
 ) -> Option<usize> {
-    let continued: BTreeSet<usize> = (cfg.blocks.values())
-        .flat_map(|block| block.edges.iter().map(|edge| edge.target_pc))
-        .collect();
-    let can_run =
-        |pc: &usize| *pc == 0 || cfg.valid_jumpdests.contains(pc) || continued.contains(pc);
+    // This asks the instructions, because `cfg` may leave out blocks that cannot run.
+    let nothing_runs_at = |pc: usize| match insns.binary_search_by_key(&pc, |insn| insn.pc) {
+        Ok(at) if at > 0 => {
+            let before = insns[at - 1].opcode;
+            insns[at].opcode.byte != 0x5b && before.is_terminator && before.byte != 0x57
+        }
+        _ => false,
+    };
     let blocks = || running.iter().filter_map(|pc| cfg.blocks.get(pc));
     let sources: Option<Vec<(usize, usize)>> = blocks()
         .flat_map(|block| {
@@ -68,7 +71,7 @@ fn data_start(
             .collect()
     });
     (sources.into_iter())
-        .filter(|(named_at, pc)| pc > named_at && cfg.blocks.contains_key(pc) && !can_run(pc))
+        .filter(|&(named_at, pc)| pc > named_at && nothing_runs_at(pc))
         .map(|(_, pc)| pc)
         .min()
 }
@@ -145,4 +148,30 @@ fn is_likely_bitmask(bytes: &[u8]) -> bool {
     let zeros = bytes.iter().filter(|&&b| b == 0x00).count();
     let ffs = bytes.iter().filter(|&&b| b == 0xff).count();
     zeros + ffs >= 28
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disasm::disassemble;
+
+    /// Data starts where nothing can run. A graph of only what can run has no block there, and that
+    /// must not hide the data.
+    #[test]
+    fn data_starts_where_the_graph_has_no_block() {
+        // PUSH1 5, PUSH1 15, PUSH0, CODECOPY, PUSH0, SLOAD, PUSH1 13, JUMPI, PUSH0, STOP, JUMPDEST, JUMP
+        let code = [
+            0x60, 5, 0x60, 15, 0x5f, 0x39, 0x5f, 0x54, 0x60, 13, 0x57, 0x5f, 0x00, 0x5b, 0x56,
+            // The data. INVALID, JUMPDEST, STOP
+            0xfe, 0x5b, 0x00,
+        ];
+        let insns = disassemble(&code);
+        let whole = ControlFlowGraph::build(&insns);
+        let mut running = whole.clone();
+        assert!(running.blocks.remove(&15).is_some());
+        for cfg in [&whole, &running] {
+            let found = runnable_blocks(&insns, cfg, &[]);
+            assert_eq!(found, [0, 11, 13].into());
+        }
+    }
 }
