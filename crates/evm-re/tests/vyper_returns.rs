@@ -83,7 +83,7 @@ fn types_follow_from_what_is_written_and_checked() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(count, 11 * (EXPECTED.len() + 2));
+    assert_eq!(count, 15 * (EXPECTED.len() + 2));
 }
 
 fn types_hex(code: &str) -> Vec<String> {
