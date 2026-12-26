@@ -21,9 +21,9 @@ fn fixtures() -> impl Iterator<Item = Value> {
     FIXTURES.iter().map(|f| serde_json::from_str(f).unwrap())
 }
 
-/// Fixtures of versions that tell the size of the immutables.
+/// Fixtures of versions that have immutables.
 fn fixtures_with_immutables() -> impl Iterator<Item = Value> {
-    fixtures().skip(2)
+    fixtures().skip(1)
 }
 
 fn bundle(fixture: &Value) -> SubmissionBundle {
@@ -129,13 +129,37 @@ fn deployed_contracts_match_and_their_immutables_are_reported() {
 }
 
 #[test]
-fn immutables_of_unknown_size_do_not_match() {
-    let fixture = fixtures().nth(1).unwrap();
+fn only_the_end_of_ir_text_tells_the_size_of_the_immutables() {
+    let fixture = fixtures_with_immutables().next().unwrap();
     assert_eq!(fixture["compiler_version"], "0.3.1");
-    let compiled = compiled(&fixture);
-    assert!(compiled.open_ranges.is_empty());
-    let report = verify_recompiled(&deploy(&fixture), &compiled);
-    assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+    let real = &fixture["output"]["contracts"][FILE]["Vault"]["ir"];
+    let real = real.as_str().unwrap();
+    assert_eq!(immutables_in_text(real), Some(IMMUTABLES_LEN as u64));
+    let end = "[return, 512, [add, 160, _lllsz]]";
+    assert!(real.ends_with(&format!("{end}]]]")));
+
+    for other in [
+        // How a contract without immutables ends, one with the statement in its source, and one where
+        // it is not the last of the constructor.
+        "[seq,\n  [return, 0, [lll, 0, [seq, [revert, 0, 0]]]]]".to_string(),
+        format!("[seq, [return, 0, [lll, 0, [seq, [mload, 0 <{end}]]]>]]]]"),
+        format!("[seq, [return, 0, [lll, 0, [seq, /* {end}]]] */ [stop]]]]]"),
+        format!("[seq, [with, _lllsz, [lll, 0, [stop]], [seq, {end}, [stop]]]]"),
+        format!("[seq, {end}]"),
+        "[return, 512, [add, -160, _lllsz]]]]]".into(),
+        "[return, 512, [add, 160, 160, _lllsz]]]]]".into(),
+        "[return, [add, 160, _lllsz]]]]]".into(),
+        "[return, 0, [stop], [add, 160, _lllsz]]]]]".into(),
+        "[return, 512, _lllsz]]]]".into(),
+        "[return, 512, [add, 99999999999999999999, _lllsz]]]]]".into(),
+        String::new(),
+    ] {
+        assert_eq!(immutables_in_text(&other), None, "{other}");
+    }
+    // Text anywhere below the root is the name of an instruction.
+    let nested = json!({ "seq": ["pass", real] }).to_string();
+    let node: IrNode<true> = serde_json::from_str(&nested).unwrap();
+    assert_eq!(node.immutables_len, None);
 }
 
 #[test]
@@ -175,7 +199,6 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
         without_digest: true,
-        unknown_tail: false,
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -569,47 +592,28 @@ mod with_fake_compiler {
             assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
 
             let code_len = target.len() - IMMUTABLES_LEN;
-            for (offset, ok) in [(code_len, true), (code_len - 1, false)] {
-                b.immutable_ranges = vec![ImmutableRange {
-                    offset,
-                    len: 32,
-                    label: None,
-                }];
-                let result = verify_submission_with_compiler(&b, &target, &with_vyper());
-                assert_eq!(result.is_ok(), ok);
-            }
-        }
-    }
-
-    /// The first fixture with immutables is of a version that does not tell their size, so nothing
-    /// shows that the declared range is right. It must not be an error, and it proves nothing.
-    #[test]
-    fn declared_immutables_of_unknown_size_are_accepted_but_prove_nothing() {
-        let fixture = fixtures().nth(1).unwrap();
-        assert_eq!(fixture["compiler_version"], "0.3.1");
-        let (mut b, target) = printing(&fixture, &fixture["output"]);
-        let code_len = target.len() - IMMUTABLES_LEN;
-        for (offset, len, ok) in [
-            (code_len, 32, true),
-            (target.len() - 32, 32, true),
-            // Code, data the target does not have, and sizes no immutable has.
-            (code_len - 1, 32, false),
-            (0, 1, false),
-            (target.len() - 31, 32, false),
-            (usize::MAX, 32, false),
-            (code_len, 0, false),
-            (code_len, 33, false),
-        ] {
-            let label = None;
-            b.immutable_ranges = vec![ImmutableRange { offset, len, label }];
-            match verify_submission_with_compiler(&b, &target, &with_vyper()) {
-                Ok(report) => {
-                    assert!(ok, "{offset} {len}");
-                    assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-                }
-                Err(err) => {
-                    assert!(!ok, "{offset} {len}: {err}");
-                    assert!(err.to_string().contains("immutable range at offset"));
+            for (offset, len, ok) in [
+                (code_len, 32, true),
+                (target.len() - 32, 32, true),
+                // Code, data the target does not have, and sizes no immutable has.
+                (code_len - 1, 32, false),
+                (0, 1, false),
+                (target.len() - 31, 32, false),
+                (usize::MAX, 32, false),
+                (code_len, 0, false),
+                (code_len, 33, false),
+            ] {
+                let label = None;
+                b.immutable_ranges = vec![ImmutableRange { offset, len, label }];
+                match verify_submission_with_compiler(&b, &target, &with_vyper()) {
+                    Ok(report) => {
+                        assert!(ok, "{offset} {len}");
+                        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+                    }
+                    Err(err) => {
+                        assert!(!ok, "{offset} {len}: {err}");
+                        assert!(err.to_string().contains("immutable range at offset"));
+                    }
                 }
             }
         }
