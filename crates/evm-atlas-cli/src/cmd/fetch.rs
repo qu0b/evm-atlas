@@ -22,7 +22,13 @@ pub struct Args {
     /// One or more addresses (0x...) on the chain of the node. A database holds one chain
     #[arg(required = true)]
     pub addresses: Vec<String>,
-    #[arg(long, env = "ETH_RPC_URL", default_value = "http://127.0.0.1:8545")]
+    // `--help` would print the value of the variable, which can have an API key in it.
+    #[arg(
+        long,
+        env = "ETH_RPC_URL",
+        hide_env_values = true,
+        default_value = "http://127.0.0.1:8545"
+    )]
     pub rpc: String,
     /// Block number, or `latest`, `safe`, `finalized` or `earliest`
     #[arg(long, default_value = "latest")]

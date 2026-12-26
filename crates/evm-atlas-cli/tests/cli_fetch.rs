@@ -1235,6 +1235,45 @@ fn fetch_rpc_and_http_errors_fail_cleanly() {
     assert_eq!(address_count(&db), 0);
 }
 
+/// Providers put the API key into the path of the URL, and people paste output into public issues.
+#[test]
+fn no_message_shows_the_url_of_the_node() {
+    let dir = TempDir::new("secret-url");
+    let contract = pad_address("5ec2");
+    let fails_with = |url: &str, cause: &str| {
+        let url = format!("{url}/v3/SECRET?key=SECRET");
+        let output = run_fetch(&url, &dir.db(), &[&contract]);
+        assert!(!output.status.success());
+        let err = stderr(&output);
+        assert!(err.contains(cause), "got: {err}");
+        assert!(!err.contains("SECRET"), "got: {err}");
+    };
+    fails_with("http://127.0.0.1:1", "RPC request failed");
+    fails_with("ftp://127.0.0.1", "URL scheme is not allowed");
+    let refusing = MockRpc::start(MockState::new().with_http_error("eth_chainId", 401));
+    fails_with(refusing.url(), "401");
+    let web_page = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", web_page.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = web_page.accept().unwrap();
+        // One read may not be all of the request, and closing before it is read could reset it.
+        stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+        while stream.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n<ht>")
+    });
+    fails_with(&url, "invalid JSON");
+    server.join().unwrap().unwrap();
+
+    let help = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["fetch", "--help"])
+        .env("ETH_RPC_URL", "http://127.0.0.1:1/v3/SECRET")
+        .output()
+        .unwrap();
+    let help = stdout(&help);
+    assert!(help.contains("ETH_RPC_URL"), "got: {help}");
+    assert!(!help.contains("SECRET"), "got: {help}");
+}
+
 #[test]
 fn fetch_storage_rpc_error_is_nonfatal() {
     let proxy = pad_address("57e1");

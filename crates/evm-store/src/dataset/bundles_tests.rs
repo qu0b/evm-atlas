@@ -447,11 +447,18 @@ fn a_problem_of_the_machine_does_not_reject_a_bundle() {
         names.collect()
     };
 
-    let stored = zstd::stream::encode_all(&targets[3][..], 3).unwrap();
-    for jobs in [1, 6] {
-        let out = format!("{jobs}");
+    let compress = |code: &[u8]| zstd::stream::encode_all(code, 3).unwrap();
+    let stored = compress(&targets[3]);
+    let incomplete = &stored[..stored.len() - 3];
+    let other = &compress(&targets[0])[..];
+    for (jobs, code, damage) in [
+        (1, incomplete, "incomplete frame"),
+        (6, incomplete, "incomplete frame"),
+        (1, other, "it hashes to"),
+    ] {
+        let out = format!("{jobs} {damage}");
         fs::write(&problem, "").unwrap();
-        assert_eq!(set_code(&stored[..stored.len() - 3]), 1);
+        assert_eq!(set_code(code), 1);
         let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
         assert_eq!(staged(&summary.rejected_details), ["2-aborts", "4-empty"]);
         assert_eq!(
@@ -461,7 +468,7 @@ fn a_problem_of_the_machine_does_not_reject_a_bundle() {
         assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (2, 2));
         assert_eq!(summary.bundles_not_checked, 2);
         let reasons = summary.not_checked_details.iter().map(|r| &r.reason);
-        for (reason, cause) in reasons.zip(["SIGKILL", "incomplete frame"]) {
+        for (reason, cause) in reasons.zip(["SIGKILL", damage]) {
             assert!(
                 reason.starts_with("could not be checked on this machine: "),
                 "{reason}"

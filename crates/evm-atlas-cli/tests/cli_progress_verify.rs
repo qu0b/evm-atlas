@@ -883,6 +883,19 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
     let message = String::from_utf8(refused.stderr).unwrap();
     assert!(message.contains("larger than 16777216 bytes"), "{message}");
     assert!(server.join().unwrap() < limit);
+
+    // A URL that signs a private object works until it expires, so no message may repeat it.
+    let (url, server) = serve_once(b"no report".to_vec(), 1);
+    let closed = "http://127.0.0.1:1/progress.json".to_string();
+    for (url, cause) in [(url, "invalid ProgressReport"), (closed, "failed to fetch")] {
+        let failed = show(&format!("{url}?signature=SECRET"));
+        assert!(!failed.status.success());
+        let message = String::from_utf8(failed.stderr).unwrap();
+        assert!(message.contains(cause), "{message}");
+        assert!(message.contains(&url), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+    server.join().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
 

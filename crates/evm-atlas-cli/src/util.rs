@@ -21,6 +21,8 @@ pub fn load_bytecode_arg(arg: &str) -> Result<Vec<u8>> {
     decode_hex_bytecode(&raw_hex).context("invalid hex bytecode")
 }
 
+/// Call a node. Errors leave out the URL, because many providers put the API key into it, and
+/// people paste errors into public issues.
 pub fn rpc_call(
     client: &reqwest::blocking::Client,
     rpc: &str,
@@ -37,8 +39,10 @@ pub fn rpc_call(
         .post(rpc)
         .json(&body)
         .send()
+        .map_err(reqwest::Error::without_url)
         .context("RPC request failed")?
         .error_for_status()
+        .map_err(reqwest::Error::without_url)
         .context("RPC returned HTTP error")?
         .json()
         .context("invalid JSON from RPC")?;
@@ -48,6 +52,19 @@ pub fn rpc_call(
     resp.get("result")
         .cloned()
         .context("missing JSON-RPC result field")
+}
+
+/// `url` for a message: without a user, a password, and the query, which signs a private object.
+pub fn without_credentials(url: &str) -> String {
+    let Ok(mut shown) = reqwest::Url::parse(url) else {
+        return "the URL, which is not valid".to_string();
+    };
+    // Fails only for URLs that cannot have a user.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.to_string()
 }
 
 pub fn parse_block_num(block: &str) -> Option<u64> {
@@ -196,6 +213,21 @@ mod tests {
         let msg = format!("{:#}", load_bytecode_arg(&file.arg()).unwrap_err());
         assert!(msg.contains("failed to read"), "unexpected error: {msg}");
         assert!(msg.contains("UTF-8"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn without_credentials_keeps_what_finds_the_file() {
+        for (url, shown) in [
+            ("https://a.org/x/p.json", "https://a.org/x/p.json"),
+            (
+                "https://u:pw@a.org:8/p.json?sig=k#f",
+                "https://a.org:8/p.json",
+            ),
+            ("https://token@a.org/p.json", "https://a.org/p.json"),
+            ("a.org/p.json?sig=k", "the URL, which is not valid"),
+        ] {
+            assert_eq!(without_credentials(url), shown);
+        }
     }
 
     #[test]

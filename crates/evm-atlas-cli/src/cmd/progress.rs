@@ -1,4 +1,4 @@
-use crate::util::print;
+use crate::util::{print, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::write_json_atomic;
@@ -113,11 +113,12 @@ fn run_show(args: ShowArgs) -> Result<()> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let resp = client
-            .get(url)
-            .send()
+        let resp = client.get(url).send().map_err(reqwest::Error::without_url);
+        let url = without_credentials(url);
+        let resp = resp
             .with_context(|| format!("failed to fetch {url}"))?
             .error_for_status()
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("HTTP error fetching {url}"))?;
         let mut raw = Vec::new();
         resp.take(MAX_REPORT_BYTES + 1)
