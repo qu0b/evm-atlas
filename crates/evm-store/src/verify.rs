@@ -52,16 +52,23 @@ impl Compilers {
         Ok(())
     }
 
-    /// The compiler for the language of `submission`, or the option that would provide it.
-    pub fn select(
-        &self,
-        submission: &SubmissionBundle,
-    ) -> std::result::Result<&Path, &'static str> {
-        if is_vyper(submission) {
-            self.vyper.as_deref().ok_or("--vyper")
+    /// The compiler for the language of `submission`. That one is not given is not the fault of the
+    /// submission, but no option provides one for a language other than these two.
+    pub(crate) fn select(&self, submission: &SubmissionBundle) -> Result<&Path> {
+        let language = &submission.language;
+        let (path, option) = if is_vyper(submission) {
+            (&self.vyper, "--vyper")
+        } else if language.eq_ignore_ascii_case("solidity") {
+            (&self.solc, "--solc")
         } else {
-            self.solc.as_deref().ok_or("--solc")
-        }
+            bail!(
+                "submission language {:?} is not supported, only \"solidity\" and \"vyper\"",
+                shorten(language)
+            );
+        };
+        path.as_deref()
+            .with_context(|| format!("no {option} configured, but language {language:?} needs {option} to recompile the sources"))
+            .context(HostFault)
     }
 }
 
@@ -744,13 +751,7 @@ pub fn verify_submission_with_compiler(
         return verify_submission_bundle(submission, target_runtime);
     }
     validate_envelope(submission, target_runtime)?;
-    let compiler = match compilers.select(submission) {
-        Ok(compiler) => compiler,
-        Err(option) => bail!(
-            "submission language {:?} needs {option} to recompile the sources",
-            submission.language
-        ),
-    };
+    let compiler = compilers.select(submission)?;
     let compiled = if is_vyper(submission) {
         compile_submission_with_vyper(submission, compiler, |compiled| {
             target_runtime.len() == compiled.runtime.len()

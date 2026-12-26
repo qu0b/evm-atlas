@@ -1,5 +1,6 @@
 //! `tests/fixtures/solc/combined-*.json` are unmodified outputs of real compilers for the source they
-//! contain, so these tests need no compiler.
+//! contain, so these tests need no compiler. 0.3.6 is a JavaScript build, called with
+//! `scripts/dev/solc-from-soljson.cjs`.
 
 use super::*;
 use crate::verify::solc::with_digests;
@@ -12,6 +13,7 @@ const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/combined-0.4.4.json"),
     include_str!("../../tests/fixtures/solc/combined-0.4.8.json"),
     include_str!("../../tests/fixtures/solc/combined-0.4.10.json"),
+    include_str!("../../tests/fixtures/solc/combined-0.3.6.json"),
 ];
 const FILE: &str = "src/Vault.sol";
 
@@ -123,7 +125,7 @@ fn every_byte_the_compiler_fixes_must_match() {
     for fixture in fixtures() {
         let compiled = read(&fixture, "Vault").unwrap();
         let target = deploy(&compiled);
-        // 0.4.4 writes no digest, so there all of the code counts.
+        // Before 0.4.7 there is no digest, so there all of the code counts.
         let end = match evm_re::metadata::parse_metadata(&target) {
             Some(metadata) => metadata.offset,
             None => target.len(),
@@ -131,7 +133,7 @@ fn every_byte_the_compiler_fixes_must_match() {
         assert_eq!(end == target.len(), compiled.without_digest);
         assert_eq!(
             compiled.without_digest,
-            fixture["compiler_version"] == "0.4.4"
+            ["0.3.6", "0.4.4"].contains(&fixture["compiler_version"].as_str().unwrap())
         );
         let open = |i: usize| {
             compiled

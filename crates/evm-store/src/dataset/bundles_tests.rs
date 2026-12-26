@@ -64,6 +64,16 @@ impl Setup {
 
     fn promote(&self, out: &str, jobs: usize, save_interval: Duration) -> Result<PromotionSummary> {
         let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
+        self.promote_with(solc, out, jobs, save_interval)
+    }
+
+    fn promote_with(
+        &self,
+        solc: PathBuf,
+        out: &str,
+        jobs: usize,
+        save_interval: Duration,
+    ) -> Result<PromotionSummary> {
         let opts = PromoteOptions {
             staging_dir: self.root.join("staging"),
             segments_dir: self.segments(out),
@@ -491,6 +501,35 @@ fn a_problem_of_the_machine_does_not_reject_a_bundle() {
         );
         assert_eq!(setup.records(&out).len(), 4);
     }
+}
+
+/// No other machine and no option would change that, so such a bundle must not count as not checked:
+/// that makes every later run fail as well.
+#[test]
+fn a_language_that_no_compiler_is_for_is_rejected() {
+    let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
+    let setup = Setup::new("language", &targets);
+    for (name, target) in ["fe", "solidity"].iter().zip(&targets) {
+        setup.stage(name, target, target, json!({}));
+        let staged = fs::read(setup.bundle(name)).unwrap();
+        let mut bundle: Value = serde_json::from_slice(&staged).unwrap();
+        bundle["language"] = json!(name);
+        bundle["compiler_version"] = json!("26.1.0");
+        fs::write(setup.bundle(name), bundle.to_string()).unwrap();
+    }
+    // Without the compiler for a version, only the one in Solidity could be good.
+    let empty = setup.root.join("compilers");
+    fs::create_dir(&empty).unwrap();
+    let summary = setup.promote_with(empty, "out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_rejected, 1);
+    let reason = &summary.rejected_details[0].reason;
+    assert!(
+        reason.contains("language \"fe\" is not supported"),
+        "{reason}"
+    );
+    assert_eq!(summary.bundles_not_checked, 1);
+    let reason = &summary.not_checked_details[0].reason;
+    assert!(reason.contains("no solc 26.1.0"), "{reason}");
 }
 
 /// Staged files are deleted, so whatever a record refers to must be somewhere else by then.
