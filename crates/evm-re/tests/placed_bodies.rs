@@ -91,10 +91,16 @@ const PLACES: &[(&str, &[&str])] = &[
 /// Its sum has a check of solc's since 0.8.0, which is left to it.
 const CHECKED: &str = "behindChecked(uint256,uint256)";
 
-/// These read a part of a word that depends on the argument, ask for something that has no name in every
-/// release of solc 0.8 or that is not the same twice, or have an effect.
-const LOOKALIKES: &[&str] = &[
+/// An element of an array of `uint8`, which is a part of a word that depends on the argument. With `via-ir`
+/// the code moves it by a number of bits that is not known.
+const SMALL: (&str, &str) = (
     "smallAt(uint256)",
+    "unchecked { if (arg0 >= _load(0)) { _panic(0x32); } return uint8(_div(_load((arg0 / 32) + uint256(keccak256(abi.encode(0)))), uint256(256) ** (arg0 % 32))); }",
+);
+
+/// These ask for something that has no name in every release of solc 0.8 or that is not the same twice, or
+/// have an effect.
+const LOOKALIKES: &[&str] = &[
     "baseFee()",
     "random()",
     "transient(uint256)",
@@ -173,11 +179,17 @@ fn what_no_expression_says_has_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 3);
     for (build, code) in builds {
-        let known = LOOKALIKES.iter().copied().chain(["numberAt(uint256)"]);
+        let known = (LOOKALIKES.iter().copied()).chain(["numberAt(uint256)", SMALL.0]);
         let skeleton = skeleton(&code, known);
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
         }
+        let small = if build.contains("via-ir") {
+            ""
+        } else {
+            SMALL.1
+        };
+        assert_eq!(body(&skeleton, SMALL.0), small, "{build}");
         // The one without the difference.
         assert!(
             body(&skeleton, "numberAt(uint256)").contains("return _load("),

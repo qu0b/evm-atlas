@@ -274,6 +274,23 @@ fn a_hash_shows_each_byte_that_is_hashed() {
         let part = hashed(from, len);
         assert!(!part.contains("encodePacked(arg1)"), "{from} {len}: {part}");
     }
+    // Two, three, and four bytes of a number with a sign in three bytes.
+    for (len, expected) in [
+        (
+            2,
+            "encodePacked(uint16(uint256(int256(int24(uint24(arg0))))))",
+        ),
+        (3, "encodePacked(int24(uint24(arg0)))"),
+        (
+            4,
+            "encodePacked(uint32(uint256(int256(int24(uint24(arg0))))))",
+        ),
+    ] {
+        let from = 32 - len;
+        let code = format!("6004 35 6002 0b 5f 52 60{len:02x} 60{from:02x} 20 {RETURNED}");
+        let found = body_of(&code);
+        assert!(found.contains(expected), "{len}: {found}");
+    }
     // The number without its first byte.
     let short = hashed(1, 31);
     assert!(
@@ -295,14 +312,15 @@ fn a_divisor_that_is_not_zero_needs_no_helper() {
     let checked = format!("{start}1f 57 6001 5f52 6020 5ff3 5b 6004 35 04 {RETURNED}");
     let checked = body_of(&checked);
     assert!(!checked.contains("_div("), "{checked}");
-    // `a / b == 7 || b == 0`, which the code computes in this order: the other one needs no helper either.
-    let either = body_of(&format!(
-        "6024 35 6004 35 04 6007 14 6024 35 15 17 {RETURNED}"
-    ));
-    assert!(
-        either.contains("arg1 == address(0) || ") && !either.contains("_div("),
-        "{either}"
-    );
+    // `a / b == 7 || b == 0`, in both orders: the one that rules zero out is found first.
+    let (quotient, is_zero) = ("6024 35 6004 35 04 6007 14", "6024 35 15");
+    for [first, second] in [[quotient, is_zero], [is_zero, quotient]] {
+        let either = body_of(&format!("{first} {second} 17 {RETURNED}"));
+        assert!(
+            either.contains("arg1 == address(0) || ") && !either.contains("_div("),
+            "{either}"
+        );
+    }
 }
 
 /// Code that is cut off anywhere, or has another byte somewhere, is still only followed.

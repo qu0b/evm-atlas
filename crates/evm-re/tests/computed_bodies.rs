@@ -118,10 +118,21 @@ const LOOKALIKES: &[(&str, &str)] = &[
     ("bothFlags(uint256)", "return arg0 < slot_0 && arg0 > 9;"),
     ("notBoth(uint256)", "return arg0 >= slot_0 || arg0 <= 9;"),
     ("narrow(uint8)", "unchecked { return uint256(arg0) * 200; }"),
-    ("otherFactor(uint256,uint256)", ""),
-    // Solidity cannot divide by zero, and nothing says that these do not.
-    ("zeroOrQuotient(uint256,uint256)", ""),
-    ("strictProduct(uint256,uint256)", ""),
+    // Solidity fails if it divides by zero, and nothing says that these do not.
+    (
+        "otherFactor(uint256,uint256)",
+        "unchecked { if (arg1 != 0 && arg1 != _div(arg0 * arg1, arg0)) { _panic(0x11); } return arg0 * arg1; } \
+         OR unchecked { if (arg1 != _div(arg1 * arg0, arg0) && arg1 != 0) { _panic(0x11); } return arg1 * arg0; }",
+    ),
+    (
+        "zeroOrQuotient(uint256,uint256)",
+        "return _div(arg0, arg1);",
+    ),
+    (
+        "strictProduct(uint256,uint256)",
+        "unchecked { if (arg1 != _div(arg0 * arg1, arg0)) { _panic(0x11); } return arg0 * arg1; } \
+         OR unchecked { if (arg1 != _div(arg1 * arg0, arg0)) { _panic(0x11); } return arg1 * arg0; }",
+    ),
 ];
 
 /// Before 0.8.0, nothing is checked but what the source checks.
