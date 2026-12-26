@@ -156,6 +156,7 @@ pub(crate) fn write_functions(
     // empty one was not recovered. `assembly` returns a word whose type the code does not show."
         );
     }
+    let mut loads = false;
     for row in rows {
         let func = row.func;
         let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
@@ -197,6 +198,7 @@ pub(crate) fn write_functions(
                 let _ = write!(param, " {ARGUMENT}{number}");
             }
         }
+        loads |= body.as_ref().is_some_and(|body| body.loads);
         let text = body.map_or_else(String::new, |body| format!(" {}", body.text));
         let alts = if row.alts.is_empty() {
             String::new()
@@ -214,6 +216,9 @@ pub(crate) fn write_functions(
             func.entry_pc,
             func.reachable_blocks,
         );
+    }
+    if let Some(bodies) = bodies.filter(|_| loads) {
+        let _ = writeln!(out, "{}", bodies.loader());
     }
 }
 
@@ -321,8 +326,8 @@ mod tests {
             let types = types.iter().map(ToString::to_string).collect();
             let returns = BTreeMap::from([("0x12345678".to_string(), types)]);
             let rows = plan(&analysis, &BTreeMap::new(), "Contract");
-            let bodies = Bodies::new(&code, &analysis, &[], std::iter::empty());
             let taken = BTreeSet::new();
+            let bodies = Bodies::new(&code, &analysis, &[], std::iter::empty(), &taken);
             let mut structs = StructRegistry::new(&taken);
             let mut out = String::new();
             write_functions(&mut out, &rows, &returns, coder, &mut structs, Some(bodies));

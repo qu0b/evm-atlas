@@ -258,10 +258,12 @@ fn bodies_do_not_read_the_mappings_of_vyper() {
             line("total").contains("return slot_"),
             "{compiler}: {skeleton}"
         );
+        let balances = line("balances");
         assert!(
-            line("balances").ends_with(" */ }"),
-            "{compiler}: {skeleton}"
+            !balances.contains("mapping_slot_"),
+            "{compiler}: {balances}"
         );
+        assert!(balances.contains("return _load("), "{compiler}: {balances}");
         declared += usize::from(skeleton.contains(" internal mapping_slot_"));
     }
     assert!(declared >= 8, "{declared}");

@@ -633,6 +633,10 @@ impl Program<'_> {
                     if op.byte == 0x5e {
                         let from = room(b, len)?;
                         memory.copy_within(from..from + len, to);
+                    } else if op.byte == 0x37 && from == call.calldata.len() {
+                        // What is behind the calldata reads as zero. Vyper clears memory with this. A number
+                        // that is the size of this call by chance is not the size of a longer one.
+                        memory[to..to + len].fill(ZERO);
                     } else {
                         for i in 0..len {
                             memory[to + i] = if op.byte == 0x37 {
@@ -894,6 +898,30 @@ mod tests {
         }
         assert!(follow("61ff", &[], &mut 1000).0.is_none());
         assert!(follow("5b", &[], &mut 1000).0.is_none());
+    }
+
+    /// Only the size of the calldata is known to be behind it, for calls of any size.
+    #[test]
+    fn what_is_behind_the_calldata_is_zero() {
+        // Copies a word from `from` over a memory word that is not zero, and returns it.
+        let copied = |from: &str, size: usize| {
+            let code = format!("5f 19 5f 52 6020 {from} 5f 37 6020 5f f3");
+            let calldata = vec![Byte::Literal(7); size];
+            match follow(&code, &calldata, &mut 1000).0 {
+                Some(End::Return(data)) => Some(data),
+                _ => None,
+            }
+        };
+        for size in [0, 4, 36] {
+            assert_eq!(copied("36", size), Some(vec![ZERO; 32]), "{size}");
+        }
+        // Another place is only read if the call has it.
+        assert_eq!(copied("6004", 36), Some(vec![Byte::Literal(7); 32]));
+        for size in [5, 35] {
+            assert_eq!(copied("6004", size), None, "{size}");
+        }
+        assert_eq!(copied("6001 36 03", 36), None);
+        assert_eq!(copied("6001 36 01", 36), None);
     }
 
     /// Memory that a single instruction uses is paid for.

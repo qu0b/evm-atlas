@@ -9,12 +9,16 @@
 //! The optimizer often removes what shows the type of a result, above all of constants. The word is known
 //! nevertheless, so the body returns it in `assembly`, and no type is claimed.
 //!
+//! Some storage is read in a way that no variable is: from a slot that is not declared, from an element of
+//! a mapping in Vyper, which hashes the slot before the key, or without a mask that solc would apply. The
+//! place is known nevertheless, so the body reads it by its number with a function of its own.
+//!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
 
 use super::ParsedSig;
 use super::follow::{
-    Byte, Bytes, Call, End, MAX_FORKS, Program, Source, Sources, ZERO, keccak, known, literal,
+    Byte, Bytes, Call, End, MAX_FORKS, Program, Run, Source, Sources, ZERO, keccak, known, literal,
 };
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
@@ -24,7 +28,7 @@ use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
 use crate::selector::{FunctionEntry, Mutability};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Instructions followed per contract and per call.
 const MAX_CONTRACT_WORK: usize = 400_000;
@@ -46,6 +50,15 @@ const TAILS: [usize; 5] = [0, 20, 32, 64, 4096];
 const MAX_RETURNED_AT_ONCE: usize = 5;
 const MAX_PARAMETERS: usize = 10;
 const MAX_PARAMETERS_AND_RESULTS: usize = 14;
+/// The same for bodies that hash: parameters, results once if they are assigned and twice otherwise, and
+/// what is on the stack within nested hashes, at least two words. Measured with solc 0.8.4 and 0.8.28.
+const MAX_STACK_OF_HASHES: usize = 13;
+/// Words on the stack while the operand of a hash, a sum, or a load is computed. A load may be shifted.
+const HASH: usize = 1;
+const SUM: usize = 1;
+const LOAD: usize = 3;
+/// Characters in the number of a slot. Hashes that contain others grow quickly.
+const MAX_SLOT: usize = 512;
 
 /// Parameters and results of a function are called this, with their number.
 pub(super) const ARGUMENT: &str = "arg";
@@ -61,6 +74,8 @@ pub(super) struct Bodies<'a> {
     errors: BTreeMap<[u8; 4], &'a ParsedSig>,
     /// solc hashes the key of a mapping before the slot, and others may not.
     is_solc: bool,
+    /// The name of the function that reads a slot, which nothing else in the contract has.
+    loader: String,
     budget: usize,
 }
 
@@ -69,6 +84,8 @@ pub(super) struct Body {
     pub(super) text: String,
     pub(super) names_arguments: bool,
     pub(super) names_results: bool,
+    /// Whether it needs [`Bodies::loader`].
+    pub(super) loads: bool,
     /// The types of the results, if they were not known and the body shows them.
     pub(super) returns: Option<Vec<AbiType>>,
 }
@@ -119,9 +136,14 @@ struct Speller<'a> {
     errors: &'a BTreeMap<[u8; 4], &'a ParsedSig>,
     params: &'a [AbiType],
     is_solc: bool,
+    loader: &'a str,
     sources: Sources,
     uses_state: bool,
     uses_arguments: bool,
+    uses_loader: bool,
+    /// Words on the stack for what is around the expression that is written now, and the most there were.
+    nested: usize,
+    deepest: usize,
 }
 
 impl<'a> Bodies<'a> {
@@ -130,7 +152,12 @@ impl<'a> Bodies<'a> {
         analysis: &ContractAnalysis,
         variables: &'a [Variable],
         errors: impl Iterator<Item = &'a ParsedSig>,
+        taken: &BTreeSet<String>,
     ) -> Self {
+        let mut loader = "_load".to_string();
+        while taken.contains(&loader) || variables.iter().any(|variable| variable.name == loader) {
+            loader.insert(0, '_');
+        }
         let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
         Self {
             code,
@@ -139,8 +166,18 @@ impl<'a> Bodies<'a> {
             variables,
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
             is_solc: super::returns::is_solc(code, analysis),
+            loader,
             budget: MAX_CONTRACT_WORK,
         }
+    }
+
+    /// The function that bodies read slots with.
+    pub(super) fn loader(&self) -> String {
+        format!(
+            "    /// The word of storage in `slot`, for what is not read like a declared variable.
+    function {}(uint256 slot) private view returns (uint256 word) {{ assembly {{ word := sload(slot) }} }}",
+            self.loader
+        )
     }
 
     /// The body of `function`, if it is understood. `params` are its parameters if its signature is
@@ -152,14 +189,16 @@ impl<'a> Bodies<'a> {
         returns: Option<&[Option<AbiType>]>,
     ) -> Option<Body> {
         let errors = std::mem::take(&mut self.errors);
-        let body = self.body_with(&errors, function, params, returns);
-        self.errors = errors;
+        let loader = std::mem::take(&mut self.loader);
+        let body = self.body_with(&errors, &loader, function, params, returns);
+        (self.errors, self.loader) = (errors, loader);
         body
     }
 
     fn body_with(
         &mut self,
         errors: &BTreeMap<[u8; 4], &ParsedSig>,
+        loader: &str,
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
         returns: Option<&[Option<AbiType>]>,
@@ -169,9 +208,13 @@ impl<'a> Bodies<'a> {
             errors,
             params: params.unwrap_or_default(),
             is_solc: self.is_solc,
+            loader,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
+            uses_loader: false,
+            nested: 0,
+            deepest: 0,
         };
         let calldata = speller.calldata(&function.selector)?;
         let is_payable = function.mutability == Mutability::Payable;
@@ -216,6 +259,20 @@ impl<'a> Bodies<'a> {
             }
             None => return None,
         };
+        let count = if results == Results::Word {
+            1
+        } else {
+            returns.len()
+        };
+        let results_need = if results.are_named() {
+            count
+        } else {
+            2 * count
+        };
+        let hashes = speller.deepest.saturating_sub(LOAD);
+        if hashes > 0 && speller.params.len() + results_need + hashes.max(2) > MAX_STACK_OF_HASHES {
+            return None;
+        }
         if speller.uses_state && function.mutability == Mutability::Pure {
             return None;
         }
@@ -223,6 +280,7 @@ impl<'a> Bodies<'a> {
             text,
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
+            loads: speller.uses_loader,
             returns: found,
         })
     }
@@ -435,6 +493,19 @@ fn checksummed(address: &[u8]) -> String {
         });
     }
     out
+}
+
+/// Whether `expression` has an operator outside of all brackets.
+fn has_operator(expression: &str) -> bool {
+    let mut depth = 0usize;
+    expression.bytes().any(|byte| {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && byte == b' '
+    })
 }
 
 /// `expression` of type `from` as one of type `to` with the same word.
@@ -652,16 +723,7 @@ impl<'a> Speller<'a> {
     fn returned(&mut self, data: &[Byte], returns: &Results) -> Option<Ending> {
         let returns = match returns {
             Results::Types(types) => &types[..],
-            Results::Word => {
-                let word = word_at(data, 0)?;
-                let value = self.spell(&word, "uint256")?;
-                return Some(Ending::Other(match known(&word) {
-                    Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
-                    None => format!(
-                        "uint256 word = {value}; assembly {{ mstore(0, word) return(0, 32) }}"
-                    ),
-                }));
-            }
+            Results::Word => return self.returned_word(data),
         };
         if returns.is_empty() && data.is_empty() {
             return Some(Ending::Other("return;".to_string()));
@@ -671,7 +733,12 @@ impl<'a> Speller<'a> {
         {
             return Some(Ending::Other(format!("return {};", literal_text(data)?)));
         }
-        let mut values = self.values(data, returns).filter(|_| !returns.is_empty())?;
+        if returns.is_empty() {
+            return None;
+        }
+        let Some(mut values) = self.values(data, returns) else {
+            return self.returned_as_is(data, returns);
+        };
         Some(if values.len() > MAX_RETURNED_AT_ONCE {
             let assigned = (values.iter().enumerate())
                 .map(|(number, value)| format!("{RESULT}{number} = {value};"));
@@ -683,6 +750,40 @@ impl<'a> Speller<'a> {
         } else {
             Ending::Other(format!("return {};", values.remove(0)))
         })
+    }
+
+    /// Returns the word `data` without a type.
+    fn returned_word(&mut self, data: &[Byte]) -> Option<Ending> {
+        let word = word_at(data, 0)?;
+        let value = self.spell(&word, "uint256")?;
+        Some(Ending::Other(match known(&word) {
+            Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
+            None => {
+                format!("uint256 word = {value}; assembly {{ mstore(0, word) return(0, 32) }}")
+            }
+        }))
+    }
+
+    /// Returns words that are not known to be values of the types `returns`. Vyper returns what is in a slot,
+    /// and solc would clean it first.
+    fn returned_as_is(&mut self, data: &[Byte], returns: &[AbiType]) -> Option<Ending> {
+        if data.len() != 32 * returns.len() || !returns.iter().all(|ty| elementary(ty).is_some()) {
+            return None;
+        }
+        match returns.len() {
+            1 => self.returned_word(data),
+            2..=MAX_RETURNED_AT_ONCE => {
+                let words: Option<Vec<String>> = (0..returns.len())
+                    .map(|number| self.word(&word_at(data, 32 * number)?))
+                    .collect();
+                Some(Ending::Other(format!(
+                    "bytes memory words = abi.encode({}); \
+                     assembly {{ return(add(words, 32), mload(words)) }}",
+                    words?.join(", ")
+                )))
+            }
+            _ => None,
+        }
     }
 
     /// Expressions of the types `types` that are encoded as `data`.
@@ -703,6 +804,14 @@ impl<'a> Speller<'a> {
         }
     }
 
+    /// An expression that `abi.encode` turns into `word`.
+    fn word(&mut self, word: &Bytes) -> Option<String> {
+        match known(word) {
+            Some(word) => literal_value(word, "uint256"),
+            None => Some(self.typed(word)?.0),
+        }
+    }
+
     /// An expression that is encoded as `word`, of whatever type it has.
     fn typed(&mut self, word: &Bytes) -> Option<Typed> {
         let run = self.sources.run(word)?;
@@ -715,25 +824,9 @@ impl<'a> Speller<'a> {
             }
             Source::Load(slot) => {
                 let slot = self.sources.bytes(slot);
-                let (path, ty) = self.variable(&slot, run.from)?;
-                let StorageType::Value(name, size) = ty else {
-                    return None;
-                };
-                let (name, size) = (name.clone(), *size);
                 self.uses_state = true;
-                let is_left = name.starts_with("bytes") && size < 32;
-                let at = if is_left { 32 - size } else { 0 };
-                // A narrow number with a sign is not followed by zeros.
-                if run.at != at || (width(&name, "int").is_some() && size < 32) {
-                    return None;
-                }
-                if run.len == size {
-                    return Some((path, name));
-                }
-                // The lowest bytes of a larger number.
-                let is_number = width(&name, "uint").is_some() && run.len < size;
-                let narrow = format!("uint{}", 8 * u32::from(run.len));
-                is_number.then(|| (format!("{narrow}({path})"), narrow))
+                self.declared(&slot, run)
+                    .or_else(|| self.loaded(&slot, run))
             }
             Source::IsZero(_) | Source::IsNotZero(_) | Source::Compared(..) if run.at != 0 => None,
             Source::IsZero(inner) => {
@@ -762,6 +855,102 @@ impl<'a> Speller<'a> {
             }
             Source::Hash(..) | Source::Data(_) | Source::Behind(..) => None,
             Source::Difference(..) | Source::Other(..) => None,
+        }
+    }
+
+    /// The variable that is `run` of the word in `slot`, or the lowest bytes of it.
+    fn declared(&mut self, slot: &Bytes, run: Run) -> Option<Typed> {
+        let (path, ty) = self.variable(slot, run.from)?;
+        let StorageType::Value(name, size) = ty else {
+            return None;
+        };
+        let (name, size) = (name.clone(), *size);
+        let is_left = name.starts_with("bytes") && size < 32;
+        let at = if is_left { 32 - size } else { 0 };
+        // A narrow number with a sign is not followed by zeros.
+        if run.at != at || (width(&name, "int").is_some() && size < 32) {
+            return None;
+        }
+        if run.len == size {
+            return Some((path, name));
+        }
+        // The lowest bytes of a larger number.
+        let is_number = width(&name, "uint").is_some() && run.len < size;
+        let narrow = format!("uint{}", 8 * u32::from(run.len));
+        is_number.then(|| (format!("{narrow}({path})"), narrow))
+    }
+
+    /// `run` of the word in `slot`, read by the number of the slot.
+    fn loaded(&mut self, slot: &Bytes, run: Run) -> Option<Typed> {
+        if run.at != 0 {
+            return None;
+        }
+        let slot = self.inside(LOAD, |speller| speller.slot(slot))?;
+        self.uses_loader = true;
+        let word = format!("{}({slot})", self.loader);
+        if run.len == 32 {
+            return Some((word, "uint256".to_string()));
+        }
+        let ty = format!("uint{}", 8 * u32::from(run.len));
+        let shift = match run.from {
+            0 => String::new(),
+            from => format!(" >> {}", 8 * u32::from(from)),
+        };
+        Some((format!("{ty}({word}{shift})"), ty))
+    }
+
+    /// What `write` gives for an operand, with `words` on the stack.
+    fn inside(
+        &mut self,
+        words: usize,
+        write: impl FnOnce(&mut Self) -> Option<String>,
+    ) -> Option<String> {
+        self.nested += words;
+        self.deepest = self.deepest.max(self.nested);
+        let written = write(self);
+        self.nested -= words;
+        written
+    }
+
+    /// The number `slot`, of type `uint256`.
+    fn slot(&mut self, slot: &Bytes) -> Option<String> {
+        if let Some(slot) = known(slot) {
+            return literal_value(slot, "uint256");
+        }
+        let run = self.sources.run(slot).filter(|run| run.len == 32)?;
+        let hashed = match run.source {
+            Source::Behind(start, by) => {
+                let start = self.sources.bytes(start);
+                let start = self.inside(SUM, |speller| speller.slot(&start))?;
+                format!("{start} + {by}")
+            }
+            Source::Data(slot) => {
+                let words = self.inside(HASH, |speller| speller.preimage(slot))?;
+                format!("uint256(keccak256(abi.encode({words})))")
+            }
+            Source::Hash(first, second) => {
+                let words = self.inside(HASH, |speller| {
+                    let (first, second) = (speller.preimage(first)?, speller.preimage(second)?);
+                    Some(format!("{first}, {second}"))
+                })?;
+                format!("uint256(keccak256(abi.encode({words})))")
+            }
+            _ => return None,
+        };
+        (hashed.len() <= MAX_SLOT).then_some(hashed)
+    }
+
+    /// A word that is hashed: the place of a variable, or a key.
+    fn preimage(&mut self, term: u32) -> Option<String> {
+        let word = self.sources.bytes(term);
+        let is_place = matches!(
+            self.sources.run(&word).map(|run| run.source),
+            Some(Source::Hash(..) | Source::Data(_) | Source::Behind(..))
+        );
+        if is_place {
+            self.slot(&word)
+        } else {
+            self.word(&word)
         }
     }
 
@@ -823,7 +1012,7 @@ impl<'a> Speller<'a> {
             (_, true, true) => ">",
             (_, true, false) => "<=",
         };
-        let operand = |side: String| match side.contains(' ') {
+        let operand = |side: String| match has_operator(&side) {
             true => format!("({side})"),
             false => side,
         };
@@ -909,9 +1098,13 @@ mod tests {
             errors: &NO_ERRORS,
             params,
             is_solc: true,
+            loader: "_load",
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
+            uses_loader: false,
+            nested: 0,
+            deepest: 0,
         }
     }
 
@@ -942,8 +1135,11 @@ mod tests {
         assert_eq!(spell(0, 0, 1, 0, "uint8"), some("v0"));
         assert_eq!(spell(0, 0, 1, 0, "uint256"), some("v0"));
         assert_eq!(spell(0, 0, 1, 1, "uint256"), None);
-        assert_eq!(spell(0, 0, 2, 0, "uint256"), None);
-        assert_eq!(spell(0, 1, 1, 0, "uint8"), None);
+        // More than the variable, and what is next to it, are read by the number of the slot.
+        assert_eq!(spell(0, 0, 2, 0, "uint256"), some("uint16(_load(0))"));
+        assert_eq!(spell(0, 1, 1, 0, "uint8"), some("uint8(_load(0) >> 8)"));
+        assert_eq!(spell(0, 1, 2, 0, "uint8"), None);
+        assert_eq!(spell(0, 1, 1, 1, "uint256"), None);
         // The number is not a flag, and a flag is not a number.
         assert_eq!(spell(0, 0, 1, 0, "bool"), None);
         assert_eq!(spell(1, 0, 32, 0, "uint256"), some("v1"));
@@ -956,10 +1152,10 @@ mod tests {
         // `bytes4` is at the low end in storage, and at the high end otherwise.
         assert_eq!(spell(2, 0, 4, 28, "bytes4"), some("v2"));
         assert_eq!(spell(2, 0, 4, 0, "bytes4"), None);
-        assert_eq!(spell(2, 0, 4, 0, "uint256"), None);
+        assert_eq!(spell(2, 0, 4, 0, "uint256"), some("uint32(_load(2))"));
         // Without the copies of the sign, this is another number.
         assert_eq!(spell(3, 0, 3, 0, "int24"), None);
-        assert_eq!(spell(3, 0, 3, 0, "uint256"), None);
+        assert_eq!(spell(3, 0, 3, 0, "uint256"), some("uint24(_load(3))"));
     }
 
     #[test]
@@ -1213,23 +1409,115 @@ mod tests {
         };
         let some = |text: &str| Some(text.to_string());
         assert_eq!(spell(&balance, 0, 32, "uint256"), some("v0[arg0]"));
-        assert_eq!(spell(&next, 0, 32, "uint256"), None);
         assert_eq!(spell(&entry, 0, 20, "address"), some("v1[7].word_0"));
         assert_eq!(
             spell(&entry, 20, 12, "uint96"),
             some("v1[7].word_0_byte_20")
         );
-        assert_eq!(spell(&entry, 16, 4, "uint32"), None);
-        assert_eq!(spell(&gap, 0, 32, "uint256"), None);
-        assert_eq!(spell(&member, 0, 32, "uint256"), None);
         assert_eq!(spell(&nested, 0, 32, "uint256"), some("v1[7].word_2[arg1]"));
-        for other in &others {
-            assert_eq!(spell(other, 0, 32, "uint256"), None);
+        // What is not an element of a declared mapping is read by the number of its slot.
+        let load = |slot: &str| Some(format!("_load({slot})"));
+        let hash = |words: &str| format!("uint256(keccak256(abi.encode({words})))");
+        let (first, second) = (hash("arg0, 0"), hash("7, 1"));
+        assert_eq!(
+            spell(&next, 0, 32, "uint256"),
+            load(&format!("{first} + 1"))
+        );
+        assert_eq!(
+            spell(&gap, 0, 32, "uint256"),
+            load(&format!("{second} + 1"))
+        );
+        assert_eq!(
+            spell(&member, 0, 32, "uint256"),
+            load(&format!("{second} + 2"))
+        );
+        assert_eq!(
+            spell(&entry, 16, 4, "uint32"),
+            some(&format!("uint32(_load({second}) >> 128)"))
+        );
+        for (other, words) in others.iter().zip(["arg0, 1", "arg0, 9", "0, arg0"]) {
+            assert_eq!(spell(other, 0, 32, "uint256"), load(&hash(words)));
         }
         // Another compiler may hash the slot first, and then a literal key looks like a slot.
         speller.is_solc = false;
         let word = speller.sources.load(&entry);
-        assert_eq!(speller.spell(&piece(&word, 0, 20, 0), "address"), None);
+        assert_eq!(
+            speller.spell(&piece(&word, 0, 20, 0), "address"),
+            some(&format!("address(uint160(_load({second})))"))
+        );
+    }
+
+    /// A slot that is computed in another way has no number that a body can say.
+    #[test]
+    fn only_slots_that_are_known_are_read_by_their_number() {
+        let params = types(&["uint256", "bytes4"]);
+        let mut speller = speller(&[], &params);
+        let n = speller.argument(0, "uint256").unwrap();
+        let tag = speller.argument(1, "bytes4").unwrap();
+        let load = |speller: &mut Speller, slot: &Bytes| {
+            speller.uses_loader = false;
+            let word = speller.sources.load(slot);
+            let spelled = speller.spell(&word, "uint256");
+            assert_eq!(speller.uses_loader, spelled.is_some());
+            spelled
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(load(&mut speller, &number(3)), some("_load(3)"));
+        let area = speller.sources.data(&n);
+        let area = speller.sources.binary(0x01, &area, &number(2));
+        assert_eq!(
+            load(&mut speller, &area),
+            some("_load(uint256(keccak256(abi.encode(arg0))) + 2)")
+        );
+        let place = |speller: &mut Speller, first: &Bytes, second: &Bytes| {
+            let (first, second) = (speller.sources.term(first), speller.sources.term(second));
+            speller.sources.word(Source::Hash(first, second), 32)
+        };
+        let of_tag = place(&mut speller, &number(3), &tag);
+        assert_eq!(
+            load(&mut speller, &of_tag),
+            some("_load(uint256(keccak256(abi.encode(3, arg1))))")
+        );
+        let unknown = speller.sources.unknown();
+        let of_unknown = place(&mut speller, &number(3), &unknown);
+        let part = piece(&of_tag, 0, 31, 0);
+        for slot in [n, unknown, of_unknown, part] {
+            assert_eq!(load(&mut speller, &slot), None);
+        }
+        // Each hash contains the last one twice, so its text would double.
+        let mut slot = of_tag;
+        let mut lengths = Vec::new();
+        for _ in 0..6 {
+            slot = place(&mut speller, &slot, &slot);
+            lengths.push(load(&mut speller, &slot).map(|text| text.len()));
+        }
+        assert!(lengths[0].is_some() && lengths[5].is_none(), "{lengths:?}");
+        assert!(lengths.iter().flatten().all(|&len| len < MAX_SLOT + 32));
+    }
+
+    #[test]
+    fn brackets_are_only_put_around_operators() {
+        assert!(has_operator("a == b"));
+        assert!(has_operator("(a) + f(b)"));
+        assert!(!has_operator("uint8(_load(0) >> 8)"));
+        assert!(!has_operator("v[a + (b)]"));
+        assert!(!has_operator("arg0"));
+    }
+
+    /// The name of a declared function, event, or variable is not used again.
+    #[test]
+    fn the_function_that_reads_slots_has_a_name_of_its_own() {
+        let analysis = analyze_bytecode(&[0]).0;
+        let loader = |taken: &[&str], variables: &[Variable]| {
+            let taken = taken.iter().map(ToString::to_string).collect();
+            let bodies = Bodies::new(&[0], &analysis, variables, std::iter::empty(), &taken);
+            bodies.loader
+        };
+        assert_eq!(loader(&["load"], &[]), "_load");
+        assert_eq!(loader(&["_load", "__load"], &[]), "___load");
+        let mut variables = variables(vec![value("uint256", 32)]);
+        variables[0].name = "__load".to_string();
+        assert_eq!(loader(&["_load"], &variables), "___load");
     }
 
     #[test]
@@ -1279,7 +1567,7 @@ mod tests {
             has_nonpayable_guard: false,
         };
         let params = params.map(types);
-        let mut bodies = Bodies::new(&code, &analysis, &[], std::iter::empty());
+        let mut bodies = Bodies::new(&code, &analysis, &[], std::iter::empty(), &BTreeSet::new());
         let returns: Vec<_> = types(returns).into_iter().map(Some).collect();
         let body = bodies.body(&function, params.as_deref(), Some(&returns))?;
         Some(body.text)
@@ -1332,6 +1620,79 @@ mod tests {
         let params = vec!["address"; 14];
         let reverted = body("5f 5f fd", Mutability::View, Some(&params), &["uint256"]);
         assert_eq!(reverted.as_deref(), Some("revert();"));
+    }
+
+    /// As in Vyper, where a slot is returned without a mask.
+    #[test]
+    fn words_that_are_not_cleaned_are_returned_as_they_are() {
+        // Returns the words of the first slots, `len` bytes, as addresses.
+        let returned = |results: usize, len: usize| {
+            let store = (0..results).map(|i| format!("60{i:02x} 54 61{:04x} 52", 32 * i));
+            let code = format!("{} 61{len:04x} 5f f3", store.collect::<String>());
+            body(
+                &code,
+                Mutability::View,
+                Some(&[]),
+                &vec!["address"; results],
+            )
+        };
+        assert_eq!(
+            returned(1, 32).as_deref(),
+            Some("uint256 word = _load(0); assembly { mstore(0, word) return(0, 32) }")
+        );
+        assert_eq!(
+            returned(2, 64).as_deref(),
+            Some(
+                "bytes memory words = abi.encode(_load(0), _load(1)); \
+                 assembly { return(add(words, 32), mload(words)) }"
+            )
+        );
+        assert!(returned(5, 160).is_some() && returned(6, 192).is_none());
+        // Less or more than what is declared.
+        for (results, len) in [(1, 64), (1, 31), (1, 0), (2, 32), (2, 96)] {
+            assert_eq!(returned(results, len), None, "{results} {len}");
+        }
+    }
+
+    /// Hashes need the stack, too. solc compiles the longest that is accepted here, but not much more.
+    #[test]
+    fn hashes_leave_less_stack_for_parameters_and_results() {
+        // Returns `results` times the element at the first argument in a mapping that is nested `depth` times.
+        let spelled = |params: usize, results: usize, depth: usize| {
+            let hashes = "602052 6004355f52 60405f20 ".repeat(depth);
+            let store = (0..results).map(|i| format!("80 61{:04x} 52", 32 * i));
+            let store = store.collect::<String>();
+            let code = format!("6003 {hashes} 54 {store} 61{:04x} 5f f3", 32 * results);
+            let (params, results) = (vec!["uint256"; params], vec!["uint256"; results]);
+            let body = body(&code, Mutability::View, Some(&params), &results)?;
+            assert_eq!(body.matches("keccak256").count(), depth * results.len());
+            Some(())
+        };
+        assert!(spelled(9, 1, 1).is_some() && spelled(10, 1, 1).is_none());
+        assert!(spelled(9, 1, 2).is_some() && spelled(9, 1, 3).is_none());
+        assert!(spelled(1, 5, 2).is_some() && spelled(2, 5, 2).is_none());
+        // The key is an element of another mapping, and its load takes more than a hash.
+        let looked_up = |params: usize| {
+            let element = "602052 6004355f52 60405f20 54";
+            let code = format!(
+                "6003 {element} {} 5f52 60205ff3",
+                element.replace("600435", "6004")
+            );
+            let code = code.replacen("602052 60045f52", "5f52 6004602052", 1);
+            body(
+                &code,
+                Mutability::View,
+                Some(&vec!["uint256"; params]),
+                &["uint256"],
+            )
+        };
+        let expected = "return _load(uint256(keccak256(abi.encode(\
+                        _load(uint256(keccak256(abi.encode(arg0, 3)))), 4))));";
+        assert_eq!(looked_up(6).as_deref(), Some(expected));
+        assert_eq!(looked_up(7), None);
+        // Results that are assigned take half of it.
+        assert!(spelled(5, 6, 2).is_some() && spelled(6, 6, 2).is_none());
+        assert!(spelled(1, 6, 6).is_some() && spelled(1, 6, 7).is_none());
     }
 
     #[test]

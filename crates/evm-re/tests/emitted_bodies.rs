@@ -228,6 +228,81 @@ const LOOKALIKES: &[&str] = &[
     "dirty(uint256)",
 ];
 
+/// Bodies in builds where the analysis does not find the variable, or not its type. They read the same slots by
+/// their numbers.
+const BY_NUMBER: &[(&str, &str)] = &[
+    ("above(uint64)", "return uint64(_load(0) >> 168) < arg0;"),
+    (
+        "balanceOf(address)",
+        "require(arg0 != address(0)); return _load(uint256(keccak256(abi.encode(arg0, 3))));",
+    ),
+    (
+        "either()",
+        "if (uint8(_load(0) >> 160) == 0) { return 0; } return slot_1;",
+    ),
+    (
+        "hasStarted()",
+        "return block.timestamp >= slot_1 && uint8(_load(0) >> 160) == 0;",
+    ),
+    (
+        "isAllowed(address)",
+        "return uint8(_load(uint256(keccak256(abi.encode(arg0, 6))))) != 0 || uint160(arg0) == uint160(_load(0)) || _load(uint256(keccak256(abi.encode(arg0, 3)))) > 100;",
+    ),
+    (
+        "isOther(address)",
+        "return uint160(arg0) != uint160(_load(0));",
+    ),
+    (
+        "isOwner(address)",
+        "return uint160(arg0) == uint160(_load(0));",
+    ),
+    (
+        "isTrue(bool)",
+        "return arg0 == true && (uint8(_load(0) >> 160) != 0) == true;",
+    ),
+    (
+        "isUsable(address)",
+        "if (uint8(_load(uint256(keccak256(abi.encode(arg0, 6))))) == 0) { return uint160(arg0) == uint160(_load(0)) && uint8(_load(0) >> 160) == 0; } return uint8(_load(0) >> 160) == 0;",
+    ),
+    (
+        "onlyOwner()",
+        "require(uint160(msg.sender) == uint160(_load(0))); return slot_1;",
+    ),
+    (
+        "ownerOf(uint256)",
+        r#"require(uint160(_load(uint256(keccak256(abi.encode(arg0, 4))))) != 0, "no such token"); return address(uint160(_load(uint256(keccak256(abi.encode(arg0, 4))))));"#,
+    ),
+    (
+        "sameFlag(bool)",
+        "return arg0 == (uint8(_load(0) >> 160) != 0);",
+    ),
+    (
+        "state(uint256)",
+        "if (uint8(_load(uint256(keccak256(abi.encode(arg0, 5)))) >> 224) == 0) { return (address(0), 0, false); } return (address(uint160(_load(uint256(keccak256(abi.encode(arg0, 5)))))), _load(uint256(keccak256(abi.encode(arg0, 5))) + 1), true);",
+    ),
+    (
+        "twoFlags()",
+        "return (uint8(_load(0) >> 160) != 0) == slot_9_byte_1;",
+    ),
+    (
+        "either()",
+        "if (uint8(_load(0) >> 160) == 0) { return 0; } return _load(4);",
+    ),
+    (
+        "onlyOwner()",
+        "require(uint160(msg.sender) == uint160(_load(0))); return _load(4);",
+    ),
+    (
+        "wide(uint256)",
+        "result0 = _load(uint256(keccak256(abi.encode(arg0, 7)))); result1 = _load(uint256(keccak256(abi.encode(arg0, 7))) + 1); result2 = _load(uint256(keccak256(abi.encode(arg0, 7))) + 2); result3 = uint128(_load(uint256(keccak256(abi.encode(arg0, 7))) + 3)); result4 = uint128(_load(uint256(keccak256(abi.encode(arg0, 7))) + 3) >> 128); result5 = address(uint160(_load(uint256(keccak256(abi.encode(arg0, 7))) + 4)));",
+    ),
+];
+
+/// Whether `body` is what [`BY_NUMBER`] has for `signature`.
+fn is_by_number(signature: &str, body: &str) -> bool {
+    (BY_NUMBER.iter()).any(|row| row.0 == signature && row.1 == body)
+}
+
 fn rows(contract: &str) -> Vec<(&'static str, Vec<u8>)> {
     (MATRIX.lines().filter(|line| !line.starts_with('#')))
         .map(|line| line.split('|').collect::<Vec<_>>())
@@ -291,7 +366,13 @@ fn functions_that_only_return_something_get_a_body() {
                 words += 1;
                 continue;
             }
-            let expected = if is_typed && is_found { expected } else { "" };
+            let is_by_number = body.contains("_load(") && is_by_number(signature, &body);
+            assert!(!is_by_number || !is_found, "{compiler}: {body}");
+            let expected = match is_typed && is_found {
+                true => *expected,
+                false if is_by_number => body.as_str(),
+                false => "",
+            };
             assert_eq!(body, expected, "{compiler}: {declaration}");
             bodies += usize::from(!body.is_empty());
             // Names are only given where the body needs them.
@@ -304,7 +385,7 @@ fn functions_that_only_return_something_get_a_body() {
         }
     }
     assert_eq!(builds, 12);
-    assert!(bodies >= 252, "{bodies}");
+    assert!(bodies >= 259, "{bodies}");
     assert!(words >= 1, "{words}");
 }
 
@@ -329,7 +410,7 @@ fn functions_that_choose_get_a_body_with_conditions() {
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
         for (signature, forms) in CHOOSERS {
             let body = typed_body(&skeleton, signature);
-            let is_right = forms.contains(&body.as_str());
+            let is_right = forms.contains(&body.as_str()) || is_by_number(signature, &body);
             assert!(body.is_empty() || is_right, "{compiler}: {body}");
             bodies += usize::from(!body.is_empty());
         }
@@ -348,7 +429,7 @@ fn functions_that_choose_get_a_body_with_conditions() {
         let mut found = 0;
         for (compiler, skeleton) in &skeletons {
             let body = typed_body(skeleton, signature);
-            let is_right = forms.contains(&body.as_str());
+            let is_right = forms.contains(&body.as_str()) || is_by_number(signature, &body);
             assert!(
                 body.is_empty() || is_right,
                 "{compiler} {signature}: {body}"
