@@ -85,8 +85,8 @@ fn parse_json<T: DeserializeOwned>(name: &str, line: &[u8]) -> Result<T> {
     serde_json::from_slice(line).with_context(|| format!("invalid {name}"))
 }
 
-/// References must not carry copies of what they refer to, such as verified source code, whose
-/// license may forbid that. Unknown fields are errors already.
+/// Rows must not carry copies of what they refer to, such as verified source code, whose license may
+/// forbid that. Reports show some of these texts. Unknown fields are errors already.
 fn check_texts<'a>(texts: impl IntoIterator<Item = (&'a str, Option<&'a String>)>) -> Result<()> {
     for (name, text) in texts {
         ensure!(
@@ -130,6 +130,20 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
         }
         SegmentKind::Submissions => {
             let record: VerifiedSubmissionRecord = parse_json("VerifiedSubmissionRecord", line)?;
+            check_texts([
+                ("submitter", Some(&record.submitter)),
+                ("license", Some(&record.license)),
+                ("compiler", record.compiler.as_ref()),
+                ("compiler_version", record.compiler_version.as_ref()),
+                ("pass_name", record.pass_name.as_ref()),
+                ("model", record.model.as_ref()),
+            ])?;
+            ensure!(!record.submitter.trim().is_empty(), "empty submitter");
+            // It names the published bundle, so any other text could lead to another file.
+            ensure!(
+                record.artifact_sha256.as_deref().is_none_or(is_digest),
+                "artifact_sha256 is not a SHA-256 in lowercase hex"
+            );
             ensure!(
                 is_allowed_submission_license(&record.license),
                 "disallowed license {:?}",
@@ -187,12 +201,16 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "zst")
 }
 
+/// Whether this is a SHA-256 as we write it.
+fn is_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The SHA-256 that a file is named after, as promoted files are and staged segments can be. Other
 /// names state none.
 fn digest_in_name(path: &Path) -> Option<&str> {
     let digest = path.file_name()?.to_str()?.split('.').next()?;
-    let is_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    (digest.len() == 64 && digest.bytes().all(is_digit)).then_some(digest)
+    is_digest(digest).then_some(digest)
 }
 
 /// Fail if the name states another digest. Most flipped bits leave valid rows that say something else.
