@@ -676,8 +676,37 @@ impl Values {
                 let offset = self.constant(signed(offset));
                 self.op(0x01, vec![offset, rest])
             }
+            (0x03, &[a, b]) => match self.shorter_difference(a, b) {
+                Some(sum) => sum,
+                None => self.id(Value::Op { op, args }),
+            },
             _ => self.id(Value::Op { op, args }),
         }
+    }
+
+    /// `a - b` as a sum, which tells where in memory it is. Both of these hold for all numbers of 256 bits.
+    fn shorter_difference(&mut self, a: ValueId, b: ValueId) -> Option<ValueId> {
+        if let Some(by) = self.as_const(b).copied() {
+            // `x + n - by`
+            let (n, x) = self.either(0x01, a, |n, x| Some((*self.as_const(n)?, x)))?;
+            let left = fold_binary(0x03, &n, &by)?;
+            let left = self.constant(left);
+            return Some(self.op(0x01, vec![left, x]));
+        }
+        // `x + n - (n & mask)`: legacy solc looks for the word in which a string ends like this.
+        let (n, mask) = self.either(0x16, b, |n, mask| Some((n, *self.as_const(mask)?)))?;
+        let others = self.constant(mask.map(|byte| !byte));
+        let start = self.op(0x16, vec![others, n]);
+        if a == n {
+            return Some(start);
+        }
+        let (x, by) = self.difference(a, n)?;
+        if self.loaded.contains(&x) && !self.loaded.contains(&a) {
+            return None;
+        }
+        let by = self.constant(signed(by));
+        let sum = self.op(0x01, vec![x, start]);
+        Some(self.op(0x01, vec![by, sum]))
     }
 
     /// A value and a constant whose sum is `a - b`, if `a` is a sum with `b` in it.

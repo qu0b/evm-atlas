@@ -308,7 +308,6 @@ fn compiled_texts_are_known_whether_or_not_they_fill_their_last_word() {
 /// solc 0.8 encodes a string in functions that get its length as an argument, and never checks that one.
 #[test]
 fn what_stands_in_front_of_a_compiled_string_is_known() {
-    // The selectors, the instruction, and the words that its data begins with, behind a selector or not.
     let word = |n: u8| [&[0; 31][..], &[n]].concat();
     let expected = [
         ("name()", 0xf3, vec![word(0x20)]),
@@ -325,17 +324,26 @@ fn what_stands_in_front_of_a_compiled_string_is_known() {
             vec![id("tell(uint256,string)"), word(7), word(0x40)],
         ),
     ];
-    let rows = include_str!("fixtures/memory_contents/string_matrix.txt").lines();
+    let rows = include_str!("fixtures/memory_contents/string_matrix.txt");
+    // The selector comes from a function here, `shift_left_224(..)`, so it is no constant.
+    let is_open = |label: &str, op| op == 0xf1 && label.ends_with("via-ir unoptimized");
+    assert_eq!(starts_in(rows, &expected, is_open), 12 * 5 - 2);
+}
+
+/// A function, an instruction, and the words that its data begins with, behind a selector or not.
+type Start = (&'static str, u8, Vec<Vec<u8>>);
+
+/// Checks that these are known in each build unless they are open. Returns how many were checked.
+fn starts_in(rows: &str, expected: &[Start], is_open: impl Fn(&str, u8) -> bool) -> usize {
     let mut missed = Vec::new();
     let mut count = 0;
-    for row in rows.filter(|row| !row.starts_with('#')) {
+    for row in rows.lines().filter(|row| !row.starts_with('#')) {
         let (label, code) = row.rsplit_once(' ').expect("label and code");
         let code = hex::decode(code).expect("hex");
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        for (name, op, start) in &expected {
-            // The selector comes from a function here, `shift_left_224(..)`, so it is no constant.
-            if *op == 0xf1 && label.ends_with("via-ir unoptimized") {
+        for (name, op, start) in expected {
+            if is_open(label, *op) {
                 continue;
             }
             let selector = id(name).try_into().expect("4 bytes");
@@ -363,7 +371,30 @@ fn what_stands_in_front_of_a_compiled_string_is_known() {
         }
     }
     assert_eq!(missed, [""; 0]);
-    assert_eq!(count, 12 * 5 - 2);
+    count
+}
+
+/// Legacy solc before 0.8 encodes strings in place, and writes to the word in which they end.
+#[test]
+fn what_stands_in_front_of_a_string_is_known_behind_the_write_to_its_end() {
+    let word = |n: u8| [&[0; 31][..], &[n]].concat();
+    let expected = [
+        ("name()", 0xf3, vec![word(0x20)]),
+        ("said(string)", 0xa1, vec![word(5), word(0x40)]),
+        (
+            "refused(bool,string)",
+            REVERT,
+            vec![id("Error(string)"), word(0x20)],
+        ),
+        (
+            "ask(address,string)",
+            0xf1,
+            vec![id("tell(uint256,string)"), word(7), word(0x40)],
+        ),
+        ("echo(string)", 0xf3, vec![word(0x20)]),
+    ];
+    let rows = include_str!("fixtures/memory_contents/end_matrix.txt");
+    assert_eq!(starts_in(rows, &expected, |_, _| false), 12 * 5);
 }
 
 /// What the instructions with this number read, in a program.
@@ -949,6 +980,15 @@ fn a_loop_that_copies_keeps_what_is_in_front_of_it() {
             scaled(&[PUSH0], &[0x60, 32], &[0x60, 1, ADD]),
             "revert a1,unknown"
         );
+        let shifted = |shift: &[u8]| {
+            let factor = [shift, &[0x1b, 0x60, 1]].concat();
+            scaled(&[PUSH0], &factor, &[0x60, 1, ADD])
+        };
+        assert_eq!(shifted(&[0x60, 5]), "revert a1,unknown");
+        // By more than any counter can be, by any number, or the constant by the counter.
+        for shift in [&[0x60, 200][..], &argument(3), &[0x60, 1, 0x90]] {
+            assert_eq!(shifted(shift), "revert unknown", "{shift:?}");
+        }
         assert_eq!(scaled(&[PUSH0], &argument(3), &next), "revert unknown");
         let one_or_any = skip_if_argument_3(&[&[0x50][..], &argument(3)].concat());
         let factor = [&[0x60, 1][..], &one_or_any].concat();
@@ -1302,6 +1342,95 @@ fn a_pointer_that_is_rounded_down_can_reach_the_scratch_space() {
     for n in [0xff, 0x80] {
         assert_eq!(found(n), "0x = ?", "{n:#x}");
     }
+}
+
+/// `p + length - (length & 31)` is behind `p`, whatever the mask is, because that is `p` and a part of the length.
+#[test]
+fn the_word_in_which_a_text_ends_is_behind_its_start() {
+    const SUB: u8 = 0x03;
+    let set = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let small = |n: u8| [&argument(n)[..], &[0x60, 0xff, 0x16]].concat();
+    // The pointer depends on a branch.
+    let grow = [&small(3)[..], &[0x60, 0x40, MLOAD, ADD, 0x60, 0x40, MSTORE]].concat();
+    let start = [&set[..], &skip_if_argument_3(&grow)].concat();
+    let next = [0x60, 0x40, MLOAD, 0x60, 64, ADD];
+    // MSTORE(pointer + plus - minus, argument 1)
+    let found = |plus: &[u8], minus: &[u8]| {
+        let sum = [plus, &[0x60, 0x40, MLOAD, ADD, SUB, MSTORE]].concat();
+        let store = [&argument(1)[..], minus, &sum].concat();
+        behind_pointer(&[&start, &store], &next)
+    };
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let part = |of: &[u8], mask: u8| [of, &[0x60, mask, 0x16]].concat();
+    for length in [small(2), copied_length()] {
+        for mask in [31, 1, 0xf0, 0xff] {
+            assert_eq!(found(&length, &part(&length, mask)), known, "{mask:#x}");
+        }
+        // A part of another number can be more than all of this one.
+        assert_eq!(found(&length, &part(&argument(1), 31)), unknown);
+        assert_eq!(found(&length, &small(1)), unknown);
+        assert_eq!(found(&[0x60, 1], &part(&length, 31)), unknown);
+        // The number itself, and twice as much.
+        assert_eq!(found(&length, &length), known);
+        let twice = [&length[..], &[0x80, ADD]].concat();
+        assert_eq!(found(&length, &twice), unknown);
+    }
+    // Nothing shows that it is small.
+    assert_eq!(found(&argument(2), &part(&argument(2), 31)), unknown);
+    // Constants.
+    for (plus, minus, expected) in [(64, 32, known), (32, 32, known), (32, 64, unknown)] {
+        assert_eq!(found(&[0x60, plus], &[0x60, minus]), expected, "{plus}");
+    }
+}
+
+/// The pointer can be known: `0x80 + round(length)`. What is written behind it is no less behind it then.
+#[test]
+fn a_pointer_that_is_known_as_a_sum_is_one_as_well() {
+    // The heap starts at `first`, and `length` bytes are allocated.
+    let found = |first: u8, length: &[u8], more: &[u8]| {
+        let round = [0x60, 0x1f, ADD, 0x60, 0x1f, NOT, 0x16];
+        let allocate = [length, &round, &[0x60, first, ADD, 0x60, 0x40, MSTORE]].concat();
+        // MSTORE(pointer + 96 + more, argument 1)
+        let store = [
+            &argument(1)[..],
+            more,
+            &[0x60, 0x40, MLOAD, ADD, 0x60, 96, ADD, MSTORE],
+        ]
+        .concat();
+        let load = [0x60, 0x40, MLOAD];
+        let code = [
+            &allocate[..],
+            &argument(0),
+            &load,
+            &[MSTORE],
+            &store,
+            &[0x60, 32],
+            &load,
+            &[KECCAK256, PUSH0, SSTORE],
+        ];
+        told(&[&code.concat()]).pop().expect("a store")
+    };
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let small = |n: u8| [&argument(n)[..], &[0x60, 0xff, 0x16]].concat();
+    for (length, same) in [
+        (small(2), small(2)),
+        (copied_length(), argument(2).to_vec()),
+    ] {
+        assert_eq!(found(0x80, &length, &small(1)), known);
+        assert_eq!(found(0x80, &length, &same), known);
+        // It can lead anywhere.
+        assert_eq!(found(0x80, &length, &argument(1)), unknown);
+        let negative = [&small(1)[..], &[PUSH0, 0x03]].concat();
+        assert_eq!(found(0x80, &length, &negative), unknown);
+    }
+    // Nothing shows that the pointer is where it seems to be.
+    assert_eq!(found(0x80, &argument(2), &small(1)), unknown);
+}
+
+/// `length`, after as many bytes were copied to the end of memory.
+fn copied_length() -> Vec<u8> {
+    let copy = [&argument(2)[..], &[PUSH0, 0x61, 0x10, 0x00, CALLDATACOPY]].concat();
+    [&copy[..], &argument(2)].concat()
 }
 
 /// `old = pointer; pointer = old + round(length); between; shows; pop(old)`, on one of two ways.

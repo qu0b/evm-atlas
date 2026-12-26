@@ -483,7 +483,7 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether this value has at most `MAX_BITS` bits: a sum of a few counters, maybe times a small constant.
+    /// Whether this value has at most `MAX_BITS` bits: a sum of a few counters, maybe times small constants.
     fn is_small(&mut self, claim: Claim, depth: usize) -> bool {
         let (n, id, place) = claim;
         let function = &self.functions[n].function;
@@ -497,6 +497,10 @@ impl Checker<'_> {
                         && self.is_small((n, b, place), depth + 1);
                 }
                 (0x02, &[a, b] | &[b, a]) if small(b) => {
+                    return self.is_small((n, a, place), depth + 1);
+                }
+                // At most 2^8 times as much.
+                (0x1b, &[by, a]) if function.small(by).is_some_and(|by| by <= 8) => {
                     return self.is_small((n, a, place), depth + 1);
                 }
                 _ => {}

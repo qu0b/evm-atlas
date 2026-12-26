@@ -751,7 +751,7 @@ fn pointer_program(rng: &mut Rng) -> Vec<u8> {
     let start = code.len();
     code.push(0x5b);
     for _ in 0..4 + rng.below(12) {
-        let part: Vec<u8> = match rng.below(18) {
+        let part: Vec<u8> = match rng.below(20) {
             // Write behind the pointer that is on the stack, or behind the current one.
             0 | 1 => [
                 argument(rng),
@@ -803,8 +803,27 @@ fn pointer_program(rng: &mut Rng) -> Vec<u8> {
                 let mask = rng.pick(&[0x1f, 0x7f, 0xff]);
                 [&LOAD[..], &[0x60, mask, 0x19, 0x16], &SET].concat()
             }
+            // pointer = pointer + n - (n & mask), or without a part of another number, or of a constant.
+            17 | 18 => {
+                let n = [argument(rng), vec![0x60, 0xff, 0x16]].concat();
+                let part = match rng.below(6) {
+                    0 => argument(rng),
+                    1 => vec![0x60, 0x20],
+                    _ => n.clone(),
+                };
+                let mask = rng.pick(&[0x1f, 0x1f, 0x1f, 0xe0, 0xff]);
+                [
+                    &part[..],
+                    &[0x60, mask, 0x16],
+                    &n,
+                    &LOAD,
+                    &[0x01, 0x03],
+                    &SET,
+                ]
+                .concat()
+            }
             // Go on with a word from 0x40 or, if an argument is zero, from another place.
-            17.. => {
+            19.. => {
                 let other = rng.pick(&[0x00, 0x60, 0x80]);
                 let branch = [argument(rng), vec![0x60, 6, 0x58, 0x01, 0x57]].concat();
                 [
@@ -1021,9 +1040,32 @@ fn length_program(rng: &mut Rng) -> Vec<u8> {
             2 => [argument(rng), vec![0x5f, 0x52]].concat(),
             _ => Vec::new(),
         };
+        // The word in which the text ends: `mstore(old + 32 + length - (length & 31), x)`, or almost.
+        let end = if rng.below(5) == 0 {
+            let odd = rng.below(20);
+            let mask = if odd == 1 { 0xe0 } else { 0x1f };
+            // A part of another number, more than a part, or less than nothing.
+            let part: &[u8] = &match odd {
+                0 => argument(rng),
+                2 => vec![0x80, 0x80, 0x01],
+                3 => vec![0x80, 0x60, 0x60, 0x01],
+                _ => vec![0x80],
+            };
+            [
+                &argument(rng)[..],
+                length,
+                part,
+                &[0x60, mask, 0x16, 0x90],
+                &[0x83, 0x01, 0x60, 0x20, 0x01, 0x03, 0x52],
+            ]
+            .concat()
+        } else {
+            Vec::new()
+        };
         let parts = match rng.below(4) {
-            0 => [store, shows, between, allocate].concat(),
-            _ => [allocate, store, between, shows].concat(),
+            0 => [store, shows, end, between, allocate].concat(),
+            1 if rng.below(3) == 0 => [allocate, end, store, between, shows].concat(),
+            _ => [allocate, store, between, shows, end].concat(),
         };
         let part = [&[0x50][..], &LOAD, &parts, &hash].concat();
         if rng.below(3) == 0 && part.len() < 200 {

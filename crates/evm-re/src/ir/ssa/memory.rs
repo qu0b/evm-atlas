@@ -20,6 +20,8 @@ const MAX_PIECES: usize = 256;
 const MAX_READ: usize = 8_192;
 /// Additions in one address.
 const MAX_TERMS: usize = 32;
+/// Values that are looked at to tell whether a sum may be small.
+const MAX_PARTS: usize = 64;
 /// No memory reaches this far: its gas would exceed every block limit.
 pub(super) const MAX_ADDRESS: i64 = 1 << 40;
 
@@ -90,6 +92,17 @@ pub(super) struct Target {
     pub(super) range: (usize, usize),
     /// The argument that `at` is relative to, if it is one.
     argument: Option<usize>,
+}
+
+/// An address that a write is behind, if this can be shown.
+struct Sum {
+    at: Address,
+    /// The smallest number that it can be then.
+    first: usize,
+    /// This has to be a pointer, if it is not only a constant that the write is behind.
+    pointer: Option<ValueId>,
+    /// This has to be a small number.
+    more: ValueId,
 }
 
 impl Entry {
@@ -368,19 +381,24 @@ impl Memory {
 impl Values {
     /// The address in a form that shows its distance to others.
     pub(super) fn address(&self, id: ValueId) -> Address {
-        let (mut rest, mut offset) = (id, 0);
+        let (rest, offset) = self.strip(id, |_| false);
+        match self.as_const(rest) {
+            Some(word) => match number(word).and_then(|n| i64::try_from(n).ok()) {
+                Some(n) if (0..MAX_ADDRESS).contains(&(n + offset)) => (None, n + offset),
+                _ => (Some(rest), offset),
+            },
+            None => (Some(rest), offset),
+        }
+    }
+
+    /// A value and a constant whose sum is `id`. Constants are taken away until none is left or `is_end` holds.
+    fn strip(&self, id: ValueId, is_end: impl Fn(ValueId) -> bool) -> (ValueId, i64) {
+        let (mut rest, mut offset) = (id, 0i64);
         for _ in 0..MAX_TERMS {
+            if is_end(rest) {
+                break;
+            }
             let (next, by) = match self.get(rest) {
-                Value::Const(word) => {
-                    let known = number(word).and_then(|n| i64::try_from(n).ok());
-                    match known
-                        .map(|n| n + offset)
-                        .filter(|n| (0..MAX_ADDRESS).contains(n))
-                    {
-                        Some(at) => return (None, at),
-                        None => break,
-                    }
-                }
                 Value::Op { op: 0x01, args } => {
                     match (self.offset(args[0]), self.offset(args[1])) {
                         (_, Some(by)) => (args[0], by),
@@ -403,7 +421,7 @@ impl Values {
             }
             (rest, offset) = (next, offset + by);
         }
-        (Some(rest), offset)
+        (rest, offset)
     }
 
     /// How many bytes there are from `from` to `region`, if `size` bytes from there on end where `region` ends,
@@ -462,33 +480,54 @@ impl Values {
     /// Where a pointer plus a constant is, if this is that and something else, which may be a small number: the
     /// counter of a loop, for instance. An internal function cannot tell which one of two arguments is the pointer,
     /// so this gives all that may be meant.
-    fn behind_pointer(&self, (base, offset): Address) -> Vec<(Address, ValueId)> {
+    fn behind_pointer(&self, (base, offset): Address) -> Vec<Sum> {
         let mut found = Vec::new();
         let Some(base) = base else {
             return found;
         };
         let is_argument = |id: ValueId| matches!(self.get(id), Value::Argument(_));
         let is_base = |id: ValueId| self.pointers.contains_key(&id) || is_argument(id);
-        if let Value::Op { op: 0x01, args } = self.get(base) {
-            for (pointer, more) in [(args[0], args[1]), (args[1], args[0])] {
-                let (Some(pointer), by) = self.address(pointer) else {
-                    continue;
-                };
-                if is_base(pointer) && offset + by >= 0 && self.may_be_small(more, 0) {
-                    found.push(((Some(pointer), offset + by), more));
+        // What is a pointer itself needs nothing else.
+        if let Value::Op { op: 0x01, args } = self.get(base)
+            && !is_base(base)
+        {
+            for (start, more) in [(args[0], args[1]), (args[1], args[0])] {
+                // It may be known what the pointer is made of, so look for it before its own constants are gone.
+                let (pointer, by) = self.strip(start, is_base);
+                if is_base(pointer) && offset + by >= 0 && self.may_be_small(more) {
+                    let (start, by_all) = self.address(start);
+                    found.push(Sum {
+                        at: (start, offset + by_all),
+                        first: self.heap + (offset + by) as usize,
+                        pointer: Some(pointer),
+                        more,
+                    });
                 }
             }
         }
         let is_constant = found.is_empty() && offset >= self.heap as i64 && !is_base(base);
-        if is_constant && self.may_be_small(base, 0) {
-            found.push(((None, offset), base));
+        if is_constant && self.may_be_small(base) {
+            found.push(Sum {
+                at: (None, offset),
+                first: offset as usize,
+                pointer: None,
+                more: base,
+            });
         }
         found
     }
 
     /// Whether this may be shown to be small when the function is known.
-    fn may_be_small(&self, id: ValueId, depth: usize) -> bool {
-        let of = |id: ValueId| depth < 8 && self.may_be_small(id, depth + 1);
+    fn may_be_small(&self, id: ValueId) -> bool {
+        self.seems_small(id, &mut { MAX_PARTS })
+    }
+
+    /// The same if `left` values are enough to tell.
+    fn seems_small(&self, id: ValueId, left: &mut usize) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
         match self.get(id) {
             _ if self.pointers.contains_key(&id) => false,
             Value::Const(word) => number(word).is_some(),
@@ -498,10 +537,10 @@ impl Values {
             | Value::Returned { .. }
             | Value::Result { .. } => true,
             Value::Op { op, args } => match op {
-                0x01 | 0x02 => args.iter().all(|&id| of(id)),
-                0x04 => of(args[0]),
-                0x16 => args.iter().any(|&id| of(id)),
-                0x1c => of(args[1]),
+                0x01 | 0x02 => args.iter().all(|&id| self.seems_small(id, left)),
+                0x04 => self.seems_small(args[0], left),
+                0x16 => args.iter().any(|&id| self.seems_small(id, left)),
+                0x1b | 0x1c => self.seems_small(args[1], left),
                 0x35 | 0x36 | 0x38 => true,
                 _ => false,
             },
@@ -645,11 +684,10 @@ impl Lifter<'_> {
             // Each doubt rules out one of them.
             let doubts = doubted.get(&self.here.1).copied().unwrap_or(0);
             let sum = self.values.behind_pointer(at).into_iter().nth(doubts);
-            if let Some((behind, more)) = sum.filter(|(to, _)| range.0 == 0 || to.0.is_some()) {
-                self.assume(behind.0, more);
-                let base = behind.0.map_or(0, |_| self.values.heap);
-                range = (base + behind.1 as usize, usize::MAX);
-                (at, len) = (behind, None);
+            if let Some(behind) = sum.filter(|behind| range.0 == 0 || behind.pointer.is_some()) {
+                self.assume(behind.pointer, behind.more);
+                range = (range.0.max(behind.first), usize::MAX);
+                (at, len) = (behind.at, None);
             } else if let (Some(base), 0, 0) = (at.0, doubts, range.0)
                 && at.1 >= 0
                 && matches!(self.values.get(base), Value::Argument(_))
