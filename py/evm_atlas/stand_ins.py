@@ -21,7 +21,10 @@ _REFUSAL = bytes.fromhex("5ad0c0de") + bytes(27) + b"\x07"
 
 
 class Answer(NamedTuple):
-    """What a stand-in at the address returns for a selector. Without words, it refuses."""
+    """What a stand-in at the address returns for a selector. Without words, it refuses.
+
+    Nobody stands there if that is so for `PRESENT`: the address has no code then.
+    """
 
     address: str
     selector: str
@@ -54,6 +57,8 @@ def _answer(words: Sequence[int] | None) -> bytes:
 
 def stand_in(answers: Mapping[str, Sequence[int] | None]) -> bytes:
     """Return code that answers by selector, and accepts all calls that are not listed."""
+    if answers.get(PRESENT, ACCEPT) is None:
+        return b""
     named = [(selector, words) for selector, words in answers.items() if len(selector) == 10]
     blocks = [answers.get(PLAIN, ACCEPT), ACCEPT, *(words for _, words in named)]
     size = 1 + 5 + 11 + 11 * len(named) + 4
@@ -98,12 +103,14 @@ def other_answers(
 
 
 def new_answers(
-    asked: Iterable[Sequence[str]], answers: Sequence[Answer], caller: str
+    asked: Iterable[Sequence[str]], answers: Sequence[Answer], caller: str, account: str
 ) -> list[tuple[Answer, ...]]:
     """Return the answers with those for what was `asked` and has none yet, the best ones first.
 
-    First everything is accepted, then all numbers differ, and then one call after the other is
-    refused. `caller` started the calls. It can only accept or refuse ether.
+    First everything is accepted, then all numbers differ, and then one kind of call after the other
+    is refused, or has nobody to answer it. Calls with the same selector are of one kind, because each
+    of several calls to a function can name its own contract. The `caller` of the function can only
+    accept or refuse ether, and the `account` only looks at its own.
     """
     known = {answer[:2] for answer in answers}
     new = [(address, selector) for address, selector in asked if (address, selector) not in known]
@@ -114,12 +121,17 @@ def new_answers(
         added = (Answer(address, selector, words(address, selector)) for address, selector in new)
         return (*answers, *added)
 
+    def kind(address: str, selector: str) -> tuple[str, bool]:
+        return selector, address == caller
+
     found = [answered(lambda *_: ACCEPT)]
     if any(len(selector) == 10 for _, selector in new):
         found.append(
             answered(lambda a, s: numbers(a, s) if len(s) == 10 and a != caller else ACCEPT)
         )
-    for refused in new:
-        if refused[1] != PRESENT:
-            found.append(answered(lambda *one, refused=refused: None if one == refused else ACCEPT))
+    for refused in dict.fromkeys(kind(*one) for one in new if one[0] != account):
+        if refused != (PRESENT, True):
+            found.append(
+                answered(lambda a, s, refused=refused: None if kind(a, s) == refused else ACCEPT)
+            )
     return found

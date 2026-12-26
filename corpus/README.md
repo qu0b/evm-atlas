@@ -203,8 +203,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     too: the calls are made by that account. So is the ether that is sent to a `payable` function.
   - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
     argument without code. So the first call to each address and selector puts a stand-in there, for both
-    codes. In turn it returns ones, returns numbers that all differ, and refuses. After that, its answers are
-    steered like storage, and there are up to 6 more rounds. The caller accepts or refuses ether, and the
+    codes. In turn it returns ones, returns numbers that all differ, refuses, and has no code. After that, its
+    answers are steered like storage. There are up to 6 more rounds. The caller accepts or refuses ether, and the
     contract gets some to send. An argument that names address zero or the contract itself names somebody else
     then. `answers` in `failures` lists all this as address, selector, and words.
   - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached. They also never

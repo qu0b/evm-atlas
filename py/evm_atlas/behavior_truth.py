@@ -515,6 +515,7 @@ def replay_steered(
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
     seen, known, known_asked = {tuple(calls)}, set(), set()
+    named: set[str] = set()  # by arguments, although nothing can stand there
     pairs: Pairs = []
     limit = _MAX_STATES
     for tried in range(_MAX_STATES + _MAX_ASKING + 1):
@@ -546,7 +547,7 @@ def replay_steered(
         if (first.account, PRESENT) not in asked:
             known.update((item[0], item[4]) for item in compared)
         storage = accounts.get(first.account, {}).get("storage", {})
-        answered = new_answers(asked, first.answers, first.sender)
+        answered = new_answers(asked, first.answers, first.sender, first.account)
         given = first.answers
         if answered:
             # Whatever else changes now, what is behind these calls should be reached as well.
@@ -556,8 +557,9 @@ def replay_steered(
         nobody = [
             (0, "EQ", address[2:], _SOMEBODY[2:])
             for address, _ in found["asked"]
-            if address == first.account or int(address, 16) == 0
+            if (address == first.account or int(address, 16) == 0) and address not in named
         ]
+        named.update(f"0x{address}" for _, _, address, _ in nobody)
         datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])

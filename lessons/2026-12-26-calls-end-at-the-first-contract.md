@@ -8,8 +8,8 @@
 - What helped:
   - Compare the calls themselves (target, value, data), not only what they cause. A failed call, or one that cannot
     change anything, is noticed by nobody and is left out.
-  - Put stand-ins in the place of whom the **original** code asks: they return ones, return numbers that all differ, or
-    refuse. Their answers are steered like storage. Ones alone hide a body that mixes two answers up.
+  - Put stand-ins in the place of whom the **original** code asks: they return ones, return numbers that all differ,
+    refuse, or are not there at all. Their answers are steered like storage. Ones alone hide a body that mixes two answers up.
   - Steer what only the code knows: a caller that is a constant or an immutable, and the ether that is sent.
   - Give the contract some ether, and steer comparisons with it again afterwards. They turn at another number then.
 - A difference can come from the harness. The code that puts a skeleton in place costs gas, and a contract that sends

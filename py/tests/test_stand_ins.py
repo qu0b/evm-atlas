@@ -103,6 +103,7 @@ def test_a_stand_in_answers_by_selector_and_accepts_the_rest():
         assert run_stand_in(stand_in({PLAIN: None}), short)[0] is False
     assert run_stand_in(stand_in({PLAIN: None}), ask) == (True, encoded(ACCEPT))
     assert run_stand_in(stand_in({}), ask) == (True, encoded(ACCEPT))
+    assert stand_in({PRESENT: None, ASK: big}) == b""
 
 
 def test_numbers_tell_answers_apart_and_fit_most_types():
@@ -114,19 +115,33 @@ def test_numbers_tell_answers_apart_and_fit_most_types():
 def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused():
     first = (Answer(TOKEN, ASK, (9,)),)
     asked = [(TOKEN, ASK), (TOKEN, PRESENT), (TOKEN, SEND), (EOA, PLAIN)]
-    found = new_answers(asked, first, EOA)
+    found = new_answers(asked, first, EOA, A)
     assert all(answers[:1] == first for answers in found), "what was chosen before stays"
     assert [[words for *_, words in answers[1:]] for answers in found] == [
         [ACCEPT, ACCEPT, ACCEPT],
         [ACCEPT, numbers(TOKEN, SEND), ACCEPT],
-        [ACCEPT, None, ACCEPT],  # who is only asked for code cannot refuse
+        [None, ACCEPT, ACCEPT],  # it has no code
+        [ACCEPT, None, ACCEPT],
         [ACCEPT, ACCEPT, None],
     ]
-    assert new_answers(asked[:1], first, EOA) == []
+    assert new_answers(asked[:1], first, EOA, A) == []
     # Nothing is returned for ether, so there are no numbers to tell apart.
-    assert len(new_answers([(EOA, PLAIN)], (), EOA)) == 2
+    assert len(new_answers([(EOA, PLAIN)], (), EOA, A)) == 2
+    assert len(new_answers([(EOA, PRESENT)], (), EOA, A)) == 1, "the caller makes the calls"
     # The code of the caller is taken, so its answers cannot have words.
-    assert new_answers([(EOA, ASK)], (), EOA)[1] == (Answer(EOA, ASK, ACCEPT),)
+    assert new_answers([(EOA, ASK)], (), EOA, A)[1] == (Answer(EOA, ASK, ACCEPT),)
+
+
+def test_calls_of_one_kind_are_refused_together():
+    asked = [(TOKEN, SEND), (OTHER, SEND), (TOKEN, PLAIN), (EOA, PLAIN), (A, PRESENT)]
+    refusals = new_answers(asked, (), EOA, A)[2:]
+    assert [[words is None for *_, words in answers] for answers in refusals] == [
+        [True, True, False, False, False],
+        [False, False, True, False, False],  # the caller may be the second one who gets ether
+        [False, False, False, True, False],
+    ]
+    # Its own code is not refused alone: the account runs that of the function in any case.
+    assert len(new_answers([(A, PRESENT)], (), EOA, A)) == 1
 
 
 def test_answers_change_like_storage():
@@ -349,6 +364,7 @@ class Market:
 
         ask.sender, ask.is_rich = int(message["to"], 16), "balance" in overrides[A]
         ask.looks = lambda: asked.append([A, PRESENT])
+        ask.has_no_code = lambda who: overrides.get(who) == {"code": "0x"}
         ask.looks_at = lambda who: asked.append([who, PRESENT])
         for _, ask.value, data in run_driver(start, 1, 1):
             value, seen = self.codes[overrides[A]["code"]](
@@ -446,6 +462,11 @@ def after_wrong(ask, *_):
     return (None if ask(TOKEN, ASK) is None else 5 + 0 * (ask(OTHER, ASK) or 0)), []
 
 
+def checked(ask, *_):
+    ask.looks_at(TOKEN)
+    return (None if ask.has_no_code(TOKEN) else 5), []
+
+
 def restricted(ask, *_):
     allowed = ask.sender == int(OTHER, 16)
     return 5 + allowed, [(1, "EQ", ask.sender, int(OTHER, 16))]
@@ -496,6 +517,7 @@ def itself_wrong(ask, *_):
         (after, after_wrong),  # only if one call returns 500 and the one behind it is answered
         (itself, itself_wrong),
         (restricted, restricted_wrong),  # only if a certain account calls
+        (checked, restricted_wrong),  # only if there is no code
         (enough, enough_wrong),  # only if it is asked for all that it has
         (rich, restricted_wrong),  # only if the contract has some ether
         (held, held_wrong),  # only if the other contract answers with 500
@@ -536,6 +558,18 @@ def test_an_argument_that_names_nobody_gets_somebody(who):
         A,  # which is asked for its own code
         behavior_truth._SOMEBODY,
     }
+
+
+def test_an_argument_is_named_once_and_not_in_each_state():
+    def odd(ask, slot, argument):
+        if not argument:
+            ask.looks_at("0x" + "0" * 40)
+        return 5, [(slot % 1000, "EQ", slot, 77 + slot)]
+
+    calls, members = [Execution(9, A, OWNER, 0, bytes(36))], [shape({"type": "address"})]
+    pairs = replay_steered(Market(odd, odd), calls, members, b"\x01", b"\x02")
+    somebody = bytes(12) + bytes.fromhex(behavior_truth._SOMEBODY[2:])
+    assert sum(call.data[4:] == somebody for call, _ in pairs) == 1 < len(pairs)
 
 
 def priced(ask, *_):
