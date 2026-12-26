@@ -9,6 +9,11 @@ deterministic conflict-free merge order as Markdown (default) or JSON.
 It is pure read-only: live mode only calls ``gh pr list`` and ``gh issue list``.
 Offline fixture mode (``--input fixture.json``) never touches the network.
 
+Two PRs that change the same file rarely conflict, and a stacked PR shares every file with the one
+below it. ``--simulate CLONE`` therefore merges the heads of all ready PRs one after another, once
+with merge commits and once squashed. It downloads them into the object store of that clone, but
+changes no branch, index, or file there.
+
 Fixture shape (all keys except ``pull_requests`` are optional)::
 
     {
@@ -43,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -104,11 +110,12 @@ PENDING_CHECK_VALUES = {
 CONFLICTING_MERGEABLE_VALUES = {"CONFLICTING", "DIRTY"}
 
 FULL_PR_FIELDS = (
-    "number,title,body,author,headRefName,headRefOid,isDraft,labels,files,"
+    "number,title,body,author,baseRefName,headRefName,headRefOid,isDraft,labels,files,"
     "statusCheckRollup,url,mergeable,mergeStateStatus,reviewDecision,latestReviews"
 )
 MIN_PR_FIELDS = (
-    "number,title,body,author,headRefName,headRefOid,isDraft,labels,files,statusCheckRollup,url"
+    "number,title,body,author,baseRefName,headRefName,headRefOid,isDraft,labels,files,"
+    "statusCheckRollup,url"
 )
 ISSUE_FIELDS = "number,title,body,state,labels,comments"
 
@@ -742,6 +749,7 @@ class PullRequest:
     body: str
     author: str
     author_family: str
+    base_ref: str
     head_ref: str
     head_sha: str
     draft: bool
@@ -766,6 +774,7 @@ class PullRequest:
             "url": self.url,
             "author": self.author,
             "author_family": self.author_family,
+            "base_ref": self.base_ref,
             "head_ref": self.head_ref,
             "head_sha": self.head_sha,
             "draft": self.draft,
@@ -878,6 +887,7 @@ def normalize_prs(
             body=str(raw.get("body") or ""),
             author=_login(raw.get("author")),
             author_family=author_family,
+            base_ref=str(raw.get("base_ref") or raw.get("baseRefName") or ""),
             head_ref=_head_ref(raw),
             head_sha=head_sha,
             draft=_as_bool(draft_raw),
@@ -1011,6 +1021,103 @@ def build_conflict_groups(
             }
         )
     return groups, conflict_numbers
+
+
+def _git(clone: Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+    identity = {
+        f"GIT_{role}_{key}": value
+        for role in ("AUTHOR", "COMMITTER")
+        for key, value in (("NAME", "x"), ("EMAIL", "x"), ("DATE", "@0 +0000"))
+    }
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(clone), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, **identity},
+        )
+    except OSError as exc:
+        raise RuntimeError(f"failed to run git: {exc}") from exc
+    if result.returncode not in ok:
+        raise RuntimeError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result
+
+
+def fetch_heads(clone: Path, url: str, shas: list[str]) -> dict[str, str]:
+    """Download the default branch and *shas* into *clone*; return that branch's name and tip."""
+    lines = _git(clone, "ls-remote", "--symref", url, "HEAD").stdout.splitlines()
+    # ref: refs/heads/main<TAB>HEAD, then <sha><TAB>HEAD
+    if len(lines) != 2 or not lines[0].startswith("ref: refs/heads/"):
+        raise RuntimeError(f"{url} has no default branch")
+    name = lines[0].split("\t")[0].removeprefix("ref: refs/heads/")
+    tip = lines[1].split("\t")[0]
+    _git(clone, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, tip, *shas)
+    return {"name": name, "sha": tip}
+
+
+def _merge_all(
+    clone: Path, base: str, prs: list[PullRequest], squash: bool
+) -> tuple[list[int], list[dict[str, Any]]]:
+    """Merge *prs* in turn, leaving out those that conflict. Return the merged and the others."""
+    tip = base
+    merged: list[int] = []
+    conflicts: list[dict[str, Any]] = []
+    for pr in prs:
+        result = _git(
+            clone,
+            *("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages"),
+            *(tip, pr.head_sha),
+            ok=(0, 1),
+        )
+        tree, *paths = result.stdout.rstrip("\0").split("\0")
+        if result.returncode == 1:
+            conflicts.append({"number": pr.number, "paths": paths})
+            continue
+        # A squash forgets where the changes came from. If a later PR contains the same commits,
+        # Git sees two unrelated versions of each change.
+        parents = ["-p", tip] if squash else ["-p", tip, "-p", pr.head_sha]
+        tip = _git(clone, "commit-tree", tree, *parents, "-m", str(pr.number)).stdout.strip()
+        merged.append(pr.number)
+    return merged, conflicts
+
+
+def simulate_merges(clone: Path, base: dict[str, str], prs: list[PullRequest]) -> dict[str, Any]:
+    """Merge all eligible *prs* into *base*, every PR after the ones whose commits it contains.
+
+    Only text conflicts are found. Whether the result compiles is not known.
+    """
+    ready = {pr.number: pr for pr in sorted(prs, key=lambda pr: pr.number) if is_eligible(pr)}
+
+    def contains(outer: PullRequest, inner: PullRequest) -> bool:
+        if outer.head_sha == inner.head_sha:
+            return inner.number < outer.number
+        args = ("merge-base", "--is-ancestor", inner.head_sha, outer.head_sha)
+        return _git(clone, *args, ok=(0, 1)).returncode == 0
+
+    contained = {
+        number: [other for other in ready if other != number and contains(pr, ready[other])]
+        for number, pr in ready.items()
+    }
+    order: list[int] = []
+    for number in ready:
+        # What a contained PR contains is in the list as well, so shorter lists come first.
+        below = sorted(contained[number], key=lambda other: (len(contained[other]), other))
+        order.extend(n for n in [*below, number] if n not in order)
+
+    simulation: dict[str, Any] = {
+        "base_ref": base["name"],
+        "base_sha": base["sha"],
+        "order": [
+            {"number": n, "base_ref": ready[n].base_ref, "contains": contained[n]} for n in order
+        ],
+    }
+    for method in ("merge", "squash"):
+        merged, conflicts = _merge_all(
+            clone, base["sha"], [ready[n] for n in order], squash=method == "squash"
+        )
+        simulation[method] = {"merged": merged, "conflicts": conflicts}
+    return simulation
 
 
 def build_report(
@@ -1154,6 +1261,39 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_simulation(simulation: dict[str, Any]) -> str:
+    """Render the result of :func:`simulate_merges` as Markdown."""
+
+    def numbers(items: list[int]) -> str:
+        return ", ".join(f"#{number}" for number in items) or "none"
+
+    base = simulation["base_ref"]
+    lines = [
+        "",
+        "## Merge Simulation (text conflicts only)",
+        "",
+        f"All ready PRs, merged one after another into `{base}` at {simulation['base_sha'][:7]}:",
+        "",
+    ]
+    for method, name in (("merge", "Merge commits"), ("squash", "Squashed")):
+        result = simulation[method]
+        lines.append(
+            f"- **{name}:** {len(result['merged'])} merge, {len(result['conflicts'])} conflict"
+        )
+        for conflict in result["conflicts"]:
+            paths = ", ".join(f"`{path}`" for path in conflict["paths"])
+            lines.append(f"  - #{conflict['number']}: {paths}")
+    lines += ["", "Order:", ""]
+    for index, step in enumerate(simulation["order"], 1):
+        notes = ""
+        if step["contains"]:
+            notes += f", contains {numbers(step['contains'])}"
+        if step["base_ref"] and step["base_ref"] != base:
+            notes += f", goes into `{step['base_ref']}` until its base is changed to `{base}`"
+        lines.append(f"{index}. #{step['number']}{notes}")
+    return "\n".join(lines) + "\n"
+
+
 def render_json(report: dict[str, Any]) -> str:
     """Render the report as deterministic pretty JSON."""
     return json.dumps(report, indent=2, ensure_ascii=False) + "\n"
@@ -1199,7 +1339,13 @@ def fetch_live(repo: str) -> dict[str, Any]:
                 FULL_PR_FIELDS,
             ]
         )
-    except RuntimeError:
+    except RuntimeError as exc:
+        # GitHub refuses the full query for a few hundred PRs, with a line for each of them.
+        print(
+            "merge_readiness: warning: reviews on GitHub and conflicts with the base are missing "
+            f"in this report: {str(exc)[:200]}",
+            file=sys.stderr,
+        )
         prs = _run_gh(
             [
                 "pr",
@@ -1270,6 +1416,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to CODEOWNERS file (default: .github/CODEOWNERS)",
     )
     parser.add_argument(
+        "--simulate",
+        type=Path,
+        default=None,
+        metavar="CLONE",
+        help="Also merge all ready PRs one after another, inside the object store of this local "
+        "clone (live mode only, needs git 2.38 or later)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON instead of the Markdown report",
@@ -1281,6 +1435,8 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.simulate is not None and args.input is not None:
+        parser.error("--simulate needs live mode, not --input")
     try:
         rules = load_codeowners(args.codeowners)
     except (OSError, UnicodeError) as exc:
@@ -1306,7 +1462,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         raw_prs, raw_issues = _extract_raw_prs(data)
     report = build_report(raw_prs, raw_issues, rules, repo=repo)
-    output = render_json(report) if args.json else render_markdown(report)
+    output = "" if args.json else render_markdown(report)
+    if args.simulate is not None:
+        prs = normalize_prs(raw_prs, raw_issues, rules)
+        shas = [pr.head_sha for pr in prs if is_eligible(pr)]
+        try:
+            base = fetch_heads(args.simulate, f"https://github.com/{repo}.git", shas)
+            report["merge_simulation"] = simulate_merges(args.simulate, base, prs)
+        except RuntimeError as exc:
+            print(f"merge_readiness: {exc}", file=sys.stderr)
+            return 2
+        output += render_simulation(report["merge_simulation"])
+    if args.json:
+        output = render_json(report)
     sys.stdout.write(output)
     return 0
 

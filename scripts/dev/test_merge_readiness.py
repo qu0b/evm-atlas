@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -648,13 +649,17 @@ class CliRenderingTests(unittest.TestCase):
         def fake_run_gh(args: list[str]) -> Any:
             calls.append(args)
             if args[0] == "pr" and len(calls) == 1:
-                raise RuntimeError("unsupported field")
+                raise RuntimeError("unsupported field" + 1000 * ".")
             if args[0] == "pr":
                 return []
             return []
 
-        with mock.patch.object(MR, "_run_gh", side_effect=fake_run_gh):
+        err = StringIO()
+        with mock.patch.object(MR, "_run_gh", side_effect=fake_run_gh), redirect_stderr(err):
             data = MR.fetch_live("qu0b/evm-atlas")
+        # The report looks the same without this data, so its absence must be said.
+        self.assertIn("reviews on GitHub and conflicts with the base are missing", err.getvalue())
+        self.assertLess(len(err.getvalue()), 400)
         self.assertEqual(data, {"pull_requests": [], "issues": []})
         self.assertEqual(len(calls), 3)
         self.assertNotIn("latestReviews", calls[1][calls[1].index("--json") + 1])
@@ -681,6 +686,159 @@ class CliRenderingTests(unittest.TestCase):
         two = MR.build_report(list(reversed(prs)), list(reversed(issues)), [])
         self.assertEqual(MR.render_json(one), MR.render_json(two))
         self.assertEqual(MR.render_markdown(one), MR.render_markdown(two))
+
+
+class Repository:
+    """A real repository, whose `main` has one file with nine lines."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.write("a.txt", [str(n) for n in range(1, 10)])
+        self.base = self.commit()
+
+    def git(self, *args: str) -> str:
+        identity = ("-c", "user.name=x", "-c", "user.email=x", "-c", "commit.gpgsign=false")
+        command = ["git", "-C", str(self.path), *identity, *args]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, name: str, lines: list[str]) -> None:
+        (self.path / name).write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+    def commit(self) -> str:
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--message", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def branch(self, start: str, line: int, text: str, name: str = "a.txt") -> str:
+        """Commit on top of `start` with one line of a file changed, and return the commit."""
+        self.git("checkout", "--quiet", "--detach", start)
+        lines = (self.path / "a.txt").read_text(encoding="utf-8").splitlines()
+        lines[line - 1] = text
+        self.write(name, lines)
+        return self.commit()
+
+    def simulate(self, prs: list[dict[str, Any]]) -> dict[str, Any]:
+        base = {"name": "main", "sha": self.base}
+        return MR.simulate_merges(self.path, base, MR.normalize_prs(prs, [], []))
+
+
+class SimulationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = Repository(self.tmp)
+
+    def test_the_same_file_is_no_conflict_but_the_same_line_is(self) -> None:
+        heads = [
+            self.repo.branch(self.repo.base, 1, "one"),
+            self.repo.branch(self.repo.base, 9, "nine"),
+            self.repo.branch(self.repo.base, 1, "uno"),
+        ]
+        prs = [_make_pr(n, head_sha=sha, files=["a.txt"]) for n, sha in enumerate(heads, 1)]
+        self.assertEqual(MR.build_report(prs, [], [])["merge_order"], [])
+        simulation = self.repo.simulate(prs)
+        for method in ("merge", "squash"):
+            self.assertEqual(simulation[method]["merged"], [1, 2])
+            self.assertEqual(simulation[method]["conflicts"], [{"number": 3, "paths": ["a.txt"]}])
+
+    def test_a_stack_needs_merge_commits_and_comes_in_its_own_order(self) -> None:
+        lower = self.repo.branch(self.repo.base, 5, "lower")
+        middle = self.repo.branch(lower, 5, "middle")
+        upper = self.repo.branch(middle, 5, "upper")
+        # The numbers are the reverse of the stack.
+        prs = [
+            _make_pr(1, head_sha=upper, baseRefName="work/pr-2"),
+            _make_pr(2, head_sha=middle, baseRefName="work/pr-3"),
+            _make_pr(3, head_sha=lower, baseRefName="main"),
+        ]
+        simulation = self.repo.simulate(prs)
+        self.assertEqual(
+            simulation["order"],
+            [
+                {"number": 3, "base_ref": "main", "contains": []},
+                {"number": 2, "base_ref": "work/pr-3", "contains": [3]},
+                {"number": 1, "base_ref": "work/pr-2", "contains": [2, 3]},
+            ],
+        )
+        self.assertEqual(simulation["merge"], {"merged": [3, 2, 1], "conflicts": []})
+        self.assertEqual(simulation["squash"]["merged"], [3])
+        self.assertEqual([c["number"] for c in simulation["squash"]["conflicts"]], [2, 1])
+
+        text = MR.render_simulation(simulation)
+        self.assertIn("**Merge commits:** 3 merge, 0 conflict", text)
+        self.assertIn("**Squashed:** 1 merge, 2 conflict", text)
+        self.assertIn("1. #3\n", text)
+        self.assertIn("3. #1, contains #2, #3, goes into `work/pr-2` until", text)
+
+    def test_only_ready_prs_are_merged(self) -> None:
+        head = self.repo.branch(self.repo.base, 1, "one")
+        other = self.repo.branch(self.repo.base, 1, "other")
+        prs = [
+            _make_pr(1, head_sha=other, is_draft=True),
+            _make_pr(2, head_sha=other, labels=["no-merge"]),
+            _make_pr(3, head_sha=other, statusCheckRollup=[]),
+            _make_pr(4, head_sha=head),
+            _make_pr(5, head_sha=head),
+        ]
+        simulation = self.repo.simulate(prs)
+        # Two PRs with one head: the second adds nothing, and neither waits for the other.
+        self.assertEqual(simulation["merge"], {"merged": [4, 5], "conflicts": []})
+        self.assertEqual([step["contains"] for step in simulation["order"]], [[], [4]])
+
+    def test_paths_are_reported_as_they_are(self) -> None:
+        name = "with space \u00e9.txt"
+        heads = [self.repo.branch(self.repo.base, 1, text, name) for text in ("one", "two")]
+        prs = [_make_pr(n, head_sha=sha) for n, sha in enumerate(heads, 1)]
+        self.assertEqual(
+            self.repo.simulate(prs)["merge"]["conflicts"], [{"number": 2, "paths": [name]}]
+        )
+
+    def test_heads_are_downloaded_and_nothing_else_changes(self) -> None:
+        head = self.repo.branch(self.repo.base, 1, "one")
+        self.repo.git("update-ref", "refs/pull/1/head", head)
+        self.repo.git("checkout", "--quiet", "main")
+        clone = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        subprocess.run(["git", "init", "--quiet", str(clone)], check=True)
+        before = sorted(p for p in clone.rglob("*") if "objects" not in p.parts)
+
+        base = MR.fetch_heads(clone, str(self.repo.path), [head])
+        self.assertEqual(base, {"name": "main", "sha": self.repo.base})
+        prs = MR.normalize_prs([_make_pr(1, head_sha=head)], [], [])
+        self.assertEqual(MR.simulate_merges(clone, base, prs)["merge"]["merged"], [1])
+        self.assertEqual(sorted(p for p in clone.rglob("*") if "objects" not in p.parts), before)
+
+    def test_missing_commits_and_repositories_are_errors(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "git merge-base failed"):
+            missing = [_make_pr(n) for n in (1, 2)]
+            self.repo.simulate(missing)
+        with self.assertRaisesRegex(RuntimeError, "git ls-remote failed"):
+            MR.fetch_heads(self.repo.path, str(self.tmp / "missing"), [])
+
+    def test_the_command_line_adds_the_simulation(self) -> None:
+        head = self.repo.branch(self.repo.base, 1, "one")
+        data = {"pull_requests": [_make_pr(7, head_sha=head)], "issues": []}
+        base = {"name": "main", "sha": self.repo.base}
+        arguments = ["--simulate", str(self.repo.path)]
+        with (
+            mock.patch.object(MR, "fetch_live", return_value=data),
+            mock.patch.object(MR, "fetch_heads", return_value=base) as fetch,
+        ):
+            for extra in ([], ["--json"]):
+                out = StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(MR.main([*arguments, *extra]), 0)
+                if extra:
+                    simulation = json.loads(out.getvalue())["merge_simulation"]
+                    self.assertEqual(simulation["squash"]["merged"], [7])
+                else:
+                    self.assertIn("## Merge Simulation", out.getvalue())
+                    self.assertIn("1. #7\n", out.getvalue())
+        url = "https://github.com/qu0b/evm-atlas.git"
+        fetch.assert_called_with(self.repo.path, url, [head])
+        with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+            MR.main([*arguments, "--input", "fixture.json"])
 
 
 if __name__ == "__main__":
