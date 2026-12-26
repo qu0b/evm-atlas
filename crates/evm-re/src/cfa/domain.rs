@@ -1,9 +1,11 @@
+use super::hash::Seeded;
 use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary, keccak};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
+use std::ops::Range as MemoryRange;
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -426,9 +428,8 @@ enum Precision {
 /// 4. Distinguished literals on the operand stack, from the top.
 type ContextKey = [u64];
 
-fn key_block(key: &ContextKey) -> usize {
-    key.first().map_or(0, |&n| (n >> 1) as usize)
-}
+/// Where the external function is in a `ContextKey`.
+const KEY_FUNCTION: usize = 1;
 
 /// Memory offsets in ascending order. States share it until they write, so cloning one on a CFG edge
 /// is O(1). A flat list keeps the unavoidable copies and joins of hostile, diverging maps a linear scan.
@@ -508,6 +509,18 @@ impl AbsState {
         }
     }
 
+    /// A copy to go on with. Its stack has room to grow, because almost every block pushes something.
+    pub(super) fn fork(&self) -> Self {
+        let mut stack = Vec::with_capacity(self.stack.len() + 16);
+        stack.extend_from_slice(&self.stack);
+        Self {
+            stack,
+            const_mem: self.const_mem.clone(),
+            mem_returns: self.mem_returns.clone(),
+            ..*self
+        }
+    }
+
     /// The dispatcher has found the function that was called. Code that compares selectors later on
     /// looks at other calls.
     pub(super) fn enter_function(&mut self, pc: usize) {
@@ -581,9 +594,14 @@ impl AbsState {
     }
 
     /// Forget every tracked word overlapping `[offset, offset + len)`. An unknown length reaches
-    /// to the end of memory; an unknown offset may alias anything.
-    pub(super) fn clobber_memory(&mut self, offset: AbsVal, len: AbsVal) {
-        self.overwrite(offset, len, None);
+    /// to the end of memory; an unknown offset may alias anything but `private` memory.
+    pub(super) fn clobber_memory(
+        &mut self,
+        offset: AbsVal,
+        len: AbsVal,
+        private: &MemoryRange<u64>,
+    ) {
+        self.overwrite(offset, len, None, private);
     }
 
     /// The same, and then track `word` with its offset and, if it can be one, its return address.
@@ -592,6 +610,7 @@ impl AbsState {
         offset: AbsVal,
         len: AbsVal,
         word: Option<(u16, ValueId, Option<u32>)>,
+        private: &MemoryRange<u64>,
     ) {
         if len.as_u64() == Some(0) {
             return;
@@ -607,7 +626,14 @@ impl AbsState {
                 (low.saturating_sub(31), end)
             }
             None if offset.as_word32().is_some() => return,
-            None => (0, u64::MAX),
+            None if private.is_empty() => (0, u64::MAX),
+            None => {
+                // The word at the end is private if all of it is.
+                self.const_mem.replace(0, private.start, None, 0);
+                self.mem_returns.replace(0, private.start, None, 0);
+                let end = private.end.saturating_sub(31);
+                (end.max(private.start), u64::MAX)
+            }
         };
         let limit = MAX_CONST_MEM_ENTRIES;
         let value = word.map(|(slot, value, _)| (slot, value));
@@ -744,11 +770,17 @@ impl AbsState {
     }
 
     /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
-    pub(super) fn store_word(&mut self, offset: AbsVal, value: ValueId, values: &Values) {
+    pub(super) fn store_word(
+        &mut self,
+        offset: AbsVal,
+        value: ValueId,
+        values: &Values,
+        private: &MemoryRange<u64>,
+    ) {
         let slot = offset.as_u64().and_then(|o| u16::try_from(o).ok());
         let slot = slot.filter(|&o| o <= MAX_CONST_MEM_OFFSET && !value.is_unknown());
         let word = slot.map(|slot| (slot, value, values.return_pc(value)));
-        self.overwrite(offset, AbsVal::from_u64(32), word);
+        self.overwrite(offset, AbsVal::from_u64(32), word, private);
         let stored = values.get(value);
         let is_address = matches!(stored, AbsVal::Region(_));
         let is_slot = stored.element_base().as_word32().is_some();
@@ -789,8 +821,11 @@ pub(super) struct Frontier {
     pub(super) values: Values,
     precise_visits: usize,
     precise: VecDeque<(usize, AbsState)>,
-    widened: BTreeSet<Box<ContextKey>>,
-    seen: HashMap<Box<ContextKey>, Seen>,
+    /// Contexts whose join waits, with their place in `seen`.
+    widened: BTreeMap<Box<ContextKey>, usize>,
+    seen: Vec<Seen>,
+    /// Where the state of a context is in `seen`.
+    places: HashMap<Box<ContextKey>, usize, Seeded>,
     /// Reused for the key of each state, because most contexts exist already.
     key: Vec<u64>,
     /// States that may still be explored before new contexts become `Coarse`.
@@ -798,7 +833,7 @@ pub(super) struct Frontier {
     /// Whether contexts may be of `Precision::Function`.
     tells_functions_apart: bool,
     /// Number of contexts by block PC and precision.
-    contexts: HashMap<(usize, Precision), usize>,
+    contexts: HashMap<(usize, Precision), usize, Seeded>,
 }
 
 /// What holds whenever a block is entered.
@@ -814,6 +849,7 @@ pub(crate) struct EntryState {
 pub(crate) type EntryConstants = BTreeMap<usize, EntryState>;
 
 struct Seen {
+    block_pc: usize,
     visits: usize,
     /// Join of every state that reached this context.
     joined: AbsState,
@@ -835,12 +871,13 @@ impl Frontier {
             values: Values::new(return_pcs, literals),
             precise_visits,
             precise: VecDeque::new(),
-            widened: BTreeSet::new(),
-            seen: HashMap::new(),
+            widened: BTreeMap::new(),
+            seen: Vec::new(),
+            places: HashMap::default(),
             key: Vec::new(),
             fine_budget: max_states / 3,
             tells_functions_apart: false,
-            contexts: HashMap::new(),
+            contexts: HashMap::default(),
         }
     }
 
@@ -851,38 +888,45 @@ impl Frontier {
         self.tells_functions_apart = true;
     }
 
-    /// Write the key of the context of `state` to `self.key`. Returns its precision if it is new.
+    /// Write the key of the context of `state` to `self.key`. Returns its place in `seen`, or its
+    /// precision if it is new.
     ///
     /// Precise contexts that exist keep their states, so every state is covered by the join of its own.
-    fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Option<Precision> {
-        let by_function = self.tells_functions_apart && state.function.is_some();
-        for (precision, limit) in [
-            (Precision::Function, MAX_FUNCTION_CONTEXTS_PER_BLOCK),
-            (Precision::Fine, MAX_FINE_CONTEXTS_PER_BLOCK),
+    fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Result<usize, Precision> {
+        self.write_key(block_pc, state, Precision::Fine);
+        let function = state.function.filter(|_| self.tells_functions_apart);
+        for (precision, limit, function) in [
+            (
+                Precision::Function,
+                MAX_FUNCTION_CONTEXTS_PER_BLOCK,
+                function,
+            ),
+            (Precision::Fine, MAX_FINE_CONTEXTS_PER_BLOCK, None),
         ] {
-            if precision == Precision::Function && !by_function {
+            if precision == Precision::Function && function.is_none() {
                 continue;
             }
-            self.write_key(block_pc, state, precision);
-            if self.seen.contains_key(self.key.as_slice()) {
-                return None;
+            // Nothing else differs between the two.
+            self.key[KEY_FUNCTION] = function.map_or(0, |pc| pc.get().into());
+            if let Some(&place) = self.places.get(self.key.as_slice()) {
+                return Ok(place);
             }
             let count = self.contexts.get(&(block_pc, precision));
             if self.fine_budget > 0 && count.is_none_or(|&n| n < limit) {
-                return Some(precision);
+                return Err(precision);
             }
         }
         self.write_key(block_pc, state, Precision::Coarse);
-        let is_new = !self.seen.contains_key(self.key.as_slice());
-        is_new.then_some(Precision::Coarse)
+        let place = self.places.get(self.key.as_slice());
+        place.copied().ok_or(Precision::Coarse)
     }
 
+    /// Without the function, see `KEY_FUNCTION`.
     fn write_key(&mut self, block_pc: usize, state: &AbsState, precision: Precision) {
         let (key, values) = (&mut self.key, &self.values);
         key.clear();
         key.push((block_pc as u64) << 1 | u64::from(state.callvalue_guarded));
-        let function = state.function.filter(|_| precision == Precision::Function);
-        key.push(function.map_or(0, |pc| pc.get().into()));
+        key.push(0);
 
         // One more than the parts say, so that no entry is the 0 that ends a list.
         let entry = |upper: u64, pc: u32| ((upper << 32) | u64::from(pc)) + 1;
@@ -924,26 +968,32 @@ impl Frontier {
 
     /// Enter `block_pc` from the block at `from`.
     pub(super) fn push(&mut self, from: usize, block_pc: usize, state: AbsState) {
-        if let Some(precision) = self.find_context(block_pc, &state) {
-            let first = Seen {
-                visits: 1,
-                joined: state.clone(),
-                explored: true,
-            };
-            self.seen.insert(self.key.as_slice().into(), first);
-            *self.contexts.entry((block_pc, precision)).or_default() += 1;
-        } else if let Some(seen) = self.seen.get_mut(self.key.as_slice()) {
-            // A loop could extend a range on every turn. Each one has a jump that does not go forward,
-            // so it is enough to give up there.
-            let ranges = block_pc > from || seen.visits < self.precise_visits;
-            seen.explored &= !seen.joined.join_from(&state, ranges, &mut self.values);
-            if seen.explored {
-                return;
+        match self.find_context(block_pc, &state) {
+            Err(precision) => {
+                self.places
+                    .insert(self.key.as_slice().into(), self.seen.len());
+                self.seen.push(Seen {
+                    block_pc,
+                    visits: 1,
+                    joined: state.clone(),
+                    explored: true,
+                });
+                *self.contexts.entry((block_pc, precision)).or_default() += 1;
             }
-            seen.visits += 1;
-            if seen.visits > self.precise_visits {
-                self.widened.insert(self.key.as_slice().into());
-                return;
+            Ok(place) => {
+                let seen = &mut self.seen[place];
+                // A loop could extend a range on every turn. Each one has a jump that does not go
+                // forward, so it is enough to give up there.
+                let ranges = block_pc > from || seen.visits < self.precise_visits;
+                seen.explored &= !seen.joined.join_from(&state, ranges, &mut self.values);
+                if seen.explored {
+                    return;
+                }
+                seen.visits += 1;
+                if seen.visits > self.precise_visits {
+                    self.widened.insert(self.key.as_slice().into(), place);
+                    return;
+                }
             }
         }
         self.precise.push_back((block_pc, state));
@@ -954,18 +1004,18 @@ impl Frontier {
         if let Some(next) = self.precise.pop_front() {
             return Some(next);
         }
-        let key = self.widened.pop_first()?;
-        let seen = self.seen.get_mut(&key)?;
+        let (_, place) = self.widened.pop_first()?;
+        let seen = &mut self.seen[place];
         seen.explored = true;
-        Some((key_block(&key), seen.joined.clone()))
+        Some((seen.block_pc, seen.joined.fork()))
     }
 
     /// Constants every state that reached a block agrees on, over all of its contexts.
     pub(super) fn entry_constants(self) -> EntryConstants {
         let mut states: BTreeMap<usize, AbsState> = BTreeMap::new();
         let values = self.values;
-        for (key, seen) in self.seen {
-            match states.entry(key_block(&key)) {
+        for seen in self.seen {
+            match states.entry(seen.block_pc) {
                 Entry::Vacant(slot) => {
                     slot.insert(seen.joined);
                 }

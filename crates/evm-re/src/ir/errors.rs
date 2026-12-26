@@ -10,15 +10,20 @@
 //! written by one constant word that has nothing but zeros after them, and the length is provably at
 //! least four.
 //!
+//! A comparison is 0 or 1, and hand-written code computes addresses and selectors from that instead of
+//! branching: `mstore(shl(2, iszero(to)), 0xea553b3401336cea)` puts one of two errors at the offset
+//! that is reverted. What follows from one comparison is tried for both results.
+//!
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
-use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary};
+use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary, private_memory};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// Blocks followed from one starting block.
 const MAX_TRACE_BLOCKS: usize = 64;
@@ -41,6 +46,15 @@ enum Val {
         id: usize,
         off: i64,
     },
+    /// Index of a word that depends on one comparison only.
+    Choice(usize),
+}
+
+/// The word that a comparison leads to if it is false, and if it is true.
+#[derive(Clone, Copy)]
+struct Choice {
+    test: usize,
+    words: [Word; 2],
 }
 
 /// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`.
@@ -104,6 +118,9 @@ pub(super) fn recover_revert_selectors(
         insns,
         cfg,
         symbols: Vec::new(),
+        choices: Vec::new(),
+        tests: 0,
+        private_memory: private_memory(insns),
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
         entry_memory: &BTreeMap::new(),
@@ -120,6 +137,11 @@ struct Tracer<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     symbols: Vec<Symbol>,
+    choices: Vec<Choice>,
+    /// Number of comparisons seen.
+    tests: usize,
+    /// Memory that no address reaches unless it is a literal.
+    private_memory: Range<u64>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
@@ -129,6 +151,7 @@ struct Tracer<'a> {
 impl<'a> Tracer<'a> {
     fn trace(&mut self, start: usize, entry: &'a EntryState) {
         self.symbols.clear();
+        self.choices.clear();
         self.entry_memory = &entry.memory;
         let mut seeded = Vec::with_capacity(entry.stack.len() + 16);
         for word in &entry.stack {
@@ -157,7 +180,7 @@ impl<'a> Tracer<'a> {
             self.budget = left;
             *visits.entry(pc).or_default() += 1;
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
-            if path.carries_selector() {
+            if self.carries_selector(&path) {
                 let mut next = self.successors(blk, branch, path);
                 // Least visited first, so that copy loops are left after one round and an encoder
                 // shared by several arguments of one error can be entered again.
@@ -179,20 +202,36 @@ impl<'a> Tracer<'a> {
             let edges = blk.edges.iter();
             return edges.map(|e| (e.target_pc, path.clone())).collect();
         };
-        let taken = match condition {
-            Val::Const(w) => Some(w != [0; 32]),
-            Val::Sym { .. } => None,
+        let known = |word: Word| Some(word != [0; 32]);
+        let (if_false, if_true) = match condition {
+            Val::Const(w) => (known(w), known(w)),
+            Val::Sym { .. } => (None, None),
+            Val::Choice(i) => {
+                let words = self.choices[i].words;
+                (known(words[0]), known(words[1]))
+            }
         };
+        // What the comparison was on the way to where `taken` leads, if only one result leads there.
+        let decided = |mut path: Path, taken: bool| {
+            if let Val::Choice(i) = condition
+                && if_false != if_true
+            {
+                self.assume_all(&mut path, self.choices[i].test, if_true == Some(taken));
+            }
+            path
+        };
+        let may_be =
+            |taken: bool| if_false.or(Some(taken)) == Some(taken) || if_true == Some(taken);
         let mut next = Vec::with_capacity(2);
-        if taken != Some(true) {
+        if may_be(false) {
             let mut edges = blk.edges.iter();
             let fallthrough = edges.find(|e| e.kind == EdgeKind::ConditionalJumpFalse);
-            next.extend(fallthrough.map(|e| (e.target_pc, path.clone())));
+            next.extend(fallthrough.map(|e| (e.target_pc, decided(path.clone(), false))));
         }
-        if taken != Some(false) {
+        if may_be(true) {
             let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
             let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
-            next.extend(target.map(|pc| (pc, path)));
+            next.extend(target.map(|pc| (pc, decided(path, true))));
         }
         next
     }
@@ -263,12 +302,13 @@ impl<'a> Tracer<'a> {
                     path.record(at, as_u64(&len), Access::Write(None));
                 }
                 let folded = match (inputs, args[0], args[1]) {
-                    (1, Val::Const(a), _) => fold_unary(op, &a),
-                    (2, Val::Const(a), Val::Const(b)) => fold_binary(op, &a, &b),
+                    (1, a, _) => self.fold(&[a], |w| fold_unary(op, &w[0])),
+                    (2, a, b) => self.fold(&[a, b], |w| fold_binary(op, &w[0], &w[1])),
                     _ => None,
                 };
                 for _ in 0..insn.opcode.outputs {
-                    let value = folded.map_or_else(|| self.fresh(), Val::Const);
+                    let value = folded.or_else(|| self.comparison(op));
+                    let value = value.unwrap_or_else(|| self.fresh());
                     path.push(value);
                 }
             }
@@ -280,18 +320,112 @@ impl<'a> Tracer<'a> {
         if self.min(len) < 4 {
             return;
         }
-        let Some((Val::Const(word), offset)) = self.lookup(path, at, 4) else {
-            return;
-        };
-        // The rest of the word must be empty, or it is some other left-aligned data. What precedes
-        // the offset is not returned: hand-written code packs two selectors into one word.
+        let stored = self.lookup(path, at, 4);
+        if let Some((Val::Const(word), offset)) = stored {
+            self.record_selector(&word, offset, len);
+        } else if let Some(test) = self.last_test(path, at) {
+            for result in [false, true] {
+                let at = self.assume(at, test, result);
+                let mut path = path.clone();
+                self.assume_all(&mut path, test, result);
+                if let Some((Val::Const(word), offset)) = self.lookup(&path, at, 4) {
+                    self.record_selector(&word, offset, len);
+                }
+            }
+        }
+    }
+
+    fn record_selector(&mut self, word: &Word, offset: u64, len: Val) {
+        // The rest of what is returned must be empty, or it is some other left-aligned data. What
+        // precedes the offset is not returned, nor is what lies behind the end: hand-written code
+        // packs two selectors into one word.
+        let len = as_u64(&len).and_then(|len| usize::try_from(len).ok());
         let returned = &word[offset as usize..];
+        let returned = &returned[..returned.len().min(len.unwrap_or(32))];
         if let Some((selector, after)) = returned.split_first_chunk::<4>()
             && *selector != [0; 4]
             && after.iter().all(|&b| b == 0)
         {
             self.selectors.insert(*selector);
         }
+    }
+
+    /// The comparison that decides about the address `at`, or else about the last access that depends on one.
+    fn last_test(&self, path: &Path, at: Val) -> Option<usize> {
+        let accesses = path.log.iter().rev().flat_map(|entry| match entry.access {
+            Access::Write(Some(value)) => [entry.at, value],
+            Access::Write(None) | Access::Read(_) => [entry.at; 2],
+        });
+        let mut values = std::iter::once(at).chain(accesses);
+        values.find_map(|v| match v {
+            Val::Choice(i) => Some(self.choices[i].test),
+            _ => None,
+        })
+    }
+
+    /// `v` in case the comparison `test` has this `result`.
+    fn assume(&self, v: Val, test: usize, result: bool) -> Val {
+        match v {
+            Val::Choice(i) if self.choices[i].test == test => {
+                Val::Const(self.choices[i].words[usize::from(result)])
+            }
+            _ => v,
+        }
+    }
+
+    fn assume_all(&self, path: &mut Path, test: usize, result: bool) {
+        for value in &mut path.stack {
+            *value = self.assume(*value, test, result);
+        }
+        for entry in &mut path.log {
+            entry.at = self.assume(entry.at, test, result);
+            if let Access::Write(Some(value)) = &mut entry.access {
+                *value = self.assume(*value, test, result);
+            }
+        }
+    }
+
+    /// Result of an operation on constants and on words that depend on the same comparison.
+    fn fold(&mut self, args: &[Val], f: impl Fn(&[Word]) -> Option<Word>) -> Option<Val> {
+        let test = args.iter().find_map(|v| match v {
+            Val::Choice(i) => Some(self.choices[*i].test),
+            _ => None,
+        });
+        let result = |result: bool| {
+            let mut words = [[0; 32]; 2];
+            for (word, &arg) in words.iter_mut().zip(args) {
+                match test.map_or(arg, |test| self.assume(arg, test, result)) {
+                    Val::Const(w) => *word = w,
+                    Val::Sym { .. } | Val::Choice(_) => return None,
+                }
+            }
+            f(&words)
+        };
+        let word = result(false)?;
+        let Some(test) = test else {
+            return Some(Val::Const(word));
+        };
+        let words = [word, result(true)?];
+        Some(self.choice(test, words))
+    }
+
+    fn choice(&mut self, test: usize, words: [Word; 2]) -> Val {
+        if words[0] == words[1] {
+            return Val::Const(words[0]);
+        }
+        self.choices.push(Choice { test, words });
+        Val::Choice(self.choices.len() - 1)
+    }
+
+    /// The result of a comparison that involves an unknown word.
+    fn comparison(&mut self, op: u8) -> Option<Val> {
+        if !matches!(op, 0x10..=0x15) {
+            return None;
+        }
+        self.tests += 1;
+        let mut one = [0; 32];
+        one[31] = 1;
+        Some(self.choice(self.tests, [[0; 32], one]))
     }
 
     fn fresh(&mut self) -> Val {
@@ -333,6 +467,10 @@ impl<'a> Tracer<'a> {
         match v {
             Val::Const(_) => as_u64(&v).unwrap_or(u64::MAX),
             Val::Sym { id, off } => self.symbols[id].min.saturating_add_signed(off),
+            Val::Choice(i) => {
+                let words = self.choices[i].words.map(|w| as_u64(&Val::Const(w)));
+                words[0].min(words[1]).unwrap_or(0)
+            }
         }
     }
 
@@ -343,10 +481,10 @@ impl<'a> Tracer<'a> {
     }
 
     fn add(&mut self, a: Val, b: Val) -> Val {
-        match (a, b) {
-            (Val::Const(x), Val::Const(y)) => {
-                fold_binary(0x01, &x, &y).map_or_else(|| self.fresh(), Val::Const)
-            }
+        if let Some(sum) = self.fold(&[a, b], |w| fold_binary(0x01, &w[0], &w[1])) {
+            return sum;
+        }
+        match (self.as_symbol(a), self.as_symbol(b)) {
             (Val::Sym { id, off }, Val::Const(c)) | (Val::Const(c), Val::Sym { id, off }) => {
                 self.shift(id, off, as_offset(&c))
             }
@@ -363,14 +501,15 @@ impl<'a> Tracer<'a> {
                 let advance = i64::try_from(self.min(index)).unwrap_or(MAX_OFFSET);
                 self.symbol(root, floor.saturating_add(advance), min, kind_x.max(kind_y))
             }
+            _ => self.fresh(),
         }
     }
 
     fn sub(&mut self, a: Val, b: Val) -> Val {
-        match (a, b) {
-            (Val::Const(x), Val::Const(y)) => {
-                fold_binary(0x03, &x, &y).map_or_else(|| self.fresh(), Val::Const)
-            }
+        if let Some(difference) = self.fold(&[a, b], |w| fold_binary(0x03, &w[0], &w[1])) {
+            return difference;
+        }
+        match (self.as_symbol(a), self.as_symbol(b)) {
             (Val::Sym { id, off }, Val::Const(c)) => self.shift(id, off, as_offset(&c).map(|c| -c)),
             (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
                 let (root, floor) = self.floor(x, dx);
@@ -383,7 +522,15 @@ impl<'a> Tracer<'a> {
                     self.fresh()
                 }
             }
-            (Val::Const(_), Val::Sym { .. }) => self.fresh(),
+            _ => self.fresh(),
+        }
+    }
+
+    /// A symbol instead of a word that depends on a comparison.
+    fn as_symbol(&mut self, v: Val) -> Val {
+        match v {
+            Val::Choice(_) => self.root(Kind::Word, self.min(v)),
+            _ => v,
         }
     }
 
@@ -470,17 +617,45 @@ impl<'a> Tracer<'a> {
                             && end(dx.into(), entry.len).is_some_and(|e| e <= query_floor.into())),
                 )
             }
-            (Val::Const(_), Val::Sym { id, off }) => {
-                disjoint_if(self.is_heap(id, off) && is_reserved(&entry.at, entry.len))
-            }
-            (Val::Sym { id, off }, Val::Const(_)) => {
-                disjoint_if(self.is_heap(id, off) && is_reserved(&at, Some(len)))
-            }
+            (Val::Choice(i), Val::Choice(j)) if i == j => exact(0, 0),
+            (Val::Const(_), _) => disjoint_if(self.is_out_of_reach(entry.at, entry.len, at)),
+            (_, Val::Const(_)) => disjoint_if(self.is_out_of_reach(at, Some(len), entry.at)),
+            (Val::Choice(_), _) | (_, Val::Choice(_)) => Overlap::Unknown,
         }
     }
 
     fn is_heap(&self, id: usize, off: i64) -> bool {
         self.symbols[id].kind == Kind::Heap && self.floor(id, off).1 >= 0
+    }
+
+    /// Whether the memory `[at, at + len)` is out of reach of the address `other`, which is no literal.
+    fn is_out_of_reach(&self, at: Val, len: Option<u64>, other: Val) -> bool {
+        let Some(start) = as_u64(&at) else {
+            return false;
+        };
+        let end = len.and_then(|len| start.checked_add(len));
+        let ends_by = |limit: u64| end.is_some_and(|end| end <= limit);
+        let is_heap = matches!(other, Val::Sym { id, off } if self.is_heap(id, off));
+        let is_private = start >= self.private_memory.start && ends_by(self.private_memory.end);
+        is_private || is_heap && ends_by(HEAP_START)
+    }
+
+    /// Whether any value that could still become an error selector is alive on this path.
+    fn carries_selector(&self, path: &Path) -> bool {
+        let stored = path.log.iter().filter_map(|e| match e.access {
+            Access::Write(value) => value,
+            Access::Read(_) => None,
+        });
+        // One left-aligned selector, or up to two right-aligned ones. Values up to 16 bits are
+        // offsets, lengths, and code addresses.
+        let is_selector = |w: &Word| {
+            (w[..4] != [0; 4] && w[4..] == [0; 28]) || (w[24..30] != [0; 6] && w[..24] == [0; 24])
+        };
+        path.stack.iter().copied().chain(stored).any(|v| match v {
+            Val::Const(w) => is_selector(&w),
+            Val::Sym { .. } => false,
+            Val::Choice(i) => self.choices[i].words.iter().any(is_selector),
+        })
     }
 }
 
@@ -502,37 +677,12 @@ impl Path {
         }
         self.log.push(LogEntry { at, len, access });
     }
-
-    /// Whether any value that could still become an error selector is alive on this path.
-    fn carries_selector(&self) -> bool {
-        let stored = self.log.iter().filter_map(|e| match e.access {
-            Access::Write(value) => value,
-            Access::Read(_) => None,
-        });
-        self.stack.iter().copied().chain(stored).any(|v| match v {
-            // One left-aligned selector, or up to two right-aligned ones. Values up to 16 bits are
-            // offsets, lengths, and code addresses.
-            Val::Const(w) => {
-                (w[..4] != [0; 4] && w[4..] == [0; 28])
-                    || (w[24..30] != [0; 6] && w[..24] == [0; 24])
-            }
-            Val::Sym { .. } => false,
-        })
-    }
 }
 
 fn constant(v: u64) -> Val {
     let mut word = [0; 32];
     word[24..].copy_from_slice(&v.to_be_bytes());
     Val::Const(word)
-}
-
-/// Whether `[at, at + len)` lies in the memory solc never allocates from.
-fn is_reserved(at: &Val, len: Option<u64>) -> bool {
-    let end = as_u64(at)
-        .zip(len)
-        .and_then(|(at, len)| at.checked_add(len));
-    end.is_some_and(|end| end <= HEAP_START)
 }
 
 fn as_u64(v: &Val) -> Option<u64> {

@@ -9,6 +9,7 @@ use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -32,6 +33,8 @@ pub(super) struct Program<'a> {
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
     return_pcs: OnceCell<Rc<[u64]>>,
+    /// Memory that only literal addresses reach.
+    private_memory: Range<u64>,
 }
 
 impl<'a> Program<'a> {
@@ -44,6 +47,7 @@ impl<'a> Program<'a> {
             tests: RefCell::new(HashMap::new()),
             hash_order,
             return_pcs: OnceCell::new(),
+            private_memory: private_memory(insns),
         }
     }
 
@@ -102,6 +106,83 @@ impl<'a> Program<'a> {
     }
 }
 
+/// Where solc keeps the pointer to free memory.
+const FREE_POINTER_SLOT: u64 = 0x40;
+/// solc has fixed uses for the memory in front of it, and allocates none of it.
+const FIRST_VARIABLE: u16 = 0x80;
+
+/// Memory of variables for which via-IR found no room on the stack, empty in most contracts.
+///
+/// solc only moves variables there if it knows that inline assembly keeps to memory it allocated
+/// (`memoryguard`), and it addresses them by literals. So no write to an address that was computed
+/// reaches them. The heap begins behind them.
+pub(crate) fn private_memory(insns: &[Instruction]) -> Range<u64> {
+    let start = heap_start(insns).unwrap_or(FIRST_VARIABLE);
+    FIRST_VARIABLE.into()..start.max(FIRST_VARIABLE).into()
+}
+
+/// The constant that solc's dispatcher stores in the free memory pointer.
+///
+/// The contract must begin with this store and then ask whether the call data has room for a
+/// selector, and do nothing else. Without functions there is no such question, and a fallback
+/// function begins right there: solc then merges the pointer's first value with what the function
+/// allocates, and an index may be added to the address of an array in that memory. Vyper uses `0x40`
+/// like any other address, also in its fallback function.
+fn heap_start(insns: &[Instruction]) -> Option<u16> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Item {
+        Literal(Option<u64>),
+        CallDataSize,
+        /// Whether there are four bytes, or whether there are not.
+        HasSelector,
+    }
+    let literal = |n| Item::Literal(Some(n));
+    let mut stack: Vec<Item> = Vec::new();
+    let mut start = None;
+    for insn in insns {
+        let op = insn.opcode.byte;
+        match op {
+            0x5f..=0x7f => stack.push(Item::Literal(insn.imm_as_u64())),
+            0x80..=0x8f => {
+                let copied = stack.len().checked_sub(usize::from(op - 0x7f))?;
+                stack.push(stack[copied]);
+            }
+            0x90..=0x9f => {
+                let top = stack.len().checked_sub(1)?;
+                stack.swap(top, top.checked_sub(usize::from(op - 0x8f))?);
+            }
+            0x36 => stack.push(Item::CallDataSize),
+            0x10 | 0x11 => {
+                let (a, b) = (stack.pop()?, stack.pop()?);
+                let (less, more) = if op == 0x10 { (a, b) } else { (b, a) };
+                let is_short = less == Item::CallDataSize && more == literal(4);
+                let is_long = less == literal(3) && more == Item::CallDataSize;
+                if !is_short && !is_long {
+                    return None;
+                }
+                stack.push(Item::HasSelector);
+            }
+            0x15 if stack.last() == Some(&Item::HasSelector) => {}
+            0x52 if start.is_none() => {
+                let (at, value) = (stack.pop()?, stack.pop()?);
+                let Item::Literal(Some(value)) = value else {
+                    return None;
+                };
+                if at != literal(FREE_POINTER_SLOT) {
+                    return None;
+                }
+                start = Some(u16::try_from(value).ok()?);
+            }
+            0x57 => {
+                stack.pop()?;
+                return start.filter(|_| stack.pop() == Some(Item::HasSelector));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// What a block computed to leave it.
 #[derive(Default)]
 pub(super) struct Exit {
@@ -124,13 +205,16 @@ pub(super) fn step_insn(
         // solc emits literals at minimal width, so a `PUSH32` with a leading zero byte is a patched
         // `immutable` placeholder.
         0x5f..=0x7f => {
-            let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
-            let value = match insn.imm_as_word32() {
-                Some(w) if is_immutable => AbsVal::DeployConst(w),
-                Some(w) => AbsVal::Const(w),
-                None => AbsVal::Top,
-            };
-            state.stack.push(values.id(value));
+            let pushed = Values::of_short_push(&insn.immediate).unwrap_or_else(|| {
+                let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
+                let value = match insn.imm_as_word32() {
+                    Some(w) if is_immutable => AbsVal::DeployConst(w),
+                    Some(w) => AbsVal::Const(w),
+                    None => AbsVal::Top,
+                };
+                values.id(value)
+            });
+            state.stack.push(pushed);
         }
         0x80..=0x8f => {
             let depth = usize::from(b - 0x7f);
@@ -181,12 +265,12 @@ pub(super) fn step_insn(
         0x52 => {
             let off = values.get(state.pop());
             let val = state.pop();
-            state.store_word(off, val, values);
+            state.store_word(off, val, values, &program.private_memory);
         }
         0x53 => {
             let off = values.get(state.pop());
             state.pop();
-            state.clobber_memory(off, AbsVal::from_u64(1));
+            state.clobber_memory(off, AbsVal::from_u64(1), &program.private_memory);
         }
         0x51 => {
             let off = values.get(state.pop());
@@ -270,9 +354,9 @@ pub(super) fn step_insn(
                             facts.data_words.extend(word.as_word32());
                         }
                         let word = values.id(word);
-                        state.store_word(offset, word, values);
+                        state.store_word(offset, word, values, &program.private_memory);
                     }
-                    None => state.clobber_memory(offset, len),
+                    None => state.clobber_memory(offset, len, &program.private_memory),
                 }
             }
             for _ in 0..insn.opcode.inputs {
@@ -344,6 +428,31 @@ mod tests {
         let mut word = [0; 32];
         word[31] = n;
         word
+    }
+
+    #[test]
+    fn every_way_to_push_keeps_the_stack_within_its_limit() {
+        // PUSH0, PUSH1, PUSH4 with a large number, PUSH5, PUSH32, DUP1, ADDRESS
+        let long = format!("7f{}", "11".repeat(32));
+        for push in [
+            "5f",
+            "6001",
+            "63ffffffff",
+            "640102030405",
+            &long,
+            "80",
+            "30",
+        ] {
+            let code = hex::decode(push.repeat(MAX_STACK + 9)).unwrap();
+            let insns = crate::disasm::disassemble(&code);
+            let program = Program::new(&insns, HashOrder::default());
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::new(), Exit::default());
+            for insn in &insns {
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, None);
+            }
+            assert_eq!(state.stack.len(), MAX_STACK, "{push}");
+        }
     }
 
     #[test]

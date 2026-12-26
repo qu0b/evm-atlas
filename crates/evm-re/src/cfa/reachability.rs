@@ -146,7 +146,7 @@ fn explore_function(
                     out.unresolved_jump = true;
                 } else {
                     for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.clone());
+                        frontier.push(block_pc, e.target_pc, state.fork());
                     }
                 }
             }
@@ -177,7 +177,7 @@ fn explore_function(
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
                 {
-                    let mut state = state.clone();
+                    let mut state = state.fork();
                     let (is_required, values) = (|| reverts(false_pc), &mut frontier.values);
                     assume(&mut state, &test, compared, true, is_required, values);
                     frontier.push(block_pc, tpc, state);
@@ -193,7 +193,7 @@ fn explore_function(
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
             _ => {
                 for e in &blk.edges {
-                    frontier.push(block_pc, e.target_pc, state.clone());
+                    frontier.push(block_pc, e.target_pc, state.fork());
                 }
             }
         }
@@ -363,6 +363,8 @@ fn explore(
     let mut effort = Effort::default();
     let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
+    // The same by PC, because most states enter a block that is known.
+    let mut is_explored = vec![false; cfg.blocks.last_key_value().map_or(0, |(pc, _)| pc + 1)];
     let mut unresolved_jump = false;
 
     // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
@@ -390,9 +392,13 @@ fn explore(
 
             let b_insns = &insns[blk.insn_start..blk.insn_end];
             effort.add_block(b_insns.len());
-            explored.insert(block_pc);
+            let is_new = !std::mem::replace(&mut is_explored[block_pc], true);
+            if is_new {
+                explored.insert(block_pc);
+            }
 
-            if seeded_from_zero {
+            // Another guarded path changes nothing.
+            if seeded_from_zero && (is_new || !state.callvalue_guarded) {
                 block_guard_status
                     .entry(block_pc)
                     .and_modify(|g| *g = *g && state.callvalue_guarded)
@@ -432,7 +438,7 @@ fn explore(
                         frontier.push(block_pc, target_pc, state);
                     } else {
                         for e in &blk.edges {
-                            frontier.push(block_pc, e.target_pc, state.clone());
+                            frontier.push(block_pc, e.target_pc, state.fork());
                         }
                     }
                 }
@@ -470,7 +476,7 @@ fn explore(
                     let take_true = const_cond != Some(false);
                     let take_false = const_cond != Some(true);
 
-                    let mut true_state = state.clone();
+                    let mut true_state = state.fork();
                     let mut false_state = state;
 
                     let test = program.block_test(blk.insn_start, blk.insn_end);
@@ -515,7 +521,7 @@ fn explore(
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
                     for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.clone());
+                        frontier.push(block_pc, e.target_pc, state.fork());
                     }
                 }
             }
