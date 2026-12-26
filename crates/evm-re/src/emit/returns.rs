@@ -18,6 +18,7 @@
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
+use crate::metadata::ContractMetadata;
 use crate::selector::word::Word;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -792,20 +793,27 @@ impl Compiler {
         {
             return None;
         }
-        let version = metadata.and_then(|m| m.compiler_version.as_deref());
-        let parts = version.map(|version| {
-            let mut parts = version
-                .split('.')
-                .map_while(|part| part.parse::<u32>().ok());
-            std::array::from_fn(|_| parts.next().unwrap_or(0))
-        });
-        // Metadata without a version is older than 0.5.9.
-        let parts: Option<[u32; 3]> = parts.or(name.map(|_| [0, 0, 0]));
+        let names_version = |m: &ContractMetadata| m.keys.iter().any(|key| key == "solc");
+        let version = match metadata {
+            Some(m) if names_version(m) => m.compiler_version.as_deref().and_then(version_number),
+            // Metadata without a version is older than 0.5.9.
+            _ => name.map(|_| ([0, 0, 0], true)),
+        };
         Some(Self {
-            encoder_cleans: parts.is_some_and(|parts| parts < [0, 8, 2]),
-            cleans_elements: parts.is_some_and(|parts| parts >= [0, 8, 0]),
+            encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
+            cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
         })
     }
+}
+
+/// The number in a version of solc, and whether it is the release with that number and not a build from
+/// before it. Those write their version as text: `0.8.28-nightly.2024.10.8+commit.fde19a5b`.
+fn version_number(version: &str) -> Option<([u32; 3], bool)> {
+    let version = version.split('+').next()?;
+    let number = version.split('-').next()?;
+    let mut parts = number.split('.').map(|part| part.parse().ok());
+    let parts = [parts.next()??, parts.next()??, parts.next()??];
+    Some((parts, number == version))
 }
 
 /// The return types that all observations of one function agree on. `?` stands for a word whose type
