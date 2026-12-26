@@ -6,7 +6,7 @@
 - Retry of: no
 - Killed by: -
 - Worth retrying: loops over the elements, and what a body could say about `arg.length`
-- Evidence: `tests/sized_bodies.rs`, 24 functions in 5 builds that depend on a length or on the content
+- Evidence: `tests/sized_bodies.rs`, 27 functions in 5 builds that depend on a length or on the content
 
 ## What was learned
 

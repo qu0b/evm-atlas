@@ -2,7 +2,8 @@
 pragma solidity >=0.5.0;
 pragma experimental ABIEncoderV2;
 
-// These depend on how long an argument is, or on what is in it. The last two do not.
+// These depend on how long an argument is, or on what is in it, except for the last four. Solidity has no
+// stack for what `deep` returns if it is written as one expression.
 contract Lookalikes {
     function isSignature(bytes calldata data) external pure returns (bool) { return data.length == 65; }
     function notHundred(bytes calldata data) external pure returns (uint256) { require(data.length != 100); return 1; }
@@ -28,6 +29,11 @@ contract Lookalikes {
     function overwritten(bytes calldata data) external pure returns (uint256 r) { uint256 n = data.length; assembly { mstore(0x60, 0) mstore(n, 7) r := eq(mload(0x20), 7) mstore(0x40, 0x80) } }
     function bigger(bytes calldata data) external pure returns (uint256) { return msg.data.length > 5000 ? 1 : 2; }
     function second(uint256[2] calldata l) external pure returns (uint256) { return l[1]; }
+    function isOver(bytes calldata data) external pure returns (uint256 r) { uint256 n = data.length; assembly { r := add(1, gt(sub(300, n), 0xffffffffffffffffffff)) } }
+    function narrowed(int24 x) external pure returns (int8) { return int8(x); }
+    function isFar(bool flag, bytes calldata data) external pure returns (uint256 r) { uint256 n = data.length; assembly { r := add(1, lt(or(flag, 4096), n)) } }
+    function deep(uint256 x, bytes calldata, bytes calldata, bytes calldata, bytes calldata) external pure returns (uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) { a = 1; b = 2; c = 3; d = 4; e = x; }
+    function shallow(uint256 x, bytes calldata, bytes calldata) external pure returns (uint256 a, uint256 b, uint256 c, uint256 d, uint256 e) { a = 1; b = 2; c = 3; d = 4; e = x; }
     function isNegative(int24 x) external pure returns (bool) { return x < 0; }
     function untouched(bytes calldata data) external pure returns (uint256 r) { uint256 n = data.length; assembly { mstore(add(mload(0x40), n), 7) r := eq(mload(0x20), 7) } }
 }

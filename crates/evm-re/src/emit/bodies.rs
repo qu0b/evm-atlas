@@ -70,7 +70,9 @@ const CONSTANT: usize = 1;
 const RETURN: usize = 1;
 /// Words below the arguments of a call to another contract: the way back, the target, and the selector.
 const ASKED: usize = 3;
-/// Arguments of such a call.
+/// The selector below the arguments of an error.
+const SELECTOR: usize = 1;
+/// Arguments of a call or an error without a declaration.
 const MAX_ASKED: usize = 5;
 /// Characters in the number of a slot. Hashes that contain others grow quickly.
 const MAX_SLOT: usize = 512;
@@ -995,7 +997,7 @@ impl<'a> Speller<'a> {
             let target = speller.inside(declared + RETURN, |speller| {
                 speller.spell(&target, "address")
             })?;
-            let data = speller.inside(declared, |speller| speller.asked_data(&data))?;
+            let data = speller.inside(declared + ASKED, |speller| speller.encoded(&data))?;
             let answer = format!("{ANSWER}{}", speller.answers.len());
             let ask = &speller.ask[function];
             Some(match words {
@@ -1012,8 +1014,8 @@ impl<'a> Speller<'a> {
         Some(Ending::Other(format!("{statement} {}", ending?.text())))
     }
 
-    /// An expression for the data of a call: a selector, and words.
-    fn asked_data(&mut self, data: &[Byte]) -> Option<String> {
+    /// An expression for the data of a call or an error: a selector, and words.
+    fn encoded(&mut self, data: &[Byte]) -> Option<String> {
         let (start, values) = data.split_at_checked(4)?;
         if !values.len().is_multiple_of(32) || values.len() / 32 > MAX_ASKED {
             return None;
@@ -1037,7 +1039,7 @@ impl<'a> Speller<'a> {
         }];
         for number in 0..values.len() / 32 {
             let word = word_at(values, 32 * number)?;
-            parts.push(self.inside(ASKED + number, |speller| speller.word(&word))?);
+            parts.push(self.inside(number, |speller| speller.word(&word))?);
         }
         Some(parts.join(", ") + ")")
     }
@@ -1276,7 +1278,7 @@ impl<'a> Speller<'a> {
             )));
         }
         // The variable for the data is on the stack already.
-        let encoded = self.inside(1, |speller| speller.asked_data(data))?;
+        let encoded = self.inside(1 + SELECTOR, |speller| speller.encoded(data))?;
         Some(Ending::Failure(format!(
             "bytes memory data = {encoded}; assembly {{ revert(add(data, 32), mload(data)) }}"
         )))
@@ -2791,6 +2793,30 @@ mod tests {
             Some(expected.to_string())
         );
         assert_eq!(spelled(8, &["uint256"]), None);
+    }
+
+    /// Measured with solc 0.8.4 and 0.8.28.
+    #[test]
+    fn an_error_without_a_name_is_as_deep_in_the_stack_as_solc_makes_it() {
+        let spelled = |others: usize, params: usize, results: usize| {
+            // The first word has the selector, and the last argument is one of the function.
+            let mut code = String::from("6311223344 60e0 1b 5f 52");
+            for number in 0..others {
+                code += &format!("6007 60{:02x} 52", 4 + 32 * number);
+            }
+            let last = 4 + 32 * others;
+            code += &format!("6004 35 60{last:02x} 52 60{:02x} 5f fd", last + 32);
+            let (params, results) = (vec!["uint256"; params], vec!["uint256"; results]);
+            body(&code, Mutability::View, Some(&params), &results)
+        };
+        let expected = "bytes memory data = abi.encodeWithSelector(0x11223344, 7, arg0); \
+            assembly { revert(add(data, 32), mload(data)) }";
+        assert_eq!(spelled(1, 9, 4).as_deref(), Some(expected));
+        assert_eq!(spelled(1, 9, 5), None);
+        assert!(spelled(0, 10, 4).is_some());
+        assert_eq!(spelled(0, 10, 5), None);
+        assert!(spelled(4, 6, 4).is_some());
+        assert_eq!(spelled(4, 6, 5), None);
     }
 
     #[test]

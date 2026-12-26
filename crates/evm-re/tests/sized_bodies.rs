@@ -64,7 +64,7 @@ const SIZED: &[(&str, &[&str])] = &[
 /// The addresses in memory are checked one by one, so the way depends on their number.
 const LOOPS: &str = "people(address[],bytes)";
 
-/// These depend on how long an argument is, or on what is in it.
+/// These depend on how long an argument is, or on what is in it. The last one cuts off a number.
 const LOOKALIKES: &[&str] = &[
     "isSignature(bytes)",
     "notHundred(bytes)",
@@ -90,6 +90,9 @@ const LOOKALIKES: &[&str] = &[
     "overwritten(bytes)",
     "bigger(bytes)",
     "second(uint256[2])",
+    "isFar(bool,bytes)",
+    "isOver(bytes)",
+    "narrowed(int24)",
 ];
 
 /// Builds of `contract`: the compiler and its settings, and the runtime.
@@ -142,7 +145,12 @@ fn a_body_is_right_for_arguments_of_any_size() {
 fn what_depends_on_a_size_or_on_the_content_has_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 5);
-    let controls = ["untouched(bytes)", "isNegative(int24)"];
+    let controls = [
+        "untouched(bytes)",
+        "isNegative(int24)",
+        "shallow(uint256,bytes,bytes)",
+        "deep(uint256,bytes,bytes,bytes,bytes)",
+    ];
     for (build, code) in builds {
         let skeleton = skeleton(&code, LOOKALIKES.iter().copied().chain(controls));
         for signature in LOOKALIKES {
@@ -155,6 +163,16 @@ fn what_depends_on_a_size_or_on_the_content_has_no_body() {
             "{build}: {untouched}"
         );
         assert_eq!(body(&skeleton, controls[1]), "return arg0 < 0;", "{build}");
+        let shallow = body(&skeleton, controls[2]);
+        assert!(shallow.contains("(1, 2, 3, 4, arg0)"), "{build}: {shallow}");
+        // Each argument without a fixed size takes two places on the stack, so solc has none for this if the
+        // results are declared as well.
+        let has_results = shallow.starts_with("return ");
+        assert_eq!(
+            body(&skeleton, controls[3]).is_empty(),
+            has_results,
+            "{build}"
+        );
     }
 }
 
