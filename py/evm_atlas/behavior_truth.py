@@ -749,7 +749,9 @@ def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other
             now, halved = attempt(half)
             if now == "same":  # so it is in the other half
                 part = part[len(half) :]
-                if len(part) == 1 and left:
+                if len(part) == 1:
+                    if not left:
+                        return found  # nobody has tried it alone
                     state, made = attempt(part)
             else:
                 part, state, made = half, now, halved

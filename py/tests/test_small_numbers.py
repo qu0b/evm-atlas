@@ -166,6 +166,22 @@ def test_a_number_that_is_read_as_a_flag_is_noticed(original, skeleton, stored, 
         assert difference.bit_count() == 1 and (difference.bit_length() - 1) % 8 == 0
 
 
+@pytest.mark.parametrize("budget", range(1, 24))
+def test_no_budget_blames_a_flag_for_the_number_next_to_it(monkeypatch, budget):
+    """What a larger part of the ones showed says nothing about the last byte that is left of it."""
+    monkeypatch.setattr(behavior_truth, "_MAX_PARTS", budget)
+    given = [(Execution(9, A, OWNER, 0, bytes(4)), [outcome(word(1))] * 2)]
+    for at in (0, 8, 30):  # the number, and the flag behind it
+        node = Machine(
+            lambda a, at=at: 256 * flag(a >> 8 * at + 8) + low(a >> 8 * at),
+            lambda a, at=at: 256 * low(a >> 8 * at + 8) + low(a >> 8 * at),
+            {SLOT: FILLED},
+        )
+        found = replay_doubled(node, given, b"\x01", b"\x02")
+        assert judge(pair for _, pair in found) != "wrong"
+        assert len(node.states) <= budget
+
+
 def test_what_else_is_stored_for_a_call_stays():
     node = Machine(lambda a, b: a + b, lambda a, b: a + b, {SLOT: word(1), SECOND: ZERO})
     call = Execution(9, A, OWNER, 0, bytes(4), stored=((SECOND, word(5)),))
