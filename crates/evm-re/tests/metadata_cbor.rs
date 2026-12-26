@@ -1,5 +1,8 @@
 use evm_re::metadata::{find_all_metadata, parse_metadata, strip_metadata};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod timing;
+use timing::timed;
 
 fn cbor_head(major: u8, n: u64) -> Vec<u8> {
     let base = major << 5;
@@ -246,10 +249,10 @@ fn adversarial_huge_container_lengths_return_fast() {
     ];
     for cbor in candidates {
         let code = with_code(&[0x60, 0x00], &cbor);
-        let start = Instant::now();
-        assert!(parse_metadata(&code).is_none());
-        assert!(find_all_metadata(&code).is_empty());
-        assert!(start.elapsed() < Duration::from_millis(100));
+        let ((first, all), spent) = timed(|| (parse_metadata(&code), find_all_metadata(&code)));
+        assert!(first.is_none());
+        assert!(all.is_empty());
+        assert!(spent < Duration::from_millis(100));
     }
 }
 
@@ -514,9 +517,9 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
     for i in 0..N {
         alternating.push(if i % 2 == 0 { 0x00 } else { 0x10 });
     }
-    let start = Instant::now();
-    assert!(find_all_metadata(&alternating).is_empty());
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (found, spent) = timed(|| find_all_metadata(&alternating));
+    assert!(found.is_empty());
+    assert!(spent < Duration::from_millis(500));
 
     // Repeated plausible 1024-byte length suffixes pointing at CBOR-ish headers.
     let mut nested_like = Vec::with_capacity(N);
@@ -525,9 +528,8 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
         nested_like.extend_from_slice(&pattern);
     }
     nested_like.truncate(N);
-    let start = Instant::now();
-    let _ = find_all_metadata(&nested_like);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (_, spent) = timed(|| find_all_metadata(&nested_like));
+    assert!(spent < Duration::from_millis(500));
 
     // Repeated complete metadata blocks: many valid hits must stay disjoint and sorted.
     let block_cbor = cbor_map(&[("solc", cbor_bytes(&[0, 8, 26]))]);
@@ -538,9 +540,8 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
         repeated.extend_from_slice(&block);
     }
     repeated.resize(N, 0);
-    let start = Instant::now();
-    let found = find_all_metadata(&repeated);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (found, spent) = timed(|| find_all_metadata(&repeated));
+    assert!(spent < Duration::from_millis(500));
     assert!(!found.is_empty());
     let mut prev_end = 0usize;
     for meta in &found {

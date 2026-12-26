@@ -6,7 +6,7 @@ use evm_re::ir::{
     StorageAccessKind, StorageSlotSummary, SymExpr, SymbolicSummary, analyze_symbolic,
 };
 use evm_re::{analyze_bytecode, runnable_cfg};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn analyze(code: &[u8]) -> SymbolicSummary {
     let insns = disassemble(code);
@@ -552,19 +552,25 @@ fn exponential_dup_add_bomb_is_bounded_and_fast() {
         }
         code.push(0x00); // STOP
 
-        let started = Instant::now();
-        let sym = analyze(&code);
-        let elapsed = started.elapsed();
+        // The clock for CPU time can move in steps of a few milliseconds, so this measures ten runs.
+        let (sym, elapsed) = timing::timed(|| {
+            for _ in 1..10 {
+                analyze(&code);
+            }
+            analyze(&code)
+        });
 
         assert!(sym.storage_slots.is_empty());
         assert!(sym.revert_selectors.is_empty());
         // Must finish in milliseconds, not exhaust memory or panic.
         assert!(
-            elapsed < Duration::from_millis(5),
-            "exponential DUP1;ADD bomb with {rounds} rounds took {elapsed:?}"
+            elapsed < Duration::from_millis(50),
+            "ten runs of the exponential DUP1;ADD bomb with {rounds} rounds took {elapsed:?}"
         );
     }
 }
+
+mod timing;
 
 #[test]
 fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
@@ -580,9 +586,7 @@ fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     }
     code.resize(TARGET_LEN, 0x00); // STOP padding to exactly 24 KiB
 
-    let started = Instant::now();
-    let sym = analyze(&code);
-    let elapsed = started.elapsed();
+    let (sym, elapsed) = timing::timed(|| analyze(&code));
 
     assert!(sym.storage_slots.is_empty());
     assert!(sym.revert_selectors.is_empty());
