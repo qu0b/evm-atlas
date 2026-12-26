@@ -523,11 +523,18 @@ fn copied_ranges(
         Ok(at) => usize::try_from(block[at].imm_as_u64()?).ok().map(Ok),
         Err(depth) => Some(Err(depth)),
     };
+    let is_data = |start: Source| {
+        start.map_or(true, |start| {
+            starts.contains(&start) || following.contains(&start)
+        })
+    };
     let mut work = VecDeque::new();
     for block in blocks() {
         let insns = block_insns(insns, block);
         for [length, start, _] in code_copies(insns) {
-            if let Some((start, length)) = resolve(insns, start).zip(resolve(insns, length)) {
+            if let Some((start, length)) = resolve(insns, start).zip(resolve(insns, length))
+                && is_data(start)
+            {
                 work.push_back((block.start_pc, start, length, false));
             }
         }
@@ -591,9 +598,7 @@ fn copied_ranges(
                 };
                 if let Some((start, length)) = back(start).zip(back(length))
                     && start != length
-                    && start.map_or(true, |start| {
-                        starts.contains(&start) || following.contains(&start)
-                    })
+                    && is_data(start)
                 {
                     let state = (from, start, length, guess || call);
                     if seen.insert(state) {
