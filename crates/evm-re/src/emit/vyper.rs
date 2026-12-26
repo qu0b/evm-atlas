@@ -388,14 +388,40 @@ fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
     let shape = shape.strip_prefix(&payable_check).unwrap_or(&shape);
     // if calldatasize < 4: goto fallback, with a second jump instead of a negated condition
     let tests_size = shape.starts_with(&[0x60, 0x36, 0x10, 0x15, 0x60, 0x57, 0x60, 0x56])
-        || shape.starts_with(&[0x60, 0x36, 0x11, 0x60, 0x57, 0x60, 0x56]);
+        || shape.starts_with(&[0x60, 0x36, 0x11, 0x60, 0x57, 0x60, 0x56])
+        // Venom without its optimizer. A jump destination alone would say nothing, solc can start with one too.
+        || shape.starts_with(&[0x5b, 0x36, 0x60, 0x11])
+        || shape.starts_with(&[0x5b, 0x36, 0x60, 0x10]);
     // Since 0.3.10: the selector stays on the stack, and a table behind the code is copied to memory, or
     // `if selector ^ x: goto next` without one.
     let has_table = (shape.strip_prefix(&[0x60, 0x35, 0x60, 0x1c])).is_some_and(|rest| {
         rest.starts_with(&[0x60, 0x81, 0x18, 0x60, 0x57])
             || (rest.starts_with(&[0x60]) && rest.iter().take(16).any(|&op| op == 0x39))
     });
-    has_table || tests_size
+    has_table || tests_size || copies_table_entry(insns)
+}
+
+/// Whether the first block looks a selector up in a table behind the code: it copies the 2 bytes of a
+/// jump target, or the 5 bytes that describe a bucket, to the end of a word. The code generator Venom orders
+/// these instructions in many ways, so that only what they do is the same.
+fn copies_table_entry(insns: &[Instruction]) -> bool {
+    let first_block = insns.iter().take_while(|insn| {
+        insn.opcode.is_push()
+            || !matches!(insn.opcode.byte, 0x00 | 0x56 | 0x57 | 0x5b | 0xf3 | 0xfd..)
+    });
+    let (mut pushed, mut reads_calldata) = (BTreeSet::new(), false);
+    for insn in first_block {
+        match insn.opcode.byte {
+            0x35 => reads_calldata = true,
+            0x39 => {
+                let has = |size, to| pushed.contains(&size) && pushed.contains(&to);
+                return reads_calldata && (has(2, 32 - 2) || has(5, 32 - 5));
+            }
+            _ if insn.opcode.is_push() => pushed.extend(insn.imm_as_u64()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Run all functions. Returns what they return, and whether they have effects.
@@ -1425,6 +1451,40 @@ mod tests {
             let two = StorageType::Struct(vec![field(0, full()), field(1, full())]);
             let expected = members(vec![field(0, full()), field(1, two), field(3, address())]);
             assert_eq!(mapping(&format!("{inner} {last} 00")), expected);
+        }
+    }
+
+    /// Venom leaves the same instructions in another order. What is copied tells the table from other data.
+    #[test]
+    fn a_selector_table_is_known_by_the_size_of_its_entries() {
+        let is_table = |code: &str| {
+            let code = hex::decode(code.replace(' ', "")).unwrap();
+            copies_table_entry(&disassemble(&code))
+        };
+        // Vyper 0.4.3 with Venom for `gas`, for 16 buckets, and for `codesize`.
+        assert!(is_table(
+            "6002 600f 5f35 60e01c 90 81 06 6001 1b 610e08 01 601e 92 91 92 39 5f51 56"
+        ));
+        assert!(is_table(
+            "6002 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601e 39 5f51 56"
+        ));
+        assert!(is_table(
+            "5f35 60e01c 80 6005 82 6001 16 6005 02 610900 01 601b 39 5f51"
+        ));
+        for other in [
+            // An entry of three bytes, one that is not at the end of a word, and mixed sizes.
+            "6003 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601e 39 5f51 56",
+            "6002 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601c 39 5f51 56",
+            "6002 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601b 39 5f51 56",
+            // Nothing of the call is read, or not in the first block.
+            "6002 34 600f16 6001 1b 610a3c 01 601e 39 5f51 56",
+            "34 6005 57 5b 6002 5f35 60e01c 6001 1b 610a3c 01 601e 39 5f51 56",
+            // Data that is pushed is no instruction.
+            "6002 601e 5f35 62393939 5f52 00",
+            "",
+            "61",
+        ] {
+            assert!(!is_table(other), "{other}");
         }
     }
 }

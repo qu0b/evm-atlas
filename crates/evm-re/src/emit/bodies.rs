@@ -37,6 +37,7 @@ use super::follow::{
     State, ZERO, keccak, known, literal,
 };
 use super::lengths::{depends_on_rest, encode, parts, turning_points, width_of};
+use super::returns::Compiler;
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
 use super::types::{AbiType, TypeBase};
@@ -334,7 +335,7 @@ impl<'a> Bodies<'a> {
             variables,
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
             events,
-            is_solc: super::returns::is_solc(code, analysis),
+            is_solc: Compiler::of(code, analysis).is_some_and(|compiler| !compiler.is_solar),
             writer: unique("_store"),
             logger: ["_log0", "_log1", "_log2", "_log3", "_log4"].map(unique),
             loader: unique("_load"),
