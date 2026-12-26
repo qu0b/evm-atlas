@@ -259,10 +259,10 @@ impl Fetcher<'_> {
         }
 
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&analysis)?);
+            crate::util::print(&format!("{}\n", serde_json::to_string_pretty(&analysis)?))?;
         } else {
-            println!(
-                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}",
+            crate::util::print(&format!(
+                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}\n",
                 addr,
                 &analysis.codehash[..14],
                 analysis.raw_len,
@@ -275,7 +275,7 @@ impl Fetcher<'_> {
                     .as_deref()
                     .map(|p| format!(" impl={p}"))
                     .unwrap_or_default()
-            );
+            ))?;
         }
         Ok(proxy_impl)
     }

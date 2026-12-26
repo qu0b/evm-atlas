@@ -1,9 +1,10 @@
+use crate::util::print;
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::write_json_atomic;
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
 /// Largest report that is read from a URL. Real ones stay below 1 MB.
@@ -92,7 +93,7 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
     } else {
         render_progress_summary(&report)
     };
-    write_stdout_ignore_broken_pipe(&output)
+    print(&output)
 }
 
 fn run_show(args: ShowArgs) -> Result<()> {
@@ -138,17 +139,5 @@ fn run_show(args: ShowArgs) -> Result<()> {
     } else {
         render_progress_summary(&report)
     };
-    write_stdout_ignore_broken_pipe(&output)
-}
-
-fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(err.into());
-    }
-    Ok(())
+    print(&output)
 }

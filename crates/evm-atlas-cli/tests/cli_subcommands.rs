@@ -552,6 +552,8 @@ fn offline_store_round_trip() {
         None,
     );
     assert_success(&zero_limit, "query-selector --limit 0");
+    let warning = stderr_str(&zero_limit);
+    assert!(warning.contains("more than 0 contracts"), "{warning}");
     assert_eq!(stdout_str(&zero_limit), "");
 
     let one_limit = run_in(
@@ -568,6 +570,7 @@ fn offline_store_round_trip() {
     );
     assert_success(&one_limit, "query-selector --limit 1");
     assert_eq!(stdout_str(&one_limit).lines().count(), 1);
+    assert_eq!(stderr_str(&one_limit), "", "the list is complete");
 
     let unknown_selector = run_in(
         dir.path(),

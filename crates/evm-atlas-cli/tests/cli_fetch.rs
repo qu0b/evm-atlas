@@ -853,6 +853,34 @@ fn fetch_multiple_addresses_dedupes_and_emits_json_stream() {
     assert!(persisted_address(&db, &first.to_ascii_uppercase()).is_none());
 }
 
+/// The output is a report, storing is the job: it goes on for the addresses that are left.
+#[test]
+fn fetch_stores_everything_when_nobody_reads_the_output() {
+    let addresses = ["ab01", "ab02", "ab03"].map(pad_address);
+    let state = addresses.iter().fold(MockState::new(), |state, address| {
+        state.with_code(address, STANDARD_CODE)
+    });
+    let mock = MockRpc::start(state);
+    for json in [&[][..], &["--json"]] {
+        let dir = TempDir::new("closed-stdout");
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+            .arg("fetch")
+            .args(&addresses)
+            .args(json)
+            .args(["--rpc", mock.url(), "--db"])
+            .arg(dir.db())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stderr(&output), "");
+        assert_eq!(address_count(&dir.db()), 3);
+    }
+}
+
 #[test]
 fn fetch_of_an_older_block_keeps_the_newer_code_and_says_so() {
     let contract = pad_address("01de5");
