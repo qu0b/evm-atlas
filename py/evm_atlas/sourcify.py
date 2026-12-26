@@ -331,6 +331,7 @@ def ingest_verified_contracts(
                 source,
             ],
             check=True,
+            stdout=2,  # to stderr: stdout is for the report of the command that ingests
         )
     finally:
         if tmp_path is not None:

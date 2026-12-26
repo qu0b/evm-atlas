@@ -684,6 +684,16 @@ def test_bootstrap_from_sourcify_invalid_and_duplicate_addresses(
     assert gt_count == 1
 
 
+def test_the_engine_does_not_write_into_the_report(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    engine = tmp_path / "engine"
+    engine.write_text("#!/bin/sh\necho Ingested 1 rows\n", encoding="utf-8")
+    engine.chmod(0o755)
+    sourcify.ingest_verified_contracts([{"address": ADDR}], {}, tmp_path / "atlas.db", engine)
+    assert capfd.readouterr() == ("", "Ingested 1 rows\n")
+
+
 @pytest.mark.parametrize("bad_chain_id", [0, -1, True, "1"])
 def test_bootstrap_from_sourcify_rejects_invalid_chain_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_chain_id: object
