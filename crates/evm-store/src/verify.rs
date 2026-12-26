@@ -1032,21 +1032,23 @@ fn leave_out_unused_files(
     let started = Instant::now();
     let files = all.0.maybe_unused.clone();
     let names_used_files = all.0.names_used_files;
-    // The result without them, if it is as good as the `best` one. It can be better: until solc 0.4.13,
-    // the digest covers all files. So the text can also lose its proof without one that nothing uses.
-    let without =
-        |files: &[String], best: &VerificationReport| match recompile(&submission.without(files)) {
-            Ok(compiled) => {
-                let report = verify_recompiled(target_runtime, &compiled);
-                Ok((report.proves() >= best.proves()).then_some((compiled, report)))
-            }
-            Err(err) if err.is::<HostFault>() => Err(err),
-            // The contract imports one of them.
-            Err(_) => Ok(None),
-        };
+    // Nothing if the contract imports one of them.
+    let without = |files: &[String]| match recompile(&submission.without(files)) {
+        Ok(compiled) => {
+            let report = verify_recompiled(target_runtime, &compiled);
+            Ok(Some((compiled, report)))
+        }
+        Err(err) if err.is::<HostFault>() => Err(err),
+        Err(_) => Ok(None),
+    };
+    // As good as the best result so far. It can be better: until solc 0.4.13, the digest covers all
+    // files. So the text can also lose its proof without one that nothing uses.
+    let is_as_good = |smaller: &(_, VerificationReport), best: &(_, VerificationReport)| {
+        smaller.1.proves() >= best.1.proves()
+    };
 
     let (mut result, mut unused, mut is_known) = (all, files.clone(), true);
-    if let Some(smaller) = without(&files, &result.1)? {
+    if let Some(smaller) = without(&files)?.filter(|smaller| is_as_good(smaller, &result)) {
         result = smaller;
     } else {
         unused.clear();
@@ -1055,8 +1057,9 @@ fn leave_out_unused_files(
         // many would do as well, so it does not help to know that one is needed.
         is_known = !names_used_files && files.len() <= MAX_FILES_TRIED;
         // One at a time, and again if that found some: they can have been all that needed another one.
-        let mut found = is_known && files.len() > 1;
+        let mut found = is_known;
         while std::mem::take(&mut found) {
+            is_known = true;
             for file in &files {
                 if unused.contains(file) {
                     continue;
@@ -1066,8 +1069,14 @@ fn leave_out_unused_files(
                     break;
                 }
                 let more = [&unused[..], std::slice::from_ref(file)].concat();
-                if let Some(smaller) = without(&more, &result.1)? {
-                    (result, unused, found) = (smaller, more, true);
+                match without(&more)? {
+                    None => {}
+                    Some(smaller) if is_as_good(&smaller, &result) => {
+                        (result, unused, found) = (smaller, more, true);
+                    }
+                    // It is not imported, and still the code is another one: some releases of Vyper do
+                    // not always give the same. But a digest that covers it proves that it belongs.
+                    Some(_) => is_known &= result.1.proves().1,
                 }
             }
         }
