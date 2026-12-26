@@ -235,11 +235,29 @@ def test_only_rare_contracts_that_solc_can_compile_are_crowded(tmp_path, monkeyp
 def test_packed_errors_need_the_option():
     for seed in range(30):
         assert not generator(seed).packed
-        # `rare` changes nothing where there is no assembly that could use it.
-        if not generator(seed, (0, 6, 0)).uses_assembly:
-            assert rare_generator(seed, (0, 6, 0), create2=False).source() == source(
-                seed, (0, 6, 0)
-            )
+        # `rare` changes nothing where there is neither assembly nor a key that could use it.
+        plain = source(seed, (0, 6, 0))
+        if "mapping(string" not in plain:
+            assert rare_generator(seed, (0, 6, 0), create2=False).source() == plain
+
+
+def test_rare_contracts_have_keys_of_whole_words():
+    keys = []
+    for seed in range(60):
+        assert "string(abi.encode(" not in body_of(source(seed))
+        rare = body_of(rare_generator(seed).source())
+        for line in rare.splitlines():
+            # Up to the parenthesis that closes `string(`.
+            for start in (found.end() for found in re.finditer(r"string\(abi\.encode\(", line)):
+                assert line[: start - len("string(abi.encode(")].endswith("[")
+                depth, commas, at = 1, 0, start
+                while depth:
+                    depth += {"(": 1, ")": -1}.get(line[at], 0)
+                    commas += line[at] == "," and depth == 1
+                    at += 1
+                assert line[at : at + 2] == ")]"
+                keys.append(commas + 1)
+    assert set(keys) == {1, 2, 3} and len(keys) > 20
 
 
 def test_hand_written_logs_have_the_topics_of_the_event():

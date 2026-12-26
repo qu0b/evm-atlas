@@ -34,6 +34,7 @@ from typing import Any, NamedTuple
 import httpx
 
 from .eval_loop import abi_signature, compiler_stratum, normalize_abi_mutability
+from .limits import LIMITS
 from .sourcify import fetch_sourcify_contract
 from .split import blind_strata, is_blind, keccak_hex
 
@@ -397,7 +398,7 @@ def evaluate_mutability(
             return str(reason)
 
     with (
-        httpx.Client(timeout=60.0, follow_redirects=True) as http,
+        httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
         get = fetch or (

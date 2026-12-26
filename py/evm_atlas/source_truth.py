@@ -37,6 +37,7 @@ from .eval_loop import (
     compiler_stratum,
     evaluate_contract,
 )
+from .limits import LIMITS
 from .sourcify import fetch_sourcify_contract
 from .split import decompress_code, is_blind, keccak_hex, strip_trailing_zero_bits
 
@@ -244,7 +245,7 @@ def evaluate_sources(
         return outcome
 
     with (
-        httpx.Client(timeout=60.0, follow_redirects=True) as http,
+        httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
         get = fetch or (lambda address: fetch_sourcify_contract(address, http, fields="sources"))

@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from .limits import LIMITS, AnswerError
+
 DEFAULT_RPC_URL = "http://127.0.0.1:8545"
 
 EIP1967_IMPL_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
@@ -110,7 +112,7 @@ class ArchiveRpcClient:
         self.max_retries = max(0, max_retries)
         self.backoff_base = max(0.0, backoff_base)
         self._sleep_fn = sleep_fn or time.sleep
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+        self._client = httpx.Client(timeout=timeout, transport=transport, **LIMITS)
         self._secrets = _url_secrets(self.url)
         self._req_id = 0
 
@@ -138,7 +140,7 @@ class ArchiveRpcClient:
             message = message.replace(secret, "[REDACTED]")
         return RpcError(method=method, message=message, code=parsed.code, data=parsed.data)
 
-    def _post(self, payload: Any) -> httpx.Response:
+    def _post(self, method: str, payload: Any) -> httpx.Response:
         for attempt in range(self.max_retries + 1):
             try:
                 resp = self._client.post(self.url, json=payload)
@@ -147,6 +149,8 @@ class ArchiveRpcClient:
                     self._sleep_backoff(attempt)
                     continue
                 raise
+            except AnswerError as exc:
+                raise RpcError(method=method, message=str(exc)) from None
             except httpx.InvalidURL:
                 raise ValueError("the RPC URL is not a valid URL") from None
             if resp.status_code in _TRANSIENT_STATUS_CODES and attempt < self.max_retries:
@@ -168,10 +172,10 @@ class ArchiveRpcClient:
     def call(self, method: str, params: list[Any]) -> Any:
         self._req_id += 1
         payload = {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
-        resp = self._post(payload)
+        resp = self._post(method, payload)
         try:
             data = resp.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RpcError(method=method, message="invalid JSON response") from exc
         if not isinstance(data, dict):
             raise RpcError(method=method, message="invalid JSON-RPC response")
@@ -192,10 +196,10 @@ class ArchiveRpcClient:
             request_id = self._req_id
             expected.append((method, request_id))
             payload.append({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        resp = self._post(payload)
+        resp = self._post("batch", payload)
         try:
             data = resp.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RpcError(method="batch", message="invalid JSON response") from exc
         if isinstance(data, dict):
             if data.get("error") is not None:

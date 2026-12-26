@@ -9,8 +9,8 @@ For Solidity the layout also covers structs that assembly places (ERC-7201 and d
 and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
 are built in scratch memory, and calls leave their selector there. With rare settings, some keep two error
-selectors in one constant, and some have functions with so many variables that solc keeps a part of them in
-memory.
+selectors in one constant, some have functions with so many variables that solc keeps a part of them in
+memory, and some use `abi.encode(a, b)` as a mapping key, which is hashed like any other whole words.
 Functions take and return values of many types, including enums, structs, and arrays, and variables
 have many types too. Unlike the rest, types are not always recoverable: the optimizer drops a cleanup
 that a narrower value makes redundant, and `delete` does not show what an array contains.
@@ -282,6 +282,7 @@ class _Generator:
             )
             for n in range(rng.choice(_CHILDREN[depth]))
         ]
+        self.rare = rare
         self.constructor = [rng.choice((*_VALUE_TYPES, "string")) for _ in range(rng.randint(0, 3))]
         size = 1 if depth else 3
         self.locals = (0, 0, 1, 2) if depth else (0, 0, 1, 2, 8)
@@ -424,6 +425,9 @@ class _Generator:
         known = [(k, n) for k, n in self.scope if (k == "string") == (wanted == "string")]
         known = [(k, n) for k, n in known if n.startswith("argument")]
         if wanted == "string":
+            if self.rare and self.rng.random() < 0.5:
+                words = [self.unknown("uint256") for _ in range(self.rng.choice((1, 2, 2, 3)))]
+                return f"string(abi.encode({', '.join(words)}))"
             return self.rng.choice(known)[1] if known else self.literal("string")
         if known and self.rng.random() < 0.7:
             kind, name = self.rng.choice(known)

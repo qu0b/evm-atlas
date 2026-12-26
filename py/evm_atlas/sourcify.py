@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from .code_truth import count_instructions
+from .limits import LIMITS, AnswerError
 from .rpc import ArchiveRpcClient
 
 SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields={fields}"
@@ -129,7 +130,10 @@ def fetch_sourcify_contract(
                 return None
             if resp.status_code not in RETRYABLE_STATUS_CODES:
                 resp.raise_for_status()
-                return resp.json()
+                try:
+                    return resp.json()
+                except (ValueError, RecursionError):
+                    raise AnswerError("Sourcify did not answer with JSON") from None
             if attempt >= retries:
                 resp.raise_for_status()
 
@@ -242,7 +246,9 @@ def bootstrap_from_sourcify(
             rpc = None
 
     try:
-        with httpx.Client(timeout=30.0, follow_redirects=True, transport=http_transport) as http:
+        with httpx.Client(
+            timeout=30.0, follow_redirects=True, transport=http_transport, **LIMITS
+        ) as http:
             for raw_addr in addresses:
                 addr = normalize_address(raw_addr)
                 if addr is None:
