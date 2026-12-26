@@ -6,7 +6,9 @@ of the chain in front of that block, once with the original code and once with t
 in its place. A body is right if both give the same result, the same logs, and the same changes.
 
 A catalog of verified contracts has no traced calls. There the calls are made up from the ABI and run
-on the state of one recent block, which also covers contracts that nobody calls any more.
+on the state of one recent block, which also covers contracts that nobody calls any more. Without an
+ABI, as in a catalog from `sample-created`, they are made up from what the skeleton declares: a wrong
+type makes unusual calls, but both codes still have to do the same with them.
 
 This needs no local EVM, only a node that replaces code in `debug_traceCall`.
 """
@@ -108,6 +110,7 @@ _VERIFIED = (
     f"{VIA_IR_SQL} FROM verified_ground_truth gt JOIN addresses a USING (codehash) "
     "GROUP BY gt.codehash"
 )
+_ADDRESSES = "SELECT codehash, MIN(address) FROM addresses GROUP BY codehash"
 # Such a contract says "Ether sent to non-payable function" where others just fail.
 _WITH_DEBUG_STRINGS = (
     "SELECT codehash FROM verified_ground_truth WHERE json_valid(sources_json) "
@@ -892,7 +895,7 @@ def evaluate_behavior(
 ) -> dict[str, Any]:
     """Score the bodies in the skeletons of a catalog; blind ones yield totals only.
 
-    `contracts` and `block` are for catalogs of verified contracts, without traced calls.
+    `contracts` and `block` are for catalogs without traced calls.
     """
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"catalog not found: {db_path}")
@@ -911,10 +914,36 @@ def evaluate_behavior(
             for codehash, address, abi, *compiler in (conn.execute(_VERIFIED) if made_up else ())
         }
         debug = {c for (c,) in conn.execute(_WITH_DEBUG_STRINGS)} if made_up else set()
+        # From `sample-created`. The calls have to be made from what the skeletons declare.
+        unverified = made_up and not verified
+        addresses = dict(conn.execute(_ADDRESSES)) if unverified else {}
     finally:
         conn.close()
 
-    if made_up:
+    # Before #338, processes that look names up at the same time lose them.
+    names = nullcontext() if no_sigs else Lock()
+    if unverified:
+        codes = {codehash: decompress_code(stored[codehash]) for codehash in addresses}
+        strata = {codehash: embedded_compiler(code) for codehash, code in codes.items()}
+        chosen = choose_evenly(strata, contracts)
+        codes, strata = ({c: of[c] for c in chosen} for of in (codes, strata))
+        block = block or rpc.block_number() - _DEPTH
+        version = evm_version(block - 1)
+
+        def interface(codehash: str) -> list[Any]:
+            try:
+                with names:
+                    source = emit(cli_bin, db_path, codehash, no_sigs)
+            except EmitError:
+                return []  # it is counted as failed below
+            return compile_skeleton(solc, source, ("abi",), version).abi or []
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            abis = zip(chosen, pool.map(interface, chosen), strict=True)
+            known = {c: (addresses[c].lower(), abi, codes[c]) for c, abi in abis}
+        calls = calls_from_abi(rpc, known, block)
+        progress(f"calls to {len(calls)} contracts made up in front of block {block}")
+    elif made_up:
         chosen = choose_evenly({codehash: row[2] for codehash, row in verified.items()}, contracts)
         codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
         strata = {codehash: verified[codehash][2] for codehash in chosen}
@@ -932,9 +961,6 @@ def evaluate_behavior(
         strata = {codehash: embedded_compiler(code) for codehash, code in codes.items()}
         progress(f"{len(calls)} contracts called in {len(by_block)} blocks")
     published = blind_strata(list(strata.values())) if blind else {s: s for s in strata.values()}
-
-    # Before #338, processes that look names up at the same time lose them.
-    names = nullcontext() if no_sigs else Lock()
 
     def compiled(codehash: str) -> Compiled:
         try:

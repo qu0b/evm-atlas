@@ -10,8 +10,8 @@ from test_activity_truth import INGEST
 from test_split import GOLDEN, write_exe
 
 from evm_atlas import cli
-from evm_atlas.created import created_code, sample_created
-from evm_atlas.split import keccak_hex
+from evm_atlas.created import created_code, runnable_part, sample_created
+from evm_atlas.split import SPLITS, keccak_hex
 
 CODES = [b"\x60\x01\x60\x02" + b"\x01" * n for n in range(1, 25)]
 
@@ -55,6 +55,43 @@ def test_only_contracts_that_stay_are_taken(traces, count):
     found = created_code(traces)
     assert len(found) == count
     assert all(address == "0x" + keccak_hex(code)[2:42] for address, code in found)
+
+
+PROXY = "363d3d373d3d3d363d73" + "aa" * 20 + "5af43d82803e903d91602b57fd5bf3"
+
+
+@pytest.mark.parametrize(
+    ("code", "length"),
+    [
+        (PROXY + "11" * 32, 45),
+        (PROXY + "5b00" * 9, 45),  # nothing jumps to these
+        (PROXY, 45),
+        # The body behind the first end is where the jump goes, and what follows is data.
+        ("6000356006575b00" + "0011", 8),
+        ("60003515600a57" + "00" * 3 + "5b6001ff" + "5b00", 14),
+        ("600035610009575b00" + "5b00" + "5b00", 11),
+        ("60003561000857005b00" + "0011", 10),
+        ("6000356200000957005b00" + "0011", 11),
+        ("600035600b575b00" + "3400" * 9, 8),  # no `JUMPDEST` is at 11
+        ("6000", 2),
+        ("60003560", 4),
+        ("", 0),
+        ("00" + "3444" * 20, 1),
+    ],
+)
+def test_data_behind_the_code_is_left_out(code, length):
+    code = bytes.fromhex(code)
+    assert runnable_part(code) == code[:length]
+
+
+def test_proxies_with_other_arguments_are_clones(tmp_path, ingest, monkeypatch):
+    codes = [bytes.fromhex(PROXY) + bytes([n]) * n for n in range(1, 25)]
+    monkeypatch.setattr(FakeNode, "call", lambda self, method, params: [*map(created, codes)])
+    sizes = {split: sample(tmp_path / split, split)["stats"]["ingested"] for split in SPLITS}
+    assert sorted(sizes.values()) == [0, 1]
+    (split,) = (split for split, size in sizes.items() if size)
+    assert sample(tmp_path / "next", split, [tmp_path / split])["stats"]["ingested"] == 0
+    assert sample(tmp_path / split, split)["stats"]["ingested"] == 0
 
 
 class FakeNode:

@@ -30,7 +30,7 @@ ADMIN = "0x5132a183e9f3cb7c848b0aac5ae0c4f0491b7ab2"  # ends with a zero bit
 WORD = 1 << 256
 
 
-def run(code, sender, data, origin, storage, call, transient=None):
+def run(code, sender, data, origin, storage, call, transient=None, *, damaged=False):
     """Run `code`, return the jumps that it takes and the slots that it reads."""
     pc, stack, memory, jumps, read = 0, [], bytearray(4096), {}, set()
     pop = stack.pop
@@ -81,8 +81,10 @@ def run(code, sender, data, origin, storage, call, transient=None):
         elif op in (0x56, 0x57):
             target = pop()
             pc = target if op == 0x56 or pop() else pc
-            assert pc == at + 1 or code[pc] == 0x5B, "jump to something else than a JUMPDEST"
             jumps[f"{at}:{pc}"] = None
+            if pc != at + 1 and code[pc] != 0x5B:
+                assert damaged, "jump to something else than a JUMPDEST"
+                break
         elif op == 0xF1:
             _, target, value, start, size, *_ = (pop() for _ in range(7))
             assert value == 0
@@ -98,7 +100,8 @@ def run(code, sender, data, origin, storage, call, transient=None):
 class Node:
     """Answers `debug_traceCall` for the caller and one contract."""
 
-    def __init__(self, storage=(), refuses=(), addresses=(A,)):
+    def __init__(self, storage=(), refuses=(), addresses=(A,), damaged=False):
+        self.damaged = damaged
         self.addresses = addresses
         self.storage, self.refuses = dict(storage), refuses
         self.senders, self.most = [], 0
@@ -123,7 +126,14 @@ class Node:
         def call(target, data):
             assert target == account
             jumps, slots = run(
-                code[account], sender, data, message["from"], storage, None, transient
+                code[account],
+                sender,
+                data,
+                message["from"],
+                storage,
+                None,
+                transient,
+                damaged=self.damaged,
             )
             made.append(jumps)
             read.update(slots)
@@ -270,6 +280,7 @@ def test_a_node_that_cannot_trace_judges_nothing():
         ("7f11223344" + "00" * 27 + "01", set()),
         ("61" + "3344", set()),
         ("630000ffff", set()),
+        ("630000fffe", set()),
         ("63ffff0000", set()),
         ("63ffffffff", set()),
         ("62ffffff", set()),
@@ -279,6 +290,21 @@ def test_a_node_that_cannot_trace_judges_nothing():
 )
 def test_constants_that_a_dispatcher_could_compare(constant, selectors):
     assert possible_selectors(bytes.fromhex(constant)) == selectors
+
+
+def test_a_function_can_be_where_no_jump_is_taken():
+    # if (sig != X) goto the end; what follows belongs to X
+    code = bytes.fromhex("60003560e01c63" + X[2:] + "1415601157005b00")
+    assert answered(Node(), A, code, {X, Y}, {X, Y}, 30_000_000) == {X}
+
+
+def test_a_comparison_that_jumps_nowhere_is_no_function():
+    # As in a deployed contract whose code lost three bytes before a `JUMPDEST`.
+    code = dispatcher(X, Y)
+    end = code.index(b"\x57", code.index(bytes.fromhex(Y[2:])))
+    damaged = code[: end - 1] + bytes([code[end - 1] + 1]) + code[end:]
+    assert answered(Node(), A, code, {X, Y}, {X, Y}, 30_000_000) == {X, Y}
+    assert answered(Node(damaged=True), A, damaged, {X, Y}, {X, Y}, 30_000_000) == {X}
 
 
 def test_a_constant_is_overlooked_only_if_the_code_compares_calldata_with_it():
@@ -393,6 +419,13 @@ def test_functions_that_no_node_judged_do_not_count(tmp_path):
     assert (report["not_judged"], report["precision"], report["recall"]) == (2, 1.0, 1.0)
     assert (report["overlooked"], report["constants_not_judged"]) == (0, 1)
     assert report["failures"] == []
+
+
+def test_constants_that_no_node_tried_are_counted(tmp_path):
+    db = judged_catalog(tmp_path / "c.db", "dev", (A, dispatcher(X), [], None))
+    report = evaluate_dispatch(db, Node(refuses=[_STRANGER]))
+    assert (report["overlooked"], report["constants_not_judged"]) == (0, 1)
+    assert evaluate_dispatch(db, Node())["constants_not_judged"] == 0
 
 
 def test_functions_without_a_usable_name_are_skipped():

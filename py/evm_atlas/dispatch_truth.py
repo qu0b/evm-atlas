@@ -21,7 +21,7 @@ import json
 import random
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -80,6 +80,16 @@ _TRACER = """{
   fault: function(log, db) {},
   result: function(ctx, db) { return this.calls.map(function(c) { return Object.keys(c).join(' '); }); }
 }"""
+
+
+def jump_targets(code: bytes) -> set[int]:
+    """Return the positions that a jump can reach. Any other one ends the call as a failure."""
+    pc, targets = 0, set()
+    for opcode, immediate in instructions(code):
+        if opcode == 0x5B:
+            targets.add(pc)
+        pc += 1 + len(immediate)
+    return targets
 
 
 def caller(account: str) -> bytes:
@@ -146,7 +156,10 @@ def _jumps(
     selectors: Sequence[str],
     block: int,
 ) -> dict[str, set[str]] | None:
-    """Return the jumps that a call with each selector takes, or None if the node cannot tell."""
+    """Return the jumps that a call with each selector takes, or None if the node cannot tell.
+
+    A comparison that jumps to no `JUMPDEST`, as in code damaged before its creation, is no function.
+    """
     size = attempt.together
     chunks = [selectors[at : at + size] for at in range(0, len(selectors), size)]
     requests = [_request(account, code, attempt, chunk, block, _TRACER) for chunk in chunks]
@@ -162,11 +175,27 @@ def _jumps(
         return None
     if any(len(trace) != len(chunk) for trace, chunk in zip(traces, chunks, strict=True)):
         return None
+    targets = jump_targets(code)
+
+    def works(jump: str) -> bool:
+        pc, to = map(int, jump.split(":"))
+        return to == pc + 1 or to in targets
+
     return {
-        selector: set(jumps.split())
+        selector: set(filter(works, jumps.split()))
         for trace, chunk in zip(traces, chunks, strict=True)
         for selector, jumps in zip(chunk, trace, strict=True)
     }
+
+
+def addresses_known(account: str, code: bytes, stored: Iterable[int]) -> list[str]:
+    """Return some addresses among the words in storage and the constants of the code."""
+    constants = {
+        int.from_bytes(immediate, "big") for _, immediate in instructions(strip_cbor_metadata(code))
+    }
+    words = [*stored, *sorted(constants)]
+    people = dict.fromkeys(f"0x{word:040x}" for word in words if is_address(word))
+    return [address for address in people if address != account][:_MAX_PEOPLE]
 
 
 def surroundings(
@@ -185,13 +214,8 @@ def surroundings(
         slot: int(word, 16)
         for slot, word in ((state.get(account) or {}).get("storage") or {}).items()
     }
-    constants = {
-        int.from_bytes(immediate, "big") for _, immediate in instructions(strip_cbor_metadata(code))
-    }
-    words = [*storage.values(), *sorted(constants)]
-    people = dict.fromkeys(f"0x{word:040x}" for word in words if is_address(word))
     empty = tuple(slot for slot, word in storage.items() if not word)
-    return [address for address in people if address != account][:_MAX_PEOPLE], empty
+    return addresses_known(account, code, storage.values()), empty
 
 
 def possible_selectors(code: bytes) -> set[str]:

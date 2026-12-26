@@ -45,6 +45,7 @@ class FakeNode:
         assert block == hex(100) and int(call["from"], 16) != 0
         address = call["to"]
         self.traced.add(address)
+        self.caller = call["from"]
         if tracer["tracer"] == "prestateTracer":
             return {address: {"storage": self.storage[address]}}
         override = tracer.get("stateOverrides", {}).get(address, {}).get("stateDiff", {})
@@ -81,7 +82,8 @@ def world(tmp_path):
             "INSERT INTO bytecodes VALUES (?, ?, ?)", (codehash, json.dumps({"proxy": proxy}), blob)
         )
         conn.execute("INSERT INTO addresses VALUES (?, ?)", (address, codehash))
-        conn.execute("INSERT INTO verified_ground_truth VALUES (?, ?)", (codehash, name))
+        if name:
+            conn.execute("INSERT INTO verified_ground_truth VALUES (?, ?)", (codehash, name))
         conn.commit()
         conn.close()
         return address
@@ -132,6 +134,39 @@ def test_counts_every_proxy_form_and_no_lookalike(world):
         "multicall": ("none", None),
     }
     assert plain not in node.traced
+
+
+OWNER, OTHER_OWNER = "0x5132a183e9f3cb7c848b0aac5ae0c4f0491b7ab2", "0x" + "d3" * 20
+
+
+def test_a_proxy_can_be_one_only_for_callers_that_it_knows(world):
+    node, db, add = world
+
+    def forwards_for(owner):
+        # As the fake knows no caller, the contract stands for all calls that its owner makes.
+        def behavior(data, storage):
+            return [("DELEGATECALL", TARGET, data)] if node.caller == owner else []
+
+        return behavior
+
+    in_storage = {SLOT: "0x" + OWNER[2:].rjust(64, "0")}
+    in_code = bytes.fromhex("73" + OTHER_OWNER[2:]) + DELEGATING
+    add("stored", forwards_for(OWNER), {**CUSTOM, "static_target": TARGET}, in_storage)
+    add("embedded", forwards_for(OTHER_OWNER), CUSTOM, code=in_code)
+    add("stranger", forwards_for("0x" + "77" * 20), CUSTOM, in_storage)
+    report = evaluate_proxies(db, node)
+    assert (report["proxies"]["gt"], report["proxies"]["tp"]) == (2, 2)
+    assert (report["targets"]["resolved"], report["targets"]["total"]) == (1, 2)
+    errors = {e["contract_name"]: e["behavior"] for e in report["errors"]}
+    assert errors == {"embedded": "forwards", "stranger": "none"}
+
+
+def test_contracts_that_nobody_verified_are_judged_too(world):
+    node, db, add = world
+    add(None, lambda d, _: [("DELEGATECALL", TARGET, d)], NOT_PROXY)
+    report = evaluate_proxies(db, node)
+    assert (report["contracts"], report["proxies"]["gt"]) == (1, 1)
+    assert [e["contract_name"] for e in report["errors"]] == [None]
 
 
 def test_skips_contracts_whose_code_changed(world):

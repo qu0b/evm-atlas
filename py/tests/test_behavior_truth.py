@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
 
 import pytest
@@ -29,7 +30,7 @@ from evm_atlas.behavior_truth import (
     place,
     take_turns,
 )
-from evm_atlas.compile_rate import Compiled, compile_skeleton
+from evm_atlas.compile_rate import Compiled, EmitError, compile_skeleton
 from evm_atlas.rpc import RpcError
 from evm_atlas.split import instructions, keccak_hex, strip_cbor_metadata
 
@@ -594,6 +595,53 @@ def test_a_contract_without_a_skeleton_is_named(tmp_path, monkeypatch, engine, o
     report = evaluate_behavior(db, engine, Node({5: [frame(to=B, data=SEL)]}, {}))
     assert (report["contracts"], report["failed"]) == (1, 1)
     assert report["not_compiled"] == {keccak_hex(b"\x02"): outcome}
+
+
+@pytest.mark.parametrize("split", ["dev", "holdout"])
+def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypatch, split):
+    db = tmp_path / "created.db"
+    codes = {A: b"\x01" + SOLC, B: b"\x02", EOA: b"\x03"}
+    catalog(db, [(address, code, 5) for address, code in codes.items()], split=split)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE addresses SET source = 'created'")
+    conn.execute(
+        "CREATE TABLE verified_ground_truth"
+        " (codehash, abi_json, compiler_version, compiler, sources_json)"
+    )
+    conn.commit()
+    conn.close()
+
+    def emitted(cli_bin, db_path, codehash, no_sigs):
+        if codehash == keccak_hex(codes[EOA]):
+            raise EmitError("EmitFailed")
+        return "source"
+
+    abi = [{"type": "function", "name": "unresolved_" + SEL[2:], "inputs": [], "outputs": []}]
+    ast = tree(function("unresolved_" + SEL[2:], "0xabcdef01", 1))
+    asked = []
+
+    def compile_one(solc, source, outputs, version, strings=None):
+        asked.append((outputs, version))
+        return Compiled(None, abi=abi, runtime=b"\xaa", ast=ast)
+
+    replayed = []
+
+    def replay_together(rpc, calls, code, other):
+        replayed.append((code, {(c.block, c.account, c.data.hex()[:8]) for c in calls}))
+        return [(call, [outcome(ONE), outcome(ONE)]) for call in calls]
+
+    monkeypatch.setattr(behavior_truth, "emit", emitted)
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", compile_one)
+    monkeypatch.setattr(behavior_truth, "replay_together", replay_together)
+    monkeypatch.setattr(behavior_truth, "replay_malformed", lambda *_: {})
+    monkeypatch.setattr(behavior_truth, "replay_called_back", lambda *_: [])
+    report = evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)
+    assert (report["contracts"], report["failed"], report["same"]) == (3, 1, 2)
+    assert asked[0] == (("abi",), evm_version(19_999_999))
+    assert dict(replayed) == {codes[a]: {(20_000_000, a, SEL[2:])} for a in (A, B)}
+    assert report["block"] == 20_000_000 and ("failures" in report) == (split == "dev")
+    chosen = evaluate_behavior(db, tmp_path, None, block=20_000_000, contracts=1, no_sigs=True)
+    assert chosen["contracts"] == 1
 
 
 def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):

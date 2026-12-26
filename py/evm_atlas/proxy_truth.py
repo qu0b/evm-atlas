@@ -7,7 +7,8 @@ whether the contract delegates that same calldata to other code.
 - `forwards`: unknown calldata is delegated.
 - `routes`: unknown calldata is not, but the EIP-2535 `facets()` call is. Selectors are routed
   individually.
-- `none`: neither. Delegating other calldata, as multicalls and libraries do, is not a proxy.
+- `none`: neither, for a stranger or for an address that the contract knows, such as its owner. Who may
+  call can also be up to another contract, and then a proxy is missed. Delegating other calldata, as multicalls and libraries do, is not a proxy.
 
 Labels describe the deployed state: a contract that can be switched between CALL and DELEGATECALL
 forwarding counts as whatever it does now. A diamond without the standard `facets()` is missed.
@@ -22,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .dispatch_truth import addresses_known
 from .eval_loop import precision_recall_f1
 from .rpc import ArchiveRpcClient, RpcError
 from .split import (
@@ -66,26 +68,32 @@ class _Chain:
         except RpcError:  # not a beacon
             return None
 
-    def _trace(self, address: str, data: str, tracer: dict[str, Any]) -> dict[str, Any]:
-        call = {"from": _CALLER, "to": address, "data": data}
+    def _trace(
+        self, address: str, data: str, tracer: dict[str, Any], caller: str = _CALLER
+    ) -> dict[str, Any]:
+        call = {"from": caller, "to": address, "data": data}
         return self._call("debug_traceCall", call, self._block, tracer)
 
     def delegate_of(
-        self, address: str, data: str, storage: dict[str, str] | None = None
+        self,
+        address: str,
+        data: str,
+        storage: dict[str, str] | None = None,
+        caller: str = _CALLER,
     ) -> str | None:
         """Target of a DELEGATECALL that passes on `data`, possibly with arguments appended."""
         tracer: dict[str, Any] = {"tracer": "callTracer"}
         if storage:
             tracer["stateOverrides"] = {address: {"stateDiff": storage}}
-        for call in self._trace(address, data, tracer).get("calls") or []:
+        for call in self._trace(address, data, tracer, caller).get("calls") or []:
             if call["type"] == "DELEGATECALL" and call.get("input", "").startswith(data):
                 return call["to"].lower()
         return None
 
-    def empty_slots_read(self, address: str, data: str) -> list[str]:
+    def slots_read(self, address: str, data: str) -> dict[str, int]:
         accounts = self._trace(address, data, {"tracer": "prestateTracer"})
         storage = accounts.get(address, {}).get("storage") or {}
-        return [slot for slot, value in storage.items() if int(value, 16) == 0]
+        return {slot: int(value, 16) for slot, value in storage.items()}
 
 
 def _address(word: Any) -> str:
@@ -97,26 +105,33 @@ def can_delegate(code: bytes) -> bool:
     return any(op == _DELEGATECALL for op, _ in instructions(code))
 
 
-def observe(chain: _Chain, address: str) -> tuple[str, str | None]:
+def observe(chain: _Chain, address: str, code: bytes) -> tuple[str, str | None]:
     """Return `(behavior, target)`; the target is None if the contract has not configured one."""
     target = chain.delegate_of(address, _UNKNOWN_CALL)
     if target:
         return "forwards", target if int(target, 16) else None
     # A proxy without an implementation reverts. Fill in the slots it found empty and retry.
-    empty = chain.empty_slots_read(address, _UNKNOWN_CALL)
-    filled = {slot: "0x" + _UNSET_TARGET[2:].rjust(64, "0") for slot in empty}
+    read = chain.slots_read(address, _UNKNOWN_CALL)
+    unset = "0x" + _UNSET_TARGET[2:].rjust(64, "0")
+    filled = {slot: unset for slot, word in read.items() if not word}
     if filled and chain.delegate_of(address, _UNKNOWN_CALL, filled):
         return "forwards", None
     target = chain.delegate_of(address, _FACETS_CALL)
-    return ("routes", target) if target else ("none", None)
+    if target:
+        return "routes", target
+    for caller in addresses_known(address, code, read.values()):
+        target = chain.delegate_of(address, _UNKNOWN_CALL, caller=caller)
+        if target:
+            return "forwards", target if int(target, 16) else None
+    return "none", None
 
 
 def find_proxies(rpc: ArchiveRpcClient, codes: Mapping[str, bytes]) -> set[str]:
     """Return the addresses in `codes` that behave as proxies."""
     chain = _Chain(rpc)
-    delegating = [address for address, code in codes.items() if can_delegate(code)]
+    delegating = {address: code for address, code in codes.items() if can_delegate(code)}
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-        observed = pool.map(lambda address: observe(chain, address)[0], delegating)
+        observed = pool.map(lambda item: observe(chain, *item)[0], delegating.items())
         return {a for a, behavior in zip(delegating, observed, strict=True) if behavior != "none"}
 
 
@@ -140,7 +155,7 @@ def evaluate_proxies(db_path: Path, rpc: ArchiveRpcClient) -> dict[str, Any]:
             "SELECT b.codehash, MIN(a.address), gt.contract_name, b.analysis_json,"
             " b.bytecode_zstd"
             " FROM bytecodes b JOIN addresses a ON a.codehash = b.codehash"
-            " JOIN verified_ground_truth gt ON gt.codehash = b.codehash"
+            " LEFT JOIN verified_ground_truth gt ON gt.codehash = b.codehash"
             " GROUP BY b.codehash ORDER BY b.codehash"
         ).fetchall()
     finally:
@@ -152,10 +167,11 @@ def evaluate_proxies(db_path: Path, rpc: ArchiveRpcClient) -> dict[str, Any]:
         address = address.lower()
         proxy = json.loads(analysis_json).get("proxy") or {}
         behavior, target, resolved = "none", None, None
-        if can_delegate(decompress_code(blob)):
+        code = decompress_code(blob)
+        if can_delegate(code):
             if keccak_hex(chain.code(address)) != codehash.lower():
                 return None  # self-destructed or redeployed since it was sampled
-            behavior, target = observe(chain, address)
+            behavior, target = observe(chain, address, code)
             if behavior == "forwards" and target:
                 resolved = _resolves(chain, address, proxy, target)
         return {

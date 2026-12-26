@@ -222,13 +222,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--db",
         type=Path,
         required=True,
-        help="From sample-active (repeats real calls) or sample-catalog (calls made from the ABI)",
+        help="From sample-active (repeats real calls), sample-catalog (calls made from the ABI), or "
+        "sample-created (calls made from the skeleton)",
     )
     p_behavior.add_argument(
-        "--contracts", type=int, default=240, help="How many verified ones, spread over compilers"
+        "--contracts",
+        type=int,
+        default=240,
+        help="How many without traced calls, spread over compilers",
     )
     p_behavior.add_argument(
-        "--block", type=int, default=None, help="For verified ones; the report names the one used"
+        "--block", type=int, default=None, help="For those; the report names the one used"
     )
     p_behavior.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
     p_behavior.add_argument("--solc", default="solc")

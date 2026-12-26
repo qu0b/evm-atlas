@@ -12,6 +12,7 @@ and `behavior-eval`.
 from __future__ import annotations
 
 import random
+import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -19,14 +20,54 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import known_code, split_of
+from .dispatch_truth import jump_targets
 from .rpc import ArchiveRpcClient
 from .sourcify import find_rust_cli, ingest_verified_contracts
-from .split import parse_code, with_rate_limit_backoff
+from .split import (
+    decompress_code,
+    instructions,
+    opcode_skeleton,
+    parse_code,
+    with_rate_limit_backoff,
+)
+
+# STOP, JUMP, RETURN, REVERT, INVALID, SELFDESTRUCT: the next instruction only runs after a jump.
+_ENDS = {0x00, 0x56, 0xF3, 0xFD, 0xFE, 0xFF}
 
 DEFAULT_BLOCKS = 1500
 _WORKERS = 6
 # The first block with a transaction.
 _FIRST_BLOCK = 46_147
+
+
+def runnable_part(code: bytes) -> bytes:
+    """Return the code up to an end behind which no earlier constant points to a `JUMPDEST`.
+
+    Many proxies have arguments behind their code. Read as instructions, those make each of them
+    look like other code. This can cut off code whose position is computed or loaded, so it is for
+    comparing contracts only.
+    """
+    targets, last, pc = jump_targets(code), 0, 0
+    for opcode, immediate in instructions(code):
+        if 1 <= len(immediate) <= 3:
+            value = int.from_bytes(immediate, "big")
+            last = max(last, value if value in targets else 0)
+        pc += 1 + len(immediate)
+        if opcode in _ENDS and last < pc:
+            return code[:pc]
+    return code
+
+
+def parts_in(db_path: Path) -> set[str]:
+    """Return the skeletons of the runnable parts of all code in a catalog."""
+    conn = sqlite3.connect(db_path)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'bytecodes'").fetchone():
+            return set()  # marked, but still empty
+        blobs = conn.execute("SELECT bytecode_zstd FROM bytecodes").fetchall()
+    finally:
+        conn.close()
+    return {opcode_skeleton(runnable_part(decompress_code(blob))) for (blob,) in blobs}
 
 
 def created_code(traces: list[dict[str, Any]]) -> list[tuple[str, bytes]]:
@@ -65,11 +106,13 @@ def sample_created(
 ) -> dict[str, Any]:
     """Add the code that randomly chosen blocks created to a catalog.
 
-    As in `sample_active`, the opcode skeleton decides the split, each skeleton is taken once, the
-    output contains counts only, and `seed` is for tests, since a holdout's seed reveals it.
+    As in `sample_active`, the opcode skeleton decides the split, each one is taken once, the output
+    contains counts only, and `seed` is for tests, since a holdout's seed reveals it. Here it is the
+    skeleton of the runnable part.
     """
     cli_bin = find_rust_cli()
     prints = known_code(db_path, split, exclude_dbs, golden_dir)
+    parts = set().union(*map(parts_in, [*exclude_dbs, db_path]))
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
     chosen = rng.sample(range(_FIRST_BLOCK, rpc.block_number()), blocks)
 
@@ -84,12 +127,15 @@ def sample_created(
         for block, created in zip(chosen, pool.map(trace, chosen), strict=True):
             for address, code in created:
                 stats["contracts"] += 1
-                if split_of(code) != split:
+                part = runnable_part(code)
+                skeleton = opcode_skeleton(part)
+                if split_of(part) != split:
                     stats["other_split"] += 1
-                elif prints.has_code(code):
+                elif prints.has_code(code) or skeleton in parts:
                     stats["duplicate"] += 1
                 else:
                     prints.add(code)
+                    parts.add(skeleton)
                     row = {"address": address, "bytecode": "0x" + code.hex(), "block_number": block}
                     rows.append(row)
     progress(f"{stats['contracts']} contracts were created in {blocks} blocks")
