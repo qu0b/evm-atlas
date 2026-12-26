@@ -1104,6 +1104,92 @@ mod with_fake_compiler {
         assert_eq!(other_owner, Some(VerificationTier::CandidateCompiled));
     }
 
+    /// The stand-in prints the content of the first file, by name.
+    #[test]
+    fn files_that_the_contract_does_not_use_are_found() {
+        let fixture = fixtures().last().unwrap();
+        let (target, _) = deploy(&compiled(&fixture, "Vault"));
+        let output = fixture["output"].to_string();
+        let verify = |version: &str, files: &[(&str, &str)]| {
+            let mut b = bundle(&fixture, "Vault");
+            b.compiler_version = version.into();
+            let sources = files.iter().map(|(name, content)| {
+                // The metadata has the version, too.
+                let content = content.replace("0.8.28", version);
+                (name.to_string(), content)
+            });
+            b.sources = sources.collect();
+            b.codehash = keccak256_hex(&target);
+            let report = verify_submission_with_compiler(&b, &target, &with_solc()).unwrap();
+            assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            let published = b.without(&report.unused_files).published().unwrap();
+            let published: SubmissionBundle = serde_json::from_slice(&published).unwrap();
+            let kept: Vec<String> = published.sources.into_keys().collect();
+            (
+                report.unused_files.join(" "),
+                report.not_checked,
+                kept.join(" "),
+            )
+        };
+        let constructor = NotChecked::Constructor;
+        let vault = (FILE, output.as_str());
+        let (decoy, other) = ("src/Vault2.sol", "src/a/Vault.sol");
+        for version in ["0.8.28", "0.4.13", "0.4.14"] {
+            assert_eq!(
+                verify(version, &[vault]),
+                (String::new(), vec![constructor], FILE.into()),
+                "{version}"
+            );
+            let files = [vault, (decoy, "contract Vault {}"), (other, "")];
+            assert_eq!(
+                verify(version, &files),
+                (format!("{decoy} {other}"), vec![constructor], FILE.into()),
+                "{version}"
+            );
+        }
+
+        // Since 0.4.14, the metadata names the files that the contract uses. Before, it names all.
+        let naming = output.replace(
+            &format!("\\\"{FILE}\\\":{{"),
+            &format!("\\\"{decoy}\\\":{{}},\\\"{FILE}\\\":{{"),
+        );
+        assert_ne!(naming, output);
+        let files = [(FILE, naming.as_str()), (decoy, "contract Vault {}")];
+        let all = format!("{FILE} {decoy}");
+        assert_eq!(
+            verify("0.8.28", &files),
+            (String::new(), vec![constructor], all)
+        );
+        assert_eq!(
+            verify("0.4.13", &files),
+            (decoy.into(), vec![constructor], FILE.into())
+        );
+
+        // The digest of old versions covers all files, and the published ones match exactly.
+        let mut b = bundle(&fixture, "Vault");
+        b.sources = BTreeMap::from([
+            (FILE.into(), output.clone()),
+            (decoy.into(), "contract Vault {}".into()),
+        ]);
+        let exact = compiled(&fixture, "Vault").runtime;
+        b.codehash = keccak256_hex(&exact);
+        let report = verify_submission_with_compiler(&b, &exact, &with_solc()).unwrap();
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+        assert_eq!(report.unused_files, [decoy]);
+
+        // Without this file, the compiler prints nothing or other code: it stays, and the report says
+        // so.
+        let first = "src/A.sol";
+        let other_code = output.replace("\"6080", "\"6081");
+        assert_ne!(other_code, output);
+        for vault in ["{}", other_code.as_str()] {
+            let files = [(first, output.as_str()), (FILE, vault)];
+            let unknown = vec![constructor, NotChecked::Files];
+            let all = format!("{first} {FILE}");
+            assert_eq!(verify("0.8.28", &files), (String::new(), unknown, all));
+        }
+    }
+
     #[test]
     fn a_submitter_cannot_unlock_bytes_the_source_fixes() {
         let fixture = fixtures().last().unwrap();

@@ -88,6 +88,9 @@ pub struct CompiledRuntime {
     pub compiler_version: String,
     /// The compiler puts no digest of the source into the code, so nothing at its end may differ.
     pub without_digest: bool,
+    /// Files of the submission that the contract may not use: those that the compiler does not name in
+    /// its metadata, or all but the file of the contract if it does not say.
+    pub maybe_unused: Vec<String>,
 }
 
 /// The same submission with white space at the end of each file. This changes the digests of the

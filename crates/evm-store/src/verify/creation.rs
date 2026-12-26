@@ -10,8 +10,8 @@ use super::compiler::CompiledRuntime;
 use super::solc::compile_creation_with_solc;
 use super::vyper::compile_creation_with_vyper;
 use super::{
-    Compilers, NotChecked, SubmissionBundle, VerificationReport, VerificationTier, compiler_mask,
-    is_vyper, read_open_values, read_other_digests, recompile, verify_recompiled,
+    Compilers, NotChecked, SubmissionBundle, VerificationReport, VerificationTier,
+    compile_and_compare, compiler_mask, is_vyper, read_open_values, read_other_digests,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -138,13 +138,13 @@ pub fn verify_submission_with_creation(
     compilers: &Compilers,
 ) -> Result<VerificationReport> {
     ensure!(!creation_code.is_empty(), "the creation code is empty");
-    let compiled = recompile(submission, target_runtime, compilers)?;
-    let report = verify_recompiled(target_runtime, &compiled);
+    let (compiled, report) = compile_and_compare(submission, target_runtime, compilers)?;
     let refused = |report: VerificationReport, why: &str| VerificationReport {
         accepted: false,
         tier: None,
         immutable_values: BTreeMap::new(),
         source_digests: BTreeMap::new(),
+        unused_files: Vec::new(),
         not_checked: Vec::new(),
         reason: format!("{}; {why}", report.reason),
         ..report
@@ -154,6 +154,8 @@ pub fn verify_submission_with_creation(
         return Ok(refused(report, why));
     }
 
+    // Without files that the contract does not use, as it is published.
+    let submission = &submission.without(&report.unused_files);
     let returned = Returned::new(submission, &compiled, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let matches = |compiled: &CompiledRuntime| compare(creation_code, compiled, &returned).matches;
