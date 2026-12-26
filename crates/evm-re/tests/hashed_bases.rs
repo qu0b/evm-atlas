@@ -282,7 +282,7 @@ fn a_mapping_in_the_order_of_solidity_rules_out_the_order_of_vyper() {
 }
 
 #[test]
-fn a_string_key_can_be_followed_by_a_slot_in_a_namespace() {
+fn a_string_key_can_be_followed_by_a_slot_that_is_a_hash() {
     // let start := calldataload(4), end := add(start, calldatasize()); mstore(end, <slot>)
     // In another block, where nobody knows that both are the same: sload(keccak256(start, end - start + 0x20))
     let program = |slot: [u8; 32], tail: &[u8]| {
@@ -292,11 +292,22 @@ fn a_string_key_can_be_followed_by_a_slot_in_a_namespace() {
         [&store, &len[..], &[SWAP1, KECCAK256], &READ, tail].concat()
     };
     let member = at(BASE, 4);
-    // The base has to occur in the code, or the word may be the end of a literal.
-    assert!(storage(&program(member, &[])).is_empty());
     let expected = [format!("map {} r", long(member))];
     assert_eq!(storage(&program(member, &BASE)), expected);
-    assert!(storage(&program([b'a'; 32], &BASE)).is_empty());
+    // Diamonds place structs at plain hashes, which nothing else in the code shows to be slots.
+    assert_eq!(storage(&program(member, &[])), expected);
+    // Other words end no key: texts, padded ones too, selectors, addresses, and small negative numbers.
+    let mut padded = [0; 32];
+    padded[..28].fill(b'a');
+    let mut selector = [0; 32];
+    selector[..4].copy_from_slice(&[0x08, 0xc3, 0x79, 0xa0]);
+    let mut address = [0; 32];
+    address[12..].copy_from_slice(&BASE[12..]);
+    let mut negative = [0xff; 32];
+    negative[31] = 0xe0;
+    for word in [[b'a'; 32], padded, selector, address, negative] {
+        assert!(storage(&program(word, &BASE)).is_empty(), "{word:x?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

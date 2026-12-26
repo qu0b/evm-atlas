@@ -8,7 +8,7 @@ use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
@@ -34,7 +34,8 @@ const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
 pub(super) struct Program<'a> {
     insns: &'a [Instruction],
     code: OnceCell<Vec<u8>>,
-    namespaces: OnceCell<BTreeSet<Word>>,
+    /// Words of the code that end with a zero byte and do not begin with one.
+    words_before_zero: OnceCell<HashSet<Word>>,
     hash_ends: OnceCell<BTreeMap<usize, Hashed>>,
     /// By the index of the first instruction of a block.
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
@@ -49,7 +50,7 @@ impl<'a> Program<'a> {
         Self {
             insns,
             code: OnceCell::new(),
-            namespaces: OnceCell::new(),
+            words_before_zero: OnceCell::new(),
             hash_ends: OnceCell::new(),
             tests: RefCell::new(HashMap::new()),
             hash_order,
@@ -98,11 +99,17 @@ impl<'a> Program<'a> {
     /// Whether `slot` belongs to a struct at an ERC-7201 namespace that occurs in the code, in a
     /// `PUSH32` or behind it.
     fn is_namespaced(&self, slot: &Word) -> bool {
-        let words = || self.code().array_windows().filter(|w| is_namespace(w));
-        let namespaces = self.namespaces.get_or_init(|| words().copied().collect());
         let mut base = *slot;
         base[31] = 0;
-        namespaces.contains(&base)
+        // Every function is explored with a `Program` of its own, and hostile code has thousands of them. So
+        // look at the code only for a word that can be one, and leave out no more than what is cheap to see.
+        let may_be_one = |w: &&Word| w[31] == 0 && w[0] != 0;
+        let words = || self.code().array_windows().filter(may_be_one);
+        let in_code = || {
+            self.words_before_zero
+                .get_or_init(|| words().copied().collect())
+        };
+        is_namespace(&base) && in_code().contains(&base)
     }
 
     /// Whether the two instructions in front of `pc` push literals, which are the operands at `pc`.
@@ -531,6 +538,77 @@ mod tests {
             }
             assert_eq!(state.stack.len(), MAX_STACK, "{push}");
         }
+    }
+
+    /// The walk of one function collects no facts, but tells its states apart by the addresses they hash.
+    #[test]
+    fn hashed_addresses_are_known_whether_or_not_facts_are_collected() {
+        // mstore(0, caller()) mstore(0x20, 7) keccak256(0, 0x40); keccak256(0x20, 0x20)
+        let code = hex::decode("335f52600760205260405f206020602020").unwrap();
+        let insns = crate::disasm::disassemble(&code);
+        let program = Program::new(&insns, HashOrder::default());
+        for mut facts in [None, Some(Facts::default())] {
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::at_start(), Exit::default());
+            for insn in &insns {
+                let facts = facts.as_mut();
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, facts);
+            }
+            let addresses = [state.pop(), state.pop()].map(|id| match values.get(id) {
+                AbsVal::Region(r) => Some((r.root, r.layout)),
+                _ => None,
+            });
+            let expected =
+                [Layout::Array, Layout::KeyThenSlot].map(|layout| Some((word(7), layout)));
+            assert_eq!(addresses, expected);
+        }
+    }
+
+    /// Words of which some can be ERC-7201 bases and some cannot, in a `PUSH32`, behind the code, and cut off.
+    #[test]
+    fn places_of_structs_are_found_as_a_plain_search_finds_them() {
+        let mut state = 7_u64;
+        let mut random = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut found, mut missed) = (0, 0);
+        for _ in 0..400 {
+            let words: [Word; 6] = std::array::from_fn(|kind| {
+                let mut word: Word = std::array::from_fn(|_| match kind {
+                    0..=2 => random(256) as u8,
+                    3 => random(5) as u8,
+                    _ => 0x61 + random(20) as u8,
+                });
+                word[0] *= random(4).min(1) as u8;
+                let last = random(3).saturating_sub(1) as u8;
+                word[if kind == 4 { 20 } else { 31 }..].fill(last);
+                word
+            });
+            let mut code = Vec::new();
+            for word in &words[..5] {
+                code.extend([0x7f, 0x00, 0x7e][random(3) as usize..].first());
+                code.extend(word);
+            }
+            code.truncate(code.len() - random(40) as usize);
+            let insns = crate::disasm::disassemble(&code);
+            let program = Program::new(&insns, HashOrder::default());
+            for mut slot in words {
+                slot[31] = random(3) as u8;
+                let is_base = |w: &Word| is_namespace(w) && w[..31] == slot[..31];
+                let expected = program.code().array_windows().any(is_base);
+                assert_eq!(
+                    program.is_namespaced(&slot),
+                    expected,
+                    "{}",
+                    hex::encode(&code)
+                );
+                *(if expected { &mut found } else { &mut missed }) += 1;
+            }
+        }
+        assert!(found > 200 && missed > 200, "{found} {missed}");
     }
 
     /// `fold` for a dividend or index `n & mask` or `first + (n & mask)` must cover each result.

@@ -8,7 +8,6 @@ use super::domain::{AbsState, AbsVal, MAX_STACK};
 use super::values::Values;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use std::collections::HashMap;
 
 const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
@@ -36,9 +35,11 @@ pub(super) struct Comparison {
 }
 
 /// Values of one block, named by the instruction that produced them. Items that were on the stack
-/// before get the names behind those.
+/// before get the names behind those, from the top down.
 pub(super) struct Names {
+    /// Without the items from before that no instruction has moved yet. They lie below.
     stack: Vec<usize>,
+    /// Name of the first item below `stack`.
     next_entry: usize,
 }
 
@@ -60,12 +61,7 @@ impl Names {
                 let copy = self.at(usize::from(op - 0x80));
                 self.stack.push(copy);
             }
-            op @ 0x90..=0x9f => {
-                let depth = usize::from(op - 0x8f);
-                self.at(depth);
-                let top = self.stack.len() - 1;
-                self.stack.swap(top, top - depth);
-            }
+            op @ 0x90..=0x9f => self.swap(0, usize::from(op - 0x8f)),
             _ => {
                 for i in 0..usize::from(insn.opcode.inputs) {
                     let operand = self.pop();
@@ -81,19 +77,45 @@ impl Names {
         operands
     }
 
-    /// Name of the item at `depth`, after making sure the stack is known that deep.
-    fn at(&mut self, depth: usize) -> usize {
-        while self.stack.len() <= depth {
-            self.stack.insert(0, self.next_entry);
-            self.next_entry += 1;
+    /// Name of the item at `depth`.
+    fn at(&self, depth: usize) -> usize {
+        let written = self.stack.len();
+        match written.checked_sub(depth + 1) {
+            Some(at) => self.stack[at],
+            None => self.next_entry + (depth - written),
         }
-        self.stack[self.stack.len() - 1 - depth]
+    }
+
+    /// The depths at which `name` lies, as far as values are tracked.
+    fn copies(&self, name: usize) -> impl Iterator<Item = usize> {
+        let written = self.stack.iter().rev().enumerate();
+        let written = written.filter(move |(_, of)| **of == name);
+        let copies = written.map(|(depth, _)| depth);
+        copies
+            .chain(self.untouched(name))
+            .take_while(|&depth| depth < MAX_STACK)
+    }
+
+    /// The depth of an item from before that no instruction has moved.
+    fn untouched(&self, name: usize) -> Option<usize> {
+        let below = name.checked_sub(self.next_entry)?;
+        Some(self.stack.len() + below)
+    }
+
+    fn swap(&mut self, upper: usize, lower: usize) {
+        let missing = (lower + 1).saturating_sub(self.stack.len());
+        let end = self.next_entry + missing;
+        self.stack.splice(..0, (self.next_entry..end).rev());
+        self.next_entry = end;
+        let top = self.stack.len() - 1;
+        self.stack.swap(top - upper, top - lower);
     }
 
     fn pop(&mut self) -> usize {
-        let name = self.at(0);
-        self.stack.pop();
-        name
+        self.stack.pop().unwrap_or_else(|| {
+            self.next_entry += 1;
+            self.next_entry - 1
+        })
     }
 }
 
@@ -141,31 +163,40 @@ impl BlockTest {
         }
         let last = block.last().zip(operands.last());
         let jump = last.filter(|(insn, _)| insn.opcode.byte == JUMPI);
-        let mut condition = jump.map_or(usize::MAX, |(_, [_, condition])| *condition);
+        let Some((_, &[_, mut condition])) = jump else {
+            return Self::default();
+        };
 
         let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
-        // A block can hold thousands of items and as many `ISZERO`, so do not search the stack for each.
-        let mut depths: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (depth, name) in names.stack.iter().rev().take(MAX_STACK).enumerate() {
-            depths.entry(*name).or_default().push(depth);
+        let mut chain = vec![condition];
+        while opcode(condition) == Some(ISZERO) {
+            condition = operands[condition][0];
+            chain.push(condition);
         }
-        let copies = |of: usize| depths.get(&of).cloned().unwrap_or_default();
-        let mut test = Self::default();
-        loop {
-            let copies = copies(condition);
+        // A block can hold thousands of `ISZERO`, so do not search the stack for each. Every one of them
+        // comes behind its operand, and only the innermost condition can be from before the block.
+        let innermost = chain.len() - 1;
+        let mut copies = vec![Vec::new(); chain.len()];
+        for (depth, name) in names.stack.iter().rev().take(MAX_STACK).enumerate() {
+            if let Ok(at) = chain[..innermost].binary_search_by(|of| name.cmp(of)) {
+                copies[at].push(depth);
+            }
+        }
+        copies[innermost].extend(names.copies(condition));
+        let mut test = Self {
+            is_negated: innermost % 2 == 1,
+            ..Self::default()
+        };
+        for (at, (&of, copies)) in chain.iter().zip(copies).enumerate() {
             if !copies.is_empty() {
                 test.conditions.push(Condition {
                     copies,
-                    is_negated: test.is_negated,
-                    is_flag: matches!(opcode(condition), Some(LT..=EQ | ISZERO)),
+                    is_negated: at % 2 == 1,
+                    is_flag: matches!(opcode(of), Some(LT..=EQ | ISZERO)),
                 });
             }
-            if opcode(condition) != Some(ISZERO) {
-                break;
-            }
-            test.is_negated = !test.is_negated;
-            condition = operands[condition][0];
         }
+        let copies = |of: usize| names.copies(of).collect();
         if let Some(op @ (LT | GT)) = opcode(condition) {
             test.comparison = Some(Compared {
                 pc: block[condition].pc,
@@ -281,4 +312,113 @@ pub(super) fn assume(
         return;
     };
     narrow(&test.copies[lesser], &|v| v.at_most(high));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disasm::disassemble;
+
+    /// Copies, whether it is negated, and whether it is a flag.
+    type Found = Vec<(Vec<usize>, bool, bool)>;
+
+    /// The same by a stack that holds every item from before the block, searched for each question. Also the
+    /// copies of what the innermost condition compares, whether it is negated, and whether it is from before.
+    fn searched(block: &[Instruction]) -> (Found, Option<[Vec<usize>; 2]>, bool, bool) {
+        let mut stack: Vec<usize> = (block.len()..block.len() + 2_000).rev().collect();
+        let mut operands = Vec::new();
+        for (name, insn) in block.iter().enumerate() {
+            let top = stack.len() - 1;
+            operands.push([stack[top], stack[top - 1]]);
+            match (insn.opcode.byte, insn.opcode.outputs) {
+                (op @ 0x80..=0x8f, _) => stack.push(stack[top - usize::from(op - 0x80)]),
+                (op @ 0x90..=0x9f, _) => stack.swap(top, top - usize::from(op - 0x8f)),
+                (_, outputs) => {
+                    stack.truncate(stack.len() - usize::from(insn.opcode.inputs));
+                    stack.extend((outputs > 0).then_some(name));
+                }
+            }
+        }
+        let copies = |of: usize| {
+            let depths = stack.iter().rev().take(MAX_STACK).enumerate();
+            depths
+                .filter(|(_, name)| **name == of)
+                .map(|(depth, _)| depth)
+                .collect()
+        };
+        let mut found = Vec::new();
+        let mut of = operands[block.len() - 1][1];
+        let mut is_negated = false;
+        loop {
+            let op = block.get(of).map(|insn| insn.opcode.byte);
+            let copies_of: Vec<usize> = copies(of);
+            if !copies_of.is_empty() {
+                found.push((
+                    copies_of,
+                    is_negated,
+                    matches!(op, Some(LT | GT | EQ | ISZERO)),
+                ));
+            }
+            if op != Some(ISZERO) {
+                let compared = matches!(op, Some(LT | GT)).then(|| operands[of].map(copies));
+                return (found, compared, is_negated, op.is_none());
+            }
+            of = operands[of][0];
+            is_negated = !is_negated;
+        }
+    }
+
+    #[test]
+    fn copies_of_a_condition_are_where_a_search_finds_them() {
+        let mut state = 1_u64;
+        let mut random = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut chains, mut comparisons, mut from_before) = (0, 0, 0);
+        for _ in 0..10_000 {
+            let mut code = Vec::new();
+            let mut some = |code: &mut Vec<u8>, count: u64| {
+                for _ in 0..count {
+                    code.push(match random(9) {
+                        0 | 1 => 0x80 + random(16) as u8,
+                        2..=4 => 0x90 + random(16) as u8,
+                        5 => 0x50,
+                        6 => [LT, GT][random(2) as usize],
+                        7 => ISZERO,
+                        _ => PUSH0,
+                    });
+                }
+                random(4)
+            };
+            let count = some(&mut code, 0) * 8;
+            let mut left = some(&mut code, count);
+            while left > 0 {
+                code.extend([0x80, ISZERO]);
+                left -= 1;
+                if some(&mut code, 0) == 0 {
+                    some(&mut code, 2);
+                }
+            }
+            code.extend([PUSH0, JUMPI]);
+            let block = disassemble(&code);
+            let test = BlockTest::new(&block);
+            let conditions = test.conditions.iter();
+            let found: Found = conditions
+                .map(|c| (c.copies.clone(), c.is_negated, c.is_flag))
+                .collect();
+            let (expected, compared, is_negated, is_from_before) = searched(&block);
+            assert_eq!(found, expected, "{}", hex::encode(&code));
+            let copies = test.comparison.map(|compared| compared.copies);
+            assert_eq!(copies, compared, "{}", hex::encode(&code));
+            assert_eq!(test.is_negated, is_negated, "{}", hex::encode(&code));
+            chains += usize::from(found.len() > 1);
+            comparisons += usize::from(copies.is_some_and(|[a, b]| !a.is_empty() || !b.is_empty()));
+            from_before += usize::from(is_from_before && !found.is_empty());
+        }
+        let seen = [chains, comparisons, from_before];
+        assert!(seen.iter().all(|&n| n > 300), "{seen:?}");
+    }
 }

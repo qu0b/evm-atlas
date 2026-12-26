@@ -574,12 +574,16 @@ impl<T: Copy + PartialEq> SlotMap<T> {
         self.0.iter().copied()
     }
 
-    /// Removes the entries at `start..end`, and adds `entry`, which lies there, unless there would be
-    /// more than `limit`.
+    /// Removes the entries at `start..end`, and adds `entry`, which lies there. If there are more than
+    /// `limit` then, the last one is forgotten.
+    ///
+    /// Compilers keep the operands of hashes, the pointer to free memory, and return addresses at low
+    /// offsets. Higher ones belong to the heap, and a few large structs there have more words than `limit`.
     fn replace(&mut self, start: u64, end: u64, entry: Option<(u16, T)>, limit: usize) {
         let from = self.0.partition_point(|e| u64::from(e.0) < start);
         let to = self.0.partition_point(|e| u64::from(e.0) < end);
-        let entry = entry.filter(|_| self.0.len() - (to - from) < limit);
+        let is_last = to == self.0.len();
+        let entry = entry.filter(|_| self.0.len() - (to - from) < limit || !is_last);
         match (&self.0[from..to], entry) {
             ([], None) => return,
             // Most stores change a word that is known already.
@@ -596,7 +600,7 @@ impl<T: Copy + PartialEq> SlotMap<T> {
         }
         let (before, after) = (&self.0[..from], &self.0[to..]);
         let entries = before.iter().chain(entry.as_ref()).chain(after);
-        self.0 = entries.copied().collect();
+        self.0 = entries.copied().take(limit).collect();
     }
 }
 
@@ -758,6 +762,7 @@ impl AbsState {
         }
         self.last_store = None;
         self.last_store_at = None;
+        let limit = MAX_CONST_MEM_ENTRIES;
         let (start, end) = match offset.range() {
             Some((low, high)) => {
                 // An offset beyond `u64` cannot alias a tracked slot.
@@ -770,19 +775,21 @@ impl AbsState {
             None if private.is_empty() => (0, u64::MAX),
             None => {
                 // The word at the end is private if all of it is.
-                self.const_mem.replace(0, private.start, None, 0);
-                self.mem_returns.replace(0, private.start, None, 0);
+                self.const_mem.replace(0, private.start, None, limit);
+                self.mem_returns.replace(0, private.start, None, limit);
                 let end = private.end.saturating_sub(31);
                 (end.max(private.start), u64::MAX)
             }
         };
-        let limit = MAX_CONST_MEM_ENTRIES;
         let value = word.map(|(slot, value, _)| (slot, value));
         self.const_mem.replace(start, end, value, limit);
         // A word that did not fit is not tracked as a return address either.
         let tracked = word.filter(|w| self.const_mem.get(u64::from(w.0)).is_some());
         let pc = tracked.and_then(|(slot, _, pc)| Some((slot, pc?)));
         self.mem_returns.replace(start, end, pc, limit);
+        // Nor is one that had to make room.
+        let forgotten = self.const_mem.0.last().map_or(0, |e| u64::from(e.0) + 1);
+        self.mem_returns.replace(forgotten, u64::MAX, None, limit);
     }
 
     /// The hash of a constant string. Before 0.6.12, solc computes slots like `keccak256("..")`, which
@@ -920,10 +927,24 @@ impl AbsState {
                     // hashed range, and it is not the end of a text of whole words.
                     let is_text = |w: &AbsVal| {
                         let printable = |b: &u8| matches!(b, 0x20..0x7f);
-                        w.as_word32().is_none_or(|w| w.iter().all(printable))
+                        // The last word of a text ends with zeros.
+                        let is_text = |w: Word| {
+                            let end = w.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+                            w[..end].iter().all(printable)
+                        };
+                        w.as_word32().is_none_or(is_text)
                     };
                     let slot = last_store.map(AbsVal::element_base);
-                    let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
+                    // If the end is not certain, a number between those that compilers count and hashes says
+                    // too little. Eight zeros in a row are of a selector, an address, or a short text.
+                    let is_hash = |w: &AbsVal| {
+                        w.as_word32().is_some_and(|w| {
+                            let (parts, _) = w.as_chunks::<8>();
+                            parts.iter().all(|part| ![[0; 8], [0xff; 8]].contains(part))
+                        })
+                    };
+                    let is_placed = |w: &AbsVal| (ends_there || is_hash(w)) && !is_text(w);
+                    let slot = slot.filter(|w| is_slot(w) || is_placed(w));
                     root(slot, Layout::KeyThenSlot, false)
                         .filter(|r| may_be_zero || r.root != [0; 32])
                 })
@@ -1449,6 +1470,52 @@ mod tests {
     }
 
     #[test]
+    fn low_words_are_kept_when_memory_is_full() {
+        let mut random = 1_u64;
+        let mut random = |below: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            (random >> 33) % below
+        };
+        let (mut forgotten, mut returns) = (0, 0);
+        for _ in 0..40 {
+            // 0x30 and 0x31 are return addresses.
+            let mut values = Values::new([3 << 48].into(), BTreeSet::new());
+            let mut state = AbsState::new();
+            // Every word that was written, without a limit.
+            let mut written = BTreeMap::new();
+            for _ in 0..600 {
+                let at = 0x20 * random(300) + if random(20) == 0 { random(32) } else { 0 };
+                written.retain(|&word: &u64, _| word.abs_diff(at) >= 0x20);
+                let value = match random(10) {
+                    0 => AbsVal::Top,
+                    n => AbsVal::from_u64(0x28 + n),
+                };
+                let id = values.id(value);
+                state.store_word(AbsVal::from_u64(at), id, &values, &(0..0));
+                if !value.is_unknown() {
+                    written.insert(at, id);
+                    let lower = written.range(..at).count();
+                    let is_known = state.const_mem.get(at) == Some(id);
+                    assert!(is_known || lower >= MAX_CONST_MEM_ENTRIES, "{at:#x}");
+                }
+                let known: Vec<_> = state.const_mem.iter().collect();
+                assert!(known.len() <= MAX_CONST_MEM_ENTRIES);
+                assert!(known.is_sorted_by_key(|e| e.0));
+                for (at, id) in &known {
+                    assert_eq!(written.get(&u64::from(*at)), Some(id), "{at:#x}");
+                }
+                forgotten += usize::from(known.len() < written.len());
+                let is_return = |id| matches!(values.get(id).as_u64(), Some(0x30 | 0x31));
+                let expected = known.iter().filter(|e| is_return(e.1)).map(|e| e.0);
+                let found: Vec<_> = state.mem_returns.iter().map(|e| e.0).collect();
+                assert_eq!(found, expected.collect::<Vec<_>>());
+                returns += found.len();
+            }
+        }
+        assert!(forgotten > 1_000 && returns > 1_000);
+    }
+
+    #[test]
     fn a_block_is_entered_with_the_constants_of_all_contexts() {
         let word = |n: u64| AbsVal::from_u64(n).as_word32().unwrap();
         let number = AbsVal::from_u64;
@@ -1525,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_map_changes_words_but_adds_none() {
+    fn a_full_map_only_adds_words_in_front_of_others() {
         let mut map = SlotMap::new();
         for slot in [0, 0x20, 0x40] {
             map.replace(slot, slot + 32, Some((slot as u16, 1)), 2);
@@ -1536,5 +1603,8 @@ mod tests {
         // The overlapped word goes even if its successor does not fit.
         map.replace(0x20, 0x40, Some((0x21, 3)), 1);
         assert_eq!(entries(&map), [(0, 1)]);
+        map.replace(0x40, 0x60, Some((0x40, 4)), 2);
+        map.replace(0x20, 0x40, Some((0x20, 5)), 2);
+        assert_eq!(entries(&map), [(0, 1), (0x20, 5)]);
     }
 }

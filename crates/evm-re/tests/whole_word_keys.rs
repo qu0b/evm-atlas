@@ -44,9 +44,11 @@ fn compiled_keys_are_found_and_encoded_addresses_are_not() {
                 assert_eq!(slots, [("0x0".into(), false)], "{label}")
             }
             // Via-IR stores the slot in a helper that several mappings share, so it is not known to end the
-            // range. The optimizer computes the hash of the literal key.
-            ("WholeWordKeyProbe", "via-ir") => assert!(found.is_empty(), "{label}"),
-            ("WholeWordKeyProbe", "via-ir-optimized") => assert_eq!(found, [PLACED], "{label}"),
+            // range. That is enough for a slot that looks like a hash only. The optimizer computes the hash of
+            // the literal key.
+            ("WholeWordKeyProbe", "via-ir" | "via-ir-optimized") => {
+                assert_eq!(found, [PLACED], "{label}")
+            }
             ("WholeWordKeyProbe", _) => assert_eq!(found, ["0x1", PLACED, "0x2", "0x3"], "{label}"),
             (other, _) => panic!("unknown contract {other}"),
         }

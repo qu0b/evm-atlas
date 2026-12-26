@@ -7,14 +7,19 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use std::collections::BTreeMap;
 
+mod timing;
+
 const ADD: u8 = 0x01;
 const LT: u8 = 0x10;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const SHL: u8 = 0x1b;
+const SHR: u8 = 0x1c;
+const KECCAK256: u8 = 0x20;
 const CALLER: u8 = 0x33;
 const CALLVALUE: u8 = 0x34;
+const CALLDATALOAD: u8 = 0x35;
 const TIMESTAMP: u8 = 0x42;
 const POP: u8 = 0x50;
 const MLOAD: u8 = 0x51;
@@ -192,6 +197,98 @@ fn facts_are_found_behind_more_states_than_the_dispatcher_run_has() {
 fn facts_have_a_budget_too() {
     // The code behind the branches is still read, but on its own, where the slot is unknown.
     assert_eq!(value_slots(&slot_behind_branches(14)), [""; 0]);
+}
+
+/// Pushes the selector and jumps to `f0`, `f1` and so on, one for each function.
+fn dispatcher(functions: usize) -> Code {
+    let mut code = Code::default();
+    code.push(0).ops(&[CALLDATALOAD]).push(0xe0).ops(&[SHR]);
+    for i in 0..functions {
+        let selector = 0x1000_0000 + u32::try_from(i).expect("few functions");
+        code.ops(&[DUP1, 0x63]).ops(&selector.to_be_bytes());
+        code.ops(&[EQ]).push_label(&format!("f{i}")).ops(&[JUMPI]);
+    }
+    code.ops(&[STOP]);
+    code
+}
+
+/// Six functions that write to slots of their own and emit events of their own, both in code they share. The
+/// first one reads its slot and its topic from the call data if they are not `known`. One more function has
+/// `levels` branches.
+fn joined_functions(known: bool, levels: usize) -> Vec<u8> {
+    let mut code = dispatcher(7);
+    for i in 0..6_u8 {
+        code.label(&format!("f{i}"));
+        // Computed, because the literals of topics tell states apart.
+        code.ops(&[0x7f]).ops(&[0x5a; 32]).push(i).ops(&[ADD]);
+        code.ops(&[TIMESTAMP]);
+        match i {
+            0 if !known => code
+                .ops(&[POP, POP])
+                .push(4)
+                .ops(&[CALLDATALOAD, DUP1, DUP1]),
+            _ => code.push(0x20 + i),
+        };
+        code.push_label("write").ops(&[JUMP]);
+    }
+    code.label("write").ops(&[SSTORE]);
+    code.push(0).push(0).ops(&[LOG1, STOP]);
+    code.label("f6");
+    branches(&mut code, levels);
+    code.ops(&[STOP]);
+    code.finish()
+}
+
+#[test]
+fn what_was_found_before_the_functions_are_joined_is_kept() {
+    let found = |known, levels| {
+        let report = analyze_bytecode(&joined_functions(known, levels)).0;
+        let slots = report.symbolic.storage_slots.into_iter();
+        let events = report.dispatch.events.into_iter();
+        let mut last_bytes: Vec<_> = events.map(|e| e.topic0[64..].to_string()).collect();
+        last_bytes.sort();
+        (slots.map(|s| s.slot).collect::<Vec<_>>(), last_bytes)
+    };
+    let slots = ["0x20", "0x21", "0x22", "0x23", "0x24", "0x25"];
+    let events = ["5a", "5b", "5c", "5d", "5e", "5f"];
+    // With few branches the functions are told apart until the end.
+    for levels in [1, 12] {
+        let all = (
+            slots.map(String::from).to_vec(),
+            events.map(String::from).to_vec(),
+        );
+        assert_eq!(found(true, levels), all, "{levels}");
+        let others = (all.0[1..].to_vec(), all.1[1..].to_vec());
+        assert_eq!(found(false, levels), others, "{levels}");
+    }
+}
+
+/// 200 functions that apply `op` to two words in memory, the second of which is no slot that a compiler
+/// numbers, in front of code whose every other word could be a hash.
+fn functions_with(op: u8) -> Vec<u8> {
+    let mut code = dispatcher(200);
+    for i in 0..200 {
+        code.label(&format!("f{i}")).push(1).push(0).ops(&[MSTORE]);
+        code.ops(&[0x7f]).ops(&[0x8f; 32]).push(0x20).ops(&[MSTORE]);
+        code.push(0x40).push(0).ops(&[op, SLOAD, STOP]);
+    }
+    let mut code = code.finish();
+    while code.len() < 24_576 {
+        code.extend([0x60 + (code.len() / 2 % 16) as u8, 0]);
+    }
+    code
+}
+
+#[test]
+fn the_code_is_not_searched_once_per_function() {
+    let [hashes, adds] = [KECCAK256, ADD].map(|op| {
+        let code = functions_with(op);
+        let (report, time) = timing::timed(|| analyze_bytecode(&code).0);
+        assert_eq!(report.dispatch.functions.len(), 200);
+        time
+    });
+    // One search takes about three times as long as everything else here, and 200 of them 180 times.
+    assert!(hashes < 20 * adds, "{hashes:?} and {adds:?}");
 }
 
 /// Stores a text of `len` bytes in slot 0x2a, behind branches that take more states than the dispatcher run
