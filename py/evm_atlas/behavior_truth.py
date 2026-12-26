@@ -827,7 +827,7 @@ def judge_writes(pairs: Iterable[list[Outcome] | Refusal]) -> str:
 def cleans_flags(stratum: str, release: str | None = None) -> bool:
     """Whether this compiler makes any `bool` that it has read 0 or 1 before it uses it.
 
-    Those before 0.4.4 were not tried, and Vyper and Solar do not. Code that names its own compiler
+    Vyper does not. Solc before 0.4.4 was not tried, and Solar with few functions. Code that names its own compiler
     is from 0.5.9 or later.
     """
     version = tuple(map(int, re.findall(r"\d+", release or "")[:3]))

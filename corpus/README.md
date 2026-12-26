@@ -245,8 +245,9 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     it. `doubled` counts these functions, and `wrong` ones are also in the total. In `refused`, `only a flag` counts
     calls in which the skeleton read a real flag as a number, which does no harm.
     - Not noticed: two numbers that are only compared with each other, and numbers that the original code refuses to
-      be 2. Not tried: solc before 0.4.4, Vyper, Solar, code that
-      does not name its compiler, and traced calls.
+      be 2. Left out: Vyper, which returns and logs a `bool` as it
+      is stored, solc before 0.4.4 and Solar, which were hardly tried, code that does not name its compiler, and traced
+      calls.
     - False alarm: inline assembly that uses a `bool` from storage as it is, as in `mul(amount, isOpen)`.
   - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So each
     function gets up to 8 more rounds: the operands that the **original** code compares are

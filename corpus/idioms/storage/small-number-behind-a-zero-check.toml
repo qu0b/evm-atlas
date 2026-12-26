@@ -25,7 +25,7 @@ that is wrong turns the value into 1 as soon as Solidity reads it, so each funct
 counterexamples = [
   "`require(open); return prices[open ? 1 : 0];` has the same zero check and is a real flag: the key is a constant on each path, or `ISZERO ISZERO` of the byte.",
   "`assembly { r := mul(amount, open) }` uses a flag as it is. Only assembly does.",
-  "Vyper and Solar store and return a `bool` without cleaning it, so a raw byte says nothing there.",
+  "Vyper returns and logs a `bool` as it is stored (0.2.16, 0.3.10, 0.4.3), so a raw word says nothing there. Solar 0.3.1 cleans it as solc does.",
 ]
 
 # Compiled without metadata. #353 at 92c660b declares `slot_0` of the second build as a `bool`.
