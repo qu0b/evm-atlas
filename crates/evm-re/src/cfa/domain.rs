@@ -452,6 +452,20 @@ impl AbsVal {
         Some(AbsVal::between(0, high, 0, origin))
     }
 
+    /// `SHR(distance, self)` of an unknown word: a number of the bits that are left, as after a mask.
+    /// `words[uint8(key) / 4]` with a `bytes1 key` is only shifted, never masked.
+    pub(super) fn upper_bits(self, distance: Self) -> Option<Self> {
+        let distance = u32::try_from(distance.as_word32().and(distance.range())?.1).ok()?;
+        let origin = match self {
+            AbsVal::Top => Origin::Masked,
+            AbsVal::Varying => Origin::Varying,
+            _ => return None,
+        };
+        // Bounds have 128 bits. From 256 on, nothing is left.
+        let high = u128::MAX.checked_shr(distance.checked_sub(128)?)?;
+        Some(AbsVal::between(0, high, 0, origin))
+    }
+
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
     pub(super) fn fold_element(a: Self, b: Self) -> Option<Self> {
         // `n - 1` is the sum of `n` and a word that starts with ones.
