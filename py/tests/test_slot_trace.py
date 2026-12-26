@@ -200,7 +200,10 @@ def test_an_array_whose_length_was_read_too():
     # Both constants are behind the code, and nothing says that the first one is a slot.
     base = NAMESPACE + 0x1F
     code = b"\xfe" + word(base) + word(keccak(word(base))) + SOLC
-    elements = [keccak(word(base)) + index for index in (0, 1, 255)]
+    # One element in 256 looks like the base of an ERC-7201 namespace, whose low byte is zero.
+    rounded = 256 - keccak(word(base)) % 256
+    elements = [keccak(word(base)) + index for index in (0, 1, rounded, 255)]
+    assert elements[2] % 256 == 0
     assert fold(code, values=[base, *elements]) == {"mappings": set(), "values": {base}}
     assert fold(code, values=elements) == {"mappings": set(), "values": set(elements)}
 

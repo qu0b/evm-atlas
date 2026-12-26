@@ -209,10 +209,7 @@ def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[i
     pairs of constants from the code reproduces it.
     """
     hashes = {
-        slot
-        for slots in found.values()
-        for slot in slots - _PROXY_SLOTS
-        if slot >= _MAX_OFFSET and slot & 0xFF  # ERC-7201 clears the low byte
+        slot for slots in found.values() for slot in slots - _PROXY_SLOTS if slot >= _MAX_OFFSET
     }
     if not hashes:
         return found
