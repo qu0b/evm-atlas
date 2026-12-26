@@ -127,6 +127,12 @@ def neighbours(selector: str) -> list[str]:
     return [f"0x{other:08x}" for other in (*near, value ^ 1 << 31)]
 
 
+def same_list(selector: str) -> set[str]:
+    """Selectors that Vyper looks for in the same list as this one, for each number of lists up to 255."""
+    value = int(selector, 16)
+    return {f"0x{(value + lists * 65_537) % (1 << 32):08x}" for lists in range(23, 256)}
+
+
 class Attempt(NamedTuple):
     """The circumstances in which selectors are called. `filled` slots, which were empty, are not, or
     the whole storage is empty.
@@ -255,10 +261,20 @@ def overlooked(
     Only a stranger calls them, once. Most constants are no selector of the contract, and trying each
     in all circumstances would take longer than everything else. The storage is empty, because a
     diamond knows the selectors that are stored there, which no analysis of the code can find.
+
+    What seems to be one is asked again together with those that a table of Vyper sends the same way.
+    Hardly anything is, so this can be more thorough than for the functions that the engine reports.
     """
     unnamed = possible_selectors(code) - known
     alone = Attempt(without_storage=True)
-    return answered(rpc, account, code, unnamed, known, block, only=alone)
+    found = answered(rpc, account, code, unnamed, known, block, only=alone)
+    for selector in sorted(found or ()):
+        others = same_list(selector)
+        again = answered(rpc, account, code, {selector}, known, block, only=alone, controls=others)
+        if again is None:
+            return None
+        found = found - {selector} | again
+    return found
 
 
 def answered(
@@ -270,6 +286,7 @@ def answered(
     block: int,
     *,
     only: Attempt | None = None,
+    controls: Iterable[str] = (),
 ) -> set[str] | None:
     """Return those of the `asked` selectors that the code tells from unknown ones.
 
@@ -280,7 +297,8 @@ def answered(
     - in a transaction of their own, as an earlier call can leave a lock in transient storage;
     - by each address that the code knows, or in a transaction that it started.
 
-    With `only`, they are called in no other circumstances than those.
+    With `only`, they are called in no other circumstances than those. `controls` are more selectors to
+    compare with.
     """
     rng = random.Random(account)
     some = [f"0x{rng.getrandbits(32):08x}" for _ in range(_RANDOM_CONTROLS)]
@@ -291,7 +309,7 @@ def answered(
         attempt = attempts.pop(0)
         # A transaction for each is slow, and the jumps that all of them took before still count.
         unknown = set(some[:4] if attempt.together == 1 else some)
-        unknown |= {other for selector in left for other in neighbours(selector)}
+        unknown |= {other for selector in left for other in neighbours(selector)}.union(controls)
         unknown -= known | asked
         # By turns, so that each transaction starts with an unknown one. Some contracts do something for
         # the first call only, such as paying a new caller.

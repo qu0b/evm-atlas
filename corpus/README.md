@@ -292,7 +292,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - What a call does after it passes its selector on does not count, as that can depend on the implementation of
     a proxy. A selector that only the storage knows, as in a diamond, is not overlooked.
   - Vyper chooses a list by the remainder of the selector. With more than 22 lists, a false function can seem
-    to exist.
+    to exist. Overlooked ones are asked again with controls for up to 255 lists.
 - `source-eval` looks for the events and errors that an ABI does not list in the contract's sources, which it
   gets from Sourcify. ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
   is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision

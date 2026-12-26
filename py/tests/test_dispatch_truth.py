@@ -220,6 +220,24 @@ def test_choosing_a_list_by_the_remainder_is_not_a_comparison():
     assert 0 < wrongly_found(67) < 33
 
 
+@pytest.mark.parametrize("lists", [67, 101, 254])
+def test_a_constant_with_a_list_of_its_own_is_not_overlooked(lists):
+    # The contract from above, with a constant behind it such as the seconds of a week.
+    head = bytes.fromhex(f"60{lists:02x}60003560e01c068001600f0156" + "5b00" * lists)
+
+    def code(value):
+        return head + b"\x63" + value.to_bytes(4, "big")
+
+    values = range(0x93A80, 0x93A80 + 9)
+    by_chance = [v for v in values if answered(Node(), A, code(v), {hex8(v)}, set(), 30_000_000)]
+    assert by_chance  # otherwise this shows nothing
+    assert not [v for v in by_chance if overlooked(Node(), A, code(v), set(), 30_000_000)]
+
+
+def hex8(value):
+    return f"0x{value:08x}"
+
+
 def test_many_selectors_are_asked_in_several_calls():
     selectors = [f"0x{0x1000 + 16 * n:08x}" for n in range(100)]
     node = Node()

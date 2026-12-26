@@ -15,6 +15,11 @@
     this finds four functions that `main` misses, three times the `masterCopy()` of Safe's proxies.
   - It confirmed a function that does not exist, `0x00000000` of a proxy: the last jump of a proxy depends on
     whether the implementation knows the selector.
+  - It called the functions in question first, and some contracts do something for the first call only.
+- The search for overlooked functions on 4,246 dev contracts, 93,134 functions: none. The first run named nine
+  constants of Vyper contracts, such as the seconds of a week. Each had a list of the selector table to itself.
+- Not explained: one overlooked function on the created half of the holdout, for `main` and the merge alike. It
+  may only be looked at when dev shows one.
 - Killed by: -
 - Worth retrying: yes, with new blocks. It needs no ABI and no quota, and every draw is new code.
 - Traps:
