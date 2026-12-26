@@ -1,0 +1,61 @@
+# A number of one byte that the code asks for zero before it uses it, as it does with a flag.
+id = "small-number-behind-a-zero-check"
+license = "MIT"
+compilers = ["solc"]
+
+mechanism = """
+`if (bits == 0) return 9;` and `if (!open) return 9;` compile to the same code: the byte is taken out of its slot with
+`AND 0xff`, and `ISZERO` or a jump looks whether it is zero. Only what happens to the byte afterwards tells a `uint8`
+from a `bool`. solc cleans a `bool` with `ISZERO ISZERO` before it returns, stores, hashes, logs, or compares it, and
+Solidity has no arithmetic on it at all. So the raw byte is a number wherever it is
+
+- the amount of a shift (`SHL`, `SHR`), a factor of `MUL`, or the divisor of `DIV`, which before 0.8 have no check
+  around them that would show a number,
+- written to memory, whatever hashes, logs, returns, or passes on that memory later,
+- written to another variable, or compared with anything but zero.
+"""
+
+rule = """
+A zero check is no evidence for a `bool`, because numbers have it as well. Claim one only if every use of the variable
+is known and all of them treat it as a flag. A use that was not followed, for example because many functions return
+through the same code, may be the one that shows a number: declare a `uint8` then, which is right for both. A `bool`
+that is wrong turns the value into 1 as soon as Solidity reads it, so each function that uses it does something else.
+"""
+
+counterexamples = [
+  "`require(open); return prices[open ? 1 : 0];` has the same zero check and is a real flag: the key is a constant on each path, or `ISZERO ISZERO` of the byte.",
+  "`assembly { r := mul(amount, open) }` uses a flag as it is. Only assembly does.",
+  "Vyper and Solar store and return a `bool` without cleaning it, so a raw byte says nothing there.",
+]
+
+# Compiled without metadata. #353 at 92c660b declares `slot_0` of the second build as a `bool`.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = [1]
+values = [0]
+types = { "0.0" = "uint8", "0.1" = "uint8", "0.2" = "bool", "1.0" = "mapping(uint256 => uint256)" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+contract SmallNumbers {
+    uint8 internal bits;
+    uint8 internal level;
+    bool internal open;
+    mapping(uint256 => uint256) internal prices;
+    function shifted(uint256 a) external view returns (uint256) {
+        if (bits == 0) return 9;
+        return a << bits;
+    }
+    function price() external view returns (uint256) {
+        require(level != 0);
+        return prices[level];
+    }
+    function flagged() external view returns (uint256) {
+        require(open);
+        return prices[open ? 1 : 0];
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b506004361061003f575f3560e01c8063353b351d146100435780639b3117e614610068578063a035b1fe14610070575b5f5ffd5b61005661005136600461010d565b610078565b60405190815260200160405180910390f35b610056610096565b6100566100dd565b5f805460ff16810361008c57506009919050565b505f5460ff161b90565b5f805462010000900460ff166100aa575f5ffd5b5f80546001919062010000900460ff166100c4575f6100c7565b60015b60ff1681526020019081526020015f2054905090565b5f8054610100900460ff1681036100f2575f5ffd5b505f8054610100900460ff1681526001602052604090205490565b5f6020828403121561011d575f5ffd5b503591905056"
+runtime_via_ir = "0x60808060405260043610156011575f80fd5b5f3560e01c908163353b351d1460b0575080639b3117e614606e5763a035b1fe146039575f80fd5b34606a575f366003190112606a5760ff5f5460081c168015606a575f526001602052602060405f2054604051908152f35b5f80fd5b34606a575f366003190112606a5760ff5f5460101c168015606a571560a95760ff60015b165f526001602052602060405f2054604051908152f35b60ff5f6092565b34606a576020366003190112606a5760209060cb60043560cf565b8152f35b60ff5f5416801560dd571b90565b505060099056"
