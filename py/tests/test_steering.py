@@ -462,6 +462,7 @@ def test_the_tracer_lists_the_slots_of_texts():
     assert texts(*legacy) == texts((1, "DUP1", "0x15"), (2, "AND", "0x1", "0x15")) == ["4"]
     assert texts(*legacy, *legacy) == ["4"], "once"
     assert texts((1, "PUSH1", "0x15"), (2, "AND", "0xff", "0x15")) == []  # a byte of it
+    assert texts((1, "PUSH1", "0x15"), (2, "AND", "0x15", "0xff")) == []
     assert texts((1, "PUSH1", "0x15"), (2, "AND", "0x1", "0x16")) == []  # something else
     assert texts(*legacy, runs_at="0x" + "cd" * 20) == []
 
