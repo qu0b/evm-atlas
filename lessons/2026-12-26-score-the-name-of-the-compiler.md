@@ -3,8 +3,8 @@
 - Tried: find out why rules for one compiler, worth thousands of types on recompiled contracts, changed almost nothing on mainnet.
 - Scope: 4,006 dev and 4,273 blind contracts with verified sources (blind by totals only), 2,561 generated or recompiled ones,
   and 118 active contracts from dev whose compiler is unknown.
-- What it showed: the rules ask the metadata for the compiler. All open engine changes together name the right one for 3,293 of 4,006 dev
-  and 3,460 of 4,273 blind contracts, and never a wrong one. Of Solar they name 3 of 20 and 0 of 12, of Vyper 76 of 570 and 70 of 651.
+- What it showed: the rules ask the metadata for the compiler. All open engine changes together name the right one for 3,292 of 4,006 dev
+  and 3,459 of 4,273 blind contracts, and never a wrong one. Of Solar they name 2 of 20 and 0 of 12, of Vyper 76 of 570 and 70 of 652.
   No score said so. `eval` has `compiler` and `version` for it now, per stratum.
 - The version differs 5 times on dev, and the analysis is right each time. Sourcify calls these a `match` and not an `exact_match`: another
   version compiled to the same code. My first guess, metadata of a deployed contract, was wrong; its offset said so at once.
@@ -22,8 +22,14 @@
 - The ninth was `members[i] = members[last]`, whose store looks like clearing a variable next to the address. See
   `corpus/idioms/storage/element-moved-with-a-mask.toml`. While its counter-examples were compiled to check the text of the idiom, one of them
   showed a fault in the new rule. **Compile the counter-examples too, do not only write them down.**
-- Both rules together, with the compiler known: 14 to 21 of 23 mappings right on dev, and 2 to 7 of 15 on the blind holdout.
+- Both rules together, with the compiler known: 14 to 21 of 23 mappings right on dev, and 2 to 7 of 15 on the blind holdout. These used the
+  analyses of one engine change alone. With all of them merged, and with the compiler told from the code, it is 21 of 24 and 8 of 16.
+- **Correction: the first numbers here were called those of all open engine changes, but the program was built from one of them.** It could not
+  even find the slot of a `public` mapping that Solar compiled for a fork before Shanghai. The totals differ by one contract per set, too little
+  to notice. A plain program with a known answer showed it. Write down which changes are in a build when it is made, next to the program.
 - Retry of: 2026-12-26-wrong-answers-that-share-a-contract
 - Killed by: -
-- Worth retrying: yes, for Vyper. Only 76 of 570 contracts name it, and nobody measured what that costs.
+- Worth retrying: no. A missing name costs Vyper nothing in the types: no open engine change asks for it, and the one that is to come knows
+  Vyper by its dispatcher. That finds 493 of 494 dev and 581 of 582 blind contracts without a name, and none of 7,057 others. What it missed
+  on dev is Venom, Vyper's other code generator. See `corpus/idioms/dispatch/selector-table-of-vyper.toml`.
 - Evidence: `py/evm_atlas/eval_loop.py`, `py/tests/test_eval_loop.py`

@@ -1,0 +1,59 @@
+# Vyper copies one entry of a selector table to the end of a word. That names the compiler when nothing else does.
+id = "selector-table-of-vyper"
+license = "MIT"
+compilers = ["vyper"]
+
+mechanism = """
+Since 0.3.10, Vyper keeps a table of its functions behind the code and copies one entry of it to memory, so that `MLOAD`
+gives it as a number. An entry is a jump target of 2 bytes (`optimize = "gas"`) or a bucket of 5 bytes (`"codesize"`):
+
+    codecopy(0x1e, table + 2 * (selector % buckets), 2)   jump(mload(0))
+    codecopy(0x1b, table + 5 * (selector % buckets), 5)   ... mload(0) ...
+
+The old code generator always emits the same instructions in the same order. The new one, Venom, schedules them for the
+stack: `push 2`, `push 0x1e`, and the read of the selector move, and `SWAP` and `DUP` come between. Without optimizer,
+Venom has no table, and its code starts with a `JUMPDEST` at 0.
+
+Most contracts of Vyper on mainnet have no metadata (494 of 570 and 582 of 652 in two random samples).
+"""
+
+rule = """
+Vyper built the code if its first block reads call data and then copies code with the constants 2 and 0x1e, or 5 and
+0x1b. Collect the constants of the block instead of comparing instructions in order. `JUMPDEST CALLDATASIZE` at 0 is Venom
+without optimizer. Neither holds for one of 7,057 contracts of solc, Solar, and Fe in two mainnet samples.
+"""
+
+counterexamples = [
+  "solc, Solar, and people copy code too, for constants and jump tables. The size and the place in the word have to fit each other.",
+  "Bytes of a `PUSH` can look like `CODECOPY`. Decode instructions.",
+  "Vyper before 0.3.10, and contracts with few functions, compare selectors one after the other and copy nothing.",
+]
+
+# Compiled by Vyper 0.4.3 with Venom. The old code generator makes `5f3560e01c60026006820660011b61013301601e395f5156` of
+# the same source. Slots are from the layout that the compiler prints: a lock takes slot 0 before Cancun.
+[reproduction]
+vyper = "0.4.3"
+evm = "shanghai"
+optimize = "gas"
+experimental_codegen = true
+mappings = [4]
+values = [1, 2, 3]
+source = """
+# SPDX-License-Identifier: MIT
+#pragma version ^0.4.0
+owner: public(address)
+total: public(uint256)
+paused: public(bool)
+balances: public(HashMap[address, uint256])
+
+@external
+def deposit(amount: uint256):
+    self.balances[msg.sender] += amount
+    self.total += amount
+
+@external
+def pause(state: bool):
+    assert msg.sender == self.owner
+    self.paused = state
+"""
+runtime = "0x600260065f3560e01c90810660011b61012001601e929192395f51565b6327e235e31861011c5736602411341761011c576004358060a01c61011c5760045f5260205260405f205460605260206060f35b505f5ffd5b8063b6b55f251861009c575036602411341761011c573360045f5260205260405f2080548060043591820190811061011c5790915560025490810190811061011c57600255005b638da5cb5b1861011c573461011c5760015460405260206040f35b806302329a29186100e6575036602411341761011c576004358060011c61011c57600154331861011c57600355005b635c975abb1861011c573461011c5760035460405260206040f35b632ddbd13a1861011c573461011c5760025460405260206040f35b5f80fd010100b7005000550050001c"
