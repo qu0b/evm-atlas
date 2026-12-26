@@ -4,10 +4,13 @@
 //! a constant, because most code writes behind a free memory pointer that only a run would tell. Two
 //! addresses with the same value are a known distance apart. Nothing else is known about them, so a write
 //! behind another value ends whatever it might reach.
+//!
+//! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
 use super::free_pointer::POINTER;
-use super::{Lifter, Piece, Value, ValueId, Values, number};
-use std::collections::BTreeMap;
+use super::summary::{Behind, MAX_PLACES};
+use super::{Copied, Data, Lifter, Piece, Value, ValueId, Values, number};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Pieces that are tracked.
 const MAX_PIECES: usize = 256;
@@ -27,6 +30,7 @@ pub(super) struct Written(usize, usize);
 
 impl Written {
     const NOTHING: Self = Self(usize::MAX, 0);
+    pub(super) const ANYWHERE: Self = Self(0, usize::MAX);
 
     pub(super) fn join(self, other: Self) -> Self {
         Self(self.0.min(other.0), self.1.max(other.1))
@@ -45,21 +49,37 @@ struct Entry {
     piece: Piece,
 }
 
+/// What was copied to memory, if its length or its bytes are not known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Region {
+    at: Address,
+    /// The address is at least this. 0 for one that is not known.
+    lowest: usize,
+    len: ValueId,
+    by: Copied,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Memory {
     entries: BTreeMap<Address, Entry>,
-    /// By this function and those that it called.
+    /// The last one of these.
+    region: Option<Region>,
+    /// By this function and those that it called, except for `behind`.
     written: Written,
+    /// What this function wrote behind its arguments.
+    behind: BTreeSet<Behind>,
 }
 
 /// A range that is written.
 #[derive(Clone, Copy)]
-struct Target {
-    at: Address,
+pub(super) struct Target {
+    pub(super) at: Address,
     /// `None` if it is not known.
     len: Option<usize>,
     /// The smallest and the largest address where it can start.
-    range: (usize, usize),
+    pub(super) range: (usize, usize),
+    /// The argument that `at` is relative to, if it is one.
+    argument: Option<usize>,
 }
 
 impl Entry {
@@ -92,7 +112,25 @@ impl Memory {
     pub(super) fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            region: None,
             written: Written::NOTHING,
+            behind: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn behind(&self) -> &BTreeSet<Behind> {
+        &self.behind
+    }
+
+    pub(super) fn pieces(&self) -> impl Iterator<Item = (Address, Piece)> {
+        self.entries.iter().map(|(&at, entry)| (at, entry.piece))
+    }
+
+    fn note(&mut self, behind: impl IntoIterator<Item = Behind>) {
+        self.behind.extend(behind);
+        if self.behind.len() > MAX_PLACES {
+            self.behind.clear();
+            self.written = Written::ANYWHERE;
         }
     }
 
@@ -101,7 +139,7 @@ impl Memory {
     }
 
     pub(super) fn size(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.behind.len()
     }
 
     /// Whole words at constant addresses.
@@ -126,7 +164,13 @@ impl Memory {
             entry.lowest = entry.lowest.min(other.lowest);
             entry.piece == other.piece
         });
+        self.region = self.region.zip(other.region).and_then(|(own, other)| {
+            let lowest = own.lowest.min(other.lowest);
+            let is_same = (own.at, own.len, own.by) == (other.at, other.len, other.by);
+            is_same.then_some(Region { lowest, ..own })
+        });
         self.written = self.written.join(other.written);
+        self.note(other.behind.iter().copied());
     }
 
     /// Forget what another function may have written over.
@@ -135,10 +179,11 @@ impl Memory {
         self.entries.retain(|&(base, _), entry| {
             by.1 <= entry.lowest || (base.is_none() && entry.lowest_end() <= by.0)
         });
+        self.region = self.region.filter(|region| by.1 <= region.lowest);
     }
 
     /// Forget what is written over, except for the bytes around it.
-    fn erase(&mut self, target: Target) {
+    pub(super) fn erase(&mut self, target: Target) {
         let (first, last) = target.range;
         let last_end = last.saturating_add(target.len.unwrap_or(usize::MAX));
         let (base, start) = target.at;
@@ -155,7 +200,17 @@ impl Memory {
             }
             is_kept
         });
-        self.written = self.written.join(Written(first, last_end));
+        self.region = self.region.filter(|region| {
+            if region.at.0 == base {
+                stop <= region.at.1
+            } else {
+                last_end <= region.lowest
+            }
+        });
+        match target.argument {
+            Some(argument) => self.note([(argument, start, target.len)]),
+            None => self.written = self.written.join(Written(first, last_end)),
+        }
         for (at, mut entry) in cut {
             if entry.end(at) > stop {
                 // Less than 32, because the entry starts before `stop`.
@@ -169,7 +224,7 @@ impl Memory {
         }
     }
 
-    fn insert(&mut self, at: Address, lowest: usize, piece: Piece) {
+    pub(super) fn insert(&mut self, at: Address, lowest: usize, piece: Piece) {
         if self.entries.len() < MAX_PIECES {
             self.entries.insert(at, Entry { lowest, piece });
         }
@@ -254,6 +309,10 @@ impl Values {
                     Some(by) => (args[0], -by),
                     None => break,
                 },
+                Value::Returned { .. } => match self.same.get(&rest) {
+                    Some(&same) => (same, 0),
+                    None => break,
+                },
                 _ => break,
             };
             if (offset + by).abs() >= MAX_ADDRESS {
@@ -293,7 +352,7 @@ impl Lifter<'_> {
         op: u8,
         args: &[ValueId],
         memory: &Memory,
-    ) -> Option<Vec<Piece>> {
+    ) -> Option<Data> {
         let (at, len) = match op {
             0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => (0, 1),
             0x5e | 0xf0 | 0xf5 => (1, 2),
@@ -301,15 +360,32 @@ impl Lifter<'_> {
             0xf4 | 0xfa => (2, 3),
             _ => return None,
         };
-        let len = self.values.as_const(args[len]).and_then(number)?;
-        if len == 0 {
-            return Some(Vec::new());
+        let size = match self.values.address(args[len]) {
+            (None, size) => usize::try_from(size).ok(),
+            _ => None,
+        };
+        if size == Some(0) {
+            return Some(Data::default());
         }
         // An internal function does not know what its callers wrote.
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
-        let found = memory.read(self.values.address(args[at]), len, zero)?;
-        self.work += found.len();
-        Some(found)
+        let from = self.values.address(args[at]);
+        let known = size.and_then(|size| memory.read(from, size, zero));
+        let copied = known.is_none().then_some(memory.region).flatten();
+        let pieces = known.or_else(|| {
+            // Everything up to the end of the copy.
+            let region = copied.filter(|region| region.at.0 == from.0)?;
+            let before = region.at.1 - from.1;
+            let (rest, more) = self.values.address(region.len);
+            let is_all = self.values.address(args[len]) == (rest, more + before);
+            let before = usize::try_from(before).ok().filter(|_| is_all)?;
+            memory.read(from, before, zero)
+        })?;
+        self.work += pieces.len();
+        Some(Data {
+            pieces,
+            copied: copied.map(|region| region.by),
+        })
     }
 
     /// The smallest and the largest address where an access at `at` can succeed.
@@ -320,6 +396,27 @@ impl Lifter<'_> {
         self.work += is_zero.len();
         let limits = self.values.limits(is_zero);
         self.values.range(at, &limits, 0, &mut self.work)
+    }
+
+    /// What a write of `len` bytes at `at` hits.
+    pub(super) fn target(
+        &mut self,
+        at: ValueId,
+        len: Option<usize>,
+        is_zero: &BTreeMap<ValueId, bool>,
+    ) -> Target {
+        let range = self.range(at, is_zero);
+        let at = self.values.address(at);
+        let argument = at.0.and_then(|base| match self.values.get(base) {
+            Value::Argument(n) => Some(*n),
+            _ => None,
+        });
+        Target {
+            at,
+            len,
+            range,
+            argument,
+        }
     }
 
     /// The word that the `MLOAD` at `pc` certainly reads. If that is not known, it is `result` from now on.
@@ -356,12 +453,13 @@ impl Lifter<'_> {
         known
     }
 
-    /// Keep track of what the instruction writes. `read` is what it reads.
+    /// Keep track of what the instruction writes. `read` is what it reads, and `by` where it is.
     pub(super) fn write_memory(
         &mut self,
         op: u8,
         args: &[ValueId],
-        read: Option<&[Piece]>,
+        read: Option<&Data>,
+        by: Copied,
         is_zero: &BTreeMap<ValueId, bool>,
         memory: &mut Memory,
     ) {
@@ -379,15 +477,18 @@ impl Lifter<'_> {
             return;
         }
         // Writing beyond the largest address runs out of gas.
-        let target = Target {
-            at: self.values.address(at),
-            len,
-            range: self.range(at, is_zero),
-        };
+        let target = self.target(at, len, is_zero);
         let written = memory.written;
         memory.erase(target);
         let (base, start) = target.at;
         let lowest = target.range.0;
+        let region = Region {
+            at: target.at,
+            lowest,
+            // The last operand of every copy.
+            len: args[args.len() - 1],
+            by,
+        };
         match op {
             0x52 => {
                 let (value, skip, len) = (args[1], 0, 32);
@@ -406,6 +507,7 @@ impl Lifter<'_> {
                         at: (None, start - 28),
                         len: Some(32),
                         range: (at, at),
+                        argument: None,
                     };
                     memory.erase(target);
                     memory.insert(target.at, at, Piece { value, skip, len });
@@ -418,8 +520,9 @@ impl Lifter<'_> {
             // Vyper since 0.3.10 looks up functions in a table behind the code.
             0x39 => {
                 let from = self.values.as_const(args[1]).and_then(number);
-                let len = len.filter(|&len| len <= MAX_READ);
+                let len = target.len.filter(|&len| len <= MAX_READ);
                 let (Some(from), Some(len)) = (from, len) else {
+                    memory.region = Some(region);
                     return;
                 };
                 for done in (0..len).step_by(32) {
@@ -445,8 +548,16 @@ impl Lifter<'_> {
                 self.work += len / 32;
             }
             0x5e => {
+                let Some(Data {
+                    pieces,
+                    copied: None,
+                }) = read
+                else {
+                    memory.region = Some(region);
+                    return;
+                };
                 let mut done = 0;
-                for &piece in read.unwrap_or_default() {
+                for &piece in pieces {
                     let is_known = base.is_none() || lowest > 0;
                     let lowest = if is_known {
                         lowest.saturating_add(done)
@@ -457,6 +568,7 @@ impl Lifter<'_> {
                     done += usize::from(piece.len);
                 }
             }
+            0x37 | 0x3c | 0x3e => memory.region = Some(region),
             _ => {}
         }
     }

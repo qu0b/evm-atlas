@@ -299,7 +299,9 @@ impl Checker<'_> {
                 }
             }
             Value::Returned { block, index } => {
-                if let Exit::Call { function, .. } = function.blocks[*block].exit {
+                // The block may be gone. Nothing uses the value then.
+                let call = function.blocks.get(*block).map(|block| &block.exit);
+                if let Some(&Exit::Call { function, .. }) = call {
                     for block in &self.functions[function].0.blocks {
                         if let Exit::Return(items) = &block.exit {
                             waiting.push((function, items[*index]));

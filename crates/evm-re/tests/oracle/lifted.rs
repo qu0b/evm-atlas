@@ -7,11 +7,12 @@ use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, pars
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{
-    Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+    Data, Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
 };
 use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 type Trace = Vec<(u8, Vec<U256>)>;
@@ -73,6 +74,8 @@ struct Frame<'a> {
     returned: HashMap<usize, Vec<U256>>,
     /// Parameters and results of effects.
     variables: HashMap<ValueId, U256>,
+    /// What each copy wrote to memory, by its block and program counter.
+    copied: HashMap<(usize, usize), Vec<u8>>,
     /// What follows from them. Emptied whenever one changes.
     computed: HashMap<ValueId, U256>,
 }
@@ -107,6 +110,7 @@ impl<'a> Frame<'a> {
             arguments,
             returned: HashMap::new(),
             variables: HashMap::new(),
+            copied: HashMap::new(),
             computed: HashMap::new(),
         }
     }
@@ -160,7 +164,7 @@ impl Runner<'_> {
     }
 
     /// What is said to be read has to be what is in memory.
-    fn compare_data(&mut self, op: u8, args: &[ValueId], data: &Option<Vec<Piece>>) {
+    fn compare_data(&mut self, op: u8, args: &[ValueId], data: &Option<Data>) {
         let Some((at, len)) = read_range(op) else {
             if data.is_some() {
                 self.defect = Some(format!("{op:#x} reads no memory"));
@@ -171,7 +175,13 @@ impl Runner<'_> {
             return;
         };
         let (at, len) = (self.value(args[at]).as_usize(), self.value(args[len]));
-        let expected = self.bytes(data);
+        let mut expected = self.bytes(&data.pieces);
+        if let Some(by) = data.copied {
+            match self.frame.copied.get(&(by.block, by.pc)) {
+                Some(bytes) => expected.extend(bytes),
+                None => self.defect = Some(format!("{by:?} did not run before {op:#x}")),
+            }
+        }
         let mut memory = at.unwrap_or(usize::MAX)..;
         let found = memory.by_ref().take(expected.len());
         let found = found.map(|at| self.machine.memory.get(at).copied().unwrap_or(0));
@@ -223,6 +233,23 @@ impl Runner<'_> {
         result
     }
 
+    /// Keep what a copy wrote.
+    fn record(&mut self, block: usize, pc: usize, op: u8, args: &[ValueId]) {
+        let (to, len) = match op {
+            0x37 | 0x39 | 0x3e | 0x5e => (args[0], args[2]),
+            0x3c => (args[1], args[3]),
+            _ => return,
+        };
+        let [to, len] = [to, len].map(|id| self.value(id).as_usize());
+        let len = len.expect("the copy did not fail");
+        let written = to.filter(|_| len > 0).map_or(&[][..], |to| {
+            let memory = &self.machine.memory;
+            &memory[to..to + len]
+        });
+        let written = written.to_vec();
+        self.frame.copied.insert((block, pc), written);
+    }
+
     fn block(&mut self, number: usize) -> Result<Flow, Halt> {
         let function = self.frame.function;
         let block = &function.blocks[number];
@@ -232,6 +259,7 @@ impl Runner<'_> {
             if let Some(id) = effect.result {
                 self.set(id, result.expect("the operation has a result"));
             }
+            self.record(number, effect.pc, effect.op, &effect.args);
         }
         match &block.exit {
             Exit::Halt { op, args, data } => {
@@ -403,6 +431,8 @@ struct Tally {
     params: usize,
     /// Effects and ends that read from memory by opcode, and those that say what.
     reads: BTreeMap<u8, (usize, usize)>,
+    /// How many of those that are known end with a copy.
+    copied: usize,
     /// Functions that were not lifted, and why.
     failures: Vec<String>,
     differences: Vec<String>,
@@ -429,6 +459,7 @@ impl Tally {
         self.calls += other.calls;
         self.blocks += other.blocks;
         self.params += other.params;
+        self.copied += other.copied;
         for (op, (all, known)) in other.reads {
             self.count_reads(op, all, known);
         }
@@ -554,6 +585,8 @@ impl Tally {
                 .filter(|(op, _)| read_range(*op).is_some())
             {
                 self.count_reads(op, 1, usize::from(data.is_some()));
+                let is_copied = data.as_ref().is_some_and(|data| data.copied.is_some());
+                self.copied += usize::from(is_copied);
             }
         }
         self.blocks += function.blocks.len();
@@ -806,6 +839,328 @@ fn free_pointers_are_only_trusted_as_far_as_the_code_allows() {
     assert!(total.runs > 90_000 && known * 3 > all, "{total:?}");
 }
 
+/// Code that copies calldata, return data, code, and memory with lengths that depend on the input, writes and
+/// calls in between, and reads it again: all of it, too much, or too little. All of it can run twice.
+fn copy_program(rng: &mut Rng) -> Vec<u8> {
+    // `calldataload(4 + 32 * n) & mask`
+    let small = |rng: &mut Rng, mask: u8| {
+        let at = 4 + 32 * rng.below(3) as u8;
+        vec![0x60, at, 0x35, 0x60, mask, 0x16]
+    };
+    let pointer = vec![0x60, 0x40, 0x51];
+    let address = |rng: &mut Rng| match rng.below(8) {
+        0 => vec![0x5f],
+        1 => vec![0x60, 4],
+        2 => vec![0x3d],
+        3 => small(rng, 0xe0),
+        4 | 5 => pointer.clone(),
+        _ => [&pointer[..], &[0x60, 0x20, 0x01]].concat(),
+    };
+    // The same few lengths again and again, so that many reads fit a copy.
+    let argument = small(rng, 0x3f);
+    let length = |rng: &mut Rng| match rng.below(8) {
+        0 | 1 => vec![0x3d],
+        2 => vec![0x36],
+        3 => vec![0x60, 0x24],
+        4 => small(rng, 0x3f),
+        _ => argument.clone(),
+    };
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52];
+    // How often the rest runs, and the size of the return data at the end of each turn. Both stay on the stack.
+    code.extend([0x60, 1 + rng.below(2) as u8, 0x3d]);
+    let start = code.len();
+    code.push(0x5b);
+    let (mut last_at, mut last_length) = (vec![0x5f], vec![0x5f]);
+    for _ in 0..5 + rng.below(12) {
+        let part: Vec<u8> = match rng.below(12) {
+            0..=3 => {
+                (last_at, last_length) = (address(rng), length(rng));
+                let (from, copy) = match rng.below(6) {
+                    // Return data can only be copied as far as it goes.
+                    _ if last_length == [0x3d] => (vec![0x5f], 0x3e),
+                    0 => (small(rng, 0x3f), 0x39),
+                    1 => (address(rng), 0x5e),
+                    _ => (small(rng, 0x3f), 0x37),
+                };
+                [&last_length[..], &from, &last_at, &[copy]].concat()
+            }
+            // Read the last copy, maybe with what stands before it.
+            4..=8 => {
+                // Only the pointer is behind something for certain.
+                let before = match last_at[..] {
+                    [0x60, 4] => rng.pick(&[0, 0, 1, 4]),
+                    [0x60, 0x40, ..] => rng.pick(&[0, 0, 0, 4, 0x20, 0x21]),
+                    _ => 0,
+                };
+                let more = match rng.below(6) {
+                    0 => 1,
+                    _ => before,
+                };
+                let len = [&last_length[..], &[0x60, more, 0x01]].concat();
+                // `(at - before + len) - (at - before)` is what solc computes.
+                let from = [&[0x60, before][..], &last_at, &[0x03]].concat();
+                let len = match rng.below(2) {
+                    0 => len,
+                    _ => [&from[..], &len, &from, &[0x01, 0x03]].concat(),
+                };
+                [&len[..], &from, &[rng.pick(&[0xa0, 0xa0, 0x20])]].concat()
+            }
+            9 => [address(rng), address(rng), vec![0x52]].concat(),
+            10 => {
+                let end = [&[0x5a][..], &[rng.pick(&[0xf4, 0xfa]), 0x50]].concat();
+                let written = [vec![0x60, 0x20 * rng.below(2) as u8], address(rng)].concat();
+                [written, length(rng), address(rng), vec![0x60, 1], end].concat()
+            }
+            // Move the pointer behind the copy, or use the size that an earlier turn left.
+            _ => match rng.below(3) {
+                0 => vec![0x80, 0x5f, 0xa0],
+                _ => [&argument[..], &pointer, &[0x01, 0x60, 0x40, 0x52]].concat(),
+            },
+        };
+        // `KECCAK256` leaves its result, and `PC` makes the target relative.
+        let is_hash = part.last() == Some(&0x20);
+        let part = [&part[..], if is_hash { &[0x5f, 0x55] } else { &[] }].concat();
+        if rng.below(4) == 0 && part.len() < 200 {
+            code.extend(small(rng, 1));
+            code.extend([0x60, part.len() as u8 + 3, 0x58, 0x01, 0x57]);
+            code.extend(part);
+            code.push(0x5b);
+        } else {
+            code.extend(part);
+        }
+    }
+    // The size of the return data replaces the old one; while (--count)
+    code.extend([0x50, 0x3d, 0x90, 0x60, 0x01, 0x90, 0x03, 0x90, 0x81, 0x61]);
+    code.extend([(start >> 8) as u8, start as u8, 0x57]);
+    code.extend([&last_length[..], &last_at, &[0xfd]].concat());
+    code
+}
+
+#[test]
+fn copies_are_only_known_while_nothing_changes_them() {
+    let seeds: Vec<u64> = (0..scaled(600)).collect();
+    // The machine takes the size of return data from these as well, as words modulo 5.
+    let pool = [0, 0, 1, 2, 3, 4, 7, 0x20, 0x21, 0x3f, 0x60].map(|n: u64| U256::from(n));
+    let returned = AtomicUsize::new(0);
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = copy_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &pool);
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+                let (trace, ..) = run_bytecode(&code, &input, GENERATED_STEPS);
+                let mut copies = trace.iter().filter(|(op, _)| *op == 0x3e);
+                let is_returned = copies.any(|(_, args)| !args[2].is_zero());
+                returned.fetch_add(usize::from(is_returned), Ordering::Relaxed);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    // Without return data, a size that is out of date would not be noticed.
+    let returned = returned.into_inner();
+    assert!(returned > 3_000, "{returned}");
+    assert!(total.runs > 18_000 && total.copied > 600, "{total:?}");
+}
+
+/// Code with labels, each of which is one of the functions or a place to return to.
+#[derive(Default)]
+struct Assembler {
+    code: Vec<u8>,
+    labels: Vec<usize>,
+    uses: Vec<(usize, usize)>,
+}
+
+impl Assembler {
+    fn label(&mut self) -> usize {
+        self.labels.push(0);
+        self.labels.len() - 1
+    }
+
+    fn push(&mut self, label: usize) {
+        self.uses.push((self.code.len() + 1, label));
+        self.code.extend([0x61, 0, 0]);
+    }
+
+    fn place(&mut self, label: usize) {
+        self.labels[label] = self.code.len();
+        self.code.push(0x5b);
+    }
+
+    /// Calls `function` with what `args` pushes, and leaves its result.
+    fn call(&mut self, function: usize, args: &[&[u8]]) {
+        let back = self.label();
+        self.push(back);
+        self.code.extend(args.concat());
+        self.push(function);
+        self.code.push(0x56);
+        self.place(back);
+    }
+
+    /// Runs what `part` adds only if the item that `condition` pushes is not zero.
+    fn only_if(&mut self, condition: &[u8], part: impl FnOnce(&mut Self)) {
+        let end = self.label();
+        self.code.extend([condition, &[0x15]].concat());
+        self.push(end);
+        self.code.push(0x57);
+        part(self);
+        self.place(end);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, label) in self.uses {
+            let target = self.labels[label] as u16;
+            self.code[at..at + 2].copy_from_slice(&target.to_be_bytes());
+        }
+        self.code
+    }
+}
+
+/// Functions that take an address and a value, write behind the address, to the value, or somewhere else, call
+/// each other, and return where they stopped. The caller reads what lies between.
+fn encoder_program(rng: &mut Rng) -> Vec<u8> {
+    // [return address, address, value, result]: drop the two in the middle, and go back.
+    const LEAVE: [u8; 5] = [0x92, 0x91, 0x50, 0x50, 0x56];
+    let mut asm = Assembler::default();
+    let functions: Vec<usize> = (0..3).map(|_| asm.label()).collect();
+    let (scratch, words) = ([0, 0x20, 0x40, 0x60], [0, 0, 0x20, 0x40, 1]);
+    asm.code.extend([0x60, 0x80, 0x60, 0x40, 0x52]);
+    // How often this runs.
+    asm.code.extend([0x60, 1 + rng.below(2) as u8]);
+    let start = asm.label();
+    asm.place(start);
+    for _ in 0..2 + rng.below(4) {
+        let argument = [0x60, 4 + 32 * rng.below(3) as u8, 0x35];
+        let address = match rng.below(6) {
+            0 => vec![0x60, 0xa0],
+            1 => [&argument[..], &[0x60, 0xe0, 0x16]].concat(),
+            _ => vec![0x60, 0x40, 0x51],
+        };
+        // Something that the function may write over.
+        asm.code.extend([&argument[..], &address, &[0x52]].concat());
+        let value = match rng.below(3) {
+            0 => vec![0x60, rng.pick(&[0x80, 0xa0, 7])],
+            _ => vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35],
+        };
+        // The address stays below the result: `end - address` bytes from `address` on.
+        let below = asm.label();
+        asm.code.extend(&address);
+        asm.push(below);
+        asm.code.extend([0x81, 0x60, rng.pick(&words), 0x01]);
+        asm.code.extend(value);
+        asm.push(rng.pick(&functions));
+        asm.code.push(0x56);
+        asm.place(below);
+        if rng.below(3) == 0 {
+            asm.code.extend([&argument[..], &[0x5f, 0x52]].concat());
+        }
+        match rng.below(4) {
+            // The next object starts behind this one.
+            0 => asm.code.extend([0x80, 0x60, 0x40, 0x52]),
+            1 => asm.code.extend([0x60, 0x20, 0x01]),
+            _ => {}
+        }
+        // [address, end]: log0(address, end - address)
+        asm.code.extend([0x81, 0x90, 0x03, 0x90, 0xa0]);
+    }
+    // while (--count)
+    asm.code.extend([0x60, 0x01, 0x90, 0x03, 0x80]);
+    asm.push(start);
+    asm.code.extend([0x57, 0x60, 0x40, 0x5f, 0xfd]);
+    for (n, &function) in functions.iter().enumerate() {
+        // [return address, address, value]
+        asm.place(function);
+        for _ in 0..1 + rng.below(4) {
+            let offset = rng.pick(&words);
+            let kind = rng.below(9);
+            let to = rng.pick(&scratch);
+            let part = |asm: &mut Assembler| match kind {
+                0..=2 => asm.code.extend([0x80, 0x82, 0x60, offset, 0x01, 0x52]),
+                3 => asm.code.extend([0x81, 0x81, 0x60, 0xe0, 0x16, 0x52]),
+                4 => asm.code.extend([0x80, 0x60, to, 0x52]),
+                5 => asm.code.extend([0x80, 0x82, 0x60, offset, 0x01, 0x53]),
+                // calldatacopy(address + offset, 0, value & 0x3f)
+                6 => {
+                    let copy = [0x80, 0x60, 0x3f, 0x16, 0x5f, 0x83, 0x60, offset, 0x01, 0x37];
+                    asm.code.extend(copy);
+                }
+                _ if n == 0 => {}
+                _ => {
+                    // Below the arguments of the call is the address to return to.
+                    let args = [&[0x82, 0x60, offset, 0x01][..], &[0x82]];
+                    asm.call(functions[n - 1], &args);
+                    // Write the result, or drop it.
+                    let end = [&[0x82, 0x52][..], &[0x50]][usize::from(kind == 8)];
+                    asm.code.extend(end);
+                }
+            };
+            // Another way out, whose result can become known later than the one at the end.
+            let early = rng.pick(&[0x20, 0x40]);
+            match rng.below(6) {
+                0 => asm.only_if(&[0x80, 0x60, 1, 0x16], part),
+                1 => asm.only_if(&[0x80, 0x60, 1, 0x16], |asm| {
+                    part(asm);
+                    asm.code.extend([0x81, 0x60, early, 0x01]);
+                    asm.code.extend(LEAVE);
+                }),
+                _ => part(&mut asm),
+            }
+        }
+        // It returns the address and a constant, or once in a while something else.
+        let by = rng.pick(&[0x20, 0x20, 0x40, 0x41]);
+        asm.code.extend([0x81, 0x60, by, 0x01]);
+        match rng.below(8) {
+            0 => asm.only_if(&[0x81, 0x60, 1, 0x16], |asm| {
+                asm.code.extend([0x60, 0x20, 0x01]);
+            }),
+            1 => asm.code.extend([0x81, 0x60, 0x3f, 0x16, 0x01]),
+            _ => {}
+        }
+        asm.code.extend(LEAVE);
+    }
+    asm.finish()
+}
+
+#[test]
+fn what_a_function_did_is_known_to_its_caller() {
+    let seeds: Vec<u64> = (0..scaled(600)).collect();
+    let pool = [0, 1, 2, 7, 0x20, 0x21, 0x40, 0x7f, 0x80, 0xa0, 0xc0].map(|n: u64| U256::from(n));
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = encoder_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &pool);
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    let (all, known) = total.reads[&0xa0];
+    assert!(total.runs > 18_000 && total.calls > 2_000, "{total:?}");
+    assert!(known > 300, "{known} of {all}");
+}
+
 /// Compiled contracts with a few bytes changed: loops with several entries, stacks that do not fit, and jumps
 /// into other functions, but close enough to real code to run.
 #[test]
@@ -878,7 +1233,7 @@ fn wrong_functions_are_noticed() {
         }
     }
     println!("{noticed:?}");
-    assert_eq!(noticed.len(), 8 + 10);
+    assert_eq!(noticed.len(), 9 + 11);
     for (kind, (noticed, all)) in noticed {
         // It takes an input that reaches the damage, and for loops one with a second turn.
         assert!(noticed * 3 > all, "{kind}: {noticed} of {all}");
@@ -939,7 +1294,8 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
     });
     change("wrong data", &|function, _| {
         let effects = function.blocks.iter_mut().flat_map(|b| &mut b.effects);
-        let mut data = effects.filter_map(|e| e.data.as_mut().filter(|_| e.op == 0x20));
+        let data = effects.filter_map(|e| e.data.as_mut().filter(|_| e.op == 0x20));
+        let mut data = data.map(|data| &mut data.pieces);
         data.any(|data| {
             let is_found = data.len() > 1 && data[0].value != data[1].value;
             if is_found {
@@ -947,6 +1303,14 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
             }
             is_found
         })
+    });
+    change("missing copy", &|function, _| {
+        let blocks = function.blocks.iter_mut();
+        let mut data = blocks.filter_map(|block| match &mut block.exit {
+            Exit::Halt { data, .. } => data.as_mut(),
+            _ => None,
+        });
+        data.any(|data| data.copied.take().is_some())
     });
     change("swapped arms", &|_, body| {
         first(body, &mut |statement| match statement {

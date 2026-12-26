@@ -12,26 +12,33 @@
 //! a call if the address right behind it is on the stack. That alone proves nothing, so what is called is
 //! lifted without knowing anything about its caller, and it only stays a function if it never touches
 //! more than its arguments and always returns the same number of items. Everything else is copied.
+//! A caller knows what such a function wrote and returned as far as that follows from its arguments.
 //!
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
 //!
 //! What an effect reads from memory is listed as pieces of values if all of it is known, so a hash is a value
-//! over what is hashed. Most code writes behind the free memory pointer of Solidity, which is a number that
-//! only a run would tell. That it stays away from the scratch space and from itself is assumed at first and
-//! shown for the result. Where that fails, the function is lifted again without the assumption.
+//! over what is hashed. Right behind them there can be all that one copy wrote, of a length that only a run
+//! would tell: calldata that a proxy passes on, or the error of another contract.
+//!
+//! Most code writes behind the free memory pointer of Solidity, which is such a number as well. That it stays
+//! away from the scratch space and from itself is assumed at first and shown for the result. Where that fails,
+//! the function is lifted again without the assumption.
 
 mod free_pointer;
 mod known_branches;
 mod memory;
+mod summary;
 
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use free_pointer::{Lifted, Pointers};
-use memory::{Memory, Written};
+use memory::Memory;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
+use std::rc::Rc;
+use summary::Summary;
 
 /// Copies of blocks in one function.
 const MAX_BLOCKS: usize = 4_096;
@@ -97,6 +104,21 @@ pub struct Piece {
     pub len: u8,
 }
 
+/// What an instruction reads from memory: the pieces, and right behind them all that was copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Data {
+    pub pieces: Vec<Piece>,
+    pub copied: Option<Copied>,
+}
+
+/// All bytes that the `CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY`, `RETURNDATACOPY`, or `MCOPY` at `pc` wrote when
+/// `block` last ran. Its operands tell how many, which can be none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    pub block: usize,
+    pub pc: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
     pub pc: usize,
@@ -104,8 +126,8 @@ pub struct Effect {
     pub args: Vec<ValueId>,
     /// The bytes that it reads from memory, if all of them are known: what is hashed, logged, copied within
     /// memory, or passed to another contract. An `MLOAD` has none, its value is used instead of `result`.
-    pub data: Option<Vec<Piece>>,
-    /// Where it is known what an `MLOAD` or `KECCAK256` gives, nothing uses this.
+    pub data: Option<Data>,
+    /// Where it is known what an `MLOAD`, `KECCAK256`, or `RETURNDATASIZE` gives, nothing uses this.
     pub result: Option<ValueId>,
 }
 
@@ -132,7 +154,7 @@ pub enum Exit {
         op: u8,
         args: Vec<ValueId>,
         /// The bytes that it returns or reverts with, if all of them are known.
-        data: Option<Vec<Piece>>,
+        data: Option<Data>,
     },
     /// Runs another function, and then goes on at `next`. Without `next`, it never returns.
     Call {
@@ -320,7 +342,9 @@ fn find_calls(
         for callee in std::mem::take(&mut lifter.new_callees) {
             callers.entry(callee).or_default().insert(entry);
             match callees.entry(callee) {
-                btree_map::Entry::Occupied(known) => lifter.learn(callee, *known.get()),
+                btree_map::Entry::Occupied(known) => {
+                    lifter.learn(callee, known.get());
+                }
                 btree_map::Entry::Vacant(unknown) => {
                     unknown.insert(Callee::NeverReturns);
                     found.push(callee);
@@ -342,19 +366,20 @@ fn find_calls(
                 continue;
             }
         };
-        let old = callees[&callee];
-        let new = old.join(outcome);
-        callees.insert(callee, new);
+        let old = &callees[&callee];
+        let new = old.clone().join(outcome);
+        let is_new = new != *old;
         if new == Callee::Copied {
             lifters.remove(&entry);
         }
-        if new != old {
+        if is_new {
             for caller in callers.get(&callee).into_iter().flatten() {
                 if let Some(lifter) = lifters.get_mut(caller) {
-                    lifter.learn(callee, new);
+                    lifter.learn(callee, &new);
                     waiting.push(*caller);
                 }
             }
+            callees.insert(callee, new);
         }
     }
 
@@ -424,6 +449,8 @@ struct Values {
     list: Vec<Value>,
     ids: HashMap<Value, ValueId>,
     selector: [u8; 4],
+    /// Expressions with the same number as a `Value::Returned`, to tell where in memory something is.
+    same: HashMap<ValueId, ValueId>,
     /// Taken for addresses of at least 0x80, see `free_pointer`.
     pointers: Pointers,
 }
@@ -434,6 +461,7 @@ impl Values {
             list: Vec::new(),
             ids: HashMap::new(),
             selector,
+            same: HashMap::new(),
             pointers: Pointers::new(),
         }
     }
@@ -534,6 +562,7 @@ impl Values {
                     _ => UNKNOWN,
                 }
             }
+            Value::Returned { .. } => self.same.get(&id).map_or(UNKNOWN, |&same| of(same)),
             _ => UNKNOWN,
         };
         (
@@ -586,8 +615,29 @@ impl Values {
             (0x02 | 0x16, &[_, n] | &[n, _]) if is_zero(n) => n,
             (0x02, &[x, n] | &[n, x]) | (0x04, &[x, n]) if is(n, word(1)) => x,
             (0x16, &[x, n] | &[n, x]) if is(n, [0xff; 32]) => x,
+            // The size of what was written up to `a`.
+            (0x03, &[a, b]) if let Some((rest, offset)) = self.difference(a, b) => {
+                let offset = self.constant(signed(offset));
+                self.op(0x01, vec![offset, rest])
+            }
             _ => self.id(Value::Op { op, args }),
         }
+    }
+
+    /// A value and a constant whose sum is `a - b`, if `a` is a sum with `b` in it.
+    fn difference(&self, a: ValueId, b: ValueId) -> Option<(ValueId, i64)> {
+        let ((Some(sum), to), (b, from)) = (self.address(a), self.address(b)) else {
+            return None;
+        };
+        let Value::Op { op: 0x01, args } = self.get(sum) else {
+            return None;
+        };
+        [(args[0], args[1]), (args[1], args[0])]
+            .into_iter()
+            .find_map(|(same, rest)| {
+                let (same, by) = self.address(same);
+                (same == b).then_some((rest, to + by - from))
+            })
     }
 
     /// What follows from the first four bytes of the calldata, and from their existence.
@@ -641,6 +691,8 @@ struct State {
     /// What has the same value on all paths. Vyper keeps its variables in memory, and return addresses as
     /// well before 0.4.
     memory: Memory,
+    /// `RETURNDATASIZE`, which only changes with a call.
+    returned: Option<ValueId>,
 }
 
 impl State {
@@ -649,6 +701,7 @@ impl State {
             stack: Vec::new(),
             is_zero: BTreeMap::new(),
             memory: Memory::new(),
+            returned: None,
         }
     }
 
@@ -657,6 +710,7 @@ impl State {
         self.is_zero
             .retain(|id, known| other.is_zero.get(id) == Some(known));
         self.memory.restrict(&other.memory);
+        self.returned = self.returned.filter(|_| self.returned == other.returned);
     }
 
     fn size(&self) -> usize {
@@ -683,13 +737,12 @@ struct Draft {
 type Entry = (usize, usize);
 
 /// What a caller has to know about an internal function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Callee {
     NeverReturns,
     Returns {
         count: usize,
-        /// Everything else in memory stays as it is.
-        written: Written,
+        summary: Rc<Summary>,
         /// Where the return address still is among the results, not counted in `count`. Getters of legacy
         /// solc go back with `DUP2 JUMP`.
         address_at: Option<usize>,
@@ -706,17 +759,17 @@ impl Callee {
             (
                 Callee::Returns {
                     count,
-                    written: a,
+                    summary: a,
                     address_at,
                 },
                 Callee::Returns {
                     count: same,
-                    written: b,
+                    summary: b,
                     address_at: same_place,
                 },
             ) if (count, address_at) == (same, same_place) => Callee::Returns {
                 count,
-                written: a.join(b),
+                summary: Rc::new(a.join(&b)),
                 address_at,
             },
             _ => Callee::Copied,
@@ -729,7 +782,7 @@ impl Callee {
 enum DraftExit {
     Goto(usize, EdgeId),
     Branch(ValueId, usize, usize),
-    Halt(u8, Vec<ValueId>, Option<Vec<Piece>>),
+    Halt(u8, Vec<ValueId>, Option<Data>),
     /// Goes on along the edge that a jump would take.
     Call(Entry, Vec<ValueId>, Option<usize>),
     /// The results, and what else the caller has to know.
@@ -799,14 +852,17 @@ impl Lifter<'_> {
             state.stack.push(self.values.id(Value::ReturnAddress));
             let arguments = (0..arguments).map(|n| self.values.id(Value::Argument(n)));
             state.stack.extend(arguments);
+        } else {
+            state.returned = Some(self.values.constant(word(0)));
         }
         self.enter(START, self.entry.map_or(0, |(pc, _)| pc), state)?;
         Ok(())
     }
 
     /// Take into account what was found out about a function that is called here.
-    fn learn(&mut self, callee: Entry, known: Callee) {
-        if self.callees.insert(callee, known) != Some(known) {
+    fn learn(&mut self, callee: Entry, known: &Callee) {
+        if self.callees.get(&callee) != Some(known) {
+            self.callees.insert(callee, known.clone());
             self.waiting
                 .extend(self.calls.get(&callee).into_iter().flatten());
         }
@@ -816,8 +872,8 @@ impl Lifter<'_> {
     fn outcome(&self) -> Result<Callee, LiftError> {
         let mut outcome = Callee::NeverReturns;
         for draft in &self.blocks {
-            if let DraftExit::Return(_, returns) = draft.exit {
-                outcome = outcome.join(returns);
+            if let DraftExit::Return(_, returns) = &draft.exit {
+                outcome = outcome.join(returns.clone());
                 if outcome == Callee::Copied {
                     return Err(LiftError::NoFunction(draft.pc));
                 }
@@ -1124,21 +1180,31 @@ impl Lifter<'_> {
                                 .then(|| self.values.id(Value::Result { block, pc }));
                             let data = self.read_memory(op, &args, &state.memory);
                             let known = match &data {
+                                _ if op == 0x3d => state.returned,
                                 _ if op == 0x51 => result.and_then(|new| {
                                     let State {
                                         is_zero, memory, ..
                                     } = &mut state;
                                     self.load(pc, args[0], new, is_zero, memory)
                                 }),
-                                Some(data) if op == 0x20 => {
-                                    Some(self.values.id(Value::Hash(data.clone())))
+                                Some(Data {
+                                    pieces,
+                                    copied: None,
+                                }) if op == 0x20 => {
+                                    Some(self.values.id(Value::Hash(pieces.clone())))
                                 }
                                 _ => None,
                             };
+                            match op {
+                                0x3d => state.returned = known.or(result),
+                                0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa => state.returned = None,
+                                _ => {}
+                            }
                             let State {
                                 is_zero, memory, ..
                             } = &mut state;
-                            self.write_memory(op, &args, data.as_deref(), is_zero, memory);
+                            let at = Copied { block, pc };
+                            self.write_memory(op, &args, data.as_ref(), at, is_zero, memory);
                             stack.extend(known.or(result));
                             effects.push(Effect {
                                 pc,
@@ -1242,9 +1308,10 @@ impl Lifter<'_> {
             if taken.is_none() || results.iter().any(|&id| self.is_return_address(id)) {
                 return Err(LiftError::NoFunction(pc));
             }
+            let summary = Rc::new(self.summary(&results, &state.memory));
             let returns = Callee::Returns {
                 count: results.len(),
-                written: state.memory.written(),
+                summary,
                 address_at,
             };
             return Ok(DraftExit::Return(results, returns));
@@ -1264,11 +1331,12 @@ impl Lifter<'_> {
                 }
                 let callee = (target, state.stack.len() - at - 1);
                 self.calls.entry(callee).or_default().insert(block);
-                let known = *self.callees.entry(callee).or_insert_with(|| {
+                let known = self.callees.entry(callee).or_insert_with(|| {
                     self.new_callees.push(callee);
                     Callee::NeverReturns
                 });
-                let (count, written, address_at) = match known {
+                let known = known.clone();
+                let (count, summary, address_at) = match known {
                     Callee::Copied => continue,
                     Callee::NeverReturns => {
                         let args = state.stack.split_off(at + 1);
@@ -1276,22 +1344,32 @@ impl Lifter<'_> {
                     }
                     Callee::Returns {
                         count,
-                        written,
+                        summary,
                         address_at,
-                    } => (count, written, address_at),
+                    } => (count, summary, address_at),
                 };
                 let back = self.values.as_const(state.stack[at]).and_then(number);
                 let back = back.ok_or(LiftError::UnknownJump(pc))?;
                 let args = state.stack.split_off(at + 1);
                 let address = state.stack.pop();
-                let results = (0..count).map(|index| Value::Returned { block, index });
-                let results = results.map(|value| self.values.id(value));
-                state.stack.extend(results);
+                let known = self.apply(&summary, &args, &state.is_zero, &mut state.memory);
+                for (index, known) in (0..count).zip(known) {
+                    let id = self.values.id(Value::Returned { block, index });
+                    state.stack.push(id);
+                    let old = match known {
+                        Some(same) => self.values.same.insert(id, same),
+                        None => self.values.same.remove(&id),
+                    };
+                    // `id` stays the same, so nothing else would tell the blocks that have used this.
+                    if old.is_some() && old != known {
+                        self.waiting.extend(0..self.blocks.len());
+                    }
+                }
                 if let Some((among_results, address)) = address_at.zip(address) {
                     state.stack.insert(at + among_results, address);
                     self.used_up.insert(back);
                 }
-                state.memory.overwrite(written);
+                state.returned = None;
                 let next = self.enter(jumps, back, state)?;
                 return Ok(DraftExit::Call(callee, args, Some(next)));
             }
@@ -1408,6 +1486,16 @@ impl Function {
                 *block = numbers.get(*block).copied().unwrap_or(usize::MAX);
             }
         }
+        for block in &mut self.blocks {
+            let end = match &mut block.exit {
+                Exit::Halt { data, .. } => data.as_mut(),
+                _ => None,
+            };
+            let data = block.effects.iter_mut().filter_map(|e| e.data.as_mut());
+            for copied in data.chain(end).filter_map(|data| data.copied.as_mut()) {
+                copied.block = numbers.get(copied.block).copied().unwrap_or(usize::MAX);
+            }
+        }
     }
 
     /// Drop parameters that no effect, condition, or end depends on.
@@ -1417,11 +1505,12 @@ impl Function {
         for block in &self.blocks {
             used.extend(block.effects.iter().flat_map(|effect| &effect.args));
             let data = block.effects.iter().flat_map(|effect| &effect.data);
-            used.extend(data.flatten().map(|piece| piece.value));
+            used.extend(data.flat_map(|data| &data.pieces).map(|piece| piece.value));
             match &block.exit {
                 Exit::Halt { args, data, .. } => {
                     used.extend(args);
-                    used.extend(data.iter().flatten().map(|piece| piece.value));
+                    let pieces = data.iter().flat_map(|data| &data.pieces);
+                    used.extend(pieces.map(|piece| piece.value));
                 }
                 Exit::Call { args, .. } | Exit::Return(args) => used.extend(args),
                 Exit::Branch { condition, .. } => used.push(*condition),

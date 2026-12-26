@@ -3,14 +3,17 @@
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{
-    Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+    Data, Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
 };
 
 const ADD: u8 = 0x01;
 const NOT: u8 = 0x19;
 const KECCAK256: u8 = 0x20;
 const CALLDATALOAD: u8 = 0x35;
+const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const RETURNDATASIZE: u8 = 0x3d;
+const RETURNDATACOPY: u8 = 0x3e;
 const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
 const MSTORE8: u8 = 0x53;
@@ -18,6 +21,9 @@ const SSTORE: u8 = 0x55;
 const JUMPI: u8 = 0x57;
 const PUSH0: u8 = 0x5f;
 const MCOPY: u8 = 0x5e;
+const RETURN: u8 = 0xf3;
+const DELEGATECALL: u8 = 0xf4;
+const STATICCALL: u8 = 0xfa;
 const REVERT: u8 = 0xfd;
 
 /// Numbers are shown as they are, and arguments as `a0`, `a1`, and so on.
@@ -37,6 +43,16 @@ fn show(function: &Function, id: ValueId) -> String {
             _ => "calldata".into(),
         },
         Value::Hash(data) => format!("keccak({})", bytes(function, data)),
+        Value::Op {
+            op: CALLDATASIZE, ..
+        } => "size".into(),
+        Value::Result { block, pc } => {
+            let mut effects = function.blocks[*block].effects.iter();
+            match effects.find(|effect| effect.pc == *pc).map(|e| e.op) {
+                Some(RETURNDATASIZE) => "returned".into(),
+                _ => "?".into(),
+            }
+        }
         _ => "?".into(),
     }
 }
@@ -68,11 +84,34 @@ fn bytes(function: &Function, data: &[Piece]) -> String {
     out.join(",")
 }
 
+/// The same with `copy(operands)` for the bytes of a copy.
+fn all_bytes(function: &Function, data: &Data) -> String {
+    let mut out = bytes(function, &data.pieces);
+    if let Some(by) = data.copied {
+        let mut effects = function.blocks[by.block].effects.iter();
+        let copy = effects.find(|effect| effect.pc == by.pc).expect("a copy");
+        let args: Vec<String> = copy.args.iter().map(|&id| show(function, id)).collect();
+        let name = match copy.op {
+            CALLDATACOPY => "calldata",
+            0x39 => "code",
+            0x3c => "extcode",
+            RETURNDATACOPY => "returndata",
+            MCOPY => "memory",
+            op => panic!("{op:#x} is no copy"),
+        };
+        // Where it goes to is of no interest.
+        let from = &args[if copy.op == 0x3c { 2 } else { 1 }..];
+        out += if out.is_empty() { "" } else { "," };
+        out += &format!("{name}({})", from.join(","));
+    }
+    out
+}
+
 /// Storage writes, logs, and what is returned or reverted with, if that is anything, in the order of the blocks.
 fn facts(function: &Function) -> Vec<String> {
     let mut out = Vec::new();
-    let data = |data: &Option<Vec<Piece>>| match data {
-        Some(data) => bytes(function, data),
+    let data = |data: &Option<Data>| match data {
+        Some(data) => all_bytes(function, data),
         None => "unknown".into(),
     };
     for block in &function.blocks {
@@ -94,7 +133,7 @@ fn facts(function: &Function) -> Vec<String> {
                 op: REVERT,
                 data: d,
                 ..
-            } if *d != Some(Vec::new()) => out.push(format!("revert {}", data(d))),
+            } if *d != Some(Data::default()) => out.push(format!("revert {}", data(d))),
             _ => {}
         }
     }
@@ -225,6 +264,243 @@ fn copies_within_memory_keep_what_they_copy() {
     // Source and target overlap.
     let shifted = told(&[&words, &copy(16, 0, 64), &hash(0, 80)]);
     assert_eq!(shifted, ["0x = keccak(a0[0..16],a0,a1)"]);
+}
+
+/// `STATICCALL(gas, address(1), at, len, 0, 0)` without its result.
+fn call(at: &[u8], len: &[u8]) -> Vec<u8> {
+    let target = [0x60, 1, 0x5a, STATICCALL, 0x50];
+    [&[PUSH0, PUSH0], len, at, &target].concat()
+}
+
+/// All that was returned, copied behind `at`.
+fn copy_returned(at: &[u8]) -> Vec<u8> {
+    [&[RETURNDATASIZE, PUSH0], at, &[RETURNDATACOPY]].concat()
+}
+
+#[test]
+fn a_proxy_passes_on_calldata_and_what_it_got_back() {
+    // calldatacopy(0, 0, calldatasize()); delegatecall(gas(), 1, 0, calldatasize(), 0, 0)
+    let code = [
+        &[CALLDATASIZE, PUSH0, PUSH0, CALLDATACOPY][..],
+        &[PUSH0, PUSH0, CALLDATASIZE, PUSH0, 0x60, 1, 0x5a],
+        &[DELEGATECALL],
+        &copy_returned(&[PUSH0]),
+        // if (failed) revert(0, returndatasize()); return(0, returndatasize())
+        &[0x60, 6, 0x58, ADD, JUMPI, RETURNDATASIZE, PUSH0, REVERT],
+        &[0x5b, RETURNDATASIZE, PUSH0, RETURN],
+    ]
+    .concat();
+    let function = lifted(&code, [0; 4]);
+    let mut found = facts(&function);
+    found.sort();
+    let all = "returndata(0x,returned)";
+    assert_eq!(found, [format!("return {all}"), format!("revert {all}")]);
+    let effects = function.blocks.iter().flat_map(|block| &block.effects);
+    let mut calls = effects.filter(|effect| effect.op == DELEGATECALL);
+    let passed = calls.next().and_then(|call| call.data.as_ref());
+    let passed = all_bytes(&function, passed.expect("known data"));
+    assert_eq!(passed, "calldata(0x,size)");
+}
+
+#[test]
+fn a_copy_of_unknown_length_is_only_known_as_a_whole() {
+    let revert = |at: u8, len: &[u8]| [len, &[0x60, at, REVERT]].concat();
+    let copy = |at: u8, len: &[u8]| [len, &[PUSH0, 0x60, at, CALLDATACOPY]].concat();
+    let length = argument(0);
+    let longer = |by: u8| [&length[..], &[0x60, by, ADD]].concat();
+    let copied = copy(4, &length);
+    let known = "revert calldata(0x,a0)";
+    assert_eq!(told(&[&copied, &revert(4, &length)]), [known]);
+    // With what stands before it, whether that is a number, or zero because nothing was written.
+    let whole = told(&[&put(0, 1), &copied, &revert(0, &longer(4))]);
+    assert_eq!(whole, ["revert a1[0..4],calldata(0x,a0)"]);
+    let zeros = told(&[&copied, &revert(0, &longer(4))]);
+    assert_eq!(zeros, ["revert 00000000,calldata(0x,a0)"]);
+    // Another length, another start, or a part of it.
+    for (at, len) in [
+        (4, longer(1)),
+        (4, argument(1).to_vec()),
+        (4, vec![0x60, 1]),
+        (3, length.to_vec()),
+        (5, length.to_vec()),
+        (0, longer(3)),
+    ] {
+        let found = told(&[&copied, &revert(at, &len)]);
+        assert_eq!(found, ["revert unknown"], "{at} {len:?}");
+    }
+    // What comes later can write over it, or stay in front of it.
+    let anywhere = [&argument(1)[..], &argument(2), &[MSTORE]].concat();
+    let one = [&argument(1)[..], &[0x60, 4, MSTORE8]].concat();
+    let second = copy(2, &argument(1));
+    for change in [&anywhere, &one, &second, &put(100, 1)] {
+        let found = told(&[&copied, change, &revert(4, &length)]);
+        assert_eq!(found, ["revert unknown"], "{change:?}");
+    }
+    let before = [&argument(1)[..], &[0x60, 3, MSTORE8]].concat();
+    assert_eq!(told(&[&copied, &before, &revert(4, &length)]), [known]);
+    // On one path only, or with the operands of another copy on the other one.
+    let maybe = skip_if_argument_3(&copied);
+    assert_eq!(told(&[&maybe, &revert(4, &length)]), ["revert unknown"]);
+    let again = skip_if_argument_3(&copied);
+    let either = told(&[&copied, &again, &revert(4, &length)]);
+    assert_eq!(either, ["revert unknown"]);
+}
+
+/// Each call has other return data, but what was copied stays.
+#[test]
+fn the_size_of_the_return_data_lasts_until_the_next_call() {
+    let revert = [RETURNDATASIZE, 0x60, 0x80, REVERT];
+    let copied = copy_returned(&[0x60, 0x80]);
+    let call = call(&[PUSH0], &[PUSH0]);
+    let known = "revert returndata(0x,returned)";
+    assert_eq!(told(&[&call, &copied, &revert]), [known]);
+    let twice = told(&[&call, &copied, &call, &revert]);
+    assert_eq!(twice, ["revert unknown"]);
+    let one_path = told(&[&call, &copied, &skip_if_argument_3(&call), &revert]);
+    assert_eq!(one_path, ["revert unknown"]);
+    // The old size is still on the stack.
+    let kept = [
+        &call[..],
+        &[RETURNDATASIZE],
+        &copied,
+        &call,
+        &[0x60, 0x80, REVERT],
+    ];
+    assert_eq!(told(&kept), [known]);
+    // There is none before the first call, so optimized code uses it as zero.
+    let zero = told(&[&put(0, 0), &[0x60, 32, RETURNDATASIZE, REVERT]]);
+    assert_eq!(zero, ["revert a0"]);
+}
+
+/// What a function that is called writes counts, and so do its own calls.
+#[test]
+fn a_function_between_a_copy_and_its_use_can_change_it() {
+    // Copies calldata of this length to 0x80, calls a function with this body, and reverts with the copy.
+    let around = |length: &[u8], body: &[u8]| {
+        let copy = [length, &[PUSH0, 0x60, 0x80, CALLDATACOPY]].concat();
+        let start = [&call(&[PUSH0], &[PUSH0])[..], &copy].concat();
+        let end = [length, &[0x60, 0x80, REVERT]].concat();
+        let back = start.len() as u8 + 5;
+        let function = back + 1 + end.len() as u8;
+        let jump = [0x60, back, 0x60, function, 0x56, 0x5b];
+        let code = [&start[..], &jump, &end, &[0x5b], body, &[0x56]].concat();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+        assert_eq!(program.functions.len(), 2);
+        facts(&program.functions[0])
+    };
+    let told_with_argument = |body: &[u8]| around(&argument(0), body);
+    let known = "revert calldata(0x,a0)";
+    assert_eq!(told_with_argument(&put(0x60, 0)), [known]);
+    assert_eq!(told_with_argument(&put(0x61, 0)), ["revert unknown"]);
+    let anywhere = [&argument(0)[..], &argument(1), &[MSTORE]].concat();
+    assert_eq!(told_with_argument(&anywhere), ["revert unknown"]);
+    // The function may have called something, so the size of the return data can be another one.
+    let returned = around(&[RETURNDATASIZE], &call(&[PUSH0], &[PUSH0]));
+    assert_eq!(returned, ["revert unknown"]);
+}
+
+/// `end = f(argument 1, argument 0); between; log0(argument 1, end - argument 1)`, where `body` finds the return
+/// address, `argument 1`, and `argument 0` on the stack and has to leave the first one and the result.
+fn encoded(body: &[u8], between: &[u8]) -> String {
+    let log = [&argument(1)[..], &[0x90, 0x03], &argument(1), &[0xa0, 0]].concat();
+    let back = 5 + argument(0).len() + argument(1).len();
+    let function = back + 1 + between.len() + log.len();
+    let code = [
+        &[0x61, 0, back as u8 + 2][..],
+        &argument(1),
+        &argument(0),
+        &[0x61, 0, function as u8 + 2, 0x56, 0x5b],
+        between,
+        &log,
+        &[0x5b],
+        body,
+        &[0x56],
+    ]
+    .concat();
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+    assert_eq!(program.functions.len(), 2);
+    facts(&program.functions[0]).remove(0)
+}
+
+#[test]
+fn a_caller_knows_what_an_encoding_function_wrote() {
+    // mstore(p, x); mstore(p + 32, 5); return p + 64
+    let encode = [
+        0x81, MSTORE, 0x60, 5, 0x81, 0x60, 32, ADD, MSTORE, 0x60, 64, ADD, 0x90,
+    ];
+    assert_eq!(encoded(&encode, &[]), "log a0,0x5");
+    // The end is not what it seems, or only sometimes.
+    let mut longer = encode;
+    longer[10] = 65;
+    assert_eq!(encoded(&longer, &[]), "log unknown");
+    let maybe = [
+        &encode[..12],
+        &skip_if_argument_3(&[0x60, 32, 0x90, 0x03]),
+        &encode[12..],
+    ]
+    .concat();
+    assert_eq!(encoded(&maybe, &[]), "log unknown");
+    // One of the words is only written sometimes.
+    let write = [0x60, 5, 0x81, 0x60, 32, ADD, MSTORE];
+    let partly = [&encode[..2], &skip_if_argument_3(&write), &encode[9..]].concat();
+    assert_eq!(encoded(&partly, &[]), "log unknown");
+    // Something else is written over it, by the caller or by the function itself.
+    let anywhere = [&argument(2)[..], &argument(3), &[MSTORE]].concat();
+    assert_eq!(encoded(&encode, &anywhere), "log unknown");
+    let itself = [&encode[..9], &anywhere, &encode[9..]].concat();
+    assert_eq!(encoded(&itself, &[]), "log unknown");
+}
+
+/// Long expressions and many writes in a function are dropped.
+#[test]
+fn what_is_known_about_a_function_has_a_limit() {
+    // Drop the address, and add to the value again and again.
+    let deep = [
+        &[0x90, 0x50][..],
+        &[CALLDATASIZE, ADD].repeat(9_000),
+        &[0x90],
+    ]
+    .concat();
+    assert_eq!(encoded(&deep, &[]), "log unknown");
+    let write = |n: u8| [0x80, 0x82, 0x60, n, ADD, MSTORE];
+    let many = |count: u8| {
+        let writes: Vec<u8> = (1..=count).rev().flat_map(write).collect();
+        // mstore(p, x); return p + 32
+        let end = [0x81, MSTORE, 0x60, 32, ADD, 0x90];
+        encoded(&[&writes[..], &end].concat(), &[])
+    };
+    assert_eq!(many(40), "log a0");
+    // Whatever is behind any argument may have changed then, but what it holds in the end is still known.
+    assert_eq!(many(200), "log a0");
+}
+
+/// `end - start` is what was written between them.
+#[test]
+fn a_length_that_is_a_difference_is_the_sum_of_the_parts() {
+    let load = [0x60, 0x40, MLOAD];
+    // mstore(p, 2); calldatacopy(p + 32, 0, argument 0); end = (p + 32) + argument 0
+    let code = |end: &[u8]| {
+        [
+            &[0x60, 0x80, 0x60, 0x40, MSTORE][..],
+            &skip_if_argument_3(&[0x60, 0xa0, 0x60, 0x40, MSTORE]),
+            &[&load[..], &[0x60, 2, 0x81, MSTORE]].concat(),
+            &argument(0),
+            &[PUSH0, 0x82, 0x60, 32, ADD, CALLDATACOPY],
+            &[0x80, 0x60, 32, ADD],
+            end,
+            // revert(p, end - p)
+            &[0x81, 0x90, 0x03, 0x90, REVERT],
+        ]
+        .concat()
+    };
+    let sum = [&argument(0)[..], &[ADD]].concat();
+    assert_eq!(told(&[&code(&sum)]), ["revert 0x2,calldata(0x,a0)"]);
+    let less = [&argument(0)[..], &[0x90, 0x03]].concat();
+    assert_eq!(told(&[&code(&less)]), ["revert unknown"]);
 }
 
 /// The bytes of the code are known, and those behind it are zero.

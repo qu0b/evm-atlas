@@ -849,7 +849,8 @@ fn functions_that_write_memory_change_what_is_known() {
     assert_eq!(stored(&[]), Some(7));
     assert_eq!(stored(&[0x60]), Some(7));
     assert_eq!(stored(&[0x21]), None);
-    assert_eq!(stored(&[0x40]), None);
+    // It certainly writes this.
+    assert_eq!(stored(&[0x40]), Some(8));
     assert_eq!(stored(&[0]), Some(7));
     // Only the first and the last byte that was written are known to the caller.
     assert_eq!(stored(&[0, 0x60]), None);
