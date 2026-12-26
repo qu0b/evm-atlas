@@ -43,6 +43,7 @@ const NOT: u8 = 0x19;
 const PUSH2: u8 = 0x61;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const DUP3: u8 = 0x82;
 const JUMPDEST: u8 = 0x5b;
 const PUSH0: u8 = 0x5f;
 const PUSH1: u8 = 0x60;
@@ -460,25 +461,32 @@ fn array_elements_and_members_stay_in_their_variable() {
 
 #[test]
 fn a_key_of_any_length_is_followed_by_its_slot() {
-    // ptr = calldataload(0); mstore(ptr, <slot>); <between>; sload(keccak256(<start>, <len>))
-    let program = |slot: &[u8], between: &[u8], len: &[u8]| {
-        let ptr = [PUSH1, 0, CALLDATALOAD];
-        let store = concat(&[slot, &ptr, &[MSTORE], between]);
-        concat(&[&store, len, &[PUSH1, 4, CALLDATALOAD, KECCAK256], &READ])
+    // start = calldataload(4); end = start + <key>; mstore(end, <slot>); <between>; sload(keccak256(start, <len>))
+    let with_key = |key: &[u8], slot: &[u8], between: &[u8], len: &[u8]| {
+        let pointers = concat(&[&[PUSH1, 4, CALLDATALOAD, DUP1], key, &[ADD]]);
+        let store = concat(&[&pointers, slot, &[DUP2, MSTORE], between]);
+        concat(&[&store, len, &[DUP3, KECCAK256], &READ])
     };
+    let program =
+        |slot: &[u8], between: &[u8], len: &[u8]| with_key(&[CALLDATASIZE], slot, between, len);
     let slot = [PUSH1, 7];
-    let unknown = [CALLDATASIZE];
+    // end - start + 0x20
+    let unknown = [DUP2, DUP2, SUB, PUSH1, 0x20, ADD];
+    let short = |slot: &[u8]| storage(&with_key(&[PUSH1, 3], slot, &[], &[PUSH1, 0x23]));
     assert_eq!(storage(&program(&slot, &[], &unknown)), ["map 0x7 r"]);
-    assert_eq!(storage(&program(&slot, &[], &[PUSH1, 0x23])), ["map 0x7 r"]);
+    assert_eq!(short(&slot), ["map 0x7 r"]);
     // An inner mapping under the key.
     let nested = hash_pair(&[CALLER], &slot);
     assert_eq!(storage(&program(&nested, &[], &unknown)), ["map 0x7 r"]);
+    // A length that has nothing to do with the end of the key. Runs hash the slot in part or not at all.
+    for len in [&[CALLDATASIZE][..], &[PUSH1, 0x23]] {
+        assert!(storage(&program(&slot, &[], len)).is_empty());
+    }
 
-    // Copying nothing keeps the slot last; any other write may be behind it.
-    let copy = |len: u8| [PUSH1, len, PUSH1, 0, PUSH1, 0x80, CALLDATACOPY];
-    assert_eq!(storage(&program(&slot, &copy(0), &unknown)), ["map 0x7 r"]);
+    // Any other write may be behind the slot.
+    let copy = [CALLDATASIZE, PUSH1, 0, PUSH1, 0x80, CALLDATACOPY];
     let store = [CALLER, PUSH1, 0x80, MSTORE];
-    for between in [&copy(1)[..], &store] {
+    for between in [&copy[..], &store] {
         assert!(storage(&program(&slot, between, &unknown)).is_empty());
     }
     // Several whole words are `abi.encode`, less than one holds no slot, and a long constant is part
@@ -490,31 +498,56 @@ fn a_key_of_any_length_is_followed_by_its_slot() {
     assert!(storage(&program(&text, &[], &unknown)).is_empty());
     // A copied string ends with a zero word, which is not slot 0 when the string alone is hashed.
     let zero = [PUSH1, 0];
-    assert!(storage(&program(&zero, &[], &unknown)).is_empty());
-    assert_eq!(storage(&program(&zero, &[], &[PUSH1, 0x23])), ["map 0x0 r"]);
-    // The hash of an outer key and slot 0 is no zero, so there is nothing to confuse it with.
+    let string = [DUP2, DUP2, SUB];
+    assert!(storage(&program(&zero, &[], &string)).is_empty());
+    assert_eq!(storage(&program(&zero, &[], &unknown)), ["map 0x0 r"]);
+    assert_eq!(short(&zero), ["map 0x0 r"]);
     let nested = hash_pair(&[CALLER], &zero);
     assert_eq!(storage(&program(&nested, &[], &unknown)), ["map 0x0 r"]);
 }
 
 #[test]
 fn a_slot_lies_in_the_range_that_is_hashed() {
-    // mstore(<at>, 7); sload(keccak256(0x80, calldatasize()))
-    let program = |at: &[u8]| {
+    // mstore(<at>, 7); sload(keccak256(0x80, <len>)), where the length is a difference of values of another block
+    let program = |at: &[u8], len: &[u8]| {
         let store = concat(&[&[PUSH1, 7], at, &[MSTORE]]);
-        let hash = [CALLDATASIZE, PUSH1, 0x80, KECCAK256];
-        concat(&[&store, &hash, &READ])
+        let values = [PUSH1, 4, CALLDATALOAD, PUSH1, 36, CALLDATALOAD, JUMPDEST];
+        let hash = concat(&[len, &[PUSH1, 0x80, KECCAK256], &READ]);
+        storage(&concat(&[&store, &values, &hash]))
     };
-    assert_eq!(storage(&program(&[PUSH1, 0xa0])), ["map 0x7 r"]);
     let unknown = [PUSH1, 0, CALLDATALOAD];
-    assert_eq!(storage(&program(&unknown)), ["map 0x7 r"]);
+    assert_eq!(program(&[PUSH1, 0xa0], &[SUB]), ["map 0x7 r"]);
+    assert_eq!(program(&unknown, &[SUB]), ["map 0x7 r"]);
     // The pointer to free memory is stored in front of the text that is hashed.
-    assert!(storage(&program(&[PUSH1, 0x40])).is_empty());
-    assert!(storage(&program(&[PUSH1, 0x7f])).is_empty());
+    assert!(program(&[PUSH1, 0x40], &[SUB]).is_empty());
+    assert!(program(&[PUSH1, 0x7f], &[SUB]).is_empty());
+    // Any number may be the length of something else.
+    for at in [&[PUSH1, 0xa0][..], &unknown] {
+        assert!(program(at, &[CALLDATASIZE]).is_empty());
+        assert!(program(at, &[]).is_empty());
+    }
 }
 
+/// With a word on the stack, `let start := calldataload(4), end := add(start, calldatasize()); mstore(end, <word>)`
+/// leaves both.
+const STORE_BEHIND_KEY: [u8; 11] = [
+    PUSH1,
+    4,
+    CALLDATALOAD,
+    SWAP1,
+    DUP2,
+    CALLDATASIZE,
+    ADD,
+    SWAP1,
+    DUP2,
+    MSTORE,
+    JUMPDEST,
+];
+/// `keccak256(start, end - start + 0x20)`
+const HASH_KEY_AND_WORD: [u8; 8] = [DUP2, SWAP1, SUB, PUSH1, 0x20, ADD, SWAP1, KECCAK256];
+
 /// `count` functions that differ only in the slot, 1 and up, with which they jump to their common end:
-/// `let p := calldataload(4); mstore(p, <slot>); pop(sload(keccak256(p, calldatasize())))`.
+/// `STORE_BEHIND_KEY`, and `sload(HASH_KEY_AND_WORD)`.
 ///
 /// The dispatcher compares the selector with literals of `width` bytes by running `test`. A function is what
 /// the jump behind it leads to, or what follows that jump if it `falls_through`.
@@ -553,9 +586,13 @@ fn functions_with_one_end(count: u8, width: u8, test: &[u8], falls_through: bool
         code.extend((0..count).flat_map(function));
     }
     assert_eq!(code.len(), end);
-    let key = [PUSH1, 4, CALLDATALOAD];
-    let store = concat(&[&[JUMPDEST], &key, &[MSTORE]]);
-    concat(&[&code, &store, &[CALLDATASIZE], &key, &[KECCAK256], &READ])
+    let end = [
+        &[JUMPDEST][..],
+        &STORE_BEHIND_KEY,
+        &HASH_KEY_AND_WORD,
+        &READ,
+    ];
+    concat(&[&code, &concat(&end)])
 }
 
 #[test]
@@ -615,15 +652,16 @@ fn a_loop_in_a_function_is_not_followed_any_longer() {
 
 #[test]
 fn paths_that_store_different_slots_last_do_not_agree() {
-    // mstore(calldataload(0), <a or b>) on two paths into one block that hashes.
+    // `a` or `b` is stored behind the key on two paths into one block that hashes.
     let program = |a: u8, b: u8| {
-        let mut code = vec![CALLDATASIZE, PUSH1, 0, JUMPI];
-        code.extend([PUSH1, a, PUSH1, 0, CALLDATALOAD, MSTORE, PUSH1, 0, JUMP]);
+        let store = &STORE_BEHIND_KEY[..10];
+        let mut code = concat(&[&[CALLDATASIZE, PUSH1, 0, JUMPI, PUSH1, a], store]);
+        code.extend([PUSH1, 0, JUMP]);
+        let end = code.len() - 2;
         code[2] = code.len() as u8;
-        code.extend([JUMPDEST, PUSH1, b, PUSH1, 0, CALLDATALOAD, MSTORE, JUMPDEST]);
-        code[11] = code.len() as u8 - 1;
-        code.extend([CALLDATASIZE, PUSH1, 4, CALLDATALOAD, KECCAK256]);
-        concat(&[&code, &READ])
+        code.extend(concat(&[&[JUMPDEST, PUSH1, b], store]));
+        code[end] = code.len() as u8;
+        concat(&[&code, &[JUMPDEST], &HASH_KEY_AND_WORD, &READ])
     };
     assert_eq!(storage(&program(7, 7)), ["map 0x7 r"]);
     // Both paths are explored on their own first, so both slots are found and nothing else.

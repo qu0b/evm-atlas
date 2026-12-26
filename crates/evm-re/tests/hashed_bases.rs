@@ -24,7 +24,10 @@ const SLOAD: u8 = 0x54;
 const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
 const PUSH1: u8 = 0x60;
+const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const SWAP1: u8 = 0x90;
+const SUB: u8 = 0x03;
 const STOP: u8 = 0x00;
 const INVALID: u8 = 0xfe;
 
@@ -280,11 +283,13 @@ fn a_mapping_in_the_order_of_solidity_rules_out_the_order_of_vyper() {
 
 #[test]
 fn a_string_key_can_be_followed_by_a_slot_in_a_namespace() {
-    // ptr = calldataload(0); mstore(ptr, <slot>); sload(keccak256(<unknown start>, <unknown length>))
+    // let start := calldataload(4), end := add(start, calldatasize()); mstore(end, <slot>)
+    // In another block, where nobody knows that both are the same: sload(keccak256(start, end - start + 0x20))
     let program = |slot: [u8; 32], tail: &[u8]| {
-        let store = [&push32(slot)[..], &[PUSH1, 0, CALLDATALOAD, MSTORE]].concat();
-        let hash = [CALLDATASIZE, PUSH1, 4, CALLDATALOAD, KECCAK256];
-        [&store, &hash[..], &READ, tail].concat()
+        let key = [PUSH1, 4, CALLDATALOAD, DUP1, CALLDATASIZE, ADD];
+        let store = [&key[..], &push32(slot), &[DUP2, MSTORE, JUMPDEST]].concat();
+        let len = [DUP2, SWAP1, SUB, PUSH1, 0x20, ADD];
+        [&store, &len[..], &[SWAP1, KECCAK256], &READ, tail].concat()
     };
     let member = at(BASE, 4);
     // The base has to occur in the code, or the word may be the end of a literal.

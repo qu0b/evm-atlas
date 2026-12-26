@@ -7,6 +7,10 @@
 //!
 //! solc computes such a length from the address where the last word ends. If it is a literal, somebody wrote a few
 //! words and their hash in assembly, and the last one can be anything.
+//!
+//! via-IR often loads the pointer in one block and hashes in another, and then the distance is not known. Such a
+//! length is still a difference of addresses, and nothing in the block speaks against the end. A length of another
+//! origin, such as an argument, has nothing to do with the word that happened to be stored last.
 
 use super::bounds::Names;
 use crate::disasm::Instruction;
@@ -29,6 +33,25 @@ struct Sum {
     constant: u64,
     /// Factors that are not 0, by the name of their value.
     terms: BTreeMap<usize, u64>,
+}
+
+/// What is known about the end of a hashed range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HashEnd {
+    /// Bytes from the start of the word stored last to the end of the range. Negative if the range ends before that
+    /// word.
+    Behind(i64),
+    /// The length is a difference of addresses, and whether the word ends the range depends on values of earlier
+    /// blocks only.
+    Difference,
+}
+
+/// What a block tells about a range that it hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Hashed {
+    /// The length, if it is the same whatever the addresses are.
+    pub(super) len: Option<u64>,
+    pub(super) end: Option<HashEnd>,
 }
 
 impl Sum {
@@ -58,14 +81,30 @@ impl Sum {
         self.terms.retain(|_, times| *times != 0);
         self
     }
+
+    fn subtracts(&self) -> bool {
+        self.terms.values().any(|times| times.cast_signed() < 0)
+    }
+
+    /// Whether this length looks like one between two addresses. `distance` lies between the word stored `at` and
+    /// the end of the range.
+    ///
+    /// `(pointer + key length) - pointer + 0x20` leaves the length of the key. It is part of the address of the
+    /// word, too, and so not of the distance.
+    fn is_difference(&self, at: Option<&Self>, distance: &Self) -> bool {
+        let mut names = self.terms.keys();
+        let is_key = |name: &usize| {
+            at.is_some_and(|at| at.terms.contains_key(name)) && !distance.terms.contains_key(name)
+        };
+        self.subtracts() || names.any(is_key)
+    }
 }
 
-/// Bytes from the start of the word stored last to the end of the hashed range, by the PC of the
-/// `KECCAK256`. Negative if the range ends before that word. Left out if it is not known, if memory was written in
-/// another way since, or if the length is a literal number of whole words.
+/// What each `KECCAK256` hashes, by its PC. The end is left out if nothing is known, if memory was written in another
+/// way since, or if the length is a literal number of whole words.
 ///
 /// Takes time linear in the code size.
-pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, i64> {
+pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, Hashed> {
     const MINUS_ONE: u64 = u64::MAX;
     let mut ends = BTreeMap::new();
     // Code can only be entered at a `JUMPDEST`.
@@ -73,6 +112,7 @@ pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, i64> {
         let mut names = Names::new(block.len());
         let mut sums: Vec<Sum> = Vec::with_capacity(block.len());
         let mut last_store: Option<Sum> = None;
+        let is_from_before = |sum: &Sum| sum.terms.keys().all(|&name| name >= block.len());
         for (name, insn) in block.iter().enumerate() {
             let operands = names.apply(name, insn);
             let operand = |i: usize| {
@@ -93,13 +133,29 @@ pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, i64> {
                 MSTORE => last_store = Some(operand(0)),
                 KECCAK256 => {
                     let end = operand(0).plus(1, &operand(1));
-                    let distance = last_store.as_ref().map(|at| end.plus(MINUS_ONE, at));
-                    let length = block.get(operands[1]).filter(|by| by.opcode.is_push());
-                    let is_literal = length.is_some() && operand(1).constant.is_multiple_of(0x20);
-                    let distance = distance.filter(|d| d.terms.is_empty() && !is_literal);
-                    if let Some(distance) = distance {
-                        ends.insert(insn.pc, distance.constant.cast_signed());
-                    }
+                    let length = operand(1);
+                    let is_literal = block.get(operands[1]).is_some_and(|by| by.opcode.is_push())
+                        && length.constant.is_multiple_of(0x20);
+                    // Without a store in this block, the address of the last one is unknown.
+                    let d = match &last_store {
+                        Some(at) => end.plus(MINUS_ONE, at),
+                        None => end,
+                    };
+                    let end = if last_store.is_some() && d.terms.is_empty() {
+                        Some(HashEnd::Behind(d.constant.cast_signed()))
+                    } else {
+                        let is_difference = length.is_difference(last_store.as_ref(), &d);
+                        // If the start is left over, the length was not measured from there.
+                        let start = operand(0);
+                        let has_start = d.terms.keys().any(|name| start.terms.contains_key(name));
+                        let may_end = is_difference && (!has_start || d.subtracts());
+                        (may_end && is_from_before(&d)).then_some(HashEnd::Difference)
+                    };
+                    let hashed = Hashed {
+                        len: length.terms.is_empty().then_some(length.constant),
+                        end: end.filter(|_| !is_literal),
+                    };
+                    ends.insert(insn.pc, hashed);
                 }
                 op if writes_memory(op) => last_store = None,
                 _ => {}

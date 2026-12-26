@@ -29,7 +29,9 @@ const PUSH1: u8 = 0x60;
 const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const DUP3: u8 = 0x82;
 const DUP4: u8 = 0x83;
+const DUP5: u8 = 0x84;
 const SWAP1: u8 = 0x90;
 const STOP: u8 = 0x00;
 
@@ -160,8 +162,7 @@ fn only_words_that_are_hashed_as_a_whole_are_slots() {
     let slot = [PUSH1, 7];
     for (n, expected) in [
         (0x20, &["map 0x7 r"][..]),
-        // Solady hashes a seed behind the slot.
-        (0x24, &["map 0x7 r"]),
+        (0x24, &[]),
         (0x1f, &[]),
         (0, &[]),
     ] {
@@ -171,9 +172,83 @@ fn only_words_that_are_hashed_as_a_whole_are_slots() {
             "{n}"
         );
     }
-    // Where the range ends is not known, so the word may be the slot.
+    // Nothing says that the range ends with the word.
     let unknown = [PUSH1, 0x44, CALLDATALOAD];
-    assert_eq!(storage(&hash_from_start(&slot, &unknown)), ["map 0x7 r"]);
+    assert!(storage(&hash_from_start(&slot, &unknown)).is_empty());
+}
+
+#[test]
+fn a_slot_in_front_of_a_seed_begins_the_range() {
+    // Solady's sets: mstore(4, <seed>); mstore(<at>, 7); sload(keccak256(0, <len>))
+    let program = |at: u8, len: u8| {
+        let seed = [0x63, 0x97, 0x86, 0x9c, 0xad, PUSH1, 4, MSTORE];
+        let hash = [PUSH1, 7, PUSH1, at, MSTORE, PUSH1, len, PUSH1, 0, KECCAK256];
+        storage(&concat(&[&seed, &hash, &[SLOAD, STOP]]))
+    };
+    assert_eq!(program(0, 0x24), ["map 0x7 r"]);
+    for (at, len) in [(1, 0x24), (2, 0x33), (0x20, 0x24)] {
+        assert!(program(at, len).is_empty(), "{at} {len}");
+    }
+}
+
+#[test]
+fn literal_addresses_are_known_in_the_next_block() {
+    // calldatacopy(0, 4, 3); mstore(<at>, 7); and in the next block sload(keccak256(0, 0x23))
+    let program = |at: u8| {
+        let key = [PUSH1, 3, PUSH1, 4, PUSH1, 0, CALLDATACOPY];
+        let store = [PUSH1, 7, PUSH1, at, MSTORE, JUMPDEST];
+        let hash = [PUSH1, 0x23, PUSH1, 0, KECCAK256, SLOAD, STOP];
+        storage(&concat(&[&key, &store, &hash]))
+    };
+    assert_eq!(program(3), ["map 0x7 r"]);
+    assert!(program(2).is_empty() && program(4).is_empty());
+}
+
+#[test]
+fn a_pointer_from_another_block_can_be_the_start() {
+    // via-IR: let end := add(start, n); mstore(end, 7); <between>; sload(keccak256(start, <len>)) where `start`,
+    // `n`, and 0x20 come from earlier blocks.
+    let program = |between: &[u8], len: &[u8]| {
+        let head = [PUSH1, 0x20, PUSH1, 0, CALLDATALOAD, CALLDATASIZE, JUMPDEST];
+        let store = [DUP1, DUP3, ADD, PUSH1, 7, DUP2, MSTORE];
+        // [0x20, start, n, end]
+        let hash = [DUP4, KECCAK256, SLOAD, STOP];
+        storage(&concat(&[&head, &store, between, len, &hash]))
+    };
+    // end - start + 0x20, where the pointer cancels out, in the block of the store or in another one
+    let difference = [DUP3, DUP2, SUB, DUP5, ADD];
+    assert_eq!(program(&[], &difference), ["map 0x7 r"]);
+    assert_eq!(program(&[JUMPDEST], &difference), ["map 0x7 r"]);
+    // The number is part of all three, so it is no key in front of the slot:
+    // mstore(y + n, 7); sload(keccak256(x + n, n)) with [x, y, n] from an earlier block
+    let head = [PUSH1, 0, CALLDATALOAD, CALLDATASIZE, DUP1, JUMPDEST];
+    let store = [DUP1, DUP3, ADD, PUSH1, 7, SWAP1, MSTORE];
+    let hash = [DUP1, DUP1, DUP5, ADD, KECCAK256, SLOAD, STOP];
+    assert!(storage(&concat(&[&head, &store, &hash])).is_empty());
+    // Memory changed in between, or the length is that of something else.
+    let copy = [CALLDATASIZE, PUSH1, 0, PUSH1, 0x80, CALLDATACOPY];
+    assert!(program(&copy, &difference).is_empty());
+    let masked = [PUSH1, 0xff, PUSH1, 4, CALLDATALOAD, 0x16];
+    for len in [&[CALLDATASIZE][..], &[DUP2], &[DUP1], &masked] {
+        assert!(program(&[], len).is_empty(), "{len:02x?}");
+        assert!(program(&[JUMPDEST], len).is_empty(), "{len:02x?}");
+    }
+}
+
+#[test]
+fn a_slot_that_is_hashed_alone_is_an_array() {
+    // mstore(p, 7); sload(keccak256(p, (p + <n>) - p))
+    let program = |n: u8| {
+        let head = [PUSH1, 0, CALLDATALOAD, PUSH1, 7, DUP2, MSTORE, DUP1, DUP1];
+        let hash = [PUSH1, n, ADD, SUB, SWAP1, KECCAK256, SLOAD, STOP];
+        storage(&concat(&[&head, &hash]))
+    };
+    assert_eq!(program(0x20), ["0x7 r"]);
+    for n in [0, 0x40] {
+        assert!(program(n).is_empty(), "{n}");
+    }
+    // 31 zeros
+    assert_eq!(program(0x1f), [raw(keccak(&[0; 31]))]);
 }
 
 #[test]

@@ -103,8 +103,9 @@ fn a_word_is_a_slot_only_if_it_is_stored_last_and_ends_the_range() {
     // Keys that are no whole words can be at any slot as well, and end where they say.
     assert_eq!(hashed(0x43, long, &[], &[PUSH1, 0x63]), slot(long));
     assert!(hashed(0x42, long, &[], &[PUSH1, 0x63]).is_empty());
-    // An unknown length does not show where the range ends. A small number is still a slot, as before.
+    // A length that has nothing to do with the address of the word does not show where the range ends.
     let unknown = [0x36];
-    assert!(hashed(0x40, long, &[], &unknown).is_empty());
-    assert_eq!(hashed(0x40, five, &[], &unknown), [("0x5".into(), true)]);
+    for word in [five, long] {
+        assert!(hashed(0x40, word, &[], &unknown).is_empty());
+    }
 }
