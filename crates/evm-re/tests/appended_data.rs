@@ -886,15 +886,25 @@ fn code_behind_data_of_a_stated_length_is_kept() {
     assert!(!writes(&longer("5f5b56")));
 }
 
+/// Whether `runnable_cfg` keeps the last block of `code`, which writes to storage. If not, the write must not be
+/// reported. If so, the symbolic pass may still find that no path leads there.
+fn write_is_kept(code: &[u8]) -> bool {
+    let (analysis, insns, cfg) = analyze_bytecode(code);
+    let kept = runnable_cfg(&insns, &cfg);
+    let kept = kept.block_containing_pc(code.len() - 1).is_some();
+    assert!(kept || analysis.symbolic.storage_slots.is_empty());
+    kept
+}
+
 /// `head` with the address of the data, padded to 0x20; `data`; JUMPDEST; SSTORE(0, 1). Returns whether the
-/// write is reported.
+/// write is kept.
 fn write_behind(head: &str, data: &[u8]) -> bool {
     let mut code = hex::decode(head).unwrap();
     assert!(code.len() <= 0x20);
     code.resize(0x20, 0xfe);
     code.extend(data);
     code.extend([0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00]);
-    !(analyze_bytecode(&code).0.symbolic.storage_slots).is_empty()
+    write_is_kept(&code)
 }
 
 /// The length and the address of the data can come from earlier blocks. They count for the paths on which
@@ -974,7 +984,7 @@ fn code_behind_data_of_unknown_length_is_kept() {
 /// an entry, and the address of the table.
 #[test]
 fn a_table_ends_behind_its_last_entry() {
-    // PUSH1 2; `offset`; PUSH1 0x20; ADD; PUSH0; CODECOPY; TLOAD(0); JUMP
+    // PUSH1 2; `offset`; PUSH1 0x20; ADD; PUSH0; CODECOPY; a computed jump
     let head = |offset: &str| format!("6002{offset}6020015f395f5b56");
     for offset in [
         "60085f350660011b",       // CALLDATALOAD(0) % 8 << 1
@@ -1105,16 +1115,12 @@ fn data_that_follows_other_data_is_data() {
         code.extend([0x5b, 0x60, 0x01, 0x5f, 0x55, 0x00]); // 0x44: SSTORE(0, 1)
         code
     };
-    let writes = |code: &[u8]| {
-        let (analysis, _, _) = analyze_bytecode(code);
-        !analysis.symbolic.storage_slots.is_empty()
-    };
-    assert!(!writes(&contract(0x0a, 0x40, 0)));
+    assert!(!write_is_kept(&contract(0x0a, 0x40, 0)));
     // A number that names the `JUMPDEST` in it is there by chance.
-    assert!(!writes(&contract(0x0a, 0x40, 0x44)));
+    assert!(!write_is_kept(&contract(0x0a, 0x40, 0x44)));
     // The second copy ends in front of the code, or starts in the middle of it.
-    assert!(writes(&contract(0x04, 0x40, 0)));
-    assert!(writes(&contract(0x0a, 0x46, 0)));
+    assert!(write_is_kept(&contract(0x04, 0x40, 0)));
+    assert!(write_is_kept(&contract(0x0a, 0x46, 0)));
 }
 
 /// The operand of a truncated last `PUSH` lies behind the code, and a copy may read from there.
