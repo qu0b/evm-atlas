@@ -571,6 +571,24 @@ fn variables_that_are_alone_in_their_slot_are_narrow_for_solar_too() {
     }
 }
 
+/// Most contracts of Solar on mainnet have no metadata, and then its code shows who built it.
+#[test]
+fn solar_is_recognized_without_metadata() {
+    let alone = parse(include_str!("fixtures/storage_types/alone.txt"));
+    let texts = parse(include_str!("fixtures/storage_types/texts.txt"));
+    let rows = alone.iter().chain(&texts);
+    let mut solar = rows
+        .filter(|(_, compiler, _)| compiler.starts_with("solar"))
+        .peekable();
+    assert!(solar.peek().is_some());
+    for (contract, compiler, code) in solar {
+        let end = analyze_bytecode(code).0.exec_len;
+        assert!(end < code.len());
+        let found = declared(&code[..end]);
+        assert_eq!(found, declared(code), "{contract} {compiler}");
+    }
+}
+
 /// The same code means different things: solc always keeps the other bytes of a slot.
 #[test]
 fn a_write_that_clears_the_slot_is_a_wide_one_for_solc_only() {

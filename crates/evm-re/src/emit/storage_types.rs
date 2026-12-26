@@ -18,7 +18,7 @@
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
 //! other.
 
-use super::returns::{MAX_STACK, is_solar, is_solc, may_return_data};
+use super::returns::{Compiler, MAX_STACK, may_return_data};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -2289,9 +2289,12 @@ fn storage_types_within(
     budget: &mut usize,
 ) -> StorageTypes {
     let mut types = StorageTypes::default();
-    if analysis.symbolic.storage_slots.is_empty() || !is_solc(code, analysis) {
+    if analysis.symbolic.storage_slots.is_empty() {
         return types;
     }
+    let Some(compiler) = Compiler::of(code, analysis) else {
+        return types;
+    };
     let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
     let cfg = ControlFlowGraph::build(&insns);
     let program = Program {
@@ -2306,7 +2309,7 @@ fn storage_types_within(
     let slots = (analysis.symbolic.storage_slots.iter())
         .filter_map(|slot| u64::from_str_radix(slot.slot.strip_prefix("0x")?, 16).ok());
     let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
-    let mut terms = Terms::new(slots, targets, is_solar(analysis));
+    let mut terms = Terms::new(slots, targets, compiler.is_solar);
     program.run(&mut terms, budget);
     terms.join_members();
 
