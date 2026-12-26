@@ -490,7 +490,7 @@ fn code_that_sets_the_free_pointer_first_is_not_of_solar() {
         asm(&format!(
             "{start} 34 %bad 57 5f35 60e0 1c 80 63aabbccdd 14 @f 57 5f5ffd \
              bad: 634e487b71 5f 52 6011 6020 52 6024 601c fd f: {pointer} {}",
-            dynamic("", "")
+            dynamic("", "", "6005 1b")
         ))
     };
     let types = |code: &[u8]| found(code).remove(SELECTOR);
@@ -730,35 +730,51 @@ fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
     }
 }
 
-/// Returns an array or a text of unknown length from storage. `ROUND` is where solc rounds the length of a
-/// text, and `before` runs ahead of the offset.
-fn dynamic(before: &str, after: &str) -> String {
+/// Returns an array or a text of unknown length from storage. `before` and `after` run ahead of the offset and
+/// behind it, and `size` makes the size of the data from the length.
+fn dynamic(before: &str, after: &str, size: &str) -> String {
     format!(
         "5f54 {before} 6040 51 6020 81 52 81 6020 82 01 52 {after} \
-         6001 54 6040 82 01 83 01 52 81 6040 01 90 f3"
+         6001 54 6040 82 01 83 01 52 81 {size} 6040 01 90 f3"
     )
 }
 
-/// solc rounds the length of a text behind the offset, Solar in front of it. In front of an array, solc
-/// rounds what it allocates, and Solar nothing.
+/// The size of a text has its rounded length in it, that of an array has not. Whatever else was rounded, such as an
+/// allocation, says nothing. Solar may round a length early, so an array is not certain there.
 #[test]
-fn where_the_length_is_rounded_depends_on_the_compiler() {
-    let round = "80 601f 01 601f 19 16 50";
+fn a_text_has_its_rounded_length_in_the_size_of_the_result() {
+    let round = "601f 01 601f 19 16";
+    let unused = format!("80 {round} 50");
+    let words = "6005 1b";
+    let rounded_words = format!("{round} {words}");
     let hash = "11".repeat(32);
     let solc = format!("fea2646970667358221220{hash}64736f6c634300081c0033");
     let solar = format!("fea2646970667358221220{hash}65736f6c6172430003010034");
-    for (metadata, before, after, expected) in [
-        (&solc, "", "", Some("uint256[]")),
-        (&solc, round, "", Some("uint256[]")),
-        (&solc, "", round, Some("string")),
-        (&solar, "", "", Some("uint256[]")),
-        (&solar, round, "", None),
-        (&solar, "", round, Some("string")),
+    let array = Some("uint256[]");
+    let text = Some("string");
+    for (before, after, size, for_solc, for_solar) in [
+        ("", "", words, array, array),
+        ("", "", round, text, text),
+        (&unused, "", words, array, None),
+        (&unused, "", round, text, text),
+        ("", &unused, words, None, None),
+        ("", &unused, round, text, text),
+        // `new uint256[](n & ~31)`
+        ("", "", &rounded_words, None, None),
+        (round, "", words, array, None),
+        // Solar: the rounded length waits on the stack.
+        (round, "", "", text, text),
     ] {
-        let code = contract(&dynamic(before, after));
-        let code = [code, hex::decode(metadata).unwrap()].concat();
-        let actual = found(&code).remove(SELECTOR);
-        assert_eq!(actual.as_deref(), expected, "{metadata} {before}|{after}");
+        for (metadata, expected) in [(&solc, for_solc), (&solar, for_solar)] {
+            let code = contract(&dynamic(before, after, size));
+            let code = [code, hex::decode(metadata).unwrap()].concat();
+            let actual = found(&code).remove(SELECTOR);
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "{metadata} {before}|{after}|{size}"
+            );
+        }
     }
 }
 
@@ -869,5 +885,85 @@ fn extreme_operands_never_panic() {
         "l: 80 @l 56".to_string(),
     ] {
         returned(&body);
+    }
+}
+
+/// A path without a cleanup only confirms the type of the other one if its value cannot have more bits.
+#[test]
+fn a_narrow_value_of_another_width_has_another_type() {
+    let results = |cleanup: &str, other: &str| {
+        let code = contract(&format!(
+            "6040 51 5f54 42 @other 57 {cleanup} @end 56 other: {other} end: 81 52 6020 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let not_known = Some("?");
+    for (cleanup, other, expected) in [
+        // The first byte, or a part of the word at either end.
+        ("60ff 16", "5f 1a", Some("uint8")),
+        ("60ff 16", "60f8 1c", Some("uint8")),
+        ("60ff 16", "60f0 1c", not_known),
+        ("60ff 16", "6008 1b", not_known),
+        ("15 15", "5f 1a", not_known),
+        ("61ffff 16", "5f 1a", Some("uint16")),
+        // The same before Constantinople: `x / 2**248`, `x / 2**240`, `x * 2**240`.
+        ("60ff 16", "6001 60f8 1b 90 04", Some("uint8")),
+        ("60ff 16", "6001 60f0 1b 90 04", not_known),
+        ("60ff 16", "6001 60f0 1b 02", not_known),
+        // `bytes2`
+        ("61ffff 60f0 1b 16", "60f0 1b", Some("bytes2")),
+        ("61ffff 60f0 1b 16", "60e8 1b", not_known),
+        ("61ffff 60f0 1b 16", "6001 60f0 1b 02", Some("bytes2")),
+    ] {
+        assert_eq!(
+            results(cleanup, other).as_deref(),
+            expected,
+            "{cleanup} | {other}"
+        );
+    }
+}
+
+/// `return (32, x, y)` begins like an array, but an array of unknown length has no fixed size.
+#[test]
+fn a_first_result_of_32_does_not_make_an_array() {
+    let words = "6040 51 6020 81 52 5f54 81 6020 01 52 6001 54 81 6040 01 52 6060 90 f3";
+    assert_eq!(found(&contract(words)).remove(SELECTOR), None);
+    let array = found(&contract(&dynamic("", "", "6005 1b"))).remove(SELECTOR);
+    assert_eq!(array.as_deref(), Some("?[]"));
+}
+
+/// A path whose words look like an offset and something that does not fit it returns values like any other path.
+#[test]
+fn a_result_that_looks_like_an_offset_is_still_a_result() {
+    // Two paths that store some of the results, and one end.
+    let results = |one: &str, other: &str, end: &str| {
+        let code = contract(&format!(
+            "6040 51 42 @other 57 {one} @end 56 other: {other} end: {end} 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let flag = "5f54 15 15 81 6020 01 52";
+    let zeros = "6001 54 81 52 5f 81 6040 01 52 5f 81 6060 01 52 6080";
+    for (second, expected) in [
+        // 64 and then 0: the offset and the length of an empty text.
+        ("6040", "uint256,?,?,?"),
+        ("5f", "uint256,bool,?,?"),
+        ("6001", "uint256,bool,?,?"),
+        ("6002 54 15", "uint256,bool,?,?"),
+    ] {
+        let other = format!("{second} 81 6020 01 52");
+        let types = results(flag, &other, zeros);
+        assert_eq!(types.as_deref(), Some(expected), "{second}");
+    }
+    let flag = "5f54 15 15 81 52 6001 54 81 6020 01 52";
+    let word = "6002 54 81 6040 01 52 6060";
+    for (first, expected) in [
+        // 32 and then 35: a text of 35 bytes, which needs more space.
+        ("6020", "?,uint256,uint256"),
+        ("6001", "bool,uint256,uint256"),
+    ] {
+        let other = format!("{first} 81 52 6023 81 6020 01 52");
+        let types = results(flag, &other, word);
+        assert_eq!(types.as_deref(), Some(expected), "{first}");
     }
 }
