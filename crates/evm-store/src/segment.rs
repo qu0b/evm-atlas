@@ -450,8 +450,11 @@ impl TempFile {
     }
 
     pub(crate) fn rename(mut self, to: &Path) -> Result<()> {
-        // Otherwise a power failure can leave the new name with an empty file.
-        File::open(&self.0)
+        // Otherwise a power failure can leave the new name with an empty file. Windows only does this
+        // for a file that is open for writing.
+        File::options()
+            .write(true)
+            .open(&self.0)
             .and_then(|file| file.sync_all())
             .with_context(|| format!("failed to write {}", self.0.display()))?;
         fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))?;
