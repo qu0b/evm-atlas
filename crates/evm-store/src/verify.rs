@@ -342,7 +342,8 @@ fn is_permissive_name(text: &str) -> bool {
 fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
     let after = |mark: &'static str| {
         source.split(mark).skip(1).map(|rest| {
-            let line = rest.lines().next().unwrap_or_default();
+            // Not `lines()`: for the compilers, a line can also end with `\r` alone.
+            let line = rest.split(['\n', '\r']).next().unwrap_or_default();
             line.split("*/").next().unwrap_or_default()
         })
     };
@@ -522,8 +523,15 @@ fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
 fn other_compiler(target_runtime: &[u8], compiled: &CompiledRuntime) -> Option<String> {
     let metadata = evm_re::metadata::parse_metadata(target_runtime)?;
     let (name, version) = (metadata.compiler?, metadata.compiler_version?);
-    let is_plain = version.len() <= 11 && version.bytes().all(|b| b == b'.' || b.is_ascii_digit());
-    (is_plain && version != compiler::release(&compiled.compiler_version))
+    let is_number = |b: u8| b == b'.' || b.is_ascii_digit();
+    let mut used = compiler::release(&compiled.compiler_version);
+    // A prerelease of Vyper only writes the numbers of its version.
+    if name == "vyper"
+        && let Some(end) = used.bytes().position(|b| !is_number(b))
+    {
+        used = &used[..end];
+    }
+    (version.len() <= 11 && version.bytes().all(is_number) && version != used)
         .then(|| format!("{name} {version}"))
 }
 
@@ -618,14 +626,23 @@ fn compare_runtime(
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if let Some(compiled) = recompiled.filter(|c| !c.without_digest)
-        && first_mismatch.is_some_and(|at| at >= compiled_exec.len())
+    if first_mismatch.is_some()
+        && recompiled.is_some_and(|c| solc::has_same_metadata(target_runtime, c))
     {
-        conflict = "; the code matches up to its metadata, which depends on the exact compiler \
-                    version and settings"
+        conflict = "; the metadata is the same, digest of the source included, so a file that no \
+                    other one imports may be missing: the code can depend on those whose name sorts \
+                    before the others, even if they only declare a constant"
             .to_string();
+    } else if let (Some(at), Some(compiled)) = (first_mismatch, recompiled) {
+        // The target can also have more code in front of its metadata, if that can be read.
+        let ends = [compiled_exec.len(), target_runtime.len()];
+        let same_code = at >= compiled_exec.len() && ends.contains(&target_exec.len());
+        if same_code && !compiled.without_digest {
+            conflict += "; the code matches up to its metadata, which depends on the exact compiler \
+                         version and settings";
+        }
         if let Some(named) = other_compiler(target_runtime, compiled) {
-            conflict += &format!(" (the target names {named})");
+            conflict += &format!("; the target names {named}");
         }
     }
     if first_mismatch.is_none() && !target_part.is_empty() {
@@ -1242,6 +1259,8 @@ mod tests {
             "contract A {}",
             "// SPDX-License-Identifier: MIT\ncontract A {}",
             "// SPDX-License-Identifier: MIT\r\ncontract A {}",
+            // For solc and Vyper, a line can also end with this character alone.
+            "// SPDX-License-Identifier: MIT\r\r/* pragma */\rcontract A {}",
             "/* SPDX-License-Identifier: Apache-2.0 */ contract A {}",
             "/*SPDX-License-Identifier:mit*/",
             "# SPDX-License-Identifier: Unlicense",
@@ -1287,6 +1306,15 @@ mod tests {
             (
                 "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: NONE",
                 "NONE",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT\r// SPDX-License-Identifier: GPL-3.0\rcontract A {}",
+                "GPL-3.0",
+            ),
+            // No compiler ends a line here.
+            (
+                "// SPDX-License-Identifier: MIT\u{2028}with an exception",
+                "MIT\u{2028}with an exception",
             ),
         ] {
             assert_eq!(refused(bad).as_deref(), Some(license), "{bad}");

@@ -359,22 +359,83 @@ fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
     let compiled = compiled(&fixture.unwrap(), "Child");
     let end = parse_metadata(&compiled.runtime).unwrap().offset;
     for (version, named) in [
-        (vec![0x43, 0, 8, 30], Some("(the target names solc 0.8.30)")),
+        (vec![0x43, 0, 8, 30], Some("solc 0.8.30")),
         // The same version with other settings, and text that is not a version number.
         (vec![0x43, 0, 8, 28], None),
         (text("0.8.30-\u{1b}[31m a terminal obeys this"), None),
+        (b"\x680.8\x1b[31m".to_vec(), None),
         (text("0.8.30000000000000000000000000"), None),
     ] {
         let tail = metadata(&[("bzzr1", &digest), ("solc", &version)]);
-        let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &compiled);
-        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-        assert_eq!(
-            report
-                .reason
-                .split_once("settings ")
-                .map(|(_, named)| named),
-            named
-        );
+        let reason = |code: &[u8]| {
+            let report = verify_recompiled(&[code, &tail].concat(), &compiled);
+            assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+            report.reason
+        };
+        // Another version can also change the code, or only its length.
+        let mut changed = compiled.runtime[..end].to_vec();
+        changed[1] ^= 0x40;
+        let longer = [&compiled.runtime[..end], &[0x5b; 40]].concat();
+        for (code, same_code) in [
+            (&compiled.runtime[..end], true),
+            (&changed, false),
+            (&longer, false),
+        ] {
+            let reason = reason(code);
+            assert_eq!(reason.contains("matches up to its metadata"), same_code);
+            assert_eq!(
+                reason.split_once("the target names ").map(|(_, name)| name),
+                named,
+                "{reason}"
+            );
+        }
+    }
+
+    // A prerelease of solc writes its whole version, so this is the release.
+    let nightly = CompiledRuntime {
+        compiler_version: "0.8.30-nightly.2025.4.9+commit.0c3888ab".into(),
+        ..compiled.clone()
+    };
+    let tail = metadata(&[("ipfs", &digest), ("solc", &[0x43, 0, 8, 30])]);
+    let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &nightly);
+    assert!(report.reason.ends_with("; the target names solc 0.8.30"));
+}
+
+#[test]
+fn other_code_with_the_same_metadata_may_lack_an_unused_file() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Child");
+        let hint = |target: &[u8], compiled: &CompiledRuntime| {
+            let report = verify_recompiled(target, compiled);
+            assert!(report.tier < Some(VerificationTier::BytecodeExecMatch));
+            report.reason.contains("a file that no other one imports")
+        };
+        let end = parse_metadata(&compiled.runtime).unwrap().offset;
+        let (code, tail) = compiled.runtime.split_at(end);
+        let longer = [code, &[0x5b; 801]].concat();
+        let mut changed = code.to_vec();
+        changed[0] ^= 1;
+        for other in [&longer, &changed, &code[..end - 1].to_vec()] {
+            assert!(hint(&[other, tail].concat(), &compiled));
+        }
+
+        // Each byte of the metadata says that the source, a setting, or the compiler is another one.
+        for i in 0..tail.len() {
+            let mut tail = tail.to_vec();
+            tail[i] ^= 1;
+            assert!(!hint(&[&longer, &tail[..]].concat(), &compiled), "byte {i}");
+        }
+        assert!(!hint(&longer, &compiled));
+        assert!(!hint(&[&longer, tail, &[0]].concat(), &compiled));
+
+        // Metadata without a digest is the same for all sources.
+        let mut plain = compiled.clone();
+        plain.runtime = [code, &metadata(&[("solc", &[0x43, 0, 8, 28])])].concat();
+        let target = [&longer, &plain.runtime[end..]].concat();
+        assert!(!hint(&target, &plain));
+        plain = compiled.clone();
+        plain.without_digest = true;
+        assert!(!hint(&[&longer, tail].concat(), &plain));
     }
 }
 
