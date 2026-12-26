@@ -151,6 +151,7 @@ pub struct VerifiedSubmissionRecord {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector_f1: Option<f64>,
+    /// Digest of the published bundle, see [`crate::verify::SubmissionBundle::published`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_sha256: Option<String>,
 }

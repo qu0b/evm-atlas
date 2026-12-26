@@ -1083,6 +1083,73 @@ fn a_catalog_holds_the_addresses_of_one_chain() {
     }
 }
 
+/// Neither SQLite nor the compressed code has a checksum.
+#[test]
+fn damaged_code_is_an_error_until_the_contract_is_added_again() {
+    let dir = TempStoreDir::new("damaged");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER], None);
+    let address = "0x00000000000000000000000000000000000000d4";
+    let add = |store: &mut AtlasStore| {
+        let added = store.upsert_bytecode(&code, Some(address), Some(1), "rpc", None);
+        added.unwrap().codehash
+    };
+    let codehash = add(&mut store);
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let blob: Vec<u8> = conn
+        .query_row("SELECT bytecode_zstd FROM bytecodes", [], |r| r.get(0))
+        .unwrap();
+    let set = |blob: &[u8]| {
+        let changed = conn.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ?1, raw_len = 7",
+            [blob],
+        );
+        assert_eq!(changed.unwrap(), 1);
+    };
+
+    let mut silent = 0;
+    for bit in 0..blob.len() * 8 {
+        let mut damaged = blob.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        // Some bits of a frame are unused.
+        let decoded = zstd::stream::decode_all(damaged.as_slice()).ok();
+        let harmless = decoded.as_ref() == Some(&code);
+        silent += u32::from(decoded.is_some() && !harmless);
+        set(&damaged);
+        let read = [
+            store.bytecode_by_codehash(&codehash),
+            store.bytecode_by_address(address),
+            store
+                .get_by_codehash(&codehash)
+                .map(|stored| stored.map(|s| s.raw_bytecode)),
+        ];
+        for read in read {
+            match read {
+                Ok(stored) => assert!(harmless && stored.as_ref() == Some(&code), "bit {bit}"),
+                Err(err) => {
+                    assert!(!harmless, "bit {bit}");
+                    let err = format!("{err:#}");
+                    assert!(
+                        err.contains(&codehash) && err.contains("is damaged"),
+                        "{err}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(silent > 100, "only {silent} changes give other code");
+
+    set(&blob[..5]);
+    assert!(store.bytecode_by_codehash(&codehash).is_err());
+    assert_eq!(add(&mut store), codehash);
+    assert_eq!(
+        store.bytecode_by_codehash(&codehash).unwrap(),
+        Some(code.clone())
+    );
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.raw_bytecode_bytes, code.len() as u64);
+}
+
 #[test]
 fn handles_addressless_bytecodes() {
     let mut store = AtlasStore::open_in_memory().unwrap();

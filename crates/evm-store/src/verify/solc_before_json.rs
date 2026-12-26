@@ -5,7 +5,9 @@
 //! rules of the solc runner apply to it.
 
 use super::SubmissionBundle;
-use super::compiler::{CompiledRuntime, Limits, release, run_compiler, validate_source_path};
+use super::compiler::{
+    CompiledRuntime, Limits, release, run_and_read, run_compiler, validate_source_path,
+};
 use super::solc::{read_solc_output, solc_settings};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -149,8 +151,13 @@ pub(super) fn compile(
     validate_source_path(file)?;
     let options = options(submission)?;
     let input = content.clone().into_bytes();
-    let output = run_compiler("solc", solc, &options, input, limits, |_| {})?;
-    read_output(submission, &output)
+    run_and_read(
+        "solc",
+        solc,
+        &submission.compiler_version,
+        || run_compiler("solc", solc, &options, input, limits, |_| {}),
+        |output| read_output(submission, output),
+    )
 }
 
 #[cfg(test)]

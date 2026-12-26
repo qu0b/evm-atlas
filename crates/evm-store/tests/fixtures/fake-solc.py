@@ -9,6 +9,7 @@ Some other contents make it use too much of something, see below.
 
 A JSON object as content can have two more keys, for tests that compile several sources at once: "create"
 names a file that gets another line, and "wait for" one that has to exist before the output is printed.
+"signal" is a pair of a signal and a file: it ends itself with that signal while the file exists.
 
 With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
 """
@@ -21,6 +22,11 @@ import subprocess
 import sys
 import time
 
+if sys.argv[1:] == ["--version"]:
+    # A test can put a file with the answer next to the link that it calls.
+    file = os.path.join(os.path.dirname(sys.argv[0]), "version")
+    answer = open(file).read() if os.path.exists(file) else "stand-in"
+    sys.exit("does not start" if answer == "broken" else print(answer))
 if sys.argv[1:] != ["--standard-json"] and sys.argv[1] != "--combined-json":
     sys.exit("unrecognised option")
 if os.listdir("."):
@@ -31,6 +37,8 @@ if sys.argv[1] == "--combined-json":
 content = next(iter(json.load(sys.stdin)["sources"].values()))["content"]
 if content == "hang":
     time.sleep(60)
+while content == "compute without end":
+    pass
 if content.startswith("hang in child:"):
     child = subprocess.Popen(["sleep", "60"])
     signal.signal(signal.SIGTERM, lambda *_: child.terminate())
@@ -50,6 +58,9 @@ if content.startswith("{"):
     if "create" in asked:
         with open(asked["create"], "a") as f:
             f.write("compiled\n")
+    number, file = asked.get("signal", (0, ""))
+    if os.path.exists(file):
+        os.kill(os.getpid(), number)
     deadline = time.monotonic() + 30
     while "wait for" in asked and not os.path.exists(asked["wait for"]):
         if time.monotonic() > deadline:

@@ -1,5 +1,5 @@
 use crate::util::print;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
     ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
@@ -87,10 +87,12 @@ pub struct VerifySegmentArgs {
 
 #[derive(clap::Args)]
 pub struct PromoteArgs {
-    /// Staging directory containing untrusted submissions/segments.
+    /// Staging directory containing untrusted submissions/segments: segments below indexed/ or
+    /// sourcify-refs/, bundles below bundles/, each at the top or in a directory per contributor.
     #[arg(long)]
     pub staging: PathBuf,
-    /// Immutable promoted segments directory.
+    /// Immutable promoted segments directory. Accepted bundles are kept with their sources in its
+    /// directory bundles/, named after the artifact_sha256 of their record.
     #[arg(long)]
     pub segments: PathBuf,
     /// Index directory where manifest.json and progress.json are written atomically.
@@ -100,7 +102,8 @@ pub struct PromoteArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
-    /// recompile staged Solidity bundles. Without it they are rejected.
+    /// recompile staged Solidity bundles. A bundle whose version is missing is neither accepted nor
+    /// rejected, and the exit code is 1.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
@@ -201,19 +204,33 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={}\n  segments: promoted={} rejected={}\n  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
                     summary.bundles_rejected,
+                    summary.bundles_not_checked,
                     summary.segments_promoted,
                     summary.segments_rejected,
+                    summary.files_unrecognized,
                     summary.manifest_path,
                     summary.progress_path,
                     render_progress_summary(&summary.progress)
                 )
             };
-            print(&out)
+            print(&out)?;
+            // Everything else is done by now. Whoever cleans up staging/ after a successful run must
+            // not take these for rejected.
+            if let Some(first) = summary.not_checked_details.first() {
+                bail!(
+                    "{} of {} bundles were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
+                    summary.bundles_not_checked,
+                    summary.staged_bundles_checked,
+                    first.path,
+                    first.reason
+                );
+            }
+            Ok(())
         }
     }
 }

@@ -55,6 +55,13 @@ impl Setup {
         self.root.join(format!("staging/bundles/{name}.json"))
     }
 
+    /// What will be published of a staged bundle.
+    fn published(&self, name: &str) -> Vec<u8> {
+        let staged = fs::read(self.bundle(name)).unwrap();
+        let bundle: SubmissionBundle = serde_json::from_slice(&staged).unwrap();
+        bundle.published().unwrap()
+    }
+
     fn promote(&self, out: &str, jobs: usize, save_interval: Duration) -> Result<PromotionSummary> {
         let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
         let opts = PromoteOptions {
@@ -75,6 +82,31 @@ impl Setup {
 
     fn segments(&self, out: &str) -> PathBuf {
         self.root.join(out).join("segments")
+    }
+
+    /// The bundles that were kept, by name, and the digests that the records name.
+    fn kept(&self, out: &str) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+        let files = fs::read_dir(self.segments(out).join("bundles")).map_or(vec![], |dir| {
+            dir.map(|entry| entry.unwrap().path()).collect::<Vec<_>>()
+        });
+        let kept = files.iter().map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            (name, fs::read(path).unwrap())
+        });
+        let mut named = BTreeSet::new();
+        for path in collect_segment_files(&[self.segments(out)]).unwrap() {
+            read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
+                if let Row::Submission { record, .. } = row {
+                    named.extend(
+                        record
+                            .artifact_sha256
+                            .map(|digest| format!("{digest}.json")),
+                    );
+                }
+            })
+            .unwrap();
+        }
+        (kept.collect(), named)
     }
 
     /// Who submitted the promoted records, by codehash and tier.
@@ -191,6 +223,7 @@ fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path
         compilers,
         verify: verify_submission_with_compiler,
         submissions_dir: segments,
+        bundles_dir: segments,
         save_interval: Duration::ZERO,
         state: Mutex::new(State::new(Promoted {
             tiers: BTreeMap::new(),
@@ -216,7 +249,13 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
     let setup = Setup::new("last", &[]);
     let segments = setup.segments("out");
     fs::create_dir_all(&segments).unwrap();
-    let files = ["1.json", "2.json"].map(PathBuf::from);
+    let files = ["0", "1"].map(|name| setup.bundle(name));
+    let digests: Vec<String> = ["0", "1"]
+        .map(|name| {
+            setup.stage(name, &[], &[], json!({}));
+            sha256_hex(&setup.published(name))
+        })
+        .into();
     let compilers = Compilers::default();
     let worker = worker(&files, &compilers, &segments);
     assert_eq!((worker.take(), worker.take()), (Some(0), Some(1)));
@@ -224,7 +263,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
     let checked = |value: u8| {
         let codehash = keccak256_hex(&dispatcher(value));
         Checked {
-            artifact_sha256: Some(sha256_hex(&[value])),
+            artifact_sha256: Some(digests[value as usize].clone()),
             codehash: Some(codehash.clone()),
             record: Ok(VerifiedSubmissionRecord {
                 codehash,
@@ -236,7 +275,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
                 pass_name: None,
                 model: None,
                 selector_f1: None,
-                artifact_sha256: Some(sha256_hex(&[value])),
+                artifact_sha256: Some(digests[value as usize].clone()),
             }),
         }
     };
@@ -347,6 +386,7 @@ fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
             verify,
             sourcify_dir: &sourcify,
             submissions_dir: &submissions,
+            bundles_dir: &setup.segments(&out).join("bundles"),
             chain_id: 1,
             save_interval,
         }
@@ -366,4 +406,313 @@ fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
             "{out}"
         );
     }
+}
+
+/// Staged files are deleted after a rejection, so a problem of this machine must not cause one.
+#[test]
+fn a_problem_of_the_machine_does_not_reject_a_bundle() {
+    let targets: Vec<Vec<u8>> = (0..6).map(dispatcher).collect();
+    let setup = Setup::new("machine", &targets);
+    let problem = setup.root.join("problem");
+    fs::write(&problem, "").unwrap();
+    let names = [
+        "0-good",
+        "1-killed",
+        "2-aborts",
+        "3-damaged",
+        "4-empty",
+        "5-good",
+    ];
+    for (name, target) in names.iter().zip(&targets) {
+        let (runtime, more) = match *name {
+            "1-killed" => (&target[..], json!({"signal": [9, problem]})),
+            // A compiler can end itself, by a failed assertion for example. The bundle causes that.
+            "2-aborts" => (&target[..], json!({"signal": [6, setup.root]})),
+            "4-empty" => (&[][..], json!({})),
+            _ => (&target[..], json!({})),
+        };
+        setup.stage(name, target, runtime, more);
+    }
+    let db = rusqlite::Connection::open(setup.root.join("atlas.db")).unwrap();
+    let set_code = |code: &[u8]| {
+        db.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ?1 WHERE codehash = ?2",
+            (code, keccak256_hex(&targets[3])),
+        )
+        .unwrap()
+    };
+    let staged = |details: &[RejectedBundle]| -> Vec<String> {
+        let stem = |r: &RejectedBundle| Path::new(&r.path).file_stem().unwrap().to_owned();
+        let names = details.iter().map(|r| stem(r).into_string().unwrap());
+        names.collect()
+    };
+
+    let compress = |code: &[u8]| zstd::stream::encode_all(code, 3).unwrap();
+    let stored = compress(&targets[3]);
+    let incomplete = &stored[..stored.len() - 3];
+    let other = &compress(&targets[0])[..];
+    for (jobs, code, damage) in [
+        (1, incomplete, "incomplete frame"),
+        (6, incomplete, "incomplete frame"),
+        (1, other, "it hashes to"),
+    ] {
+        let out = format!("{jobs} {damage}");
+        fs::write(&problem, "").unwrap();
+        assert_eq!(set_code(code), 1);
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(staged(&summary.rejected_details), ["2-aborts", "4-empty"]);
+        assert_eq!(
+            staged(&summary.not_checked_details),
+            ["1-killed", "3-damaged"]
+        );
+        assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (2, 2));
+        assert_eq!(summary.bundles_not_checked, 2);
+        let reasons = summary.not_checked_details.iter().map(|r| &r.reason);
+        for (reason, cause) in reasons.zip(["SIGKILL", damage]) {
+            assert!(
+                reason.starts_with("could not be checked on this machine: "),
+                "{reason}"
+            );
+            assert!(reason.contains(cause), "{reason}");
+        }
+
+        fs::remove_file(&problem).unwrap();
+        assert_eq!(set_code(&stored), 1);
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(staged(&summary.rejected_details), ["2-aborts", "4-empty"]);
+        assert_eq!(
+            (summary.bundles_accepted, summary.bundles_not_checked),
+            (2, 0)
+        );
+        assert_eq!(setup.records(&out).len(), 4);
+    }
+}
+
+/// Staged files are deleted, so whatever a record refers to must be somewhere else by then.
+#[test]
+fn accepted_bundles_are_kept_with_their_sources() {
+    let targets: Vec<Vec<u8>> = (0..4).map(dispatcher).collect();
+    let setup = Setup::new("kept", &targets);
+    setup.stage("0-t3", &targets[0], &targets[1], json!({}));
+    setup.stage("1-t0", &targets[0], &targets[0], json!({}));
+    setup.stage("2-t0-again", &targets[0], &targets[0], json!({}));
+    setup.stage("3-t0", &targets[1], &targets[1], json!({}));
+    setup.stage("4-empty", &targets[2], &[], json!({}));
+    let published = |name: &str| setup.published(name);
+    let expected: BTreeMap<String, Vec<u8>> = ["0-t3", "1-t0", "3-t0"]
+        .map(|name| {
+            (
+                format!("{}.json", sha256_hex(&published(name))),
+                published(name),
+            )
+        })
+        .into();
+
+    for jobs in [1, 5] {
+        let out = format!("{jobs}");
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(summary.bundles_accepted, 3);
+        let (kept, named) = setup.kept(&out);
+        assert_eq!(kept, expected);
+        assert_eq!(BTreeSet::from_iter(kept.into_keys()), named);
+    }
+
+    // Segments of an earlier version have the records only. Staging the bundles again adds them.
+    let bundles = setup.segments("1").join("bundles");
+    fs::remove_dir_all(&bundles).unwrap();
+    let summary = setup.promote("1", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (summary.bundles_accepted, summary.bundles_skipped_duplicate),
+        (3, 1)
+    );
+    assert_eq!(setup.kept("1").0, expected);
+}
+
+#[test]
+fn a_bundle_that_changes_while_it_is_checked_is_not_accepted() {
+    let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
+    let setup = Setup::new("changed", &targets);
+    // Its compiler adds a line to the bundle itself.
+    let itself = json!({"create": setup.bundle("0-changes")});
+    setup.stage("0-changes", &targets[0], &targets[0], itself);
+    setup.stage("1-good", &targets[1], &targets[1], json!({}));
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (summary.bundles_accepted, summary.bundles_not_checked),
+        (1, 1)
+    );
+    let reason = &summary.not_checked_details[0].reason;
+    assert!(reason.contains("changed or removed"), "{reason}");
+    let (kept, named) = setup.kept("out");
+    assert_eq!(BTreeSet::from_iter(kept.into_keys()), named);
+    assert_eq!(named.len(), 1);
+}
+
+/// The new content can be a valid bundle as well, which nothing has compiled.
+#[test]
+fn a_bundle_is_published_only_with_the_digest_that_was_checked() {
+    let setup = Setup::new("replaced", &[]);
+    let bundles = setup.root.join("published");
+    let (files, compilers) = ([setup.bundle("0")], Compilers::default());
+    let worker = worker(&files, &compilers, &bundles);
+    setup.stage("0", &dispatcher(0), &dispatcher(0), json!({}));
+    let checked = setup.published("0");
+    let digest = sha256_hex(&checked);
+
+    setup.stage("0", &dispatcher(0), &dispatcher(1), json!({}));
+    assert!(!worker.keep(&files[0], &digest).unwrap());
+    assert!(!bundles.exists());
+
+    // Neither the formatting nor a label, which can be any text, changes what is published.
+    let mut same: Value = serde_json::from_slice(&checked).unwrap();
+    same["immutable_ranges"] = json!([{"offset": 0, "len": 1, "label": "any text"}]);
+    fs::write(&files[0], format!("{same:#}")).unwrap();
+    assert!(worker.keep(&files[0], &digest).unwrap());
+    assert_eq!(fs::read(kept_path(&bundles, &digest)).unwrap(), checked);
+}
+
+/// Nobody could check a record without its bundle.
+#[test]
+fn no_record_is_written_for_a_bundle_that_cannot_be_kept() {
+    let x = dispatcher(1);
+    let setup = Setup::new("no-room", std::slice::from_ref(&x));
+    setup.stage("0", &x, &x, json!({}));
+    fs::create_dir_all(setup.segments("out")).unwrap();
+    fs::write(setup.segments("out").join("bundles"), "in the way").unwrap();
+    setup.promote("out", 1, Duration::ZERO).unwrap_err();
+    assert_eq!(setup.records("out"), BTreeSet::new());
+}
+
+/// Contributors may only be able to write to a directory of their own.
+#[test]
+fn bundles_are_found_in_the_directory_of_a_contributor() {
+    let targets: Vec<Vec<u8>> = (0..5).map(dispatcher).collect();
+    let setup = Setup::new("contributor", &targets);
+    let places = [
+        "bundles/a.json",
+        "bundles/alice/a.json",
+        "alice/bundles/a.json",
+        "alice/2026/candidates/a.json",
+    ];
+    let lost = ["a.json", "alice/a.json", "alice/indexed/a.json"];
+    let staging = setup.root.join("staging");
+    for (i, place) in places.iter().chain(&lost).enumerate() {
+        let target = &targets[i.min(4)];
+        setup.stage("tmp", target, target, json!({}));
+        fs::create_dir_all(staging.join(place).parent().unwrap()).unwrap();
+        fs::rename(setup.bundle("tmp"), staging.join(place)).unwrap();
+    }
+    for ignored in [".DS_Store", "alice/bundles/.a.json.part"] {
+        fs::write(staging.join(ignored), "").unwrap();
+    }
+    fs::write(staging.join("alice/bundles/README.txt"), "").unwrap();
+    fs::create_dir(staging.join("bob")).unwrap();
+    for link in ["alice/link", "bob/bundles"] {
+        std::os::unix::fs::symlink("..", staging.join(link)).unwrap();
+    }
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.staged_bundles_checked, 5);
+    assert_eq!(summary.bundles_accepted, 4);
+    assert_eq!(summary.files_unrecognized, 5);
+    let details = summary.rejected_details.iter().map(|r| {
+        let path = Path::new(&r.path).strip_prefix(&staging).unwrap();
+        (path.to_str().unwrap(), r.reason.split(':').next().unwrap())
+    });
+    assert_eq!(
+        details.collect::<Vec<_>>(),
+        [
+            ("a.json", "not recognized"),
+            ("alice/a.json", "not recognized"),
+            ("alice/bundles/README.txt", "not recognized"),
+            ("alice/indexed/a.json", "not recognized"),
+            ("alice/link", "symbolic links cannot be staged"),
+            // Its name tells what it should have been.
+            ("bob/bundles", "read error"),
+        ]
+    );
+}
+
+/// The checks see what the JSON parser returns, and the license check only the sources. Whatever else
+/// a file holds would be published unseen.
+#[test]
+fn only_what_was_checked_is_published() {
+    let x = dispatcher(1);
+    let setup = Setup::new("hidden", std::slice::from_ref(&x));
+    setup.stage("0", &x, &x, json!({}));
+    let plain = fs::read_to_string(setup.bundle("0")).unwrap();
+    let published = |out: &str, text: &str| {
+        fs::write(setup.bundle("0"), text).unwrap();
+        let summary = setup.promote(out, 1, Duration::MAX).unwrap();
+        assert_eq!(summary.bundles_accepted, 1, "{out}: {summary:?}");
+        let (kept, named) = setup.kept(out);
+        for (name, bytes) in &kept {
+            assert_eq!(*name, format!("{}.json", sha256_hex(bytes)), "{out}");
+        }
+        assert_eq!(BTreeSet::from_iter(kept.keys().cloned()), named, "{out}");
+        kept
+    };
+    let expected = published("plain", &plain);
+
+    let secret = "SPDX-License-Identifier: BUSL-1.1";
+    let first = |field: &str| plain.replacen('{', &format!("{{{field},"), 1);
+    let hidden = [
+        ("unknown field", first(&format!(r#""notes":"{secret}""#))),
+        (
+            "same source twice",
+            plain.replacen(
+                r#""sources":{"#,
+                &format!(r#""sources":{{"B.sol":"{secret}","#),
+                1,
+            ),
+        ),
+        (
+            "claimed bytecode",
+            first(&format!(r#""compiled_runtime_hex":"{secret}""#)),
+        ),
+        ("blank space", format!("{plain}{}", " \n".repeat(1000))),
+    ];
+    for (case, text) in hidden {
+        assert_ne!(text, plain, "{case}");
+        assert_eq!(published(case, &text), expected, "{case}");
+    }
+}
+
+/// Such records come from versions that checked less than this one, the licenses of the sources for
+/// example. So their bundles are checked like new ones before they are published.
+#[test]
+fn the_bundle_of_an_old_record_is_checked_before_it_is_published() {
+    let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
+    let setup = Setup::new("old-records", &targets);
+    setup.stage("0-good", &targets[0], &targets[0], json!({}));
+    let license = json!({"note": "SPDX-License-Identifier: BUSL-1.1"});
+    setup.stage("1-license", &targets[1], &targets[1], license);
+    let digest = sha256_hex(&fs::read(setup.bundle("0-good")).unwrap());
+    // The digest of a record is optional.
+    let records = [("0-good", Some(digest)), ("1-license", None)]
+        .iter()
+        .zip(&targets)
+        .map(|((name, digest), code)| {
+            json!({
+                "codehash": keccak256_hex(code), "tier": "bytecode_exact", "submitter": name,
+                "license": "MIT", "artifact_sha256": digest,
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>();
+    let submissions = setup.segments("out").join("submissions");
+    fs::create_dir_all(&submissions).unwrap();
+    fs::write(submissions.join("old.ndjson"), records.join("\n")).unwrap();
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_rejected, 1);
+    let reason = &summary.rejected_details[0].reason;
+    assert!(reason.contains("BUSL-1.1"), "{reason}");
+    let (kept, _) = setup.kept("out");
+    assert_eq!(kept.len(), 1);
+    let again = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (again.bundles_accepted, again.bundles_skipped_duplicate),
+        (0, 1)
+    );
 }

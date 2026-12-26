@@ -10,13 +10,13 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::segment::{
-    NO_ADDRESS, Row, TempFile, collect_segment_files, collect_staged_files, is_segment_name,
-    parent_dir, promote_segment, read_segment, write_segment,
+    NO_ADDRESS, Row, TempFile, collect_segment_files, parent_dir, promote_segment, read_segment,
+    write_segment,
 };
 use crate::verify::{Compilers, VerificationTier, shorten, verify_submission_with_compiler};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
-use bundles::{BundleQueue, Promoted};
+use bundles::{BundleQueue, Promoted, kept_path};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,6 +27,7 @@ use std::time::Duration;
 
 mod bundles;
 mod confirm;
+mod staging;
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -75,8 +76,18 @@ pub struct PromotionSummary {
     pub bundles_rejected: u64,
     pub bundles_skipped_duplicate: u64,
     pub rejected_details: Vec<RejectedBundle>,
+    /// Bundles that this machine could not check, because of its memory or disk, or because it lacks
+    /// the compiler that they need. They may be good, so they must stay staged.
+    #[serde(default)]
+    pub bundles_not_checked: u64,
+    #[serde(default)]
+    pub not_checked_details: Vec<RejectedBundle>,
     pub segments_promoted: u64,
     pub segments_rejected: u64,
+    /// Staged files that are neither a segment nor a bundle, by their directory and name. They are in
+    /// `rejected_details` as well.
+    #[serde(default)]
+    pub files_unrecognized: u64,
     pub manifest_path: String,
     pub progress_path: String,
     pub progress: ProgressReport,
@@ -115,8 +126,13 @@ fn save_records(records: &mut Vec<VerifiedSubmissionRecord>, dest: &Path) -> Res
 
 /// Replace `path` with `value` as JSON. Readers and other writers never see an incomplete file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let json = format!("{}\n", serde_json::to_string_pretty(value)?);
+    write_atomic(path, json.as_bytes())
+}
+
+fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let (temp, mut file) = TempFile::create(parent_dir(path))?;
-    file.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())
+    file.write_all(content)
         .with_context(|| format!("failed to write {}", path.display()))?;
     temp.rename(path)
 }
@@ -244,9 +260,12 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
 ///    Their form is checked, and with `confirm_refs` also whether `--db` agrees with every row.
 /// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
-///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
+///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`, and the bundles
+///    themselves, sources included, into `segments/bundles/<artifact_sha256>.json`,
+///    see [`SubmissionBundle::published`](crate::verify::SubmissionBundle::published).
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 ///
+/// A staged file can be in `staging/<kind>/` or `staging/<contributor>/<kind>/`.
 /// Contributors control everything below `staging/`. A link or a special file there is rejected
 /// without opening it.
 ///
@@ -275,6 +294,7 @@ fn promote_staging_saving_every(
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
+    let bundles_dest = opts.segments_dir.join("bundles");
     fs::create_dir_all(&indexed_dest)?;
     fs::create_dir_all(&sourcify_dest)?;
     fs::create_dir_all(&submissions_dest)?;
@@ -282,55 +302,50 @@ fn promote_staging_saving_every(
 
     let mut segments_promoted = 0u64;
     let mut segments_rejected = 0u64;
-    let mut rejected_details = Vec::new();
+
+    let staged = staging::collect(&opts.staging_dir)?;
+    let mut rejected_details: Vec<_> = staged
+        .unrecognized
+        .iter()
+        .map(|(path, reason)| rejected(path, reason))
+        .collect();
 
     // 1. Promote verified staged indexed and sourcify-refs segments.
     //    Invalid staged segments are rejected individually so one bad upload cannot DoS promotion.
     //    A staged submissions segment is always rejected: its rows state their own tier, and only
     //    step 2 may assign one.
-    for (sub_dir, kind, dest_dir) in [
-        ("indexed", SegmentKind::Indexed, &indexed_dest),
-        ("sourcify-refs", SegmentKind::SourcifyRefs, &sourcify_dest),
-        ("submissions", SegmentKind::Submissions, &submissions_dest),
-    ] {
-        let staged = opts.staging_dir.join(sub_dir);
-        for file in collect_staged_files(&staged, is_segment_name)? {
-            let promoted = if kind == SegmentKind::Submissions {
-                Err(anyhow::anyhow!(
-                    "submission records cannot be staged; stage the SubmissionBundle under bundles/"
-                ))
-            } else {
-                promote_segment(&file, kind, dest_dir, |row| {
-                    catalog.map_or(Ok(()), |catalog| catalog.confirm(&row))
-                })?
-            };
-            match promoted {
-                Ok(_) => segments_promoted += 1,
-                Err(err) => {
-                    segments_rejected += 1;
-                    rejected_details
-                        .push(rejected(&file, format!("invalid staged segment: {err:#}")));
-                }
+    for (kind, file) in &staged.segments {
+        let dest_dir = match kind {
+            SegmentKind::Indexed => Ok(&indexed_dest),
+            SegmentKind::SourcifyRefs => Ok(&sourcify_dest),
+            SegmentKind::Submissions => Err(anyhow::anyhow!(
+                "submission records cannot be staged; stage the SubmissionBundle under bundles/"
+            )),
+        };
+        let promoted = match dest_dir {
+            Ok(dest_dir) => promote_segment(file, *kind, dest_dir, |row| {
+                catalog.map_or(Ok(()), |catalog| catalog.confirm(&row))
+            })?,
+            Err(err) => Err(err),
+        };
+        match promoted {
+            Ok(_) => segments_promoted += 1,
+            Err(err) => {
+                segments_rejected += 1;
+                rejected_details.push(rejected(file, format!("invalid staged segment: {err:#}")));
             }
         }
     }
 
-    // 2. Deterministically verify staged SubmissionBundle JSON files under staging/bundles/ (or staging/candidates/)
-    let mut bundle_files = Vec::new();
-    for sub_dir in ["bundles", "candidates"] {
-        bundle_files.extend(collect_staged_files(
-            &opts.staging_dir.join(sub_dir),
-            |path| path.extension().is_some_and(|ext| ext == "json"),
-        )?);
-    }
-
+    // 2. Deterministically verify staged SubmissionBundle JSON files, and keep the accepted ones.
     let bundles = BundleQueue {
-        files: &bundle_files,
+        files: &staged.bundles,
         store,
         compilers: &opts.compilers,
         verify: verify_submission_with_compiler,
         sourcify_dir: &sourcify_dest,
         submissions_dir: &submissions_dest,
+        bundles_dir: &bundles_dest,
         chain_id: opts.chain_id,
         save_interval,
     }
@@ -369,13 +384,16 @@ fn promote_staging_saving_every(
     write_json_atomic(&progress_path, &progress)?;
 
     Ok(PromotionSummary {
-        staged_bundles_checked: bundle_files.len() as u64,
+        staged_bundles_checked: staged.bundles.len() as u64,
         bundles_accepted: bundles.accepted,
         bundles_rejected,
         bundles_skipped_duplicate: bundles.skipped_duplicate,
         rejected_details,
+        bundles_not_checked: bundles.not_checked.len() as u64,
+        not_checked_details: bundles.not_checked,
         segments_promoted,
         segments_rejected,
+        files_unrecognized: staged.unrecognized.len() as u64,
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         progress_path: progress_path.to_string_lossy().into_owned(),
         progress,
@@ -391,6 +409,7 @@ fn is_proven(tier: VerificationTier) -> bool {
 fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
+    bundles_dir: &Path,
     chain_id: u64,
 ) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
@@ -408,8 +427,14 @@ fn load_existing_submissions(
                         ..
                     } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
                     Row::Submission { codehash, record } => {
+                        let Some(artifact) = record.artifact_sha256 else {
+                            return;
+                        };
+                        if !kept_path(bundles_dir, &artifact).is_file() {
+                            return;
+                        }
                         if is_proven(record.tier) {
-                            proven_artifacts.extend(record.artifact_sha256);
+                            proven_artifacts.insert(artifact);
                         }
                         (codehash, record.tier)
                     }
@@ -937,7 +962,7 @@ mod tests {
         }
         assert_eq!(at_the_end.progress, each.progress);
 
-        // This directory has no compiler, so every bundle that would be compiled is rejected: T3,
+        // This directory has no compiler, so no bundle that would be compiled is checked: T3,
         // which may do better with a later version, and the same contract from somebody else, which
         // may be an exact match.
         stage("6-other.json", &targets[0], "bob", &first);
@@ -945,16 +970,17 @@ mod tests {
         fs::create_dir_all(&no_compilers).unwrap();
         for segments in ["at-the-end", "each"] {
             let again = promote(segments, no_compilers.clone(), SAVE_INTERVAL);
-            assert_eq!(bundle_counts(&again), (0, 4, 2));
-            for (rejected, name) in again
-                .rejected_details
+            assert_eq!(bundle_counts(&again), (0, 4, 0));
+            assert_eq!(again.bundles_not_checked, 2);
+            for (not_checked, name) in again
+                .not_checked_details
                 .iter()
                 .zip(["3-t3.json", "6-other.json"])
             {
-                assert!(rejected.path.ends_with(name), "{rejected:?}");
+                assert!(not_checked.path.ends_with(name), "{not_checked:?}");
                 assert!(
-                    rejected.reason.contains("no solc 0.8.26 in"),
-                    "{rejected:?}"
+                    not_checked.reason.contains("no solc 0.8.26 in"),
+                    "{not_checked:?}"
                 );
             }
             assert_eq!(again.progress, at_the_end.progress);
@@ -1110,10 +1136,12 @@ mod tests {
         assert_eq!(summary.segments_promoted, 1);
         assert_eq!(summary.segments_rejected, 1);
         assert_eq!(summary.bundles_accepted, 0);
-        assert_eq!(summary.bundles_rejected, 1);
+        assert_eq!(summary.bundles_rejected, 0);
+        assert_eq!(summary.bundles_not_checked, 1);
         let reasons: Vec<&str> = summary
             .rejected_details
             .iter()
+            .chain(&summary.not_checked_details)
             .map(|r| r.reason.as_str())
             .collect();
         assert!(reasons[0].contains("cannot be staged"), "{reasons:?}");

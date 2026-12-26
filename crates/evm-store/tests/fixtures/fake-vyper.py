@@ -10,6 +10,11 @@ import os
 import sys
 import time
 
+if sys.argv[1:] == ["--version"]:
+    # A test can put a file with the answer next to the link that it calls.
+    file = os.path.join(os.path.dirname(sys.argv[0]), "version")
+    answer = open(file).read() if os.path.exists(file) else "stand-in"
+    sys.exit("does not start" if answer == "broken" else print(answer))
 if sys.argv[1:] != ["--standard-json"]:
     sys.exit("unrecognised option")
 if os.listdir("."):

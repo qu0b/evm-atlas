@@ -229,7 +229,9 @@ impl AtlasStore {
                 selector_count, event_count, analysis_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(codehash) DO UPDATE SET
+                raw_len = excluded.raw_len,
                 exec_len = excluded.exec_len,
+                bytecode_zstd = excluded.bytecode_zstd,
                 compiler = excluded.compiler,
                 compiler_version = excluded.compiler_version,
                 proxy_kind = excluded.proxy_kind,
@@ -366,7 +368,7 @@ impl AtlasStore {
         let Some((compressed, json_str)) = row else {
             return Ok(None);
         };
-        let raw_bytecode = zstd::stream::decode_all(compressed.as_slice())?;
+        let raw_bytecode = checked_bytecode(&norm, &compressed)?;
         let analysis: ContractAnalysis = serde_json::from_str(&json_str)?;
         Ok(Some(StoredContract {
             codehash: norm,
@@ -379,7 +381,7 @@ impl AtlasStore {
     /// the row, and it can be read if this engine cannot parse that analysis.
     pub fn bytecode_by_codehash(&self, codehash: &str) -> Result<Option<Vec<u8>>> {
         self.read_bytecode(
-            "SELECT bytecode_zstd FROM bytecodes WHERE codehash = ?1",
+            "SELECT codehash, bytecode_zstd FROM bytecodes WHERE codehash = ?1",
             codehash,
         )
     }
@@ -387,21 +389,21 @@ impl AtlasStore {
     /// As [`Self::bytecode_by_codehash`], for the code stored for an address.
     pub fn bytecode_by_address(&self, address: &str) -> Result<Option<Vec<u8>>> {
         self.read_bytecode(
-            "SELECT b.bytecode_zstd FROM addresses a JOIN bytecodes b ON b.codehash = a.codehash \
+            "SELECT b.codehash, b.bytecode_zstd FROM addresses a JOIN bytecodes b ON b.codehash = a.codehash \
              WHERE a.address = ?1",
             address,
         )
     }
 
     fn read_bytecode(&self, sql: &str, key: &str) -> Result<Option<Vec<u8>>> {
-        let compressed: Option<Vec<u8>> = self
+        let row: Option<(String, Vec<u8>)> = self
             .conn
-            .query_row(sql, [normalize_hex_lower(key)], |row| row.get(0))
+            .query_row(sql, [normalize_hex_lower(key)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        compressed
-            .map(|blob| zstd::stream::decode_all(blob.as_slice()))
+        row.map(|(codehash, compressed)| checked_bytecode(&codehash, &compressed))
             .transpose()
-            .with_context(|| format!("stored bytecode of {key} is damaged"))
     }
 
     /// Find all codehashes implementing a given 4-byte selector (e.g. `0xa9059cbb`).
@@ -483,6 +485,23 @@ impl AtlasStore {
             compressed_bytecode_bytes: compressed_bytecode_bytes as u64,
         })
     }
+}
+
+/// Decompress a stored bytecode. Neither SQLite nor these zstd frames have a checksum, and most
+/// damage decompresses to other code without an error, but the key of the row is the hash.
+fn checked_bytecode(codehash: &str, compressed: &[u8]) -> Result<Vec<u8>> {
+    zstd::stream::decode_all(compressed)
+        .map_err(anyhow::Error::from)
+        .and_then(|code| {
+            let actual = evm_re::keccak256_hex(&code);
+            ensure!(actual == codehash, "it hashes to {actual}");
+            Ok(code)
+        })
+        .with_context(|| {
+            format!(
+                "the stored bytecode of {codehash} is damaged; add the contract again to replace it"
+            )
+        })
 }
 
 /// The chain that the addresses in a catalog are on, `None` if it has no addresses. All of them are

@@ -6,6 +6,7 @@ use evm_store::progress::{
 };
 use evm_store::verify::{
     ImmutableRange, SubmissionBundle, VerificationReport, VerificationTier, keccak256_hex,
+    sha256_hex,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -882,5 +883,153 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
     let message = String::from_utf8(refused.stderr).unwrap();
     assert!(message.contains("larger than 16777216 bytes"), "{message}");
     assert!(server.join().unwrap() < limit);
+
+    // A URL that signs a private object works until it expires, so no message may repeat it.
+    let (url, server) = serve_once(b"no report".to_vec(), 1);
+    let closed = "http://127.0.0.1:1/progress.json".to_string();
+    for (url, cause) in [(url, "invalid ProgressReport"), (closed, "failed to fetch")] {
+        let failed = show(&format!("{url}?signature=SECRET"));
+        assert!(!failed.status.success());
+        let message = String::from_utf8(failed.stderr).unwrap();
+        assert!(message.contains(cause), "{message}");
+        assert!(message.contains(&url), "{message}");
+        assert!(!message.contains("SECRET"), "{message}");
+    }
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// An exit code of 0 would tell whoever cleans up `staging/` that every bundle was judged.
+#[cfg(unix)]
+#[test]
+fn promote_fails_after_its_work_if_the_machine_could_not_check_a_bundle() {
+    let root = temp_dir("not_checked");
+    let bundles = root.join("staging/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let db = root.join("atlas.db");
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let mut store = AtlasStore::open(&db).unwrap();
+    let codehash = store
+        .upsert_bytecode(&code, None, None, "rpc", None)
+        .unwrap()
+        .codehash;
+    drop(store);
+    let bundle = serde_json::json!({
+        "schema_version": 1, "codehash": codehash, "submitter": "someone", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+        "sources": {"A.sol": "contract A {}"},
+    });
+    fs::write(bundles.join("a.json"), bundle.to_string()).unwrap();
+
+    let promote = |more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--solc", "true"])
+            .args(more)
+            .arg("--staging")
+            .arg(root.join("staging"))
+            .arg("--segments")
+            .arg(root.join("segments"))
+            .arg("--index")
+            .arg(root.join("index"))
+            .arg("--db")
+            .arg(&db)
+            .env("TMPDIR", root.join("missing"))
+            .output()
+            .unwrap()
+    };
+    let out = promote(&["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["bundles_not_checked"], 1);
+    assert_eq!(summary["bundles_rejected"], 0);
+    assert!(root.join("index/progress.json").is_file());
+    let message = String::from_utf8(out.stderr).unwrap();
+    for part in [
+        "1 of 1 bundles were neither accepted nor rejected",
+        "a.json",
+        "os error 2",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let out = promote(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("rejected=0 not_checked=1"), "{text}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Staging expires after a promotion. Whoever only has `segments/` must be able to check a claim.
+#[cfg(unix)]
+#[test]
+fn a_promoted_bundle_can_be_verified_again_without_staging() {
+    let root = temp_dir("kept_bundle");
+    let bundles = root.join("staging/alice/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let solc = root.join("solc");
+    let output = r#"{"contracts": {"A.sol": {"A": {"metadata": "{\"compiler\":{\"version\":\"0.8.26+commit.8a97fa7a\"}}", "evm": {"deployedBytecode": {"object": "608060405200"}}}}}}"#;
+    let script = format!("#!/bin/sh\n[ \"$1\" = --version ] || cat > /dev/null\necho '{output}'\n");
+    fs::write(&solc, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&solc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db = root.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let stored = store.upsert_bytecode(&code, None, None, "rpc", None);
+    let codehash = stored.unwrap().codehash;
+    drop(store);
+    let bundle = |source: &str| {
+        serde_json::json!({
+            "schema_version": 1, "codehash": codehash, "submitter": "alice", "license": "MIT",
+            "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+            "sources": {"A.sol": source},
+        })
+        .to_string()
+    };
+    let source = "// SPDX-License-Identifier: MIT\ncontract A { /* the work of a contributor */ }";
+    fs::write(bundles.join("a.json"), bundle(source)).unwrap();
+    let foreign = "// SPDX-License-Identifier: BUSL-1.1\ncontract A {}";
+    fs::write(bundles.join("0-foreign.json"), bundle(foreign)).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args(["dataset", "promote", "--staging"])
+        .arg(root.join("staging"))
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("accepted=1 skipped_duplicate=0 rejected=1"));
+    fs::remove_dir_all(root.join("staging")).unwrap();
+
+    let kept: Vec<_> = fs::read_dir(root.join("segments/bundles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let read = |json: &str| serde_json::from_str::<SubmissionBundle>(json).unwrap();
+    let kept_json = fs::read_to_string(&kept[0]).unwrap();
+    assert_eq!(read(&kept_json), read(&bundle(source)));
+    // The digest is that of the published file, so everybody can check it.
+    let name = format!("{}.json", sha256_hex(kept_json.as_bytes()));
+    assert_eq!(kept[0].file_name().unwrap().to_str(), Some(&name[..]));
+    let out = Command::new(cli_bin())
+        .args(["verify-submission", "--json", "--submission"])
+        .arg(&kept[0])
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["tier"], "bytecode_exact", "{report}");
     let _ = fs::remove_dir_all(&root);
 }

@@ -77,6 +77,8 @@ impl RpcFailure {
     }
 }
 
+/// Call a node. Errors leave out the URL, because many providers put the API key into it, and
+/// people paste errors into public issues.
 pub fn rpc_call(
     client: &reqwest::blocking::Client,
     rpc: &str,
@@ -157,6 +159,19 @@ fn rpc_attempt<T: DeserializeOwned>(
     response
         .result
         .ok_or_else(|| RpcFailure::new(anyhow!("missing JSON-RPC result field"), false))
+}
+
+/// `url` for a message: without a user, a password, and the query, which signs a private object.
+pub fn without_credentials(url: &str) -> String {
+    let Ok(mut shown) = reqwest::Url::parse(url) else {
+        return "the URL, which is not valid".to_string();
+    };
+    // Fails only for URLs that cannot have a user.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.to_string()
 }
 
 pub fn parse_block_num(block: &str) -> Option<u64> {
@@ -349,6 +364,21 @@ mod tests {
             .unwrap()
             .port();
         assert!(failure(&format!("http://127.0.0.1:{port}")).temporary);
+    }
+
+    #[test]
+    fn without_credentials_keeps_what_finds_the_file() {
+        for (url, shown) in [
+            ("https://a.org/x/p.json", "https://a.org/x/p.json"),
+            (
+                "https://u:pw@a.org:8/p.json?sig=k#f",
+                "https://a.org:8/p.json",
+            ),
+            ("https://token@a.org/p.json", "https://a.org/p.json"),
+            ("a.org/p.json?sig=k", "the URL, which is not valid"),
+        ] {
+            assert_eq!(without_credentials(url), shown);
+        }
     }
 
     #[test]
