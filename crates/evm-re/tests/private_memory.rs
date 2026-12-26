@@ -4,6 +4,7 @@
 use evm_re::analyze_bytecode;
 
 const LT: u8 = 0x10;
+const NOT: u8 = 0x19;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATACOPY: u8 = 0x37;
@@ -146,6 +147,35 @@ fn a_jump_through_such_memory_hides_nothing() {
     };
     assert_eq!(findings(&program(true)), [true; 3]);
     assert!(!findings(&program(false))[0]);
+}
+
+#[test]
+fn findings_that_need_the_assumption_are_listed_once() {
+    // mstore(0x80, value); mstore(calldatasize(), 7); then `body` with mload(0x80) on the stack.
+    let analysis = |value: &[u8], body: &[u8]| {
+        let mut code = [&PROLOGUE, value, &[0x60, 0x80, MSTORE]].concat();
+        code.extend([0x60, 7, CALLDATASIZE, MSTORE, JUMPDEST, 0x60, 0x80, MLOAD]);
+        code.extend(body);
+        analyze_bytecode(&code).0
+    };
+    // One event only has its topic in that memory, as a negated literal of another block. The other
+    // one is known in any case.
+    let known = [0x22; 32];
+    let topic = [&[0x7f][..], &[0xee; 32], &[NOT]].concat();
+    let body = [
+        &[PUSH0, PUSH0, LOG1, 0x7f][..],
+        &known,
+        &[PUSH0, PUSH0, LOG1, 0],
+    ]
+    .concat();
+    let events = analysis(&topic, &body).dispatch.events;
+    let mut topics: Vec<&str> = events.iter().map(|e| &e.topic0[..4]).collect();
+    topics.sort_unstable();
+    assert_eq!(topics, ["0x11", "0x22"]);
+    // sstore(0, calldataload(mload(0x80)))
+    let body = [CALLDATALOAD, PUSH0, SSTORE, 0];
+    let offsets = analysis(&[0x60, 0x24], &body).symbolic.calldata_offsets;
+    assert_eq!(offsets, [0x24]);
 }
 
 #[test]
