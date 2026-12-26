@@ -3,7 +3,8 @@
 - Tried: random contracts with random parameter lists, compiled by solc 0.4.11 to 0.8.39, against their ABIs,
   to find wrong parameter types (re-flow stream)
 - Scope: `ir/params.rs`; a list counts as right only if all of its types are
-- Yield: PENDING
+- Yield: wrong lists 16 to 0 of 613 on random contracts that no rule was written for, 89 to 71 of 12,901 on dev, and
+  92 to 77 of 13,297 on the blind holdout. Right lists: 572 to 613, 12,729 to 12,830, and 13,153 to 13,220
 - What was wrong, all of it in rules that real contracts had confirmed for a day:
   - **`x < 3` alone says nothing.** An enum, an index, and `require(x < 3)` start alike. What tells them apart is
     how the code halts for other numbers: `Panic(0x21)` or `INVALID` for an enum, `Panic(0x32)` for an index, an

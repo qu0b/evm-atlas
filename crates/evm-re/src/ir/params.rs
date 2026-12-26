@@ -13,8 +13,12 @@
 //! An offset is recognized by the calldata that is read behind it, and what lies there by the factor
 //! between the length and the bytes it stands for: 1 for `bytes`, 32 per word of an array element.
 //!
+//! An enum, an index, and a number with a limit are all compared with a small number. How the code halts for
+//! other numbers tells them apart: with `Panic(0x21)`, or `INVALID` before solc 0.8.0, for an enum.
+//!
 //! Each function is run from PC 0 with its selector as the only known input. The run follows both
-//! sides of every branch that it cannot decide. A path that is not followed only loses evidence.
+//! sides of every branch that it cannot decide. A path that is not followed only loses evidence: a rule that
+//! needs something not to happen does not apply if the run left such a path out.
 //!
 //! Some types are decoded alike. They get the most common name of their group: `uint256` for `int256`
 //! and `bytes32`, `address` for `uint160`, `bytes` for `string`, and a list of words for a struct or
