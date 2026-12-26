@@ -41,11 +41,16 @@ const TEXT_LENGTHS: [usize; 6] = [0, 5, 30, 32, 33, 70];
 const TAILS: [usize; 5] = [0, 20, 32, 64, 4096];
 
 /// What fits on the stack of solc's legacy code generator, whose instructions reach 16 words deep: values
-/// in one `return`, parameters of a function that returns something, and both together if the results
-/// are assigned one by one. Measured with solc 0.8.4 to 0.8.28 and mappings with up to four keys.
+/// in one `return`, parameters of a function that returns something, results that are assigned one by
+/// one, and parameters and results together. Measured with solc 0.8.4 and 0.8.28.
 const MAX_RETURNED_AT_ONCE: usize = 5;
 const MAX_PARAMETERS: usize = 10;
-const MAX_PARAMETERS_AND_RESULTS: usize = 14;
+const MAX_RESULTS: usize = 12;
+const MAX_REACH: usize = 16;
+/// Words that wait on the stack while the key of a mapping is computed: the slot, and a place in memory.
+const KEY: usize = 2;
+/// The right side of a comparison, which is computed before the left one.
+const RIGHT_SIDE: usize = 1;
 
 /// Parameters and results of a function are called this, with their number.
 pub(super) const ARGUMENT: &str = "arg";
@@ -122,6 +127,12 @@ struct Speller<'a> {
     sources: Sources,
     uses_state: bool,
     uses_arguments: bool,
+    /// Number of results that the function has.
+    results: usize,
+    /// Words that wait on the stack for the expression that is written now.
+    waiting: usize,
+    /// How deep in the stack a parameter is that is read, at most.
+    reach: usize,
 }
 
 impl<'a> Bodies<'a> {
@@ -172,6 +183,9 @@ impl<'a> Bodies<'a> {
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
+            results: 0,
+            waiting: 0,
+            reach: 0,
         };
         let calldata = speller.calldata(&function.selector)?;
         let is_payable = function.mutability == Mutability::Payable;
@@ -201,12 +215,18 @@ impl<'a> Bodies<'a> {
             Results::Word => &[],
         };
         let is_text = matches!(returns, [ty] if ty.canonical() == "string");
-        let slots = speller.params.len() + returns.len();
-        let is_too_wide =
-            speller.params.len() > MAX_PARAMETERS || slots > MAX_PARAMETERS_AND_RESULTS;
+        speller.results = match results {
+            Results::Types(_) => returns.len(),
+            Results::Word => 1,
+        };
+        let is_too_wide = speller.params.len() > MAX_PARAMETERS
+            || speller.results > MAX_RESULTS
+            || speller.params.len() + speller.results > MAX_REACH;
         if is_too_wide && !matches!(end, Some(End::Revert(_))) {
             return None;
         }
+        // Finding out the types has read words as well.
+        speller.reach = 0;
         let ending = end.and_then(|end| speller.ending(&end, params.is_some(), &results));
         let text = match ending {
             Some(ending) => ending.text(),
@@ -216,6 +236,9 @@ impl<'a> Bodies<'a> {
             }
             None => return None,
         };
+        if speller.reach > MAX_REACH {
+            return None;
+        }
         if speller.uses_state && function.mutability == Mutability::Pure {
             return None;
         }
@@ -587,7 +610,7 @@ impl<'a> Speller<'a> {
             return Some(Ending::Revert(literal_text(values)?));
         }
         let error = *self.errors.get(&selector)?;
-        let values = self.values(values, &error.params)?;
+        let values = self.values(values, &error.params, false)?;
         Some(Ending::Error(format!(
             "{}({})",
             error.name,
@@ -654,7 +677,8 @@ impl<'a> Speller<'a> {
             Results::Types(types) => &types[..],
             Results::Word => {
                 let word = word_at(data, 0)?;
-                let value = self.spell(&word, "uint256")?;
+                // The variable for the word is on the stack already.
+                let value = self.inside(1, |speller| speller.spell(&word, "uint256"))?;
                 return Some(Ending::Other(match known(&word) {
                     Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
                     None => format!(
@@ -671,7 +695,9 @@ impl<'a> Speller<'a> {
         {
             return Some(Ending::Other(format!("return {};", literal_text(data)?)));
         }
-        let mut values = self.values(data, returns).filter(|_| !returns.is_empty())?;
+        let mut values = self
+            .values(data, returns, returns.len() > MAX_RETURNED_AT_ONCE)
+            .filter(|_| !returns.is_empty())?;
         Some(if values.len() > MAX_RETURNED_AT_ONCE {
             let assigned = (values.iter().enumerate())
                 .map(|(number, value)| format!("{RESULT}{number} = {value};"));
@@ -685,14 +711,32 @@ impl<'a> Speller<'a> {
         })
     }
 
-    /// Expressions of the types `types` that are encoded as `data`.
-    fn values(&mut self, data: &[Byte], types: &[AbiType]) -> Option<Vec<String>> {
+    /// Expressions of the types `types` that are encoded as `data`. Each of them waits on the stack for the
+    /// next ones unless they `are_assigned` one by one.
+    fn values(
+        &mut self,
+        data: &[Byte],
+        types: &[AbiType],
+        are_assigned: bool,
+    ) -> Option<Vec<String>> {
         if data.len() != 32 * types.len() {
             return None;
         }
         (types.iter().enumerate())
-            .map(|(number, ty)| self.spell(&word_at(data, 32 * number)?, elementary(ty)?))
+            .map(|(number, ty)| {
+                let word = word_at(data, 32 * number)?;
+                let before = if are_assigned { 0 } else { number };
+                self.inside(before, |speller| speller.spell(&word, elementary(ty)?))
+            })
             .collect()
+    }
+
+    /// What `write` gives while `words` more are on the stack.
+    fn inside<T>(&mut self, words: usize, write: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        self.waiting += words;
+        let written = write(self);
+        self.waiting -= words;
+        written
     }
 
     /// An expression of type `ty` that is encoded as `word`.
@@ -711,6 +755,8 @@ impl<'a> Speller<'a> {
                 let ty = elementary(self.params.get(number as usize)?)?.to_string();
                 let is_whole = self.argument(number, &ty)? == *word;
                 self.uses_arguments = true;
+                let behind = self.params.len() - number as usize;
+                self.reach = self.reach.max(behind + self.results + self.waiting);
                 is_whole.then(|| (format!("{ARGUMENT}{number}"), ty))
             }
             Source::Load(slot) => {
@@ -781,7 +827,13 @@ impl<'a> Speller<'a> {
         if let Source::Compared(op, a, b) = self.sources.run(word)?.source {
             return self.compared(op, [a, b], !is_zero);
         }
+        let before = std::mem::take(&mut self.reach);
         let (expression, ty) = self.typed(word)?;
+        // Only what is no flag is compared with zero, which waits on the stack.
+        if self.reach > 0 && ty != "bool" {
+            self.reach += RIGHT_SIDE;
+        }
+        self.reach = self.reach.max(before);
         let operator = if is_zero { "==" } else { "!=" };
         Some(match ty.as_str() {
             "bool" if is_zero => format!("!{expression}"),
@@ -797,7 +849,7 @@ impl<'a> Speller<'a> {
         // A literal comes second, and has the type of the other side.
         let is_turned = known(&a).is_some();
         let (a, b) = if is_turned { (b, a) } else { (a, b) };
-        let left = self.typed(&a)?;
+        let left = self.inside(RIGHT_SIDE, |speller| speller.typed(&a))?;
         let (left, right) = match (op, known(&b)) {
             (0x14, Some(word)) => {
                 let right = literal_value(word, &left.1)?;
@@ -854,7 +906,7 @@ impl<'a> Speller<'a> {
         let StorageType::Mapping(key_type, value) = mapping else {
             return None;
         };
-        let key = self.spell(&key, key_type)?;
+        let key = self.inside(KEY, |speller| speller.spell(&key, key_type))?;
         let path = format!("{path}[{key}]");
         match &**value {
             StorageType::Struct(fields) => {
@@ -912,6 +964,9 @@ mod tests {
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
+            results: 0,
+            waiting: 0,
+            reach: 0,
         }
     }
 
@@ -1268,6 +1323,16 @@ mod tests {
         params: Option<&[&str]>,
         returns: &[&str],
     ) -> Option<String> {
+        body_with(code, mutability, params, returns, &[])
+    }
+
+    fn body_with(
+        code: &str,
+        mutability: Mutability,
+        params: Option<&[&str]>,
+        returns: &[&str],
+        variables: &[Variable],
+    ) -> Option<String> {
         let code = hex::decode(code.replace(' ', "")).unwrap();
         let analysis = analyze_bytecode(&code).0;
         let function = FunctionEntry {
@@ -1279,7 +1344,7 @@ mod tests {
             has_nonpayable_guard: false,
         };
         let params = params.map(types);
-        let mut bodies = Bodies::new(&code, &analysis, &[], std::iter::empty());
+        let mut bodies = Bodies::new(&code, &analysis, variables, std::iter::empty());
         let returns: Vec<_> = types(returns).into_iter().map(Some).collect();
         let body = bodies.body(&function, params.as_deref(), Some(&returns))?;
         Some(body.text)
@@ -1327,11 +1392,80 @@ mod tests {
                 .unwrap()
                 .starts_with("result0 = 1; result1 = 1;")
         );
-        assert_eq!(spelled(9, 6), None);
+        assert!(spelled(10, 6).is_some() && spelled(10, 7).is_none());
+        assert!(spelled(1, 12).is_some() && spelled(1, 13).is_none());
         // That does not matter if nothing is returned.
         let params = vec!["address"; 14];
         let reverted = body("5f 5f fd", Mutability::View, Some(&params), &["uint256"]);
         assert_eq!(reverted.as_deref(), Some("revert();"));
+    }
+
+    /// Each row is at the limit: with one more result, key, or parameter, solc 0.8.28 says "stack too deep".
+    #[test]
+    fn a_parameter_is_read_from_no_deeper_than_solc_can_reach() {
+        let variables = variables(vec![mapping("uint256", value("uint256", 32))]);
+        // Returns `results` times what is found with parameter `number` after `keys` lookups.
+        let spelled = |params: usize, number: usize, keys: usize, results: usize, check: &str| {
+            let lookup = "5f 52 5f 6020 52 6040 5f 20 54 ".repeat(keys);
+            let store: String = (0..results)
+                .map(|i| {
+                    let argument = 4 + 32 * number;
+                    format!("61{argument:04x} 35 {lookup} 61{:04x} 52 ", 0x80 + 32 * i)
+                })
+                .collect();
+            let code = format!(
+                "6080 6040 52 {check} {store} 61{:04x} 6080 f3",
+                32 * results
+            );
+            let (params, results) = (vec!["uint256"; params], vec!["uint256"; results]);
+            let body = body_with(&code, Mutability::View, Some(&params), &results, &variables)?;
+            assert!(body.contains(&format!(
+                "{}arg{number}{}",
+                "v0[".repeat(keys),
+                "]".repeat(keys)
+            )));
+            Some(body)
+        };
+        for (params, number, keys, results) in [
+            // Returned at once: each value waits for the next ones.
+            (9, 0, 3, 1),
+            (10, 1, 3, 1),
+            (7, 0, 0, 5),
+            (3, 0, 2, 5),
+            // Assigned one by one.
+            (6, 0, 2, 6),
+            (2, 0, 1, 12),
+            (6, 2, 1, 10),
+        ] {
+            let spelled = |params, keys, results| spelled(params, number, keys, results, "");
+            let row = (params, number, keys, results);
+            assert!(spelled(params, keys, results).is_some(), "{row:?}");
+            assert_eq!(spelled(params + 1, keys, results), None, "{row:?}");
+            assert_eq!(spelled(params, keys + 1, results), None, "{row:?}");
+            if results != 5 {
+                assert_eq!(spelled(params, keys, results + 1), None, "{row:?}");
+            }
+        }
+        // `require(arg0 < arg1)`: the right side waits for the left one. Without results in the way, that is
+        // deeper than the values that are assigned.
+        let check = "6024 35 6004 35 10 6012 57 5f 5f fd 5b";
+        assert!(spelled(5, 4, 0, 10, check).is_some());
+        assert!(spelled(6, 5, 0, 10, check).is_none() && spelled(6, 5, 0, 10, "").is_some());
+        // `require(arg0 != 0)` has a zero there, and `require(arg0)` nothing.
+        let check = "6004 35 600e 57 5f 5f fd 5b";
+        assert!(spelled(6, 5, 0, 9, check).is_some() && spelled(6, 5, 0, 10, check).is_none());
+        let flag = |results: usize| {
+            let store: String = (0..results)
+                .map(|i| format!("6001 61{:04x} 52 ", 0x80 + 32 * i))
+                .collect();
+            let code = format!(
+                "6080 6040 52 {check} {store} 61{:04x} 6080 f3",
+                32 * results
+            );
+            let results = vec!["uint256"; results];
+            body(&code, Mutability::View, Some(&["bool"; 6]), &results)
+        };
+        assert!(flag(10).is_some_and(|body| body.starts_with("require(arg0); ")));
     }
 
     #[test]
