@@ -1377,6 +1377,10 @@ fn the_word_in_which_a_text_ends_is_behind_its_start() {
     }
     // Nothing shows that it is small.
     assert_eq!(found(&argument(2), &part(&argument(2), 31)), unknown);
+    // Some way in front of the pointer, and further than the heap is from the start of memory.
+    for minus in [32, 96, 200] {
+        assert_eq!(found(&small(2), &[0x60, minus]), unknown, "{minus}");
+    }
     // Constants.
     for (plus, minus, expected) in [(64, 32, known), (32, 32, known), (32, 64, unknown)] {
         assert_eq!(found(&[0x60, plus], &[0x60, minus]), expected, "{plus}");
