@@ -305,6 +305,13 @@ def evaluate_sources(
             "SELECT codehash, address FROM addresses ORDER BY address"
         ):
             addresses.setdefault(codehash, []).append(address)
+        # Code from `recompile-catalog` is at no address. Its sources are those of another contract.
+        for codehash, address in conn.execute(
+            "SELECT codehash, json_extract(sources_json, '$.sourcesOf') FROM verified_ground_truth "
+            "WHERE json_valid(sources_json)"
+        ):
+            if address:
+                addresses[codehash] = [address]
     finally:
         conn.close()
 

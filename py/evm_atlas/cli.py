@@ -25,6 +25,7 @@ from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .mutability_truth import evaluate_mutability, load_releases
 from .proxy_truth import evaluate_proxies
+from .recompiled import recompile_catalog
 from .regression_suite import write_suite
 from .rpc import ArchiveRpcClient
 from .sampling import (
@@ -288,6 +289,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also draw solc settings that hardly any contract uses, such as the SSA code generator",
     )
 
+    p_recompile = sub.add_parser(
+        "recompile-catalog",
+        help="Fill a dev catalog with real contracts, compiled again with random settings",
+    )
+    p_recompile.add_argument("--db", type=Path, required=True)
+    p_recompile.add_argument("--origin", type=Path, required=True, help="Dev catalog to draw from")
+    p_recompile.add_argument("--count", type=int, default=300)
+    p_recompile.add_argument("--rare-settings", action="store_true", help="As in generate-catalog")
+
     p_suite = sub.add_parser(
         "generate-suite",
         help="Rewrite the generated contracts that `evm-eval known-errors` checks in CI",
@@ -300,6 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
     for p_generator, use in (
         (p_generate, "Binaries to spread over"),
         (p_suite, "One per contract"),
+        (p_recompile, "One is drawn for each contract; Vyper is not used"),
     ):
         p_generator.add_argument(
             *("--solc", "--vyper"),
@@ -591,6 +602,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         stats = generate_catalog(
             args.db,
             compilers,
+            args.count,
+            seed=args.seed,
+            jobs=args.jobs,
+            rare=args.rare_settings,
+        )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "recompile-catalog":
+        stats = recompile_catalog(
+            args.origin,
+            args.db,
+            [load_compiler(path) for path in args.compilers],
             args.count,
             seed=args.seed,
             jobs=args.jobs,

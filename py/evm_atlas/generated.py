@@ -43,7 +43,8 @@ Version = tuple[int, int, int]
 
 OLDEST_SOLC: Version = (0, 4, 22)
 _SOLC_TIMEOUT_SECONDS = 60
-_MAX_CODE_SIZE = 24_576
+MAX_CODE_SIZE = 24_576
+CRASHED = "solc crashed or timed out"
 _MEMORY_SAFE = '("memory-safe") '
 _MAX_REJECTED = 200  # in a row. With rare settings, about half of the programs are rejected.
 _LOOSE_MUTABILITY = "can be restricted to"
@@ -1124,7 +1125,24 @@ class Generated:
     own_instructions: int | None = None
 
 
-def _deploy(contract: dict[str, Any]) -> bytes:
+def run_standard_json(
+    compiler: Compiler, request: dict[str, Any], timeout: float = _SOLC_TIMEOUT_SECONDS
+) -> dict[str, Any] | None:
+    """What the compiler answers, or None if it crashes or takes too long."""
+    try:
+        result = subprocess.run(
+            [compiler.path, "--standard-json"],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return json.loads(result.stdout)
+    except (subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def deploy(contract: dict[str, Any]) -> bytes:
     """Return runtime code as a constructor would leave it, with nonzero immutables."""
     runtime = contract["evm"]["deployedBytecode"]
     code = bytearray.fromhex(runtime["object"])
@@ -1168,17 +1186,9 @@ def generate_contract(
             "outputSelection": {_SOURCE: {_CONTRACT: outputs, _PROBE: ["storageLayout"]}},
         },
     }
-    try:
-        result = subprocess.run(
-            [compiler.path, "--standard-json"],
-            input=json.dumps(request),
-            capture_output=True,
-            text=True,
-            timeout=_SOLC_TIMEOUT_SECONDS,
-        )
-        output = json.loads(result.stdout)
-    except (subprocess.TimeoutExpired, ValueError):
-        return "solc crashed or timed out"
+    output = run_standard_json(compiler, request)
+    if output is None:
+        return CRASHED
     for problem in output.get("errors", []):
         message = problem["message"]
         if "too deep" in message:
@@ -1187,8 +1197,8 @@ def generate_contract(
             return message.splitlines()[0]
     contract = output["contracts"][_SOURCE][_CONTRACT]
     probe = output["contracts"][_SOURCE].get(_PROBE, {})
-    code = _deploy(contract)
-    if len(code) > _MAX_CODE_SIZE:
+    code = deploy(contract)
+    if len(code) > MAX_CODE_SIZE:
         return "larger than EIP-170 allows"
     return Generated(
         compiler,

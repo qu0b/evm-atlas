@@ -546,7 +546,7 @@ def test_deploy_fills_in_immutables():
         "object": "7f" + "00" * 32 + "5b" + "7f" + "00" * 32,
         "immutableReferences": {"7": [{"start": 1, "length": 32}, {"start": 35, "length": 32}]},
     }
-    code = generated._deploy({"evm": {"deployedBytecode": runtime}})
+    code = generated.deploy({"evm": {"deployedBytecode": runtime}})
     assert code[1:13] == bytes(12) and code[13:33].count(0) < 5  # an address
     assert code[1:33] == code[35:67]
     assert (code[0], code[33], code[34]) == (0x7F, 0x5B, 0x7F)
@@ -555,7 +555,7 @@ def test_deploy_fills_in_immutables():
         "object": "73" + "00" * 20 + "5b",
         "immutableReferences": {"7": [{"start": 1, "length": 20}]},
     }
-    assert generated._deploy({"evm": {"deployedBytecode": runtime}}) == (
+    assert generated.deploy({"evm": {"deployedBytecode": runtime}}) == (
         b"\x73" + code[13:33] + b"\x5b"
     )
 
