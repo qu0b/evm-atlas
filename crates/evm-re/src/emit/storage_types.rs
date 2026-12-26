@@ -517,6 +517,10 @@ struct Terms {
     literals: Vec<Option<Word>>,
     copies: Vec<Option<Source>>,
     numbers: HashMap<Bytes, Term>,
+    /// Those of literals and of the lowest bytes of a source once more, because hashing 32 bytes one by one for
+    /// each `PUSH` takes longer than all the rest.
+    literal_numbers: HashMap<Word, Term>,
+    copy_numbers: HashMap<(u32, u8), Term>,
     sources: Vec<Origin>,
     source_numbers: HashMap<Source, u32>,
     bases: Vec<Base>,
@@ -564,6 +568,8 @@ impl Terms {
             literals: Vec::new(),
             copies: Vec::new(),
             numbers: HashMap::new(),
+            literal_numbers: HashMap::new(),
+            copy_numbers: HashMap::new(),
             sources: Vec::new(),
             source_numbers: HashMap::new(),
             bases: Vec::new(),
@@ -588,10 +594,10 @@ impl Terms {
 
     fn term(&mut self, bytes: Bytes) -> Term {
         let next = self.words.len() as Term;
-        let Entry::Vacant(new) = self.numbers.entry(bytes) else {
-            return self.numbers[&bytes];
+        match self.numbers.entry(bytes) {
+            Entry::Occupied(known) => return *known.get(),
+            Entry::Vacant(new) => new.insert(next),
         };
-        new.insert(next);
         let mut literal = [0; 32];
         let is_literal = (bytes.iter().zip(literal.iter_mut().rev())).all(|(byte, out)| {
             let Byte::Literal(value) = byte else {
@@ -618,7 +624,12 @@ impl Terms {
     }
 
     fn constant(&mut self, word: Word) -> Term {
-        self.term(literal_bytes(word))
+        if let Some(&known) = self.literal_numbers.get(&word) {
+            return known;
+        }
+        let term = self.term(literal_bytes(word));
+        self.literal_numbers.insert(word, term);
+        term
     }
 
     fn word(&self, term: Term) -> Option<Word> {
@@ -658,13 +669,18 @@ impl Terms {
                 is_vague,
             });
         }
-        self.term(std::array::from_fn(|i| {
+        if let Some(&known) = self.copy_numbers.get(&(number, len)) {
+            return known;
+        }
+        let term = self.term(std::array::from_fn(|i| {
             if i < usize::from(len) {
                 Byte::Of(number, i as u8)
             } else {
                 ZERO
             }
-        }))
+        }));
+        self.copy_numbers.insert((number, len), term);
+        term
     }
 
     fn unknown(&mut self) -> Term {

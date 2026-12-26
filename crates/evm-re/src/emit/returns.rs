@@ -1226,7 +1226,10 @@ impl Program<'_> {
                     }
                 }
             }
+            // The last of them gets the state itself, because copying a deep stack is most of the work.
+            let last = next.pop();
             work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+            work.extend(last.map(|pc| (pc, machine)));
         }
         *budget -= limit - left;
         observed
