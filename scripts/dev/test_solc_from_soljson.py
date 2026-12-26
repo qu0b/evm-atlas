@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Offline unit tests for scripts/dev/solc-from-soljson.cjs (stdlib only, needs node)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+WRAPPER = Path(__file__).with_name("solc-from-soljson.cjs")
+ASK = ["--combined-json", "bin-runtime,srcmap-runtime"]
+
+# Has the interface of the real builds. Its "runtime code" shows what it was called with.
+SOLJSON = """
+const functions = {
+  version: () => '0.3.6-3fc68da5/Release-Emscripten/clang',
+  compileJSON: (source, optimize) => {
+    if (source === 'broken') return JSON.stringify({ errors: ['1:1: Error: broken', 'more'] });
+    if (source === 'too old') return JSON.stringify({ contracts: { A: { bytecode: '6001' } } });
+    const code = Buffer.from(`${optimize}${source}`).toString('hex');
+    return JSON.stringify({ contracts: { A: { bytecode: '6001', runtimeBytecode: code } } });
+  },
+};
+module.exports = { cwrap: (name) => functions[name] };
+"""
+
+
+class SolcFromSoljson(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "soljson.js").write_text(SOLJSON)
+        self.solc = root / "solc"
+        shutil.copy(WRAPPER, self.solc)
+
+    def run_solc(self, options: list[str], source: str = "") -> subprocess.CompletedProcess[str]:
+        # The verifier runs compilers in an empty directory.
+        with tempfile.TemporaryDirectory() as empty:
+            return subprocess.run(
+                [self.solc, *options], input=source, capture_output=True, text=True, cwd=empty
+            )
+
+    def runtime(self, options: list[str], source: str) -> str:
+        out = json.loads(self.run_solc(options, source).stdout)
+        self.assertEqual(out["sourceList"], ["<stdin>"])
+        self.assertEqual(out["version"], "0.3.6-3fc68da5/Release-Emscripten/clang")
+        return bytes.fromhex(out["contracts"]["A"]["bin-runtime"]).decode()
+
+    def test_source_and_optimizer_reach_the_compiler(self) -> None:
+        source = "contract Ä {}\n" * 20_000
+        self.assertEqual(self.runtime(ASK, source), "0" + source)
+        self.assertEqual(self.runtime([*ASK, "--optimize"], "A"), "1A")
+        self.assertEqual(self.runtime([*ASK, "--optimize", "--optimize-runs", "200"], "A"), "1A")
+
+    def test_what_cannot_be_done_is_refused(self) -> None:
+        for options in (
+            [*ASK, "--optimize", "--optimize-runs", "1"],
+            [*ASK, "--optimize-runs"],
+            [*ASK, "--evm-version", "homestead"],
+            ["--combined-json", "bin"],
+            ["--standard-json"],
+            ["--version", "--optimize"],
+        ):
+            out = self.run_solc(options, "A")
+            self.assertEqual((out.returncode, out.stdout), (1, ""), options)
+            self.assertIn("not supported", out.stderr)
+
+    def test_errors_of_the_compiler_are_shown(self) -> None:
+        out = self.run_solc(ASK, "broken")
+        self.assertEqual((out.returncode, out.stdout), (1, ""))
+        self.assertEqual(out.stderr, "1:1: Error: broken\nmore\n")
+        # The code with the constructor is not a substitute.
+        out = self.run_solc(ASK, "too old")
+        self.assertEqual((out.returncode, out.stdout), (1, ""))
+        self.assertIn("does not return the runtime code", out.stderr)
+
+    def test_version(self) -> None:
+        out = self.run_solc(["--version"])
+        self.assertEqual(out.stdout, "Version: 0.3.6-3fc68da5/Release-Emscripten/clang\n")
+
+    def test_a_link_uses_the_compiler_next_to_it(self) -> None:
+        self.solc.unlink()
+        self.solc.symlink_to(WRAPPER)
+        self.assertEqual(self.runtime(ASK, "A"), "0A")
+
+
+if __name__ == "__main__":
+    unittest.main()
