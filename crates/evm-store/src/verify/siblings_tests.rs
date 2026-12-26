@@ -41,6 +41,7 @@ fn compiled() -> CompiledRuntime {
         compiler_version: "0.8.28+commit.7893614a".into(),
         without_digest: false,
         maybe_unused: vec![],
+        names_used_files: true,
     }
 }
 

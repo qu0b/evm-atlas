@@ -1276,9 +1276,63 @@ mod with_fake_compiler {
             assert_eq!(result.map_err(|err| err.to_string()), expected);
         }
 
-        // Without this file, the compiler prints nothing or other code: it stays, and the report says
-        // so.
+        // Until 0.4.13, nobody says which files the contract uses, but this compiler prints nothing
+        // without the first one. So the other two are tried on their own.
         let first = "src/A.sol";
+        let files = [
+            (first, output.as_str()),
+            (decoy, ""),
+            (FILE, "{}"),
+            (other, ""),
+        ];
+        let used = format!("{first} {FILE}");
+        assert_eq!(
+            verify("0.4.13", &files),
+            (format!("{decoy} {other}"), vec![constructor], used.clone())
+        );
+
+        // One of them can need another one, whose name comes first.
+        let needs = format!("import {decoy}");
+        let files = [
+            (first, output.as_str()),
+            (decoy, ""),
+            (FILE, "{}"),
+            (other, needs.as_str()),
+        ];
+        assert_eq!(
+            verify("0.4.13", &files),
+            (format!("{decoy} {other}"), vec![constructor], used.clone())
+        );
+
+        // After one file less gave a better result, another one must not take it away again.
+        let same_digest = output.as_str();
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        let files = [
+            ("src/0.sol", other_digest.as_str()),
+            (first, same_digest),
+            ("src/B.sol", other_digest.as_str()),
+            (FILE, "{}"),
+        ];
+        assert_eq!(
+            verify("0.4.13", &files),
+            ("src/0.sol src/B.sol".into(), vec![constructor], used)
+        );
+
+        // Its digest covers every file that was given, so one that nothing uses can be a part of it.
+        // Without that file the text would no longer be confirmed.
+        let version = |content: &str| content.replace("0.8.28", "0.4.13");
+        let (same_digest, other_digest) = (version(same_digest), version(&other_digest));
+        b.compiler_version = "0.4.13".into();
+        b.sources = BTreeMap::from([(first.into(), same_digest), (FILE.into(), other_digest)]);
+        for target in [&exact, &target] {
+            b.codehash = keccak256_hex(target);
+            let report = verify_submission_with_compiler(&b, target, &with_solc()).unwrap();
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked, [constructor]);
+        }
+
+        // Since 0.4.14: without this file, the compiler prints nothing or other code. The metadata does
+        // not name it, so it stays, and the report says so.
         let other_code = output.replace("\"6080", "\"6081");
         assert_ne!(other_code, output);
         for vault in ["{}", other_code.as_str()] {

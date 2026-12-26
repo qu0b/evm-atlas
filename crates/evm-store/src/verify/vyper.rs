@@ -508,6 +508,7 @@ pub(super) fn read_vyper_output(
         runtime,
         open_ranges,
         maybe_unused: others.cloned().collect(),
+        names_used_files: false,
         embedded_digests: Vec::new(),
         compiler_version: compiler_version.to_string(),
         without_digest: true,
