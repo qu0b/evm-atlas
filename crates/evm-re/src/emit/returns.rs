@@ -1083,10 +1083,12 @@ impl Program<'_> {
             (0xfd, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, Value::number(1)),
             (0x57, &[target, condition]) => return Step::Jump(target, condition),
-            // An enum is not cleaned but checked: a value past its last member is an error.
+            // An enum is not cleaned but checked: a value past its last member is an error. Solar also
+            // drops the cleanup of a value that was compared with the largest one of its type.
             (0x10 | 0x11, &[value @ Value::Unknown(evidence), Value::Const(members, _)])
             | (0x10 | 0x11, &[Value::Const(members, _), value @ Value::Unknown(evidence)])
-                if members <= Word::new(256) =>
+                if members <= Word::new(256)
+                    || (self.is_solar && mask_cleanup(members).is_some()) =>
             {
                 let checked = Value::Unknown(Evidence {
                     early: evidence.early && evidence.cleanup != Some(Cleanup::Uint(8)),

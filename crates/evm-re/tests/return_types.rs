@@ -472,12 +472,13 @@ fn it_takes_two_habits_to_recognize_solar() {
         ("5f5ffd", "6020 6040 52"),
         ("5f5ffd", "6080 6060 52"),
         ("5f5ffd", "6080 30 6040 52 50"),
+        ("5f5ffd", "6080 6040 50 50"),
     ] {
         let code = program("", true, panic, pointer);
         assert_eq!(types(&code), None, "{panic} | {pointer}");
     }
     // Numbers that look like labels, but nothing is there to jump to.
-    let code = program("", false, PANIC, "6001 5f 57");
+    let code = program("", false, PANIC, "5f 6001 57");
     assert_eq!(types(&code), None);
 }
 
@@ -758,6 +759,31 @@ fn where_the_length_is_rounded_depends_on_the_compiler() {
         let code = [code, hex::decode(metadata).unwrap()].concat();
         let actual = found(&code).remove(SELECTOR);
         assert_eq!(actual.as_deref(), expected, "{metadata} {before}|{after}");
+    }
+}
+
+/// `uint48(x)` after `require(x <= type(uint48).max)` changes nothing, so Solar leaves it out. The encoder of
+/// solc cleans the value in any case.
+#[test]
+fn a_value_below_the_limit_of_a_type_may_have_that_type_for_solar() {
+    let hash = "11".repeat(32);
+    let solc = format!("fea2646970667358221220{hash}64736f6c634300081c0033");
+    let solar = format!("fea2646970667358221220{hash}65736f6c6172430003010034");
+    for (check, for_solar) in [
+        // The limit is less than the value, or the value is greater.
+        ("80 65ffffffffffff 10 @bad 57", "?"),
+        ("65ffffffffffff 81 11 @bad 57", "?"),
+        // Not the largest number of a type, or a value that is known to be another one.
+        ("80 6503e8ffffffff 10 @bad 57", "uint256"),
+        ("6001 54 60ff 16 65ffffffffffff 10 @bad 57", "uint256"),
+        ("", "uint256"),
+    ] {
+        for (metadata, expected) in [(&solar, for_solar), (&solc, "uint256")] {
+            let code = contract(&format!("{} bad: 5f5ffd", encode(&format!("5f54 {check}"))));
+            let code = [code, hex::decode(metadata).unwrap()].concat();
+            let actual = found(&code).remove(SELECTOR);
+            assert_eq!(actual.as_deref(), Some(expected), "{metadata} {check}");
+        }
     }
 }
 
