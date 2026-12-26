@@ -167,6 +167,17 @@ fn a_branch_on_what_deployment_fills_in_can_go_both_ways() {
     assert_eq!(label(&format!("{copy} @on 57 00 {store}")), Nonpayable);
     // A literal is the same in every copy, so the write is dead code.
     assert_eq!(label(&format!("5f @on 57 00 {store}")), Pure);
+
+    // One that fills the word looks like a literal: if (a == 0) store, and if (a != b) store.
+    let hash = "a7".repeat(32);
+    assert_eq!(label(&format!("7f{hash} 15 @on 57 00 {store}")), Nonpayable);
+    assert_eq!(
+        label(&format!("7f{hash} 80 18 @on 57 00 {store}")),
+        Nonpayable
+    );
+    // Not if it begins with ones, as masks and negative numbers do.
+    let ones = "ff".repeat(32);
+    assert_eq!(label(&format!("7f{ones} 15 @on 57 00 {store}")), Pure);
 }
 
 /// A number can equal the address of a block by chance. If every jump is known, that says nothing.

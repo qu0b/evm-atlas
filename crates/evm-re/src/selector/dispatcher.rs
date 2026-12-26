@@ -1158,6 +1158,13 @@ pub(super) fn is_patched_immutable(insn: &Instruction) -> bool {
     insn.opcode.byte == 0x7f && insn.immediate.len() == 32 && insn.immediate[0] == 0
 }
 
+/// Whether `insn` may push an immutable. One that fills the word, as hashes and short texts do, looks
+/// like a literal, so which way a condition on it goes is open. Only masks and negative numbers meet
+/// other constants in all kinds of code, and those begin with ones.
+fn may_be_immutable(insn: &Instruction) -> bool {
+    insn.opcode.byte == 0x7f && insn.immediate.first() != Some(&0xff)
+}
+
 /// From `ADD` to `SAR`.
 const fn computes(opcode: u8) -> bool {
     matches!(opcode, 0x01..=0x1d)
@@ -1328,6 +1335,10 @@ pub(super) fn follow_all_paths(
                 } else {
                     other_calls.insert(insn.pc);
                 }
+            }
+            if may_be_immutable(insn) {
+                machine.push(Value::Unknown);
+                continue;
             }
             let (target, condition) = match execute_in_body(&mut machine, insn) {
                 Step::Accept if !insn.opcode.is_terminator => continue,

@@ -215,6 +215,22 @@ fn solidity_immutables_are_view() {
     }
 }
 
+/// `name()` returns an immutable that holds a short text here. Another deployment has a longer name, and
+/// then the function reads it from storage.
+#[test]
+fn what_another_deployment_would_read_counts() {
+    let matrix = include_str!("fixtures/wide_immutables/matrix.txt");
+    let builds: Vec<_> = (matrix.lines().filter(|row| !row.starts_with('#')))
+        .map(|row| row.rsplit_once(' ').expect("compiler and runtime"))
+        .collect();
+    assert_eq!(builds.len(), 14);
+    for (compiler, runtime) in builds {
+        let found = mutabilities(&bytes(runtime));
+        assert_eq!(found.len(), 6, "{compiler}: {found:?}");
+        assert_eq!(found["0x06fdde03"], View, "{compiler}");
+    }
+}
+
 #[test]
 fn vyper_immutables_are_view() {
     for (compiler, runtime) in VYPER {
