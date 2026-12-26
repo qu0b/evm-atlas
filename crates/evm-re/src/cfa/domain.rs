@@ -1003,8 +1003,30 @@ pub(crate) struct EntryState {
     pub(crate) nothing_returned: bool,
 }
 
-/// `EntryState` by block PC.
-pub(crate) type EntryConstants = BTreeMap<usize, EntryState>;
+/// `EntryState` by block PC. There can be 24,000 blocks, each with a full stack, so the words are only written
+/// out for the block that is asked for.
+pub(crate) struct EntryConstants {
+    states: BTreeMap<usize, AbsState>,
+    values: Values,
+}
+
+impl EntryConstants {
+    /// Nothing is known about a block that was not reached.
+    pub(crate) fn at(&self, block_pc: usize) -> EntryState {
+        let Some(state) = self.states.get(&block_pc) else {
+            return EntryState::default();
+        };
+        let word = |v| self.values.word(v);
+        let memory = state.const_mem.iter();
+        EntryState {
+            stack: state.stack.iter().map(|&v| word(v)).collect(),
+            memory: memory
+                .filter_map(|(at, v)| Some((u64::from(at), word(v)?)))
+                .collect(),
+            nothing_returned: state.nothing_returned,
+        }
+    }
+}
 
 struct Seen {
     block_pc: usize,
@@ -1188,18 +1210,7 @@ impl Frontier {
                 }
             }
         }
-        let constants = |state: AbsState| EntryState {
-            stack: state.stack.iter().map(|&v| values.word(v)).collect(),
-            memory: {
-                let words = state.const_mem.iter();
-                words
-                    .filter_map(|(at, v)| Some((u64::from(at), values.word(v)?)))
-                    .collect()
-            },
-            nothing_returned: state.nothing_returned,
-        };
-        let blocks = states.into_iter();
-        blocks.map(|(pc, state)| (pc, constants(state))).collect()
+        EntryConstants { states, values }
     }
 }
 
@@ -1453,7 +1464,7 @@ mod tests {
                 }
                 frontier.push(0, 1, state);
             }
-            let entry = &frontier.entry_constants()[&1];
+            let entry = &frontier.entry_constants().at(1);
             assert_eq!(entry.stack, [Some(word(1)), Some(word(2)), None, None]);
             let memory = [(0, word(1)), (0x20, word(2))];
             assert_eq!(entry.memory, BTreeMap::from(memory));
@@ -1472,7 +1483,7 @@ mod tests {
                 state.callvalue_guarded = i % 2 == 1;
                 frontier.push(0, 1, state);
             }
-            frontier.entry_constants()[&1].nothing_returned
+            frontier.entry_constants().at(1).nothing_returned
         };
         assert!(known(&[false, false, false]));
         for called in [

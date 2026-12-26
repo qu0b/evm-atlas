@@ -30,6 +30,9 @@ use std::rc::Rc;
 const MAX_TRACE_BLOCKS: usize = 64;
 /// Instructions stepped per contract over all traces.
 const MAX_TRACE_INSNS: usize = 500_000;
+/// Unknown words in one trace. One instruction can take seven that nothing is known about, and all are kept until
+/// the trace ends.
+const MAX_TRACE_SYMBOLS: usize = 1 << 19;
 /// Remembered memory accesses per path; forgetting the oldest only loses recall.
 const MAX_LOG: usize = 48;
 const MAX_STACK: usize = 128;
@@ -126,16 +129,19 @@ pub(super) fn recover_revert_selectors(
         private_memory: 0..0,
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
-        entry_memory: &BTreeMap::new(),
+        entry_memory: BTreeMap::new(),
         jump_targets: &facts.jump_targets,
         only_mention: only_mentions(insns, cfg),
     };
-    let unknown = EntryState::default();
     for constants in &facts.constants {
         tracer.private_memory = constants.private_memory.clone();
         tracer.budget = MAX_TRACE_INSNS;
         for &pc in cfg.blocks.keys() {
-            tracer.trace(pc, constants.at_entry.get(&pc).unwrap_or(&unknown));
+            let known = constants.at_entry.as_ref();
+            tracer.trace(
+                pc,
+                known.map_or_else(EntryState::default, |known| known.at(pc)),
+            );
         }
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
@@ -154,7 +160,7 @@ struct Tracer<'a> {
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
-    entry_memory: &'a BTreeMap<u64, Word>,
+    entry_memory: BTreeMap<u64, Word>,
     /// Where jumps to computed addresses lead over all paths, by block.
     jump_targets: &'a BTreeMap<usize, BTreeSet<usize>>,
     /// The block with the only `PUSH` of the address of a block, if nothing falls through to that block.
@@ -190,12 +196,12 @@ fn only_mentions(insns: &[Instruction], cfg: &ControlFlowGraph) -> BTreeMap<usiz
 }
 
 impl<'a> Tracer<'a> {
-    fn trace(&mut self, start: usize, entry: &'a EntryState) {
+    fn trace(&mut self, start: usize, entry: EntryState) {
         self.symbols.clear();
         self.choices.clear();
-        self.entry_memory = &entry.memory;
+        self.entry_memory = entry.memory;
         let mut seeded = Vec::with_capacity(entry.stack.len() + 16);
-        for word in &entry.stack {
+        for word in entry.stack {
             seeded.push(word.map_or_else(|| self.fresh(), Val::Const));
         }
         let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
@@ -222,6 +228,9 @@ impl<'a> Tracer<'a> {
                 return;
             };
             self.budget = left;
+            if self.symbols.len() > MAX_TRACE_SYMBOLS {
+                return;
+            }
             *visits.entry(pc).or_default() += 1;
             let mut path = Rc::unwrap_or_clone(path);
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));

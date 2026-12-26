@@ -299,8 +299,8 @@ pub fn run_rc_cfa(
 
 /// What is known at the start of each block.
 pub(crate) struct Constants {
-    /// Empty when the exploration was cut short, because a missed path could disagree.
-    pub(crate) at_entry: EntryConstants,
+    /// `None` when the exploration was cut short, because a missed path could disagree.
+    pub(crate) at_entry: Option<EntryConstants>,
     /// Memory that was assumed to be out of reach of computed addresses, see [`private_memory`].
     pub(crate) private_memory: Range<u64>,
 }
@@ -330,7 +330,7 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
     }
     let private = private_memory(insns);
     // Without constants, the budget was used up, and hostile code should not get another one.
-    if !private.is_empty() && facts.constants.iter().any(|c| !c.at_entry.is_empty()) {
+    if !private.is_empty() && facts.constants.iter().any(|c| c.at_entry.is_some()) {
         facts.extend(explore(order.unwrap_or_default(), private).0);
     }
     facts
@@ -371,9 +371,9 @@ fn facts_in_order(
     // Before the states below, so that only one set of them is in memory.
     let at_entry = if result.hit_state_cap {
         drop(frontier);
-        EntryConstants::new()
+        None
     } else {
-        frontier.entry_constants()
+        Some(frontier.entry_constants())
     };
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
