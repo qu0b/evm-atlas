@@ -315,8 +315,9 @@ fn plain_words(text: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-/// Whether the free text after a [`LICENSE_TAG`] names a permissive license: as an SPDX expression,
-/// or as people write it, such as `Apache 2.0` or `The MIT License`.
+/// Whether the text after an [`SPDX_LINE`] or a [`LICENSE_TAG`] names a permissive license: as an SPDX
+/// expression, or as people write it, such as `Apache 2.0` or `The MIT License`. solc does not check
+/// what follows its mark either.
 fn is_permissive_name(text: &str) -> bool {
     let name = |text: &str| -> String {
         let words = plain_words(text);
@@ -355,7 +356,7 @@ fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
             .find(|notice| words.contains(&notice.to_lowercase()))
             .map(|notice| ("", *notice));
     }
-    if let Some(license) = spdx.find(|expression| !is_permissive_expression(expression)) {
+    if let Some(license) = spdx.find(|text| !is_permissive_name(text)) {
         return Some((SPDX_LINE, license));
     }
     tags.find(|text| !is_permissive_name(text))
@@ -1072,6 +1073,9 @@ mod tests {
             "// SPDX-License-Identifier: BUSL-1.1 AND MIT OR CC0-1.0",
             "// SPDX-License-Identifier: MIT AND BSD-3-Clause",
             "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: CC0-1.0",
+            "// SPDX-License-Identifier: Apache License, Version 2.0",
+            "// SPDX-License-Identifier: Apache 2.0",
+            "/* SPDX-License-Identifier: MIT LICENSE */",
         ] {
             assert_eq!(refused(good), None, "{good}");
         }
@@ -1085,6 +1089,19 @@ mod tests {
             ),
             ("// SPDX-License-Identifier: MITX", "MITX"),
             ("// SPDX-License-Identifier:", ""),
+            ("// SPDX-License-Identifier: No License", "No License"),
+            ("// SPDX-License-Identifier: LICENSE", "LICENSE"),
+            ("// SPDX-License-Identifier: Unlicensed", "Unlicensed"),
+            ("// SPDX-License-Identifier: BSD-4-Clause", "BSD-4-Clause"),
+            ("// SPDX-License-Identifier: BSL 1.1", "BSL 1.1"),
+            (
+                "// SPDX-License-Identifier: BSD-3-Clause-Clear",
+                "BSD-3-Clause-Clear",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT License AND GPL-3.0",
+                "MIT License AND GPL-3.0",
+            ),
             // Nested groups are not taken apart, so they do not count as permissive.
             (
                 "// SPDX-License-Identifier: (MIT OR X) AND (Y)",

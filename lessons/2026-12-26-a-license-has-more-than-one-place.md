@@ -8,6 +8,9 @@
   GPL, or "all rights reserved". Vyper contracts state it as `@license` (88 of 121), and old Solidity
   files in a notice of several lines. No Solidity contract used `@license`. Of 45 Vyper contracts that
   were also recompiled, 13 of these had reached T0 or T1, so `promote` would have published them.
+- The opposite mistake: after an SPDX mark only exact identifiers counted, but 8 of 1,593 contracts
+  write `Apache License, Version 2.0`, `Apache 2.0`, or `MIT License` there and were refused. solc
+  checks no identifiers. Both marks have one rule now.
 - Retry of: no
 - Killed by: -
 - Worth retrying: "all rights reserved" without a license name is still not noticed in Solidity (3 of
