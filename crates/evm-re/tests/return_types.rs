@@ -250,7 +250,8 @@ fn a_build_before_the_new_coder_proves_no_element_types() {
 }
 
 /// The sources of the matrix, compiled by Solar. Like old versions of solc it writes no version of solc into
-/// the metadata, but its encoder does not clean the words that it gets.
+/// the metadata, but its encoder does not clean the words that it gets. Before Shanghai it pushes a zero with
+/// `RETURNDATASIZE`, also to read the selector.
 #[test]
 fn solar_cleans_where_it_loads() {
     let (mut right, mut wrong) = (0, Vec::new());
@@ -279,7 +280,89 @@ fn solar_cleans_where_it_loads() {
     wrong.sort();
     wrong.dedup();
     assert_eq!(wrong, ["maskedWord", "widened", "widenedOwner"]);
-    assert!(right >= 82, "{right}");
+    assert!(right >= 114, "{right}");
+}
+
+/// The first function returns an address and the second a flag. If the selector is not recognized, the walk
+/// goes through both, and nothing is known about either.
+#[test]
+fn a_path_that_did_not_read_the_selector_proves_nothing() {
+    let functions = |start: &str, head: &str| {
+        let code = |head: &str| {
+            asm(&format!(
+                "6080 6040 52 {start} {head} 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+                 a: {} b: {}",
+                encode("33"),
+                encode("5f54 15 15"),
+            ))
+        };
+        // The report lists both functions, whether or not the dispatcher is understood.
+        let report = analyze_bytecode(&code("5f 35")).0;
+        assert_eq!(report.dispatch.functions.len(), 2);
+        let types = return_types(&code(head), &report);
+        ["0xaabbccdd", "0xaabbccee"]
+            .map(|selector| types.get(selector).map(|types| types.join(",")))
+    };
+    let both = [Some("address".to_string()), Some("bool".to_string())];
+    // `RETURNDATASIZE` is zero as long as no other contract was called.
+    assert_eq!(functions("", "5f 35"), both);
+    assert_eq!(functions("", "3d 35"), both);
+    for call in ["f0", "f1", "f2", "f4", "f5", "fa"] {
+        let start = format!("5f 5f 5f 5f 5f 33 5a {call} 50");
+        assert_eq!(functions(&start, "5f 35"), both, "{call}");
+        assert_eq!(functions(&start, "3d 35"), [None, None], "{call}");
+    }
+}
+
+/// Which function runs depends on a stored word here, so the selector decides nothing.
+#[test]
+fn a_comparison_with_an_unknown_word_does_not_read_the_selector() {
+    let functions = |word: &str| {
+        let code = asm(&format!(
+            "6080 6040 52 {word} 5f 35 14 @a 57 5f35 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+             a: {} b: {}",
+            encode("33"),
+            encode("5f54 15 15"),
+        ));
+        let found = found(&code);
+        ["0xaabbccdd", "0xaabbccee"].map(|selector| found.get(selector).cloned())
+    };
+    let address = Some("address".to_string());
+    let flag = Some("bool".to_string());
+    assert_eq!(functions("5f54"), [address.clone(), flag.clone()]);
+    let other = format!("7f 11223344 {}", "00".repeat(28));
+    assert_eq!(functions(&other), [address, flag]);
+}
+
+/// The proxy of Safe answers `masterCopy()` if the first word is the selector and nothing else.
+#[test]
+fn the_selector_can_be_compared_as_a_whole_word() {
+    let word = |selector: &str| format!("7f {selector} {} 5f 35 14", "00".repeat(28));
+    let code = asm(&format!(
+        "6080 6040 52 {} @a 57 {} @b 57 5f35 60e0 1c 80 63aabbccdd 14 @a 57 63aabbccee 14 @b 57 5f5ffd
+         a: {} b: {}",
+        word("aabbccdd"),
+        word("aabbccee"),
+        encode("33"),
+        encode("5f54 15 15"),
+    ));
+    let report = analyze_bytecode(&code).0;
+    let types = |code: &[u8]| {
+        let types = return_types(code, &report);
+        ["0xaabbccdd", "0xaabbccee"]
+            .map(|selector| types.get(selector).map(|types| types.join(",")))
+    };
+    let both = [Some("address".to_string()), Some("bool".to_string())];
+    assert_eq!(types(&code), both);
+    // Nothing else reads the selector here: all other calls end.
+    let only_words = asm(&format!(
+        "6080 6040 52 {} @a 57 {} @b 57 5f5ffd a: {} b: {}",
+        word("aabbccdd"),
+        word("aabbccee"),
+        encode("33"),
+        encode("5f54 15 15"),
+    ));
+    assert_eq!(types(&only_words), both);
 }
 
 /// `x << n >> n` is a mask, and with an arithmetic shift a sign extension.
