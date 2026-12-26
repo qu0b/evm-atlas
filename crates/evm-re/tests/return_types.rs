@@ -250,7 +250,8 @@ fn a_build_before_the_new_coder_proves_no_element_types() {
 }
 
 /// The sources of the matrix, compiled by Solar. Like old versions of solc it writes no version of solc into
-/// the metadata, but its encoder does not clean the words that it gets.
+/// the metadata, but its encoder does not clean the words that it gets. Before Shanghai it pushes a zero with
+/// `RETURNDATASIZE`, also to read the selector.
 #[test]
 fn solar_cleans_where_it_loads() {
     let (mut right, mut wrong) = (0, Vec::new());
@@ -279,7 +280,7 @@ fn solar_cleans_where_it_loads() {
     wrong.sort();
     wrong.dedup();
     assert_eq!(wrong, ["maskedWord", "widened", "widenedOwner"]);
-    assert!(right >= 82, "{right}");
+    assert!(right >= 114, "{right}");
 }
 
 /// The first function returns an address and the second a flag. If the selector is not recognized, the walk
