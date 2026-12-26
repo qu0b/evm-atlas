@@ -614,27 +614,29 @@ struct Stacks {
 
 struct StackNode {
     value: Value,
+    /// Only for the lowest one of a row. Below any other one is the node before it.
+    lowest: Option<Box<Lowest>>,
+}
+
+/// There can be a million nodes, but few of them are the lowest one of a row.
+#[derive(Default)]
+struct Lowest {
     below: BTreeSet<usize>,
     /// The blocks that took this value, and the top of their stack.
     taken_by: BTreeSet<(usize, usize)>,
 }
 
 impl StackNode {
-    fn new(value: Value, below: Option<usize>) -> Self {
-        let mut node = Self {
-            value,
-            below: BTreeSet::new(),
-            taken_by: BTreeSet::new(),
-        };
-        node.below.extend(below);
-        node
+    fn new(value: Value, is_lowest: bool) -> Self {
+        let lowest = is_lowest.then(Box::default);
+        Self { value, lowest }
     }
 }
 
 impl Stacks {
     fn new() -> Self {
         Self {
-            nodes: vec![StackNode::new(Value::Any, None)],
+            nodes: vec![StackNode::new(Value::Any, true)],
             rows: HashMap::new(),
             budget: MAX_WALK,
         }
@@ -660,13 +662,11 @@ impl Stacks {
         let nodes = &mut self.nodes;
         let lowest = *self.rows.entry((to, left)).or_insert_with_key(|(_, left)| {
             let lowest = nodes.len();
-            for (at, &value) in left.iter().enumerate() {
-                let below = at.checked_sub(1).map(|at| lowest + at);
-                nodes.push(StackNode::new(value, below));
-            }
+            let row = left.iter().enumerate();
+            nodes.extend(row.map(|(at, &value)| StackNode::new(value, at == 0)));
             lowest
         });
-        let known = &mut nodes[lowest];
+        let known = nodes[lowest].lowest.get_or_insert_default();
         if known.below.insert(below) {
             for &state in &known.taken_by {
                 cost += if work.insert(state) { 1 + STEP } else { 1 };
@@ -687,23 +687,36 @@ impl Stacks {
         let mut ways = vec![(Vec::with_capacity(count), of.1)];
         for taken in 0..count {
             let mut more = Vec::new();
+            let mut budget = Some(self.budget);
             // Execution fails if the stack is empty.
             ways.retain_mut(|(values, top)| {
                 let node = &mut self.nodes[*top];
-                let mut below = node.below.iter().copied();
+                let Some(lowest) = &mut node.lowest else {
+                    values.push(node.value);
+                    *top -= 1;
+                    return true;
+                };
+                let mut below = lowest.below.iter().copied();
                 let Some(first) = below.next() else {
                     return false;
                 };
-                node.taken_by.insert(of);
+                lowest.taken_by.insert(of);
                 values.push(node.value);
+                // Pay before copying: a thousand ways can lead to a thousand stacks each.
+                let copied = (lowest.below.len() - 1) * (taken + 1);
+                budget = budget.and_then(|budget| budget.checked_sub(copied));
+                if budget.is_none() {
+                    return false;
+                }
                 more.extend(below.map(|below| (values.clone(), below)));
                 *top = first;
                 true
             });
+            self.budget = budget?;
             self.charge(ways.len())?;
             if !more.is_empty() {
-                // Copying, and comparing with each other, reads all values so far.
-                self.charge((ways.len() + more.len()) * taken)?;
+                // Sorting reads all values so far.
+                self.charge(ways.len() * taken)?;
                 ways.append(&mut more);
                 ways.sort_unstable();
                 ways.dedup();

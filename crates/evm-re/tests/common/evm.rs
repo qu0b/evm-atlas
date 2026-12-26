@@ -38,7 +38,7 @@ impl Rng {
 }
 
 /// 256 bits, lowest limb first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Word([u64; 4]);
 
 impl Word {
@@ -140,13 +140,22 @@ impl Word {
         }
     }
 
-    fn compare(self, other: Self) -> Ordering {
-        self.0.iter().rev().cmp(other.0.iter().rev())
-    }
-
     fn compare_signed(self, other: Self) -> Ordering {
         let sign = other.is_negative().cmp(&self.is_negative());
-        sign.then(self.compare(other))
+        sign.then(self.cmp(&other))
+    }
+}
+
+/// Deriving this would compare the lowest limb first.
+impl Ord for Word {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+
+impl PartialOrd for Word {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -176,8 +185,8 @@ pub fn compute(opcode: u8, x: &[Word]) -> Option<Word> {
             Some(bytes) if bytes < 31 => x[1].shl(248 - 8 * bytes).sar(248 - 8 * bytes),
             _ => x[1],
         },
-        0x10 => flag(x[0].compare(x[1]).is_lt()),
-        0x11 => flag(x[0].compare(x[1]).is_gt()),
+        0x10 => flag(x[0] < x[1]),
+        0x11 => flag(x[0] > x[1]),
         0x12 => flag(x[0].compare_signed(x[1]).is_lt()),
         0x13 => flag(x[0].compare_signed(x[1]).is_gt()),
         0x14 => flag(x[0] == x[1]),

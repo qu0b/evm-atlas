@@ -927,7 +927,7 @@ fn large_constants_are_not_taken_for_small_ones() {
         Some((0x1c, 5, false)),   // 5 >> x
         Some((0x0a, 3, true)),    // 3 ** x
     ];
-    let (mut programs, mut known) = (0, 0);
+    let (mut programs, mut known, mut small) = (0, 0, 0);
     for opcode in ARITHMETIC.into_iter().chain([0x19]) {
         for (a, b) in (numbers.iter()).flat_map(|&a| numbers.iter().map(move |&b| (a, b))) {
             let operands = &[a, b][..usize::from(decode_opcode(opcode).inputs)];
@@ -952,9 +952,17 @@ fn large_constants_are_not_taken_for_small_ones() {
                     programs += 1;
                     let is_known = is_kept_and_known(code, value, one, false);
                     known += usize::from(is_known);
-                    // Nothing is lost here, so there is no reason not to know the result.
+                    // If every number fits in 64 bits, there is no reason not to know the result. An `AND` only
+                    // needs one that does.
                     let fits = |x: Word| x < near_power(64, Word::default());
-                    if [a, b, result.unwrap(), value].into_iter().all(fits) {
+                    let known_operands = match opcode {
+                        0x16 => fits(a) || fits(b),
+                        // Zero shifted by any distance is zero, but the engine only says so below 64.
+                        0x1b => fits(a) && fits(b) && b != Word::default(),
+                        _ => fits(a) && fits(b),
+                    };
+                    if known_operands && fits(result.unwrap()) && fits(value) {
+                        small += 1;
                         assert!(is_known, "{opcode:#x} {a:?} {b:?} {then:?}");
                     }
                 }
@@ -962,4 +970,5 @@ fn large_constants_are_not_taken_for_small_ones() {
         }
     }
     assert!(programs > 6_000 && known > 3_000, "{programs} {known}");
+    assert!(small > 500, "{small}");
 }
