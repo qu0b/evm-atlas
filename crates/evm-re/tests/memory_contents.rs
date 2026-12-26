@@ -230,6 +230,80 @@ fn compiled_functions_read_what_their_source_says() {
     assert_eq!(missing, [""; 0]);
 }
 
+/// The first bytes that are read, up to the first one that is not constant.
+fn constant_start(function: &Function, data: &Data) -> Vec<u8> {
+    let bytes = data.pieces.iter().map_while(|piece| {
+        let Value::Const(word) = function.value(piece.value) else {
+            return None;
+        };
+        let first = usize::from(piece.skip);
+        Some(&word[first..first + usize::from(piece.len)])
+    });
+    bytes.flatten().copied().collect()
+}
+
+/// The start of `Error(text)`, without the bytes that fill the last word.
+fn encoded_error(text: &str) -> Vec<u8> {
+    let word = |n: usize| [0; 24].into_iter().chain((n as u64).to_be_bytes());
+    let mut out = vec![0x08, 0xc3, 0x79, 0xa0];
+    out.extend(word(32).chain(word(text.len())));
+    out.extend(text.as_bytes());
+    out
+}
+
+#[test]
+fn compiled_texts_are_known_whether_or_not_they_fill_their_last_word() {
+    let errors = [
+        (
+            0x9db4_bcd6u32,
+            &["only seven is allowed as the first number here"][..],
+        ),
+        (
+            0x2ba7_cad5,
+            &[
+                "first must not be one",
+                "both are the same number",
+                "second must not be two",
+            ],
+        ),
+    ];
+    let rows = include_str!("fixtures/memory_contents/text_matrix.txt").lines();
+    let mut count = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let (label, code) = row.rsplit_once(' ').expect("label and code");
+        let code = hex::decode(code).expect("hex");
+        for (selector, texts) in &errors {
+            let function = lifted(&code, selector.to_be_bytes());
+            let ends = function
+                .blocks
+                .iter()
+                .filter_map(|block| match &block.exit {
+                    Exit::Halt {
+                        op: REVERT,
+                        data: Some(data),
+                        ..
+                    } => Some(data),
+                    _ => None,
+                });
+            let ends: Vec<_> = ends.collect();
+            for text in *texts {
+                let error = encoded_error(text);
+                let mut starts = ends.iter().map(|data| constant_start(&function, data));
+                let is_found = starts.any(|start| start.starts_with(&error));
+                assert!(is_found, "{label}: {text}");
+                count += 1;
+            }
+        }
+        let function = lifted(&code, 0xeb68_1140u32.to_be_bytes());
+        let mut effects = function.blocks.iter().flat_map(|block| &block.effects);
+        let log = effects.find(|effect| effect.op == 0xa2).expect("an event");
+        let data = all_bytes(&function, log.data.as_ref().expect("reads memory"));
+        let text = "0x5,0x40,calldata,calldata(?,calldata),padding";
+        assert_eq!(data, text, "{label}");
+    }
+    assert_eq!(count, 14 * 4);
+}
+
 #[test]
 fn writes_that_overlap_leave_the_bytes_around_them() {
     // An error with a selector and one argument.
@@ -584,11 +658,14 @@ fn a_write_behind_a_copy_leaves_it_as_it_is() {
     }
 }
 
-/// `for (i = start; i < argument 0; i = step(i)) mstore(p + 32 + i, argument 2)`, where `p` is the free pointer.
-fn copy_loop(start: &[u8], step: &[u8]) -> Vec<u8> {
+/// `for (i = start; i < argument 0; i = step(i)) mstore(p + 32 + i * factor, argument 2)`, where `p` is the free
+/// pointer.
+fn copy_loop(start: &[u8], factor: &[u8], step: &[u8]) -> Vec<u8> {
     let body = [
         &argument(2)[..],
-        &[0x81, 0x60, 0x40, MLOAD, ADD, 0x60, 32, ADD, MSTORE],
+        &[0x81],
+        factor,
+        &[0x02, 0x60, 0x40, MLOAD, ADD, 0x60, 32, ADD, MSTORE],
         step,
     ]
     .concat();
@@ -613,16 +690,26 @@ fn a_loop_that_copies_keeps_what_is_in_front_of_it() {
         &skip_if_argument_3(&[0x60, 0xa0, 0x60, 0x40, MSTORE]),
     ]
     .concat();
+    // The loop writes over the second word.
     let first = [&argument(1)[..], &load, &[MSTORE]].concat();
+    let second = [&argument(3)[..], &load, &[0x60, 32, ADD, MSTORE]].concat();
     let end = [&[0x60, 64][..], &load, &[REVERT]].concat();
     for pointer in [&one, &two] {
-        let code = |start: &[u8], step: &[u8]| {
-            let found = told(&[pointer, &first, &copy_loop(start, step), &end]);
+        let scaled = |start: &[u8], factor: &[u8], step: &[u8]| {
+            let words = [&first[..], &second].concat();
+            let found = told(&[pointer, &words, &copy_loop(start, factor, step), &end]);
             found.last().expect("the end").clone()
         };
+        let code = |start: &[u8], step: &[u8]| scaled(start, &[0x60, 1], step);
         let next = [0x60, 32, ADD];
         assert_eq!(code(&[PUSH0], &next), "revert a1,unknown");
         assert_eq!(code(&[0x60, 5], &[0x60, 1, ADD]), "revert a1,unknown");
+        // The counter of an array, and the same with elements of any size.
+        assert_eq!(
+            scaled(&[PUSH0], &[0x60, 32], &[0x60, 1, ADD]),
+            "revert a1,unknown"
+        );
+        assert_eq!(scaled(&[PUSH0], &argument(3), &next), "revert unknown");
         // It starts anywhere, grows by any number, by itself, or shrinks.
         let any = [&argument(3)[..], &[ADD]].concat();
         for (start, step) in [
@@ -635,6 +722,47 @@ fn a_loop_that_copies_keeps_what_is_in_front_of_it() {
             assert_eq!(code(start, step), "revert unknown", "{start:?} {step:?}");
         }
     }
+}
+
+/// What is added to the pointer can come from another function.
+#[test]
+fn a_number_that_was_returned_is_as_small_as_the_function_says() {
+    let load = [0x60, 0x40, MLOAD];
+    let start = [
+        &[0x60, 0x80, 0x60, 0x40, MSTORE][..],
+        &skip_if_argument_3(&[0x60, 0xa0, 0x60, 0x40, MSTORE]),
+        &argument(1),
+        &load,
+        &[MSTORE],
+    ]
+    .concat();
+    // mstore(p + 32 + f(), argument 2); revert(p, 32)
+    let end = [
+        &load[..],
+        &[ADD, 0x60, 32, ADD],
+        &argument(2),
+        &[0x90, MSTORE, 0x60, 32],
+        &load,
+        &[REVERT],
+    ]
+    .concat();
+    let code = |body: &[u8]| {
+        let back = start.len() as u8 + 5;
+        let function = back + 1 + end.len() as u8;
+        let jump = [0x60, back, 0x60, function, 0x56, 0x5b];
+        let code = [&start[..], &jump, &end, &[0x5b], body, &[0x90, 0x56]].concat();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+        assert_eq!(program.functions.len(), 2);
+        facts(&program.functions[0])
+    };
+    let any = [PUSH0, 0x54];
+    assert_eq!(code(&any), ["revert unknown"]);
+    assert_eq!(
+        code(&[&any[..], &[0x60, 0xff, 0x16]].concat()),
+        ["revert a1"]
+    );
 }
 
 /// The optimizer keeps one copy of `revert(p, end - p)` for all errors.
