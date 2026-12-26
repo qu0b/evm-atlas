@@ -23,6 +23,7 @@ from .eval_loop import evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
+from .mutability_truth import evaluate_mutability, load_releases
 from .proxy_truth import evaluate_proxies
 from .regression_suite import write_suite
 from .rpc import ArchiveRpcClient
@@ -249,6 +250,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sources.add_argument("--db", type=Path, required=True)
 
+    p_mutability = sub.add_parser(
+        "mutability-eval",
+        help="Compare `view` and `pure` to the strictest labels that solc accepts for the sources",
+    )
+    p_mutability.add_argument("--db", type=Path, required=True)
+    p_mutability.add_argument(
+        "--solc", nargs="+", required=True, help="Binaries, one for each release to judge"
+    )
+    p_mutability.add_argument("--contracts", type=int, default=300, help="Size of the sample")
+    p_mutability.add_argument("--jobs", type=int, default=4)
+
     p_cost = sub.add_parser(
         "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
     )
@@ -297,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_generator.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
         p_generator.add_argument("--jobs", type=int, default=4)
 
-    for p_measure in (p_eval, p_compile, p_proxy, p_activity, p_sources):
+    for p_measure in (p_eval, p_compile, p_proxy, p_activity, p_sources, p_mutability):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -668,6 +680,13 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "source-eval":
         print(json.dumps(evaluate_sources(args.db), indent=2))
+        return 0
+
+    if args.cmd == "mutability-eval":
+        report = evaluate_mutability(
+            args.db, load_releases(args.solc), contracts=args.contracts, jobs=args.jobs
+        )
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "dispatch-eval":

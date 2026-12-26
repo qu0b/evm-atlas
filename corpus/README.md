@@ -216,6 +216,18 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     how often that rule hits an item that the ABI does list.
   - `unjudged` items are in contracts whose sources Sourcify did not give (`no_sources`) or that could not be
     asked for (`not_fetched`). Repeat the run if there are any of the latter.
+- `mutability-eval` compares `view` and `pure` to the strictest labels that solc accepts. An ABI says what
+  authors declared, and they often declare less than they could: the getter of a constant is always `view`.
+  So `eval` counts a label as wrong that is right. **Judge mutability by this score.** It gets the compiler
+  input from Sourcify, starts with `pure` everywhere, and loosens what solc's own check refuses. It needs
+  the releases that the contracts were built with (`--solc ~/.solc-select/artifacts/*/solc-*`), from 0.4.17 on.
+  - `reported` is the analysis, `declared` is the ABI, both compared to the same truth.
+  - `too_loose`: solc accepts a stricter label. Not always in the reach of an analysis: a call to a linked
+    library is a `DELEGATECALL`, which may write, and before 0.5 a call to a `view` function is a `CALL`.
+  - `unproven`: stricter than what solc accepts, which is the dangerous kind if it is wrong. Look at each
+    `check` on dev. Code that never runs, a value that is not used, or a hook that another contract of the
+    sources overrides explain it without a fault. An `immutable` of 32 bytes looks like a constant.
+  - `not_judged` says why contracts are left out. Functions with `payable` are not compared.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at
