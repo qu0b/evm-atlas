@@ -422,17 +422,18 @@ impl AtlasStore {
             .transpose()
     }
 
-    /// Find all codehashes implementing a given 4-byte selector (e.g. `0xa9059cbb`).
+    /// The first `limit` codehashes with a function of this selector (e.g. `0xa9059cbb`), in order,
+    /// each with the address that was added first, or an empty text if it has none.
     pub fn find_by_selector(&self, selector: &str, limit: usize) -> Result<Vec<(String, String)>> {
         let norm = normalize_hex_lower(selector);
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT s.codehash, COALESCE(a.address, '')
-            FROM selectors s
-            LEFT JOIN addresses a ON a.codehash = s.codehash
-            WHERE s.selector = ?1
-            GROUP BY s.codehash
-            LIMIT ?2
+            SELECT codehash, COALESCE(
+                (SELECT address FROM addresses a WHERE a.codehash = s.codehash ORDER BY rowid LIMIT 1),
+                ''
+            )
+            FROM (SELECT codehash FROM selectors WHERE selector = ?1 ORDER BY codehash LIMIT ?2) s
+            ORDER BY codehash
             "#,
         )?;
         let rows = stmt.query_map(params![norm, limit as i64], |r| {
