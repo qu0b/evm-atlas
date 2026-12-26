@@ -57,6 +57,7 @@ const RETURN: u8 = 0xf3;
 const STATICCALL: u8 = 0xfa;
 
 const SELECTOR: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+const PROGRAMS: u64 = 2_000;
 const INPUTS: usize = 24;
 
 /// Writes one function. The stack holds only words that can be results, but for a pointer on top now and then.
@@ -141,8 +142,12 @@ impl Writer<'_> {
                 self.number(32);
                 self.number(0);
                 self.op(&[DUP1, DUP1, CALLER, 0x5a, STATICCALL, POP]);
-                self.number(0);
-                self.op(&[MLOAD]);
+                if self.rng.below(2) == 0 {
+                    self.op(&[RETURNDATASIZE]);
+                } else {
+                    self.number(0);
+                    self.op(&[MLOAD]);
+                }
             }
         }
         self.words += 1;
@@ -297,10 +302,121 @@ impl Writer<'_> {
         }
     }
 
+    /// Makes the word on top a value of some type on one path, and one that can only use some of its bits on the other.
+    fn two_kinds(&mut self) {
+        self.condition();
+        let other = self.jump(JUMPI);
+        match self.rng.below(4) {
+            0 => self.op(&[ISZERO, ISZERO]),
+            1 => {
+                let last = self.rng.below(31);
+                self.number(last);
+                self.op(&[SIGNEXTEND]);
+            }
+            _ => {
+                let bits = 8 * (1 + self.rng.below(31));
+                let mask = compute(SUB, &[pow2(bits), Word::from(1)]).unwrap();
+                let is_low = self.rng.below(2) == 0;
+                self.push(if is_low {
+                    mask
+                } else {
+                    compute(NOT, &[mask]).unwrap()
+                });
+                self.op(&[AND]);
+            }
+        }
+        let end = self.jump(JUMP);
+        self.land(other);
+        let bits = 8 * (1 + self.rng.below(31));
+        match self.rng.below(5) {
+            op @ (0 | 1) => {
+                self.number(bits);
+                self.op(&[[SHL, SHR][op]]);
+            }
+            op @ (2 | 3) => {
+                self.push(pow2(bits));
+                self.op([&[MUL][..], &[SWAP1, DIV]][op - 2]);
+            }
+            _ => {
+                self.number(bits / 8);
+                self.op(&[BYTE]);
+            }
+        }
+        self.land(end);
+    }
+
+    /// Writes to the memory of the results once more, in a way that is hard to follow. The pointer is on top.
+    fn disturb(&mut self, oddity: usize, results: usize) {
+        let at = 32 * self.rng.below(results);
+        let within = self.rng.below(32);
+        match oddity {
+            // On one path only.
+            0 => {
+                self.op(&[TIMESTAMP]);
+                let skip = self.jump(JUMPI);
+                self.op(&[CALLDATASIZE, DUP2]);
+                self.number(at);
+                self.op(&[ADD, MSTORE]);
+                self.land(skip);
+            }
+            // Across two words, or a single byte.
+            1 | 2 => {
+                self.number(4);
+                self.op(&[CALLDATALOAD, DUP2]);
+                self.number(at + within);
+                self.op(&[ADD, [MSTORE, MSTORE8][oddity - 1]]);
+            }
+            // What another contract returns.
+            3 => {
+                self.number(32);
+                self.op(&[DUP2]);
+                self.number(at);
+                self.op(&[ADD, 0x5f, 0x5f, CALLER, 0x5a, STATICCALL, POP]);
+            }
+            4 => {
+                self.number(1 + within);
+                self.number(4);
+                self.op(&[DUP3]);
+                self.number(at + within);
+                self.op(&[ADD, CALLDATACOPY]);
+            }
+            // At a distance that is not known: `x & 63`, less `y & 31` now and then.
+            _ => {
+                self.number(4);
+                self.op(&[CALLDATALOAD, DUP2]);
+                self.number(at);
+                self.op(&[ADD]);
+                self.number(4 + 32 * 2);
+                self.op(&[CALLDATALOAD, 0x60, 63, AND, ADD]);
+                if oddity == 6 {
+                    self.number(4 + 32 * 3);
+                    self.op(&[CALLDATALOAD, 0x60, 31, AND, SWAP1, SUB]);
+                }
+                self.op(&[MSTORE]);
+            }
+        }
+    }
+
     /// return (a, b, ..)
     fn return_words(&mut self) {
         let results = 1 + self.rng.below(4);
+        let oddity = self.rng.below(16);
         self.op(&[0x60, 0x40, MLOAD]);
+        if oddity == 7 {
+            // Every word is a result on one path only, and something else on the other one.
+            self.number(32 * results);
+            self.number(4);
+            self.op(&[DUP3, CALLDATACOPY, TIMESTAMP]);
+            let skip = self.jump(JUMPI);
+            for i in 0..results {
+                self.op(&[CALLER, DUP2]);
+                self.number(32 * i);
+                self.op(&[ADD, MSTORE]);
+            }
+            self.land(skip);
+            self.number(32 * results);
+            return self.op(&[SWAP1, RETURN]);
+        }
         for i in 0..results {
             // The next word, below the pointer.
             if self.words == 0 {
@@ -308,6 +424,9 @@ impl Writer<'_> {
                 self.op(&[SWAP1]);
             }
             self.op(&[SWAP1]);
+            if self.rng.below(4) == 0 {
+                self.two_kinds();
+            }
             while self.rng.below(3) == 0 {
                 self.change();
             }
@@ -315,6 +434,9 @@ impl Writer<'_> {
             self.number(32 * i);
             self.op(&[ADD, MSTORE]);
             self.words -= 1;
+        }
+        if oddity < 7 {
+            self.disturb(oddity, results);
         }
         self.number(32 * results);
         self.op(&[SWAP1, RETURN]);
@@ -374,6 +496,9 @@ impl Writer<'_> {
     }
 }
 
+/// What names the compiler, since the engine asks for it: none, solc 0.8.28, and Solar 0.3.1.
+const COMPILERS: [&str; 3] = ["", "64736f6c634300081c0033", "65736f6c6172430003010034"];
+
 /// A contract with one function, in the manner of solc.
 fn program(seed: u64) -> Vec<u8> {
     let mut rng = Rng::new(seed);
@@ -409,7 +534,14 @@ fn program(seed: u64) -> Vec<u8> {
     } else {
         writer.return_words();
     }
-    writer.code
+    let mut code = writer.code;
+    let compiler = rng.pick(&COMPILERS);
+    if !compiler.is_empty() {
+        let hash = "11".repeat(32);
+        let metadata = format!("fea2646970667358221220{hash}{compiler}");
+        code.extend(hex::decode(metadata).unwrap());
+    }
+    code
 }
 
 fn small(word: Word) -> Option<usize> {
@@ -581,24 +713,25 @@ fn claim(seed: u64) -> (Option<Vec<String>>, usize, Option<Vec<u8>>) {
 
 #[test]
 fn every_result_has_the_declared_type() {
-    let first: u64 = std::env::var("FIRST").map_or(0, |n| n.parse().unwrap());
-    let programs = first + std::env::var("PROGRAMS").map_or(4_000, |n| n.parse::<u64>().unwrap());
     let mut wrong = Vec::new();
-    let mut claimed: BTreeMap<String, usize> = BTreeMap::new();
-    for seed in first..programs {
+    // Claims that a result could refute: not those of whole words.
+    let mut judged: BTreeMap<String, usize> = BTreeMap::new();
+    for seed in 0..PROGRAMS {
         let (types, results, refuted) = claim(seed);
         if results > 0 {
             for name in types.iter().flatten() {
-                *claimed.entry(name.clone()).or_default() += 1;
+                *judged.entry(name.replace("256", "?")).or_default() += 1;
             }
         }
         if let Some(data) = refuted {
             wrong.push((seed, types.unwrap().join(","), hex::encode(data)));
         }
     }
-    eprintln!("{claimed:?}");
     for (seed, types, data) in wrong.iter().take(12) {
         eprintln!("{seed}: {types} {data}\n  {}", hex::encode(program(*seed)));
     }
-    assert!(wrong.is_empty(), "{} of {programs}", wrong.len());
+    assert!(wrong.is_empty(), "{} of {PROGRAMS}", wrong.len());
+    judged.retain(|name, _| !name.contains('?'));
+    let judged: usize = judged.values().sum();
+    assert!(judged > PROGRAMS as usize / 4, "only {judged}");
 }

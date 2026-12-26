@@ -887,3 +887,47 @@ fn extreme_operands_never_panic() {
         returned(&body);
     }
 }
+
+/// A path without a cleanup only confirms the type of the other one if its value cannot have more bits.
+#[test]
+fn a_narrow_value_of_another_width_has_another_type() {
+    let results = |cleanup: &str, other: &str| {
+        let code = contract(&format!(
+            "6040 51 5f54 42 @other 57 {cleanup} @end 56 other: {other} end: 81 52 6020 90 f3"
+        ));
+        found(&code).remove(SELECTOR)
+    };
+    let not_known = Some("?");
+    for (cleanup, other, expected) in [
+        // The first byte, or a part of the word at either end.
+        ("60ff 16", "5f 1a", Some("uint8")),
+        ("60ff 16", "60f8 1c", Some("uint8")),
+        ("60ff 16", "60f0 1c", not_known),
+        ("60ff 16", "6008 1b", not_known),
+        ("15 15", "5f 1a", not_known),
+        ("61ffff 16", "5f 1a", Some("uint16")),
+        // The same before Constantinople: `x / 2**248`, `x / 2**240`, `x * 2**240`.
+        ("60ff 16", "6001 60f8 1b 90 04", Some("uint8")),
+        ("60ff 16", "6001 60f0 1b 90 04", not_known),
+        ("60ff 16", "6001 60f0 1b 02", not_known),
+        // `bytes2`
+        ("61ffff 60f0 1b 16", "60f0 1b", Some("bytes2")),
+        ("61ffff 60f0 1b 16", "60e8 1b", not_known),
+        ("61ffff 60f0 1b 16", "6001 60f0 1b 02", Some("bytes2")),
+    ] {
+        assert_eq!(
+            results(cleanup, other).as_deref(),
+            expected,
+            "{cleanup} | {other}"
+        );
+    }
+}
+
+/// `return (32, x, y)` begins like an array, but an array of unknown length has no fixed size.
+#[test]
+fn a_first_result_of_32_does_not_make_an_array() {
+    let words = "6040 51 6020 81 52 5f54 81 6020 01 52 6001 54 81 6040 01 52 6060 90 f3";
+    assert_eq!(found(&contract(words)).remove(SELECTOR), None);
+    let array = found(&contract(&dynamic("", "", "6005 1b"))).remove(SELECTOR);
+    assert_eq!(array.as_deref(), Some("?[]"));
+}

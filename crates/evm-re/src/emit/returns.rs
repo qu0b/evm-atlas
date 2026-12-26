@@ -1438,6 +1438,26 @@ mod tests {
         }
     }
 
+    /// A word that only one path stored may be anything on the other one.
+    #[test]
+    fn merged_memory_has_the_words_of_both_paths() {
+        let bool = Value::cleaned(Cleanup::Bool);
+        let path = |words: &[usize]| {
+            let mut memory = Memory::default();
+            for &at in words {
+                memory.store(Value::number(at), bool);
+            }
+            memory
+        };
+        for (one, other) in [([0x80, 0xa0], [0x80, 0xc0]), ([0x80, 0xc0], [0x80, 0xa0])] {
+            let mut merged = path(&one);
+            merged.join(&path(&other));
+            assert_eq!(merged.load(Value::number(0x80)), bool);
+            assert_eq!(merged.load(Value::number(0xa0)), Value::FULL);
+            assert_eq!(merged.load(Value::number(0xc0)), Value::FULL);
+        }
+    }
+
     /// Shifting back is a mask only if every path shifted by as much before.
     #[test]
     fn paths_with_different_shifts_show_no_mask() {
