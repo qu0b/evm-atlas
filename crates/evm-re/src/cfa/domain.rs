@@ -108,6 +108,8 @@ pub(super) struct HashedRange<'a> {
     pub(super) len: AbsVal,
     /// Bytes from the start of the word stored last to the end of the range, if known.
     pub(super) behind_last_store: &'a dyn Fn() -> Option<i64>,
+    /// Whether offset and length are literals of this instruction.
+    pub(super) is_literal: &'a dyn Fn() -> bool,
 }
 
 /// In which order a compiler hashes the slot of a mapping and the key of an element.
@@ -791,7 +793,11 @@ impl AbsState {
                 // Vyper numbers its variables, so a longer constant is a key next to a short one. In
                 // Solidity it may be a slot, but then its namespace is in the code.
                 let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.is_declared_slot());
-                let may_be_vyper = order == HashOrder::Unknown && is_short(first);
+                // Vyper hashes at a fixed address and pushes both operands. `abi.encode` of solc hashes at
+                // the pointer to free memory, and can start with a short constant, too: the offset 0x20 of
+                // a `string` or an array. If that is empty, only its length follows.
+                let may_be_vyper =
+                    order == HashOrder::Unknown && is_short(first) && (hashed.is_literal)();
                 let is_key = |w: &AbsVal| may_be_vyper && !is_slot(w);
                 // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
                 let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);

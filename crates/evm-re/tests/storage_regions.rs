@@ -22,6 +22,7 @@ const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
 const CODECOPY: u8 = 0x39;
 const POP: u8 = 0x50;
+const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
@@ -43,8 +44,10 @@ const PUSH2: u8 = 0x61;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
 const JUMPDEST: u8 = 0x5b;
+const PUSH0: u8 = 0x5f;
 const PUSH1: u8 = 0x60;
 const SWAP1: u8 = 0x90;
+const SWAP2: u8 = 0x91;
 const STOP: u8 = 0x00;
 const RETURN: u8 = 0xf3;
 const REVERT: u8 = 0xfd;
@@ -324,6 +327,55 @@ fn a_hash_that_is_not_an_address_shows_no_order() {
     let used = read_pair(&[PUSH1, 4], &[CALLER]);
     let slots = storage(&concat(&[&used, &ambiguous]));
     assert_eq!(slots, ["map 0x2 r", "map 0x4 r"]);
+}
+
+/// `hash(<first> . <second>)` in memory at 0x80, with the instructions that push length and offset.
+fn read_encoded(first: &[u8], second: &[u8], length_and_offset: &[u8]) -> Vec<u8> {
+    concat(&[
+        &[PUSH1, 0x80, PUSH1, 0x40, MSTORE],
+        &concat(&[first, &[PUSH1, 0x80, MSTORE]]),
+        &concat(&[second, &[PUSH1, 0xa0, MSTORE]]),
+        length_and_offset,
+        &[KECCAK256, SLOAD, POP],
+    ])
+}
+
+#[test]
+fn a_hash_of_encoded_data_is_no_vyper_mapping() {
+    // Behind the offset 0x20, `abi.encode` puts the length of a string or an array. If that is 0, 64
+    // bytes are hashed, at the pointer to free memory.
+    let (offset, length) = ([PUSH1, 0x20], [PUSH1, 4, CALLDATALOAD]);
+    let literals = [PUSH1, 0x40, PUSH1, 0x80];
+    let not_literals: [&[u8]; 3] = [
+        &[PUSH1, 0x40, PUSH1, 0x40, MLOAD],
+        &[PUSH1, 0x40, PUSH1, 0x80, SWAP1, SWAP1],
+        &[
+            PUSH1, 0x80, PUSH1, 0x40, DUP1, SWAP2, POP, SWAP1, POP, PUSH1, 0x80,
+        ],
+    ];
+    // Vyper pushes both, whatever the address.
+    let vyper = read_encoded(&offset, &length, &literals);
+    assert_eq!(storage(&vyper), ["map 0x20 r"]);
+    let ambiguous = read_pair(&[PUSH1, 2], &[PUSH1, 1]);
+    assert_eq!(
+        storage(&concat(&[&vyper, &ambiguous])),
+        ["map 0x2 r", "map 0x20 r"]
+    );
+    let at_zero = [
+        &[PUSH1, 0x20, PUSH0, MSTORE, PUSH1, 4, CALLDATALOAD][..],
+        &[PUSH1, 0x20, MSTORE, PUSH1, 0x40, PUSH0, KECCAK256, SLOAD],
+    ];
+    assert_eq!(storage(&concat(&at_zero)), ["map 0x20 r"]);
+    for operands in not_literals {
+        let encoded = read_encoded(&offset, &length, operands);
+        assert!(storage(&encoded).is_empty(), "{operands:02x?}");
+        // So it does not say either that `m[2]` at slot 1 is a mapping at slot 2.
+        let both = concat(&[&encoded, &ambiguous]);
+        assert_eq!(storage(&both), ["map 0x1 r"], "{operands:02x?}");
+        // The order of Solidity needs no literals.
+        let key_first = read_encoded(&length, &[PUSH1, 5], operands);
+        assert_eq!(storage(&key_first), ["map 0x5 r"], "{operands:02x?}");
+    }
 }
 
 #[test]
