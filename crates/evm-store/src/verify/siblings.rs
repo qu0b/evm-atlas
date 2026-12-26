@@ -36,13 +36,41 @@ pub fn verify_submission_and_siblings(
         compilers.solc.is_some() || compilers.vyper.is_some(),
         "siblings can only be found by compiling the sources (--solc or --vyper)"
     );
-    let compiled = recompile(submission, target_runtime, compilers)?;
+    let mut compiled = recompile(submission, target_runtime, compilers)?;
     let report = verify_recompiled(target_runtime, &compiled);
     let mut siblings = Siblings::default();
     if is_bytecode_match(&report) {
+        if let Some((codehash, code)) = needs_digests(store, &compiled)? {
+            compiled = recompile(&submission.for_codehash(&codehash), &code, compilers)?;
+        }
         siblings = find(store, &compiled, &report.target_codehash, limit)?;
     }
     Ok((report, siblings))
+}
+
+/// A contract that `compiled` only proves if something in it is the digest of an embedded contract. If
+/// the target did not need to know that, nobody has compiled a second time to find out.
+fn needs_digests(
+    store: &AtlasStore,
+    compiled: &CompiledRuntime,
+) -> Result<Option<(String, Vec<u8>)>> {
+    let with_candidates = CompiledRuntime {
+        embedded_digests: solc::digest_candidates(compiled, compiled.runtime.len()),
+        ..compiled.clone()
+    };
+    if with_candidates.embedded_digests.is_empty() || !compiled.embedded_digests.is_empty() {
+        return Ok(None);
+    }
+    let is_proven = proven_by(compiled)?;
+    let may_be_proven = proven_by(&with_candidates)?;
+    let mut found = None;
+    store.each_bytecode_of_len(compiled.runtime.len(), |codehash, code| {
+        if found.is_none() && may_be_proven(code) && !is_proven(code) {
+            found = Some((codehash, code.to_vec()));
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 fn find(
@@ -51,14 +79,10 @@ fn find(
     target_codehash: &str,
     limit: usize,
 ) -> Result<Siblings> {
-    let free = free_bytes(compiled)?;
+    let is_proven = proven_by(compiled)?;
     let mut found = Siblings::default();
     store.each_bytecode_of_len(compiled.runtime.len(), |codehash, code| {
-        // The full comparison recovers the ABI of code that differs, which would be wasted here.
-        let same_fixed_bytes = (code.iter().zip(&compiled.runtime))
-            .zip(&free)
-            .all(|((a, b), free)| *free || a == b);
-        if !same_fixed_bytes || codehash == target_codehash || !matches_bytecode(code, compiled) {
+        if codehash == target_codehash || !is_proven(code) {
             return Ok(());
         }
         if found.codehashes.len() < limit {
@@ -69,6 +93,18 @@ fn find(
         Ok(())
     })?;
     Ok(found)
+}
+
+/// Whether `compiled` proves a code of the same length.
+fn proven_by(compiled: &CompiledRuntime) -> Result<impl Fn(&[u8]) -> bool + '_> {
+    let free = free_bytes(compiled)?;
+    Ok(move |code: &[u8]| {
+        // The full comparison recovers the ABI of code that differs, which would be wasted here.
+        let same_fixed_bytes = (code.iter().zip(&compiled.runtime))
+            .zip(&free)
+            .all(|((a, b), free)| *free || a == b);
+        same_fixed_bytes && matches_bytecode(code, compiled)
+    })
 }
 
 /// The bytes that can differ in a contract that `compiled` proves.

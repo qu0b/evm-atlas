@@ -19,6 +19,13 @@ because every contract in them has a source of its own.
 in `--db`, and writes a submission for each match. The promoter is unchanged: it compiles and compares
 each of them again, so nobody has to trust the search.
 
+**A shortcut for one contract was wrong for many.** The verifier compiles a second time, to learn which
+bytes are digests of embedded contracts, only if the target cannot be proven otherwise. The first version
+of the search reused that result. So a factory that matched at once hid every other build of it whose
+child had another comment, without a word. Asked about each code on its own, the verifier proved them.
+Now the search compiles again if a stored code needs it. When a result is used for more than the question
+it was computed for, look for steps that were left out because that question did not need them.
+
 **What is left:** each of these submissions has a copy of all sources, so a million pools would need a
 million copies. `--siblings-limit` keeps that from happening by accident. A record that names a bundle
 and a codehash separately would solve it, but that is a change of the format.

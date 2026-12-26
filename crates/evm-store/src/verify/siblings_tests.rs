@@ -139,3 +139,53 @@ fn a_damaged_catalog_is_an_error_and_not_a_missing_sibling() {
     let err = find(&store, &compiled, "0x", 100).unwrap_err();
     assert!(format!("{err:#}").contains("damaged"), "{err:#}");
 }
+
+/// The target has the digest that the compiler prints for the embedded contract, so nothing asked yet
+/// what else in the code is one. The stand-in for solc writes the digest of its input to `<digest>`.
+#[cfg(unix)]
+#[test]
+fn siblings_with_another_embedded_digest_are_found_if_the_target_has_the_compiled_one() {
+    use crate::verify::sha256_bytes;
+    use std::path::Path;
+
+    // Both look like the metadata of a child, but the source fixes the second one.
+    let factory = |child: &[u8], constant: u8, tail: u8| {
+        let mut child_metadata = metadata(0, 28);
+        child_metadata[10..42].copy_from_slice(child);
+        let parts = [&child_metadata, &[0x00][..], &metadata(constant, 28)];
+        [&parts.concat()[..], &[0x00], &metadata(tail, 28)].concat()
+    };
+    let marker = [0xee; 32];
+    let object = hex::encode(factory(&marker, 5, 1)).replace(&hex::encode(marker), "<digest>");
+    let output = serde_json::json!({"contracts": {"F.sol": {"F": {
+        "metadata": r#"{"compiler":{"version":"0.8.28+commit.7893614a"}}"#,
+        "evm": {"deployedBytecode": {"object": object}},
+    }}}})
+    .to_string();
+    let target = factory(&sha256_bytes(output.as_bytes()), 5, 1);
+    let siblings = [factory(&[8; 32], 5, 1), factory(&[9; 32], 5, 2)];
+    let others = [factory(&[8; 32], 6, 1), factory(&[9; 32], 6, 2)];
+
+    let solc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py");
+    let compilers = Compilers {
+        solc: Some(solc),
+        vyper: None,
+    };
+    let submission: SubmissionBundle = serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "codehash": keccak256_hex(&target), "submitter": "alice",
+        "license": "MIT", "language": "solidity", "compiler": "solc",
+        "compiler_version": "0.8.28", "sources": {"F.sol": output},
+    }))
+    .unwrap();
+    let search = |codes: &[Vec<u8>]| {
+        let store = catalog(&[codes, std::slice::from_ref(&target)].concat());
+        verify_submission_and_siblings(&submission, &target, &compilers, &store, 100).unwrap()
+    };
+
+    let (report, found) = search(&[&siblings[..], &others].concat());
+    assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+    assert_eq!(found.codehashes, sorted(&siblings));
+    // A constant that differs makes it compile again, and is still no digest.
+    let (_, found) = search(&others);
+    assert_eq!(found, Siblings::default());
+}

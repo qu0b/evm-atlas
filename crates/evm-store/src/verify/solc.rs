@@ -235,7 +235,10 @@ pub(super) fn has_same_metadata(target: &[u8], compiled: &CompiledRuntime) -> bo
 ///
 /// Nothing in code that has not the length of the target, because it cannot match. A target is as
 /// large as a chain allows, but a compiler prints megabytes.
-fn digest_candidates(compiled: &CompiledRuntime, target_len: usize) -> Vec<Range<usize>> {
+pub(super) fn digest_candidates(
+    compiled: &CompiledRuntime,
+    target_len: usize,
+) -> Vec<Range<usize>> {
     if compiled.without_digest || compiled.runtime.len() != target_len {
         return Vec::new();
     }
