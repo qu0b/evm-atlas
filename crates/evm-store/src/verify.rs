@@ -26,6 +26,7 @@ use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
 mod json_values;
+mod siblings;
 mod solc;
 mod solc_before_json;
 mod vyper;
@@ -33,6 +34,7 @@ mod vyper;
 pub use compiler::CompiledRuntime;
 pub(crate) use compiler::{HostFault, shorten};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
+pub use siblings::{Siblings, verify_submission_and_siblings};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
 
@@ -236,6 +238,17 @@ impl SubmissionBundle {
             ..self.clone()
         };
         Ok(serde_json::to_vec(&used)?)
+    }
+
+    /// The same sources and settings as a submission for another contract. What this one says about
+    /// its own code is left out: it need not hold for the other, and no recompilation needs it.
+    pub fn for_codehash(&self, codehash: &str) -> Self {
+        Self {
+            codehash: codehash.to_string(),
+            immutable_ranges: Vec::new(),
+            compiled_runtime_hex: String::new(),
+            ..self.clone()
+        }
     }
 }
 
@@ -511,11 +524,15 @@ pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> V
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
 }
 
-/// Whether every byte the compiler fixes is the same in the target.
-fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
-    verify_recompiled(target_runtime, compiled)
+fn is_bytecode_match(report: &VerificationReport) -> bool {
+    report
         .tier
         .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    is_bytecode_match(&verify_recompiled(target_runtime, compiled))
 }
 
 /// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything
@@ -838,6 +855,16 @@ pub fn verify_submission_with_compiler(
     if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
     }
+    let compiled = recompile(submission, target_runtime, compilers)?;
+    Ok(verify_recompiled(target_runtime, &compiled))
+}
+
+/// Validate a [`SubmissionBundle`] and compile its sources.
+fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
     validate_envelope(submission, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let compiled = if is_vyper(submission) {
@@ -850,7 +877,7 @@ pub fn verify_submission_with_compiler(
     };
 
     check_declared_ranges(&submission.immutable_ranges, &compiled)?;
-    Ok(verify_recompiled(target_runtime, &compiled))
+    Ok(compiled)
 }
 
 #[cfg(test)]

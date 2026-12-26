@@ -190,3 +190,96 @@ fn a_record_names_only_a_compiler_that_ran_and_starts_a_line_of_its_own() {
     assert!(stderr.contains("leave out .zst"), "{stderr}");
     assert!(!compressed.exists());
 }
+
+/// A factory gives every contract its own immutable, so each has another codehash.
+#[test]
+fn a_submission_for_one_contract_makes_those_for_its_siblings() {
+    let dir = TempDir::new("siblings");
+    let with_owner = |digit: &str| hex::decode(format!("{RUNTIME}{}", digit.repeat(64))).unwrap();
+    let siblings = [with_owner("2"), with_owner("3")];
+    let mut unrelated = with_owner("4");
+    unrelated[0] = 0x60;
+    let db = dir.0.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    for code in siblings.iter().chain([&unrelated, &target()]) {
+        store
+            .upsert_bytecode(code, None, None, "rpc", None)
+            .unwrap();
+    }
+    drop(store);
+
+    // What a submission says about its own code does not hold for the others.
+    let mut submission: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
+    submission["compiled_runtime_hex"] = json!(hex::encode(target()));
+    submission["immutable_ranges"] = json!([{"offset": 30, "len": 32, "label": "owner"}]);
+    let submission = dir.write("token.json", &submission.to_string());
+    let (db, vyper) = (db.to_str().unwrap(), fake_vyper());
+    let vyper = ["--vyper", vyper.to_str().unwrap()];
+    let staging = dir.0.join("staging");
+    let bundles = staging.join("bundles");
+    let verify = |submission: &str, options: &[&str]| {
+        let mut args = vec!["verify-submission", "--submission", submission, "--db", db];
+        args.extend(["--siblings-out", bundles.to_str().unwrap()]);
+        args.extend(options);
+        run(&args)
+    };
+    let written = || {
+        let files = fs::read_dir(&bundles).into_iter().flatten();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let mut codehashes = siblings.each_ref().map(|code| keccak256_hex(code));
+    codehashes.sort();
+
+    // Without a compiler the sources prove nothing.
+    let out = verify(&submission, &[]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--solc or --vyper"), "{stderr}");
+    // A submission that does not prove its own contract proves no other.
+    let mut wrong: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
+    wrong["codehash"] = json!(keccak256_hex(&unrelated));
+    let wrong = dir.write("wrong.json", &wrong.to_string());
+    let out = verify(&wrong, &vyper);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("siblings: 0\n"), "{stdout}");
+    assert!(written().is_empty());
+
+    let out = verify(
+        &submission,
+        &[&vyper[..], &["--siblings-limit", "1"]].concat(),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = "siblings: 1, 1 more left out (--siblings-limit)\n";
+    assert!(stdout.ends_with(expected), "{stdout}");
+    assert_eq!(written(), [format!("{}.json", codehashes[0]).as_str()]);
+
+    let out = verify(&submission, &[&vyper[..], &["--json"]].concat());
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["siblings"], json!(codehashes));
+    assert_eq!(report["siblings_omitted"], 0);
+    assert_eq!(report["tier"], "bytecode_exec_match");
+    let files = codehashes.each_ref().map(|hash| format!("{hash}.json"));
+    assert_eq!(written(), files.each_ref().map(String::as_str));
+
+    // The promoter accepts them without knowing where they come from.
+    let path = |name: &str| dir.0.join(name).display().to_string();
+    let (segments, index) = (path("segments"), path("index"));
+    let mut args = vec!["dataset", "promote", "--staging", staging.to_str().unwrap()];
+    args.extend([
+        "--segments",
+        &segments,
+        "--index",
+        &index,
+        "--db",
+        db,
+        "--json",
+    ]);
+    args.extend(vyper);
+    let out = run(&args);
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.bundles_accepted, 2, "{summary:?}");
+    assert_eq!(summary.bundles_rejected, 0, "{summary:?}");
+}
