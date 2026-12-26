@@ -904,6 +904,20 @@ fn only_the_content_of_a_staged_segment_is_published() {
 }
 
 #[test]
+fn a_copy_that_cannot_be_kept_is_not_the_fault_of_the_segment() {
+    let staging = TempDir::new("kept_staging");
+    let staged = staging.file("a.ndjson", &ndjson(3));
+    let dest = staging.0.join("dest");
+    let promote = || promote_segment(&staging.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()));
+    let taken = dest.join(format!("{}.ndjson.zst", sha256_hex(&zstd(&ndjson(3)))));
+    fs::create_dir_all(taken.join("not empty")).unwrap();
+    let err = format!("{:#}", promote().unwrap_err());
+    assert!(err.contains("could not check"), "{err}");
+    fs::remove_dir_all(&taken).unwrap();
+    assert_eq!(promote().unwrap().unwrap().path, taken.to_str().unwrap());
+}
+
+#[test]
 fn a_source_that_cannot_be_read_is_not_an_error_of_the_copy() {
     struct Failing(u8);
     impl Read for Failing {

@@ -11,6 +11,8 @@ use rusqlite::OptionalExtension;
 impl AtlasStore {
     /// Fail unless the catalog has what `row` says about a contract. Where the row found the
     /// bytecode, and which of Sourcify's two kinds of match it states, is not compared.
+    ///
+    /// A `rusqlite::Error` in the result means that the catalog could not be asked.
     pub(super) fn confirm(&self, row: &Row) -> Result<()> {
         match row {
             Row::Indexed {
