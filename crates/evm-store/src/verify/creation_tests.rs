@@ -272,6 +272,33 @@ fn creation_code_of_another_contract_does_not_match() {
     }
 }
 
+/// Since 0.4.20, the code of a library contains its own address, which is zero until it is created.
+#[test]
+fn a_library_gets_its_own_address_when_it_is_created() {
+    let case = cases().nth(1).unwrap();
+    let mut submission = case.submission();
+    submission.contract_name = Some("Doubler".into());
+    let compiled = |part| read_solc_output(&submission, &case.0["output"], part).unwrap();
+    let (runtime, creation) = (compiled(Part::Runtime), compiled(Part::Creation));
+    let own = &runtime.open_ranges[0];
+    assert_eq!(own.label.as_deref(), Some("library_address"));
+
+    let mut target = runtime.runtime.clone();
+    target[own.offset..own.offset + own.len].fill(0x44);
+    let returned = Returned::new(&submission, &runtime, &target).unwrap();
+    let mut ran = creation.runtime.clone();
+    let expected = CreationReport {
+        matches: true,
+        ..CreationReport::default()
+    };
+    assert_eq!(compare(&ran, &creation, &returned), expected);
+
+    let start = position(&ran, &runtime.runtime).start + own.offset;
+    ran[start..start + own.len].fill(0x44);
+    let report = compare(&ran, &creation, &returned);
+    assert_eq!(report.first_mismatch_offset, Some(start));
+}
+
 #[test]
 fn code_that_was_not_created_by_the_sources_is_no_match_and_no_panic() {
     for case in cases() {
