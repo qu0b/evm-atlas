@@ -335,7 +335,6 @@ pub(super) fn read_solc_output(
                     .get("metadata")
                     .is_some_and(|m| m["appendCBOR"] == false)
             }),
-        unknown_tail: false,
     })
 }
 
