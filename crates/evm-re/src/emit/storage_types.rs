@@ -469,9 +469,11 @@ impl Evidence {
         }
         for (&(at, size), traits) in &mut chosen {
             traits.number |= size == 1 && self.literal_bits[usize::from(at)] > 1;
-            if let Some(widened) = self.widened.get(&(at, size)) {
-                traits.truth |= widened.truth;
-                traits.number |= widened.number;
+            for places in [&self.widened, &self.parts] {
+                if let Some(alone) = places.get(&(at, size)) {
+                    traits.truth |= alone.truth;
+                    traits.number |= alone.number;
+                }
             }
         }
         chosen.iter().map(value).collect()
@@ -963,7 +965,7 @@ impl Terms {
         let source = |run: &Run| self.sources[run.source as usize].source;
         match (start, len, source(first)) {
             (0, 32, Source::Unknown | Source::OneOf(_)) => None,
-            (0, 32, Source::Signed(size)) => Some(Key::Value(size, true, false)),
+            (0, 32, Source::Signed(size)) if first.len == 32 => Some(Key::Value(size, true, false)),
             (0, 32, _) => Some(Key::Full),
             (0, 1, flag) if flag.is_flag() => Some(Key::Bool),
             // The word of a bitmap: `i / 256`, not a `uint248`. Longer shifts mostly take a field out of
@@ -2018,11 +2020,14 @@ impl Machine {
     }
 
     /// What another contract, a hash, or a log gets from this memory. solc turns a `bool` into zero or one before
-    /// that, so a byte of storage that is still as it was loaded is a number.
+    /// that, so a byte of storage that is still as it was loaded is a number. A whole slot is not looked at,
+    /// because assembly can pass on several variables at once.
     fn use_memory(&self, terms: &mut Terms, from: Term, len: Term) {
         if let (Some(from), Some(len)) = (terms.small(from), terms.small(len)) {
             for (_, &word) in self.memory.range(from..from + len) {
-                terms.record_use(word, Use::Number);
+                if !matches!(terms.whole(word), Some(Source::Load(_))) {
+                    terms.record_use(word, Use::Number);
+                }
             }
         }
     }

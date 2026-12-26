@@ -991,6 +991,11 @@ fn contradictions_are_not_declared() {
         (uint8.clone() + &literal("610100"), "uint256"),
         (uint8.clone() + &literal("5f19"), "uint256"),
         (int16.clone() + &literal("5f19"), "int16"),
+        // `int8(x) | 0xff..ff00..00`: only the lower bytes are those of the number.
+        (
+            format!("{}5f0b6bffffffffffffffffffffffff1917{key}", argument(4)),
+            "uint256",
+        ),
         (int16.clone() + &literal("618000"), "uint256"),
         (bytes4.clone(), "bytes4"),
         (bytes4.clone() + &literal("5f"), "bytes4"),
@@ -1055,6 +1060,11 @@ fn contradictions_are_not_declared() {
         let expected = format!("{expected} internal slot_0");
         assert_eq!(lines(&format!("{packed}{stored}5f55")), [expected]);
     }
+    let packed = "5f5460ff60a01b191642151560a01b175f55";
+    for (stored, expected) in [("421515", "bool"), ("4260ff16", "uint8")] {
+        let expected = format!("{expected} internal slot_0_byte_20");
+        assert_eq!(lines(&format!("{packed}{stored}60a01b5f55")), [expected]);
+    }
 }
 
 /// A byte that is only tested for zero is a `bool`, unless it leaves the contract, or is hashed, as it was loaded.
@@ -1084,6 +1094,9 @@ fn a_bool_is_cleaned_before_it_is_passed_on() {
         let expected = format!("{expected} internal slot_0");
         assert_eq!(lines(&format!("{spilled}{returned}")), [expected]);
     }
+    // The whole slot shows nothing about the variables in it.
+    let whole = format!("{truth}5f545f5260205ff3");
+    assert_eq!(lines(&whole), ["bool internal slot_0"]);
 }
 
 #[test]
