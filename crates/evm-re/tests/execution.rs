@@ -11,6 +11,7 @@ use evm_re::{analyze_bytecode, keccak256_hex, runnable_cfg, runnable_code};
 use std::collections::BTreeSet;
 
 const MATRIX: &str = include_str!("fixtures/appended_data/matrix.txt");
+/// Also those of `Maker`.
 const FACTORY: [&str; 3] = ["ask()", "make()", "text()"];
 const TABLES: [&str; 6] = [
     "a(uint256)",
@@ -33,10 +34,10 @@ fn builds() -> Vec<Build> {
     let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
     rows.map(|line| {
         let (name, code) = line.rsplit_once(' ').unwrap();
-        let signatures: &[&str] = if name.starts_with("Factory") {
-            &FACTORY
-        } else {
+        let signatures: &[&str] = if name.starts_with("Tables") {
             &TABLES
+        } else {
+            &FACTORY
         };
         let selector = |signature: &&str| keccak256_hex(signature.as_bytes())[2..10].to_owned();
         let selectors = signatures.iter().map(selector);
@@ -52,8 +53,8 @@ fn builds() -> Vec<Build> {
 /// The addresses of all instructions that `runs` calls of `code` get to. Most of them call a function of
 /// `build`. Arguments and storage are often constants of the code, so comparisons with them hold too.
 ///
-/// Of the addresses that a jump can go to, storage only holds `pointers`. Any other one would be a guess,
-/// and no compiler stores the address of a `JUMPDEST` in a string.
+/// They can also be any address that a jump can go to, more often one of `pointers`. The engine must not rely
+/// on what a compiler would store.
 fn execute(
     build: &Build,
     code: &[u8],
@@ -63,19 +64,16 @@ fn execute(
 ) -> BTreeSet<usize> {
     let insns = disassemble(code);
     let caller = Word::from_bytes(&[0xca; 20]);
-    let targets: BTreeSet<Word> = (insns.iter())
+    let targets: Vec<Word> = (insns.iter())
         .filter(|insn| insn.opcode.byte == 0x5b)
         .map(|insn| Word::from(insn.pc as u64))
         .collect();
     let mut common = [0, 0, 1, 1, 2, 32, 64, 1 << 40].map(Word::from).to_vec();
     common.extend([caller, caller, Word::MAX]);
-    let mut constants: Vec<Word> = (insns.iter())
+    let constants: Vec<Word> = (insns.iter())
         .filter(|insn| insn.opcode.is_push())
         .map(|insn| Word::from_bytes(&insn.immediate))
         .collect();
-    for values in [&mut common, &mut constants] {
-        values.retain(|value| !targets.contains(value));
-    }
     common.extend(pointers.iter().map(|&pc| Word::from(pc as u64)));
 
     let mut ran = BTreeSet::new();
@@ -83,6 +81,9 @@ fn execute(
         let mut pool = common.clone();
         if !constants.is_empty() {
             pool.extend((0..4).map(|_| constants[rng.below(constants.len())]));
+        }
+        if !targets.is_empty() {
+            pool.extend((0..2).map(|_| rng.pick(&targets)));
         }
         let mut input = match rng.below(4) {
             0 => (0..rng.below(8)).map(|_| rng.next() as u8).collect(),
@@ -103,14 +104,15 @@ fn execute(
     ran
 }
 
-/// Runs `code` and checks that findings may come from all instructions that ran, which it returns.
+/// Runs `code` and checks that findings may come from all instructions that ran, which it returns. Also
+/// returns whether the engine leaves out any `JUMPDEST`, where a jump could land.
 fn run_and_check(
     build: &Build,
     code: &[u8],
     pointers: &[usize],
     runs: usize,
     rng: &mut Rng,
-) -> BTreeSet<usize> {
+) -> (BTreeSet<usize>, bool) {
     let (analysis, insns, cfg) = analyze_bytecode(code);
     let runnable = match runnable_code(&insns) {
         some if some.len() < insns.len() => ControlFlowGraph::build(some),
@@ -128,7 +130,8 @@ fn run_and_check(
             hex::encode(code)
         );
     }
-    ran
+    let hides = runnable.valid_jumpdests.len() < cfg.valid_jumpdests.len();
+    (ran, hides)
 }
 
 /// Expected values are from Python integers.
@@ -433,7 +436,7 @@ fn compiled_code_that_runs_is_not_hidden() {
         let places = before.filter(|insn| insn.opcode.byte == 0x5b);
         let pointers: Vec<_> = places.map(|insn| insn.pc).take(3).collect();
 
-        let ran = run_and_check(&build, &build.code, &pointers, 1_500, &mut rng);
+        let (ran, _) = run_and_check(&build, &build.code, &pointers, 1_500, &mut rng);
         // CREATE and that function, or the functions that a jump table leads to.
         let expected: &[u8] = match call {
             Some(_) => &[0xf0, 0xfa],
@@ -447,10 +450,7 @@ fn compiled_code_that_runs_is_not_hidden() {
 }
 
 /// `code` with a few random changes to where it goes: a comparison becomes another one, or a jump leads
-/// to another one of `targets`.
-///
-/// All blocks stay where they are. The engine relies on compilers leaving no dead bytes between them,
-/// and on return addresses that never point into the data behind the code.
+/// to another one of `targets`. All blocks stay where they are.
 fn redirect(code: &[u8], targets: &[usize], rng: &mut Rng) -> Vec<u8> {
     let mut code = code.to_vec();
     let insns = disassemble(&code);
@@ -476,20 +476,48 @@ fn redirect(code: &[u8], targets: &[usize], rng: &mut Rng) -> Vec<u8> {
     code
 }
 
+/// Half of the jumps lead to code that runs, and half of them anywhere, also into the data.
 #[test]
 fn redirected_code_that_runs_is_not_hidden() {
     let mut rng = Rng::new(2);
+    let mut left_out = 0;
     for build in builds() {
-        let ran = run_and_check(&build, &build.code, &[], 200, &mut rng);
-        let targets: Vec<_> = ran
-            .into_iter()
-            .filter(|&pc| build.code[pc] == 0x5b)
-            .collect();
-        for _ in 0..60 {
-            let code = redirect(&build.code, &targets, &mut rng);
-            run_and_check(&build, &code, &[], 20, &mut rng);
+        let (ran, _) = run_and_check(&build, &build.code, &[], 200, &mut rng);
+        let jumpdests = |pcs: &mut dyn Iterator<Item = usize>| -> Vec<usize> {
+            pcs.filter(|&pc| build.code[pc] == 0x5b).collect()
+        };
+        let running = jumpdests(&mut ran.into_iter());
+        let all = jumpdests(&mut disassemble(&build.code).iter().map(|insn| insn.pc));
+        for round in 0..60 {
+            let targets = if round % 2 == 0 { &running } else { &all };
+            let code = redirect(&build.code, targets, &mut rng);
+            left_out += usize::from(run_and_check(&build, &code, &[], 20, &mut rng).1);
         }
     }
+    // Otherwise there is nothing to hide.
+    assert!(left_out > 200, "{left_out}");
+}
+
+/// Changed bytes move blocks and turn data into code, which no compiler does.
+#[test]
+fn changed_code_that_runs_is_not_hidden() {
+    let mut rng = Rng::new(3);
+    let mut left_out = 0;
+    for build in builds() {
+        for _ in 0..60 {
+            let mut code = build.code.clone();
+            for _ in 0..=rng.below(6) {
+                let at = rng.below(code.len());
+                code[at] = match rng.below(4) {
+                    0 => 0x5b,
+                    1 => rng.pick(&build.code),
+                    _ => rng.next() as u8,
+                };
+            }
+            left_out += usize::from(run_and_check(&build, &code, &[], 20, &mut rng).1);
+        }
+    }
+    assert!(left_out > 200, "{left_out}");
 }
 
 /// The entries of a table, from the address of a `JUMPDEST; STOP` and that of a `JUMPDEST; CALLER;

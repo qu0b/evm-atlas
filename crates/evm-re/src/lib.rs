@@ -655,10 +655,10 @@ fn copied_ranges(
 /// Whether a jump in the blocks that `runs` flags may land at a `JUMPDEST` that it does not flag.
 ///
 /// Compilers push the address of a `JUMPDEST` and pass it on as a return address, so
-/// [`lands_in_hidden_code`] follows the stack from PC 0. solc also stores such addresses as function pointers,
-/// so a target from storage is one of the constants that the code stores. Vyper jumps to an entry of a table in
-/// the code, see [`TableLoads`]. If a target can be anything else, such as calldata or another word in memory,
-/// the jump may land anywhere.
+/// [`lands_in_hidden_code`] follows the stack from PC 0. Vyper jumps to an entry of a table in the code, see
+/// [`TableLoads`]. If a target can be anything else, such as calldata or another word in memory, the jump may
+/// land anywhere. So may a jump to a function pointer in storage: the constructor can have stored any address,
+/// and it is not part of this code.
 fn may_land_in_hidden_code(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -674,25 +674,12 @@ fn may_land_in_hidden_code(
     let mut targets = BTreeMap::new();
     for block in cfg.blocks.values().filter(|b| runs[b.start_pc]) {
         let insns = block_insns(insns, block);
-        let mut origins = vec![Origin::Other; insns.len()];
         // The operands of each `AND`. solc masks function pointers before it jumps to them.
         let mut masked = BTreeMap::new();
         let mut target = None;
         let mut tables = TableLoads::default();
         let Constants { values, .. } = constants(insns, |at, values, operands| {
             tables.visit(insns[at].opcode.byte, at, values, operands);
-            origins[at] = match insns[at].opcode.byte {
-                0x54 | 0x5c => Origin::Storage, // `SLOAD`, `TLOAD`
-                0x01..=0x1e => {
-                    let of = operands.iter().map(|&operand| match operand {
-                        Err(_) => Origin::Stack,
-                        Ok(at) if values[at].is_some() => Origin::Constant,
-                        Ok(at) => origins[at],
-                    });
-                    of.max().unwrap_or(Origin::Other)
-                }
-                _ => Origin::Other,
-            };
             match (insns[at].opcode.byte, operands) {
                 (0x16, &[a, b]) => {
                     masked.insert(at, [a, b]);
@@ -704,12 +691,6 @@ fn may_land_in_hidden_code(
         let Some(mut target) = target.filter(|_| block.has_dynamic_jump) else {
             continue;
         };
-        if target.is_ok_and(|at| values[at].is_none() && origins[at] == Origin::Storage) {
-            // Function pointers of solc have a second address above them.
-            masks.insert(LOW_ADDRESS);
-            targets.insert(block.start_pc, Target::Stored);
-            continue;
-        }
         let mut mask = usize::MAX;
         let target = loop {
             if let Some(known) = constant_or_depth(&values, target) {
@@ -741,8 +722,6 @@ enum Target {
     Value(Source, usize),
     /// To one of these.
     Entries(Vec<usize>),
-    /// To a function pointer from storage.
-    Stored,
 }
 
 /// What is known about a value on the stack while [`lands_in_hidden_code`] walks.
@@ -765,8 +744,6 @@ struct Effect {
     left: Vec<Left>,
     /// The value that its `JUMPI` tests, and whether it jumps if that value is zero.
     tested: Option<(Source, bool)>,
-    /// The constants that it stores, and the values from the stack before it.
-    stored: Vec<Result<Value, usize>>,
 }
 
 struct Left {
@@ -801,18 +778,12 @@ fn lands_in_hidden_code(
         let block = block_insns(insns, block);
         let mut negations = BTreeMap::new();
         let mut tested = None;
-        let mut stored = Vec::new();
-        let c = constants(block, |at, values, operands| {
+        let c = constants(block, |at, _, operands| {
             match (block[at].opcode.byte, operands) {
                 (0x15, &[of]) => {
                     negations.insert(at, of);
                 }
                 (0x57, &[condition, _]) => tested = Some(condition),
-                // `MSTORE`, `SSTORE`, `TSTORE`: what is in memory can be copied to storage.
-                (0x52 | 0x55 | 0x5d, &[value, _]) => {
-                    let value = constant_or_depth(values, value);
-                    stored.extend(value.map(|value| value.map(|value| known(value, true))));
-                }
                 _ => {}
             };
         });
@@ -840,7 +811,6 @@ fn lands_in_hidden_code(
                 let (value, negated) = root(condition);
                 (value, negated % 2 == 1)
             }),
-            stored,
         }
     };
     let truth = |value: Value| match value {
@@ -854,8 +824,6 @@ fn lands_in_hidden_code(
     let mut seen = HashSet::new();
     // What a block does depends only on what it takes, and on the stack below that.
     let mut done = HashSet::new();
-    // The addresses that the code stores, and the states that jump to one of them.
-    let (mut pointers, mut loaded) = (BTreeSet::new(), BTreeSet::new());
     // A block and the top of its stack.
     let mut work = BTreeSet::from([(0, 0)]);
     while let Some((pc, top)) = work.pop_last() {
@@ -879,7 +847,7 @@ fn lands_in_hidden_code(
             return true;
         };
         for (taken, rest) in ways {
-            if !done.insert((pc, taken.clone(), rest)) && !loaded.contains(&(pc, top)) {
+            if !done.insert((pc, taken.clone(), rest)) {
                 continue;
             }
             // What the block leaves on the stack, if its `JUMPI` found that the value it tests is not zero.
@@ -908,14 +876,6 @@ fn lands_in_hidden_code(
                 });
                 left.collect::<Vec<Value>>()
             };
-            for value in &effect.stored {
-                if let Value::Known(pointer) = value.unwrap_or_else(|depth| taken[depth])
-                    && pointers.insert(pointer & LOW_ADDRESS)
-                {
-                    // The jumps to a pointer come back.
-                    work.extend(&loaded);
-                }
-            }
             let mut go = |to: usize, left: Vec<Value>| {
                 let top = stacks.push(to, rest, left, &mut work);
                 if seen.insert((to, top)) {
@@ -935,10 +895,6 @@ fn lands_in_hidden_code(
                     match targets.get(&pc) {
                         None => return true,
                         Some(Target::Entries(entries)) => to.extend(entries),
-                        Some(Target::Stored) => {
-                            loaded.insert((pc, top));
-                            to.extend(&pointers);
-                        }
                         Some(&Target::Value(value, mask)) => {
                             match value.map_or_else(|depth| taken[depth], Value::Known) {
                                 Value::Known(address) => to.push(address & mask),
@@ -1071,9 +1027,6 @@ impl Stacks {
     }
 }
 
-/// The bits of a function pointer that hold the address, see [`low_address`].
-const LOW_ADDRESS: usize = u32::MAX as usize;
-
 /// Limits the work of [`lands_in_hidden_code`], in values that the blocks on its way take and leave. Each
 /// block costs a `STEP` as well.
 const MAX_WALK: usize = 1 << 20;
@@ -1134,17 +1087,6 @@ impl TableLoads {
         };
         Some(entries.map(low).collect())
     }
-}
-
-/// What a value is computed from. The last of these counts if there are several.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Origin {
-    Constant,
-    /// The stack before the block.
-    Stack,
-    Storage,
-    /// Anything else, such as calldata or memory.
-    Other,
 }
 
 /// What [`constants`] knows about a block.

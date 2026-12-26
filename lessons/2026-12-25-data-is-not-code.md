@@ -67,10 +67,10 @@
   table, from copied memory, or from a function all hid a selfdestruct. Now it is the other way round: a jump
   whose target is not known may land anywhere. Counting first showed that this is cheap: 439 of 11,814 mainnet
   contracts have code in data to hide. Of 13,703, 4 reports change, by one operation each.
-- Two exceptions were needed for compiled code, the second one until the next change. solc keeps function pointers in storage, so a target from
-  there is one of the constants that the code stores. And after a legacy `try`, some static paths cannot run
-  and have another stack height, so one constant is enough to know a target. Without the second exception,
-  89 of 1,921 generated contracts got false findings.
+- Two exceptions seemed to be needed for compiled code, and both are gone now, see below. solc keeps function
+  pointers in storage, so a target from there counted as one of the constants that the code stores. And after a
+  legacy `try`, some static paths cannot run and have another stack height, so one constant was enough to know a
+  target. Without the second exception, 89 of 1,921 generated contracts got false findings then.
 - Vyper since 0.3.10 jumps to `table[selector % n]`, and that counted as a target that is not known. It is
   known: the table is in the code, and the bound of the index says where it ends. Reading the entries took back
   the 4 operations. It holds only if the word that the jump takes ends exactly where the last write to memory in
@@ -91,11 +91,15 @@
   doubt. A node for each row of values that a block leaves: all finish, none gets false doubt.
 - Arithmetic on the low 64 bits of constants was wrong for `SHR`, `DIV`, `MOD`, and for the amount of a shift or
   exponent: the bits above count there. `PUSH9 to << 64; PUSH1 64; SHR; JUMP` hid a selfdestruct.
-- Still open: a target from storage counts as a constant that the code stores, also if the caller stored it.
-- Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,
-  five had dead bytes in the middle of the code, and a constant that happens to name them looked like
-  the start of data. One jumped into the data itself. Real contracts showed neither. So tests change
-  where code goes, not where it is.
+- The exception for storage was wrong, too. The constructor can store any address, and the runtime code does not
+  show it, so `SLOAD; JUMP` alone hid a selfdestruct. Nothing in the runtime code can prove such a target.
+  Counting showed that the exception was for nothing: in 16,810 mainnet and generated contracts, no jump that
+  gets to this check takes its target from storage, and no report changes without it. Only our own fixture did.
+  Its price is known: a legacy build of solc that jumps to a pointer in storage and also deploys a contract is
+  reported with the findings of that contract, as before this change. `--via-ir` never jumps to a pointer.
+- An earlier rule relied on what compilers do, so it failed for bytes changed at random, in 7 of 36,000
+  programs, and the tests avoided such changes. With the walk and without exceptions, 0 of 96,000 such programs
+  run code that is hidden. The tests now change any byte, and storage can hold any address.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md

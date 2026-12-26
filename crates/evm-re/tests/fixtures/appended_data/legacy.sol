@@ -53,3 +53,19 @@ contract Factory {
         return "[TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU]";
     }
 }
+
+/// Like `Factory`, but without a pointer.
+contract Maker {
+    function ask() external returns (bool ok) {
+        (ok, ) = msg.sender.staticcall("");
+    }
+
+    function make() external returns (address) {
+        return address(new Child());
+    }
+
+    /// `[` is a `JUMPDEST`, and `T` and `U` are `SLOAD` and `SSTORE`.
+    function text() external pure returns (string memory) {
+        return "[TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU] [TU]";
+    }
+}
