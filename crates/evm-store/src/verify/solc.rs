@@ -106,11 +106,18 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
         sources.insert(filename.clone(), json!({ "content": content }));
     }
     let mut settings = solc_settings(submission)?;
+    // The file stays open: several can have a contract of this name, which is an error later.
+    let contract = match wanted_contract(submission) {
+        (_, Some(name)) if solc_before_json::compiles_selected(&submission.compiler_version) => {
+            name
+        }
+        _ => "*",
+    };
     settings.insert(
         "outputSelection".into(),
         json!({
             "*": {
-                "*": [
+                contract: [
                     "metadata",
                     "evm.deployedBytecode.object",
                     "evm.deployedBytecode.immutableReferences",
@@ -280,11 +287,11 @@ pub(super) fn read_solc_output(
     }
 
     let (want_file, want_name) = wanted_contract(submission);
-    let contracts = output["contracts"]
+    // Absent if no contract has the name that was asked for.
+    let candidates: Vec<(String, &Value, &str)> = output["contracts"]
         .as_object()
-        .context("solc output missing `contracts` object")?;
-    let candidates: Vec<(String, &Value, &str)> = contracts
-        .iter()
+        .into_iter()
+        .flatten()
         .flat_map(|(file, by_name)| {
             by_name
                 .as_object()
