@@ -572,12 +572,14 @@ fn code_behind_data_with_operands_from_other_blocks_is_kept() {
             format!("60205b60{length:02x}905f39"),
             // a block that ends in a conditional jump over an INVALID, and through DUP
             format!("60{length:02x}6020346009575b81815f39"),
-            // a block that jumps to an address which is not on top of the stack: PUSH1 10; PUSH1 length;
-            // PUSH1 data; SWAP2; JUMP
-            format!("600860{length:02x}602091565b5f39"),
+            // a block that jumps to an address which is not on top of the stack: PUSH1 8; PUSH1 data;
+            // PUSH1 length; SWAP2; JUMP
+            format!("6008602060{length:02x}91565b5f39"),
         ]
     };
-    let data = [0x00; 0x20];
+    // The word that is copied is the address of the code behind it.
+    let mut data = [0x00; 0x20];
+    data[0x1f] = 0x40;
     for (short, long) in copies(0x20).iter().zip(copies(0x21)) {
         // MLOAD(0), 0x3f + 1, 0x200 / 8
         for jump in ["5f5156", "603f60010156", "60086102000456"] {
@@ -586,9 +588,9 @@ fn code_behind_data_with_operands_from_other_blocks_is_kept() {
             // copy, so that the addresses in front of it stay the same.
             let number = format!("{short}602650{jump}");
             assert!(write_behind(&number, &data), "{number}");
-            // The write is part of the data.
-            assert!(!write_behind(&format!("{long}{jump}"), &data), "{long}");
         }
+        // The write is part of the data, and the jump goes to an argument.
+        assert!(!write_behind(&format!("{long}5f3556"), &data), "{long}");
     }
 }
 
@@ -777,8 +779,12 @@ fn hostile_code_of_maximum_size_is_fast() {
     for code in shapes {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        let start = Instant::now();
-        runnable_cfg(&insns, &cfg);
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // The fastest of three runs, because other work on the machine can stop one for a while.
+        let runs = std::array::from_fn::<_, 3, _>(|_| {
+            let start = Instant::now();
+            runnable_cfg(&insns, &cfg);
+            start.elapsed()
+        });
+        assert!(runs.into_iter().min() < Some(Duration::from_secs(1)));
     }
 }
