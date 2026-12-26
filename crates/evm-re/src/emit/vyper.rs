@@ -8,6 +8,9 @@
 //! does. So a variable has the type of the values that are written to it, and a result the type of
 //! the variable that it is loaded from.
 //!
+//! Only numbers are compared by size: `uint256` with `LT` and `GT`, all others with `SLT` and `SGT`, also
+//! those without a sign. The compiler checks an index with `LT`, whatever its type is.
+//!
 //! Each function is run from its entry with an empty stack, following both sides of every branch
 //! that is not decided. A word is described by its [`Origin`]s. What is written to storage and what
 //! is checked is collected for the whole contract, and the types are worked out at the end. A type
@@ -39,6 +42,8 @@ const MAX_CONTEXT: usize = 6;
 /// saved variables of an internal function have to be followed round by round.
 const MAX_VARIANTS: usize = 12;
 const MAX_STACK: usize = 1024;
+/// Checks that are joined into one condition, one for each argument.
+const MAX_JOINED: usize = 32;
 /// Depth of nested mappings and structs, and words of one struct.
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_STRUCT_WORDS: u64 = 64;
@@ -162,6 +167,9 @@ struct Value {
     place: Option<PlaceId>,
     /// If this is zero, or not zero if the flag is set, the origins are of that type.
     test: Option<(Origin, Kind, bool)>,
+    /// If this is zero, each of these origins is of that type: `a >> 160 | b >> 8`, as Vyper 0.5.0 joins all
+    /// checks of a function with Venom.
+    joined: Option<Rc<[(Origin, Kind)]>>,
     /// This says whether the word from there is negative.
     sign_of: Option<Origin>,
     rounding: Rounding,
@@ -231,6 +239,9 @@ impl Value {
         if self.test != other.test {
             self.test = None;
         }
+        if self.joined != other.joined {
+            self.joined = None;
+        }
         if self.sign_of != other.sign_of {
             self.sign_of = None;
         }
@@ -264,6 +275,27 @@ struct Facts {
     is_odd: bool,
     /// Added, subtracted, or multiplied, which has to be followed by a check for narrow types.
     is_sum: bool,
+    /// Compared by size with `LT` or `GT`.
+    is_ordered: bool,
+    /// Compared by size with `SLT` or `SGT`.
+    is_ordered_with_sign: bool,
+}
+
+impl Facts {
+    /// The type of a variable, `found` from its sources, after what comparisons say about it: a flag, an
+    /// account, or bytes that were converted to a number look like one from then on.
+    fn compared(&self, found: Finding) -> Finding {
+        let is_number = self.is_ordered || self.is_ordered_with_sign;
+        match found {
+            Finding::Known(Kind::Address) if self.is_ordered_with_sign && !self.is_ordered => {
+                Finding::Known(Kind::Uint(160))
+            }
+            Finding::Known(Kind::Bool | Kind::Address | Kind::Bytes(_)) if is_number => {
+                Finding::Unclear
+            }
+            found => found,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -403,8 +435,14 @@ fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
 
 /// Whether the first block looks a selector up in a table behind the code: it copies the 2 bytes of a
 /// jump target, or the 5 bytes that describe a bucket, to the end of a word. The code generator Venom orders
-/// these instructions in many ways, so that only what they do is the same.
+/// these instructions in many ways, so that only what they do is the same. Since 0.5.0 it can do so behind
+/// `if calldatasize < 4: goto fallback`.
 fn copies_table_entry(insns: &[Instruction]) -> bool {
+    let tests_size = matches!(
+        shape(insns).as_slice(),
+        [0x36, 0x60, 0x11, 0x60, 0x57, ..] | [0x60, 0x36, 0x10, 0x60, 0x57, ..]
+    );
+    let insns = if tests_size { &insns[5..] } else { insns };
     let first_block = insns.iter().take_while(|insn| {
         insn.opcode.is_push()
             || !matches!(insn.opcode.byte, 0x00 | 0x56 | 0x57 | 0x5b | 0xf3 | 0xfd..)
@@ -603,11 +641,15 @@ impl Layout<'_> {
         if self.operands.contains(&Origin::Variable(place)) {
             return false;
         }
-        facts.filter(|facts| !facts.is_odd).is_some_and(|facts| {
-            let mut sources = facts.sources.iter();
-            facts.sources.contains(&one)
-                && sources.all(|source| [one, Origin::Literal(Word::ZERO)].contains(source))
-        })
+        let is_number =
+            |facts: &Facts| facts.is_odd || facts.is_ordered || facts.is_ordered_with_sign;
+        facts
+            .filter(|facts| !is_number(facts))
+            .is_some_and(|facts| {
+                let mut sources = facts.sources.iter();
+                facts.sources.contains(&one)
+                    && sources.all(|source| [one, Origin::Literal(Word::ZERO)].contains(source))
+            })
     }
 
     /// The mapping at `place`, if its elements are used.
@@ -746,6 +788,7 @@ impl Program<'_> {
                 continue;
             }
             let kind = joined.unless_a_literal_differs(sources(origin));
+            let kind = self.facts[&origin].compared(kind);
             if found.insert(origin, kind) != Some(kind) {
                 let users = users.get(&origin).into_iter().flatten();
                 work.extend(users.map(|&user| (user, kind)));
@@ -764,6 +807,10 @@ impl Program<'_> {
             (Some(&kind), None) => return Some(Finding::Known(kind)),
             (Some(_), Some(_)) => return Some(Finding::Unclear),
             _ if facts.is_odd => return Some(Finding::Unclear),
+            // An input without a check may be an `int256`, or of a type that this release does not check.
+            _ if facts.is_ordered_with_sign && !matches!(origin, Origin::Variable(_)) => {
+                return Some(Finding::Unclear);
+            }
             _ => {}
         }
         match origin {
@@ -930,6 +977,12 @@ impl Program<'_> {
                         {
                             machine.widen(origin);
                         }
+                        let joined = condition.as_ref().and_then(|c| c.joined.clone());
+                        if next.last().is_some_and(|&pc| fails(cfg, insns, pc)) {
+                            for &(origin, kind) in joined.iter().flat_map(|all| all.iter()) {
+                                self.facts(origin).checks.insert(kind);
+                            }
+                        }
                         if let Some((origin, kind, is_negated)) = condition.and_then(|c| c.test) {
                             // One side has to fail, or this is an `if` of the source.
                             let failure = if is_negated {
@@ -1049,6 +1102,7 @@ impl Program<'_> {
                     word: None,
                     place: None,
                     test: None,
+                    joined: None,
                     ..value.clone()
                 },
             },
@@ -1189,6 +1243,11 @@ impl Program<'_> {
                 let limit = low.word.and_then(sign_limit).and_then(Kind::int);
                 let above = (checked(high).zip(limit)).map(|(from, kind)| (from, kind, false));
                 let is_old = self.constants.contains_key(&0x20);
+                for value in [a, b] {
+                    if value.origin().is_some() {
+                        self.note(value, |facts| facts.is_ordered = true);
+                    }
+                }
                 Value {
                     test: below.or(above).filter(|_| is_old),
                     ..truth
@@ -1202,6 +1261,9 @@ impl Program<'_> {
                 };
                 for (value, other) in [(a, b), (b, a)] {
                     if is_zero(other) {
+                        if let Some(origin @ Origin::Variable(_)) = value.origin() {
+                            self.facts(origin).is_ordered_with_sign = true;
+                        }
                         continue;
                     }
                     let bits = other.word.and_then(sign_limit);
@@ -1209,7 +1271,11 @@ impl Program<'_> {
                         (Some(origin), Some(kind)) => {
                             self.facts(origin).checks.insert(kind);
                         }
-                        _ => self.note(value, |facts| facts.is_odd = true),
+                        // Where paths meet, a word can be one of several, and not each has to be a number.
+                        _ if value.origin().is_none() => {
+                            self.note(value, |facts| facts.is_odd = true);
+                        }
+                        _ => self.note(value, |facts| facts.is_ordered_with_sign = true),
                     }
                 }
                 Value { sign_of, ..truth }
@@ -1299,7 +1365,24 @@ impl Program<'_> {
                     ..Value::unknown()
                 }
             }
-            0x16..=0x18 if a.origins == truth.origins && b.origins == truth.origins => truth,
+            0x17 => {
+                let joined = |value: &Value| {
+                    let test = value.test.filter(|&(_, _, is_negated)| !is_negated);
+                    let joined = value.joined.iter().flat_map(|all| all.to_vec());
+                    joined
+                        .chain(test.map(|(origin, kind, _)| (origin, kind)))
+                        .collect::<Vec<_>>()
+                };
+                let mut all = joined(a);
+                all.extend(joined(b));
+                all.truncate(MAX_JOINED);
+                let is_truth = a.origins == truth.origins && b.origins == truth.origins;
+                Value {
+                    joined: (!all.is_empty()).then(|| all.into()),
+                    ..if is_truth { truth } else { Value::unknown() }
+                }
+            }
+            0x16 | 0x18 if a.origins == truth.origins && b.origins == truth.origins => truth,
             _ => Value::unknown(),
         }
     }
@@ -1471,7 +1554,22 @@ mod tests {
         assert!(is_table(
             "5f35 60e01c 80 6005 82 6001 16 6005 02 610900 01 601b 39 5f51"
         ));
+        // Vyper 0.5.0b1 with Venom, and the same test spelled the other way round.
+        let behind =
+            "5f5f52 6002 6006 5f35 60e01c 90 81 06 6001 1b 6101dc 01 601e 92 91 92 39 5f51 56";
+        assert!(is_table(&format!("36 6004 11 61007a 57 {behind}")));
+        assert!(is_table(&format!("6004 36 10 61007a 57 {behind}")));
+        for test in [
+            "36 6004 11 15 61007a 57",
+            "34 6004 11 61007a 57",
+            "36 6004 11 61007a 57 34 610080 57",
+        ] {
+            assert!(!is_table(&format!("{test} {behind}")), "{test}");
+        }
         for other in [
+            // The size is tested, and no table follows.
+            "36 6004 11 61007a 57 5f35 60e01c 63a86a4049 14 6010 57",
+            "36 6004 11 61007a 57",
             // An entry of three bytes, one that is not at the end of a word, and mixed sizes.
             "6003 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601e 39 5f51 56",
             "6002 5f35 60e01c 90 81 600f16 6001 1b 610a3c 01 601c 39 5f51 56",

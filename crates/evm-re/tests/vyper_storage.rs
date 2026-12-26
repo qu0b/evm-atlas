@@ -6,6 +6,8 @@ use evm_re::{analyze_bytecode, emit::emit_solidity_skeleton_with_code};
 use std::collections::BTreeMap;
 
 const MATRIX: &str = include_str!("fixtures/vyper_storage/matrix.txt");
+/// Runtimes compiled from `compared.vy`.
+const COMPARED: &str = include_str!("fixtures/vyper_storage/compared.txt");
 
 /// The variables of `variables.vy` in order. Those with `false` are what releases before 0.2.16 keep
 /// behind two hashes, which the analysis may not report as a slot.
@@ -34,8 +36,8 @@ const EXPECTED: [(&str, bool); 15] = [
     ),
 ];
 
-fn rows() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
-    (MATRIX.lines().filter(|line| !line.starts_with('#'))).map(|line| {
+fn rows(matrix: &'static str) -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+    (matrix.lines().filter(|line| !line.starts_with('#'))).map(|line| {
         let (compiler, runtime) = line.split_once('|').expect("compiler|runtime");
         (compiler, hex::decode(runtime).expect("hex runtime"))
     })
@@ -71,7 +73,7 @@ fn variables(code: &[u8]) -> BTreeMap<u64, String> {
 #[test]
 fn types_follow_from_what_is_written_and_used_as_a_key() {
     let mut count = 0;
-    for (compiler, code) in rows() {
+    for (compiler, code) in rows(MATRIX) {
         let is_old = ["0.2.4", "0.2.8", "0.2.12"]
             .iter()
             .any(|version| compiler.ends_with(version));
@@ -137,6 +139,35 @@ fn keys_have_one_type() {
     assert_eq!(keys(&["33", "3415"]), "mapping(uint256 => uint256)");
 }
 
+/// Vyper 0.5.0 joins the checks of all arguments, here of a `uint8` and an `address`.
+#[test]
+fn checks_can_be_joined_into_one() {
+    let types = |body: &str| {
+        let found = variables_of(&format!("{body} 602435 5f55 600435 6001 55"));
+        (found[&0].clone(), found[&1].clone())
+    };
+    let is = |address: &str, byte: &str| (address.to_string(), byte.to_string());
+    let checks = "602435 60a0 1c 600435 6008 1c";
+    let joined = types(&format!("{checks} 17 60fail 57"));
+    assert_eq!(joined, is("address", "uint8"));
+    let with_others = types(&format!("34 602436 10 17 {checks} 17 17 60fail 57"));
+    assert_eq!(with_others, is("address", "uint8"));
+    // Nothing fails, or the wrong side does, or only one of the two has to be zero.
+    let unknown = is("uint256", "uint256");
+    assert_eq!(types(&format!("{checks} 17 50")), unknown);
+    assert_eq!(types(&format!("{checks} 17 15 60fail 57")), unknown);
+    assert_eq!(types(&format!("{checks} 16 60fail 57")), unknown);
+    assert_eq!(types(&format!("{checks} 01 60fail 57")), unknown);
+    // The side that goes on is the one where a check failed.
+    let other_side = types(&format!("{checks} 17 6028 57 5f5ffd 5b"));
+    assert_eq!(other_side, unknown);
+    // The complement of a joined check is another word.
+    assert_eq!(types(&format!("{checks} 17 19 60fail 57")), unknown);
+    // More checks than are followed do no harm.
+    let many = format!("{checks} 17 {} 60fail 57", "600435 6008 1c 17".repeat(20));
+    assert_eq!(types(&many), is("address", "uint8"));
+}
+
 #[test]
 fn a_flag_is_only_set_to_zero_and_one() {
     let mapping = |values: &[&str]| {
@@ -152,6 +183,27 @@ fn a_flag_is_only_set_to_zero_and_one() {
     let sum = format!("{} 54 6001 01 50", element("33"));
     let is_added = format!("6001 {} 55 {sum}", element("33"));
     assert_eq!(mapping_of(&is_added), "mapping(address => uint256)");
+    // Vyper only compares numbers by size, on either side and for elements that are nested in others.
+    let element_is = |test: &str| format!("6001 {0} 55 {0} 54 {test} 50", element("33"));
+    for test in [
+        "600435 10",
+        "600435 11",
+        "600435 90 10",
+        "42 11",
+        "5f 13",
+        "42 12",
+    ] {
+        let found = mapping_of(&element_is(test));
+        assert_eq!(found, "mapping(address => uint256)", "{test}");
+    }
+    // A flag is compared with others like it, and tested.
+    for test in ["600435 14", "600435 18", "15", "5f 14"] {
+        let found = mapping_of(&element_is(test));
+        assert_eq!(found, "mapping(address => bool)", "{test}");
+    }
+    // What is compared is another element, so that nothing is known against this one.
+    let other = format!("6001 {} 55 6002 54 600435 10 50", element("33"));
+    assert_eq!(mapping_of(&other), "mapping(address => bool)");
     // It is compared as a number with a sign.
     let is_signed = format!("6001 {0} 55 6005 {0} 54 12 50", element("33"));
     assert_eq!(mapping_of(&is_signed), "mapping(address => uint256)");
@@ -160,6 +212,76 @@ fn a_flag_is_only_set_to_zero_and_one() {
         variables_of("5f54 60fail 57 6001 5f55 5f5f55")[&0],
         "uint256"
     );
+}
+
+/// `convert(msg.sender, uint256)` leaves no trace, but only numbers are compared by size, and only `uint256`
+/// without a sign.
+#[test]
+fn only_numbers_are_compared_by_size() {
+    let first = |body: &str| variables_of(body)[&0].clone();
+    // An address, and one that was converted to `uint256` or `uint160`.
+    assert_eq!(first("33 5f55"), "address");
+    assert_eq!(first("33 5f55 5f54 600435 10 50"), "uint256");
+    assert_eq!(first("33 5f55 600435 5f54 11 50"), "uint256");
+    assert_eq!(first("33 5f55 5f54 600435 12 50"), "uint160");
+    assert_eq!(first("33 5f55 5f54 600435 12 50 5f54 42 10 50"), "uint256");
+    // A flag that was converted.
+    assert_eq!(first("3415 5f55"), "bool");
+    assert_eq!(first("3415 5f55 5f54 42 10 50"), "uint256");
+    assert_eq!(first("3415 5f55 5f54 600435 13 50"), "uint256");
+    // So is what a copy of the number is written to.
+    let copied = variables_of("33 5f55 5f54 6001 55 5f54 42 10 50");
+    assert_eq!(copied[&1], "uint256");
+    // An account stays one: this compares its balance.
+    assert_eq!(first("33 5f55 5f54 31 42 10 50"), "address");
+}
+
+/// All numbers except `uint256` are compared with a sign, also those that have none.
+#[test]
+fn compared_variables_keep_their_types() {
+    let expected = [
+        "uint8",
+        "int128",
+        "uint160",
+        "uint256",
+        "uint256",
+        "int168",
+        "mapping(address => uint256)",
+        "mapping(uint256 => int24)",
+    ];
+    for (compiler, code) in rows(COMPARED) {
+        let found = variables(&code);
+        let found: Vec<(u64, &str)> = found.iter().map(|(&k, v)| (k, v.as_str())).collect();
+        assert_eq!(found, (0..).zip(expected).collect::<Vec<_>>(), "{compiler}");
+    }
+    assert_eq!(rows(COMPARED).count(), 7);
+}
+
+#[test]
+fn a_comparison_keeps_the_type_of_a_narrow_number() {
+    let first = |body: &str| variables_of(body)[&0].clone();
+    // uint8 and int128 arguments, as they are checked.
+    let byte = "600435 80 6008 1c 60fail 57";
+    let signed = "600435 80 600f 0b 81 18 60fail 57";
+    for (value, ty) in [(byte, "uint8"), (signed, "int128")] {
+        assert_eq!(first(&format!("{value} 5f55")), ty);
+        // On either side, with zero, and as an index, whose check has no sign.
+        for test in [
+            "42 12",
+            "42 13",
+            "42 90 12",
+            "5f 13",
+            "5f 90 12",
+            "6005 90 10",
+        ] {
+            assert_eq!(first(&format!("{value} 5f55 5f54 {test} 50")), ty, "{test}");
+        }
+        // Another size contradicts it, and an argument without a check uses the whole word.
+        assert_eq!(first(&format!("{value} 5f55 5f54 6003 0b 50")), "uint256");
+        assert_eq!(first(&format!("{value} 5f55 602435 5f55")), "uint256");
+    }
+    // An argument that is compared with a sign and not checked is an `int256`.
+    assert_eq!(first("600435 80 5f 13 50 80 42 13 50 5f55"), "uint256");
 }
 
 #[test]
@@ -209,7 +331,7 @@ fn mappings_are_nested_to_a_limit() {
 
 #[test]
 fn broken_code_does_not_panic() {
-    for (number, (_, code)) in rows().enumerate() {
+    for (number, (_, code)) in rows(MATRIX).enumerate() {
         for end in (number..code.len()).step_by(397) {
             variables(&code[..end]);
         }
