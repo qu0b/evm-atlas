@@ -327,9 +327,9 @@ def other_arguments(
     """Return calldata with other arguments, which give comparisons another answer.
 
     Words change, or the lengths of texts and lists, or what follows the arguments. The first result
-    is the first calldata with all that `_joined` finds, and then the best changes for each comparison.
-    Any number can be a sum, so what is based on that comes last. Data that no ABI encoder writes
-    stays as it is.
+    is the first calldata with all that `_joined` finds, and then the best changes for each side of each
+    comparison, as nobody knows which one the arguments decide. Any number can be a sum, so what is
+    based on that comes last. Data that no ABI encoder writes stays as it is.
     """
     comparisons = list(comparisons)
     found: dict[bytes | None, int] = {}
@@ -340,14 +340,14 @@ def other_arguments(
     for arguments in made[:1]:
         if len(together := _joined(comparisons, arguments.places)) > 1:
             found[arguments.written(together)] = -1
-    better: Counter[tuple[int, int, int]] = Counter()
+    better: Counter[tuple[int, int, int, int]] = Counter()
     for lengths, (at, arguments) in product((_itself, _multiplied, _added), enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
                 for changed in _written(arguments, value, new, lengths):
                     if changed not in (None, arguments.data) and changed not in found:
-                        found[changed] = better[at, pc, time]
-                        better[at, pc, time] += 1
+                        found[changed] = better[at, pc, time, value]
+                        better[at, pc, time, value] += 1
     kept = [data for data in found if data is not None and data not in datas]
     return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
 

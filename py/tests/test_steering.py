@@ -225,6 +225,14 @@ def test_the_lengths_of_texts_and_lists_are_steered():
     assert lengths_of(names, [("EQ", 7, 2**64)], text) == []
 
 
+def test_the_best_change_of_each_side_comes_first():
+    # Either 60 or 15 can come from the length 5, with a factor in front of it that wraps.
+    found = lengths_of(["bytes"], [("SUB", 60 << 250, 15 << 250)], [b"a" * 5])
+    assert set(found[:2]) == {(1,), (20,)}, "the first one asks for 15, the other one for 60"
+    both = lengths_of(["bytes", "bytes"], [("EQ", 5, 7), ("EQ", 5, 9)], [b"a" * 5, b"b" * 7])
+    assert {(7, 7), (5, 5), (9, 7)} <= set(both[:4])
+
+
 def test_equal_values_change_together_and_alone():
     names = ["bytes", "bytes", "uint8", "bool"]
     alike = [b"aa", b"bb", 2, 0]
