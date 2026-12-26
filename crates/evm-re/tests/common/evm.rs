@@ -355,6 +355,13 @@ impl Frame<'_, '_> {
                 self.store(x[0], &padded(from, x[1], len))?;
                 none
             }
+            // The code of another contract is a word.
+            0x3c => {
+                let len = self.memory(x[1], x[3])?.len();
+                let word = self.rng.pick(self.call.pool).bytes();
+                self.store(x[1], &padded(&word, x[2], len))?;
+                none
+            }
             0x3d => size(self.returned.len()),
             0x3e => {
                 let start = x[1].small()?;

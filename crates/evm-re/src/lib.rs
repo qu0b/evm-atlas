@@ -120,7 +120,7 @@ pub fn analyze_bytecode(
     let runnable = if code.len() < insns.len() {
         ControlFlowGraph::build(code)
     } else {
-        runnable_cfg(&insns, &cfg)
+        runnable_blocks(&insns, &cfg, raw_bytecode)
     };
     let running = running_insns(code, &runnable);
     let proxy = detect_proxy(raw_bytecode, &running);
@@ -181,6 +181,22 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   data hides nothing.
 /// - If a jump may land in data after all, none of it counts as data, see [`may_land_in_hidden_code`].
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
+    let mut bytecode = Vec::new();
+    for insn in insns {
+        bytecode.push(insn.opcode.byte);
+        bytecode.extend(insn.immediate.iter());
+    }
+    // A last `PUSH` can be truncated, and what comes behind the instructions is not known here.
+    bytecode.truncate(insns.last().map_or(0, |last| last.pc + 1));
+    runnable_blocks(insns, cfg, &bytecode)
+}
+
+/// [`runnable_cfg`] for `insns` from the start of `bytecode`.
+fn runnable_blocks(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    bytecode: &[u8],
+) -> ControlFlowGraph {
     // One flag per PC.
     let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
     let mut jumpdests = none.clone();
@@ -290,7 +306,7 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
         }
     }
     let mut runs = follow(insns, cfg, entries, |_, _| {});
-    if may_land_in_hidden_code(insns, cfg, &runs) {
+    if may_land_in_hidden_code(insns, cfg, bytecode, &runs) {
         // What was taken for data may be code.
         let every = cfg.valid_jumpdests.iter().copied().chain([0]).collect();
         runs = follow(insns, cfg, every, |_, _| {});
@@ -391,10 +407,10 @@ fn code_copies(block: &[Instruction]) -> Vec<[Source; 3]> {
     copies
 }
 
-/// For each `CODECOPY` in `block` of one entry of a table, the address of the table and the end of the last
-/// entry. The code states it: compilers bound the index with `MOD` or `AND`, multiply it by the size of an
+/// For each `CODECOPY` in `block` of one entry of a table, its position, the address of the table, and the end
+/// of the last entry. The code states it: compilers bound the index with `MOD` or `AND`, multiply it by the size of an
 /// entry, and add the address.
-fn table_copies(block: &[Instruction]) -> Vec<(usize, usize)> {
+fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
     let mut tables = Vec::new();
     if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
         return tables;
@@ -422,7 +438,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize)> {
             (0x39, &[length, Ok(offset), _]) => {
                 if let Some((length, last)) = constant(length).zip(largest[offset]) {
                     let starts = sums[offset].into_iter().filter_map(constant);
-                    tables.extend(starts.map(|start| (start, last.saturating_add(length))));
+                    tables.extend(starts.map(|start| (at, start, last.saturating_add(length))));
                 }
                 None
             }
@@ -588,9 +604,15 @@ fn copied_ranges(
 ///
 /// Compilers push the address of a `JUMPDEST` and pass it on as a return address. So the target of each jump
 /// is followed back over the stack to the constants it can be. solc also stores such addresses as function
-/// pointers, so a target from storage is one of the constants that the code stores. If a target can be
-/// anything else, such as calldata or a word in memory, the jump may land anywhere.
-fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: &[bool]) -> bool {
+/// pointers, so a target from storage is one of the constants that the code stores. Vyper jumps to an entry of
+/// a table in the code, see [`TableLoads`]. If a target can be anything else, such as calldata or another word
+/// in memory, the jump may land anywhere.
+fn may_land_in_hidden_code(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    bytecode: &[u8],
+    runs: &[bool],
+) -> bool {
     let hidden = |pc: usize| cfg.valid_jumpdests.contains(&pc) && !runs[pc];
     if !cfg.valid_jumpdests.iter().any(|&pc| hidden(pc)) {
         return false;
@@ -600,13 +622,16 @@ fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: 
     let mut left = BTreeSet::new();
     let mut stores = Vec::new();
     let (mut loads, mut stored) = (false, false);
+    let mut entries = 0;
     for block in cfg.blocks.values().filter(|b| runs[b.start_pc]) {
         let insns = block_insns(insns, block);
         let mut origins = vec![Origin::Other; insns.len()];
         // The operands of each `AND`. solc masks function pointers before it jumps to them.
         let mut masked = BTreeMap::new();
         let mut target = None;
+        let mut tables = TableLoads::default();
         let Constants { values, stack, .. } = constants(insns, |at, values, operands| {
+            tables.visit(insns[at].opcode.byte, at, values, operands);
             origins[at] = match insns[at].opcode.byte {
                 0x54 | 0x5c => Origin::Storage, // `SLOAD`, `TLOAD`
                 0x01..=0x1e => {
@@ -644,14 +669,26 @@ fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: 
         let mut mask = usize::MAX;
         let target = loop {
             if let Some(known) = constant_or_depth(&values, target) {
-                break known;
+                break Some(known);
             }
             let operands = target.ok().and_then(|at| masked.get(&at));
             let constant = |operand: Source| values[operand.ok()?];
             (target, mask) = match operands.map(|&[a, b]| (a, constant(a), b, constant(b))) {
                 Some((_, Some(bits), of, _) | (of, _, _, Some(bits))) => (of, mask & bits),
-                _ => return true,
+                _ => match tables.entries(insns, bytecode, target) {
+                    Some(targets) if entries + targets.len() <= MAX_TRACE_STEPS => {
+                        entries += targets.len();
+                        if targets.iter().any(|to| hidden(to & mask)) {
+                            return true;
+                        }
+                        break None;
+                    }
+                    _ => return true,
+                },
             };
+        };
+        let Some(target) = target else {
+            continue;
         };
         if target.is_ok_and(|pc| hidden(pc & mask)) {
             return true;
@@ -700,6 +737,63 @@ fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: 
         |[target, mask], _| lands |= target.zip(mask).is_some_and(|(to, mask)| hidden(to & mask)),
     );
     lands || !followed
+}
+
+/// The `MLOAD`s of a block that load an entry of a table in the code. Vyper jumps to such an entry:
+/// `CODECOPY(30, table + 2 * (selector % n), 2); JUMP(MLOAD(0))`.
+#[derive(Default)]
+struct TableLoads {
+    /// If the last write to memory was a `CODECOPY`: its position, the end of what it wrote, and the length.
+    written: Option<(usize, usize, usize)>,
+    /// For each `MLOAD` whose word ends where such a copy does, the position and the length of that copy.
+    loads: BTreeMap<usize, (usize, usize)>,
+}
+
+impl TableLoads {
+    /// For [`constants`].
+    fn visit(&mut self, op: u8, at: usize, values: &[Option<usize>], operands: &[Source]) {
+        let constant = |operand: Source| values[operand.ok()?];
+        match (op, operands) {
+            (0x39, &[length, _, to]) => {
+                let ends = constant(length).zip(constant(to));
+                self.written = ends.and_then(|(n, to)| Some((at, to.checked_add(n)?, n)));
+            }
+            (0x51, &[from]) => {
+                let end = constant(from).and_then(|from| from.checked_add(32));
+                if let Some((copy, _, length)) = self.written.filter(|w| Some(w.1) == end) {
+                    self.loads.insert(at, (copy, length));
+                }
+            }
+            // The other copies, `MSTORE`, `MSTORE8`, and what a call returns.
+            (0x37 | 0x3c | 0x3e | 0x52 | 0x53 | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa, _) => {
+                self.written = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The low 64 bits of all entries that `target` can be, if a valid jump target has no more bytes than an
+    /// entry. Then what is in memory before the entry does not matter: the jump fails if that is not zero.
+    /// The index is only known to be below the end, so this reads an entry at each address of the table.
+    fn entries(
+        &self,
+        block: &[Instruction],
+        bytecode: &[u8],
+        target: Source,
+    ) -> Option<Vec<usize>> {
+        let &(copy, length) = self.loads.get(&target.ok()?)?;
+        if length == 0 || length < 8 && bytecode.len() > 1 << (8 * length) {
+            return None;
+        }
+        let tables = table_copies(block);
+        let &(_, start, end) = tables.iter().find(|table| table.0 == copy)?;
+        let entries = bytecode.get(start..end)?.windows(length);
+        let low = |entry: &[u8]| {
+            let last = &entry[length.saturating_sub(8)..];
+            (last.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte))
+        };
+        Some(entries.map(low).collect())
+    }
 }
 
 /// What a value is computed from. The last of these counts if there are several.
@@ -926,7 +1020,7 @@ fn stated_ranges(
             );
         }
         if tables {
-            copies.extend(table_copies(block));
+            copies.extend((table_copies(block).into_iter()).map(|(_, start, end)| (start, end)));
         }
     }
     ends.extend(&following);

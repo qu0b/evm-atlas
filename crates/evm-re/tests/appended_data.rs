@@ -359,6 +359,34 @@ fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
     }
 }
 
+/// Vyper jumps to an address from a table in the code. The table lists all of them, so what the contract
+/// keeps behind it is data, unless one of them leads there.
+#[test]
+fn a_jump_through_a_table_lands_only_at_its_entries() {
+    let rows = include_str!("fixtures/appended_data/immutable.txt").lines();
+    for (name, code) in rows.filter_map(|row| row.rsplit_once(' ')).skip(1) {
+        let code = hex::decode(code).unwrap();
+        // The immutable is a word that ends in JUMPDEST; CALLER; SELFDESTRUCT.
+        let selfdestructs = |code: &[u8]| {
+            let code = [code, &[0x00; 29], &[0x5b, 0x33, 0xff]].concat();
+            analyze_bytecode(&code).0.symbolic.selfdestruct_count
+        };
+        assert_eq!(selfdestructs(&code), 0, "{name}");
+        // The five functions have five entries.
+        for entry in 1..=5 {
+            let mut code = code.clone();
+            let at = code.len() - 2 * entry;
+            let to = (code.len() + 29) as u16;
+            code[at..at + 2].copy_from_slice(&to.to_be_bytes());
+            assert_eq!(
+                selfdestructs(&code),
+                1,
+                "{name}: entry {entry} from the end"
+            );
+        }
+    }
+}
+
 /// The lookalikes that compilers write: a function pointer, unpacked as solc does it, and numbers that equal
 /// an address in the data by chance.
 #[test]
@@ -1044,6 +1072,18 @@ fn hostile_code_of_maximum_size_is_fast() {
             &[0x61, 0x00, 0x10].repeat(5000),
             &COMPUTED_JUMP,
             &[0x00; 24_576 - 17 - 4000 - 5 - 15_000 - 3],
+        ]
+        .concat(),
+        // CODECOPY(0, 0x5ff0, 5). 500 times JUMPDEST; JUMP(entry), where the entry is one of 6000 in a table
+        // of 12000 bytes. Then the table and the data.
+        [
+            &hex::decode("6005615ff05f39").unwrap()[..],
+            &hex::decode("5b60026117705f350660011b6130d401601e395f5156")
+                .unwrap()
+                .repeat(500),
+            &[0x00; 24_576 - 7 - 500 * 22 - 14],
+            &[0x60, 0x00, 0x5b, 0x33, 0xff],
+            &[0x00; 9],
         ]
         .concat(),
     ];

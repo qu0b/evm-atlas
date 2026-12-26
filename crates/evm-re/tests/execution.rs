@@ -491,3 +491,159 @@ fn redirected_code_that_runs_is_not_hidden() {
         }
     }
 }
+
+/// The entries of a table, from the address of a `JUMPDEST; STOP` and that of a `JUMPDEST; CALLER;
+/// SELFDESTRUCT`.
+type Table = fn(u16, u16) -> [u16; 4];
+
+/// A program that jumps through a table, as Vyper does: `before`, then `CODECOPY(at, table + index, 2)`,
+/// `between`, and `JUMP(load)`. It also copies its last five bytes, `PUSH1 0; JUMPDEST; CALLER;
+/// SELFDESTRUCT`, so these are data unless a jump lands there. An `INVALID` in front of them ends the table.
+///
+/// Returns whether a call selfdestructs, and whether the report says so.
+fn table_jump(parts: [&str; 5], table: Table) -> (bool, bool) {
+    let [before, index, at, between, load] = parts;
+    let build = |ok: u16| {
+        let (entries, tail) = (ok + 2, ok + 11);
+        let copy = format!("6002{index}61{entries:04x}0160{at}39");
+        let head = format!("600561{tail:04x}604039{before}{copy}{between}{load}565b00");
+        let entries = table(ok, tail + 2).map(|entry| format!("{entry:04x}"));
+        hex::decode(format!("{head}{}fe60005b33ff", entries.concat())).unwrap()
+    };
+    let ok = build(0).len() - 16;
+    let code = build(ok as u16);
+    let to = code.len() - 3;
+
+    // The arguments and what other contracts return.
+    let words = (0..8).chain([to as u64]).map(Word::from);
+    let pool = [Word::from(to as u64)];
+    let selfdestructs = words.into_iter().any(|word| {
+        let call = Call {
+            code: &code,
+            input: &word.bytes(),
+            value: Word::default(),
+            caller: Word::MAX,
+            pool: &pool,
+        };
+        (0..8).any(|seed| run(&call, &mut Rng::new(seed), 200).contains(&(to + 2)))
+    });
+    let report = analyze_bytecode(&code).0;
+    (selfdestructs, report.symbolic.selfdestruct_count == 1)
+}
+
+/// The table says where the jump lands only if the jump goes to an entry of it, and to no other word.
+#[test]
+fn a_jump_through_a_table_is_reported_as_it_runs() {
+    // Two times the argument modulo 2, modulo 3, and with only its last two bits.
+    let [two, three, bits] = ["60025f350660011b", "60035f350660011b", "5f3560031660011b"];
+    let load = "5f51"; // MLOAD(0)
+    let ok: Table = |ok, _| [ok; 4];
+    let last: Table = |ok, to| [ok, ok, ok, to];
+    for (name, parts, table) in [
+        ("as in Vyper", ["", two, "1e", "", load], ok),
+        ("masked", ["", two, "1e", "", "5f5161ffff16"], ok),
+        (
+            "the last entry is unused",
+            ["", three, "1e", "", load],
+            last,
+        ),
+        // MSTORE8(31, argument), which the entry overwrites
+        ("before", ["5f35601f53", two, "1e", "", load], ok),
+        // MLOAD(0), then MSTORE(0, argument)
+        ("after", ["", two, "1e", "", "5f515f355f52"], ok),
+    ] {
+        assert_eq!(table_jump(parts, table), (false, false), "{name}");
+    }
+
+    let argument = "5f35608052"; // MSTORE(128, argument)
+    for (name, parts, table) in [
+        ("the last entry", ["", bits, "1e", "", load], last),
+        ("no bound", ["", "5f3560011b", "1e", "", load], last),
+        // The index is not multiplied, so an entry can begin in the middle of another one.
+        (
+            "across two entries",
+            ["", "60025f3506", "1e", "", load],
+            |_, to| [to >> 8, to << 8, 0, 0],
+        ),
+        // JUMP(MLOAD(0) & 0xff)
+        ("a mask", ["", two, "1e", "", "5f5160ff16"], |_, to| {
+            [0x1200 | to; 4]
+        }),
+        // The entry ends one byte before the word, and the argument is that byte.
+        (
+            "another word",
+            ["5f35601f53", two, "1d", "", load],
+            |_, _| [0; 4],
+        ),
+        // What writes to memory after the entry: MSTORE(0, argument), MSTORE8(31, argument), ...
+        ("MSTORE", ["", two, "1e", "5f355f52", load], ok),
+        ("MSTORE8", ["", two, "1e", "5f35601f53", load], ok),
+        ("CALLDATACOPY", ["", two, "1e", "60205f5f37", load], ok),
+        ("MCOPY", [argument, two, "1e", "602060805f5e", load], ok),
+        ("EXTCODECOPY", ["", two, "1e", "60205f5f5f3c", load], ok),
+        (
+            "RETURNDATACOPY",
+            ["5f5f5f5f5f5ffa50", two, "1e", "60205f5f3e", load],
+            ok,
+        ),
+        // Calls that return 32 bytes to 0.
+        ("CALL", ["", two, "1e", "60205f5f5f5f5f5ff150", load], ok),
+        (
+            "CALLCODE",
+            ["", two, "1e", "60205f5f5f5f5f5ff250", load],
+            ok,
+        ),
+        (
+            "DELEGATECALL",
+            ["", two, "1e", "60205f5f5f5f5ff450", load],
+            ok,
+        ),
+        (
+            "STATICCALL",
+            ["", two, "1e", "60205f5f5f5f5ffa50", load],
+            ok,
+        ),
+        // MSTORE8(31, argument) in a block of its own, if the call has no value
+        (
+            "a branch",
+            ["", two, "1e", "3458600a01575f35601f535b", load],
+            ok,
+        ),
+    ] {
+        assert_eq!(table_jump(parts, table), (true, true), "{name}");
+    }
+}
+
+/// One byte is not enough to say where a jump lands in longer code: the byte before it counts, too.
+#[test]
+fn a_table_of_bytes_does_not_hold_addresses_of_two() {
+    // MSTORE(0, CALLDATALOAD(0)); CODECOPY(31, table + CALLDATALOAD(0) % 2, 1); JUMP(MLOAD(0)); JUMPDEST; STOP
+    let program = |long: usize| {
+        let to = 38 + 3 + long + 2;
+        let mut code = hex::decode(format!(
+            "600561{:04x}6040395f355f52600160025f350661{:04x}01601f395f51565b00fe{}",
+            to - 2,
+            32,
+            format!("{:02x}", to & 0xff).repeat(8),
+        ))
+        .unwrap();
+        code.resize(to - 2, 0x00);
+        code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+        (code, to)
+    };
+    for long in [0, 300] {
+        let (code, to) = program(long);
+        let word = Word::from((to & 0xff00) as u64);
+        let call = Call {
+            code: &code,
+            input: &word.bytes(),
+            value: Word::default(),
+            caller: Word::MAX,
+            pool: &[word],
+        };
+        let ran = run(&call, &mut Rng::new(1), 200);
+        assert!(ran.contains(&(to + 2)), "{long}: {ran:?}");
+        let found = analyze_bytecode(&code).0.symbolic;
+        assert_eq!(found.selfdestruct_count, 1, "{long}");
+    }
+}
