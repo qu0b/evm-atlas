@@ -627,6 +627,67 @@ fn paths_must_agree() {
     assert_eq!(paths(&encode(flag), "5f 5f f3"), None);
 }
 
+/// An immutable that fills its word looks like a literal here, but another deployment has another value
+/// and may take the other path.
+#[test]
+fn a_condition_on_an_immutable_hides_no_path() {
+    let (flag, byte) = ("5f54 15 15", "5f54 60ff 16");
+    let paths = |condition: &str, first: &str, second: &str| {
+        let (first, second) = (encode(first), encode(second));
+        returned(&format!("{condition} @g 57 {first} g: {second}"))
+    };
+    let hash = format!("7f{}", "a7".repeat(32));
+    for condition in [
+        hash.clone(),
+        format!("{hash} 15"),
+        format!("{hash} {hash} 14"),
+        // What is left of it says no more: the length in a short text of OpenZeppelin, and its first byte.
+        format!("60ff {hash} 16 601f 10"),
+        format!("{hash} 60f8 1c 60a7 14"),
+    ] {
+        let different = paths(&condition, flag, byte);
+        assert_eq!(different.as_deref(), Some("?"), "{condition}");
+        let same = paths(&condition, flag, flag);
+        assert_eq!(same.as_deref(), Some("bool"), "{condition}");
+    }
+    // A literal is the same in every deployment. Those that fill the word and begin with ones are masks and
+    // negative numbers.
+    let ones = format!("7f{}", "ff".repeat(32));
+    for (condition, expected) in [
+        ("5f", "bool"),
+        ("6001", "uint8"),
+        (&format!("{ones} 15"), "bool"),
+        (&format!("{ones} {ones} 14"), "uint8"),
+        // `1 << 248` begins like an immutable, but the code computes it.
+        ("6001 60f8 1b", "uint8"),
+        ("6001 60f8 1b 15", "bool"),
+        ("6001 6001 60f8 1b 03", "uint8"),
+        // Also if it is a constant as well, which solc pushes in full for many runs.
+        (
+            &format!("7f01{} 50 6001 6001 60f8 1b 03", "00".repeat(31)),
+            "uint8",
+        ),
+    ] {
+        let found = paths(condition, flag, byte);
+        assert_eq!(found.as_deref(), Some(expected), "{condition}");
+    }
+}
+
+/// `name()` returns an immutable or, if the name is longer than here, a variable.
+#[test]
+fn a_text_that_another_deployment_keeps_elsewhere_is_one() {
+    let matrix = include_str!("fixtures/wide_immutables/matrix.txt");
+    let builds: Vec<_> = (matrix.lines().filter(|row| !row.starts_with('#')))
+        .map(|row| row.rsplit_once(' ').expect("compiler and runtime"))
+        .collect();
+    assert_eq!(builds.len(), 14);
+    for (compiler, runtime) in builds {
+        let types = found(&hex::decode(runtime).expect("fixture hex"));
+        assert_eq!(types["0x06fdde03"], "string", "{compiler}");
+        assert_eq!(types["0x2ddbd13a"], "uint256", "{compiler}");
+    }
+}
+
 /// `words` returned one after the other. Each is the code that computes it.
 fn encode_words(words: &[&str]) -> String {
     let stores: String = (words.iter().enumerate())

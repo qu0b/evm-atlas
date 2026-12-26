@@ -16,11 +16,13 @@
 //! for enums. Where the code does not show the type at all, for example because the optimizer
 //! folded the cleanup of a constant, nothing is claimed.
 
+use super::immutables::Filled;
 use super::solar;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -314,8 +316,10 @@ impl Value {
         Self::Unknown(self.evidence().join(that.evidence()))
     }
 
-    fn is_nonzero(self) -> Option<bool> {
+    /// Whether this is anything but zero in every deployment, if that is known.
+    fn is_nonzero(self, filled: &RefCell<Filled>) -> Option<bool> {
         match self {
+            Self::Const(word, _) if filled.borrow().contains(word) => None,
             Self::Const(word, _) => Some(word != Word::ZERO),
             Self::Pointer { .. } | Self::CalldataSize => Some(true),
             _ => None,
@@ -352,7 +356,7 @@ fn mask_cleanup(mask: Word) -> Option<Cleanup> {
 }
 
 /// `op(a, b)` with `a` on top of the stack.
-fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
+fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize, filled: &RefCell<Filled>) -> Value {
     let head = Word::apply(0x1b, Word::new(224), Word::new(selector.into())).unwrap_or(Word::ZERO);
     let is_comparison = matches!(op, 0x10..=0x14);
     if let (Value::Const(x, _), Value::Const(y, _)) = (a, b) {
@@ -362,6 +366,13 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
             _ => None,
         };
         if let Some(word) = Word::apply(op, x, y) {
+            if !filled.borrow_mut().keeps(&[x, y], word) {
+                let [a, b] = [(a, x), (b, y)].map(|(value, word)| {
+                    let is_open = filled.borrow().contains(word);
+                    if is_open { Value::FULL } else { value }
+                });
+                return binary(op, a, b, selector, pc, filled);
+            }
             return Value::Const(word, cleanup);
         }
     }
@@ -1099,6 +1110,7 @@ struct Program<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     is_solar: bool,
+    filled: RefCell<Filled>,
 }
 
 /// States seen at one block and set of return addresses.
@@ -1186,10 +1198,10 @@ impl Program<'_> {
                         break;
                     }
                     Step::Jump(target, condition) => {
-                        if condition.is_nonzero() == Some(true) {
+                        if condition.is_nonzero(&self.filled) == Some(true) {
                             next.clear();
                         }
-                        if condition.is_nonzero() != Some(false) {
+                        if condition.is_nonzero(&self.filled) != Some(false) {
                             let target = target.word().and_then(small);
                             next.extend(target.filter(|pc| self.cfg.valid_jumpdests.contains(pc)));
                         }
@@ -1273,7 +1285,7 @@ impl Program<'_> {
                     } else {
                         (a, b)
                     };
-                let result = binary(op.byte, a, b, selector, insn.pc);
+                let result = binary(op.byte, a, b, selector, insn.pc, &self.filled);
                 machine.selected |= match (a, b) {
                     // If this is not decided, the constant starts with the selector.
                     (Value::CalldataHead, Value::Const(..))
@@ -1284,13 +1296,18 @@ impl Program<'_> {
                 };
                 result
             }
-            (0x15, &[value]) => match value.is_nonzero() {
+            (0x15, &[value]) => match value.is_nonzero(&self.filled) {
                 Some(nonzero) => Value::Const(Word::from_bool(!nonzero), Some(Cleanup::Bool)),
                 None => Value::cleaned(Cleanup::Bool),
             },
-            (0x19, &[value]) => match value.word().and_then(|w| Word::apply_unary(0x19, w)) {
-                Some(word) => Value::Const(word, None),
-                None => Value::FULL,
+            (0x19, &[value]) => match value
+                .word()
+                .zip(value.word().and_then(|w| Word::apply_unary(0x19, w)))
+            {
+                Some((w, word)) if self.filled.borrow_mut().keeps(&[w], word) => {
+                    Value::Const(word, None)
+                }
+                _ => Value::FULL,
             },
             // Addresses need no cleanup, and the optimizer knows.
             (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => Value::cleaned(Cleanup::Uint(160)),
@@ -1435,6 +1452,7 @@ fn return_types_within(
         insns: &insns,
         cfg: &cfg,
         is_solar: false,
+        filled: RefCell::new(Filled::of(&insns)),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return types;
@@ -1604,7 +1622,9 @@ mod tests {
     /// Shifting back is a mask only if every path shifted by as much before.
     #[test]
     fn paths_with_different_shifts_show_no_mask() {
-        let shift = |op, bytes: usize, value| binary(op, Value::number(8 * bytes), value, 0, 0);
+        let filled = RefCell::default();
+        let shift =
+            |op, bytes: usize, value| binary(op, Value::number(8 * bytes), value, 0, 0, &filled);
         let left = |bytes| shift(0x1b, bytes, Value::FULL).evidence();
         let back = |evidence| shift(0x1c, 12, Value::Unknown(evidence)).evidence().cleanup;
         assert_eq!(back(left(12).join(left(12))), Some(Cleanup::Uint(160)));
