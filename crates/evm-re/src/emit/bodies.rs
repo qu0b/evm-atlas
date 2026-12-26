@@ -874,9 +874,13 @@ impl<'a> Speller<'a> {
             words,
         } = self.sources.called(call).clone();
         let function = 2 * usize::from(checks_code) + usize::from(words != 1);
+        // The variable for the answer is on the stack before the call.
+        let declared = usize::from(words > 0);
         let statement = self.checked(|speller| {
-            let target = speller.inside(RETURN, |speller| speller.spell(&target, "address"))?;
-            let data = speller.asked_data(&data)?;
+            let target = speller.inside(declared + RETURN, |speller| {
+                speller.spell(&target, "address")
+            })?;
+            let data = speller.inside(declared, |speller| speller.asked_data(&data))?;
             let answer = format!("{ANSWER}{}", speller.answers.len());
             let ask = &speller.ask[function];
             Some(match words {
@@ -888,7 +892,7 @@ impl<'a> Speller<'a> {
         self.uses_state = true;
         self.asks[function] = true;
         self.answers.push((call, self.waiting));
-        let ending = self.inside(1, rest);
+        let ending = self.inside(declared, rest);
         self.answers.pop();
         Some(Ending::Other(format!("{statement} {}", ending?.text())))
     }
