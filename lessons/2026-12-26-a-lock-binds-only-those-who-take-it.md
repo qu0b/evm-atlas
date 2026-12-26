@@ -11,9 +11,16 @@
   it. A rollup that had read the segments before a promotion could write after it: 600,010 addresses
   were published, 600,000 were in `progress.json` afterwards, and both commands ended with exit
   code 0.
-- Fix: a rollup takes the lock of each index that it writes to before it reads the segments. It
-  creates no lock in a directory that no promotion has used. Two names of one directory are resolved
-  first, because a process that locks the same file twice waits for itself forever.
+- Fix: a rollup takes the lock of each index that it writes to before it reads the segments. Two
+  names of one directory are resolved first, because a process that locks the same file twice waits
+  for itself forever.
+- Mistake in the first fix, found by a review: to leave no file in directories that no promotion has
+  used, a rollup went on without a lock if there was no lock file. The first promotion creates that
+  file after it has added segments, so a rollup that had started before it could still write last:
+  300,010 addresses published, 300,000 in the file. A missing lock file does not mean that nobody
+  will come, so whoever needs the lock has to create it.
+- To show such a race, stop the process that has to be slow with a signal (`SIGSTOP`), and let the
+  other one finish. Three attempts with delays showed nothing.
 - Not faults: `duplicate_submissions_skipped` depends on the order of the rows, because a worse
   submission is only a duplicate if the better one was read first (a test on `main` asserts it). For
   the same reason the credit for two equally good submissions goes to the first file. `promote` can

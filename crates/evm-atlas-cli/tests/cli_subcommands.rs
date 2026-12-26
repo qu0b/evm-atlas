@@ -713,6 +713,121 @@ fn ingest_jsonl_counts_and_stores_every_batch() {
     }
 }
 
+/// Dumps name the chain and the hash of the code as well. If these do not fit, the code would be
+/// stored for a contract that has another one.
+#[test]
+fn ingest_jsonl_refuses_rows_that_contradict_themselves() {
+    let dir = TempDir::new("contradictions");
+    let code = "0x6001600055";
+    let analyze = run_in(dir.path(), &["analyze", code], None);
+    let analysis: Value = serde_json::from_slice(&analyze.stdout).unwrap();
+    let codehash = analysis["codehash"].as_str().unwrap().to_string();
+    assert!(codehash.starts_with("0x7efcce47"));
+    let upper = codehash[2..].to_uppercase();
+    let row = |more: &str| {
+        let address = "11".repeat(20);
+        format!(r#"{{"address":"0x{address}","bytecode":"{code}"{more}}}"#)
+    };
+    let mut n = 0;
+    let mut ingest = |lines: &str, args: &[&str]| {
+        n += 1;
+        std::fs::write(dir.path().join("rows.jsonl"), lines).unwrap();
+        let db = format!("{n}.db");
+        let output = run_in(
+            dir.path(),
+            &[&["ingest-jsonl", "rows.jsonl", "--db", &db], args].concat(),
+            None,
+        );
+        let store = evm_store::AtlasStore::open_existing(&dir.path().join(&db)).unwrap();
+        let stored = store.code_at(&"11".repeat(20)).unwrap();
+        (output, stored)
+    };
+
+    for (more, args, block) in [
+        ("", &[][..], None),
+        (
+            r#","codehash":null,"chain_id":null,"block_number":null"#,
+            &[],
+            None,
+        ),
+        (&format!(r#","codehash":"{codehash}""#), &[], None),
+        (&format!(r#","codehash":"{upper}""#), &[], None),
+        (r#","chain_id":1,"block_number":7"#, &[], Some(7)),
+        // As BigQuery exports integers, and as nodes write them.
+        (r#","chain_id":"1","block_number":"7""#, &[], Some(7)),
+        (
+            r#","chain_id":"0xa","block_number":"0x7""#,
+            &["--chain-id", "10"],
+            Some(7),
+        ),
+    ] {
+        let (output, stored) = ingest(&row(more), args);
+        assert_success(&output, more);
+        assert_eq!(stored, Some((codehash.clone(), block)), "{more}");
+    }
+
+    let other = format!(r#","codehash":"0x{}""#, "22".repeat(32));
+    for (more, args, message) in [
+        (
+            other.as_str(),
+            &[][..],
+            "but its bytecode hashes to 0x7efcce47",
+        ),
+        (r#","codehash":"""#, &[], "but its bytecode hashes to"),
+        (r#","chain_id":10"#, &[], "about chain 10, not chain 1;"),
+        (r#","chain_id":"10""#, &[], "about chain 10, not chain 1;"),
+        (
+            r#","chain_id":1"#,
+            &["--chain-id", "10"],
+            "about chain 1, not chain 10;",
+        ),
+        (
+            r#","chain_id":"mainnet""#,
+            &[],
+            "\"mainnet\" is not a whole number",
+        ),
+        (
+            r#","block_number":"-7""#,
+            &[],
+            "\"-7\" is not a whole number",
+        ),
+        (r#","block_number":7.5"#, &[], "expected a whole number"),
+    ] {
+        // Behind a row without code, which has nothing to compare, and an empty line.
+        let empty = format!(r#"{{"bytecode":"0x"{other}}}"#);
+        let lines = format!("{empty}\n\n{}\n", row(more));
+        let (output, stored) = ingest(&lines, args);
+        let stderr = assert_failure(&output, more);
+        assert!(stderr.contains("invalid row on line 3"), "{stderr}");
+        assert!(stderr.contains(message), "{more}: {stderr}");
+        assert_eq!(stored, None, "{more}");
+    }
+}
+
+/// `dataset promote` takes no larger ones, so this must not tell a contributor that one is fine.
+#[test]
+fn verify_submission_has_the_size_limit_of_a_promotion() {
+    const LIMIT: u64 = 16 << 20;
+    let dir = TempDir::new("large-bundle");
+    let bundle = std::fs::File::create(dir.path().join("bundle.json")).unwrap();
+    for (len, message) in [
+        (LIMIT, "invalid SubmissionBundle JSON"),
+        (LIMIT + 1, "bundle is larger than 16777216 bytes"),
+        (1 << 40, "bundle is larger than 16777216 bytes"),
+    ] {
+        // Holes in the file: it takes no space.
+        bundle.set_len(len).unwrap();
+        let args = ["verify-submission", "--submission", "bundle.json"];
+        let output = run_in(
+            dir.path(),
+            &[&args[..], &["--bytecode", "0x00"]].concat(),
+            None,
+        );
+        let stderr = assert_failure(&output, message);
+        assert!(stderr.contains(message), "{len}: {stderr}");
+    }
+}
+
 #[test]
 fn query_selector_handles_empty_db_and_malformed_input() {
     let dir = TempDir::new("query-empty");

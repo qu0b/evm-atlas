@@ -26,10 +26,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
+    read_bundle_json(open_staged(staging, path)?)
+}
+
+/// The JSON of a bundle, unless it is larger than [`promote_staging`](super::promote_staging) takes.
+pub fn read_bundle_json(bundle: impl Read) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    open_staged(staging, path)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut raw)?;
+    bundle.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_BUNDLE_BYTES {
         bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
     }

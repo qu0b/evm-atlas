@@ -1,6 +1,7 @@
 //! `progress rollup` and `dataset promote` write the same index, and neither may replace it by one
 //! that lost a segment. What they and the other dataset commands print is tested here as well.
 
+use evm_store::dataset::lock_indexes_of;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -258,11 +259,13 @@ fn commands_that_write_the_same_index_take_turns() {
         assert!(waiting.try_wait().unwrap().is_none(), "{command}");
         assert_eq!(bucket.index(), index, "{command}");
 
-        // Another index can be written meanwhile, and no lock is left in its directory.
-        fs::create_dir(bucket.0.join("elsewhere")).unwrap();
+        // Another index can be written meanwhile. It keeps its lock file for whoever comes next.
         let elsewhere = rollup.replace("index/", "elsewhere/");
         assert!(ends(start(&elsewhere)));
-        assert_eq!(fs::read_dir(bucket.0.join("elsewhere")).unwrap().count(), 2);
+        let entries = fs::read_dir(bucket.0.join("elsewhere")).unwrap();
+        let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [".promote.lock", "manifest.json", "progress.json"]);
 
         // What is added while it waits is in the index that it writes.
         fs::copy(&new, bucket.0.join("segments/indexed").join(digest)).unwrap();
@@ -272,6 +275,29 @@ fn commands_that_write_the_same_index_take_turns() {
         let progress: serde_json::Value = serde_json::from_str(&progress).unwrap();
         assert_eq!(progress["totals"]["total_addresses"], 2, "{command}");
         assert_eq!(manifest.contains(digest), n != 3, "{command}");
+    }
+}
+
+/// The first ones to use an index directory find no lock file there, and still have to wait.
+#[test]
+fn the_first_commands_that_write_an_index_take_turns() {
+    let spelled = "progress rollup --indexed staging/indexed/ --out index/progress.json \
+                   --manifest-out index/../index/manifest.json";
+    let report_only = "progress rollup --indexed staging/indexed/ --out index/progress.json";
+    for (n, command) in [PROMOTE, spelled, report_only].into_iter().enumerate() {
+        let bucket = Bucket::new(&format!("first-{n}"));
+        let report = bucket.0.join("index/progress.json");
+        // What a rollup does before it reads the segments.
+        let locks = lock_indexes_of(&[&report]).unwrap();
+        assert_eq!(locks.len(), 1);
+        let mut waiting = bucket.command(command);
+        let mut waiting = waiting.stdout(Stdio::null()).spawn().unwrap();
+        sleep(Duration::from_millis(300));
+        assert!(waiting.try_wait().unwrap().is_none(), "{command}");
+        assert!(!report.exists(), "{command}");
+        drop(locks);
+        assert!(ends(waiting), "{command}");
+        assert!(report.exists(), "{command}");
     }
 }
 
