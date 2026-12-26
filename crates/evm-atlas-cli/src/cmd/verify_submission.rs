@@ -1,12 +1,12 @@
 use crate::util::{load_bytecode_arg, print};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::read_bundle_json;
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{Compilers, SubmissionBundle, sha256_hex, verify_submission_with_compiler};
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -32,7 +32,8 @@ pub struct Args {
     /// files).
     #[arg(long)]
     pub vyper: Option<PathBuf>,
-    /// Optional path to write a VerifiedSubmissionRecord JSON line when accepted.
+    /// Append a VerifiedSubmissionRecord JSON line to this file when accepted, not compressed. The
+    /// record has no compiler_version unless --solc or --vyper compiled the sources.
     #[arg(long)]
     pub record_out: Option<PathBuf>,
     /// Print structured JSON verification report instead of a human-readable summary.
@@ -40,7 +41,39 @@ pub struct Args {
     pub json: bool,
 }
 
+/// Add a line to a file. If the last one has no end, because its writer was killed or somebody edited
+/// the file, the new line does not become a part of it.
+fn append_line(path: &Path, line: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let mut last = [b'\n'];
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let start = if last == [b'\n'] { "" } else { "\n" };
+    // In one piece, so that lines of two processes do not mix.
+    file.write_all(format!("{start}{line}\n").as_bytes())?;
+    Ok(())
+}
+
 pub fn run(args: Args) -> Result<()> {
+    if let Some(path) = &args.record_out {
+        ensure!(
+            path.extension().is_none_or(|ext| ext != "zst"),
+            "--record-out appends plain lines, so {} could not be read as a compressed segment; \
+             leave out .zst",
+            path.display()
+        );
+    }
     let raw_submission = fs::File::open(&args.submission)
         .map_err(Into::into)
         .and_then(read_bundle_json)
@@ -90,33 +123,21 @@ pub fn run(args: Args) -> Result<()> {
     if report.accepted
         && let (Some(tier), Some(record_out)) = (report.tier, &args.record_out)
     {
-        if let Some(parent) = record_out.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let rec = VerifiedSubmissionRecord {
             codehash: report.target_codehash.clone(),
             tier,
             submitter: submission.submitter.clone(),
             license: submission.license.clone(),
             compiler: Some(submission.compiler.clone()),
-            compiler_version: report
-                .recompiled_with
-                .clone()
-                .or_else(|| Some(submission.compiler_version.clone())),
+            // Only what ran, as in the records of `dataset promote`, not what the submitter states.
+            compiler_version: report.recompiled_with.clone(),
             pass_name: submission.pass_name.clone(),
             model: submission.model.clone(),
             selector_f1: Some(report.selector_f1),
             artifact_sha256: Some(sha256_hex(&submission.published()?)),
         };
-        let line = format!("{}\n", serde_json::to_string(&rec)?);
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(record_out)
-            .with_context(|| format!("failed to open {}", record_out.display()))?;
-        f.write_all(line.as_bytes())?;
+        append_line(record_out, &serde_json::to_string(&rec)?)
+            .with_context(|| format!("failed to write {}", record_out.display()))?;
     }
 
     let output = if args.json {
