@@ -292,6 +292,49 @@ fn a_write_of_the_whole_word_outweighs_a_mask() {
     assert_eq!(storage(&cleared), "address internal slot_0;");
 }
 
+/// An immutable that fills its word looks like a literal here, but another deployment has another value and may
+/// take the other path, so what that one does with the variable counts too.
+#[test]
+fn a_condition_on_an_immutable_hides_no_path() {
+    // Without the jump, the variable is an address. The other path stores a whole word.
+    let paths = |condition: &str| {
+        storage(&format!(
+            "{condition} @g 57 5f54 {ADDRESS} 16 {USE} 00 g: 6004 35 5f55"
+        ))
+    };
+    let hash = format!("7f{}", "a7".repeat(32));
+    for condition in [
+        hash.clone(),
+        format!("{hash} 15"),
+        format!("{hash} {hash} 14"),
+        // What is left of it says no more: the length in a short text of OpenZeppelin, and its first byte.
+        format!("60ff {hash} 16 601f 10"),
+        format!("{hash} 60f8 1c 60a7 14"),
+    ] {
+        assert_eq!(paths(&condition), "uint256 internal slot_0;", "{condition}");
+    }
+    // A literal is the same in every deployment. Those that fill the word and begin with ones are masks and
+    // negative numbers.
+    let ones = format!("7f{}", "ff".repeat(32));
+    for (condition, expected) in [
+        ("5f", "address internal slot_0;"),
+        ("6001", "uint256 internal slot_0;"),
+        (&format!("{ones} 15"), "address internal slot_0;"),
+        (&format!("{ones} {ones} 14"), "uint256 internal slot_0;"),
+        // `1 << 248` begins like an immutable, but the code computes it.
+        ("6001 60f8 1b", "uint256 internal slot_0;"),
+        ("6001 60f8 1b 15", "address internal slot_0;"),
+        ("6001 6001 60f8 1b 03", "uint256 internal slot_0;"),
+        // Also if it is a constant as well, which solc pushes in full for many runs.
+        (
+            &format!("7f01{} 50 6001 6001 60f8 1b 03", "00".repeat(31)),
+            "uint256 internal slot_0;",
+        ),
+    ] {
+        assert_eq!(paths(condition), expected, "{condition}");
+    }
+}
+
 /// Two variables that overlap cannot both be there.
 #[test]
 fn overlapping_places_are_one_word() {

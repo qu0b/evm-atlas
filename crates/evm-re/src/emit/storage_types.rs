@@ -18,6 +18,7 @@
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
 //! other.
 
+use super::immutables::Filled;
 use super::returns::{Compiler, MAX_STACK, may_return_data};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
@@ -514,6 +515,7 @@ enum Shape {
 struct Terms {
     /// Solar built the code, not solc.
     is_solar: bool,
+    filled: Filled,
     words: Vec<Bytes>,
     /// The values of `words` that are literals, and the sources of those that are exact copies.
     literals: Vec<Option<Word>>,
@@ -566,6 +568,7 @@ impl Terms {
         };
         Self {
             is_solar,
+            filled: Filled::default(),
             words: Vec::new(),
             literals: Vec::new(),
             copies: Vec::new(),
@@ -636,6 +639,14 @@ impl Terms {
 
     fn word(&self, term: Term) -> Option<Word> {
         self.literals[term as usize]
+    }
+
+    /// Whether `term` is zero in every deployment, if that is known.
+    fn is_zero(&self, term: Term) -> Option<bool> {
+        let word = self
+            .word(term)
+            .filter(|word| !self.filled.contains(*word))?;
+        Some(word == Word::ZERO)
     }
 
     fn small(&self, term: Term) -> Option<usize> {
@@ -1255,6 +1266,14 @@ impl Terms {
         if let (Some(x), Some(y)) = (x, y)
             && let Some(word) = Word::apply(op, x, y)
         {
+            if !self.filled.keeps(&[x, y], word) {
+                let unknown = self.unknown();
+                let [a, b] = [(a, x), (b, y)].map(|(term, word)| {
+                    let is_open = self.filled.contains(word);
+                    if is_open { unknown } else { term }
+                });
+                return self.binary(op, a, b);
+            }
             return self.constant(word);
         }
         // The operand that is not a literal, if one is.
@@ -2242,7 +2261,7 @@ impl Program<'_> {
                     }
                     Step::Jump(target, condition) => {
                         let holds = match condition {
-                            Some(condition) => terms.word(condition).map(|w| w != Word::ZERO),
+                            Some(condition) => terms.is_zero(condition).map(|is_zero| !is_zero),
                             None => Some(true),
                         };
                         if holds == Some(true) {
@@ -2400,8 +2419,8 @@ impl Program<'_> {
                 }
                 result
             }
-            (0x15, &[value]) => match terms.word(value) {
-                Some(word) => terms.constant(Word::from_bool(word == Word::ZERO)),
+            (0x15, &[value]) => match terms.is_zero(value) {
+                Some(is_zero) => terms.constant(Word::from_bool(is_zero)),
                 None => {
                     terms.record_use(value, Use::Truth);
                     let result = match terms.equality(value) {
@@ -2415,7 +2434,13 @@ impl Program<'_> {
                 }
             },
             (0x19, &[value]) => match terms.word(value).and_then(|w| Word::apply_unary(0x19, w)) {
-                Some(word) => terms.constant(word),
+                Some(word) => {
+                    let operand = terms.word(value).unwrap_or(word);
+                    match terms.filled.keeps(&[operand], word) {
+                        true => terms.constant(word),
+                        false => terms.unknown(),
+                    }
+                }
                 None => terms.source(Source::Operation(0x19, value, value), 32),
             },
             (0x20, &[from, len]) => self.hash(terms, machine, from, len),
@@ -2592,6 +2617,7 @@ fn storage_types_within(
         .filter_map(|slot| u64::from_str_radix(slot.slot.strip_prefix("0x")?, 16).ok());
     let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
     let mut terms = Terms::new(slots, targets, compiler.is_solar);
+    terms.filled = Filled::of(&insns);
     program.run(&mut terms, budget);
     terms.join_members();
 
