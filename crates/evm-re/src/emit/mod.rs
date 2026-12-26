@@ -27,6 +27,7 @@ mod functions;
 mod header;
 mod lengths;
 mod returns;
+mod solar;
 mod storage;
 mod storage_types;
 mod structs;

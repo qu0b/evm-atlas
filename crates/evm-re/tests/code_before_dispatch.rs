@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 const SELECTORS: [&str; 2] = ["0x18160ddd", "0x70a08231"];
 
-/// Bytecode from hex, with `name:` for a `JUMPDEST` and `@name` for a `PUSH2` of its address.
+/// Bytecode from hex, with `name:` for a `JUMPDEST`, `@name` for a `PUSH2` of its address, and `+name` for
+/// `PUSH2 n; PC; ADD` with the same result, which is how Vyper before 0.3 writes return addresses.
 fn assemble(source: &str) -> Vec<u8> {
     let mut labels = BTreeMap::new();
     let mut pc = 0;
@@ -20,17 +21,23 @@ fn assemble(source: &str) -> Vec<u8> {
         pc += match word.as_bytes() {
             [.., b':'] => 1,
             [b'@', ..] => 3,
+            [b'+', ..] => 5,
             hex => hex.len() / 2,
         };
     }
+    let mut pc = 0;
     let words = source.split_whitespace().map(|word| {
-        if word.ends_with(':') {
+        let hex = if word.ends_with(':') {
             "5b".to_owned()
         } else if let Some(name) = word.strip_prefix('@') {
             format!("61{:04x}", labels[name])
+        } else if let Some(name) = word.strip_prefix('+') {
+            format!("61{:04x}5801", labels[name] - (pc + 3))
         } else {
             word.to_owned()
-        }
+        };
+        pc += hex.len() / 2;
+        hex
     });
     hex::decode(words.collect::<String>()).unwrap()
 }
@@ -136,6 +143,144 @@ fn only_what_happens_on_the_path_to_a_function_counts() {
     assert_eq!(mutability(before), [Mutability::View; 2]);
     let before = "36 @functions 57 5f54 5f5260205ff3 functions:";
     assert_eq!(mutability(before), [Mutability::View, Mutability::Pure]);
+}
+
+/// Behind a write, a walk with a limit looks for more functions. What it has not seen when it stops must not
+/// make a function look harmless.
+#[test]
+fn a_detour_that_is_not_followed_to_its_end_may_write() {
+    let sled = "5b".repeat(12_000);
+    // Counts to 100, which is more than is followed exactly, and then returns.
+    let count = "5f loop: 600101 80 6064 11 @loop 57 50 56";
+    // Two ways that take turns, so both are open when the walk stops. Only one of them comes back.
+    let half = &sled[..14_000];
+    let fork = |a: &str, b: &str| format!("600435 @other 57 {half} {a} other: {half} {b}");
+    let log = "5f5fa0";
+    for (name, detour) in [
+        ("short", log.to_string()),
+        ("many blocks", format!("{log} {sled}")),
+        (
+            "one long block",
+            format!("{log} {}", "600150".repeat(6_000)),
+        ),
+        ("the return address first", format!("{log} @back {sled} 56")),
+        ("the write last", format!("{sled} {log}")),
+        ("a return behind it", format!("@back {sled} {log} 56")),
+        (
+            "all of it behind the stop",
+            format!("{sled} @back next: {log} 56"),
+        ),
+        (
+            "both come back, one writes",
+            fork(&format!("{log} @back 56"), "@back 56"),
+        ),
+        (
+            "both come back, the other writes",
+            fork("@back 56", &format!("{log} @back 56")),
+        ),
+        // The helper runs twice, and only the second time it returns to the dispatcher.
+        (
+            "a helper that is called again",
+            format!("{sled} {log} @again @helper 56 again: @back @helper 56 helper: 56"),
+        ),
+        (
+            "another way that returns",
+            format!("{sled} @back 600435 @other 57 56 other: {log} 56"),
+        ),
+        ("one", format!("{log} {}", fork("@back 56", "5f5ffd"))),
+        ("the other", format!("{log} {}", fork("5f5ffd", "@back 56"))),
+        (
+            "one, which writes last",
+            fork(&format!("{log} @back 56"), "5f5ffd"),
+        ),
+        ("the other, which writes last", fork("5f5ffd", log)),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: {detour} back:");
+        assert_eq!(mutability(&before), [Mutability::Nonpayable; 2], "{name}");
+    }
+    // The same code, as long as a fallback can be, but no function runs after it.
+    for (name, elsewhere) in [
+        ("short", String::new()),
+        ("long", sled.clone()),
+        ("two long ways", fork("5f5ffd", "")),
+        ("a call that returns", format!("{sled} @end 56 end:")),
+        ("an address that is not used", format!("@back {sled}")),
+        ("a jump to somewhere else", format!("@end {sled} 56 end:")),
+        ("a loop and a return", format!("@end {count} end:")),
+        // `mstore(0, n)`, where `n` is also the address of the dispatcher.
+        (
+            "a number that looks like an address",
+            format!("@back 5f 52 @end {count} end:"),
+        ),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
+        assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
+    }
+    // `end + 2` is the address of the dispatcher by chance. It stays on the stack, also below an address that
+    // a jump takes.
+    for elsewhere in [sled.clone(), format!("@other {sled} 56 other:")] {
+        let before =
+            format!("5f54 @log 57 @back 56 log: {log} @end 600201 {elsewhere} 00 end: 00 back:");
+        assert_eq!(
+            mutability(&before),
+            [Mutability::View; 2],
+            "{elsewhere:.20}"
+        );
+    }
+    // `PUSH2 n; CALLVALUE; ADD` is no address, although the same with `PC` is the one of the dispatcher.
+    let sum = assemble("+back back:");
+    let sum = format!("61{:02x}{:02x} 34 01", sum[1], sum[2] + 4);
+    let before =
+        format!("5f54 @log 57 @back 56 log: {log} {sled} @end next: {sum} 50 56 end: 00 back:");
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
+/// The same with the return address that Vyper before 0.3 computes from `PC`.
+#[test]
+fn a_detour_may_come_back_to_an_address_relative_to_pc() {
+    let sled = "5b".repeat(12_000);
+    for (name, detour) in [
+        ("short", "5f5fa0 56".to_string()),
+        ("the return address first", format!("5f5fa0 {sled} 56")),
+        ("the write last", format!("{sled} 5f5fa0 56")),
+    ] {
+        let before = format!("5f54 @log 57 @back 56 log: +back {detour} back:");
+        assert_eq!(mutability(&before), [Mutability::Nonpayable; 2], "{name}");
+        // It writes the same, but does not come back.
+        let ends = format!("5f54 @log 57 @back 56 log: +end {detour} end: 00 back:");
+        assert_eq!(mutability(&ends), [Mutability::View; 2], "{name}");
+    }
+    // Written behind the place where the walk stops.
+    let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 {sled} +back 56 back:");
+    assert_eq!(mutability(&before), [Mutability::Nonpayable; 2]);
+    // The address is the sum, neither `n` alone nor another number that is added to it.
+    let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 @back 6001 01 {sled} 00 back:");
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
+/// Only the way that does not write gets to the dispatcher, by a jump whose target is known.
+#[test]
+fn a_known_jump_leaves_no_address_behind() {
+    let sled = "5b".repeat(12_000);
+    let before = format!(
+        "5f54 @log 57 @back 56 log: {sled} 600435 @other 57 @back 56
+         other: @end next: 5f5fa0 56 end: 00 back:"
+    );
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
+/// A way that is too long to follow may end the call with success.
+#[test]
+fn a_call_that_is_not_followed_to_its_end_may_succeed() {
+    let accepts = |before: &str| {
+        let report = analyze_bytecode(&contract(before)).0;
+        report.dispatch.has_fallback_or_receive
+    };
+    for length in [10, 12_000] {
+        let sled = "5b".repeat(length);
+        assert!(accepts(&format!("36 @functions 57 {sled} 00 functions:")));
+    }
+    assert!(!accepts("36 @functions 57 5f5ffd functions:"));
 }
 
 #[test]

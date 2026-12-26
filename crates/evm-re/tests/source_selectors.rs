@@ -268,6 +268,122 @@ fn dispatch_continues_behind_a_state_change() {
     }
 }
 
+/// Several ways can lead to a function, and only the shortest one is needed to find it.
+#[test]
+fn what_a_call_does_on_any_way_to_a_function_counts() {
+    let is_a = format!("{} {} 14", msg_sig(), push_aligned(0xaabb_ccdd));
+    let no_value = "34 @no 57";
+    let test = format!("{is_a} @hit 57 no: 5f5ffd hit: 5f 54 5f 52 60205ff3");
+    let pure = format!("{is_a} @hit 57 no: 5f5ffd hit: 60205ff3");
+    for (name, source, expected) in [
+        (
+            "the longer way writes",
+            format!("{no_value} 5f 54 @log 57 back: {test} log: 5f 5f a0 @back 56"),
+            Mutability::Nonpayable,
+        ),
+        (
+            "the longer way reads",
+            format!("{no_value} 600435 @read 57 back: {pure} read: 33 50 @back 56"),
+            Mutability::View,
+        ),
+        (
+            "the longer way does nothing",
+            format!("{no_value} 600435 @idle 57 back: {pure} idle: 6001 50 @back 56"),
+            Mutability::Pure,
+        ),
+        (
+            "the longer way takes a value",
+            format!("5f 54 @long 57 {no_value} back: {test} long: 6001 50 @back 56"),
+            Mutability::Payable,
+        ),
+        (
+            "another function for the same selector writes",
+            format!(
+                "{no_value} 5f 54 @other 57 {test}
+                 other: {is_a} @log 57 5f5ffd log: 5f 5f a0 00"
+            ),
+            Mutability::Nonpayable,
+        ),
+        (
+            "a way goes to code that is not known",
+            format!("{no_value} 5f 54 @far 57 {test} far: 6004 35 56"),
+            Mutability::Nonpayable,
+        ),
+        // These do not get to the function.
+        (
+            "a way that writes and reverts",
+            format!("{no_value} 5f 54 @log 57 {test} log: 5f 5f a0 5f5ffd"),
+            Mutability::View,
+        ),
+        (
+            "a way that ends where any call does",
+            format!("{no_value} 5f 54 @log 57 {test} log: 5f 5f a0 00"),
+            Mutability::View,
+        ),
+        (
+            "a write behind the test",
+            format!("{no_value} {is_a} @hit 57 5f 5f a0 no: 5f5ffd hit: 5f 54 5f 52 60205ff3"),
+            Mutability::View,
+        ),
+    ] {
+        let functions = dispatch(&asm(&source)).functions;
+        assert_eq!(functions.len(), 1, "{name}");
+        assert_eq!(functions[0].mutability, expected, "{name}");
+    }
+}
+
+/// A binary search sends the call that matches nothing to the other half, which has a tail of its own.
+#[test]
+fn calls_are_compared_with_one_to_the_same_half() {
+    let is_a = format!("{} {} 14", msg_sig(), push_aligned(0x1122_3344));
+    // The boundary is just above the selector, which only the low bits of the second one tell.
+    for pivot in [
+        "5f3560e01c 6311223345".to_string(),
+        format!("{} 7f11223344{:0>56}", msg_sig(), 1),
+    ] {
+        let code = asm(&format!(
+            "34 @no 57 {pivot} 11 @low 57 no: 5f5ffd
+             low: 5f 54 @log 57 {is_a} @hit 57 5f5ffd
+             log: 5f 5f a0 00 hit: 5f 54 5f 52 60205ff3"
+        ));
+        let functions = dispatch(&code).functions;
+        assert_eq!(functions.len(), 1, "{pivot}");
+        assert_eq!(functions[0].mutability, Mutability::View, "{pivot}");
+        assert_eq!(functions[0].entry_pc, code.len() - 9, "{pivot}");
+    }
+}
+
+/// Finding the functions comes first. Where the budget for all other ways ends, a function may write.
+#[test]
+fn ways_that_were_not_followed_may_write() {
+    let test = |i: u32| {
+        let selector = push_aligned(0x0100_0000 + i);
+        format!("{} {selector} 14 @hit 57 ", msg_sig())
+    };
+    let tests: String = (0..40).map(test).collect();
+    let labels = |blocks: usize| {
+        let sled = "5b".repeat(blocks);
+        let code = asm(&format!(
+            "34 @no 57 5f 54 @long 57 {tests} no: 5f5ffd
+             hit: 5f 54 5f 52 60205ff3 long: {sled} 5f5ffd"
+        ));
+        let functions = dispatch(&code).functions;
+        assert_eq!(functions.len(), 40, "{blocks}");
+        let labels: Vec<Mutability> = functions.iter().map(|f| f.mutability).collect();
+        labels
+    };
+    assert_eq!(labels(10), [Mutability::View; 40]);
+    let labels = labels(5_000);
+    let known = (labels.iter())
+        .filter(|&&label| label == Mutability::View)
+        .count();
+    let unknown = (labels.iter())
+        .filter(|&&label| label == Mutability::Nonpayable)
+        .count();
+    assert!(known > 0 && unknown > 0, "{labels:?}");
+    assert_eq!(known + unknown, 40, "{labels:?}");
+}
+
 /// The tested function returns to a caller that writes, so `view` would be wrong.
 #[test]
 fn a_return_to_unseen_code_gets_the_weakest_label() {

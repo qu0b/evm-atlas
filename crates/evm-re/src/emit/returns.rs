@@ -8,18 +8,19 @@
 //! Each function is run from PC 0 with its selector as the only known input. The run follows both
 //! sides of every branch that it cannot decide, and records what memory holds at each `RETURN`.
 //! All of them encode the same type, so one that is understood is enough, and a path that cannot be
-//! followed only loses evidence.
+//! followed only loses evidence. That holds for paths which read the selector. Any other one proves
+//! nothing, since it could be a path of another function.
 //!
 //! Some types have the same encoding and cleanup. Those get the most common name of their group:
 //! `uint256` for `int256` and `bytes32`, `address` for `uint160`, `string` for `bytes`, and `uint8`
 //! for enums. Where the code does not show the type at all, for example because the optimizer
 //! folded the cleanup of a constant, nothing is claimed.
 
+use super::solar;
 use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
-use crate::metadata::ContractMetadata;
 use crate::selector::word::Word;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -81,8 +82,13 @@ struct Evidence {
     full: bool,
     /// Some path gives a value that fits a narrower type, so a cleanup would have been redundant.
     narrow: bool,
-    /// The bits of all constants that were not cleaned.
-    literals: Word,
+    /// The bits that constants and narrow values without a cleanup may use.
+    uncleaned: Word,
+    /// A number that was rounded to whole words is a part of this sum. The size of a text is one. That of
+    /// an array is not, since its length is multiplied.
+    rounded: bool,
+    /// The bytes by which some word was shifted left. Shifting it back is a mask.
+    shifted: u8,
 }
 
 impl Evidence {
@@ -94,14 +100,12 @@ impl Evidence {
         mixed: false,
         full: false,
         narrow: false,
-        literals: Word::ZERO,
+        uncleaned: Word::ZERO,
+        rounded: false,
+        shifted: 0,
     };
     const FULL: Self = Self {
         full: true,
-        ..Self::NONE
-    };
-    const NARROW: Self = Self {
-        narrow: true,
         ..Self::NONE
     };
 
@@ -110,6 +114,21 @@ impl Evidence {
             cleanup: Some(cleanup),
             ..Self::NONE
         }
+    }
+
+    /// A value that was not cleaned, but cannot use other bits than these.
+    fn narrow(bits: Word) -> Self {
+        Self {
+            narrow: true,
+            uncleaned: bits,
+            ..Self::NONE
+        }
+    }
+
+    /// An upper bound of the value, if it is narrow on every path.
+    fn largest(self) -> Option<Word> {
+        let is_bounded = self.narrow && !self.full && self.cleanup.is_none();
+        is_bounded.then_some(self.uncleaned)
     }
 
     fn join(self, other: Self) -> Self {
@@ -122,7 +141,13 @@ impl Evidence {
             mixed: self.mixed || other.mixed || clash,
             full: self.full || other.full,
             narrow: self.narrow || other.narrow,
-            literals: Word::apply(0x17, self.literals, other.literals).unwrap_or(Word::ZERO),
+            uncleaned: Word::apply(0x17, self.uncleaned, other.uncleaned).unwrap_or(Word::ZERO),
+            rounded: self.rounded || other.rounded,
+            shifted: if self.shifted == other.shifted {
+                self.shifted
+            } else {
+                0
+            },
         }
     }
 
@@ -142,15 +167,15 @@ impl Evidence {
             None if !self.narrow && (self.full || encoder_cleans) => return full(),
             _ => return None,
         };
-        // An uncleaned constant must be a value of the type.
-        let excess = |op, by: u16| Word::apply(op, Word::new(by.into()), self.literals);
+        // What was not cleaned must be a value of the type anyway.
+        let excess = |op, by: u16| Word::apply(op, Word::new(by.into()), self.uncleaned);
         let (fits, name) = match cleanup {
             Cleanup::Bool => (excess(0x1c, 1), "bool".to_string()),
             Cleanup::Uint(160) => (excess(0x1c, 160), "address".to_string()),
             Cleanup::Uint(bits) => (excess(0x1c, bits), format!("uint{bits}")),
             Cleanup::Int(bits) => (excess(0x1c, bits - 1), format!("int{bits}")),
             Cleanup::Bytes(len) => (excess(0x1b, 8 * len), format!("bytes{len}")),
-            Cleanup::Text => (Some(self.literals), "string".to_string()),
+            Cleanup::Text => (Some(self.uncleaned), "string".to_string()),
             Cleanup::Distance | Cleanup::Copied => return None,
         };
         (!self.full && fits == Some(Word::ZERO)).then_some(name)
@@ -174,6 +199,8 @@ enum Value {
         region: Region,
         at: usize,
         exact: bool,
+        /// As in [`Evidence`].
+        rounded: bool,
     },
     /// The sum of an address and an unknown length, computed at this PC. Storing it as the free
     /// memory pointer shows that it was one.
@@ -230,14 +257,33 @@ impl Value {
 
     fn evidence(self) -> Evidence {
         match self {
-            Self::Const(literals, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
-                literals,
+            Self::Const(uncleaned, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
+                uncleaned,
                 copied: cleanup.is_some(),
                 ..Evidence::NONE
             },
             Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
             Self::Unknown(evidence) => evidence,
+            Self::Pointer { rounded, .. } => Evidence {
+                rounded,
+                ..Evidence::FULL
+            },
             _ => Evidence::FULL,
+        }
+    }
+
+    /// The bits that may be set, if there are any that may not.
+    fn possible_bits(self) -> Option<Word> {
+        match self {
+            Self::Const(word, _) => Some(word),
+            Self::Unknown(evidence) => match evidence.cleanup {
+                Some(Cleanup::Bytes(len)) if !evidence.mixed && !evidence.full => {
+                    let all = Word::apply_unary(0x19, Word::ZERO)?;
+                    Word::apply(0x1b, Word::new(256 - 8 * u128::from(len)), all)
+                }
+                _ => evidence.largest(),
+            },
+            _ => None,
         }
     }
 
@@ -245,27 +291,30 @@ impl Value {
     fn address(self) -> Option<(Region, usize, bool)> {
         match self {
             Self::Const(word, _) => Some((Region::Fixed, small(word)?, true)),
-            Self::Pointer { region, at, exact } => Some((region, at, exact)),
+            Self::Pointer {
+                region, at, exact, ..
+            } => Some((region, at, exact)),
             _ => None,
         }
     }
 
-    fn join(self, other: Self) -> Self {
-        if self == other {
+    fn join(self, that: Self) -> Self {
+        if self == that {
             return self;
         }
         let is_pointer = |value| matches!(value, Self::Pointer { .. });
-        if (is_pointer(self) || is_pointer(other))
-            && let (Some((region, a, x)), Some((other, b, y))) = (self.address(), other.address())
+        if (is_pointer(self) || is_pointer(that))
+            && let (Some((region, a, x)), Some((other, b, y))) = (self.address(), that.address())
             && region == other
         {
             return Self::Pointer {
                 region,
                 at: a.min(b),
                 exact: x && y && a == b,
+                rounded: self.evidence().rounded || that.evidence().rounded,
             };
         }
-        Self::Unknown(self.evidence().join(other.evidence()))
+        Self::Unknown(self.evidence().join(that.evidence()))
     }
 
     fn is_nonzero(self) -> Option<bool> {
@@ -279,6 +328,10 @@ impl Value {
 
 /// Where solc keeps the free memory pointer.
 const FREE_POINTER: Value = Value::Const(Word::new(0x40), None);
+
+fn any_bits() -> Word {
+    Word::from_be_bytes([0xff; 32])
+}
 
 /// A word as a memory address or length. No call can pay for more than this.
 fn small(word: Word) -> Option<usize> {
@@ -337,6 +390,14 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
                 _ => mask_cleanup(mask).map_or(Value::FULL, Value::cleaned),
             };
         }
+        // The proxy of Safe compares the whole word with `selector << 224`. If the selectors differ, so do
+        // the words.
+        (0x14, Value::CalldataHead, Value::Const(word, _))
+        | (0x14, Value::Const(word, _), Value::CalldataHead)
+            if Word::apply(0x1c, Word::new(224), word) != Some(Word::new(selector.into())) =>
+        {
+            return Value::Const(Word::ZERO, Some(Cleanup::Bool));
+        }
         // At least four bytes of calldata.
         (0x10, Value::CalldataSize, Value::Const(c, _))
         | (0x11, Value::Const(c, _), Value::CalldataSize)
@@ -366,7 +427,9 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         return Value::End(pc);
     }
     let is = |value: Value, cleanup| value.evidence().cleanup == Some(cleanup);
-    Value::Unknown(match (op, constant) {
+    // The bits that are left of any word.
+    let narrow = |op, a, b| Evidence::narrow(Word::apply(op, a, b).unwrap_or(any_bits()));
+    let result = match (op, constant) {
         _ if is_comparison => Evidence::cleaned(Cleanup::Bool),
         (0x01 | 0x03, Some(_)) if is(a, Cleanup::Distance) || is(b, Cleanup::Distance) => {
             Evidence::cleaned(Cleanup::Distance)
@@ -374,7 +437,7 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         (0x16 | 0x17, None) if is(a, Cleanup::Bool) && is(b, Cleanup::Bool) => {
             Evidence::cleaned(Cleanup::Bool)
         }
-        (0x16, Some(mask)) => mask_cleanup(mask).map_or(Evidence::NARROW, Evidence::cleaned),
+        (0x16, Some(mask)) => mask_cleanup(mask).map_or(Evidence::narrow(mask), Evidence::cleaned),
         (0x0b, _) => match a.word().and_then(small) {
             Some(last @ 0..31) => Evidence::cleaned(Cleanup::Int(8 * (last as u16 + 1))),
             _ => Evidence::FULL,
@@ -384,13 +447,44 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
             let other = if a.word().is_some() { b } else { a };
             return other;
         }
+        (0x1b, _) if shifted_bytes(a).is_some() => Evidence {
+            shifted: shifted_bytes(a).unwrap_or(0),
+            ..narrow(op, a.word().unwrap_or(Word::ZERO), any_bits())
+        },
+        // What is left of a word that was shifted by as much in the other direction before.
+        (0x1c | 0x1d, _) if shifted_bytes(a).is_some_and(|by| by == b.evidence().shifted) => {
+            let bits = 256 - 8 * u16::from(b.evidence().shifted);
+            Evidence::cleaned(if op == 0x1c {
+                Cleanup::Uint(bits)
+            } else {
+                Cleanup::Int(bits)
+            })
+        }
         // Moving a packed field to either end of the word leaves the other bits zero.
-        (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => Evidence::NARROW,
-        (0x04, _) if b.word().is_some_and(is_byte_shift) => Evidence::NARROW,
-        (0x02, Some(factor)) if is_byte_shift(factor) => Evidence::NARROW,
-        (0x1a, _) => Evidence::NARROW,
+        (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => {
+            narrow(op, a.word().unwrap_or(Word::ZERO), any_bits())
+        }
+        (0x04, Some(factor)) if b.word().is_some_and(is_byte_shift) => {
+            narrow(op, any_bits(), factor)
+        }
+        (0x02, Some(factor)) if is_byte_shift(factor) => narrow(op, any_bits(), factor),
+        (0x1a, _) => Evidence::narrow(Word::new(0xff)),
         _ => Evidence::FULL,
+    };
+    Value::Unknown(Evidence {
+        rounded: match op {
+            0x16 => is_rounding(a, b),
+            0x01 | 0x03 => a.evidence().rounded || b.evidence().rounded,
+            _ => false,
+        },
+        ..result
     })
+}
+
+/// The distance of a shift by less than a word, if that is whole bytes.
+fn shifted_bytes(by: Value) -> Option<u8> {
+    let bits = by.word().and_then(small).filter(|by| by % 8 == 0)?;
+    (1..32).contains(&(bits / 8)).then_some((bits / 8) as u8)
 }
 
 /// `2**8`, `2**16`, ...: how compilers before Constantinople shift by whole bytes.
@@ -409,9 +503,23 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
         _ => return None,
     };
     let (region, at, exact) = pointer.address()?;
+    let rounded = a.evidence().rounded || b.evidence().rounded;
+    let unknown = Value::Unknown(Evidence {
+        rounded,
+        ..Evidence::FULL
+    });
     let moved = |at: Option<usize>, exact| {
-        at.map_or(Value::FULL, |at| Value::Pointer { region, at, exact })
+        at.map_or(unknown, |at| Value::Pointer {
+            region,
+            at,
+            exact,
+            rounded,
+        })
     };
+    let distance = Value::Unknown(Evidence {
+        rounded,
+        ..Evidence::cleaned(Cleanup::Distance)
+    });
     // A number, or a small negative one.
     let forward = other.word().and_then(small);
     let back = (other.word())
@@ -422,7 +530,7 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
             (Some(n), _) => moved(at.checked_add(n), exact),
             (_, Some(n)) => moved(at.checked_sub(n), exact),
             // Two addresses are never added.
-            _ if other.address().is_some() => Value::FULL,
+            _ if other.address().is_some() => unknown,
             _ => moved(Some(at), false),
         },
         0x03 if pointer_on_top => match (other, forward, back) {
@@ -431,19 +539,24 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
                     region: from,
                     at: start,
                     exact: known,
+                    ..
                 },
                 ..,
             ) if from == region => match at.checked_sub(start) {
                 Some(distance) if exact && known => Value::number(distance),
-                _ => Value::cleaned(Cleanup::Distance),
+                _ => distance,
             },
-            (Value::Pointer { .. }, ..) => Value::cleaned(Cleanup::Distance),
+            (Value::Pointer { .. }, ..) => distance,
             (_, Some(n), _) if region == Region::Fixed && exact && at >= n && n >= 0x80 => {
                 Value::number(at - n)
             }
             (_, Some(n), _) => moved(at.checked_sub(n), exact),
             (_, _, Some(n)) => moved(at.checked_add(n), exact),
-            _ => Value::FULL,
+            // The last word of a text begins `length & 31` bytes in front of its end.
+            _ => match other.evidence().largest().and_then(small) {
+                Some(n) => moved(at.checked_sub(n), false),
+                None => unknown,
+            },
         },
         // Allocations are aligned, so rounding only concerns the distance.
         0x16 if back == Some(32) => moved(Some(at & !31), exact),
@@ -575,12 +688,22 @@ struct Machine {
     /// A length was rounded to whole words since the last offset of a dynamic result was stored.
     /// Only `bytes` and `string` need that.
     rounded: bool,
+    /// Solar rounds the length of a text before it stores the offset, and none of an array. So a
+    /// rounding from before may belong to the result, or to something else.
+    may_be_rounded: bool,
+    /// The selector was read, so all branches that depend on it are decided. Without that, a path may
+    /// belong to any other function.
+    selected: bool,
+    /// Another contract was called or created. Until then, `RETURNDATASIZE` is zero.
+    called: bool,
 }
 
 /// What a call can return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Returned {
     Words(Vec<Evidence>),
+    /// As many words, one of which could also be the offset of something that is not understood.
+    Ambiguous(Vec<Evidence>),
     /// `bytes` or `string`.
     Text,
     /// A dynamic array. `words` is the encoded size of its elements, if that is known and could be a
@@ -612,6 +735,7 @@ impl Machine {
                 region,
                 at,
                 exact: true,
+                rounded: false,
             };
         }
         self.allocate(pc)
@@ -624,6 +748,7 @@ impl Machine {
             region,
             at: 0,
             exact: true,
+            rounded: false,
         };
         self.memory.forget_allocation(region);
         for value in self.stack.iter_mut().chain(self.memory.cells.values_mut()) {
@@ -649,10 +774,14 @@ impl Machine {
         }
         self.memory.join(&other.memory);
         self.rounded |= other.rounded;
+        self.may_be_rounded |= other.may_be_rounded;
+        self.selected &= other.selected;
+        self.called |= other.called;
     }
 
     /// Read the result that `RETURN(from, len)` hands to the caller.
     fn returned(&self, from: Value, len: Value) -> Returned {
+        let is_rounded = len.evidence().rounded;
         let len = match len {
             Value::Const(word, _) => match small(word) {
                 Some(0) => return Returned::Words(Vec::new()),
@@ -667,21 +796,30 @@ impl Machine {
         let cell = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
         let starts_dynamic =
             matches!(cell(0), Some(Value::Const(word, None)) if *word == Word::new(32));
+        let words = len.filter(|len| len / 32 <= MAX_RETURNED_WORDS).map(|len| {
+            let words = (0..len / 32).map(|i| cell(i).copied());
+            words.collect::<Vec<_>>()
+        });
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            return self.returned_dynamic(region, start, len);
+            let returned = self.returned_dynamic(region, start, len, is_rounded);
+            return match words {
+                Some(words) if returned == Returned::Unclear => {
+                    Returned::Ambiguous(words.into_iter().map(evidence_of).collect())
+                }
+                _ => returned,
+            };
         }
-        match len {
-            Some(len) if len / 32 <= MAX_RETURNED_WORDS => {
-                let words: Vec<_> = (0..len / 32)
-                    .map(|i| cell(i).copied().unwrap_or(Value::FULL))
-                    .collect();
-                returned_words(&words).map_or(Returned::Unclear, Returned::Words)
-            }
-            _ => Returned::Unclear,
-        }
+        words.map_or(Returned::Unclear, |words| returned_words(&words))
     }
 
-    fn returned_dynamic(&self, region: Region, start: usize, len: Option<usize>) -> Returned {
+    /// `is_rounded` if the size of the result was rounded to whole words.
+    fn returned_dynamic(
+        &self,
+        region: Region,
+        start: usize,
+        len: Option<usize>,
+        is_rounded: bool,
+    ) -> Returned {
         let data = start + 0x40;
         let end = len.map_or(usize::MAX, |len| start + len);
         let words = len.map(|len| len / 32 - 2);
@@ -725,33 +863,46 @@ impl Machine {
                 Returned::Unclear
             };
         }
-        if self.rounded && could_be_text {
+        if is_rounded && could_be_text {
             return Returned::Text;
         }
         // Elements of several words are stored at several distances from the loop's pointer.
-        if self.rounded || is_empty || beyond.len() > 1 {
+        if self.rounded || self.may_be_rounded || is_empty || beyond.len() > 1 {
             return Returned::Unclear;
         }
         Returned::Array { element, words }
     }
 }
 
+/// What a returned word shows. Without one, nothing is known to be stored there.
+fn evidence_of(word: Option<Value>) -> Evidence {
+    word.unwrap_or(Value::FULL).evidence()
+}
+
 /// The results in `words`, which may have texts of a known size among them. Those are encoded as the
-/// offset of their length and bytes, which follow behind all results. `None` if a word could be the
-/// offset of something else, such as an array.
-fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
-    let number = |i: usize| words.get(i)?.word().and_then(small);
+/// offset of their length and bytes, which follow behind all results.
+fn returned_words(words: &[Option<Value>]) -> Returned {
+    let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
     // The first offset is the size of all results.
     let results = (0..words.len()).find_map(|i| {
         let results = number(i).filter(|n| n % 32 == 0)? / 32;
         let len = number(results).filter(|_| results > i)?;
         (results + 1 + len.div_ceil(32) <= words.len()).then_some(results)
     });
-    let mut types: Vec<_> = words.iter().map(|word| word.evidence()).collect();
+    let types: Vec<_> = words.iter().copied().map(evidence_of).collect();
     let Some(results) = results else {
-        return Some(types);
+        return Returned::Words(types);
     };
-    types.truncate(results);
+    match with_texts(words, types[..results].to_vec()) {
+        Some(types) => Returned::Words(types),
+        None => Returned::Ambiguous(types),
+    }
+}
+
+/// `types` of the results at the start of `words`, where the other words are the texts among them.
+fn with_texts(words: &[Option<Value>], mut types: Vec<Evidence>) -> Option<Vec<Evidence>> {
+    let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
+    let results = types.len();
     let mut next = results;
     for (i, result) in types.iter_mut().enumerate() {
         if number(i) != Some(32 * next) || next == words.len() {
@@ -763,10 +914,14 @@ fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
         if len < 2 || end > words.len() {
             return None;
         }
-        // Bytes behind the end of a text are zero.
-        let unused = (8 * (len.next_multiple_of(32) - len)) as u128;
-        let last = words[end - 1].word().unwrap_or(Word::ZERO);
-        if Word::apply(0x1b, Word::new(256 - unused), last).is_some_and(|w| w != Word::ZERO) {
+        // Bytes behind the end of a text are zero. That does not show where it was copied, but whoever stores
+        // a word that may have others there does not encode a text.
+        let unused = 8 * (len.next_multiple_of(32) - len) as u128;
+        let is_longer = |last: Value| match last.possible_bits() {
+            Some(bits) => Word::apply(0x1b, Word::new(256 - unused), bits) != Some(Word::ZERO),
+            None => !last.evidence().copied,
+        };
+        if unused > 0 && words[end - 1].is_some_and(is_longer) {
             return None;
         }
         *result = Evidence::cleaned(Cleanup::Text);
@@ -777,7 +932,7 @@ fn returned_words(words: &[Value]) -> Option<Vec<Evidence>> {
 
 /// What the compiler that built the code is known to do.
 #[derive(Debug, Clone, Copy)]
-struct Compiler {
+pub(super) struct Compiler {
     /// The code that encodes a result cleans it, whatever happened to the value before.
     ///
     /// solc 0.8.2 got an inliner, which can move a value into the block that encodes it, and then the
@@ -786,42 +941,61 @@ struct Compiler {
     /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
     /// v1 copies them as they are.
     cleans_elements: bool,
+    pub(super) is_solar: bool,
 }
 
 impl Compiler {
-    /// `None` if this is not solc. Others return words as they are; see [`vyper`] for what shows there.
+    /// The compiler of `code`, which `analysis` describes. `None` if this is neither solc nor Solar.
+    pub(super) fn of(code: &[u8], analysis: &ContractAnalysis) -> Option<Self> {
+        let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = Program {
+            code,
+            insns: &insns,
+            cfg: &cfg,
+            is_solar: false,
+        };
+        Self::detect(analysis, &program)
+    }
+
+    /// `None` if this is neither solc nor Solar, which compiles Solidity too. Others return words as
+    /// they are; see [`vyper`] for what shows there.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
-        if name.is_some_and(|name| name != "solc")
-            || (name.is_none() && !program.sets_free_pointer())
-        {
+        let sets_free_pointer = program.sets_free_pointer();
+        let is_solar = match name {
+            Some(name) => name == "solar",
+            // Most contracts of Solar on mainnet have no metadata.
+            None => {
+                metadata.is_none() && !sets_free_pointer && solar::built(program.insns, program.cfg)
+            }
+        };
+        if is_solar {
+            // It cleans a value where it is loaded, elements too, and its encoder relies on that.
+            return Some(Self {
+                encoder_cleans: false,
+                cleans_elements: true,
+                is_solar,
+            });
+        }
+        if name != Some("solc") && !(name.is_none() && sets_free_pointer) {
             return None;
         }
-        let names_version = |m: &ContractMetadata| m.keys.iter().any(|key| key == "solc");
-        let version = match metadata {
-            Some(m) if names_version(m) => m.compiler_version.as_deref().and_then(version_number),
-            // Metadata without a version is older than 0.5.9.
-            _ => name.map(|_| ([0, 0, 0], true)),
-        };
+        let version = metadata.and_then(|m| {
+            if m.keys.iter().any(|key| key == "solc") {
+                return m.compiler_version.as_deref().and_then(version_number);
+            }
+            // solc before 0.5.9 names no version. With any other key, nobody knows who wrote this.
+            let is_old = |key: &String| matches!(key.as_str(), "bzzr0" | "experimental");
+            m.keys.iter().all(is_old).then_some(([0, 0, 0], true))
+        });
         Some(Self {
             encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
             cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
+            is_solar,
         })
     }
-}
-
-/// Whether solc built `code`, which `analysis` describes. Without metadata, its free memory pointer
-/// gives it away.
-pub(super) fn is_solc(code: &[u8], analysis: &ContractAnalysis) -> bool {
-    let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
-    let cfg = ControlFlowGraph::build(&insns);
-    let program = Program {
-        code,
-        insns: &insns,
-        cfg: &cfg,
-    };
-    Compiler::detect(analysis, &program).is_some()
 }
 
 /// The number in a version of solc, and whether it is the release with that number and not a build from
@@ -840,10 +1014,11 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     let name = |evidence: Evidence| evidence.type_name(compiler);
     let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
     let mut words: Option<Vec<Evidence>> = None;
-    let (mut texts, mut arrays) = (false, Vec::new());
+    let (mut texts, mut arrays, mut doubts) = (false, Vec::new(), Vec::new());
     for returned in observed {
         match returned {
             Returned::Unclear => {}
+            Returned::Ambiguous(words) => doubts.push(words),
             Returned::Nested => return None,
             Returned::Text => texts = true,
             Returned::Array { element, words } => arrays.push((*element, *words)),
@@ -858,12 +1033,27 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
             },
         }
     }
+    // If the results are as many words, these are values of the same types.
+    if let Some(known) = &mut words {
+        let len = known.len();
+        for doubt in doubts.iter().filter(|doubt| doubt.len() == len) {
+            for (known, doubt) in known.iter_mut().zip(*doubt) {
+                *known = known.join(*doubt);
+            }
+        }
+    }
     match (words, texts, arrays.is_empty()) {
         (Some(words), false, true) => {
             Some(words.into_iter().map(|w| or_unknown(name(w))).collect())
         }
         (None, true, true) => Some(vec!["string".to_string()]),
         (None, false, false) => {
+            // An array whose length is not known has several sizes. With only one, these are a few words, and
+            // the first of them is 32 by chance.
+            let size = arrays.first()?.1;
+            if size.is_some() && arrays.iter().all(|(_, words)| *words == size) {
+                return None;
+            }
             // Unrolled rounds of a loop show the size of an element.
             let sizes = arrays.iter().filter_map(|(_, words)| *words);
             if sizes.reduce(gcd).is_some_and(|size| size > 1) {
@@ -888,6 +1078,7 @@ struct Program<'a> {
     code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
+    is_solar: bool,
 }
 
 /// States seen at one block and set of return addresses.
@@ -973,7 +1164,10 @@ impl Program<'_> {
                 match step {
                     Step::Next => {}
                     Step::Return(returned) => {
-                        if observed.len() < MAX_OBSERVED && !observed.contains(&returned) {
+                        if machine.selected
+                            && observed.len() < MAX_OBSERVED
+                            && !observed.contains(&returned)
+                        {
                             observed.push(returned);
                         }
                         next.clear();
@@ -1030,6 +1224,7 @@ impl Program<'_> {
             return Step::Next;
         }
         let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
+        machine.called |= may_return_data(op.byte);
         let result = match (op.byte, inputs.as_slice()) {
             (0x00 | 0xfe | 0xff, _) => {
                 return if op.byte == 0x00 {
@@ -1042,10 +1237,12 @@ impl Program<'_> {
             (0xfd, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, Value::number(1)),
             (0x57, &[target, condition]) => return Step::Jump(target, condition),
-            // An enum is not cleaned but checked: a value past its last member is an error.
+            // An enum is not cleaned but checked: a value past its last member is an error. Solar also
+            // drops the cleanup of a value that was compared with the largest one of its type.
             (0x10 | 0x11, &[value @ Value::Unknown(evidence), Value::Const(members, _)])
             | (0x10 | 0x11, &[Value::Const(members, _), value @ Value::Unknown(evidence)])
-                if members <= Word::new(256) =>
+                if members <= Word::new(256)
+                    || (self.is_solar && mask_cleanup(members).is_some()) =>
             {
                 let checked = Value::Unknown(Evidence {
                     early: evidence.early && evidence.cleanup != Some(Cleanup::Uint(8)),
@@ -1068,7 +1265,16 @@ impl Program<'_> {
                     } else {
                         (a, b)
                     };
-                binary(op.byte, a, b, selector, insn.pc)
+                let result = binary(op.byte, a, b, selector, insn.pc);
+                machine.selected |= match (a, b) {
+                    // If this is not decided, the constant starts with the selector.
+                    (Value::CalldataHead, Value::Const(..))
+                    | (Value::Const(..), Value::CalldataHead) => {
+                        op.byte == 0x14 || result.word().is_some()
+                    }
+                    _ => false,
+                };
+                result
             }
             (0x15, &[value]) => match value.is_nonzero() {
                 Some(nonzero) => Value::Const(Word::from_bool(!nonzero), Some(Cleanup::Bool)),
@@ -1079,9 +1285,11 @@ impl Program<'_> {
                 None => Value::FULL,
             },
             // Addresses need no cleanup, and the optimizer knows.
-            (0x30 | 0x32 | 0x33 | 0x41, _) => Value::cleaned(Cleanup::Uint(160)),
+            (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => Value::cleaned(Cleanup::Uint(160)),
             (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
             (0x36, _) => Value::CalldataSize,
+            // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
+            (0x3d, _) if !machine.called => Value::number(0),
             (0x58, _) => Value::number(insn.pc),
             (0x51, &[from]) if from.word() == Some(Word::new(0x40)) => machine.free_memory(insn.pc),
             (0x51, &[from]) => machine.memory.load(from).copied(),
@@ -1091,6 +1299,7 @@ impl Program<'_> {
             }
             (0x52, &[to, value]) => {
                 if value == Value::number(32) {
+                    machine.may_be_rounded |= self.is_solar && machine.rounded;
                     machine.rounded = false;
                 }
                 machine.memory.store(to, value);
@@ -1170,6 +1379,11 @@ impl Program<'_> {
     }
 }
 
+/// Whether this runs other code, which can leave data behind that it returned.
+pub(super) fn may_return_data(op: u8) -> bool {
+    matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa)
+}
+
 /// Whether `AND(a, b)` rounds a length that is not known to whole words, or takes the remainder.
 fn is_rounding(a: Value, b: Value) -> bool {
     let is_mask = |value: Value| {
@@ -1208,14 +1422,16 @@ fn return_types_within(
     let mut types = BTreeMap::new();
     let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
     let cfg = ControlFlowGraph::build(&insns);
-    let program = Program {
+    let mut program = Program {
         code,
         insns: &insns,
         cfg: &cfg,
+        is_solar: false,
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return vyper::types(code, analysis).map_or(types, |found| found.returns);
     };
+    program.is_solar = compiler.is_solar;
     for function in &analysis.dispatch.functions {
         let digits = function.selector.trim_start_matches("0x");
         let Ok(selector) = u32::from_str_radix(digits, 16) else {
@@ -1236,6 +1452,150 @@ fn return_types_within(
 mod tests {
     use super::*;
     use crate::analyze_bytecode;
+
+    const NOTHING_KNOWN: Compiler = Compiler {
+        encoder_cleans: false,
+        cleans_elements: false,
+        is_solar: false,
+    };
+    const OLD: Compiler = Compiler {
+        encoder_cleans: true,
+        ..NOTHING_KNOWN
+    };
+
+    /// What only one of two paths shows still counts, whichever of them comes first.
+    #[test]
+    fn a_doubt_on_one_path_is_a_doubt_about_the_result() {
+        let byte = Evidence::cleaned(Cleanup::Uint(8));
+        let early = Evidence {
+            early: true,
+            ..byte
+        };
+        let copied = Evidence {
+            copied: true,
+            ..Evidence::NONE
+        };
+        let checked = Evidence {
+            checked: true,
+            ..Evidence::NONE
+        };
+        let mixed = byte.join(Evidence::cleaned(Cleanup::Uint(16)));
+        for (certain, name, doubt) in [
+            (byte, "uint8", early),
+            (byte, "uint8", mixed),
+            (byte, "uint8", Evidence::FULL),
+            (Evidence::FULL, "uint256", copied),
+            (Evidence::FULL, "uint256", checked),
+            (Evidence::FULL, "uint256", Evidence::narrow(Word::ONE)),
+        ] {
+            let of = |evidence: Evidence| evidence.type_name(NOTHING_KNOWN);
+            assert_eq!(of(certain).as_deref(), Some(name));
+            assert_eq!(of(certain.join(certain)).as_deref(), Some(name));
+            assert_eq!(of(certain.join(doubt)), None, "{certain:?} {doubt:?}");
+            assert_eq!(of(doubt.join(certain)), None, "{doubt:?} {certain:?}");
+        }
+    }
+
+    /// Both paths have to read the selector, and one that called another contract is enough.
+    #[test]
+    fn merged_paths_keep_what_makes_them_uncertain() {
+        for (one, other) in [(false, true), (true, false), (true, true), (false, false)] {
+            let path = |fact| Machine {
+                may_be_rounded: fact,
+                selected: fact,
+                called: fact,
+                ..Machine::default()
+            };
+            let mut merged = path(one);
+            merged.join(&path(other));
+            assert_eq!(merged.may_be_rounded, one || other);
+            assert_eq!(merged.selected, one && other);
+            assert_eq!(merged.called, one || other);
+        }
+    }
+
+    /// A word that only one path stored may be anything on the other one.
+    #[test]
+    fn merged_memory_has_the_words_of_both_paths() {
+        let bool = Value::cleaned(Cleanup::Bool);
+        let path = |words: &[usize]| {
+            let mut memory = Memory::default();
+            for &at in words {
+                memory.store(Value::number(at), bool);
+            }
+            memory
+        };
+        for (one, other) in [([0x80, 0xa0], [0x80, 0xc0]), ([0x80, 0xc0], [0x80, 0xa0])] {
+            let mut merged = path(&one);
+            merged.join(&path(&other));
+            assert_eq!(merged.load(Value::number(0x80)), bool);
+            assert_eq!(merged.load(Value::number(0xa0)), Value::FULL);
+            assert_eq!(merged.load(Value::number(0xc0)), Value::FULL);
+        }
+    }
+
+    /// Shifting back is a mask only if every path shifted by as much before.
+    #[test]
+    fn paths_with_different_shifts_show_no_mask() {
+        let shift = |op, bytes: usize, value| binary(op, Value::number(8 * bytes), value, 0, 0);
+        let left = |bytes| shift(0x1b, bytes, Value::FULL).evidence();
+        let back = |evidence| shift(0x1c, 12, Value::Unknown(evidence)).evidence().cleanup;
+        assert_eq!(back(left(12).join(left(12))), Some(Cleanup::Uint(160)));
+        for other in [left(11), left(0), Evidence::narrow(any_bits())] {
+            assert_eq!(back(left(12).join(other)), None);
+            assert_eq!(back(other.join(left(12))), None);
+        }
+    }
+
+    /// An encoder that always cleans shows a whole word by not cleaning, unless there is another reason.
+    #[test]
+    fn a_missing_cleanup_is_a_whole_word_only_without_doubt() {
+        let early = Evidence {
+            early: true,
+            ..Evidence::cleaned(Cleanup::Uint(8))
+        };
+        let compared = Evidence {
+            checked: true,
+            ..early
+        };
+        for (evidence, expected) in [
+            (Evidence::NONE, Some("uint256")),
+            (early, Some("uint256")),
+            (compared, None),
+            (Evidence::narrow(Word::ONE), None),
+        ] {
+            let name = evidence.type_name(OLD);
+            assert_eq!(name.as_deref(), expected, "{evidence:?}");
+            assert_eq!(evidence.type_name(NOTHING_KNOWN), None, "{evidence:?}");
+        }
+    }
+
+    /// A constant without a cleanup has to be a value of the type that the other paths show.
+    #[test]
+    fn a_constant_must_fit_the_type() {
+        let bit = |n: u16| Word::apply(0x1b, Word::new(n.into()), Word::ONE).unwrap();
+        for (cleanup, name, highest, too_high) in [
+            (Cleanup::Bool, "bool", 0, 1),
+            (Cleanup::Uint(8), "uint8", 7, 8),
+            (Cleanup::Uint(160), "address", 159, 160),
+            // The highest bit of an `intN` is its sign.
+            (Cleanup::Int(24), "int24", 22, 23),
+            // Bytes are aligned to the left, so here a bit can be too low.
+            (Cleanup::Bytes(4), "bytes4", 224, 223),
+            (Cleanup::Bytes(20), "bytes20", 96, 95),
+        ] {
+            let with = |n: u16| {
+                let constant = Evidence {
+                    uncleaned: bit(n),
+                    ..Evidence::NONE
+                };
+                let joined = Evidence::cleaned(cleanup).join(constant);
+                joined.type_name(NOTHING_KNOWN)
+            };
+            assert_eq!(with(highest).as_deref(), Some(name));
+            assert_eq!(with(too_high), None, "{name}");
+        }
+    }
 
     /// A contract in the manner of solc whose functions all run `body`, which starts at the returned PC.
     fn contract(functions: u32, body: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
