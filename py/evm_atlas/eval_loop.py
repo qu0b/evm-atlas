@@ -29,6 +29,7 @@ from typing import Any
 from Crypto.Hash import keccak
 
 from .code_truth import OPERATIONS, score_code
+from .slot_trace import is_library
 from .split import (
     MIN_BLIND_STRATUM,
     blind_strata,
@@ -266,6 +267,44 @@ def attainable_hashes(declared: set[str], code: bytes) -> set[str]:
     }
 
 
+def _with_struct_names(item: Any) -> Any:
+    """Write the struct parameters of a function like the ABI of a library writes its enums."""
+    if not isinstance(item, dict) or item.get("type") != "function":
+        return item
+    inputs = item.get("inputs")
+    if not isinstance(inputs, list):
+        return item
+    named = []
+    for param in inputs:
+        internal = param.get("internalType") if isinstance(param, dict) else None
+        if canonical_abi_type(param).startswith("(") and str(internal).startswith("struct "):
+            param = {**param, "type": internal.removeprefix("struct ")}
+        named.append(param)
+    return item if named == inputs else {**item, "inputs": named}
+
+
+def as_hashed(abi: Any, code: bytes | None) -> Any:
+    """Return an ABI whose functions hash to the selectors that the code has.
+
+    A library's functions are hashed with the names of structs, `total(Orders.Order)`, for which its
+    ABI lists the members. Contracts, and the events and errors of libraries, hash the members.
+
+    Libraries built with via-IR do not start like others. They are known by a selector: the code has
+    the one with the name, and not the one with the members.
+    """
+    if not isinstance(abi, list) or code is None:
+        return abi
+    named = [_with_struct_names(item) for item in abi]
+    changed = [(old, new) for old, new in zip(abi, named, strict=True) if old is not new]
+    if not changed:
+        return abi
+    selectors = [[keccak256_hex(abi_signature(f))[:10] for f in pair] for pair in changed]
+    present = attainable_hashes({s for pair in selectors for s in pair}, code)
+    if is_library(code) or any(new in present and old not in present for old, new in selectors):
+        return named
+    return abi
+
+
 def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int | None:
     """Count declared hashes that analysis could recover: already found, or a constant in `code`."""
     return None if code is None else len(attainable_hashes(declared, code) | found)
@@ -285,8 +324,9 @@ def evaluate_contract(
 ) -> tuple[ContractEvalResult, dict[str, dict[str, int]]]:
     """Score one contract offline without touching SQLite.
 
-    Runtime bytecode is only needed for the attainable counts and for scoring operations, which also
-    takes the number of `own_instructions`. Scoring storage takes the compiler's `storageLayout`.
+    Runtime bytecode is only needed for the attainable counts, for the selectors of libraries, and
+    for scoring operations, which also takes the number of `own_instructions`. Scoring storage takes
+    the compiler's `storageLayout`.
 
     Returns the per-contract result and a mutability confusion matrix mapping
     `expected_mutability -> {predicted_mutability: count}` over matched selectors.
@@ -296,6 +336,7 @@ def evaluate_contract(
     gt_err_map: dict[str, str] = {}
     gt_fallback = False
 
+    abi = as_hashed(abi, code)
     if isinstance(abi, list):
         for item in abi:
             if not isinstance(item, dict):

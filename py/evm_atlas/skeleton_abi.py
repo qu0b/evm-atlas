@@ -83,14 +83,19 @@ def _repeated(runs: list[tuple[str, int]], times: int) -> list[tuple[str, int]]:
     return runs * times
 
 
-def _elementary(param: dict[str, Any]) -> Any:
-    """The type of a parameter, also in a library, whose ABI names contracts, enums, and pointers."""
+def elementary_type(param: dict[str, Any]) -> Any:
+    """The type of a parameter, also of a library, where contracts, enums, and pointers have names.
+
+    `as_hashed` adds the names of structs.
+    """
     declared, internal = param.get("type"), param.get("internalType")
     if not isinstance(declared, str):
         return declared
     if declared.endswith(" storage"):
         return "uint256"
-    for kind, name in (("contract", "address"), ("enum", "uint8")):
+    kinds = [("contract", "address"), ("enum", "uint8")]
+    kinds += [("struct", "tuple")] * ("components" in param)
+    for kind, name in kinds:
         if internal == f"{kind} {declared}":
             return name + _ARRAY.fullmatch(declared)[2]
     return declared
@@ -99,7 +104,7 @@ def _elementary(param: dict[str, Any]) -> Any:
 def _encoded(param: Any) -> tuple[list[tuple[str, int]], bool]:
     """Return what one parameter puts into the sequence it is part of, and whether it is dynamic."""
     base, dimensions = _ARRAY.fullmatch(
-        canonical_abi_type({**param, "type": _elementary(param), "components": []})
+        canonical_abi_type({**param, "type": elementary_type(param), "components": []})
     ).groups()
     if base == "()":
         members = [_encoded(member) for member in param.get("components") or []]

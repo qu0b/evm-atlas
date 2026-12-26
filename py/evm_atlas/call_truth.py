@@ -23,7 +23,7 @@ from typing import Any
 from .activity_truth import CALLS, embedded_compiler, frames
 from .compile_rate import compile_skeleton, emit
 from .rpc import ArchiveRpcClient
-from .skeleton_abi import declared_types
+from .skeleton_abi import declared_types, elementary_type
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
 
 _WORKERS = 12
@@ -55,6 +55,8 @@ def _sequence(members: list[Shape]) -> int | None:
 def shape(param: dict[str, Any]) -> Shape:
     """Return how the value of an ABI parameter is laid out."""
     name = param["type"]
+    if not name.endswith(" storage"):  # a slot, and any other than the caller's means nothing
+        name = elementary_type(param)
     if array := _ARRAY.fullmatch(name):
         element = shape({**param, "type": array[1]})
         if not array[2]:

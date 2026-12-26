@@ -29,7 +29,7 @@ from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, 
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
 from .compile_rate import Compiled, compile_skeleton, emit
-from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .eval_loop import VIA_IR_SQL, as_hashed, compiler_stratum
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
@@ -566,7 +566,10 @@ def evaluate_behavior(
         codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
         strata = {codehash: verified[codehash][2] for codehash in chosen}
         block = block or rpc.block_number() - _DEPTH
-        known = {c: (verified[c][0], json.loads(verified[c][1]), codes[c]) for c in chosen}
+        known = {
+            c: (verified[c][0], as_hashed(json.loads(verified[c][1]), codes[c]), codes[c])
+            for c in chosen
+        }
         calls = calls_from_abi(rpc, known, block)
         progress(f"calls to {len(calls)} contracts made up in front of block {block}")
     else:

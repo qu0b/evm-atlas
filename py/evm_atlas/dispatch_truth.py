@@ -27,7 +27,7 @@ from typing import Any, NamedTuple
 from .abi_calls import is_address
 from .activity_truth import embedded_compiler
 from .behavior_truth import choose_evenly
-from .eval_loop import VIA_IR_SQL, abi_signature, compiler_stratum
+from .eval_loop import VIA_IR_SQL, abi_signature, as_hashed, compiler_stratum
 from .rpc import ArchiveRpcClient, RpcError
 from .split import (
     blind_strata,
@@ -294,7 +294,7 @@ def evaluate_dispatch(
         code = decompress_code(packed)
         functions = (json.loads(analysis).get("dispatch") or {}).get("functions") or []
         found = {function["selector"].lower() for function in functions}
-        declared = declared_selectors(json.loads(abi)) if abi else {}
+        declared = declared_selectors(as_hashed(json.loads(abi), code)) if abi else {}
         asked = found ^ set(declared)
         exist = answered(rpc, address.lower(), code, asked, found | set(declared), at)
         counts = Counter(contracts=1, found=len(found), in_abi=len(found & set(declared)))

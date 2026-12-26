@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .eval_loop import STORAGE_LAYOUT_SQL, VIA_IR_SQL, compiler_stratum
+from .eval_loop import STORAGE_LAYOUT_SQL, VIA_IR_SQL, as_hashed, compiler_stratum
 from .skeleton_abi import (
     score_consistency,
     score_interface,
@@ -25,7 +25,7 @@ from .skeleton_storage import (
     storage_type_differences,
     summarize_storage_types,
 )
-from .split import MIN_BLIND_STRATUM, blind_strata, is_blind
+from .split import MIN_BLIND_STRATUM, blind_strata, decompress_code, is_blind
 
 _SOLC_TIMEOUT_SECONDS = 180
 # The emitter says so in the header of a skeleton that the legacy code generator cannot compile.
@@ -134,7 +134,7 @@ def measure_compile_rate(
         blind = is_blind(conn)
         rows = conn.execute(
             f"SELECT gt.codehash, gt.compiler_version, gt.compiler, {VIA_IR_SQL}, gt.abi_json, "
-            f"b.analysis_json, {STORAGE_LAYOUT_SQL} FROM verified_ground_truth gt "
+            f"b.analysis_json, {STORAGE_LAYOUT_SQL}, b.bytecode_zstd FROM verified_ground_truth gt "
             "JOIN bytecodes b USING (codehash) ORDER BY gt.codehash"
         ).fetchall()
     finally:
@@ -167,7 +167,8 @@ def measure_compile_rate(
     storage_differences: Counter[str] = Counter()
     for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
         outcome = skeleton.error
-        abi, analysis = json.loads(row[4]), json.loads(row[5])
+        abi = as_hashed(json.loads(row[4]), decompress_code(row[7]) if row[7] else None)
+        analysis = json.loads(row[5])
         layouts = json.loads(row[6] or "null"), skeleton.storage_layout, analysis
         interfaces.setdefault(published[stratum], Counter()).update(
             score_interface(abi, skeleton.abi)
