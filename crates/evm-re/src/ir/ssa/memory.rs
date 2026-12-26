@@ -78,6 +78,9 @@ pub(super) struct Target {
     pub(super) at: Address,
     /// `None` if it is not known.
     len: Option<usize>,
+    /// The same as it was before it was taken for something behind a pointer. What was written at a known distance
+    /// from here stays if this does not reach it.
+    own: (Address, Option<usize>),
     /// The smallest and the largest address where it can start.
     pub(super) range: (usize, usize),
     /// The argument that `at` is relative to, if it is one.
@@ -188,36 +191,37 @@ impl Memory {
     pub(super) fn erase(&mut self, target: Target) {
         let (first, last) = target.range;
         let last_end = last.saturating_add(target.len.unwrap_or(usize::MAX));
-        let (base, start) = target.at;
-        let stop = target.len.and_then(|len| i64::try_from(len).ok());
-        let stop = stop.map_or(i64::MAX, |len| start.saturating_add(len));
+        // Where it starts and ends, seen from the value that an address is given by, if that is known.
+        let seen_from = |base: Option<ValueId>| {
+            let mut ways = [target.own, (target.at, target.len)].into_iter();
+            let ((_, start), len) = ways.find(|((from, _), _)| *from == base)?;
+            let len = len.and_then(|len| i64::try_from(len).ok());
+            Some((start, len.map_or(i64::MAX, |len| start.saturating_add(len))))
+        };
         let mut cut = Vec::new();
         self.entries.retain(|&at, entry| {
-            if at.0 != base {
+            let Some((start, stop)) = seen_from(at.0) else {
                 return last_end <= entry.lowest || (at.0.is_none() && entry.lowest_end() <= first);
-            }
+            };
             let is_kept = entry.end(at) <= start || at.1 >= stop;
             if !is_kept {
-                cut.push((at, *entry));
+                cut.push((at, *entry, start, stop));
             }
             is_kept
         });
-        self.region = self.region.filter(|region| {
-            if region.at.0 == base {
-                stop <= region.at.1
-            } else {
-                last_end <= region.lowest
-            }
+        self.region = self.region.filter(|region| match seen_from(region.at.0) {
+            Some((_, stop)) => stop <= region.at.1,
+            None => last_end <= region.lowest,
         });
         match target.argument {
-            Some(argument) => self.note([(argument, start, target.len)]),
+            Some(argument) => self.note([(argument, target.at.1, target.len)]),
             None => self.written = self.written.join(Written(first, last_end)),
         }
-        for (at, mut entry) in cut {
+        for (at, mut entry, start, stop) in cut {
             if entry.end(at) > stop {
                 // Less than 32, because the entry starts before `stop`.
-                let rest = entry.without((stop - at.1) as u8, base);
-                self.entries.insert((base, stop), rest);
+                let rest = entry.without((stop - at.1) as u8, at.0);
+                self.entries.insert((at.0, stop), rest);
             }
             if at.1 < start {
                 entry.piece.len = (start - at.1) as u8;
@@ -412,13 +416,17 @@ impl Values {
         match self.get(id) {
             _ if self.pointers.contains_key(&id) => false,
             Value::Const(word) => number(word).is_some(),
-            Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => true,
+            // What was loaded may be the length of a string.
+            Value::Param { .. }
+            | Value::Argument(_)
+            | Value::Returned { .. }
+            | Value::Result { .. } => true,
             Value::Op { op, args } => match op {
                 0x01 | 0x02 => args.iter().all(|&id| of(id)),
                 0x04 => of(args[0]),
                 0x16 => args.iter().any(|&id| of(id)),
                 0x1c => of(args[1]),
-                0x36 | 0x38 => true,
+                0x35 | 0x36 | 0x38 => true,
                 _ => false,
             },
             _ => false,
@@ -517,20 +525,24 @@ impl Lifter<'_> {
         let mut range = self.range(at, is_zero);
         let mut len = len;
         let mut at = self.values.address(at);
+        let own = (at, len);
         if let Some(doubted) = self.doubted {
             // Each doubt rules out one of them.
             let doubts = doubted.get(&self.here.1).copied().unwrap_or(0);
             let sum = self.values.behind_pointer(at).into_iter().nth(doubts);
             if let Some((behind, more)) = sum.filter(|(to, _)| range.0 == 0 || to.0.is_some()) {
                 self.assume(behind.0, more);
-                let is_pointer = |id| self.values.pointers.contains_key(&id);
-                let base = if behind.0.is_some_and(is_pointer) {
-                    self.values.heap
-                } else {
-                    0
-                };
+                let base = behind.0.map_or(0, |_| self.values.heap);
                 range = (base + behind.1 as usize, usize::MAX);
                 (at, len) = (behind, None);
+            } else if let (Some(base), 0, 0) = (at.0, doubts, range.0)
+                && at.1 >= 0
+                && matches!(self.values.get(base), Value::Argument(_))
+            {
+                // An internal function gets a pointer of its caller.
+                let zero = self.values.constant([0; 32]);
+                self.assume(at.0, zero);
+                range.0 = self.values.heap + at.1 as usize;
             }
         }
         let argument = at.0.and_then(|base| match self.values.get(base) {
@@ -540,6 +552,7 @@ impl Lifter<'_> {
         Target {
             at,
             len,
+            own,
             range,
             argument,
         }
@@ -647,6 +660,7 @@ impl Lifter<'_> {
                     let target = Target {
                         at: (None, start - 28),
                         len: Some(32),
+                        own: ((None, start - 28), Some(32)),
                         range: (at, at),
                         argument: None,
                     };

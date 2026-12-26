@@ -6,6 +6,7 @@ use evm_re::ir::ssa::{
     Copied, Data, Exit, Function, LiftError, Piece, Program, Rest, Value, ValueId, lift,
     lift_with_calls,
 };
+use evm_re::keccak256_hex;
 
 const ADD: u8 = 0x01;
 const NOT: u8 = 0x19;
@@ -303,6 +304,72 @@ fn compiled_texts_are_known_whether_or_not_they_fill_their_last_word() {
         assert_eq!(data, text, "{label}");
     }
     assert_eq!(count, 14 * 4);
+}
+
+/// solc 0.8 encodes a string in functions that get its length as an argument, and never checks that one.
+#[test]
+fn what_stands_in_front_of_a_compiled_string_is_known() {
+    // The selectors, the instruction, and the words that its data begins with, behind a selector or not.
+    let word = |n: u8| [&[0; 31][..], &[n]].concat();
+    let expected = [
+        ("name()", 0xf3, vec![word(0x20)]),
+        ("said(string)", 0xa1, vec![word(5), word(0x40)]),
+        ("saidName()", 0xa1, vec![word(8), word(0x40)]),
+        (
+            "refused(string)",
+            REVERT,
+            vec![id("Refused(uint256,string)"), word(6), word(0x40)],
+        ),
+        (
+            "ask(address,string)",
+            0xf1,
+            vec![id("tell(uint256,string)"), word(7), word(0x40)],
+        ),
+    ];
+    let rows = include_str!("fixtures/memory_contents/string_matrix.txt").lines();
+    let mut missed = Vec::new();
+    let mut count = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let (label, code) = row.rsplit_once(' ').expect("label and code");
+        let code = hex::decode(code).expect("hex");
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        for (name, op, start) in &expected {
+            // The selector comes from a function here, `shift_left_224(..)`, so it is no constant.
+            if *op == 0xf1 && label.ends_with("via-ir unoptimized") {
+                continue;
+            }
+            let selector = id(name).try_into().expect("4 bytes");
+            let program = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
+            let is_found = program.functions.iter().any(|function| {
+                let blocks = function.blocks.iter();
+                let mut data = blocks.flat_map(|block| {
+                    let end = match &block.exit {
+                        Exit::Halt { op, data, .. } => Some((*op, data)),
+                        _ => None,
+                    };
+                    let effects = block.effects.iter();
+                    effects.map(|effect| (effect.op, &effect.data)).chain(end)
+                });
+                data.any(|(found, data)| {
+                    let start = start.concat();
+                    let data = data.as_ref().filter(|_| found == *op);
+                    data.is_some_and(|data| constant_start(function, data).starts_with(&start))
+                })
+            });
+            if !is_found {
+                missed.push(format!("{label}: {name}"));
+            }
+            count += 1;
+        }
+    }
+    assert_eq!(missed, [""; 0]);
+    assert_eq!(count, 12 * 5 - 2);
+}
+
+/// The first bytes of the hash of a signature.
+fn id(signature: &str) -> Vec<u8> {
+    hex::decode(&keccak256_hex(signature.as_bytes())[2..10]).expect("hex")
 }
 
 #[test]
@@ -641,12 +708,13 @@ fn a_write_behind_a_copy_leaves_it_as_it_is() {
                 "{n}"
             );
         }
-        // The last byte of the copy, or behind a copy of another length.
-        for middle in [
-            clear(&argument(0), &behind(31)),
-            clear(&argument(2), &behind(32)),
+        // The last byte of the copy, which leaves what is in front of it, or behind a copy of another length, which
+        // can be anywhere.
+        for (middle, left) in [
+            (clear(&argument(0), &behind(31)), "revert a1[0..31],unknown"),
+            (clear(&argument(2), &behind(32)), "revert unknown"),
         ] {
-            assert_eq!(code(&middle, &size(&exact)), "revert unknown", "{middle:?}");
+            assert_eq!(code(&middle, &size(&exact)), left, "{middle:?}");
         }
         // The constant can stand on both sides, but it has to be the right one.
         let outside = [&round(31)[..], &[0x60, 32, ADD]].concat();
@@ -1479,6 +1547,31 @@ fn a_function_returns_the_same_for_the_same_as_long_as_it_depends_on_nothing_els
     // It writes to storage itself, so the word that is loaded next can be another one.
     let writes = [&store(7)[..], &decode].concat();
     assert_eq!(found(&writes, &[], 7), unknown);
+}
+
+/// A function that hashes leaves what it wrote behind its argument, unless a caller passes an address in the
+/// scratch space.
+#[test]
+fn an_argument_is_only_a_pointer_if_all_callers_pass_one() {
+    // [return address, to]: MSTORE(to, argument 0); MSTORE(0, argument 1)
+    let body = [&argument(0)[..], &[0x81, MSTORE], &put(0, 1), &[0x50]].concat();
+    let found = |addresses: &[&[u8]]| {
+        behind_pointer_with(&[&body], |at| {
+            // SSTORE(0, KECCAK256(to, 32)), for the last one.
+            let hash = [0x60, 32, 0x90, KECCAK256, PUSH0, SSTORE, 0x00];
+            let calls = addresses
+                .iter()
+                .map(|to| [to, &called(at[0], &[0x81])[..]].concat());
+            [&calls.collect::<Vec<_>>().concat()[..], &hash].concat()
+        })
+    };
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let load = [0x60, 0x40, MLOAD];
+    assert_eq!(found(&[&load]), known);
+    assert_eq!(found(&[&[0x60, 0xa0], &load]), known);
+    assert_eq!(found(&[&argument(2)]), unknown);
+    assert_eq!(found(&[&argument(2), &load]), unknown);
+    assert_eq!(found(&[&[0x60, 0x10], &load]), unknown);
 }
 
 /// What a function does counts as well if it leaves that to another one.
