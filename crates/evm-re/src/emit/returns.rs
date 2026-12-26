@@ -267,6 +267,21 @@ impl Value {
         }
     }
 
+    /// The bits that may be set, if there are any that may not.
+    fn possible_bits(self) -> Option<Word> {
+        match self {
+            Self::Const(word, _) => Some(word),
+            Self::Unknown(evidence) => match evidence.cleanup {
+                Some(Cleanup::Bytes(len)) if !evidence.mixed && !evidence.full => {
+                    let all = Word::apply_unary(0x19, Word::ZERO)?;
+                    Word::apply(0x1b, Word::new(256 - 8 * u128::from(len)), all)
+                }
+                _ => evidence.largest(),
+            },
+            _ => None,
+        }
+    }
+
     /// Where in memory this points: `(region, at, exact)`.
     fn address(self) -> Option<(Region, usize, bool)> {
         match self {
@@ -777,14 +792,14 @@ impl Machine {
         let starts_dynamic =
             matches!(cell(0), Some(Value::Const(word, None)) if *word == Word::new(32));
         let words = len.filter(|len| len / 32 <= MAX_RETURNED_WORDS).map(|len| {
-            let words = (0..len / 32).map(|i| cell(i).copied().unwrap_or(Value::FULL));
+            let words = (0..len / 32).map(|i| cell(i).copied());
             words.collect::<Vec<_>>()
         });
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
             let returned = self.returned_dynamic(region, start, len, is_rounded);
             return match words {
                 Some(words) if returned == Returned::Unclear => {
-                    Returned::Ambiguous(words.into_iter().map(Value::evidence).collect())
+                    Returned::Ambiguous(words.into_iter().map(evidence_of).collect())
                 }
                 _ => returned,
             };
@@ -854,17 +869,22 @@ impl Machine {
     }
 }
 
+/// What a returned word shows. Without one, nothing is known to be stored there.
+fn evidence_of(word: Option<Value>) -> Evidence {
+    word.unwrap_or(Value::FULL).evidence()
+}
+
 /// The results in `words`, which may have texts of a known size among them. Those are encoded as the
 /// offset of their length and bytes, which follow behind all results.
-fn returned_words(words: &[Value]) -> Returned {
-    let number = |i: usize| words.get(i)?.word().and_then(small);
+fn returned_words(words: &[Option<Value>]) -> Returned {
+    let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
     // The first offset is the size of all results.
     let results = (0..words.len()).find_map(|i| {
         let results = number(i).filter(|n| n % 32 == 0)? / 32;
         let len = number(results).filter(|_| results > i)?;
         (results + 1 + len.div_ceil(32) <= words.len()).then_some(results)
     });
-    let types: Vec<_> = words.iter().map(|word| word.evidence()).collect();
+    let types: Vec<_> = words.iter().copied().map(evidence_of).collect();
     let Some(results) = results else {
         return Returned::Words(types);
     };
@@ -875,8 +895,8 @@ fn returned_words(words: &[Value]) -> Returned {
 }
 
 /// `types` of the results at the start of `words`, where the other words are the texts among them.
-fn with_texts(words: &[Value], mut types: Vec<Evidence>) -> Option<Vec<Evidence>> {
-    let number = |i: usize| words.get(i)?.word().and_then(small);
+fn with_texts(words: &[Option<Value>], mut types: Vec<Evidence>) -> Option<Vec<Evidence>> {
+    let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
     let results = types.len();
     let mut next = results;
     for (i, result) in types.iter_mut().enumerate() {
@@ -889,10 +909,14 @@ fn with_texts(words: &[Value], mut types: Vec<Evidence>) -> Option<Vec<Evidence>
         if len < 2 || end > words.len() {
             return None;
         }
-        // Bytes behind the end of a text are zero.
-        let unused = (8 * (len.next_multiple_of(32) - len)) as u128;
-        let last = words[end - 1].word().unwrap_or(Word::ZERO);
-        if Word::apply(0x1b, Word::new(256 - unused), last).is_some_and(|w| w != Word::ZERO) {
+        // Bytes behind the end of a text are zero. That does not show where it was copied, but whoever stores
+        // a word that may have others there does not encode a text.
+        let unused = 8 * (len.next_multiple_of(32) - len) as u128;
+        let is_longer = |last: Value| match last.possible_bits() {
+            Some(bits) => Word::apply(0x1b, Word::new(256 - unused), bits) != Some(Word::ZERO),
+            None => !last.evidence().copied,
+        };
+        if unused > 0 && words[end - 1].is_some_and(is_longer) {
             return None;
         }
         *result = Evidence::cleaned(Cleanup::Text);
