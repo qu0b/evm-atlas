@@ -1,0 +1,422 @@
+//! What is known about memory while a function is lifted.
+//!
+//! Memory is a set of pieces that do not overlap, each with bytes of one value. An address is a value plus
+//! a constant, because most code writes behind a free memory pointer that only a run would tell. Two
+//! addresses with the same value are a known distance apart. Nothing else is known about them, so a write
+//! behind another value ends whatever it might reach.
+
+use super::free_pointer::POINTER;
+use super::{Lifter, Piece, Value, ValueId, Values, number};
+use std::collections::BTreeMap;
+
+/// Pieces that are tracked.
+const MAX_PIECES: usize = 256;
+/// Bytes that are listed for one instruction.
+const MAX_READ: usize = 8_192;
+/// Additions in one address.
+const MAX_TERMS: usize = 32;
+/// No memory reaches this far: its gas would exceed every block limit.
+pub(super) const MAX_ADDRESS: i64 = 1 << 40;
+
+/// A value plus a constant, or only a constant.
+pub(super) type Address = (Option<ValueId>, i64);
+
+/// Everything that was written is at the first address or behind it, and before the second one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Written(usize, usize);
+
+impl Written {
+    const NOTHING: Self = Self(usize::MAX, 0);
+
+    pub(super) fn join(self, other: Self) -> Self {
+        Self(self.0.min(other.0), self.1.max(other.1))
+    }
+
+    /// Whether nothing was written in this range.
+    fn spares(self, first: usize, end: usize) -> bool {
+        end <= self.0 || first >= self.1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Entry {
+    /// The address is at least this. 0 for one that is not known.
+    lowest: usize,
+    piece: Piece,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Memory {
+    entries: BTreeMap<Address, Entry>,
+    /// By this function and those that it called.
+    written: Written,
+}
+
+/// A range that is written.
+#[derive(Clone, Copy)]
+struct Target {
+    at: Address,
+    /// `None` if it is not known.
+    len: Option<usize>,
+    /// The smallest and the largest address where it can start.
+    range: (usize, usize),
+}
+
+impl Entry {
+    /// Where it ends, seen from the value that its address is given by.
+    fn end(&self, at: Address) -> i64 {
+        at.1 + i64::from(self.piece.len)
+    }
+
+    /// The address behind it, if it starts at `lowest`.
+    fn lowest_end(&self) -> usize {
+        self.lowest.saturating_add(self.piece.len.into())
+    }
+
+    /// Without the first bytes, for the address behind them.
+    fn without(self, first: u8, base: Option<ValueId>) -> Self {
+        let is_known = base.is_none() || self.lowest > 0;
+        let lowest = self.lowest.saturating_add(first.into());
+        Self {
+            lowest: if is_known { lowest } else { 0 },
+            piece: Piece {
+                value: self.piece.value,
+                skip: self.piece.skip + first,
+                len: self.piece.len - first,
+            },
+        }
+    }
+}
+
+impl Memory {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            written: Written::NOTHING,
+        }
+    }
+
+    pub(super) fn written(&self) -> Written {
+        self.written
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whole words at constant addresses.
+    pub(super) fn words(&self) -> impl Iterator<Item = (usize, ValueId)> {
+        let entries = self.entries.iter();
+        let constant = entries.take_while(|((base, _), _)| base.is_none());
+        let words = constant.filter(|(_, entry)| entry.piece.len == 32);
+        words.map(|(_, entry)| (entry.lowest, entry.piece.value))
+    }
+
+    /// Forget the words with this value.
+    pub(super) fn forget(&mut self, value: ValueId) {
+        self.entries.retain(|_, entry| entry.piece.value != value);
+    }
+
+    /// Forget what does not hold in `other` as well.
+    pub(super) fn restrict(&mut self, other: &Self) {
+        self.entries.retain(|at, entry| {
+            let Some(other) = other.entries.get(at) else {
+                return false;
+            };
+            entry.lowest = entry.lowest.min(other.lowest);
+            entry.piece == other.piece
+        });
+        self.written = self.written.join(other.written);
+    }
+
+    /// Forget what another function may have written over.
+    pub(super) fn overwrite(&mut self, by: Written) {
+        self.written = self.written.join(by);
+        self.entries.retain(|&(base, _), entry| {
+            by.1 <= entry.lowest || (base.is_none() && entry.lowest_end() <= by.0)
+        });
+    }
+
+    /// Forget what is written over, except for the bytes around it.
+    fn erase(&mut self, target: Target) {
+        let (first, last) = target.range;
+        let last_end = last.saturating_add(target.len.unwrap_or(usize::MAX));
+        let (base, start) = target.at;
+        let stop = target.len.and_then(|len| i64::try_from(len).ok());
+        let stop = stop.map_or(i64::MAX, |len| start.saturating_add(len));
+        let mut cut = Vec::new();
+        self.entries.retain(|&at, entry| {
+            if at.0 != base {
+                return last_end <= entry.lowest || (at.0.is_none() && entry.lowest_end() <= first);
+            }
+            let is_kept = entry.end(at) <= start || at.1 >= stop;
+            if !is_kept {
+                cut.push((at, *entry));
+            }
+            is_kept
+        });
+        self.written = self.written.join(Written(first, last_end));
+        for (at, mut entry) in cut {
+            if entry.end(at) > stop {
+                // Less than 32, because the entry starts before `stop`.
+                let rest = entry.without((stop - at.1) as u8, base);
+                self.entries.insert((base, stop), rest);
+            }
+            if at.1 < start {
+                entry.piece.len = (start - at.1) as u8;
+                self.entries.insert(at, entry);
+            }
+        }
+    }
+
+    fn insert(&mut self, at: Address, lowest: usize, piece: Piece) {
+        if self.entries.len() < MAX_PIECES {
+            self.entries.insert(at, Entry { lowest, piece });
+        }
+    }
+
+    /// How many of the bytes between constant addresses were never written, from the first one on.
+    fn untouched(&self, at: i64, stop: i64) -> i64 {
+        let limit = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let Written(first, end) = self.written;
+        let end = if at >= limit(end) {
+            stop
+        } else {
+            stop.min(limit(first))
+        };
+        (end - at).max(0)
+    }
+
+    /// The bytes in this range, if all of them are known. `zero` stands for what was never written.
+    fn read(
+        &self,
+        (base, start): Address,
+        len: usize,
+        zero: Option<ValueId>,
+    ) -> Option<Vec<Piece>> {
+        let stop = start.checked_add(i64::try_from(len).ok().filter(|_| len <= MAX_READ)?)?;
+        let zero = zero.filter(|_| base.is_none());
+        let mut found: Vec<Piece> = Vec::new();
+        let mut at = start;
+        while at < stop {
+            let before = self.entries.range((base, i64::MIN)..=(base, at));
+            let here = before.last().filter(|(from, entry)| entry.end(**from) > at);
+            let next = if let Some((from, entry)) = here {
+                // Less than 32, because `at` lies in the entry.
+                let mut piece = entry.without((at - from.1) as u8, base).piece;
+                piece.len = (stop - at).min(piece.len.into()) as u8;
+                piece
+            } else {
+                let len = self.untouched(at, stop).min(32) as u8;
+                let value = zero.filter(|_| len > 0)?;
+                Piece {
+                    value,
+                    skip: 0,
+                    len,
+                }
+            };
+            at += i64::from(next.len);
+            match found.last_mut() {
+                Some(last) if last.value == next.value && last.skip + last.len == next.skip => {
+                    last.len += next.len;
+                }
+                _ => found.push(next),
+            }
+        }
+        Some(found)
+    }
+}
+
+impl Values {
+    /// The address in a form that shows its distance to others.
+    pub(super) fn address(&self, id: ValueId) -> Address {
+        let (mut rest, mut offset) = (id, 0);
+        for _ in 0..MAX_TERMS {
+            let (next, by) = match self.get(rest) {
+                Value::Const(word) => {
+                    let known = number(word).and_then(|n| i64::try_from(n).ok());
+                    match known
+                        .map(|n| n + offset)
+                        .filter(|n| (0..MAX_ADDRESS).contains(n))
+                    {
+                        Some(at) => return (None, at),
+                        None => break,
+                    }
+                }
+                Value::Op { op: 0x01, args } => {
+                    match (self.offset(args[0]), self.offset(args[1])) {
+                        (_, Some(by)) => (args[0], by),
+                        (Some(by), _) => (args[1], by),
+                        _ => break,
+                    }
+                }
+                Value::Op { op: 0x03, args } => match self.offset(args[1]) {
+                    Some(by) => (args[0], -by),
+                    None => break,
+                },
+                _ => break,
+            };
+            if (offset + by).abs() >= MAX_ADDRESS {
+                break;
+            }
+            (rest, offset) = (next, offset + by);
+        }
+        (Some(rest), offset)
+    }
+
+    /// A constant that is small as a signed number.
+    fn offset(&self, id: ValueId) -> Option<i64> {
+        let word = self.as_const(id)?;
+        let (high, low) = word.split_last_chunk::<8>()?;
+        let low = i64::from_be_bytes(*low);
+        let sign = if low < 0 { 0xff } else { 0 };
+        let is_small = high.iter().all(|&b| b == sign) && low.unsigned_abs() < MAX_ADDRESS as u64;
+        is_small.then_some(low)
+    }
+}
+
+impl Lifter<'_> {
+    /// What the instruction reads from memory, if all of it is known. Has to run before `write_memory`.
+    pub(super) fn read_memory(
+        &mut self,
+        op: u8,
+        args: &[ValueId],
+        memory: &Memory,
+    ) -> Option<Vec<Piece>> {
+        let (at, len) = match op {
+            0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => (0, 1),
+            0x5e | 0xf0 | 0xf5 => (1, 2),
+            0xf1 | 0xf2 => (3, 4),
+            0xf4 | 0xfa => (2, 3),
+            _ => return None,
+        };
+        let len = self.values.as_const(args[len]).and_then(number)?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        // An internal function does not know what its callers wrote.
+        let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
+        let found = memory.read(self.values.address(args[at]), len, zero)?;
+        self.work += found.len();
+        Some(found)
+    }
+
+    /// The smallest and the largest address where an access at `at` can succeed.
+    fn range(&mut self, at: ValueId, is_zero: &BTreeMap<ValueId, bool>) -> (usize, usize) {
+        if let Some(at) = self.values.as_const(at).and_then(number) {
+            return (at, at);
+        }
+        self.work += is_zero.len();
+        let limits = self.values.limits(is_zero);
+        self.values.range(at, &limits, 0, &mut self.work)
+    }
+
+    /// The word that the `MLOAD` at `pc` certainly reads. If that is not known, it is `result` from now on.
+    pub(super) fn load(
+        &mut self,
+        pc: usize,
+        at: ValueId,
+        result: ValueId,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &mut Memory,
+    ) -> Option<ValueId> {
+        let (lowest, _) = self.range(at, is_zero);
+        let at = self.values.address(at);
+        let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
+        let known = match memory.read(at, 32, zero).as_deref() {
+            Some([Piece { value, len: 32, .. }]) => Some(*value),
+            _ => None,
+        };
+        let value = known.unwrap_or(result);
+        if self.doubted.is_some_and(|doubted| !doubted.contains(&pc))
+            && at == (None, POINTER as i64)
+            && self.values.as_const(value).is_none()
+        {
+            self.values.pointers.entry(value).or_default().insert(pc);
+        }
+        // What is known about a part of it says more than `result`.
+        let around = (at.0, at.1.saturating_sub(31))..(at.0, at.1.saturating_add(32));
+        let mut around = memory.entries.range(around);
+        if known.is_none() && !around.any(|(&from, entry)| entry.end(from) > at.1) {
+            let (skip, len) = (0, 32);
+            memory.insert(at, lowest, Piece { value, skip, len });
+        }
+        known
+    }
+
+    /// Keep track of what the instruction writes. `read` is what it reads.
+    pub(super) fn write_memory(
+        &mut self,
+        op: u8,
+        args: &[ValueId],
+        read: Option<&[Piece]>,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &mut Memory,
+    ) {
+        let constant = |id: ValueId| self.values.as_const(id).and_then(number);
+        let (at, len) = match op {
+            0x52 => (args[0], Some(32)),
+            0x53 => (args[0], Some(1)),
+            0x37 | 0x39 | 0x3e | 0x5e => (args[0], constant(args[2])),
+            0x3c => (args[1], constant(args[3])),
+            0xf1 | 0xf2 => (args[5], constant(args[6])),
+            0xf4 | 0xfa => (args[4], constant(args[5])),
+            _ => return,
+        };
+        if len == Some(0) {
+            return;
+        }
+        // Writing beyond the largest address runs out of gas.
+        let target = Target {
+            at: self.values.address(at),
+            len,
+            range: self.range(at, is_zero),
+        };
+        let written = memory.written;
+        memory.erase(target);
+        let (base, start) = target.at;
+        let lowest = target.range.0;
+        match op {
+            0x52 => {
+                let (value, skip, len) = (args[1], 0, 32);
+                memory.insert(target.at, lowest, Piece { value, skip, len });
+                // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
+                if base.is_none()
+                    && let Some(at) = lowest.checked_sub(28)
+                    && written.spares(at, lowest)
+                    && self.entry.is_none()
+                    && self.values.is_first_word(value)
+                {
+                    let mut selector = [0; 32];
+                    selector[28..].copy_from_slice(&self.values.selector);
+                    let value = self.values.constant(selector);
+                    let target = Target {
+                        at: (None, start - 28),
+                        len: Some(32),
+                        range: (at, at),
+                    };
+                    memory.erase(target);
+                    memory.insert(target.at, at, Piece { value, skip, len });
+                }
+            }
+            0x53 => {
+                let (value, skip, len) = (args[1], 31, 1);
+                memory.insert(target.at, lowest, Piece { value, skip, len });
+            }
+            0x5e => {
+                let mut done = 0;
+                for &piece in read.unwrap_or_default() {
+                    let is_known = base.is_none() || lowest > 0;
+                    let lowest = if is_known {
+                        lowest.saturating_add(done)
+                    } else {
+                        0
+                    };
+                    memory.insert((base, start + done as i64), lowest, piece);
+                    done += usize::from(piece.len);
+                }
+            }
+            _ => {}
+        }
+    }
+}

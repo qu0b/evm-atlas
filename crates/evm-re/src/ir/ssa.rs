@@ -15,12 +15,21 @@
 //!
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
+//!
+//! What an effect reads from memory is listed as pieces of values if all of it is known, so a hash is a value
+//! over what is hashed. Most code writes behind the free memory pointer of Solidity, which is a number that
+//! only a run would tell. That it stays away from the scratch space and from itself is assumed at first and
+//! shown for the result. Where that fails, the function is lifted again without the assumption.
 
+mod free_pointer;
 mod known_branches;
+mod memory;
 
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use free_pointer::{Lifted, Pointers};
+use memory::{Memory, Written};
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
 
@@ -34,8 +43,8 @@ const MAX_SAME_CALLS: usize = 8;
 /// Runs of one block before what is known at its start can only become less.
 const MAX_FREE_VISITS: usize = 16;
 const MAX_STACK: usize = 1_024;
-/// Words in memory whose value is tracked.
-const MAX_WORDS: usize = 256;
+/// How often a function is lifted again because a free memory pointer cannot be trusted.
+const MAX_ROUNDS: usize = 4;
 
 /// Where a jump to an invalid target leads.
 const EXCEPTION: usize = usize::MAX;
@@ -60,6 +69,8 @@ pub enum Value {
         op: u8,
         args: Vec<ValueId>,
     },
+    /// `KECCAK256` of these bytes.
+    Hash(Vec<Piece>),
     /// What the effect at `pc` returned when `block` last ran.
     Result {
         block: usize,
@@ -76,11 +87,25 @@ pub enum Value {
     ReturnAddress,
 }
 
+/// Bytes in a row that come from one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Piece {
+    pub value: ValueId,
+    /// Bytes of the value before the first one that is meant. The first byte is the highest one.
+    pub skip: u8,
+    /// How many bytes, at least 1. `skip + len` is at most 32.
+    pub len: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
     pub pc: usize,
     pub op: u8,
     pub args: Vec<ValueId>,
+    /// The bytes that it reads from memory, if all of them are known: what is hashed, logged, copied within
+    /// memory, or passed to another contract. An `MLOAD` has none, its value is used instead of `result`.
+    pub data: Option<Vec<Piece>>,
+    /// Where it is known what an `MLOAD` or `KECCAK256` gives, nothing uses this.
     pub result: Option<ValueId>,
 }
 
@@ -106,6 +131,8 @@ pub enum Exit {
     Halt {
         op: u8,
         args: Vec<ValueId>,
+        /// The bytes that it returns or reverts with, if all of them are known.
+        data: Option<Vec<Piece>>,
     },
     /// Runs another function, and then goes on at `next`. Without `next`, it never returns.
     Call {
@@ -213,9 +240,33 @@ pub fn lift(
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
     let addresses = return_addresses(insns, cfg);
-    let mut lifter = Lifter::new(insns, cfg, &addresses, selector, None, false);
-    lifter.explore()?;
-    Ok(lifter.finish(&BTreeMap::new()))
+    let mut functions = with_pointer(|doubted| {
+        let mut lifter = Lifter::new(insns, cfg, &addresses, selector, None, false);
+        lifter.doubted = doubted;
+        lifter.explore()?;
+        Ok(vec![lifter.finish(&BTreeMap::new())])
+    })?;
+    Ok(functions.swap_remove(0))
+}
+
+/// Lift as if the free memory pointer of Solidity never leads into the scratch space or to itself. Where that
+/// cannot be shown for the result, lift again without trusting the loads in question. `lift` gets those, or
+/// nothing if it shall not trust any.
+fn with_pointer(
+    lift: impl Fn(Option<&BTreeSet<usize>>) -> Result<Vec<Lifted>, LiftError>,
+) -> Result<Vec<Function>, LiftError> {
+    let mut doubted = BTreeSet::new();
+    let mut functions = lift(Some(&doubted))?;
+    for round in 1.. {
+        let mut new = free_pointer::doubtful(&functions);
+        if new.is_empty() {
+            break;
+        }
+        doubted.append(&mut new);
+        functions = lift((round < MAX_ROUNDS).then_some(&doubted))?;
+    }
+    let functions = functions.into_iter();
+    Ok(functions.map(|(function, _)| function).collect())
 }
 
 /// The same with internal functions of their own instead of copies, which also covers recursion.
@@ -227,12 +278,10 @@ pub fn lift_with_calls(
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Program, LiftError> {
-    find_calls(insns, cfg, selector).or_else(|_| {
-        let function = lift(insns, cfg, selector)?;
-        Ok(Program {
-            functions: vec![function],
-        })
-    })
+    let functions = with_pointer(|doubted| find_calls(insns, cfg, selector, doubted));
+    let functions =
+        functions.or_else(|_| lift(insns, cfg, selector).map(|function| vec![function]));
+    functions.map(|functions| Program { functions })
 }
 
 /// Lift every function that is called, and go on behind a call once it is known what comes back.
@@ -243,9 +292,14 @@ fn find_calls(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
-) -> Result<Program, LiftError> {
+    doubted: Option<&BTreeSet<usize>>,
+) -> Result<Vec<Lifted>, LiftError> {
     let addresses = return_addresses(insns, cfg);
-    let new = |entry| Lifter::new(insns, cfg, &addresses, selector, entry, true);
+    let new = |entry| {
+        let mut lifter = Lifter::new(insns, cfg, &addresses, selector, entry, true);
+        lifter.doubted = doubted;
+        lifter
+    };
     let mut lifters = BTreeMap::from([(None, new(None))]);
     let mut callees: BTreeMap<Entry, Callee> = BTreeMap::new();
     let mut callers: BTreeMap<Entry, BTreeSet<Option<Entry>>> = BTreeMap::new();
@@ -315,9 +369,7 @@ fn find_calls(
     }
     let functions = order.iter().filter_map(|entry| lifters.remove(entry));
     let functions = functions.map(|lifter| lifter.finish(&numbers));
-    Ok(Program {
-        functions: functions.collect(),
-    })
+    Ok(functions.collect())
 }
 
 /// Code addresses that are written down for later: as a literal that no jump uses at once, or as `n + PC`
@@ -352,6 +404,12 @@ fn word(number: usize) -> Word {
     word
 }
 
+fn signed(number: i64) -> Word {
+    let mut word = [if number < 0 { 0xff } else { 0 }; 32];
+    word[24..].copy_from_slice(&number.to_be_bytes());
+    word
+}
+
 /// Whether the result depends on nothing but the operands and the call. `op` is a defined opcode.
 fn is_pure(op: u8) -> bool {
     matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x38 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
@@ -362,6 +420,8 @@ struct Values {
     list: Vec<Value>,
     ids: HashMap<Value, ValueId>,
     selector: [u8; 4],
+    /// Taken for addresses of at least 0x80, see `free_pointer`.
+    pointers: Pointers,
 }
 
 impl Values {
@@ -370,6 +430,7 @@ impl Values {
             list: Vec::new(),
             ids: HashMap::new(),
             selector,
+            pointers: Pointers::new(),
         }
     }
 
@@ -421,21 +482,41 @@ impl Values {
         Some((less, self.as_const(limit).and_then(number)?))
     }
 
-    /// The smallest and the largest number that `id` can be, where branches found out `is_zero`.
+    /// What branches that found out `is_zero` say about how large values can be at most.
+    fn limits(&self, is_zero: &BTreeMap<ValueId, bool>) -> BTreeMap<ValueId, usize> {
+        let mut limits = BTreeMap::new();
+        for (&fact, _) in is_zero.iter().filter(|(_, is_zero)| !**is_zero) {
+            if let Some((less, limit)) = self.limit(fact).filter(|&(_, limit)| limit > 0) {
+                let last = limits.entry(less).or_insert(usize::MAX);
+                *last = (limit - 1).min(*last);
+            }
+        }
+        limits
+    }
+
+    /// The smallest and the largest number that `id` can be if a memory access there succeeds. Adds the
+    /// number of values looked at to `work`.
     fn range(
         &self,
         id: ValueId,
-        is_zero: &BTreeMap<ValueId, bool>,
+        limits: &BTreeMap<ValueId, usize>,
         depth: usize,
+        work: &mut usize,
     ) -> (usize, usize) {
         const UNKNOWN: (usize, usize) = (0, usize::MAX);
         // Addresses of elements are short expressions.
         if depth == 8 {
             return UNKNOWN;
         }
-        let of = |id: ValueId| self.range(id, is_zero, depth + 1);
+        *work += 1;
+        let mut of = |id: ValueId| self.range(id, limits, depth + 1, work);
+        // A pointer can be larger than its range says, and what is computed from it then as well.
+        let is_exact = |last: usize| last < memory::MAX_ADDRESS as usize;
         let (first, last) = match self.get(id) {
             Value::Const(word) => number(word).map_or(UNKNOWN, |n| (n, n)),
+            _ if self.pointers.contains_key(&id) => {
+                (free_pointer::FREE, memory::MAX_ADDRESS as usize)
+            }
             Value::Op { op, args } if args.len() == 2 => {
                 let (a, b) = (of(args[0]), of(args[1]));
                 let of_both =
@@ -444,19 +525,16 @@ impl Values {
                 match op {
                     0x01 => of_both(usize::checked_add).unwrap_or(UNKNOWN),
                     0x02 => of_both(usize::checked_mul).unwrap_or(UNKNOWN),
-                    0x06 if b.0 > 0 => (0, b.1 - 1),
-                    0x16 => (0, a.1.min(b.1)),
+                    0x06 if b.0 > 0 && is_exact(b.1) => (0, b.1 - 1),
+                    0x16 if is_exact(a.1.min(b.1)) => (0, a.1.min(b.1)),
                     _ => UNKNOWN,
                 }
             }
             _ => UNKNOWN,
         };
-        let facts = is_zero.iter().filter(|(_, is_zero)| !**is_zero);
-        let limits = facts.filter_map(|(&fact, _)| self.limit(fact));
-        let limits = limits.filter(|&(less, limit)| less == id && limit > 0);
         (
             first,
-            limits.fold(last, |last, (_, limit)| last.min(limit - 1)),
+            limits.get(&id).map_or(last, |&limit| last.min(limit)),
         )
     }
 
@@ -481,15 +559,29 @@ impl Values {
         let folded = folded.or_else(|| match op {
             0x03 | 0x10..=0x13 | 0x18 if same(&args) => Some(word(0)),
             0x14 if same(&args) => Some(word(1)),
+            0x03 => match (self.address(args[0]), self.address(args[1])) {
+                ((a, to), (b, from)) if a == b => Some(signed(to - from)),
+                _ => None,
+            },
             _ => self.known_from_selector(op, &args),
         });
         if let Some(word) = folded {
             return self.constant(word);
         }
         // A `switch` in Yul compares with 0.
-        let is_zero = |id: ValueId| self.as_const(id) == Some(&[0; 32]);
+        let is = |id: ValueId, word: Word| self.as_const(id) == Some(&word);
+        let is_zero = |id: ValueId| is(id, [0; 32]);
         match (op, &args[..]) {
             (0x14, &[x, zero] | &[zero, x]) if is_zero(zero) => self.op(0x15, vec![x]),
+            // Code from Yul that was not optimized is full of operations that change nothing.
+            (0x01 | 0x17 | 0x18, &[x, n] | &[n, x]) | (0x03, &[x, n]) | (0x1b..=0x1d, &[n, x])
+                if is_zero(n) =>
+            {
+                x
+            }
+            (0x02 | 0x16, &[_, n] | &[n, _]) if is_zero(n) => n,
+            (0x02, &[x, n] | &[n, x]) | (0x04, &[x, n]) if is(n, word(1)) => x,
+            (0x16, &[x, n] | &[n, x]) if is(n, [0xff; 32]) => x,
             _ => self.id(Value::Op { op, args }),
         }
     }
@@ -542,11 +634,9 @@ struct State {
     /// Whether values on the stack are zero, from branches on the way. Legacy solc tests the result of a
     /// `try` twice, and where the tests seem to disagree, the stack does not fit the code.
     is_zero: BTreeMap<ValueId, bool>,
-    /// Words in memory by address, if they have the same value on all paths. Vyper keeps its variables
-    /// there, and return addresses as well before 0.4.
-    memory: BTreeMap<usize, ValueId>,
-    /// Memory was never written before this address, so it is zero.
-    clean: usize,
+    /// What has the same value on all paths. Vyper keeps its variables in memory, and return addresses as
+    /// well before 0.4.
+    memory: Memory,
 }
 
 impl State {
@@ -554,8 +644,7 @@ impl State {
         Self {
             stack: Vec::new(),
             is_zero: BTreeMap::new(),
-            memory: BTreeMap::new(),
-            clean: usize::MAX,
+            memory: Memory::new(),
         }
     }
 
@@ -563,20 +652,11 @@ impl State {
     fn restrict_facts(&mut self, other: &Self) {
         self.is_zero
             .retain(|id, known| other.is_zero.get(id) == Some(known));
-        self.memory
-            .retain(|at, known| other.memory.get(at) == Some(known));
-        self.clean = self.clean.min(other.clean);
-    }
-
-    /// Forget what is in memory at `first` and behind.
-    fn write_from(&mut self, first: usize) {
-        self.memory
-            .retain(|&word, _| word.saturating_add(32) <= first);
-        self.clean = self.clean.min(first);
+        self.memory.restrict(&other.memory);
     }
 
     fn size(&self) -> usize {
-        1 + self.stack.len() + self.is_zero.len() + self.memory.len()
+        1 + self.stack.len() + self.is_zero.len() + self.memory.size()
     }
 }
 
@@ -604,8 +684,8 @@ enum Callee {
     NeverReturns,
     Returns {
         count: usize,
-        /// Memory before this address stays as it is.
-        written_from: usize,
+        /// Everything else in memory stays as it is.
+        written: Written,
         /// Where the return address still is among the results, not counted in `count`. Getters of legacy
         /// solc go back with `DUP2 JUMP`.
         address_at: Option<usize>,
@@ -622,17 +702,17 @@ impl Callee {
             (
                 Callee::Returns {
                     count,
-                    written_from: a,
+                    written: a,
                     address_at,
                 },
                 Callee::Returns {
                     count: same,
-                    written_from: b,
+                    written: b,
                     address_at: same_place,
                 },
             ) if (count, address_at) == (same, same_place) => Callee::Returns {
                 count,
-                written_from: a.min(b),
+                written: a.join(b),
                 address_at,
             },
             _ => Callee::Copied,
@@ -645,7 +725,7 @@ impl Callee {
 enum DraftExit {
     Goto(usize, EdgeId),
     Branch(ValueId, usize, usize),
-    Halt(u8, Vec<ValueId>),
+    Halt(u8, Vec<ValueId>, Option<Vec<Piece>>),
     /// Goes on along the edge that a jump would take.
     Call(Entry, Vec<ValueId>, Option<usize>),
     /// The results, and what else the caller has to know.
@@ -664,6 +744,8 @@ struct Lifter<'a> {
     /// The internal function that is lifted, if it is one.
     entry: Option<Entry>,
     finds_calls: bool,
+    /// Loads that are no longer trusted to give a pointer, or `None` if no load is. See `free_pointer`.
+    doubted: Option<&'a BTreeSet<usize>>,
     /// What is known about the functions that are called here.
     callees: BTreeMap<Entry, Callee>,
     /// The blocks that call each of them. Some may do something else by now.
@@ -694,6 +776,7 @@ impl<'a> Lifter<'a> {
             work: 0,
             entry,
             finds_calls,
+            doubted: None,
             callees: BTreeMap::new(),
             calls: BTreeMap::new(),
             new_callees: Vec::new(),
@@ -792,7 +875,7 @@ impl Lifter<'_> {
         }
         for block in (0..self.blocks.len()).filter(|&block| !is_reached[block]) {
             let successors = [false, true].map(|side| Some((self.successor(block, side)?, side)));
-            self.blocks[block].exit = DraftExit::Halt(INVALID, Vec::new());
+            self.blocks[block].exit = DraftExit::Halt(INVALID, Vec::new(), None);
             self.blocks[block].visits = 0;
             for (next, side) in successors.into_iter().flatten() {
                 self.blocks[next].incoming.remove(&(block, side));
@@ -862,8 +945,8 @@ impl Lifter<'_> {
         let on_stack = state.stack.iter().enumerate();
         let on_stack = on_stack.filter_map(|(at, &id)| Some((at, self.return_address(id)?)));
         let on_stack: Vec<(usize, usize)> = on_stack.collect();
-        let in_memory = state.memory.iter();
-        let in_memory = in_memory.filter_map(|(&at, &id)| Some((at, self.return_address(id)?)));
+        let in_memory = state.memory.words();
+        let in_memory = in_memory.filter_map(|(at, id)| Some((at, self.return_address(id)?)));
         let context = (pc, state.stack.len(), on_stack, in_memory.collect());
         if let Some(&block) = self.ids.get(&context) {
             return Ok(block);
@@ -888,7 +971,7 @@ impl Lifter<'_> {
             incoming: BTreeMap::new(),
             visits: 0,
             effects: Vec::new(),
-            exit: DraftExit::Halt(INVALID, Vec::new()),
+            exit: DraftExit::Halt(INVALID, Vec::new(), None),
         });
         Ok(block)
     }
@@ -897,8 +980,11 @@ impl Lifter<'_> {
         self.spend(state.size())?;
         // Going back to an address uses it up. Without this, what earlier calls left in memory would tell
         // blocks apart.
-        let used_up = self.values.known(&Value::Const(word(pc)));
-        state.memory.retain(|_, id| Some(*id) != used_up);
+        if self.return_addresses.contains(&pc)
+            && let Some(used_up) = self.values.known(&Value::Const(word(pc)))
+        {
+            state.memory.forget(used_up);
+        }
         if !state.is_zero.is_empty() {
             let tested = state.stack.iter().map(|&id| self.values.tested(id).0);
             let tested: BTreeSet<ValueId> = tested.collect();
@@ -964,13 +1050,13 @@ impl Lifter<'_> {
         let mut state = entry.clone();
         let mut stack = std::mem::take(&mut state.stack);
         let mut effects = Vec::new();
-        let failure = |effects| Ok((effects, DraftExit::Halt(INVALID, Vec::new())));
+        let failure = |effects| Ok((effects, DraftExit::Halt(INVALID, Vec::new(), None)));
         if pc == EXCEPTION {
             return failure(effects);
         }
         let (insns, cfg) = (self.insns, self.cfg);
         let Some(code) = cfg.blocks.get(&pc) else {
-            return Ok((effects, DraftExit::Halt(0x00, Vec::new())));
+            return Ok((effects, DraftExit::Halt(0x00, Vec::new(), None)));
         };
         let next = code.end_pc;
         self.work += stack.len() + code.insn_end - code.insn_start;
@@ -1016,7 +1102,8 @@ impl Lifter<'_> {
                     }
                     match op {
                         0x00 | 0xf3 | 0xfd | 0xff => {
-                            return Ok((effects, DraftExit::Halt(op, args)));
+                            let data = self.read_memory(op, &args, &state.memory);
+                            return Ok((effects, DraftExit::Halt(op, args, data)));
                         }
                         0x56 | 0x57 => {
                             state.stack = stack;
@@ -1028,12 +1115,29 @@ impl Lifter<'_> {
                             let pc = insn.pc;
                             let result = (insn.opcode.outputs > 0)
                                 .then(|| self.values.id(Value::Result { block, pc }));
-                            let loaded = self.use_memory(op, &args, &mut state);
-                            stack.extend(loaded.or(result));
+                            let data = self.read_memory(op, &args, &state.memory);
+                            let known = match &data {
+                                _ if op == 0x51 => result.and_then(|new| {
+                                    let State {
+                                        is_zero, memory, ..
+                                    } = &mut state;
+                                    self.load(pc, args[0], new, is_zero, memory)
+                                }),
+                                Some(data) if op == 0x20 => {
+                                    Some(self.values.id(Value::Hash(data.clone())))
+                                }
+                                _ => None,
+                            };
+                            let State {
+                                is_zero, memory, ..
+                            } = &mut state;
+                            self.write_memory(op, &args, data.as_deref(), is_zero, memory);
+                            stack.extend(known.or(result));
                             effects.push(Effect {
                                 pc,
                                 op,
                                 args,
+                                data,
                                 result,
                             });
                         }
@@ -1050,50 +1154,6 @@ impl Lifter<'_> {
             effects,
             DraftExit::Goto(self.enter(edge, next, state)?, edge),
         ))
-    }
-
-    /// Keep track of what is in memory. Returns what an `MLOAD` certainly reads.
-    fn use_memory(&mut self, op: u8, args: &[ValueId], state: &mut State) -> Option<ValueId> {
-        let constant = |id: ValueId| self.values.as_const(id).and_then(number);
-        let (at, len) = match op {
-            0x51 => return state.memory.get(&constant(args[0])?).copied(),
-            0x52 => (args[0], Some(32)),
-            0x53 => (args[0], Some(1)),
-            0x37 | 0x39 | 0x3e | 0x5e => (args[0], constant(args[2])),
-            0x3c => (args[1], constant(args[3])),
-            0xf1 | 0xf2 => (args[5], constant(args[6])),
-            0xf4 | 0xfa => (args[4], constant(args[5])),
-            _ => return None,
-        };
-        if len == Some(0) {
-            return None;
-        }
-        // Writing beyond the largest address runs out of gas.
-        let (first, last) = self.values.range(at, &state.is_zero, 0);
-        let end = last.saturating_add(len.unwrap_or(usize::MAX));
-        let is_kept = |word: usize| word >= end || word.saturating_add(32) <= first;
-        state.memory.retain(|&word, _| is_kept(word));
-        let clean = state.clean;
-        state.clean = clean.min(first);
-        if op != 0x52 || first != last {
-            return None;
-        }
-        let at = first;
-        let mut stored = (at, args[1]);
-        // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
-        if let Some(word_at) = at.checked_sub(28)
-            && clean >= at
-            && self.entry.is_none()
-            && self.values.is_first_word(args[1])
-        {
-            let mut selector = [0; 32];
-            selector[28..].copy_from_slice(&self.values.selector);
-            stored = (word_at, self.values.constant(selector));
-        }
-        if state.memory.len() < MAX_WORDS {
-            state.memory.insert(stored.0, stored.1);
-        }
-        None
     }
 
     /// Where on the stack the address may be that a call at the end of `block` returns to, the likeliest place
@@ -1177,7 +1237,7 @@ impl Lifter<'_> {
             }
             let returns = Callee::Returns {
                 count: results.len(),
-                written_from: state.clean,
+                written: state.memory.written(),
                 address_at,
             };
             return Ok(DraftExit::Return(results, returns));
@@ -1201,7 +1261,7 @@ impl Lifter<'_> {
                     self.new_callees.push(callee);
                     Callee::NeverReturns
                 });
-                let (count, written_from, address_at) = match known {
+                let (count, written, address_at) = match known {
                     Callee::Copied => continue,
                     Callee::NeverReturns => {
                         let args = state.stack.split_off(at + 1);
@@ -1209,9 +1269,9 @@ impl Lifter<'_> {
                     }
                     Callee::Returns {
                         count,
-                        written_from,
+                        written,
                         address_at,
-                    } => (count, written_from, address_at),
+                    } => (count, written, address_at),
                 };
                 let back = self.values.as_const(state.stack[at]).and_then(number);
                 let back = back.ok_or(LiftError::UnknownJump(pc))?;
@@ -1224,7 +1284,7 @@ impl Lifter<'_> {
                     state.stack.insert(at + among_results, address);
                     self.used_up.insert(back);
                 }
-                state.write_from(written_from);
+                state.memory.overwrite(written);
                 let next = self.enter(jumps, back, state)?;
                 return Ok(DraftExit::Call(callee, args, Some(next)));
             }
@@ -1252,7 +1312,7 @@ impl Lifter<'_> {
 impl Lifter<'_> {
     /// The reachable blocks, numbered in reverse postorder, in the values as well. `functions` has the
     /// numbers of all functions that are called.
-    fn finish(self, functions: &BTreeMap<Entry, usize>) -> Function {
+    fn finish(self, functions: &BTreeMap<Entry, usize>) -> Lifted {
         let order = self.reverse_postorder();
         // An internal function can start with a loop, whose parameters are the arguments at first.
         let start = &self.blocks[0];
@@ -1294,9 +1354,10 @@ impl Lifter<'_> {
                     then: edge(*then, (block, false)),
                     otherwise: edge(*otherwise, (block, true)),
                 },
-                DraftExit::Halt(op, args) => Exit::Halt {
+                DraftExit::Halt(op, args, data) => Exit::Halt {
                     op: *op,
                     args: args.clone(),
+                    data: data.clone(),
                 },
                 DraftExit::Call(callee, args, next) => Exit::Call {
                     function: functions[callee],
@@ -1325,7 +1386,7 @@ impl Lifter<'_> {
         function.drop_unused_params();
         function.follow_known_branches();
         function.drop_unused_params();
-        function
+        (function, self.values.pointers)
     }
 }
 
@@ -1348,10 +1409,14 @@ impl Function {
         let mut used = Vec::new();
         for block in &self.blocks {
             used.extend(block.effects.iter().flat_map(|effect| &effect.args));
+            let data = block.effects.iter().flat_map(|effect| &effect.data);
+            used.extend(data.flatten().map(|piece| piece.value));
             match &block.exit {
-                Exit::Halt { args, .. } | Exit::Call { args, .. } | Exit::Return(args) => {
+                Exit::Halt { args, data, .. } => {
                     used.extend(args);
+                    used.extend(data.iter().flatten().map(|piece| piece.value));
                 }
+                Exit::Call { args, .. } | Exit::Return(args) => used.extend(args),
                 Exit::Branch { condition, .. } => used.push(*condition),
                 Exit::Goto(_) => {}
             }
@@ -1366,6 +1431,7 @@ impl Function {
             }
             match self.value(id) {
                 Value::Op { args, .. } => used.extend(args),
+                Value::Hash(data) => used.extend(data.iter().map(|piece| piece.value)),
                 Value::Param { .. } => used.extend(sources.get(&id).into_iter().flatten()),
                 Value::Const(_)
                 | Value::Result { .. }

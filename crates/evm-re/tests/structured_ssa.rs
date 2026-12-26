@@ -828,8 +828,9 @@ fn a_call_can_return_to_shared_code() {
 /// Memory keeps what is known about it across a call only if the function leaves it alone.
 #[test]
 fn functions_that_write_memory_change_what_is_known() {
-    let stored = |writes_to: Option<u8>| {
-        let write = writes_to.map(|at| vec![Number(8), Number(at), Op(MSTORE)]);
+    let stored = |writes_to: &[u8]| {
+        let writes = writes_to.iter();
+        let writes = writes.flat_map(|&at| [Number(8), Number(at), Op(MSTORE)]);
         let program = with_calls(&program([
             vec![Number(7), Number(0x40), Op(MSTORE)],
             call("outer", "back", &[]),
@@ -838,21 +839,19 @@ fn functions_that_write_memory_change_what_is_known() {
             vec![At("outer")],
             call("inner", "between", &[]),
             vec![Op(JUMP), At("inner")],
-            write.unwrap_or_default(),
+            writes.collect(),
             vec![Op(JUMP)],
         ]));
         assert_eq!(signatures(&program), [(0, Some(0)); 2]);
         stores(&program.functions[0])[0].1
     };
-    assert_eq!(stored(None), Some(7));
-    assert_eq!(stored(Some(0x60)), Some(7));
-    assert_eq!(stored(Some(0x21)), None);
-    assert_eq!(stored(Some(0x40)), None);
-    assert_eq!(
-        stored(Some(0)),
-        None,
-        "nothing in front of a write is lost, but all behind it"
-    );
+    assert_eq!(stored(&[]), Some(7));
+    assert_eq!(stored(&[0x60]), Some(7));
+    assert_eq!(stored(&[0x21]), None);
+    assert_eq!(stored(&[0x40]), None);
+    assert_eq!(stored(&[0]), Some(7));
+    // Only the first and the last byte that was written are known to the caller.
+    assert_eq!(stored(&[0, 0x60]), None);
 }
 
 #[test]
@@ -1197,4 +1196,90 @@ fn compiled_conditions_are_the_ones_of_the_source() {
         }
     }
     assert!(exact >= 60, "{exact} of 80");
+}
+
+/// How long it takes to lift this, and how often it writes to memory.
+fn time_to_lift(code: &[u8]) -> (std::time::Duration, usize) {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let start = std::time::Instant::now();
+    let function = lift(&insns, &cfg, SELECTOR).expect("lifts");
+    let took = start.elapsed();
+    let effects = function.blocks.iter().flat_map(|block| &block.effects);
+    (took, effects.filter(|effect| effect.op == MSTORE).count())
+}
+
+/// Where a write to memory goes is looked up in what the branches before it found out about the address.
+/// The address here is a sum of 256 terms, and hundreds of branches say something about other values.
+#[test]
+fn hostile_addresses_do_not_take_long() {
+    let mut code = Vec::new();
+    for n in 0..600u16 {
+        let [high, low] = n.to_be_bytes();
+        code.extend([0x61, high, low, CALLDATALOAD, 0x80, 0x5f, JUMPI]);
+    }
+    code.push(CALLDATASIZE);
+    code.extend([0x80, ADD].repeat(8));
+    code.extend([0x80, 0x80, MSTORE].repeat(2_000));
+    let (took, writes) = time_to_lift(&code);
+    assert_eq!(writes, 2_000);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Every write is compared with all pieces of memory that are known, here as many as are tracked.
+#[test]
+fn memory_in_many_pieces_does_not_take_long() {
+    let mut code = Vec::new();
+    for n in 0..300u16 {
+        let [high, low] = (32 * n).to_be_bytes();
+        code.extend([0x5f, CALLDATALOAD, 0x61, high, low, MSTORE]);
+    }
+    code.extend([0x5f, CALLDATALOAD, 0x60, 0x20, MSTORE].repeat(4_000));
+    let (took, writes) = time_to_lift(&code);
+    assert_eq!(writes, 4_300);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Each load of the free memory pointer is only as good as the one before it, and nothing sets the first one.
+#[test]
+fn a_long_chain_of_pointers_does_not_take_long() {
+    let mut code = vec![0x5f, CALLDATALOAD, 0x60, 0x20, CALLDATALOAD, MSTORE];
+    // MSTORE(0x40, MLOAD(0x40) + (CALLDATASIZE & 0xff)), and a write behind the pointer
+    let next = [
+        CALLDATASIZE,
+        0x60,
+        0xff,
+        0x16,
+        0x60,
+        0x40,
+        0x51,
+        ADD,
+        0x80,
+        0x60,
+        0x40,
+        MSTORE,
+        0x5f,
+        0x90,
+        MSTORE,
+    ];
+    code.extend(next.repeat(1_500));
+    let (took, writes) = time_to_lift(&code);
+    assert_eq!(writes, 3_001);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    // The same with a pointer that was set, so that all of them are shown.
+    let set = [
+        &[0x60, 0x80, 0x60, 0x40, MSTORE][..],
+        &skipped(&next),
+        &next.repeat(1_500),
+    ]
+    .concat();
+    let (took, _) = time_to_lift(&set);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// `code`, unless argument 2 is not zero. The target is relative, so this can stand anywhere.
+fn skipped(code: &[u8]) -> Vec<u8> {
+    let distance = code.len() as u8 + 3;
+    let branch = [0x60, 0x44, CALLDATALOAD, 0x60, distance, 0x58, ADD, JUMPI];
+    [&branch[..], code, &[JUMPDEST]].concat()
 }

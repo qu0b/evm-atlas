@@ -2,11 +2,13 @@
 //! operands in the same order, and the same end. Memory, storage, and return data are then equal, too.
 
 use crate::oracle::generate::{Rng, interesting_words, program};
-use crate::oracle::{Halt, Input, Machine, U256};
+use crate::oracle::{Halt, Input, Machine, U256, keccak};
 use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, parse};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
-use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
+use evm_re::ir::ssa::{
+    Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+};
 use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -75,6 +77,17 @@ struct Frame<'a> {
     computed: HashMap<ValueId, U256>,
 }
 
+/// Which operands say where in memory an instruction reads, and how much. `MLOAD` is left out.
+fn read_range(op: u8) -> Option<(usize, usize)> {
+    match op {
+        0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => Some((0, 1)),
+        0x5e | 0xf0 | 0xf5 => Some((1, 2)),
+        0xf1 | 0xf2 => Some((3, 4)),
+        0xf4 | 0xfa => Some((2, 3)),
+        _ => None,
+    }
+}
+
 struct Runner<'a> {
     lifted: &'a Lifted,
     frame: Frame<'a>,
@@ -123,10 +136,50 @@ impl Runner<'_> {
                 self.frame.computed.insert(id, result);
                 result
             }
+            Value::Hash(data) => {
+                if let Some(&known) = self.frame.computed.get(&id) {
+                    return known;
+                }
+                let result = keccak(&self.bytes(data));
+                self.frame.computed.insert(id, result);
+                result
+            }
             value => self.frame.variable(id).unwrap_or_else(|| {
                 self.defect = Some(format!("{value:?} is read before it is set"));
                 U256::ZERO
             }),
+        }
+    }
+
+    fn bytes(&mut self, data: &[Piece]) -> Vec<u8> {
+        let pieces = data.iter().map(|piece| {
+            let first = usize::from(piece.skip);
+            self.value(piece.value).to_be()[first..first + usize::from(piece.len)].to_vec()
+        });
+        pieces.collect::<Vec<_>>().concat()
+    }
+
+    /// What is said to be read has to be what is in memory.
+    fn compare_data(&mut self, op: u8, args: &[ValueId], data: &Option<Vec<Piece>>) {
+        let Some((at, len)) = read_range(op) else {
+            if data.is_some() {
+                self.defect = Some(format!("{op:#x} reads no memory"));
+            }
+            return;
+        };
+        let Some(data) = data else {
+            return;
+        };
+        let (at, len) = (self.value(args[at]).as_usize(), self.value(args[len]));
+        let expected = self.bytes(data);
+        let mut memory = at.unwrap_or(usize::MAX)..;
+        let found = memory.by_ref().take(expected.len());
+        let found = found.map(|at| self.machine.memory.get(at).copied().unwrap_or(0));
+        // What starts beyond all memory fails, whatever it reads.
+        let fails = at.is_none_or(|at| at > 1 << 20);
+        let is_equal = found.eq(expected.iter().copied());
+        if len.as_usize() != Some(expected.len()) || !(is_equal || fails) {
+            self.defect = Some(format!("{op:#x} does not read {data:?}"));
         }
     }
 
@@ -174,13 +227,15 @@ impl Runner<'_> {
         let function = self.frame.function;
         let block = &function.blocks[number];
         for effect in &block.effects {
+            self.compare_data(effect.op, &effect.args, &effect.data);
             let result = self.effect(effect.op, &effect.args)?;
             if let Some(id) = effect.result {
                 self.set(id, result.expect("the operation has a result"));
             }
         }
         match &block.exit {
-            Exit::Halt { op, args } => {
+            Exit::Halt { op, args, data } => {
+                self.compare_data(*op, args, data);
                 self.effect(*op, args)?;
             }
             Exit::Call {
@@ -346,6 +401,8 @@ struct Tally {
     calls: usize,
     blocks: usize,
     params: usize,
+    /// Effects and ends that read from memory by opcode, and those that say what.
+    reads: BTreeMap<u8, (usize, usize)>,
     /// Functions that were not lifted, and why.
     failures: Vec<String>,
     differences: Vec<String>,
@@ -372,6 +429,9 @@ impl Tally {
         self.calls += other.calls;
         self.blocks += other.blocks;
         self.params += other.params;
+        for (op, (all, known)) in other.reads {
+            self.count_reads(op, all, known);
+        }
         self.failures.extend(other.failures);
         self.differences.extend(other.differences);
         self.slowest = self.slowest.max(other.slowest);
@@ -476,7 +536,26 @@ impl Tally {
         None
     }
 
+    fn count_reads(&mut self, op: u8, all: usize, known: usize) {
+        let count = self.reads.entry(op).or_default();
+        count.0 += all;
+        count.1 += known;
+    }
+
     fn count_function(&mut self, function: &Function) {
+        for block in &function.blocks {
+            let effects = block.effects.iter().map(|e| (e.op, &e.data));
+            let end = match &block.exit {
+                Exit::Halt { op, data, .. } => Some((*op, data)),
+                _ => None,
+            };
+            for (op, data) in effects
+                .chain(end)
+                .filter(|(op, _)| read_range(*op).is_some())
+            {
+                self.count_reads(op, 1, usize::from(data.is_some()));
+            }
+        }
         self.blocks += function.blocks.len();
         let edges = function.blocks.iter().flat_map(|b| b.exit.edges());
         let params: BTreeMap<_, _> = edges.flat_map(|e| e.assign.iter().copied()).collect();
@@ -586,6 +665,147 @@ fn lifted_programs_do_what_the_bytecode_does() {
     assert!(total.runs > 8_000 && total.effects > 5_000, "{total:?}");
 }
 
+/// Code that uses the word at 0x40 as solc does, or almost: it can be missing on one path, overwritten in
+/// part, replaced with an argument, restored, moved by an amount that overflows, rounded down too far, loaded
+/// from an address that depends on a branch, or written through itself. All of it can run twice.
+fn pointer_program(rng: &mut Rng) -> Vec<u8> {
+    const LOAD: [u8; 3] = [0x60, 0x40, 0x51];
+    const SET: [u8; 3] = [0x60, 0x40, 0x52];
+    let argument = |rng: &mut Rng| vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35];
+    let mut code = Vec::new();
+    if rng.below(8) > 0 {
+        code.extend([
+            0x60,
+            rng.pick(&[0x80, 0x80, 0x80, 0xa0, 0x60]),
+            0x60,
+            0x40,
+            0x52,
+        ]);
+    }
+    // How often the rest runs, and one pointer. Both stay on the stack.
+    code.extend([0x60, 1 + rng.below(2) as u8]);
+    code.extend(LOAD);
+    let start = code.len();
+    code.push(0x5b);
+    for _ in 0..4 + rng.below(12) {
+        let part: Vec<u8> = match rng.below(18) {
+            // Write behind the pointer that is on the stack, or behind the current one.
+            0 | 1 => [
+                argument(rng),
+                vec![0x81, 0x60, 32 * rng.below(3) as u8, 0x01, 0x52],
+            ]
+            .concat(),
+            2 => [argument(rng), LOAD.to_vec(), vec![0x52]].concat(),
+            // Move it by a constant, by up to 255 bytes, or by any amount.
+            3 | 4 => [&LOAD[..], &[0x60, 0x40, 0x01], &SET].concat(),
+            5 => [
+                argument(rng),
+                vec![0x60, 0xff, 0x16],
+                LOAD.to_vec(),
+                vec![0x01],
+                SET.to_vec(),
+            ]
+            .concat(),
+            6 => [argument(rng), LOAD.to_vec(), vec![0x01], SET.to_vec()].concat(),
+            // Overwrite it, in part or all of it, maybe only for a while.
+            7 => match rng.below(6) {
+                0 => [argument(rng), SET.to_vec()].concat(),
+                1 => [argument(rng), vec![0x60, 0x24, 0x52]].concat(),
+                2 => vec![0x60, 0x40, 0x5f, 0x60, 0x20, 0x37],
+                _ => [LOAD.to_vec(), argument(rng), SET.to_vec(), SET.to_vec()].concat(),
+            },
+            // Go on with the current pointer.
+            8 => [&[0x50][..], &LOAD].concat(),
+            // Hash two words behind the pointer, maybe after something else was written.
+            9 | 12..=15 => {
+                let first = [argument(rng), vec![0x81, 0x52]].concat();
+                let second = [argument(rng), vec![0x81, 0x60, 0x20, 0x01, 0x52]].concat();
+                let between = match rng.below(5) {
+                    0 => [argument(rng), vec![0x5f, 0x52]].concat(),
+                    1 => [&[0x80, 0x60, 0x40, 0x01][..], &SET].concat(),
+                    2 => [argument(rng), LOAD.to_vec(), vec![0x52]].concat(),
+                    _ => Vec::new(),
+                };
+                let hash = vec![0x60, 0x40, 0x81, 0x20, 0x5f, 0x55];
+                [first, second, between, hash].concat()
+            }
+            10 => [
+                argument(rng),
+                vec![0x5f, 0x52, 0x60, 0x40, 0x5f, 0x20, 0x5f, 0x55],
+            ]
+            .concat(),
+            11 => vec![0x60, 0x40, 0x81, 0xa0],
+            // Round it down, by too much with 0xff.
+            16 => {
+                let mask = rng.pick(&[0x1f, 0x7f, 0xff]);
+                [&LOAD[..], &[0x60, mask, 0x19, 0x16], &SET].concat()
+            }
+            // Go on with a word from 0x40 or, if an argument is zero, from another place.
+            17.. => {
+                let other = rng.pick(&[0x00, 0x60, 0x80]);
+                let branch = [argument(rng), vec![0x60, 6, 0x58, 0x01, 0x57]].concat();
+                [
+                    &[0x50, 0x60, 0x40][..],
+                    &branch,
+                    &[0x50, 0x60, other, 0x5b, 0x51],
+                ]
+                .concat()
+            }
+        };
+        if rng.below(3) == 0 {
+            // Only if an argument is not zero.
+            code.extend(argument(rng));
+            let end = code.len() + 5 + part.len();
+            code.extend([0x15, 0x61, (end >> 8) as u8, end as u8, 0x57]);
+            code.extend(part);
+            code.push(0x5b);
+        } else {
+            code.extend(part);
+        }
+    }
+    // while (--count)
+    code.extend([0x90, 0x60, 0x01, 0x90, 0x03, 0x90, 0x81, 0x61]);
+    code.extend([(start >> 8) as u8, start as u8, 0x57]);
+    code.extend(LOAD);
+    code.extend([
+        0x90, 0x03, 0x60, 0x40, 0x81, 0x20, 0x5f, 0x55, 0x60, 0x60, LOAD[0], LOAD[1], LOAD[2], 0xfd,
+    ]);
+    code
+}
+
+/// What is said about memory has to hold whatever the code does to the pointer.
+#[test]
+fn free_pointers_are_only_trusted_as_far_as_the_code_allows() {
+    let seeds: Vec<u64> = (0..scaled(3_000)).collect();
+    let mut pool = interesting_words();
+    pool.extend((1..6u64).map(|n| U256::from(32 * n)));
+    // Enough to move a pointer from behind the scratch space into it.
+    pool.extend((1..12u64).map(|n| U256::ZERO.sub(U256::from(32 * n))));
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = pointer_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &pool);
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    let (all, known) = total.reads[&0x20];
+    assert!(total.runs > 90_000 && known * 3 > all, "{total:?}");
+}
+
 /// Compiled contracts with a few bytes changed: loops with several entries, stacks that do not fit, and jumps
 /// into other functions, but close enough to real code to run.
 #[test]
@@ -658,7 +878,7 @@ fn wrong_functions_are_noticed() {
         }
     }
     println!("{noticed:?}");
-    assert_eq!(noticed.len(), 7 + 9);
+    assert_eq!(noticed.len(), 8 + 10);
     for (kind, (noticed, all)) in noticed {
         // It takes an input that reaches the damage, and for loops one with a second turn.
         assert!(noticed * 3 > all, "{kind}: {noticed} of {all}");
@@ -715,6 +935,17 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
         effects.next().is_some_and(|effect| {
             effect.args.swap(0, 1);
             true
+        })
+    });
+    change("wrong data", &|function, _| {
+        let effects = function.blocks.iter_mut().flat_map(|b| &mut b.effects);
+        let mut data = effects.filter_map(|e| e.data.as_mut().filter(|_| e.op == 0x20));
+        data.any(|data| {
+            let is_found = data.len() > 1 && data[0].value != data[1].value;
+            if is_found {
+                data.swap(0, 1);
+            }
+            is_found
         })
     });
     change("swapped arms", &|_, body| {

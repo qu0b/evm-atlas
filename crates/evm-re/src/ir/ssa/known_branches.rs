@@ -243,6 +243,7 @@ impl Function {
             };
             match self.value(id) {
                 Value::Op { args, .. } => left.extend(args),
+                Value::Hash(data) => left.extend(data.iter().map(|piece| piece.value)),
                 Value::Param { .. } if new_value(assign, id).is_some() => return true,
                 _ => {}
             }

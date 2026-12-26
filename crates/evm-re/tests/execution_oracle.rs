@@ -407,6 +407,7 @@ fn compiled() -> Vec<(String, Vec<u8>)> {
         include_str!("fixtures/conditions/matrix.txt"),
         include_str!("fixtures/const_prop/matrix.txt"),
         include_str!("fixtures/internal_functions/matrix.txt"),
+        include_str!("fixtures/memory_contents/matrix.txt"),
         include_str!("fixtures/revert_errors/matrix.txt"),
         include_str!("fixtures/storage/matrix.txt"),
     ];
