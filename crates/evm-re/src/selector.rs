@@ -8,7 +8,7 @@ pub(crate) mod dispatcher;
 mod events;
 pub(crate) mod word;
 
-use dispatcher::{Body, Dispatcher, Entry, Unfollowed};
+use dispatcher::{Body, Dispatcher, Entry, Jumpdests, Unfollowed};
 
 /// CFA states explored per function whose paths could not all be followed. These functions share the
 /// budget of the contract evenly, so the work stays bounded however many there are.
@@ -175,10 +175,12 @@ fn describe_functions(
     let mut bodies: Vec<Result<Explored, Unfollowed>> = (0..dispatcher.entries.len())
         .map(|_| Err(Unfollowed::OutOfWork))
         .collect();
+    let jumpdests = Jumpdests::new(insns, cfg);
     for max_work in dispatcher::BODY_WORK_LIMITS {
         for (entry, body) in dispatcher.entries.values().zip(&mut bodies) {
             if matches!(body, Err(Unfollowed::OutOfWork)) {
-                *body = dispatcher::follow_all_paths(insns, cfg, entry.pc, max_work, &mut limits)
+                let (pc, limits) = (entry.pc, &mut limits);
+                *body = dispatcher::follow_all_paths(insns, cfg, &jumpdests, pc, max_work, limits)
                     .map(explored);
             }
         }

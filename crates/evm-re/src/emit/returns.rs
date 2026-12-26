@@ -19,6 +19,7 @@ use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
+use crate::metadata::ContractMetadata;
 use crate::selector::word::Word;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -41,6 +42,8 @@ const MAX_CELLS: usize = 256;
 /// Execution halts if there are more words on the stack than this. The paths here start at PC 0 with an
 /// empty stack, and where some of it is not known, there are fewer words here than in the EVM.
 pub(super) const MAX_STACK: usize = 1024;
+/// Instructions of a block looked at to find out where the operands of an `AND` come from.
+const MAX_LOOK_BACK: usize = 32;
 
 /// How the code cut a value down to its type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -472,6 +475,11 @@ struct Memory {
 }
 
 impl Memory {
+    /// How much there is to copy and compare.
+    fn tracked(&self) -> usize {
+        self.cells.len() + self.beyond.len() + self.offsets.len()
+    }
+
     /// Make the bytes from `start` to `end` unknown.
     fn forget(&mut self, region: Region, start: usize, end: usize) {
         let first = (region, start.saturating_sub(31));
@@ -493,8 +501,13 @@ impl Memory {
             Some((region, at, true)) => {
                 let end = len.map_or(usize::MAX, |len| at.saturating_add(len));
                 self.forget(region, at, end);
-                self.offsets
-                    .retain(|&(r, offset)| r != region || offset + 32 <= at || offset >= end);
+                // Most stores meet none, and looking at all of them for each store adds up.
+                let first = (region, at.saturating_sub(31));
+                while let Some(&met) = (self.offsets.range(first..).next())
+                    .filter(|&&(r, offset)| r == region && offset < end)
+                {
+                    self.offsets.remove(&met);
+                }
             }
             Some((region, at, false)) => self.forget(region, at, usize::MAX),
             None => {
@@ -785,18 +798,15 @@ impl Compiler {
         {
             return None;
         }
-        let version = metadata.and_then(|m| m.compiler_version.as_deref());
-        let parts = version.map(|version| {
-            let mut parts = version
-                .split('.')
-                .map_while(|part| part.parse::<u32>().ok());
-            std::array::from_fn(|_| parts.next().unwrap_or(0))
-        });
-        // Metadata without a version is older than 0.5.9.
-        let parts: Option<[u32; 3]> = parts.or(name.map(|_| [0, 0, 0]));
+        let names_version = |m: &ContractMetadata| m.keys.iter().any(|key| key == "solc");
+        let version = match metadata {
+            Some(m) if names_version(m) => m.compiler_version.as_deref().and_then(version_number),
+            // Metadata without a version is older than 0.5.9.
+            _ => name.map(|_| ([0, 0, 0], true)),
+        };
         Some(Self {
-            encoder_cleans: parts.is_some_and(|parts| parts < [0, 8, 2]),
-            cleans_elements: parts.is_some_and(|parts| parts >= [0, 8, 0]),
+            encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
+            cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
         })
     }
 }
@@ -812,6 +822,16 @@ pub(super) fn is_solc(code: &[u8], analysis: &ContractAnalysis) -> bool {
         cfg: &cfg,
     };
     Compiler::detect(analysis, &program).is_some()
+}
+
+/// The number in a version of solc, and whether it is the release with that number and not a build from
+/// before it. Those write their version as text: `0.8.28-nightly.2024.10.8+commit.fde19a5b`.
+fn version_number(version: &str) -> Option<([u32; 3], bool)> {
+    let version = version.split('+').next()?;
+    let number = version.split('-').next()?;
+    let mut parts = number.split('.').map(|part| part.parse().ok());
+    let parts = [parts.next()??, parts.next()??, parts.next()??];
+    Some((parts, number == version))
 }
 
 /// The return types that all observations of one function agree on. `?` stands for a word whose type
@@ -905,7 +925,7 @@ impl Program<'_> {
                 continue; // Running off the end of the code is an implicit `STOP`.
             };
             let cost = block.insn_end - block.insn_start
-                + (machine.stack.len() + machine.memory.cells.len()) / 8;
+                + (machine.stack.len() + machine.memory.tracked()) / 8;
             let Some(rest) = left.checked_sub(cost) else {
                 left = 0;
                 break;
@@ -1041,6 +1061,13 @@ impl Program<'_> {
                 if op.byte == 0x16 && is_rounding(a, b) {
                     machine.rounded = true;
                 }
+                let is_mask = |value: Value| value.word().and_then(mask_cleanup).is_some();
+                let (a, b) =
+                    if op.byte == 0x16 && is_mask(a) && is_mask(b) && self.lower_is_newer(insn) {
+                        (b, a)
+                    } else {
+                        (a, b)
+                    };
                 binary(op.byte, a, b, selector, insn.pc)
             }
             (0x15, &[value]) => match value.is_nonzero() {
@@ -1095,6 +1122,43 @@ impl Program<'_> {
             .stack
             .extend(std::iter::repeat_n(result, op.outputs.into()));
         Step::Next
+    }
+
+    /// Whether the second operand of `insn` was made after the first one.
+    ///
+    /// A literal such as 255 looks like a mask itself. The code that cleans a value brings its own mask, so
+    /// that is the newer one, wherever `DUP` and `SWAP` put it.
+    fn lower_is_newer(&self, insn: &Instruction) -> bool {
+        let end = self.insns.partition_point(|other| other.pc < insn.pc);
+        // Depth on the stack behind the instruction looked at, and the PC of the one that made it.
+        let mut operands = [(0, None), (1, None)];
+        for other in self.insns[..end].iter().rev().take(MAX_LOOK_BACK) {
+            let op = other.opcode;
+            // Other blocks run earlier, but which ones is not known here.
+            if matches!(op.byte, 0x56 | 0x57 | 0x5b) {
+                break;
+            }
+            for (depth, made) in operands.iter_mut().filter(|(_, made)| made.is_none()) {
+                if let Some(copied) = op.dup_depth() {
+                    *depth = if *depth == 0 {
+                        usize::from(copied) - 1
+                    } else {
+                        *depth - 1
+                    };
+                } else if let Some(swapped) = op.swap_depth() {
+                    if *depth == 0 {
+                        *depth = swapped.into();
+                    } else if *depth == usize::from(swapped) {
+                        *depth = 0;
+                    }
+                } else if *depth < usize::from(op.outputs) {
+                    *made = Some(other.pc);
+                } else {
+                    *depth = *depth - usize::from(op.outputs) + usize::from(op.inputs);
+                }
+            }
+        }
+        operands[1].1 > operands[0].1
     }
 
     /// One word that `CODECOPY` reads. solc keeps constants that are used often behind the code.
@@ -1273,5 +1337,33 @@ mod tests {
             let (shallow, deep) = (spent(10), spent(1_000));
             assert!(deep > 3 * shallow, "{shallow}, {deep}");
         }
+    }
+
+    /// Words stored at 200 unknown addresses are part of the state that each block starts with.
+    #[test]
+    fn vague_stores_cost_extra_at_every_block() {
+        let spent = |stores: u8| {
+            let code = contract(1, |_| {
+                // JUMPDEST, PUSH1 0x40, MLOAD, PUSH0, SLOAD, DUP2, ADD: a pointer to somewhere behind
+                // the free memory pointer. DUP2, DUP2, SUB: the distance.
+                let mut body = vec![
+                    0x5b, 0x60, 0x40, 0x51, 0x5f, 0x54, 0x81, 0x01, 0x81, 0x81, 0x03,
+                ];
+                for i in 0..stores {
+                    // DUP1, DUP3, PUSH2 32 * i, ADD, MSTORE
+                    body.extend([0x80, 0x82, 0x61, i >> 3, i << 5, 0x01, 0x52]);
+                }
+                body.extend([0x5b; 500]);
+                body.extend(RETURN_WORD);
+                body
+            });
+            let analysis = analyze_bytecode(&code).0;
+            assert_eq!(analysis.dispatch.functions.len(), 1);
+            let mut budget = MAX_CONTRACT_WORK;
+            return_types_within(&code, &analysis, &mut budget);
+            MAX_CONTRACT_WORK - budget
+        };
+        let (few, many) = (spent(1), spent(200));
+        assert!(many > 10 * few, "{few}, {many}");
     }
 }

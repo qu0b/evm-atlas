@@ -436,6 +436,10 @@ fn only_a_branch_on_the_call_value_itself_is_a_nonpayable_guard() {
         // if (msg.sender == msg.value) throw, and an unrelated check after reading msg.value
         &[0x33, 0x34, 0x14, 0x60, 0x0e, 0x57],
         &[0x34, 0x33, 0x60, 0x0e, 0x57],
+        // if (msg.value != 0 && caller) throw: passing it does not mean that there is no value
+        &[0x34, 0x33, 0x16, 0x60, 0x0e, 0x57],
+        // require(msg.value == 0 || caller): neither does this
+        &[0x34, 0x15, 0x33, 0x17, 0x15, 0x60, 0x0e, 0x57],
     ] {
         assert!(!rejects_value(payable), "{payable:02x?}");
     }
@@ -591,4 +595,64 @@ fn paths_that_meet_are_followed_once_after_any_number_of_states() {
     // PUSH0, PUSH0, REVERT, JUMPDEST, STOP
     code.extend([0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
     assert_eq!(recovered(&code).len(), 1);
+}
+
+/// A dispatcher that proves 2,048 selectors, one on each path: `selector % 1024` and
+/// `selector / 1024 % 2` are enumerated like the indices of tables, and the selector is then compared
+/// with the only one that has both. `before` runs once and `on_each_path` behind the second index.
+fn a_path_per_selector(before: &[u8], on_each_path: &[u8]) -> Vec<u8> {
+    let mut code = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c];
+    code.extend(before);
+    // PUSH2 1024, DUP2, MOD, PUSH4 0x11000000, ADD
+    code.extend([0x61, 0x04, 0x00, 0x81, 0x06, 0x63, 0x11, 0, 0, 0, 0x01]);
+    // PUSH2 1024, DUP3, DIV, PUSH1 2, SWAP1, MOD
+    code.extend([0x61, 0x04, 0x00, 0x82, 0x04, 0x60, 2, 0x90, 0x06]);
+    code.extend(on_each_path);
+    // PUSH2 1024, MUL, ADD, DUP2, EQ, PUSH2 body, JUMPI, STOP, JUMPDEST, STOP
+    code.extend([0x61, 0x04, 0x00, 0x02, 0x01, 0x81, 0x14, 0x61]);
+    let body = code.len() as u16 + 2 + 2;
+    code.extend(body.to_be_bytes());
+    code.extend([0x57, 0x00, 0x5b, 0x00]);
+    code
+}
+
+/// Paths share the memory until one of them writes to it. The copy that is made then is paid for:
+/// 1 KB of memory for each of 12,000 paths took more than a gigabyte.
+#[test]
+fn a_path_pays_for_its_copy_of_the_memory() {
+    // PUSH0, NOT, PUSH2 32 * word, MSTORE
+    let fill = |word: u16| [&[0x5f, 0x19, 0x61], &(32 * word).to_be_bytes()[..], &[0x52]].concat();
+    let memory: Vec<u8> = (0..32).flat_map(fill).collect();
+    // PUSH0, PUSH0, MSTORE8
+    let write = [0x5f, 0x5f, 0x53];
+    let found = |before: &[u8], write: &[u8]| recovered(&a_path_per_selector(before, write)).len();
+    assert_eq!(found(&[], &[]), 2_048);
+    assert_eq!(found(&memory, &[]), 2_048, "shared");
+    assert_eq!(found(&[], &write), 2_048, "little to copy");
+    let paid = found(&memory, &write);
+    assert!((1..512).contains(&paid), "{paid}");
+}
+
+/// Each proven selector is checked against everything that its path assumes about hashes of it.
+#[test]
+fn checking_a_long_path_is_paid_for() {
+    // DUP1, and four times: PUSH12 2**95 - 1, SWAP1, PUSH4 0xfffffff1, MUL, MOD
+    let mut hash = vec![0x80];
+    for _ in 0..4 {
+        hash.extend([0x6b, 0x7f]);
+        hash.extend([0xff; 11]);
+        hash.extend([0x90, 0x63, 0xff, 0xff, 0xff, 0xf1, 0x02, 0x06]);
+    }
+    let found = |tests: usize| {
+        // DUP1, ISZERO, PUSH0, JUMPI: only the way on, where the hash is not zero, is valid.
+        let tests = [0x80, 0x15, 0x5f, 0x57].repeat(tests);
+        recovered(&a_path_per_selector(
+            &[&hash[..], &tests, &[0x50]].concat(),
+            &[],
+        ))
+        .len()
+    };
+    assert_eq!(found(40), 2_048);
+    let paid = found(3_000);
+    assert!((1..512).contains(&paid), "{paid}");
 }
