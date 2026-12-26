@@ -147,9 +147,10 @@ fn blocks_with_many_edges(items: usize, edges: usize, start: usize) -> Vec<u8> {
             .flat_map(pointer)
             .collect::<Vec<u8>>()
     };
-    // if (calldataload(n)) goto to;
+    // if (calldataload(n)) goto to;  No `n` is an address in the code, or it would count as one to return to.
     let jumps = |to: usize| {
-        let jump = move |n: usize| [&push2(n)[..], &[0x35], &push2(to), &[0x57]].concat();
+        let jump =
+            move |n: usize| [&push2(MAX_CODE_LEN + n)[..], &[0x35], &push2(to), &[0x57]].concat();
         (0..edges).flat_map(jump).collect::<Vec<u8>>()
     };
     let way = items * 7;
@@ -282,8 +283,8 @@ fn a_contract_with_many_ordinary_functions() {
 #[test]
 fn pointers_that_are_passed_on_by_many_edges() {
     // Asking again and again would count as well, and then the limit is reached after a few of these.
-    let code = contract(12, 1, |_, start| blocks_with_many_edges(30, 300, start));
-    for results in lift_all(&code, 12, 15, "edges") {
+    let code = contract(16, 1, |_, start| blocks_with_many_edges(30, 300, start));
+    for results in lift_all(&code, 16, 15, "edges") {
         assert!(results.iter().all(Result::is_ok), "{results:?}");
     }
 }
