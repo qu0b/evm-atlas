@@ -128,7 +128,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         let compiled = compiled(&fixture, "Vault");
         let (target, _) = deploy(&compiled);
         let digest = digest_at_end(&compiled).unwrap();
-        assert!(digest.start > parse_metadata(&target).unwrap().offset);
+        let metadata = parse_metadata(&target).unwrap().offset;
+        assert!(digest.start > metadata);
         let open = |i: usize| {
             digest.contains(&i)
                 || compiled
@@ -139,7 +140,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         for i in (0..target.len()).filter(|i| !open(*i)) {
             let mut other = target.clone();
             other[i] ^= 1;
-            let tier = verify_recompiled(&other, &compiled).tier;
+            let report = verify_recompiled(&other, &compiled);
+            let tier = report.tier;
             assert!(
                 !matches!(
                     tier,
@@ -147,6 +149,9 @@ fn every_byte_the_compiler_fixes_must_match() {
                 ),
                 "byte {i}: {tier:?}"
             );
+            // The report only blames the compiler if the code itself is the same.
+            let says_code_matches = report.reason.contains("matches up to its metadata");
+            assert_eq!(says_code_matches, i >= metadata, "byte {i}");
         }
     }
 }
@@ -440,6 +445,15 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         assert!(err.to_string().contains(key), "{err}");
     }
 
+    let mut other = bundle(&fixture, "Vault");
+    other.language = "Yul".into();
+    let err = build_solc_standard_json(&other).unwrap_err().to_string();
+    assert!(err.contains("only supports language"), "{err}");
+    let mut empty = bundle(&fixture, "Vault");
+    empty.sources.clear();
+    let err = build_solc_standard_json(&empty).unwrap_err().to_string();
+    assert!(err.contains("empty `sources`"), "{err}");
+
     let both = |change: &dyn Fn(&mut SubmissionBundle)| {
         let mut b = bundle(&fixture, "Vault");
         change(&mut b);
@@ -678,6 +692,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "0.8.3\\x",
         "0.8.3\0",
         "0.8.x",
+        "0.x.3",
+        "x.8.3",
         "nightly",
     ] {
         assert!(error(version).contains("invalid"), "{version:?}");

@@ -891,6 +891,10 @@ mod tests {
         assert!(r1.accepted);
         assert_eq!(r1.tier, Some(VerificationTier::BytecodeExecMatch));
         assert_eq!(r1.masked_bytes, 0);
+        assert_eq!(
+            r1.reason,
+            "executable bytecode match after CBOR metadata strip (T1)"
+        );
 
         // T1 different immutable address with bounded mask
         let mut compiled_diff_imm = exec.clone();
@@ -1086,6 +1090,11 @@ mod tests {
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
         assert_eq!(report.selector_precision, 6.0 / 7.0);
         assert_eq!(report.selector_recall, 6.0 / 8.0);
+        assert!(
+            report.reason.contains("(selector_f1=0.8000, T3)"),
+            "{}",
+            report.reason
+        );
         let report = compare(0..7, 2..10);
         assert_eq!((report.accepted, report.tier), (false, None));
         assert!(report.reason.contains("insufficient"), "{}", report.reason);

@@ -200,6 +200,8 @@ fn settings_become_options_or_are_refused() {
         json!({"libraries": {"a.sol": {"A": "0x00"}}}),
         json!({"metadata": {"bytecodeHash": "none"}}),
         json!({"optimizer": true}),
+        // Another setting with the keys of this one.
+        json!({"debug": {"enabled": true}}),
         json!({"optimizer": {"enabled": "true"}}),
         json!({"optimizer": {"enabled": 1, "runs": 200}}),
         json!({"optimizer": {"enabled": true, "details": {"yul": true}}}),
