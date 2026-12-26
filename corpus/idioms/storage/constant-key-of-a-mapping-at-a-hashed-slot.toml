@@ -32,6 +32,8 @@ counterexamples = [
 # solc 0.7.6 to 0.8.28 behave alike, with short and long strings, and with and without optimizer. An ERC-7201 slot
 # that begins with a zero byte (1 in 256) has the same problem. On generated contracts, 2 of 60 have such a
 # mapping. solc prints no layout for these structs, so real contracts are not scored on it.
+# Keys that are not constant were missed at such slots, too, in one of 2,441 active contracts: thirdweb's
+# `ExtensionState` is at `keccak256("extension.state.storage")` and has two mappings from `string`.
 [reproduction]
 solc = "0.8.28"
 optimizer_runs = 200

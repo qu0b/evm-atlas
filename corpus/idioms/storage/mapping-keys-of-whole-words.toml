@@ -31,7 +31,9 @@ counterexamples = [
 ]
 
 # The slots are those in solc's storage layout. 0.5.17 to 0.8.34 behave alike, with and without optimizer.
-# No mapping that is missed on 2,602 verified dev contracts has such a key: general, but rare.
+# The layouts of 3,479 verified dev contracts have 30 mappings with a `string` or `bytes` key, and none was missed.
+# With via-IR, several mappings may share the code that stores the slot. Then a check within one block does not
+# show that the slot ends the range, and the key is still missed.
 [reproduction]
 solc = "0.8.28"
 optimizer_runs = 200
