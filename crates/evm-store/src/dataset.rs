@@ -32,6 +32,7 @@ mod confirm;
 mod previous;
 mod staging;
 
+pub use bundles::read_bundle_json;
 pub use previous::{check_chain, check_replaces};
 
 /// Options for exporting indexed contract references from local SQLite.
@@ -183,28 +184,25 @@ pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) ->
     Ok(())
 }
 
-/// Every promotion locks this file in its index directory.
+/// Whoever writes to an index directory locks this file in it.
 const INDEX_LOCK: &str = ".promote.lock";
 
-/// Wait for the promotions that update an index which one of `outputs` belongs to, and keep others
-/// waiting until the returned files are closed. Whoever writes to an index has to do this before
-/// reading the segments, or an older report could replace a newer one. A directory that no promotion
-/// has used is left alone.
+/// Wait for everybody who updates an index that one of `outputs` belongs to, and keep others waiting
+/// until the returned files are closed. Whoever writes to an index has to do this before reading the
+/// segments, or an older report could replace a newer one. The directories and their lock files are
+/// created if necessary: the first promotion into a new index can start at any moment.
 pub fn lock_indexes_of(outputs: &[&Path]) -> Result<Vec<fs::File>> {
     // Sorted, so that two processes cannot wait for each other. Each file once, or this process
     // would wait for itself.
     let mut locks = BTreeSet::new();
     for output in outputs {
-        let lock = output.with_file_name(INDEX_LOCK);
-        match lock.canonicalize() {
-            Ok(lock) => {
-                locks.insert(lock);
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to find {}", lock.display()));
-            }
-        }
+        let dir = parent_dir(output);
+        let lock = dir.join(INDEX_LOCK);
+        let path = fs::create_dir_all(dir)
+            .and_then(|()| fs::File::create(&lock))
+            .and_then(|_| lock.canonicalize())
+            .with_context(|| format!("failed to create {}", lock.display()))?;
+        locks.insert(path);
     }
     locks.iter().map(|path| lock_file(path)).collect()
 }
