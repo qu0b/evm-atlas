@@ -889,12 +889,12 @@ impl Machine {
             Some(Value::Unknown) if insn.opcode.byte == 0x36 => {
                 self.pop();
                 self.push(match call {
-                    Call::Empty => Value::ZERO,
+                    Call::Zeros(len) => Value::constant(Word::new(len.into())),
                     Call::Selector(_) => Value::CallSize,
                 });
                 return;
             }
-            Some(Value::CalldataHead) if call == Call::Empty => Some(Word::ZERO),
+            Some(Value::CalldataHead) if matches!(call, Call::Zeros(_)) => Some(Word::ZERO),
             Some(Value::Selector(hash)) => eval_hash(hash, selector),
             // A nonzero value would contradict the selector.
             Some(Value::Condition(c))
@@ -1490,7 +1490,9 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
 /// The calldata of a call that is followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
-    Empty,
+    /// Less than four bytes, all of them zero. They read like empty calldata, so only `CALLDATASIZE` tells these
+    /// calls apart.
+    Zeros(u8),
     /// At least four bytes, starting with this selector.
     Selector(u32),
 }
@@ -1499,7 +1501,7 @@ impl Call {
     /// What `msg.sig` reads as; missing calldata is zero.
     fn selector(self) -> u32 {
         match self {
-            Self::Empty => 0,
+            Self::Zeros(_) => 0,
             Self::Selector(selector) => selector,
         }
     }
@@ -1763,9 +1765,10 @@ impl Walker<'_> {
             .collect();
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
-            self.found.accepts_unmatched_calls = self
-                .follow_call(Call::Empty, None, None, &mut budget)
-                .is_none_or(|empty| empty.succeeds);
+            self.found.accepts_unmatched_calls = (0..4).any(|len| {
+                self.follow_call(Call::Zeros(len), None, None, &mut budget)
+                    .is_none_or(|call| call.succeeds)
+            });
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {

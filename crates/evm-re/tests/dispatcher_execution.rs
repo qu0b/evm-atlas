@@ -60,6 +60,8 @@ const SOURCE_TESTS: usize = 8;
 /// Code in front of the dispatcher, some of it too long to be followed to its end, with return addresses
 /// that may be relative to `PC`.
 const DETOURS: usize = 16;
+/// The fallback takes calls of one size.
+const SIZES: usize = 32;
 
 /// More blocks than are followed.
 const LONG: usize = 4_200;
@@ -558,6 +560,15 @@ impl Program<'_> {
         if self.one_in(2) {
             self.revert();
         } else {
+            if self.parts & SIZES > 0 {
+                let taken = self.new_label();
+                let size = self.rng.below(5) as u32;
+                self.number(size);
+                self.ops(&[CALLDATASIZE, EQ]);
+                self.jump_if(taken);
+                self.revert();
+                self.place(taken);
+            }
             self.write_body(true);
         }
         let mut written = 0;
@@ -604,12 +615,13 @@ struct Trace {
     has_value: bool,
 }
 
-/// Calls with one selector, or with no input. The calls at the same index see the same state for any selector.
-fn calls(code: &[u8], selector: Option<u32>, pool: &[Word], runs: usize, seed: u64) -> Vec<Trace> {
+/// Calls whose input starts with these bytes, and ends there if they are no selector. The calls at the same index see
+/// the same state for any selector.
+fn calls(code: &[u8], start: &[u8], pool: &[Word], runs: usize, seed: u64) -> Vec<Trace> {
     let one = |i: usize| {
         let mut rng = Rng::new((seed << 16) + i as u64 / 2 + 1);
-        let mut input = selector.map_or(Vec::new(), |s| s.to_be_bytes().to_vec());
-        if selector.is_some() {
+        let mut input = start.to_vec();
+        if start.len() == 4 {
             for _ in 0..rng.pick(&[0, 1, 2, 2]) {
                 input.extend(rng.pick(pool).bytes());
             }
@@ -666,14 +678,11 @@ fn check(
         .chain([0x1234_5678]);
     let others: BTreeSet<u32> = others.filter(|s| !named.contains(s)).collect();
     let unmatched: Vec<Vec<Trace>> = (others.iter())
-        .map(|&selector| calls(code, Some(selector), &pool, runs, seed))
+        .map(|selector| calls(code, &selector.to_be_bytes(), &pool, runs, seed))
         .collect();
-    let empty = calls(code, None, &pool, runs, seed);
-    let accepts = unmatched
-        .iter()
-        .flatten()
-        .chain(&empty)
-        .any(|call| call.success);
+    let short = (0..4).flat_map(|len| calls(code, &[0; 4][..len], &pool, runs, seed));
+    let accepts = (unmatched.iter().flatten()).any(|call| call.success)
+        || short.into_iter().any(|call| call.success);
     if accepts && !report.has_fallback_or_receive {
         found.insert("fallback missed", String::new());
     }
@@ -688,7 +697,7 @@ fn check(
         .map(|f| (u32::from_str_radix(&f.selector[2..], 16).unwrap(), f))
         .collect();
     for (selector, claim) in &claims {
-        let seen = calls(code, Some(*selector), &pool, runs, seed);
+        let seen = calls(code, &selector.to_be_bytes(), &pool, runs, seed);
         let name = format!("{selector:#010x} {claim:?}");
         let mut says = |kind| {
             found.insert(kind, name.clone());
@@ -732,7 +741,7 @@ fn check(
         }
     }
     for selector in named.iter().filter(|s| !claims.contains_key(s)) {
-        let seen = calls(code, Some(*selector), &pool, runs, seed);
+        let seen = calls(code, &selector.to_be_bytes(), &pool, runs, seed);
         let mut seen = seen.iter().enumerate().filter(|(_, call)| call.success);
         if seen.any(|(i, call)| !is_unmatched(i, call)) {
             found.insert("missed", format!("{selector:#010x}"));
@@ -769,7 +778,7 @@ fn check_all(seeds: std::ops::Range<u64>, parts: usize, allowed: &[&str]) -> usi
 
 #[test]
 fn functions_do_what_the_report_says() {
-    for parts in [0, EITHER, SOURCE_TESTS] {
+    for parts in [0, EITHER, SOURCE_TESTS, SIZES] {
         let functions = check_all(0..120, parts, &[]);
         assert!(functions > 400, "{functions}");
     }
