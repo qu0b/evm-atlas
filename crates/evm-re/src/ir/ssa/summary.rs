@@ -31,7 +31,7 @@ struct Formula(Vec<Value>);
 pub(super) struct Summary {
     /// What it returns, where that only depends on its arguments.
     results: Vec<Option<Formula>>,
-    /// What memory certainly holds at the end: bytes of the value, as in `Piece`.
+    /// What memory certainly holds at the end: bytes of the value, as in `Piece`. No value is an `MLOAD`.
     contents: BTreeMap<Place, (Formula, u8, u8)>,
     /// The last copy that is still there: where it is, where its bytes were when the function was called, and how
     /// many there are. This only holds if nothing that the function wrote hit them there.
@@ -68,11 +68,19 @@ impl Summary {
 }
 
 impl Values {
-    /// The expression for `id`, if it is short and depends on nothing but arguments.
+    /// The expression for `id`, if it is short and depends on nothing but arguments and what was in memory.
     fn formula(&self, id: ValueId) -> Option<Formula> {
         let mut list = Vec::new();
         self.collect(id, 0, &mut list)?;
         Some(Formula(list))
+    }
+
+    /// The same without loads. A free memory pointer that a function has moved is better loaded again than known as
+    /// an expression, because then it only has to be shown once that it is one.
+    fn formula_of_arguments(&self, id: ValueId) -> Option<Formula> {
+        let formula = self.formula(id)?;
+        let is_load = |value: &Value| matches!(value, Value::Op { op: 0x51, .. });
+        (!formula.0.iter().any(is_load)).then_some(formula)
     }
 
     /// Append `id` behind its operands, and tell where.
@@ -158,7 +166,8 @@ impl Lifter<'_> {
         self.work += results.len() + memory.size();
         let values = &self.values;
         let contents = memory.pieces().filter_map(|(at, piece)| {
-            let content = (values.formula(piece.value)?, piece.skip, piece.len);
+            let content = values.formula_of_arguments(piece.value)?;
+            let content = (content, piece.skip, piece.len);
             Some((values.place(at)?, content))
         });
         let contents: BTreeMap<_, _> = contents.take(MAX_PLACES).collect();

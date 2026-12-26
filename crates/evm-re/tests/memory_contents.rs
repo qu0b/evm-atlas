@@ -220,9 +220,6 @@ fn compiled_functions_read_what_their_source_says() {
         for (name, selector, fact) in &expected {
             let found = facts(&lifted(&code, *selector));
             count += 1;
-            // solc 0.4 copies what it hashes in a loop.
-            let is_copied = *name == "hashed" && label.contains(" 0.4.");
-            let fact = if is_copied { "0x2 = ?" } else { fact };
             if !found.iter().any(|found| found == fact) {
                 missing.push(format!("{label} {name}: {found:?}"));
             }
@@ -365,6 +362,87 @@ fn what_stands_in_front_of_a_compiled_string_is_known() {
     }
     assert_eq!(missed, [""; 0]);
     assert_eq!(count, 12 * 5 - 2);
+}
+
+/// What the instructions with this number read, in a program.
+fn read_by(program: &Program, op: u8) -> Vec<(&Function, &Data)> {
+    let functions = program.functions.iter();
+    let effects = functions.flat_map(|function| {
+        let effects = function.blocks.iter().flat_map(|block| &block.effects);
+        effects.map(move |effect| (function, effect))
+    });
+    let effects = effects.filter(|(_, effect)| effect.op == op);
+    effects
+        .filter_map(|(function, effect)| Some((function, effect.data.as_ref()?)))
+        .collect()
+}
+
+/// Before `MCOPY`, solc passes on what is in memory with a loop that copies it. These are all compiled without it.
+#[test]
+fn a_compiled_loop_passes_on_what_it_copies() {
+    let expected: [(&str, u8, &[u8], usize); 4] = [
+        ("shortCall(address)", 0xf1, &[0xd0, 0xe3, 0x0d, 0xb0], 4),
+        (
+            "fixedCall(address,address,uint256)",
+            0xf1,
+            &[0xa9, 0x05, 0x9c, 0xbb],
+            68,
+        ),
+        (
+            "longCall(address,uint256,uint256)",
+            DELEGATECALL,
+            &[0x12, 0x34, 0x56, 0x78],
+            164,
+        ),
+        (
+            "textCall(address,string)",
+            0xf1,
+            &[0x4e, 0xd3, 0x88, 0x5e],
+            0,
+        ),
+    ];
+    let rows = include_str!("fixtures/memory_contents/copy_matrix.txt").lines();
+    let mut missed = Vec::new();
+    let mut count = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let (label, code) = row.rsplit_once(' ').expect("label and code");
+        let code = hex::decode(code).expect("hex");
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        for (name, op, start, len) in &expected {
+            let selector = id(name).try_into().expect("4 bytes");
+            let program = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
+            let copies = lift(&code, &insns, &cfg, selector).expect("lifts");
+            let copies = Program {
+                functions: vec![copies],
+            };
+            for (mode, program) in [("calls", program), ("copies", copies)] {
+                let calls = read_by(&program, *op);
+                let is_known = calls.iter().any(|(function, data)| {
+                    let bytes: usize = data.pieces.iter().map(|piece| usize::from(piece.len)).sum();
+                    let is_whole = data.whole().is_some() && bytes == *len;
+                    constant_start(function, data).starts_with(start) && (is_whole || *len == 0)
+                });
+                // Not known yet: since 0.8, a function of its own copies in legacy code. It cannot tell its caller that
+                // it passes on what the caller got from calldata, and four bytes copied in place are lost.
+                let is_legacy = label.contains(" 0.8.") && label.contains("legacy");
+                let is_open = [
+                    ("shortCall(address)", "copies"),
+                    ("textCall(address,string)", "calls"),
+                ];
+                if is_known == (is_legacy && is_open.contains(&(*name, mode))) {
+                    let found = calls
+                        .iter()
+                        .map(|(function, data)| all_bytes(function, data));
+                    let found: Vec<String> = found.collect();
+                    missed.push(format!("{label}: {name}, {mode}: {found:?}"));
+                }
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(missed, [""; 0]);
+    assert_eq!(count, 16 * 8);
 }
 
 /// The first bytes of the hash of a signature.

@@ -7,10 +7,10 @@
 //!
 //! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
-use super::copy_loops::{Copy, Copying, Store};
+use super::copy_loops::{Copy, Store};
 use super::free_pointer::POINTER;
 use super::summary::{Behind, MAX_PLACES};
-use super::{Copied, Data, Lifter, Piece, Rest, Value, ValueId, Values, number};
+use super::{Copied, Data, Lifter, Piece, Rest, State, Value, ValueId, Values, number};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -688,6 +688,11 @@ impl Lifter<'_> {
         let at = self.values.address(at);
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
         let known = self.values.word_at(at, zero, memory);
+        let parts = memory.read(at, 32, zero).filter(|_| known.is_none());
+        match parts {
+            Some(parts) => self.values.parts.insert(result, parts),
+            None => self.values.parts.remove(&result),
+        };
         let value = known.unwrap_or(result);
         if self
             .doubted
@@ -711,6 +716,30 @@ impl Lifter<'_> {
         known
     }
 
+    /// What these bytes are made of, if their value was loaded in this run of the block.
+    fn parts(&self, piece: Piece) -> Vec<Piece> {
+        let is_here = matches!(self.values.get(piece.value), Value::Result { block, .. } if *block == self.here.0);
+        let parts = self.values.parts.get(&piece.value).filter(|_| is_here);
+        let Some(parts) = parts else {
+            return vec![piece];
+        };
+        let (first, end) = (piece.skip, piece.skip + piece.len);
+        let mut at = 0;
+        let mut found = Vec::new();
+        for part in parts {
+            let (from, to) = (first.max(at), end.min(at + part.len));
+            if from < to {
+                found.push(Piece {
+                    value: part.value,
+                    skip: part.skip + from - at,
+                    len: to - from,
+                });
+            }
+            at += part.len;
+        }
+        found
+    }
+
     /// Keep track of what the instruction writes. `read` is what it reads, and `by` where it is.
     pub(super) fn write_memory(
         &mut self,
@@ -718,10 +747,14 @@ impl Lifter<'_> {
         args: &[ValueId],
         read: Option<&Data>,
         by: Copied,
-        is_zero: &BTreeMap<ValueId, bool>,
-        memory: &mut Memory,
-        copying: &mut Option<Rc<Copying>>,
+        state: &mut State,
     ) {
+        let State {
+            is_zero,
+            memory,
+            copying,
+            ..
+        } = state;
         let constant = |id: ValueId| self.values.as_const(id).and_then(number);
         let (at, len) = match op {
             0x52 => (args[0], Some(32)),
@@ -742,10 +775,9 @@ impl Lifter<'_> {
             Some((copying, store))
         });
         // Each turn writes somewhere behind where the first one did.
-        let first = match &step {
-            Some((_, Store::Word(to) | Store::Last(to, ..))) => Some(*to),
-            None => None,
-        };
+        let first = step.as_ref().map(|(_, store)| match store {
+            Store::Word(to) | Store::Last(to, ..) => *to,
+        });
         // Writing beyond the largest address runs out of gas.
         let written = memory.written;
         // Code clears the word behind a string that it copied. What comes before is not affected.
@@ -799,21 +831,29 @@ impl Lifter<'_> {
         match op {
             0x52 => {
                 let (value, skip, len) = (args[1], 0, 32);
-                if let Some((new, old, skip)) = self.values.joined_bytes(value) {
-                    let new = Piece {
-                        value: new,
-                        skip: 0,
-                        len: skip,
-                    };
-                    let old = Piece {
-                        value: old,
-                        skip,
-                        len: 32 - skip,
-                    };
-                    memory.insert_all(own, lowest, &[new, old]);
-                } else {
-                    memory.insert(own, lowest, Piece { value, skip, len });
-                }
+                let whole = Piece { value, skip, len };
+                let pieces = match self.values.joined_bytes(value) {
+                    Some((new, old, skip)) => {
+                        let (first, rest) = (
+                            Piece {
+                                value: new,
+                                ..whole
+                            },
+                            32 - skip,
+                        );
+                        let first = Piece { len: skip, ..first };
+                        let last = Piece {
+                            value: old,
+                            skip,
+                            len: rest,
+                        };
+                        vec![first, last]
+                    }
+                    None => vec![whole],
+                };
+                let pieces: Vec<Piece> =
+                    pieces.iter().flat_map(|&piece| self.parts(piece)).collect();
+                memory.insert_all(own, lowest, &pieces);
                 // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
                 if base.is_none()
                     && let Some(at) = lowest.checked_sub(28)

@@ -1418,6 +1418,195 @@ fn what_a_function_did_is_known_to_its_caller() {
     assert!(known > 300, "{known} of {all}");
 }
 
+/// Loops that copy memory in the two ways of solc, in functions of their own, and one more that copies an object with
+/// its length in front. Now and then something is different: another step, offset, limit, or mask, one more write, or
+/// source and target overlap. The caller reads what was copied.
+fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
+    let mut asm = Assembler::default();
+    let [copy, encode] = [asm.label(), asm.label()];
+    let is_counted = rng.below(2) == 0;
+    // Once in `n` times, one of these.
+    let rarely = |rng: &mut Rng, n: usize, usual: u8, others: &[u8]| match rng.below(n) {
+        0 => rng.pick(others),
+        _ => usual,
+    };
+    let argument = |rng: &mut Rng| vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35];
+    // A pointer, and an object at 0x80.
+    asm.code.extend([0x61, 0x02, 0x00, 0x60, 0x40, 0x52]);
+    asm.code.extend([0x60, 1 + rng.below(2) as u8]);
+    let start = asm.label();
+    asm.place(start);
+    for at in [0x80, 0xa0, 0xc0, 0xe0] {
+        let word = match rng.below(4) {
+            _ if at == 0x80 => vec![0x60, rng.pick(&[0, 4, 0x20, 0x24, 0x40, 0x44, 0x60])],
+            0 => vec![0x7f; 33],
+            _ => argument(rng),
+        };
+        asm.code.extend([&word[..], &[0x60, at, 0x52]].concat());
+    }
+    for _ in 0..1 + rng.below(3) {
+        let to = match rng.below(6) {
+            0 => vec![0x60, rng.pick(&[0x20, 0x60, 0xa0, 0xa4, 0xc0])],
+            1 => vec![0x61, 0x01, rng.pick(&[0, 4, 0x20])],
+            _ => vec![0x60, 0x40, 0x51],
+        };
+        let size = match rng.below(4) {
+            0 => [&argument(rng)[..], &[0x60, 0x7f, 0x16]].concat(),
+            1 => vec![0x60, 0x80, 0x51],
+            _ => vec![0x60, rng.pick(&[0, 4, 0x20, 0x24, 0x40, 0x44, 0x60])],
+        };
+        let from = vec![0x60, rarely(rng, 4, 0xa0, &[0x80, 0x84, 0xa4, 0xc0])];
+        // What is read is where the copy starts, and how long it is.
+        let read = if rng.below(2) == 0 {
+            asm.call(encode, &[&[0x60, 0x80], &to]);
+            // [end]: the size is `end - to`.
+            [&to[..], &[0x90, 0x03]].concat()
+        } else {
+            let args: [&[u8]; 3] = if is_counted {
+                [&from, &to, &size]
+            } else {
+                [&size, &from, &to]
+            };
+            asm.call(copy, &args);
+            size
+        };
+        let more = rarely(rng, 3, 0, &[1, 0x1c, 0x20]);
+        let op: &[u8] = if rng.below(2) == 0 {
+            &[0x20, 0x50]
+        } else {
+            &[0xa0]
+        };
+        asm.code
+            .extend([&read[..], &[0x60, more, 0x01], &to, op].concat());
+        if rng.below(4) == 0 {
+            asm.code
+                .extend([&argument(rng)[..], &[0x60, rng.pick(&[0xa0, 0xc0]), 0x52]].concat());
+        }
+    }
+    asm.code.extend([0x60, 0x01, 0x90, 0x03, 0x80]);
+    asm.push(start);
+    asm.code.extend([0x57, 0x60, 0x40, 0x5f, 0xfd]);
+
+    // [back, object, to] -> [end]
+    asm.place(encode);
+    if is_counted {
+        // Each argument is pushed on top of the others and of the address to return to.
+        asm.call(copy, &[&[0x82, 0x60, 0x20, 0x01], &[0x83], &[0x85, 0x51]]);
+    } else {
+        asm.call(copy, &[&[0x83, 0x51], &[0x84, 0x60, 0x20, 0x01], &[0x84]]);
+    }
+    // to + mload(object), before or after the copy may differ if they overlap.
+    asm.code.extend([0x90, 0x51, 0x01, 0x90, 0x56]);
+
+    asm.place(copy);
+    let step = rarely(rng, 12, 0x20, &[0x40, 0x1f, 0x21]);
+    let offset = rarely(rng, 10, 0, &[1, 0x20]);
+    let other = match rng.below(8) {
+        0 => [
+            &argument(rng)[..],
+            &[0x60, rng.pick(&[0, 0xa0, 0xc0, 0xe0]), 0x52],
+        ]
+        .concat(),
+        1 => vec![0x60, rng.pick(&[0xa0, 0xc0]), 0x51, 0x50],
+        _ => Vec::new(),
+    };
+    let is_before = rng.below(2) == 0;
+    let [turn, end] = [asm.label(), asm.label()];
+    if is_counted {
+        // [back, from, to, size, i]
+        asm.code.extend([0x60, rarely(rng, 12, 0, &[0x20, 1])]);
+        asm.place(turn);
+        asm.code.extend([0x81, 0x81, 0x10, 0x15]);
+        asm.push(end);
+        asm.code.push(0x57);
+        asm.code.extend(if is_before { &other[..] } else { &[] });
+        asm.code
+            .extend([0x80, 0x84, 0x01, 0x60, offset, 0x01, 0x51]);
+        asm.code.extend([0x81, 0x84, 0x01, 0x52]);
+        asm.code.extend(if is_before { &[] } else { &other[..] });
+        asm.code.extend([0x60, step, 0x01]);
+        asm.push(turn);
+        asm.code.push(0x56);
+        asm.place(end);
+        asm.code.push(0x50);
+        if rng.below(2) == 0 {
+            asm.code.extend([0x5f, 0x81, 0x83, 0x01, 0x52]);
+        }
+    } else {
+        // [back, size, from, to]
+        asm.place(turn);
+        asm.code
+            .extend([0x60, rarely(rng, 12, 0x20, &[0x1f, 0x21, 0x40]), 0x83, 0x10]);
+        asm.push(end);
+        asm.code.push(0x57);
+        asm.code.extend(if is_before { &other[..] } else { &[] });
+        asm.code
+            .extend([0x81, 0x60, offset, 0x01, 0x51, 0x81, 0x52]);
+        asm.code.extend(if is_before { &[] } else { &other[..] });
+        asm.code
+            .extend([0x60, 0x20, 0x01, 0x90, 0x60, step, 0x01, 0x90]);
+        asm.code.extend([0x91, 0x60, 0x20, 0x90, 0x03, 0x91]);
+        asm.push(turn);
+        asm.code.push(0x56);
+        asm.place(end);
+        let (one, base) = (rarely(rng, 12, 1, &[0, 2]), rarely(rng, 12, 1, &[2]));
+        asm.code.extend([
+            0x60, one, 0x83, 0x60, 0x20, 0x03, 0x61, base, 0x00, 0x0a, 0x03,
+        ]);
+        asm.code.extend([0x80, 0x19, 0x83, 0x51, 0x16, 0x90]);
+        asm.code.extend([
+            0x82,
+            0x60,
+            rarely(rng, 12, 0, &[0x20]),
+            0x01,
+            0x51,
+            0x16,
+            0x17,
+        ]);
+        asm.code.extend([0x81, 0x52]);
+    }
+    asm.code.extend([0x50, 0x50, 0x50, 0x56]);
+    asm.finish()
+}
+
+#[test]
+fn what_a_loop_copied_is_what_was_there() {
+    let seeds: Vec<u64> = (0..scaled(1_500)).collect();
+    let pool =
+        [0, 1, 4, 0x1f, 0x20, 0x21, 0x3f, 0x40, 0x44, 0x60, 0x80].map(|n: u64| U256::from(n));
+    let copied = AtomicUsize::new(0);
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = copy_loop_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..8 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &interesting_words());
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    if rng.below(2) == 0 {
+                        input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                    }
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+            copied.fetch_add(1, Ordering::Relaxed);
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    let (_, known, starts) = total.reads[&0x20];
+    assert!(copied.into_inner() > 2_900, "{total:?}");
+    assert!(
+        total.runs > 23_000 && known > 500 && starts > 200,
+        "{total:?}"
+    );
+}
+
 /// Compiled contracts with a few bytes changed: loops with several entries, stacks that do not fit, and jumps
 /// into other functions, but close enough to real code to run.
 #[test]

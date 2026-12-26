@@ -484,6 +484,8 @@ struct Values {
     same: HashMap<ValueId, ValueId>,
     /// The addresses that results of `MLOAD` were loaded from.
     loads: HashMap<ValueId, ValueId>,
+    /// What such a result is made of, if it is more than one value.
+    parts: HashMap<ValueId, Vec<Piece>>,
     /// Those that were loaded before this function wrote anything, so its caller may know them.
     early: BTreeSet<ValueId>,
     /// Expressions with an `MLOAD` in them, which stands for a word that was in memory when this function was called.
@@ -505,6 +507,7 @@ impl Values {
             selector,
             same: HashMap::new(),
             loads: HashMap::new(),
+            parts: HashMap::new(),
             early: BTreeSet::new(),
             loaded: BTreeSet::new(),
             heap,
@@ -1317,15 +1320,9 @@ impl Lifter<'_> {
                                 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa => state.returned = None,
                                 _ => {}
                             }
-                            let State {
-                                is_zero,
-                                memory,
-                                copying,
-                                ..
-                            } = &mut state;
                             let at = Copied { block, pc };
                             let read = data.as_ref();
-                            self.write_memory(op, &args, read, at, is_zero, memory, copying);
+                            self.write_memory(op, &args, read, at, &mut state);
                             stack.extend(known.or(result));
                             effects.push(Effect {
                                 pc,
